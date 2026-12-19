@@ -1,99 +1,103 @@
 """Bean AST and recursive-descent parser for standalone `.bean` programs (stdlib only)."""
 
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import re
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional
+
+
+class BeanCompileError(Exception):
+    """Raised on any syntax, type, shape, capability, or unsupported-expression violation."""
 
 
 # ============================================================================
 # AST Nodes (Pure, Unquantized MathIR — Zero Schedule Knobs!)
 # ============================================================================
 
-@dataclass
+@dataclass(eq=True)
 class Param:
     name: str
-    dtype: str                  # f32, f16, bf16, i32
+    dtype: str                  # f32, i32
     shape: List[str]            # empty list => scalar param (e.g. eps: f32)
     is_output: bool = False
 
 
-@dataclass
+@dataclass(eq=True)
 class Expr:
     pass
 
 
-@dataclass
+@dataclass(eq=True)
 class NumLit(Expr):
     value: float
 
 
-@dataclass
+@dataclass(eq=True)
 class VarRef(Expr):
     name: str
 
 
-@dataclass
+@dataclass(eq=True)
 class IndexExpr(Expr):
     tensor: str
     indices: List[Optional[Expr]]  # None represents slice `:`
     transposed: bool = False
 
 
-@dataclass
+@dataclass(eq=True)
 class UnaryOp(Expr):
-    op: str                     # '-', 'exp', 'log', 'rsqrt', 'sqrt', 'f32', 'lift_lse'
+    op: str                     # '-', 'exp', 'log', 'rsqrt', 'sqrt', 'tanh', 'abs', 'f32', 'lift_lse'
     arg: Expr
 
 
-@dataclass
+@dataclass(eq=True)
 class BinOp(Expr):
-    op: str                     # '+', '-', '*', '/', '=='
+    op: str                     # '+', '-', '*', '/', '==', '!=', '<', '<=', '>', '>=', 'max', 'min'
     lhs: Expr
     rhs: Expr
 
 
-@dataclass
+@dataclass(eq=True)
 class MaskExpr(Expr):
     cond: Expr
     true_val: Expr
     false_val: Expr
 
 
-@dataclass
+@dataclass(eq=True)
 class ContractExpr(Expr):
     node_id: str
     lhs: Expr
     rhs: Expr
 
 
-@dataclass
+@dataclass(eq=True)
 class TupleExpr(Expr):
     elems: List[Expr]
 
 
-@dataclass
+@dataclass(eq=True)
 class TileFoldExpr(Expr):
     node_id: str
     var: str
     bound: str
-    monoid: str                 # 'Sum', 'Max', 'OnlineLSE', 'Product(OnlineLSE, Sum)'
+    monoid: str                 # 'Sum', 'Max', 'OnlineLSE', 'OnlineSoftmax', 'Product(A, B)'
     body_stmts: List[Stmt]
     result: Expr
 
 
-@dataclass
+@dataclass(eq=True)
 class Stmt:
     pass
 
 
-@dataclass
+@dataclass(eq=True)
 class LetStmt(Stmt):
-    targets: List[str]          # ['ss'] or ['m', 'l', 'z_tgt']
+    targets: List[str]
     rhs: Expr
 
 
-@dataclass
+@dataclass(eq=True)
 class StoreStmt(Stmt):
     node_id: str
     target: str
@@ -102,7 +106,7 @@ class StoreStmt(Stmt):
     is_atomic: bool = False
 
 
-@dataclass
+@dataclass(eq=True)
 class ParStmt(Stmt):
     node_id: str
     var: str
@@ -110,7 +114,7 @@ class ParStmt(Stmt):
     body: List[Stmt]
 
 
-@dataclass
+@dataclass(eq=True)
 class BeanProgram:
     name: str
     inputs: List[Param]
@@ -141,10 +145,13 @@ TOKEN_SPEC = [
     ("ASSIGN",  r":="),
     ("PLUSEQ",  r"\+="),
     ("EQEQ",    r"=="),
+    ("NEQ",     r"!="),
+    ("LE",      r"<="),
+    ("GE",      r">="),
     ("FLOAT",   r"\d+\.\d+"),
     ("INT",     r"\d+"),
     ("IDENT",   r"[A-Za-z_][A-Za-z0-9_]*"),
-    ("SYM",     r"[()\[\]{},:+\-*/^=]"),
+    ("SYM",     r"[()\[\]{},:+\-*/^=<>]"),
 ]
 TOKEN_RE = re.compile("|".join(f"(?P<{k}>{v})" for k, v in TOKEN_SPEC))
 
@@ -162,7 +169,7 @@ def tokenize(src: str) -> List[Token]:
     while pos < len(src):
         m = TOKEN_RE.match(src, pos)
         if not m:
-            raise SyntaxError(f"Unexpected character {src[pos]!r} at offset {pos}")
+            raise BeanCompileError(f"Unexpected character {src[pos]!r} at offset {pos}")
         kind = m.lastgroup
         assert kind is not None
         if kind not in ("WS", "COMMENT"):
@@ -190,7 +197,9 @@ class BeanParser:
     def eat(self, expected: Optional[str] = None) -> Token:
         tok = self.peek()
         if expected is not None and tok.text != expected and tok.kind != expected:
-            raise SyntaxError(f"Expected {expected!r}, got {tok.text!r} ({tok.kind}) at offset {tok.pos}")
+            raise BeanCompileError(
+                f"Expected {expected!r}, got {tok.text!r} ({tok.kind}) at offset {tok.pos}"
+            )
         self.i += 1
         return tok
 
@@ -217,7 +226,7 @@ class BeanParser:
                 while self.peek().text != "]":
                     t = self.eat()
                     if t.kind not in ("IDENT", "INT"):
-                        raise SyntaxError(f"Expected dimension in shape, got {t.text!r}")
+                        raise BeanCompileError(f"Expected dimension in shape, got {t.text!r}")
                     shape.append(t.text)
                     if self.peek().text == ",":
                         self.eat(",")
@@ -269,6 +278,7 @@ class BeanParser:
         return self.parse_store(is_atomic=False)
 
     def parse_store(self, is_atomic: bool) -> StoreStmt:
+        nid = self._fresh("s")
         target = self.eat("IDENT").text
         self.eat("[")
         indices: List[Expr] = []
@@ -279,12 +289,12 @@ class BeanParser:
         self.eat("]")
         self.eat("PLUSEQ" if is_atomic else "ASSIGN")
         rhs = self.parse_expr()
-        return StoreStmt(self._fresh("s"), target, indices, rhs, is_atomic=is_atomic)
+        return StoreStmt(nid, target, indices, rhs, is_atomic=is_atomic)
 
     def parse_expr(self) -> Expr:
         if self.peek().text == "tile_fold":
             return self.parse_tile_fold()
-        return self.parse_eq()
+        return self.parse_cmp()
 
     def parse_tile_fold(self) -> TileFoldExpr:
         self.eat("tile_fold")
@@ -317,11 +327,11 @@ class BeanParser:
             return f"{name}({', '.join(args)})"
         return name
 
-    def parse_eq(self) -> Expr:
+    def parse_cmp(self) -> Expr:
         e = self.parse_add()
-        while self.peek().kind == "EQEQ":
-            self.eat("EQEQ")
-            e = BinOp("==", e, self.parse_add())
+        while self.peek().text in ("==", "!=", "<", "<=", ">", ">="):
+            op = self.eat().text
+            e = BinOp(op, e, self.parse_add())
         return e
 
     def parse_add(self) -> Expr:
@@ -363,7 +373,6 @@ class BeanParser:
             return first
         if t.kind == "IDENT":
             name = self.eat("IDENT").text
-            # Function / builtin call
             if self.peek().text == "(":
                 self.eat("(")
                 args: List[Expr] = []
@@ -374,16 +383,19 @@ class BeanParser:
                 self.eat(")")
                 if name == "contract":
                     if len(args) != 2:
-                        raise SyntaxError("contract() takes exactly 2 arguments")
+                        raise BeanCompileError("contract() takes exactly 2 arguments")
                     return ContractExpr(self._fresh("c"), args[0], args[1])
                 if name == "mask":
                     if len(args) != 3:
-                        raise SyntaxError("mask() takes exactly 3 arguments")
+                        raise BeanCompileError("mask() takes exactly 3 arguments")
                     return MaskExpr(args[0], args[1], args[2])
+                if name in ("max", "min"):
+                    if len(args) != 2:
+                        raise BeanCompileError(f"{name}() takes exactly 2 arguments")
+                    return BinOp(name, args[0], args[1])
                 if len(args) == 1:
                     return UnaryOp(name, args[0])
-                raise SyntaxError(f"Unsupported call {name}({len(args)} args)")
-            # Tensor indexing
+                raise BeanCompileError(f"Unsupported call {name}({len(args)} args)")
             if self.peek().text == "[":
                 self.eat("[")
                 idxs: List[Optional[Expr]] = []
@@ -403,7 +415,7 @@ class BeanParser:
                     trans = True
                 return IndexExpr(name, idxs, transposed=trans)
             return VarRef(name)
-        raise SyntaxError(f"Unexpected token {t.text!r} ({t.kind}) at offset {t.pos}")
+        raise BeanCompileError(f"Unexpected token {t.text!r} ({t.kind}) at offset {t.pos}")
 
 
 def parse_bean_source(src: str) -> BeanProgram:

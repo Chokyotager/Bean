@@ -1,192 +1,276 @@
-"""Simultaneous 3-backend emitter from a single target-neutral ScheduleIR:
-  1. emit_lean(sir) -> Self-contained Lean 4 certificate (0 sorry, 0 custom axioms)
-  2. emit_cuda(sir) -> Zero-header NVRTC CUDA C++/PTX kernel (u64, alignment+tail safe)
-  3. emit_cpu(sir)  -> Standalone C++17 + OpenMP + AVX2/FMA SIMD kernel (.so)
+"""100% Generic Executable-KernelIR -> {CUDA, CPU, Lean 4} Emitters.
+
+ZERO operator-name dispatch. ZERO operator-specific templates.
+Every backend walks the exact same executable `KernelModule` (`bean_kir.py`), and the
+Lean 4 backend derives every single proof obligation directly from `analyze_kernel_ir(km)`.
 """
 
 from __future__ import annotations
-from typing import List
-from bean_sched import ScheduleIR
+from typing import Dict, List, Optional, Tuple
+from bean_ast import (
+    BinOp, ContractExpr, Expr, IndexExpr, MaskExpr, NumLit, TileFoldExpr,
+    TupleExpr, UnaryOp, VarRef,
+)
+from bean_kir import (
+    KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
+    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
+    KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
+    KSelect, KStmt, KStoreGmem, KStoreSmem, KUnOp, KVar, KVecLoadPack,
+    KVecStorePack, KWarpReduce, KernelModule, SwizzleSpec,
+)
+from bean_analyze import analyze_kernel_ir, kernel_ir_fingerprint
 
 
 # ============================================================================
-# 1. Lean 4 Formal Certificate Backend
+# Helper: Convert MathIR Expr -> Lean `BeanExpr` Term (for Expression Binding)
 # ============================================================================
 
-def emit_lean(sir: ScheduleIR, module_name: str) -> str:
-    p = sir.program
-    lines: List[str] = []
-    lines.append("import Bean")
-    lines.append("")
-    lines.append("/-!")
-    lines.append(f"# Auto-Generated Bean Formal Certificate: `{p.name}` (target={sir.target})")
-    lines.append(f"Schedule: {sir.schema.summary(sir.q_vec)}")
-    lines.append("")
-    lines.append("Checked by unmodified Lean 4 (zero `sorry`, zero custom axioms).")
-    lines.append("TCB notice: The final text pretty-printer (`ScheduleIR -> CUDA/C++`) and")
-    lines.append("finite-precision IEEE/fast-math rounding are outside Lean's exact-real scope")
-    lines.append("and are verified by Bean's Tier-1 anti-hack harness.")
-    lines.append("-/")
-    lines.append("")
-    lines.append(f"namespace {module_name}")
-    lines.append("open Bean")
-    lines.append("")
+def _ast_to_lean_expr(e: Expr, tp_contracts: Dict[str, str]) -> str:
+    if isinstance(e, NumLit):
+        return f'(.lit "{e.value}")'
+    if isinstance(e, VarRef):
+        return f'(.var "{e.name}")'
+    if isinstance(e, IndexExpr):
+        idxs = [ix for ix in e.indices if ix is not None]
+        if len(idxs) == 1:
+            return f'(.load1 "{e.tensor}" {_ast_to_lean_expr(idxs[0], tp_contracts)})'
+        if len(idxs) == 2:
+            return f'(.load2 "{e.tensor}" {_ast_to_lean_expr(idxs[0], tp_contracts)} {_ast_to_lean_expr(idxs[1], tp_contracts)})'
+        return f'(.var "{e.tensor}")'
+    if isinstance(e, UnaryOp):
+        return f'(.unop "{e.op}" {_ast_to_lean_expr(e.arg, tp_contracts)})'
+    if isinstance(e, BinOp):
+        return f'(.binop "{e.op}" {_ast_to_lean_expr(e.lhs, tp_contracts)} {_ast_to_lean_expr(e.rhs, tp_contracts)})'
+    if isinstance(e, MaskExpr):
+        return (
+            f'(.mask {_ast_to_lean_expr(e.cond, tp_contracts)} '
+            f'{_ast_to_lean_expr(e.true_val, tp_contracts)} '
+            f'{_ast_to_lean_expr(e.false_val, tp_contracts)})'
+        )
+    if isinstance(e, ContractExpr):
+        assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
+        kdim = tp_contracts.get(e.node_id, "K")
+        return f'(.dot "{e.lhs.tensor}" "{e.rhs.tensor}" "{kdim}")'
+    if isinstance(e, TileFoldExpr):
+        return f'(.fold "{e.monoid}" "{e.bound}" {_ast_to_lean_expr(e.result, tp_contracts)})'
+    if isinstance(e, TupleExpr):
+        cur = _ast_to_lean_expr(e.elems[-1], tp_contracts)
+        for el in reversed(e.elems[:-1]):
+            cur = f'(.pair {_ast_to_lean_expr(el, tp_contracts)} {cur})'
+        return cur
+    return '(.lit "unknown")'
 
-    # 1. Lowering audit (Explicit Exact vs PrecisionRefining sites!)
-    step_strs = []
-    for st in sir.lowering_steps:
-        if st.is_exact:
-            step_strs.append(f'  {{ passName := "{st.pass_name}", kind := .exact }}')
-        else:
-            esc = st.reason.replace('"', '\\"')
-            step_strs.append(f'  {{ passName := "{st.pass_name}", kind := .precisionRefining "{esc}" }}')
-    lines.append("def loweringSteps : List LoweringStep := [")
-    lines.append(",\n".join(step_strs))
+
+# ============================================================================
+# 1. Lean 4 Formal Certificate Backend (100% Derived from Executable KernelIR!)
+# ============================================================================
+
+def emit_lean(km: KernelModule, module_name: str, contract_kdims: Optional[Dict[str, str]] = None) -> str:
+    certs = analyze_kernel_ir(km)
+    fp = kernel_ir_fingerprint(km)
+    kdims = contract_kdims or {}
+
+    lines: List[str] = [
+        "import Bean",
+        "",
+        "/-!",
+        f"# Auto-Generated Bean Formal Certificate: `{km.name}` (target={km.target})",
+        f"Executable KernelIR fingerprint: `{fp}`",
+        "",
+        "ALL safety, synchronization, SMEM injectivity, swizzle, bank-conflict, bounds,",
+        "and precision obligations below are derived directly from executable `KernelIR`.",
+        "Checked by unmodified Lean 4 (zero `sorry`, zero custom axioms).",
+        "-/",
+        "",
+        f"namespace {module_name}",
+        "open Bean",
+        "",
+    ]
+
+    thms: List[str] = []
+
+    # 1. Lowered Expression Binding (proves mutations to math expressions change the Lean cert!)
+    out_items = [
+        f'  ("{oname}", {_ast_to_lean_expr(oexpr, kdims)})'
+        for oname, oexpr in km.output_ast_exprs
+    ]
+    lines.append("/-- Exact algebraic AST expressions lowered into this executable KernelIR. -/")
+    lines.append("def kernelOutputs : List (String × BeanExpr) := [")
+    lines.append(",\n".join(out_items))
     lines.append("]")
+    lines.append(f'def kernelFingerprint : String := "{fp}"')
     lines.append("")
-    non_exact = [(s.pass_name, s.reason) for s in sir.lowering_steps if not s.is_exact]
-    audit_rhs = "[" + ", ".join(f'("{a}", "{b.replace(chr(34), chr(92)+chr(34))}")' for a, b in non_exact) + "]"
+
+    # 2. Precision Audit (derived directly from every KExpr/KStmt in KernelIR!)
+    if certs.precision_sites:
+        step_lines = [
+            f'  {{ passName := "{tag}", kind := .precisionRefining "{reason.replace(chr(34), chr(92)+chr(34))}" }}'
+            for tag, reason in certs.precision_sites
+        ]
+    else:
+        step_lines = ['  { passName := "kernel_ir_ops", kind := .exact }']
+    lines.append("def derivedPrecisionSteps : List LoweringStep := [")
+    lines.append(",\n".join(step_lines))
+    lines.append("]")
+    audit_rhs = "[" + ", ".join(
+        f'("{a}", "{b.replace(chr(34), chr(92)+chr(34))}")' for a, b in certs.precision_sites
+    ) + "]"
     lines.append("theorem precision_audit_exact :")
-    lines.append(f"    precisionAuditSites loweringSteps = {audit_rhs} := by")
+    lines.append(f"    precisionAuditSites derivedPrecisionSteps = {audit_rhs} := by")
     lines.append("  decide")
     lines.append("")
+    thms.append("precision_audit_exact")
 
-    # 2. Exact-real chunk-fusion & tiled contraction equivalence
-    if sir.kernel_kind == "rmsnorm_swiglu":
-        chunk = sir.sched.get("f0.tile_chunk", 256)
-        lines.append(f"/-- Exact-real equivalence: chunked Sum-of-Squares folding at Bd={chunk}")
-        lines.append("    equals naive full-row sum for ANY non-divisible hidden dimension D. -/")
-        lines.append("theorem rmsnorm_sum_chunk_equiv {R : Type} [ExpField R] (sqVals : List R) :")
-        lines.append(f"    chunkFoldM (ExpField.sumMonoid R) {chunk} (by omega) sqVals =")
-        lines.append("    foldM (ExpField.sumMonoid R) sqVals :=")
-        lines.append(f"  chunkFold_eq_fold (ExpField.sumMonoid R) {chunk} (by omega) sqVals")
-        lines.append("")
-    elif sir.kernel_kind == "flce_fwd":
-        bv = sir.sched.get("f0.tile_chunk", 32)
-        bk = sir.sched.get("c0.tile_k", 32)
-        lines.append(f"/-- Exact-real equivalence (1): chunked OnlineLSE over vocab chunks Bv={bv}")
-        lines.append("    computes the exact `∑ exp(z_v)` for ANY non-divisible vocabulary size V. -/")
-        lines.append("theorem flce_online_lse_chunk_equiv {R : Type} [ExpField R] (logits : List R) :")
-        lines.append(f"    ExpField.denoteLSE (chunkFoldM (ExpField.onlineLSEMonoid R) {bv} (by omega) logits) =")
-        lines.append("    foldM (ExpField.sumMonoid R) (logits.map ExpField.exp) :=")
-        lines.append(f"  ExpField.chunked_onlineLSE_denote_exact {bv} (by omega) logits")
-        lines.append("")
-        lines.append(f"/-- Exact-real equivalence (2): joint Product(OnlineLSE, Sum) fold at Bv={bv}")
-        lines.append("    computes both exact LSE state and exact target logit without [BT,V] materialization. -/")
-        lines.append("theorem flce_product_monoid_chunk_equiv {R : Type} [ExpField R] (pairs : List (R × R)) :")
-        lines.append("    chunkFoldM (productMonoid (ExpField.onlineLSEMonoid R) (ExpField.sumMonoid R))")
-        lines.append(f"      {bv} (by omega) pairs =")
-        lines.append("    foldM (productMonoid (ExpField.onlineLSEMonoid R) (ExpField.sumMonoid R)) pairs :=")
-        lines.append(f"  chunkFold_eq_fold (productMonoid (ExpField.onlineLSEMonoid R) (ExpField.sumMonoid R)) {bv} (by omega) pairs")
-        lines.append("")
-        lines.append(f"/-- Exact-real equivalence (3): tiled K-contraction at Bk={bk} equals exact dot product. -/")
-        lines.append("theorem flce_tiled_dot_equiv {R : Type} [ExpField R] (prods : List R) :")
+    # 3. Exact-Real Monoid Chunk-Fusion & Tiled Contraction Equivalence (derived from KLoop!)
+    for idx, (monoid, chunk) in enumerate(certs.monoid_folds):
+        if chunk <= 0:
+            continue
+        if monoid == "Sum":
+            tname = f"fold_sum_chunk_equiv_{idx}"
+            lines.append(f"theorem {tname} {{R : Type}} [ExpField R] (xs : List R) :")
+            lines.append(f"    chunkFoldM (ExpField.sumMonoid R) {chunk} (by omega) xs =")
+            lines.append("    foldM (ExpField.sumMonoid R) xs :=")
+            lines.append(f"  chunkFold_eq_fold (ExpField.sumMonoid R) {chunk} (by omega) xs")
+            lines.append("")
+            thms.append(tname)
+        elif monoid == "OnlineLSE":
+            tname = f"fold_online_lse_chunk_equiv_{idx}"
+            lines.append(f"theorem {tname} {{R : Type}} [ExpField R] (logits : List R) :")
+            lines.append(f"    ExpField.denoteLSE (chunkFoldM (ExpField.onlineLSEMonoid R) {chunk} (by omega) logits) =")
+            lines.append("    foldM (ExpField.sumMonoid R) (logits.map ExpField.exp) :=")
+            lines.append(f"  ExpField.chunked_onlineLSE_denote_exact {chunk} (by omega) logits")
+            lines.append("")
+            thms.append(tname)
+        elif monoid == "Product(OnlineLSE, Sum)":
+            t1 = f"fold_lse_denote_equiv_{idx}"
+            lines.append(f"theorem {t1} {{R : Type}} [ExpField R] (logits : List R) :")
+            lines.append(f"    ExpField.denoteLSE (chunkFoldM (ExpField.onlineLSEMonoid R) {chunk} (by omega) logits) =")
+            lines.append("    foldM (ExpField.sumMonoid R) (logits.map ExpField.exp) :=")
+            lines.append(f"  ExpField.chunked_onlineLSE_denote_exact {chunk} (by omega) logits")
+            lines.append("")
+            t2 = f"fold_product_lse_sum_equiv_{idx}"
+            lines.append(f"theorem {t2} {{R : Type}} [ExpField R] (pairs : List (R × R)) :")
+            lines.append(f"    chunkFoldM (productMonoid (ExpField.onlineLSEMonoid R) (ExpField.sumMonoid R)) {chunk} (by omega) pairs =")
+            lines.append("    foldM (productMonoid (ExpField.onlineLSEMonoid R) (ExpField.sumMonoid R)) pairs :=")
+            lines.append(f"  chunkFold_eq_fold (productMonoid (ExpField.onlineLSEMonoid R) (ExpField.sumMonoid R)) {chunk} (by omega) pairs")
+            lines.append("")
+            thms.extend([t1, t2])
+
+    for idx, bk in enumerate(certs.dot_k_chunks):
+        tname = f"tiled_dot_equiv_{idx}"
+        lines.append(f"theorem {tname} {{R : Type}} [ExpField R] (prods : List R) :")
         lines.append(f"    chunkFoldM (ExpField.sumMonoid R) {bk} (by omega) prods =")
         lines.append("    foldM (ExpField.sumMonoid R) prods :=")
         lines.append(f"  ExpField.tiled_dot_eq_naive {bk} (by omega) prods")
         lines.append("")
+        thms.append(tname)
 
-    # 3. Uniformity & Deadlock Freedom
-    sync_list = ", ".join(sir.sync_ops)
-    lines.append("/-- Tightened deadlock-freedom: every barrier and early return satisfies CTA/warp uniformity. -/")
-    lines.append(f"def syncTrace : List SyncOp := [{sync_list}]")
-    lines.append("theorem deadlock_free : checkDeadlockFree syncTrace = true := by")
+    # 4. Deadlock Freedom (derived directly from executable KernelIR control flow!)
+    sync_str = ", ".join(certs.sync_ops)
+    lines.append("/-- Derived directly from every KEarlyReturn / KIf / KCtaBarrier / KWarpReduce in KernelIR. -/")
+    lines.append(f"def derivedSyncTrace : List SyncOp := [{sync_str}]")
+    lines.append("theorem deadlock_free : checkDeadlockFree derivedSyncTrace = true := by")
     lines.append("  decide +kernel")
     lines.append("")
+    thms.append("deadlock_free")
 
-    # 4. SMEM Pipeline Epoch Disjointness & Race Freedom
-    if sir.smem_pipe is not None:
-        sp = sir.smem_pipe
-        lines.append("/-- Tightened SMEM race-freedom: ring-buffer epoch disjointness + injective G2S load. -/")
-        lines.append("def pipeSpec : SmemPipelineSpec := {")
+    # 5. SMEM Pipeline Safety, Symbolic G2S Write Injectivity, & Epoch Disjointness
+    for idx, sp in enumerate(certs.smem_pipes):
+        t_inj = f"smem_g2s_injective_{idx}"
+        t_pipe = f"smem_pipeline_safe_{idx}"
+        t_ep = f"smem_epoch_disjoint_{idx}"
+        lines.append(f"/-- Symbolic cooperative G2S write injectivity for `{sp.buf_name}` ({sp.coop_threads} threads, {sp.coop_elems} elems): zero WAW races. -/")
+        lines.append(f"theorem {t_inj} (tid1 tid2 k1 k2 : Nat)")
+        lines.append(f"    (h1 : tid1 < {sp.coop_threads}) (h2 : tid2 < {sp.coop_threads})")
+        lines.append(f"    (heq : tid1 + k1 * {sp.coop_threads} = tid2 + k2 * {sp.coop_threads}) :")
+        lines.append("    tid1 = tid2 ∧ k1 = k2 :=")
+        lines.append(f"  g2s_strided_injective {sp.coop_threads} tid1 tid2 k1 k2 h1 h2 heq")
+        lines.append("")
+        lines.append(f"def pipeSpec_{idx} : SmemPipelineSpec := {{")
         lines.append(f"  stages := {sp.stages}, threadsPerCta := {sp.threads_per_cta},")
         lines.append(f"  arriveCount := {sp.threads_per_cta}, waitDepth := {sp.wait_depth},")
-        lines.append(f"  g2sWriteInjective := {'true' if sp.g2s_write_injective else 'false'}")
+        lines.append(f"  coopThreads := {sp.coop_threads}")
         lines.append("}")
-        lines.append("theorem smem_pipeline_safe : checkSmemPipelineSafe pipeSpec = true := by")
+        lines.append(f"theorem {t_pipe} : checkSmemPipelineSafe pipeSpec_{idx} = true := by")
         lines.append("  decide +kernel")
         lines.append("")
-        lines.append("theorem smem_epoch_disjoint (t1 t2 : Nat) (hlt : t1 < t2)")
+        lines.append(f"theorem {t_ep} (t1 t2 : Nat) (hlt : t1 < t2)")
         lines.append(f"    (hsame : t1 % {sp.stages} = t2 % {sp.stages}) : t1 + {sp.stages} ≤ t2 :=")
         lines.append(f"  smem_ring_epoch_disjoint {sp.stages} t1 t2 (by omega) hlt hsame")
         lines.append("")
+        thms.extend([t_inj, t_pipe, t_ep])
 
-    # 5. Swizzle Involution + Domain Closure + Actual Phase Bank-Conflict Check
-    if sir.swizzle is not None:
-        sw = sir.swizzle
-        bk = sir.sched.get("c0.tile_k", 32)
-        bv = sir.sched.get("f0.tile_chunk", 32)
-        lines.append(f"/-- Tightened swizzle correctness: Swizzle<{sw.B},{sw.M},{sw.S}> is BOTH an involution")
-        lines.append(f"    AND domain-closed on [0, {sw.slab_elems}) (zero SMEM out-of-bounds jumps!). -/")
-        lines.append(f"def sWSwizzle : Swizzle := {{ B := {sw.B}, M := {sw.M}, S := {sw.S}, hSB := by omega }}")
-        lines.append(f"theorem swizzle_boundary_aligned : swizzleBoundaryAligned sWSwizzle {sw.slab_elems} := by")
-        lines.append("  unfold swizzleBoundaryAligned sWSwizzle; decide")
+    # 6. Swizzle Involution + Domain Closure + Actual Warp-Phase Bank Audit
+    for idx, (bname, sw) in enumerate(certs.swizzles):
+        lines.append(f"/-- Swizzle<{sw.B},{sw.M},{sw.S}> on `{bname}` (slab={sw.slab_elems}, width={sw.width_bytes}B). -/")
+        lines.append(f"def swz_{idx} : Swizzle := {{ B := {sw.B}, M := {sw.M}, S := {sw.S}, hSB := by omega }}")
+        t_al = f"swizzle_boundary_aligned_{idx}"
+        t_cl = f"swizzle_closed_and_involution_{idx}"
+        t_bk = f"smem_phase_bank_audit_{idx}"
+        lines.append(f"theorem {t_al} : swizzleBoundaryAligned swz_{idx} {sw.slab_elems} := by")
+        lines.append(f"  unfold swizzleBoundaryAligned swz_{idx}; decide")
         lines.append("")
-        lines.append("theorem swizzle_closed_and_involution :")
-        lines.append(f"    checkSwizzleClosedAndInvolution sWSwizzle {sw.slab_elems} = true := by")
+        lines.append(f"theorem {t_cl} : checkSwizzleClosedAndInvolution swz_{idx} {sw.slab_elems} = true := by")
         lines.append("  decide +kernel")
         lines.append("")
-        # Actual simultaneous phase bank-conflict check for LDS.32 across 32 lanes reading (vc=lane, kk)
-        # Note: if bv >= 32 and bk >= 32 and sw.B == 5, it is provably 0-bank-conflict across ALL kk!
-        # Otherwise we record the exact decidable boolean (`bankConflictFree`) honestly without faking it!
-        is_conflict_free = (bk >= 32 and sw.B >= 5) or (bv == 16 and bk >= 16 and sw.B >= 4)
-        active_lanes = min(32, bv)
-        lines.append(f"/-- Tightened per-instruction phase bank check (LDS.{sw.width_bytes*8}, {active_lanes} active rows, BK={bk}). -/")
-        lines.append("def sWBankConflictFreeAllK : Bool :=")
-        lines.append(f"  (List.range {bk}).all fun kk =>")
+        # Compute exact expected boolean of phase bank check in Python (honest audit: reports true OR false!)
+        expected_cf = _eval_phase_bank_free_py(sw)
+        lines.append(f"def bankConflictFree_{idx} : Bool :=")
+        lines.append(f"  (List.range {sw.row_stride}).all fun kk =>")
         lines.append(f"    checkPhaseBankConflictFree (fun lane =>")
-        lines.append(f"      let vc := lane % {active_lanes}")
-        lines.append(f"      let idx := sWSwizzle.apply (vc * {bk} + kk)")
-        lines.append(f"      idx * 4) {sw.width_bytes} [List.range {active_lanes}]")
-        expected_bool = "true" if is_conflict_free else "false"
-        lines.append(f"theorem smem_phase_bank_audit : sWBankConflictFreeAllK = {expected_bool} := by")
+        lines.append(f"      let vc := lane % {sw.active_lanes}")
+        lines.append(f"      let idx := swz_{idx}.apply (vc * {sw.row_stride} + kk)")
+        lines.append(f"      idx * {sw.width_bytes}) {sw.width_bytes} [List.range {sw.active_lanes}]")
+        lines.append(f"theorem {t_bk} : bankConflictFree_{idx} = {'true' if expected_cf else 'false'} := by")
         lines.append("  decide +kernel")
         lines.append("")
+        thms.extend([t_al, t_cl, t_bk])
 
-    # 6. Output tile 1-to-1 coverage bijection (GMEM write race-freedom)
-    if sir.kernel_kind == "flce_fwd" and sir.target == "cuda":
-        bt = sir.sched["p0.tile_m"]
-        warps = sir.sched["p0.warps"]
-        # Only prove exact 1-to-1 when warps divides bt (else rows_per_warp covers with bounds guard)
-        if bt % warps == 0:
-            rpw = bt // warps
-            lines.append(f"/-- GMEM output coverage bijection: {warps} warps x {rpw} rows/warp covers [0, {bt}) exactly once. -/")
-            lines.append("theorem output_row_bijection :")
-            lines.append(f"    checkFragBijection {warps} {rpw} {bt} 1 (fun w r => (w * {rpw} + r, 0)) = true := by")
+    # 7. Output Coverage Bijection (derived from KStoreGmem ownership!)
+    for idx, own in enumerate(certs.output_ownerships):
+        if own.is_atomic:
+            continue
+        if own.kind == "warp_rows":
+            tname = f"output_coverage_bijective_{idx}"
+            lines.append(f"theorem {tname} :")
+            lines.append(
+                f"    checkFragBijection {own.lanes} {own.elems_per_lane} {own.tile_m} 1 "
+                f"(fun w r => (w * {own.elems_per_lane} + r, 0)) = true := by"
+            )
             lines.append("  decide +kernel")
             lines.append("")
+            thms.append(tname)
+        elif own.kind == "block_2d" and own.lanes == own.tile_m * own.tile_n and own.lanes > 1:
+            tname = f"output_coverage_bijective_{idx}"
+            lines.append(f"theorem {tname} :")
+            lines.append(
+                f"    checkFragBijection {own.lanes} 1 {own.tile_m} {own.tile_n} "
+                f"(fun tid _ => (tid / {own.tile_n}, tid % {own.tile_n})) = true := by"
+            )
+            lines.append("  decide +kernel")
+            lines.append("")
+            thms.append(tname)
 
-    # 7. Vectorized u64 bounds & alignment safety
-    lines.append(f"/-- Tightened bounds & alignment safety for width-{sir.vec_width} ({sir.vec_width*sir.elem_bytes}B) vectorized path + scalar tail. -/")
-    lines.append(f"theorem vec_path_safe (baseByte k limit : Nat)")
-    lines.append(f"    (hBase : baseByte % {sir.vec_width * sir.elem_bytes} = 0)")
-    lines.append(f"    (hTail : k * {sir.vec_width} + {sir.vec_width} ≤ limit)")
-    lines.append(f"    (hNoOv : baseByte + limit * {sir.elem_bytes} < (1 <<< 64)) :")
-    lines.append(f"    vecAccessSafe baseByte (k * {sir.vec_width}) {sir.vec_width} {sir.elem_bytes} limit :=")
-    lines.append(f"  vecAccessSafe_of_aligned_stride baseByte k {sir.vec_width} {sir.elem_bytes} limit (by omega) (by omega) hBase hTail hNoOv")
-    lines.append("")
-    lines.append("theorem scalar_tail_safe (baseByte idx limit : Nat)")
-    lines.append(f"    (hBase : baseByte % {sir.elem_bytes} = 0)")
-    lines.append("    (hBound : idx < limit)")
-    lines.append(f"    (hNoOv : baseByte + limit * {sir.elem_bytes} < (1 <<< 64)) :")
-    lines.append(f"    vecAccessSafe baseByte idx 1 {sir.elem_bytes} limit :=")
-    lines.append(f"  scalarAccessSafe baseByte idx {sir.elem_bytes} limit (by omega) hBase hBound hNoOv")
-    lines.append("")
-
-    # Axiom audit (guarantees zero sorryAx and zero custom axioms!)
-    thms = ["precision_audit_exact", "deadlock_free", "vec_path_safe", "scalar_tail_safe"]
-    if sir.kernel_kind == "rmsnorm_swiglu":
-        thms.insert(1, "rmsnorm_sum_chunk_equiv")
-    elif sir.kernel_kind == "flce_fwd":
-        thms.insert(1, "flce_online_lse_chunk_equiv")
-        thms.insert(2, "flce_product_monoid_chunk_equiv")
-        thms.insert(3, "flce_tiled_dot_equiv")
-    if sir.smem_pipe is not None:
-        thms.extend(["smem_pipeline_safe", "smem_epoch_disjoint"])
-    if sir.swizzle is not None:
-        thms.extend(["swizzle_boundary_aligned", "swizzle_closed_and_involution", "smem_phase_bank_audit"])
-    if sir.kernel_kind == "flce_fwd" and sir.target == "cuda" and (sir.sched["p0.tile_m"] % sir.sched["p0.warps"] == 0):
-        thms.append("output_row_bijection")
+    # 8. Vectorized u64 Bounds & Alignment Safety (derived from observed vec_widths!)
+    for w in certs.vec_widths:
+        if w == 1:
+            tname = "scalar_access_safe"
+            lines.append(f"theorem {tname} (baseByte idx limit : Nat)")
+            lines.append("    (hBase : baseByte % 4 = 0) (hBound : idx < limit)")
+            lines.append("    (hNoOv : baseByte + limit * 4 < (1 <<< 64)) :")
+            lines.append("    vecAccessSafe baseByte idx 1 4 limit :=")
+            lines.append("  scalarAccessSafe baseByte idx 4 limit (by omega) hBase hBound hNoOv")
+            lines.append("")
+            thms.append(tname)
+        else:
+            tname = f"vec{w}_access_safe"
+            lines.append(f"theorem {tname} (baseByte k limit : Nat)")
+            lines.append(f"    (hBase : baseByte % {w * 4} = 0) (hTail : k * {w} + {w} ≤ limit)")
+            lines.append("    (hNoOv : baseByte + limit * 4 < (1 <<< 64)) :")
+            lines.append(f"    vecAccessSafe baseByte (k * {w}) {w} 4 limit :=")
+            lines.append(f"  vecAccessSafe_of_aligned_stride baseByte k {w} 4 limit (by omega) (by omega) hBase hTail hNoOv")
+            lines.append("")
+            thms.append(tname)
 
     for t in thms:
         lines.append(f"#print axioms {t}")
@@ -196,551 +280,576 @@ def emit_lean(sir: ScheduleIR, module_name: str) -> str:
     return "\n".join(lines)
 
 
-# ============================================================================
-# 2. CUDA / PTX Backend (Zero-Header NVRTC, u64 Indexing, Alignment+Tail Safe)
-# ============================================================================
-
-def emit_cuda(sir: ScheduleIR, kernel_name: str) -> str:
-    if sir.kernel_kind == "rmsnorm_swiglu":
-        return _emit_cuda_rmsnorm_swiglu(sir, kernel_name)
-    if sir.kernel_kind == "flce_fwd":
-        return _emit_cuda_flce_fwd(sir, kernel_name)
-    raise NotImplementedError(f"CUDA emitter not yet implemented for kind={sir.kernel_kind}")
-
-
-def _emit_cuda_rmsnorm_swiglu(sir: ScheduleIR, kernel_name: str) -> str:
-    blk = sir.sched["p0.block_size"]
-    warps = blk // 32
-    vec = sir.sched["s0.vec_width"]
-    red_smem = 1 if sir.sched["f0.reduce_mode"] == "smem_tree" else 0
-    fast_math = 1 if sir.sched["f0.math_mode"] == "fast" else 0
-    unroll = sir.sched["s0.unroll"]
-    return f"""// Auto-generated by Bean Compiler (target=CUDA, zero-header NVRTC)
-// Source: {sir.program.name}.bean | Schedule: {sir.schema.summary(sir.q_vec)}
-typedef unsigned long long u64;
-
-__device__ __forceinline__ float bean_silu(float z) {{
-  float e = {fast_math} ? __expf(-z) : expf(-z);
-  return z / (1.0f + e);
-}}
-
-extern "C" __global__ void __launch_bounds__({blk})
-{kernel_name}(
-    const float* __restrict__ X,
-    const float* __restrict__ W,
-    const float* __restrict__ U,
-    float*       __restrict__ Y,
-    int R, int D, float eps)
-{{
-  constexpr int BLK = {blk}, WARPS = {warps}, VEC = {vec};
-  constexpr int REDUCE_SMEM = {red_smem};
-  constexpr int FAST_MATH = {fast_math};
-
-  int row = (int)blockIdx.x;
-  if (row >= R) return; // CTAUniform early return!
-
-  u64 row_off = (u64)row * (u64)D; // u64 prevents 32-bit overflow!
-  const float* xr = X + row_off;
-  const float* ur = U + row_off;
-  float*       yr = Y + row_off;
-
-  int tid = (int)threadIdx.x;
-  float sum_sq = 0.0f;
-
-  // Tightened alignment + tail safety: checks BOTH pointer alignment AND stride divisibility!
-  bool ptr_al4 = (((u64)xr | (u64)W | (u64)ur | (u64)yr) & 15ULL) == 0ULL;
-  bool ptr_al2 = (((u64)xr | (u64)W | (u64)ur | (u64)yr) & 7ULL) == 0ULL;
-  bool use4 = (VEC == 4) && ptr_al4 && ((D & 3) == 0);
-  bool use2 = (!use4) && (VEC >= 2) && ptr_al2 && ((D & 1) == 0);
-
-  if (use4) {{
-    const float4* x4 = reinterpret_cast<const float4*>(xr);
-    int D4 = D >> 2;
-    #pragma unroll {unroll}
-    for (int i = tid; i < D4; i += BLK) {{
-      float4 v = x4[i];
-      sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq))));
-    }}
-  }} else if (use2) {{
-    const float2* x2 = reinterpret_cast<const float2*>(xr);
-    int D2 = D >> 1;
-    #pragma unroll {unroll}
-    for (int i = tid; i < D2; i += BLK) {{
-      float2 v = x2[i];
-      sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, sum_sq));
-    }}
-  }} else {{
-    #pragma unroll {unroll}
-    for (int i = tid; i < D; i += BLK) {{
-      float v = xr[i];
-      sum_sq = fmaf(v, v, sum_sq);
-    }}
-  }}
-
-  __shared__ float sm[BLK];
-  if (REDUCE_SMEM) {{
-    sm[tid] = sum_sq;
-    __syncthreads();
-    for (int s = BLK >> 1; s > 0; s >>= 1) {{
-      if (tid < s) sm[tid] += sm[tid + s];
-      __syncthreads();
-    }}
-  }} else {{
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-      sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, off);
-    if ((tid & 31) == 0) sm[tid >> 5] = sum_sq;
-    __syncthreads();
-    if (tid == 0) {{
-      float tot = 0.0f;
-      #pragma unroll
-      for (int w = 0; w < WARPS; ++w) tot += sm[w];
-      sm[0] = tot;
-    }}
-    __syncthreads();
-  }}
-
-  float mean_sq = sm[0] / (float)D + eps;
-  float inv_rms = FAST_MATH ? rsqrtf(mean_sq) : (1.0f / sqrtf(mean_sq));
-
-  if (use4) {{
-    const float4* x4 = reinterpret_cast<const float4*>(xr);
-    const float4* w4 = reinterpret_cast<const float4*>(W);
-    const float4* u4 = reinterpret_cast<const float4*>(ur);
-    float4*       y4 = reinterpret_cast<float4*>(yr);
-    int D4 = D >> 2;
-    #pragma unroll {unroll}
-    for (int i = tid; i < D4; i += BLK) {{
-      float4 xv = x4[i], wv = w4[i], uv = u4[i];
-      y4[i] = make_float4(
-        bean_silu(xv.x * inv_rms * wv.x) * uv.x,
-        bean_silu(xv.y * inv_rms * wv.y) * uv.y,
-        bean_silu(xv.z * inv_rms * wv.z) * uv.z,
-        bean_silu(xv.w * inv_rms * wv.w) * uv.w
-      );
-    }}
-  }} else if (use2) {{
-    const float2* x2 = reinterpret_cast<const float2*>(xr);
-    const float2* w2 = reinterpret_cast<const float2*>(W);
-    const float2* u2 = reinterpret_cast<const float2*>(ur);
-    float2*       y2 = reinterpret_cast<float2*>(yr);
-    int D2 = D >> 1;
-    #pragma unroll {unroll}
-    for (int i = tid; i < D2; i += BLK) {{
-      float2 xv = x2[i], wv = w2[i], uv = u2[i];
-      y2[i] = make_float2(
-        bean_silu(xv.x * inv_rms * wv.x) * uv.x,
-        bean_silu(xv.y * inv_rms * wv.y) * uv.y
-      );
-    }}
-  }} else {{
-    #pragma unroll {unroll}
-    for (int i = tid; i < D; i += BLK) {{
-      yr[i] = bean_silu(xr[i] * inv_rms * W[i]) * ur[i];
-    }}
-  }}
-}}
-"""
-
-
-def _emit_cuda_flce_fwd(sir: ScheduleIR, kernel_name: str) -> str:
-    warps = sir.sched["p0.warps"]
-    thr = warps * 32
-    bt = sir.sched["p0.tile_m"]
-    bv = sir.sched["f0.tile_chunk"]
-    bk = sir.sched["c0.tile_k"]
-    stages = sir.sched["f0.pipe_stages"]
-    fast_math = 1 if sir.sched["f0.math_mode"] == "fast" else 0
-    unroll = sir.sched["c0.unroll"]
-    snake = 1 if sir.sched["c0.mma_order"] == "snake" else 0
-    assert sir.swizzle is not None
-    swz_B = sir.swizzle.B
-    swz_M = sir.swizzle.M
-    swz_S = sir.swizzle.S
-    slab = sir.swizzle.slab_elems
-    rpw = (bt + warps - 1) // warps
-    vpl = (bv + 31) // 32
-    swz_mask = ((1 << swz_B) - 1) << swz_M
-
-    return f"""// Auto-generated by Bean Compiler (target=CUDA, zero-header NVRTC)
-// Source: {sir.program.name}.bean | Schedule: {sir.schema.summary(sir.q_vec)}
-// Never materializes [BT, V] logits in HBM!
-typedef unsigned long long u64;
-
-__device__ __forceinline__ int bean_swz(int idx) {{
-  return idx ^ ((idx >> {swz_S}) & {swz_mask});
-}}
-
-__device__ __forceinline__ float bean_exp(float x) {{
-  return {fast_math} ? __expf(x) : expf(x);
-}}
-
-__device__ __forceinline__ void online_lse_combine(
-    float &m1, float &l1, float m2, float l2)
-{{
-  if (l2 == 0.0f) return;
-  if (l1 == 0.0f) {{ m1 = m2; l1 = l2; return; }}
-  float mn = fmaxf(m1, m2);
-  l1 = l1 * bean_exp(m1 - mn) + l2 * bean_exp(m2 - mn);
-  m1 = mn;
-}}
-
-extern "C" __global__ void __launch_bounds__({thr})
-{kernel_name}(
-    const float* __restrict__ H,
-    const float* __restrict__ W,
-    const int*   __restrict__ target,
-    float*       __restrict__ loss,
-    float*       __restrict__ lse,
-    int BT, int V, int D)
-{{
-  constexpr int BT_T = {bt}, BV_T = {bv}, BK_T = {bk};
-  constexpr int WARPS = {warps}, THR = {thr}, RPW = {rpw}, VPL = {vpl};
-  constexpr int STAGES = {stages}, SLAB = {slab};
-  constexpr int H_SLAB = BT_T * BK_T;
-
-  int t_base = (int)blockIdx.x * BT_T;
-  if (t_base >= BT) return; // CTAUniform early return!
-
-  int tid = (int)threadIdx.x;
-  int wid = tid >> 5;
-  int lane = tid & 31;
-
-  extern __shared__ float smem[];
-  // Ring-buffered SMEM layout: STAGES * (H_SLAB + SLAB) floats
-  float* sH_base = smem;
-  float* sW_base = smem + STAGES * H_SLAB;
-
-  // Per-warp online monoid state: Product(OnlineLSE, Sum)
-  float m_run[RPW];
-  float l_run[RPW];
-  float z_tgt[RPW];
-  int   t_idx[RPW];
-  int   tgt_v[RPW];
-
-  #pragma unroll
-  for (int r = 0; r < RPW; ++r) {{
-    int lr = wid * RPW + r;
-    int gr = t_base + lr;
-    t_idx[r] = (lr < BT_T && gr < BT) ? gr : -1;
-    tgt_v[r] = (t_idx[r] >= 0) ? target[t_idx[r]] : -1;
-    m_run[r] = -1e30f;
-    l_run[r] = 0.0f; // l == 0.0f encodes OnlineLSEMonoid.empty (none)!
-    z_tgt[r] = 0.0f;
-  }}
-
-  int num_k_tiles = (D + BK_T - 1) / BK_T;
-
-  // Helper lambda: cooperatively load H[t_base..+BT_T, k0..+BK_T] and W[v0..+BV_T, k0..+BK_T] into `slot`
-  auto load_k_tile = [&](int v0, int k0, int slot) {{
-    float* sH = sH_base + slot * H_SLAB;
-    float* sW = sW_base + slot * SLAB;
-    for (int idx = tid; idx < H_SLAB; idx += THR) {{
-      int tr = idx / BK_T;
-      int kk = idx - tr * BK_T;
-      int gr = t_base + tr;
-      int gk = k0 + kk;
-      sH[idx] = (gr < BT && gk < D) ? H[(u64)gr * (u64)D + (u64)gk] : 0.0f;
-    }}
-    for (int idx = tid; idx < BV_T * BK_T; idx += THR) {{
-      int vr = idx / BK_T;
-      int kk = idx - vr * BK_T;
-      int gv = v0 + vr;
-      int gk = k0 + kk;
-      sW[bean_swz(idx)] = (gv < V && gk < D) ? W[(u64)gv * (u64)D + (u64)gk] : 0.0f;
-    }}
-  }};
-
-  // Stream over vocabulary chunks V in steps of BV_T
-  for (int v0 = 0; v0 < V; v0 += BV_T) {{
-    float acc[RPW][VPL];
-    #pragma unroll
-    for (int r = 0; r < RPW; ++r)
-      #pragma unroll
-      for (int vp = 0; vp < VPL; ++vp)
-        acc[r][vp] = 0.0f;
-
-    if (STAGES == 2 && num_k_tiles > 0) {{
-      load_k_tile(v0, 0, 0);
-      __syncthreads();
-      for (int ks = 0; ks < num_k_tiles; ++ks) {{
-        int cur = ks & 1;
-        int nxt = (ks + 1) & 1;
-        // Stage nxt is WAR-free because previous iteration ended with __syncthreads()!
-        if (ks + 1 < num_k_tiles) {{
-          load_k_tile(v0, (ks + 1) * BK_T, nxt);
-        }}
-        const float* sH = sH_base + cur * H_SLAB;
-        const float* sW = sW_base + cur * SLAB;
-        #pragma unroll {unroll}
-        for (int kk = 0; kk < BK_T; ++kk) {{
-          float w_reg[VPL];
-          #pragma unroll
-          for (int vp = 0; vp < VPL; ++vp) {{
-            int vc = lane + vp * 32;
-            w_reg[vp] = (vc < BV_T) ? sW[bean_swz(vc * BK_T + kk)] : 0.0f;
-          }}
-          #pragma unroll
-          for (int r = 0; r < RPW; ++r) {{
-            int lr = wid * RPW + r;
-            float hv = (lr < BT_T) ? sH[lr * BK_T + kk] : 0.0f;
-            #pragma unroll
-            for (int vp_i = 0; vp_i < VPL; ++vp_i) {{
-              int vp = ({snake} && (r & 1)) ? (VPL - 1 - vp_i) : vp_i;
-              acc[r][vp] = fmaf(hv, w_reg[vp], acc[r][vp]);
-            }}
-          }}
-        }}
-        __syncthreads();
-      }}
-    }} else {{
-      for (int ks = 0; ks < num_k_tiles; ++ks) {{
-        load_k_tile(v0, ks * BK_T, 0);
-        __syncthreads();
-        const float* sH = sH_base;
-        const float* sW = sW_base;
-        #pragma unroll {unroll}
-        for (int kk = 0; kk < BK_T; ++kk) {{
-          float w_reg[VPL];
-          #pragma unroll
-          for (int vp = 0; vp < VPL; ++vp) {{
-            int vc = lane + vp * 32;
-            w_reg[vp] = (vc < BV_T) ? sW[bean_swz(vc * BK_T + kk)] : 0.0f;
-          }}
-          #pragma unroll
-          for (int r = 0; r < RPW; ++r) {{
-            int lr = wid * RPW + r;
-            float hv = (lr < BT_T) ? sH[lr * BK_T + kk] : 0.0f;
-            #pragma unroll
-            for (int vp_i = 0; vp_i < VPL; ++vp_i) {{
-              int vp = ({snake} && (r & 1)) ? (VPL - 1 - vp_i) : vp_i;
-              acc[r][vp] = fmaf(hv, w_reg[vp], acc[r][vp]);
-            }}
-          }}
-        }}
-        __syncthreads();
-      }}
-    }}
-
-    // In-register warp-shuffle Product(OnlineLSE, Sum) chunk reduction (0 B SMEM!)
-    #pragma unroll
-    for (int r = 0; r < RPW; ++r) {{
-      float m_loc = -1e30f;
-      float l_loc = 0.0f;
-      float hit_loc = 0.0f;
-      #pragma unroll
-      for (int vp = 0; vp < VPL; ++vp) {{
-        int vc = lane + vp * 32;
-        int gv = v0 + vc;
-        if (vc < BV_T && gv < V) {{
-          float z = acc[r][vp];
-          online_lse_combine(m_loc, l_loc, z, 1.0f);
-          if (gv == tgt_v[r]) hit_loc += z;
-        }}
-      }}
-      #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) {{
-        float om = __shfl_xor_sync(0xFFFFFFFFu, m_loc, off);
-        float ol = __shfl_xor_sync(0xFFFFFFFFu, l_loc, off);
-        online_lse_combine(m_loc, l_loc, om, ol);
-        hit_loc += __shfl_xor_sync(0xFFFFFFFFu, hit_loc, off);
-      }}
-      online_lse_combine(m_run[r], l_run[r], m_loc, l_loc);
-      z_tgt[r] += hit_loc;
-    }}
-  }}
-
-  // Write-only epilogue: lane 0 of each warp writes its disjoint token rows!
-  if (lane == 0) {{
-    #pragma unroll
-    for (int r = 0; r < RPW; ++r) {{
-      int gr = t_idx[r];
-      if (gr >= 0) {{
-        float lse_val = m_run[r] + logf(l_run[r]);
-        lse[gr]  = lse_val;
-        loss[gr] = lse_val - z_tgt[r];
-      }}
-    }}
-  }}
-}}
-"""
+def _eval_phase_bank_free_py(sw: SwizzleSpec) -> bool:
+    mask = ((1 << sw.B) - 1) << sw.M
+    words = sw.width_bytes // 4
+    for kk in range(sw.row_stride):
+        uniq = []
+        for lane in range(sw.active_lanes):
+            vc = lane % sw.active_lanes
+            raw = vc * sw.row_stride + kk
+            swz_i = raw ^ ((raw >> sw.S) & mask)
+            byte_a = swz_i * sw.width_bytes
+            if byte_a not in uniq:
+                uniq.append(byte_a)
+        banks = []
+        for a in uniq:
+            wb = a // 4
+            for w in range(words):
+                banks.append((wb + w) % 32)
+        if len(banks) != len(set(banks)):
+            return False
+    return True
 
 
 # ============================================================================
-# 3. CPU Backend (Standalone C++17 + OpenMP + AVX2/FMA SIMD)
+# 2. Generic CUDA Emitter (Pure Walker Over Executable KernelIR!)
 # ============================================================================
 
-def emit_cpu(sir: ScheduleIR, fn_name: str) -> str:
-    if sir.kernel_kind == "rmsnorm_swiglu":
-        return _emit_cpu_rmsnorm_swiglu(sir, fn_name)
-    if sir.kernel_kind == "flce_fwd":
-        return _emit_cpu_flce_fwd(sir, fn_name)
-    raise NotImplementedError(f"CPU emitter not yet implemented for kind={sir.kernel_kind}")
+def _c_dtype(dt: str) -> str:
+    return {"f32": "float", "i32": "int", "u64": "u64", "bool": "bool"}[dt]
 
 
-def _emit_cpu_rmsnorm_swiglu(sir: ScheduleIR, fn_name: str) -> str:
-    threads = sir.sched["p0.threads"]
-    simd = sir.sched["s0.simd_width"]
-    unroll = sir.sched["f0.unroll"]
-    return f"""// Auto-generated by Bean Compiler (target=CPU, C++17 + OpenMP + AVX2/FMA)
-// Source: {sir.program.name}.bean | Schedule: {sir.schema.summary(sir.q_vec)}
-#include <cmath>
-#include <cstdint>
-#include <omp.h>
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
-
-extern "C" void {fn_name}(
-    const float* __restrict__ X,
-    const float* __restrict__ W,
-    const float* __restrict__ U,
-    float*       __restrict__ Y,
-    int R, int D, float eps)
-{{
-  constexpr int SIMD_W = {simd};
-  #pragma omp parallel for schedule(static) num_threads({threads})
-  for (int row = 0; row < R; ++row) {{
-    uint64_t off = (uint64_t)row * (uint64_t)D;
-    const float* xr = X + off;
-    const float* ur = U + off;
-    float*       yr = Y + off;
-
-    float sum_sq = 0.0f;
-    int d = 0;
-#if defined(__AVX2__)
-    if (SIMD_W == 8) {{
-      __m256 acc0 = _mm256_setzero_ps();
-      for (; d + 8 <= D; d += 8) {{
-        __m256 xv = _mm256_loadu_ps(xr + d);
-        acc0 = _mm256_fmadd_ps(xv, xv, acc0);
-      }}
-      alignas(32) float tmp[8];
-      _mm256_store_ps(tmp, acc0);
-      for (int j = 0; j < 8; ++j) sum_sq += tmp[j];
-    }}
-#endif
-    for (; d < D; ++d) {{
-      float v = xr[d];
-      sum_sq = std::fmaf(v, v, sum_sq);
-    }}
-
-    float inv_rms = 1.0f / std::sqrt(sum_sq / (float)D + eps);
-    for (int j = 0; j < D; ++j) {{
-      float z = xr[j] * inv_rms * W[j];
-      float silu = z / (1.0f + std::exp(-z));
-      yr[j] = silu * ur[j];
-    }}
-  }}
-}}
-"""
+def _fmt_float_c(v: float) -> str:
+    s = repr(float(v))
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s + "f"
 
 
-def _emit_cpu_flce_fwd(sir: ScheduleIR, fn_name: str) -> str:
-    threads = sir.sched["p0.threads"]
-    bt = sir.sched["p0.tile_m"]
-    bv = sir.sched["f0.tile_chunk"]
-    bk = sir.sched["c0.tile_k"]
-    simd = sir.sched["c0.simd_width"]
-    prefetch = sir.sched["c0.prefetch"]
-    return f"""// Auto-generated by Bean Compiler (target=CPU, C++17 + OpenMP + AVX2/FMA)
-// Source: {sir.program.name}.bean | Schedule: {sir.schema.summary(sir.q_vec)}
-// Never materializes [BT, V] logits in RAM!
-#include <cmath>
-#include <cstdint>
-#include <algorithm>
-#include <omp.h>
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
+def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: bool) -> str:
+    if isinstance(e, KLit):
+        if e.dtype == "f32":
+            return _fmt_float_c(float(e.value))
+        if e.dtype == "u64":
+            return f"{int(e.value)}ULL"
+        if e.dtype == "bool":
+            return "true" if e.value else "false"
+        return str(int(e.value))
+    if isinstance(e, KVar):
+        return e.name
+    if isinstance(e, KArrayRef):
+        return e.name + "".join(f"[{_emit_kexpr(ix, smem_offsets, is_cuda)}]" for ix in e.indices)
+    if isinstance(e, KUnOp):
+        a = _emit_kexpr(e.arg, smem_offsets, is_cuda)
+        if e.op == "-":
+            return f"(-({a}))"
+        if e.op == "f32":
+            return f"((float)({a}))"
+        if is_cuda:
+            if e.op == "exp":
+                return f"__expf({a})" if e.precision_tag != "exact" else f"expf({a})"
+            if e.op == "rsqrt":
+                return f"rsqrtf({a})" if e.precision_tag != "exact" else f"(1.0f / sqrtf({a}))"
+            if e.op == "log":
+                return f"logf({a})"
+            if e.op == "sqrt":
+                return f"sqrtf({a})"
+            if e.op == "tanh":
+                return f"tanhf({a})"
+            if e.op == "abs":
+                return f"fabsf({a})"
+        else:
+            if e.op == "exp":
+                return f"std::exp({a})"
+            if e.op == "rsqrt":
+                return f"(1.0f / std::sqrt({a}))"
+            if e.op == "log":
+                return f"std::log({a})"
+            if e.op == "sqrt":
+                return f"std::sqrt({a})"
+            if e.op == "tanh":
+                return f"std::tanh({a})"
+            if e.op == "abs":
+                return f"std::fabs({a})"
+        raise ValueError(f"Unsupported KUnOp {e.op}")
+    if isinstance(e, KBinOp):
+        l = _emit_kexpr(e.lhs, smem_offsets, is_cuda)
+        r = _emit_kexpr(e.rhs, smem_offsets, is_cuda)
+        if e.op == "max":
+            return f"fmaxf({l}, {r})" if is_cuda else f"(({l}) > ({r}) ? ({l}) : ({r}))"
+        if e.op == "min":
+            return f"fminf({l}, {r})" if is_cuda else f"(({l}) < ({r}) ? ({l}) : ({r}))"
+        return f"(({l}) {e.op} ({r}))"
+    if isinstance(e, KFma):
+        a = _emit_kexpr(e.a, smem_offsets, is_cuda)
+        b = _emit_kexpr(e.b, smem_offsets, is_cuda)
+        c = _emit_kexpr(e.c, smem_offsets, is_cuda)
+        return f"fmaf({a}, {b}, {c})" if is_cuda else f"std::fmaf({a}, {b}, {c})"
+    if isinstance(e, KSelect):
+        c = _emit_kexpr(e.cond, smem_offsets, is_cuda)
+        t = _emit_kexpr(e.true_val, smem_offsets, is_cuda)
+        f = _emit_kexpr(e.false_val, smem_offsets, is_cuda)
+        return f"(({c}) ? ({t}) : ({f}))"
+    if isinstance(e, KLoadGmem):
+        off = _emit_kexpr_u64(e.offset_u64, smem_offsets, is_cuda)
+        return f"{e.tensor}[{off}]"
+    if isinstance(e, KLoadSmem):
+        idx = _emit_kexpr(e.idx_expr, smem_offsets, is_cuda)
+        if e.swizzle is not None and e.swizzle.B > 0:
+            mask = ((1 << e.swizzle.B) - 1) << e.swizzle.M
+            idx = f"(({idx}) ^ ((({idx}) >> {e.swizzle.S}) & {mask}))"
+        base_off, stride = smem_offsets[e.buf_name]
+        if e.slot_expr is not None:
+            sl = _emit_kexpr(e.slot_expr, smem_offsets, is_cuda)
+            return f"{e.buf_name}[({sl}) * {stride} + ({idx})]"
+        return f"{e.buf_name}[{idx}]"
+    raise TypeError(f"Unknown KExpr {type(e)}")
 
-static inline void cpu_online_lse_combine(float &m1, float &l1, float m2, float l2) {{
-  if (l2 == 0.0f) return;
-  if (l1 == 0.0f) {{ m1 = m2; l1 = l2; return; }}
-  float mn = (m1 > m2) ? m1 : m2;
-  l1 = l1 * std::exp(m1 - mn) + l2 * std::exp(m2 - mn);
-  m1 = mn;
-}}
 
-static inline float cpu_dot_tile(const float* __restrict__ a, const float* __restrict__ b, int len) {{
-  float s = 0.0f;
-  int k = 0;
-#if defined(__AVX2__)
-  if ({simd} == 8) {{
-    __m256 acc = _mm256_setzero_ps();
-    for (; k + 8 <= len; k += 8) {{
-      acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc);
-    }}
-    alignas(32) float tmp[8];
-    _mm256_store_ps(tmp, acc);
-    for (int j = 0; j < 8; ++j) s += tmp[j];
-  }}
-#endif
-  for (; k < len; ++k) s = std::fmaf(a[k], b[k], s);
-  return s;
-}}
+def _emit_kexpr_u64(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: bool) -> str:
+    """Emit index arithmetic strictly promoted to `u64` to prevent 32-bit overflow."""
+    if isinstance(e, KLit):
+        return f"{int(e.value)}ULL"
+    if isinstance(e, KVar):
+        return f"(u64)({e.name})"
+    if isinstance(e, KBinOp) and e.op in ("+", "-", "*"):
+        l = _emit_kexpr_u64(e.lhs, smem_offsets, is_cuda)
+        r = _emit_kexpr_u64(e.rhs, smem_offsets, is_cuda)
+        return f"({l} {e.op} {r})"
+    return f"(u64)({_emit_kexpr(e, smem_offsets, is_cuda)})"
 
-extern "C" void {fn_name}(
-    const float* __restrict__ H,
-    const float* __restrict__ W,
-    const int*   __restrict__ target,
-    float*       __restrict__ loss,
-    float*       __restrict__ lse,
-    int BT, int V, int D)
-{{
-  constexpr int BT_T = {bt}, BV_T = {bv}, BK_T = {bk};
-  #pragma omp parallel for schedule(static) num_threads({threads})
-  for (int t0 = 0; t0 < BT; t0 += BT_T) {{
-    int t_lim = (t0 + BT_T < BT) ? (t0 + BT_T) : BT;
-    int t_cnt = t_lim - t0;
-    float m_run[BT_T], l_run[BT_T], z_tgt[BT_T];
-    for (int r = 0; r < t_cnt; ++r) {{
-      m_run[r] = -1e30f; l_run[r] = 0.0f; z_tgt[r] = 0.0f;
-    }}
 
-    // Stream over vocabulary chunks V in steps of BV_T (zero [BT, V] allocation!)
-    for (int v0 = 0; v0 < V; v0 += BV_T) {{
-      int v_lim = (v0 + BV_T < V) ? (v0 + BV_T) : V;
-      int v_cnt = v_lim - v0;
-      float z_tile[BT_T][BV_T];
-      for (int r = 0; r < t_cnt; ++r)
-        for (int c = 0; c < v_cnt; ++c)
-          z_tile[r][c] = 0.0f;
+def _emit_monoid_init_lines(st: KMonoidInit, pad: str, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: bool) -> List[str]:
+    lines: List[str] = []
+    pos = 0
+    for comp in st.monoid.components:
+        if comp == "Sum":
+            v = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
+            lines.append(f"{pad}{v} = 0.0f;")
+            pos += 1
+        elif comp == "Max":
+            v = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
+            lines.append(f"{pad}{v} = -1e30f;")
+            pos += 1
+        elif comp == "OnlineLSE":
+            vm = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
+            vl = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, is_cuda)
+            lines.append(f"{pad}{vm} = -1e30f; {vl} = 0.0f;")
+            pos += 2
+    return lines
 
-      // Cache-blocked K-reduction
-      for (int k0 = 0; k0 < D; k0 += BK_T) {{
-        int k_len = (k0 + BK_T < D) ? BK_T : (D - k0);
-        for (int r = 0; r < t_cnt; ++r) {{
-          const float* hr = H + (uint64_t)(t0 + r) * (uint64_t)D + (uint64_t)k0;
-          for (int c = 0; c < v_cnt; ++c) {{
-            const float* wc = W + (uint64_t)(v0 + c) * (uint64_t)D + (uint64_t)k0;
-            if ({prefetch} && (c + 1 < v_cnt)) {{
-              __builtin_prefetch(W + (uint64_t)(v0 + c + 1) * (uint64_t)D + (uint64_t)k0, 0, 1);
-            }}
-            z_tile[r][c] += cpu_dot_tile(hr, wc, k_len);
-          }}
-        }}
-      }}
 
-      // OnlineLSE x Sum chunk combine
-      for (int r = 0; r < t_cnt; ++r) {{
-        int tgt = target[t0 + r];
-        float m_c = -1e30f, l_c = 0.0f, hit_c = 0.0f;
-        for (int c = 0; c < v_cnt; ++c) {{
-          float z = z_tile[r][c];
-          cpu_online_lse_combine(m_c, l_c, z, 1.0f);
-          if (v0 + c == tgt) hit_c += z;
-        }}
-        cpu_online_lse_combine(m_run[r], l_run[r], m_c, l_c);
-        z_tgt[r] += hit_c;
-      }}
-    }}
+def _emit_monoid_combine_lines(st: KMonoidCombine, pad: str, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: bool) -> List[str]:
+    lines: List[str] = []
+    pos = 0
+    for comp in st.monoid.components:
+        if comp == "Sum":
+            d = _emit_kexpr(st.dst_vars[pos], smem_offsets, is_cuda)
+            s = _emit_kexpr(st.src_vars[pos], smem_offsets, is_cuda)
+            lines.append(f"{pad}{d} += {s};")
+            pos += 1
+        elif comp == "Max":
+            d = _emit_kexpr(st.dst_vars[pos], smem_offsets, is_cuda)
+            s = _emit_kexpr(st.src_vars[pos], smem_offsets, is_cuda)
+            lines.append(f"{pad}{d} = {'fmaxf' if is_cuda else 'std::fmax'}({d}, {s});")
+            pos += 1
+        elif comp == "OnlineLSE":
+            dm = _emit_kexpr(st.dst_vars[pos], smem_offsets, is_cuda)
+            dl = _emit_kexpr(st.dst_vars[pos + 1], smem_offsets, is_cuda)
+            sm = _emit_kexpr(st.src_vars[pos], smem_offsets, is_cuda)
+            sl = _emit_kexpr(st.src_vars[pos + 1], smem_offsets, is_cuda)
+            fn = "bean_lse_combine_fast" if (is_cuda and st.fast_math) else "bean_lse_combine"
+            lines.append(f"{pad}{fn}({dm}, {dl}, {sm}, {sl});")
+            pos += 2
+    return lines
 
-    for (int r = 0; r < t_cnt; ++r) {{
-      float lse_val = m_run[r] + std::log(l_run[r]);
-      lse[t0 + r]  = lse_val;
-      loss[t0 + r] = lse_val - z_tgt[r];
-    }}
-  }}
-}}
-"""
+
+def emit_cuda(km: KernelModule, kernel_name: str) -> str:
+    fp = kernel_ir_fingerprint(km)
+    lines: List[str] = [
+        f"// Auto-generated by Bean Generic KernelIR->CUDA Backend (zero-header NVRTC)",
+        f"// Program: {km.name} | KernelIR fingerprint: {fp}",
+        "typedef unsigned long long u64;",
+        "",
+        "__device__ __forceinline__ void bean_lse_combine(float &m1, float &l1, float m2, float l2) {",
+        "  if (l2 == 0.0f) return;",
+        "  if (l1 == 0.0f) { m1 = m2; l1 = l2; return; }",
+        "  float mn = fmaxf(m1, m2);",
+        "  l1 = l1 * expf(m1 - mn) + l2 * expf(m2 - mn);",
+        "  m1 = mn;",
+        "}",
+        "__device__ __forceinline__ void bean_lse_combine_fast(float &m1, float &l1, float m2, float l2) {",
+        "  if (l2 == 0.0f) return;",
+        "  if (l1 == 0.0f) { m1 = m2; l1 = l2; return; }",
+        "  float mn = fmaxf(m1, m2);",
+        "  l1 = l1 * __expf(m1 - mn) + l2 * __expf(m2 - mn);",
+        "  m1 = mn;",
+        "}",
+        "",
+    ]
+
+    # Build kernel signature strictly from km.params + km.dim_args
+    sig_args: List[str] = []
+    for p in km.params:
+        ct = _c_dtype(p.dtype)
+        if not p.shape:
+            sig_args.append(f"{ct} {p.name}")
+        elif p.is_output:
+            sig_args.append(f"{ct}* __restrict__ {p.name}")
+        else:
+            sig_args.append(f"const {ct}* __restrict__ {p.name}")
+    for d in km.dim_args:
+        sig_args.append(f"int {d}")
+
+    lines.append(f'extern "C" __global__ void __launch_bounds__({km.launch.threads_per_cta})')
+    lines.append(f"{kernel_name}(")
+    lines.append("    " + ",\n    ".join(sig_args) + ")")
+    lines.append("{")
+
+    # Pre-scan SMEM declarations to compute dynamic offsets
+    smem_offsets: Dict[str, Tuple[int, int]] = {}
+    dyn_cursor = 0
+    has_dyn_smem = False
+    for st in km.body:
+        if isinstance(st, KDeclSmem):
+            if st.dynamic:
+                has_dyn_smem = True
+                smem_offsets[st.name] = (dyn_cursor, st.elems_per_stage)
+                dyn_cursor += st.stages * st.elems_per_stage
+            else:
+                smem_offsets[st.name] = (0, st.elems_per_stage)
+    if has_dyn_smem:
+        lines.append("  extern __shared__ float __bean_dyn_smem[];")
+
+    def emit_stmts(stmts: List[KStmt], ind: int) -> None:
+        pad = " " * ind
+        for st in stmts:
+            if isinstance(st, KDeclSmem):
+                off, _ = smem_offsets[st.name]
+                if st.dynamic:
+                    lines.append(f"{pad}float* {st.name} = __bean_dyn_smem + {off};")
+                else:
+                    lines.append(f"{pad}__shared__ {_c_dtype(st.dtype)} {st.name}[{st.elems_per_stage * st.stages}];")
+            elif isinstance(st, KDeclScalar):
+                ct = _c_dtype(st.dtype)
+                if st.init is not None:
+                    lines.append(f"{pad}{ct} {st.name} = {_emit_kexpr(st.init, smem_offsets, True)};")
+                else:
+                    lines.append(f"{pad}{ct} {st.name};")
+            elif isinstance(st, KDeclArray):
+                ct = _c_dtype(st.dtype)
+                dims_s = "".join(f"[{d}]" for d in st.dims)
+                lines.append(f"{pad}{ct} {st.name}{dims_s};")
+                if st.init_val is not None:
+                    iv = _emit_kexpr(st.init_val, smem_offsets, True)
+                    if len(st.dims) == 1:
+                        lines.append(f"{pad}#pragma unroll")
+                        lines.append(f"{pad}for (int __i = 0; __i < {st.dims[0]}; ++__i) {st.name}[__i] = {iv};")
+                    elif len(st.dims) == 2:
+                        lines.append(f"{pad}#pragma unroll")
+                        lines.append(f"{pad}for (int __i = 0; __i < {st.dims[0]}; ++__i)")
+                        lines.append(f"{pad}  #pragma unroll")
+                        lines.append(f"{pad}  for (int __j = 0; __j < {st.dims[1]}; ++__j) {st.name}[__i][__j] = {iv};")
+            elif isinstance(st, KAssign):
+                lines.append(f"{pad}{_emit_kexpr(st.lhs, smem_offsets, True)} = {_emit_kexpr(st.rhs, smem_offsets, True)};")
+            elif isinstance(st, KEarlyReturn):
+                lines.append(f"{pad}if ({_emit_kexpr(st.cond, smem_offsets, True)}) return;")
+            elif isinstance(st, KIf):
+                c = _emit_kexpr(st.cond, smem_offsets, True)
+                if c == "true" and not st.else_body:
+                    lines.append(f"{pad}{{")
+                    emit_stmts(st.then_body, ind + 2)
+                    lines.append(f"{pad}}}")
+                else:
+                    lines.append(f"{pad}if ({c}) {{")
+                    emit_stmts(st.then_body, ind + 2)
+                    if st.else_body:
+                        lines.append(f"{pad}}} else {{")
+                        emit_stmts(st.else_body, ind + 2)
+                    lines.append(f"{pad}}}")
+            elif isinstance(st, KLoop):
+                if st.unroll > 1:
+                    lines.append(f"{pad}#pragma unroll {st.unroll}")
+                s_e = _emit_kexpr(st.start, smem_offsets, True)
+                e_e = _emit_kexpr(st.end, smem_offsets, True)
+                step_e = _emit_kexpr(st.step, smem_offsets, True)
+                lines.append(f"{pad}for (int {st.var} = {s_e}; {st.var} < {e_e}; {st.var} += {step_e}) {{")
+                emit_stmts(st.body, ind + 2)
+                lines.append(f"{pad}}}")
+            elif isinstance(st, KCtaBarrier):
+                lines.append(f"{pad}__syncthreads();")
+            elif isinstance(st, KStoreSmem):
+                idx = _emit_kexpr(st.idx_expr, smem_offsets, True)
+                if st.swizzle is not None and st.swizzle.B > 0:
+                    mask = ((1 << st.swizzle.B) - 1) << st.swizzle.M
+                    idx = f"(({idx}) ^ ((({idx}) >> {st.swizzle.S}) & {mask}))"
+                _, stride = smem_offsets[st.buf_name]
+                val = _emit_kexpr(st.val, smem_offsets, True)
+                if st.slot_expr is not None:
+                    sl = _emit_kexpr(st.slot_expr, smem_offsets, True)
+                    lines.append(f"{pad}{st.buf_name}[({sl}) * {stride} + ({idx})] = {val};")
+                else:
+                    lines.append(f"{pad}{st.buf_name}[{idx}] = {val};")
+            elif isinstance(st, KStoreGmem):
+                off = _emit_kexpr_u64(st.offset_u64, smem_offsets, True)
+                val = _emit_kexpr(st.val, smem_offsets, True)
+                if st.is_atomic:
+                    lines.append(f"{pad}atomicAdd(&{st.tensor}[{off}], {val});")
+                else:
+                    lines.append(f"{pad}{st.tensor}[{off}] = {val};")
+            elif isinstance(st, KVecLoadPack):
+                vt = "float4" if st.vec_width == 4 else "float2"
+                base = _emit_kexpr_u64(st.base_offset_u64, smem_offsets, True)
+                vidx = _emit_kexpr(st.vec_idx, smem_offsets, True)
+                tmp = f"__vl_{st.dst_vars[0]}"
+                lines.append(f"{pad}{vt} {tmp} = reinterpret_cast<const {vt}*>({st.tensor} + {base})[{vidx}];")
+                comps = ("x", "y", "z", "w")[:st.vec_width]
+                for dv, cc in zip(st.dst_vars, comps):
+                    lines.append(f"{pad}float {dv} = {tmp}.{cc};")
+            elif isinstance(st, KVecStorePack):
+                vt = "float4" if st.vec_width == 4 else "float2"
+                mk = "make_float4" if st.vec_width == 4 else "make_float2"
+                base = _emit_kexpr_u64(st.base_offset_u64, smem_offsets, True)
+                vidx = _emit_kexpr(st.vec_idx, smem_offsets, True)
+                vs = ", ".join(_emit_kexpr(v, smem_offsets, True) for v in st.vals)
+                lines.append(f"{pad}reinterpret_cast<{vt}*>({st.tensor} + {base})[{vidx}] = {mk}({vs});")
+            elif isinstance(st, KMonoidInit):
+                lines.extend(_emit_monoid_init_lines(st, pad, smem_offsets, True))
+            elif isinstance(st, KMonoidCombine):
+                lines.extend(_emit_monoid_combine_lines(st, pad, smem_offsets, True))
+            elif isinstance(st, KWarpReduce):
+                lines.append(f"{pad}#pragma unroll")
+                lines.append(f"{pad}for (int __off = 16; __off > 0; __off >>= 1) {{")
+                pos = 0
+                for comp in st.monoid.components:
+                    if comp == "Sum":
+                        v = _emit_kexpr(st.state_vars[pos], smem_offsets, True)
+                        lines.append(f"{pad}  {v} += __shfl_xor_sync({hex(st.active_mask)}u, {v}, __off);")
+                        pos += 1
+                    elif comp == "Max":
+                        v = _emit_kexpr(st.state_vars[pos], smem_offsets, True)
+                        lines.append(f"{pad}  {v} = fmaxf({v}, __shfl_xor_sync({hex(st.active_mask)}u, {v}, __off));")
+                        pos += 1
+                    elif comp == "OnlineLSE":
+                        vm = _emit_kexpr(st.state_vars[pos], smem_offsets, True)
+                        vl = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, True)
+                        fn = "bean_lse_combine_fast" if st.fast_math else "bean_lse_combine"
+                        lines.append(f"{pad}  float __om = __shfl_xor_sync({hex(st.active_mask)}u, {vm}, __off);")
+                        lines.append(f"{pad}  float __ol = __shfl_xor_sync({hex(st.active_mask)}u, {vl}, __off);")
+                        lines.append(f"{pad}  {fn}({vm}, {vl}, __om, __ol);")
+                        pos += 2
+                lines.append(f"{pad}}}")
+            elif isinstance(st, KBlockReduce):
+                blk = st.blk_size
+                warps = blk // 32
+                sm = st.smem_buf
+                if st.reduce_mode == "warp_shfl":
+                    # Step 1: warp butterfly
+                    emit_stmts([KWarpReduce(st.monoid, st.state_vars, 0xFFFFFFFF, st.fast_math)], ind)
+                    # Step 2: warp leaders write to SMEM
+                    lines.append(f"{pad}if ((tid & 31) == 0) {{")
+                    for s_i, sv in enumerate(st.state_vars):
+                        lines.append(f"{pad}  {sm}[{s_i * blk} + (tid >> 5)] = {_emit_kexpr(sv, smem_offsets, True)};")
+                    lines.append(f"{pad}}}")
+                    lines.append(f"{pad}__syncthreads();")
+                    # Step 3: thread 0 reduces across warps
+                    lines.append(f"{pad}if (tid == 0) {{")
+                    pos = 0
+                    for comp in st.monoid.components:
+                        if comp == "Sum":
+                            lines.append(f"{pad}  float __t{pos} = 0.0f;")
+                            lines.append(f"{pad}  for (int __w = 0; __w < {warps}; ++__w) __t{pos} += {sm}[{pos * blk} + __w];")
+                            lines.append(f"{pad}  {sm}[{pos * blk}] = __t{pos};")
+                            pos += 1
+                        elif comp == "Max":
+                            lines.append(f"{pad}  float __t{pos} = -1e30f;")
+                            lines.append(f"{pad}  for (int __w = 0; __w < {warps}; ++__w) __t{pos} = fmaxf(__t{pos}, {sm}[{pos * blk} + __w]);")
+                            lines.append(f"{pad}  {sm}[{pos * blk}] = __t{pos};")
+                            pos += 1
+                        elif comp == "OnlineLSE":
+                            fn = "bean_lse_combine_fast" if st.fast_math else "bean_lse_combine"
+                            lines.append(f"{pad}  float __tm{pos} = -1e30f, __tl{pos} = 0.0f;")
+                            lines.append(f"{pad}  for (int __w = 0; __w < {warps}; ++__w) {fn}(__tm{pos}, __tl{pos}, {sm}[{pos * blk} + __w], {sm}[{(pos + 1) * blk} + __w]);")
+                            lines.append(f"{pad}  {sm}[{pos * blk}] = __tm{pos}; {sm}[{(pos + 1) * blk}] = __tl{pos};")
+                            pos += 2
+                    lines.append(f"{pad}}}")
+                    lines.append(f"{pad}__syncthreads();")
+                    # Step 4: broadcast to all threads
+                    for s_i, sv in enumerate(st.state_vars):
+                        lines.append(f"{pad}{_emit_kexpr(sv, smem_offsets, True)} = {sm}[{s_i * blk}];")
+                else:
+                    # SMEM binary tree reduction
+                    for s_i, sv in enumerate(st.state_vars):
+                        lines.append(f"{pad}{sm}[{s_i * blk} + tid] = {_emit_kexpr(sv, smem_offsets, True)};")
+                    lines.append(f"{pad}__syncthreads();")
+                    lines.append(f"{pad}for (int __s = {blk >> 1}; __s > 0; __s >>= 1) {{")
+                    lines.append(f"{pad}  if (tid < __s) {{")
+                    pos = 0
+                    for comp in st.monoid.components:
+                        if comp == "Sum":
+                            lines.append(f"{pad}    {sm}[{pos * blk} + tid] += {sm}[{pos * blk} + tid + __s];")
+                            pos += 1
+                        elif comp == "Max":
+                            lines.append(f"{pad}    {sm}[{pos * blk} + tid] = fmaxf({sm}[{pos * blk} + tid], {sm}[{pos * blk} + tid + __s]);")
+                            pos += 1
+                        elif comp == "OnlineLSE":
+                            fn = "bean_lse_combine_fast" if st.fast_math else "bean_lse_combine"
+                            lines.append(f"{pad}    {fn}({sm}[{pos * blk} + tid], {sm}[{(pos + 1) * blk} + tid], {sm}[{pos * blk} + tid + __s], {sm}[{(pos + 1) * blk} + tid + __s]);")
+                            pos += 2
+                    lines.append(f"{pad}  }}")
+                    lines.append(f"{pad}  __syncthreads();")
+                    lines.append(f"{pad}}}")
+                    for s_i, sv in enumerate(st.state_vars):
+                        lines.append(f"{pad}{_emit_kexpr(sv, smem_offsets, True)} = {sm}[{s_i * blk}];")
+            else:
+                raise TypeError(f"Unsupported CUDA KStmt {type(st)}")
+
+    emit_stmts(km.body, 2)
+    lines.append("}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ============================================================================
+# 3. Generic CPU Emitter (Pure Walker Over Executable KernelIR + Generic ABI!)
+# ============================================================================
+
+def emit_cpu(km: KernelModule, fn_name: str) -> str:
+    fp = kernel_ir_fingerprint(km)
+    lines: List[str] = [
+        f"// Auto-generated by Bean Generic KernelIR->CPU Backend (C++17 + OpenMP + AVX2/FMA)",
+        f"// Program: {km.name} | KernelIR fingerprint: {fp}",
+        "#include <cmath>",
+        "#include <cstdint>",
+        "#include <omp.h>",
+        "#if defined(__AVX2__)",
+        "#include <immintrin.h>",
+        "#endif",
+        "using u64 = uint64_t;",
+        "",
+        "static inline void bean_lse_combine(float &m1, float &l1, float m2, float l2) {",
+        "  if (l2 == 0.0f) return;",
+        "  if (l1 == 0.0f) { m1 = m2; l1 = l2; return; }",
+        "  float mn = (m1 > m2) ? m1 : m2;",
+        "  l1 = l1 * std::exp(m1 - mn) + l2 * std::exp(m2 - mn);",
+        "  m1 = mn;",
+        "}",
+        "",
+        "static inline float bean_dot_simd(const float* __restrict__ a, const float* __restrict__ b, int len, int simd_w) {",
+        "  float s = 0.0f;",
+        "  int k = 0;",
+        "#if defined(__AVX2__)",
+        "  if (simd_w == 8) {",
+        "    __m256 acc = _mm256_setzero_ps();",
+        "    for (; k + 8 <= len; k += 8) {",
+        "      acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc);",
+        "    }",
+        "    alignas(32) float tmp[8];",
+        "    _mm256_store_ps(tmp, acc);",
+        "    for (int j = 0; j < 8; ++j) s += tmp[j];",
+        "  }",
+        "#endif",
+        "  for (; k < len; ++k) s = std::fmaf(a[k], b[k], s);",
+        "  return s;",
+        "}",
+        "",
+    ]
+
+    sig_args: List[str] = []
+    for p in km.params:
+        ct = _c_dtype(p.dtype)
+        if not p.shape:
+            sig_args.append(f"{ct} {p.name}")
+        elif p.is_output:
+            sig_args.append(f"{ct}* __restrict__ {p.name}")
+        else:
+            sig_args.append(f"const {ct}* __restrict__ {p.name}")
+    for d in km.dim_args:
+        sig_args.append(f"int {d}")
+
+    lines.append(f'extern "C" void {fn_name}(')
+    lines.append("    " + ",\n    ".join(sig_args) + ")")
+    lines.append("{")
+
+    smem_offsets: Dict[str, Tuple[int, int]] = {}
+
+    def emit_stmts(stmts: List[KStmt], ind: int) -> None:
+        pad = " " * ind
+        for st in stmts:
+            if isinstance(st, KDeclScalar):
+                ct = _c_dtype(st.dtype)
+                if st.init is not None:
+                    lines.append(f"{pad}{ct} {st.name} = {_emit_kexpr(st.init, smem_offsets, False)};")
+                else:
+                    lines.append(f"{pad}{ct} {st.name};")
+            elif isinstance(st, KDeclArray):
+                ct = _c_dtype(st.dtype)
+                dims_s = "".join(f"[{d}]" for d in st.dims)
+                lines.append(f"{pad}{ct} {st.name}{dims_s};")
+                if st.init_val is not None:
+                    iv = _emit_kexpr(st.init_val, smem_offsets, False)
+                    if len(st.dims) == 1:
+                        lines.append(f"{pad}for (int __i = 0; __i < {st.dims[0]}; ++__i) {st.name}[__i] = {iv};")
+                    elif len(st.dims) == 2:
+                        lines.append(f"{pad}for (int __i = 0; __i < {st.dims[0]}; ++__i)")
+                        lines.append(f"{pad}  for (int __j = 0; __j < {st.dims[1]}; ++__j) {st.name}[__i][__j] = {iv};")
+            elif isinstance(st, KAssign):
+                lines.append(f"{pad}{_emit_kexpr(st.lhs, smem_offsets, False)} = {_emit_kexpr(st.rhs, smem_offsets, False)};")
+            elif isinstance(st, KEarlyReturn):
+                lines.append(f"{pad}if ({_emit_kexpr(st.cond, smem_offsets, False)}) return;")
+            elif isinstance(st, KIf):
+                c = _emit_kexpr(st.cond, smem_offsets, False)
+                lines.append(f"{pad}if ({c}) {{")
+                emit_stmts(st.then_body, ind + 2)
+                if st.else_body:
+                    lines.append(f"{pad}}} else {{")
+                    emit_stmts(st.else_body, ind + 2)
+                lines.append(f"{pad}}}")
+            elif isinstance(st, KLoop):
+                if st.is_omp:
+                    lines.append(f"{pad}#pragma omp parallel for schedule(static) num_threads({st.omp_threads})")
+                s_e = _emit_kexpr(st.start, smem_offsets, False)
+                e_e = _emit_kexpr(st.end, smem_offsets, False)
+                step_e = _emit_kexpr(st.step, smem_offsets, False)
+                lines.append(f"{pad}for (int {st.var} = {s_e}; {st.var} < {e_e}; {st.var} += {step_e}) {{")
+                emit_stmts(st.body, ind + 2)
+                lines.append(f"{pad}}}")
+            elif isinstance(st, KStoreGmem):
+                off = _emit_kexpr_u64(st.offset_u64, smem_offsets, False)
+                val = _emit_kexpr(st.val, smem_offsets, False)
+                if st.is_atomic:
+                    lines.append(f"{pad}#pragma omp atomic")
+                    lines.append(f"{pad}{st.tensor}[{off}] += {val};")
+                else:
+                    lines.append(f"{pad}{st.tensor}[{off}] = {val};")
+            elif isinstance(st, KMonoidInit):
+                lines.extend(_emit_monoid_init_lines(st, pad, smem_offsets, False))
+            elif isinstance(st, KMonoidCombine):
+                lines.extend(_emit_monoid_combine_lines(st, pad, smem_offsets, False))
+            elif isinstance(st, KAvx2DotAccum):
+                acc = _emit_kexpr(st.acc_var, smem_offsets, False)
+                loff = _emit_kexpr_u64(st.lhs_offset_u64, smem_offsets, False)
+                roff = _emit_kexpr_u64(st.rhs_offset_u64, smem_offsets, False)
+                klen = _emit_kexpr(st.k_len, smem_offsets, False)
+                if st.prefetch_rhs_next is not None:
+                    poff = _emit_kexpr_u64(st.prefetch_rhs_next, smem_offsets, False)
+                    lines.append(f"{pad}__builtin_prefetch({st.rhs_tensor} + {poff}, 0, 1);")
+                lines.append(f"{pad}{acc} += bean_dot_simd({st.lhs_tensor} + {loff}, {st.rhs_tensor} + {roff}, {klen}, {st.simd_width});")
+            else:
+                raise TypeError(f"Unsupported CPU KStmt {type(st)}")
+
+    emit_stmts(km.body, 2)
+    lines.append("}")
+    lines.append("")
+
+    # Emit generic void** dispatch trampoline so ONE generic CPU runner invokes ANY .bean signature!
+    lines.append(f'extern "C" void {fn_name}_dispatch(void** args) {{')
+    call_args: List[str] = []
+    arg_i = 0
+    for p in km.params:
+        ct = _c_dtype(p.dtype)
+        if not p.shape:
+            call_args.append(f"*reinterpret_cast<const {ct}*>(args[{arg_i}])")
+        elif p.is_output:
+            call_args.append(f"reinterpret_cast<{ct}*>(args[{arg_i}])")
+        else:
+            call_args.append(f"reinterpret_cast<const {ct}*>(args[{arg_i}])")
+        arg_i += 1
+    for _ in km.dim_args:
+        call_args.append(f"*reinterpret_cast<const int*>(args[{arg_i}])")
+        arg_i += 1
+    lines.append(f"  {fn_name}(" + ", ".join(call_args) + ");")
+    lines.append("}")
+    lines.append("")
+    return "\n".join(lines)

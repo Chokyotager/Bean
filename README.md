@@ -1,10 +1,10 @@
 # Bean
 
-Bean is a small kernel language (`.bean`) — with a compact genomic shorthand (`.gbean`) — that compiles one pure mathematical specification simultaneously to **Lean 4**, **CUDA**, and **CPU (OpenMP + SIMD)**.
+Bean is a semantics-driven kernel language (`.bean` / `.gbean`) that lowers a typed mathematical AST into executable `KernelIR`, from which **Lean 4**, **CUDA**, and **CPU (OpenMP + SIMD)** outputs are independently derived.
 
 ## Example
 
-[`examples/flce_fwd.gbean`](examples/flce_fwd.gbean) — compact genomic form of Fused Linear Cross-Entropy (with optional `@cuda` / `@cpu` schedule byte vectors):
+[`examples/flce_fwd.gbean`](examples/flce_fwd.gbean) — compact genomic form of Fused Linear Cross-Entropy:
 
 ```text
 flce_fwd(H:f32[BT,D],W:f32[V,D],target:i32[BT])->(loss:f32[BT],lse:f32[BT])
@@ -35,22 +35,27 @@ bean flce_fwd(
 }
 ```
 
-Also included: [`examples/rmsnorm_swiglu.gbean`](examples/rmsnorm_swiglu.gbean) and [`examples/rmsnorm_swiglu.bean`](examples/rmsnorm_swiglu.bean).
+Included examples:
+- `examples/flce_fwd.{bean,gbean}` — Fused Linear Cross-Entropy forward
+- `examples/rmsnorm_swiglu.{bean,gbean}` — Fused RMSNorm + SwiGLU
+- `examples/layernorm_gelu.bean` — Fused LayerNorm + tanh-GELU
+- `examples/online_softmax.bean` — Temperature-scaled online Softmax
+- `examples/fused_swiglu_linear.bean` — Dual-contraction SwiGLU linear projection
 
 ## Usage
 
 Requires Lean 4 (`lake`), Python 3 (stdlib only), `g++`, and CUDA (`nvcc` + NVRTC) for GPU targets.
 
 ```bash
-# Build the Lean 4 core, expand & compile examples to Lean + CUDA + CPU, and verify:
+# Build Lean 4 core, generic CUDA/CPU runtimes, compile all 5 examples, and run all 8 test suites:
 make all
 
-# Translate a compact .gbean genome to readable .bean:
+# Expand a compact .gbean genome into readable .bean:
 python3 src/beanc.py expand examples/flce_fwd.gbean
 
-# Compile a .bean or .gbean file directly to Lean 4, CUDA, and CPU:
-python3 src/beanc.py compile examples/flce_fwd.gbean --targets lean,cuda,cpu --check-lean
+# Compile any .bean or .gbean file to Lean 4 (checked), CUDA, and CPU:
+python3 src/beanc.py compile examples/layernorm_gelu.bean --targets lean,cuda,cpu --check-lean
 
-# Inspect the compiler-derived per-node schedule parameters:
-python3 src/beanc.py schema examples/flce_fwd.bean --target cuda
+# Inspect the auto-pruned per-node schedule schema:
+python3 src/beanc.py schema examples/fused_swiglu_linear.bean --target cuda
 ```

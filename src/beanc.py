@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""beanc — Minimal simultaneous Lean 4 + CUDA + CPU compiler CLI for `.bean` and `.gbean`."""
+"""beanc — Semantics-driven simultaneous Lean 4 + CUDA + CPU compiler CLI for `.bean`/`.gbean`."""
 
 from __future__ import annotations
 import argparse
@@ -12,7 +12,10 @@ from typing import Dict, List, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bean_ast import BeanProgram, parse_bean_file
 from bean_gbean import format_bean, parse_gbean_file
-from bean_sched import derive_schedule_schema, lower_to_schedule_ir
+from bean_typecheck import typecheck_program
+from bean_sched import derive_schedule_schema
+from bean_lower import lower_typed_program
+from bean_analyze import kernel_ir_fingerprint
 from bean_emit import emit_cpu, emit_cuda, emit_lean
 
 
@@ -25,6 +28,7 @@ def _load_program(path: str) -> Tuple[BeanProgram, Dict[str, List[int]]]:
 
 def cmd_expand(args: argparse.Namespace) -> int:
     gf = parse_gbean_file(args.gbean_file)
+    typecheck_program(gf.program)
     text = format_bean(gf.program)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
@@ -36,15 +40,19 @@ def cmd_expand(args: argparse.Namespace) -> int:
 
 def cmd_schema(args: argparse.Namespace) -> int:
     prog, _ = _load_program(args.bean_file)
-    schema = derive_schedule_schema(prog, target=args.target)
-    print(f"Program: {prog.name} (target={schema.target}, dim={schema.dim})")
+    tp = typecheck_program(prog)
+    schema = derive_schedule_schema(tp, target=args.target, prune_inactive=True)
+    print(f"Program: {prog.name} (target={schema.target}, active_dim={schema.dim}, pruned={len(schema.pruned_knobs)})")
     for i, k in enumerate(schema.knobs):
         print(f"  q[{i:2d}]  {k.key:<22s}  domain={k.values}  default={k.values[k.default_idx]}")
+    if schema.pruned_knobs:
+        print(f"  Auto-pruned inactive knobs: {schema.pruned_knobs}")
     return 0
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
     prog, g_scheds = _load_program(args.bean_file)
+    tp = typecheck_program(prog)
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -65,50 +73,67 @@ def cmd_compile(args: argparse.Namespace) -> int:
     if not exec_targets:
         exec_targets = ["cuda"]
 
-    manifest = {"program": prog.name, "outputs": {}}
+    manifest: Dict = {
+        "program": prog.name,
+        "inputs": [{"name": p.name, "dtype": p.dtype, "shape": p.shape} for p in prog.inputs],
+        "outputs": [{"name": p.name, "dtype": p.dtype, "shape": p.shape} for p in prog.outputs],
+        "dims": tp.dims,
+        "targets": {},
+    }
+    contract_kdims = {cid: ci.k_dim for cid, ci in tp.contracts.items()}
 
     for et in exec_targets:
-        schema = derive_schedule_schema(prog, target=et)
-        q = list(g_scheds[et]) if et in g_scheds else schema.default_vector()
+        schema = derive_schedule_schema(tp, target=et, prune_inactive=True)
+        # Use .gbean schedule vector only if its length matches active schema dim
+        if et in g_scheds and len(g_scheds[et]) == schema.dim:
+            q = list(g_scheds[et])
+        else:
+            q = schema.default_vector()
         if overrides:
             cur = schema.unpack(q)
             for k, v in overrides.items():
                 if k in cur:
                     cur[k] = v
             q = schema.pack(cur)
-        sir = lower_to_schedule_ir(prog, schema, q)
+        q = schema.canonicalize(q)
+        sched = schema.unpack(q)
+        km = lower_typed_program(tp, et, sched, q)
+        fp = kernel_ir_fingerprint(km)
 
         if et == "cuda":
             cu_path = out_dir / f"{prog.name}_cuda.cu"
-            cu_src = emit_cuda(sir, f"bean_{prog.name}_cuda")
-            cu_path.write_text(cu_src, encoding="utf-8")
-            manifest["outputs"]["cuda"] = {
+            cu_path.write_text(emit_cuda(km, f"bean_{prog.name}_cuda"), encoding="utf-8")
+            manifest["targets"]["cuda"] = {
                 "path": str(cu_path),
                 "kernel": f"bean_{prog.name}_cuda",
                 "q": q,
-                "sched": sir.sched,
-                "smem_bytes": sir.smem_bytes,
+                "sched": sched,
+                "fingerprint": fp,
+                "grid_expr": list(km.launch.grid_expr),
+                "block_dims": list(km.launch.block_dims),
+                "smem_bytes": km.launch.dynamic_smem_bytes,
+                "uses_atomic": km.launch.uses_atomic,
             }
-            print(f"[beanc] wrote CUDA kernel: {cu_path}  ({schema.summary(q)})")
+            print(f"[beanc] wrote CUDA kernel: {cu_path}  (fp={fp}, {schema.summary(q)})")
 
         if et == "cpu":
             cpp_path = out_dir / f"{prog.name}_cpu.cpp"
-            cpp_src = emit_cpu(sir, f"bean_{prog.name}_cpu")
-            cpp_path.write_text(cpp_src, encoding="utf-8")
-            manifest["outputs"]["cpu"] = {
+            cpp_path.write_text(emit_cpu(km, f"bean_{prog.name}_cpu"), encoding="utf-8")
+            manifest["targets"]["cpu"] = {
                 "path": str(cpp_path),
                 "symbol": f"bean_{prog.name}_cpu",
                 "q": q,
-                "sched": sir.sched,
+                "sched": sched,
+                "fingerprint": fp,
+                "uses_atomic": km.launch.uses_atomic,
             }
-            print(f"[beanc] wrote CPU kernel:  {cpp_path}  ({schema.summary(q)})")
+            print(f"[beanc] wrote CPU kernel:  {cpp_path}  (fp={fp}, {schema.summary(q)})")
 
         if "lean" in targets:
             mod_name = f"BeanCert_{prog.name}_{et}"
             lean_path = out_dir / f"{mod_name}.lean"
-            lean_src = emit_lean(sir, mod_name)
-            lean_path.write_text(lean_src, encoding="utf-8")
-            manifest["outputs"][f"lean_{et}"] = {"path": str(lean_path), "module": mod_name}
+            lean_path.write_text(emit_lean(km, mod_name, contract_kdims), encoding="utf-8")
+            manifest["targets"][f"lean_{et}"] = {"path": str(lean_path), "module": mod_name, "fingerprint": fp}
             print(f"[beanc] wrote Lean cert:   {lean_path}")
 
             if args.check_lean:
@@ -131,25 +156,25 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="beanc", description="Bean Simultaneous Lean4+CUDA+CPU Compiler")
+    ap = argparse.ArgumentParser(prog="beanc", description="Bean Semantics-Driven Lean4+CUDA+CPU Compiler")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sp_ex = sub.add_parser("expand", help="Translate a compact .gbean genome into readable .bean")
+    sp_ex = sub.add_parser("expand", help="Translate compact .gbean genome to readable .bean")
     sp_ex.add_argument("gbean_file")
-    sp_ex.add_argument("-o", "--out", default="", help="Optional output .bean path (default: stdout)")
+    sp_ex.add_argument("-o", "--out", default="")
     sp_ex.set_defaults(func=cmd_expand)
 
-    sp_sc = sub.add_parser("schema", help="Inspect dynamically derived ScheduleSchema")
+    sp_sc = sub.add_parser("schema", help="Inspect active ScheduleSchema (auto-pruned)")
     sp_sc.add_argument("bean_file")
     sp_sc.add_argument("--target", choices=["cuda", "cpu"], default="cuda")
     sp_sc.set_defaults(func=cmd_schema)
 
-    sp_co = sub.add_parser("compile", help="Compile .bean or .gbean simultaneously to Lean 4, CUDA, and/or CPU")
+    sp_co = sub.add_parser("compile", help="Compile .bean/.gbean simultaneously to Lean 4, CUDA, and/or CPU")
     sp_co.add_argument("bean_file")
     sp_co.add_argument("--targets", default="lean,cuda,cpu")
-    sp_co.add_argument("--sched", default="", help="Optional schedule overrides, e.g. p0.block_size=128,f0.math_mode=fast")
+    sp_co.add_argument("--sched", default="")
     sp_co.add_argument("--out-dir", default="out")
-    sp_co.add_argument("--check-lean", action="store_true", help="Run unmodified Lean 4 on generated certificates")
+    sp_co.add_argument("--check-lean", action="store_true")
     sp_co.set_defaults(func=cmd_compile)
 
     args = ap.parse_args()

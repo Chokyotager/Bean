@@ -1,34 +1,32 @@
-"""Node-addressed ScheduleSchema (dynamic q[D] projection) and target-neutral ScheduleIR.
+"""Node-addressed ScheduleSchema with automatic inactive-knob elimination & canonicalization.
 
-Key design guarantees:
-  1. Bean NEVER freezes a global genome struct. Every AST node (par, tile_fold, contract, store)
-     contributes its own typed schedule coordinates to a compiler-derived `ScheduleSchema`.
-  2. Flat integer vectors `q[D]` exist only as an optional `ScheduleSchema.pack/unpack`
-     projection for external autotuners or search tools.
-  3. Every lowering step is tagged either `Exact` or `PrecisionRefining(reason)`, closing the
-     finite-precision loophole by making every non-exact site explicit in both IR and Lean certs.
+Key properties:
+  1. Zero operator-name checks: candidate knobs are derived purely from TypedProgram AST nodes.
+  2. Automatic dead-knob elimination: every candidate knob is tested by lowering to executable
+     KernelIR; any coordinate that has zero effect on the lowered KernelIR is automatically pruned!
+  3. Genome canonicalization (`canonicalize(q)`): collapses equivalent schedules (e.g. clamped
+     swz_B > log2(tile_k), snake order when vpl == 1) to a unique canonical `q` vector.
 """
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 from bean_ast import (
-    BeanProgram, ContractExpr, Expr, LetStmt, ParStmt, Stmt, StoreStmt,
-    TileFoldExpr, TupleExpr, BinOp, UnaryOp, MaskExpr,
+    BeanCompileError, ContractExpr, LetStmt, ParStmt, Stmt, StoreStmt,
+    TileFoldExpr,
 )
+from bean_typecheck import TypedProgram
+from bean_lower import find_contracts_in_expr, find_contracts_in_stmt, lower_typed_program
+from bean_analyze import kernel_ir_fingerprint
 
-
-# ============================================================================
-# Dynamic Node-Addressed ScheduleSchema (Not a Fixed Language Struct!)
-# ============================================================================
 
 @dataclass
 class KnobSpec:
-    node_id: str                # e.g. 'p0', 'f0', 'c0', 'c1', 's0'
-    field: str                  # e.g. 'warps', 'tile_chunk', 'tile_k', 'swz_B', 'precision'
-    values: List[Any]           # ordered manifold values!
+    node_id: str
+    field: str
+    values: List[Any]
     default_idx: int = 0
-    scope: str = "shared"       # 'cuda', 'cpu', or 'shared'
+    scope: str = "shared"
 
     @property
     def key(self) -> str:
@@ -40,21 +38,11 @@ class KnobSpec:
 
 
 @dataclass
-class CoupledMove:
-    """Reversible coupled step between two related schedule coordinates."""
-    coord_a: int
-    coord_b: int
-    delta_a: int
-    delta_b: int
-    reason: str
-
-
-@dataclass
 class ScheduleSchema:
     program_name: str
-    target: str                 # 'cuda' or 'cpu'
+    target: str
     knobs: List[KnobSpec]
-    coupled_moves: List[CoupledMove] = field(default_factory=list)
+    pruned_knobs: List[str] = field(default_factory=list)
 
     @property
     def dim(self) -> int:
@@ -66,10 +54,7 @@ class ScheduleSchema:
     def unpack(self, q: List[int]) -> Dict[str, Any]:
         if len(q) != len(self.knobs):
             raise ValueError(f"Schedule vector length {len(q)} != schema dim {len(self.knobs)}")
-        out: Dict[str, Any] = {}
-        for idx, k in zip(q, self.knobs):
-            out[k.key] = k.values[idx % k.limit]
-        return out
+        return {k.key: k.values[idx % k.limit] for idx, k in zip(q, self.knobs)}
 
     def pack(self, sched: Dict[str, Any]) -> List[int]:
         q: List[int] = []
@@ -83,301 +68,162 @@ class ScheduleSchema:
                 q.append(k.default_idx)
         return q
 
+    def canonicalize(self, q: List[int]) -> List[int]:
+        """Map any schedule vector `q` to a unique canonical representative of its equivalence class."""
+        s = self.unpack(q)
+        key_idx = {k.key: i for i, k in enumerate(self.knobs)}
+        out = list(q)
+
+        # Rule 1: If `c*.swz_B` exceeds log2(`c*.tile_k`), clamp to effective max bit width
+        for k in self.knobs:
+            if k.field == "swz_B":
+                tk_key = f"{k.node_id}.tile_k"
+                if tk_key in s:
+                    log2_bk = int(s[tk_key]).bit_length() - 1
+                    eff_b = min(int(s[k.key]), log2_bk)
+                    # Snap to largest value <= eff_b in domain
+                    valid = [v for v in k.values if v <= eff_b]
+                    if valid:
+                        out[key_idx[k.key]] = k.values.index(max(valid))
+
+        # Rule 2: If `c*.mma_order` only takes effect when `vpl = ceil(tile_chunk / 32) > 1`,
+        # canonicalize to 'row' (idx 0) whenever `tile_chunk <= 32`!
+        chunk_vals = [int(v) for k_name, v in s.items() if k_name.endswith(".tile_chunk")]
+        max_chunk = max(chunk_vals) if chunk_vals else 32
+        if max_chunk <= 32:
+            for k in self.knobs:
+                if k.field == "mma_order":
+                    out[key_idx[k.key]] = 0
+
+        return out
+
     def summary(self, q: List[int]) -> str:
         s = self.unpack(q)
         return " ".join(f"{k}={v}" for k, v in s.items())
 
 
-def _walk_expr(e: Expr, folds: List[TileFoldExpr], contracts: List[ContractExpr]) -> None:
-    if isinstance(e, TileFoldExpr):
-        folds.append(e)
-        for st in e.body_stmts:
-            _walk_stmt(st, [], folds, contracts, [])
-        _walk_expr(e.result, folds, contracts)
-    elif isinstance(e, ContractExpr):
-        contracts.append(e)
-        _walk_expr(e.lhs, folds, contracts)
-        _walk_expr(e.rhs, folds, contracts)
-    elif isinstance(e, BinOp):
-        _walk_expr(e.lhs, folds, contracts)
-        _walk_expr(e.rhs, folds, contracts)
-    elif isinstance(e, UnaryOp):
-        _walk_expr(e.arg, folds, contracts)
-    elif isinstance(e, MaskExpr):
-        _walk_expr(e.cond, folds, contracts)
-        _walk_expr(e.true_val, folds, contracts)
-        _walk_expr(e.false_val, folds, contracts)
-    elif isinstance(e, TupleExpr):
-        for el in e.elems:
-            _walk_expr(el, folds, contracts)
+def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
+    """Generate candidate per-node knobs strictly from TypedProgram AST structure."""
+    prog = tp.program
+    if len(prog.body) != 1 or not isinstance(prog.body[0], ParStmt):
+        raise BeanCompileError("Top-level Bean body must be a single `par` region")
 
-
-def _walk_stmt(
-    st: Stmt,
-    pars: List[ParStmt],
-    folds: List[TileFoldExpr],
-    contracts: List[ContractExpr],
-    stores: List[StoreStmt],
-) -> None:
-    if isinstance(st, ParStmt):
-        pars.append(st)
-        for sub in st.body:
-            _walk_stmt(sub, pars, folds, contracts, stores)
-    elif isinstance(st, LetStmt):
-        _walk_expr(st.rhs, folds, contracts)
-    elif isinstance(st, StoreStmt):
-        stores.append(st)
-        _walk_expr(st.rhs, folds, contracts)
-
-
-def derive_schedule_schema(prog: BeanProgram, target: str = "cuda") -> ScheduleSchema:
-    """Derive a per-node ScheduleSchema dynamically from any `.bean` program."""
-    pars: List[ParStmt] = []
-    folds: List[TileFoldExpr] = []
-    contracts: List[ContractExpr] = []
-    stores: List[StoreStmt] = []
-    for st in prog.body:
-        _walk_stmt(st, pars, folds, contracts, stores)
-
+    p0 = prog.body[0]
     knobs: List[KnobSpec] = []
-    coupled: List[CoupledMove] = []
 
-    # 1. Outer parallel region knobs
-    if pars:
-        p0 = pars[0]
+    # Pattern 3: 2D nested par m { par n { ... } }
+    if len(p0.body) == 1 and isinstance(p0.body[0], ParStmt):
+        p1 = p0.body[0]
+        contracts = find_contracts_in_stmt(p1)
         if target == "cuda":
-            if contracts:
-                # Tiled contraction kernel (e.g. FLCE, MLP)
-                knobs.append(KnobSpec(p0.node_id, "warps", [2, 4, 8], default_idx=1, scope="cuda"))
-                knobs.append(KnobSpec(p0.node_id, "tile_m", [16, 32, 64], default_idx=1, scope="cuda"))
-            else:
-                # Reduction + pointwise kernel (e.g. RMSNorm+SwiGLU)
-                knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256, 512], default_idx=2, scope="cuda"))
+            knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cuda"))
+            knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope="cuda"))
+            knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+            for c in contracts:
+                knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope="cuda"))
+                knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope="cuda"))
+                knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cuda"))
         else:
-            # CPU target: OpenMP threads + outer row block
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
-            if contracts:
-                knobs.append(KnobSpec(p0.node_id, "tile_m", [4, 8, 16, 32], default_idx=2, scope="cpu"))
+            knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cpu"))
+            knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope="cpu"))
+            knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
+            for c in contracts:
+                knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64, 128], default_idx=2, scope="cpu"))
+                knobs.append(KnobSpec(c.node_id, "simd_width", [1, 8], default_idx=1, scope="cpu"))
+        return knobs
 
-    # 2. Per-TileFold knobs (each streaming loop gets its own chunk size, reduction, math mode)
-    for f in folds:
+    # Pattern 2: 1D par with a contracting tile_fold
+    all_contracts = find_contracts_in_stmt(p0)
+    if all_contracts:
+        contract_folds = [
+            st.rhs for st in p0.body
+            if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and find_contracts_in_expr(st.rhs)
+        ]
         if target == "cuda":
-            if contracts:
+            knobs.append(KnobSpec(p0.node_id, "warps", [2, 4, 8], default_idx=1, scope="cuda"))
+            knobs.append(KnobSpec(p0.node_id, "tile_m", [16, 32, 64], default_idx=1, scope="cuda"))
+            for f in contract_folds:
                 knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64], default_idx=1, scope="cuda"))
                 knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2], default_idx=1, scope="cuda"))
-            else:
-                knobs.append(KnobSpec(f.node_id, "tile_chunk", [64, 128, 256, 512], default_idx=2, scope="cuda"))
+                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+            for c in all_contracts:
+                knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope="cuda"))
+                knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope="cuda"))
+                knobs.append(KnobSpec(c.node_id, "mma_order", ["row", "snake"], default_idx=0, scope="cuda"))
+                knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cuda"))
+        else:
+            knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
+            knobs.append(KnobSpec(p0.node_id, "tile_m", [4, 8, 16, 32], default_idx=2, scope="cpu"))
+            for f in contract_folds:
+                knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64, 128], default_idx=2, scope="cpu"))
+                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
+            for c in all_contracts:
+                knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64, 128], default_idx=2, scope="cpu"))
+                knobs.append(KnobSpec(c.node_id, "simd_width", [1, 8], default_idx=1, scope="cpu"))
+                knobs.append(KnobSpec(c.node_id, "prefetch", [0, 1], default_idx=1, scope="cpu"))
+        return knobs
+
+    # Pattern 1: 1D Row-Block (0+ non-contract tile_folds + 0+ inner par loops)
+    if target == "cuda":
+        knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256, 512], default_idx=2, scope="cuda"))
+        knobs.append(KnobSpec(p0.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+        for st in p0.body:
+            if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+                f = st.rhs
                 knobs.append(KnobSpec(f.node_id, "reduce_mode", ["warp_shfl", "smem_tree"], default_idx=0, scope="cuda"))
-            knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
-        else:
-            knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64, 128], default_idx=2, scope="cpu"))
-            knobs.append(KnobSpec(f.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cpu"))
-            knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
-
-    # 3. Per-Contract knobs (EVERY contraction gets independent tile_k, swizzle, staging, order!)
-    for c in contracts:
-        if target == "cuda":
-            knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope="cuda"))
-            knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope="cuda"))
-            knobs.append(KnobSpec(c.node_id, "vec_load", [1, 2, 4], default_idx=2, scope="cuda"))
-            knobs.append(KnobSpec(c.node_id, "mma_order", ["row", "snake"], default_idx=0, scope="cuda"))
-            knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cuda"))
-        else:
-            knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64, 128], default_idx=2, scope="cpu"))
-            knobs.append(KnobSpec(c.node_id, "simd_width", [1, 4, 8], default_idx=2, scope="cpu"))
-            knobs.append(KnobSpec(c.node_id, "prefetch", [0, 1], default_idx=1, scope="cpu"))
-
-    # 4. Vectorization / epilogue knobs for non-contraction pointwise stores
-    if not contracts and stores:
-        s0 = stores[0]
-        if target == "cuda":
-            knobs.append(KnobSpec(s0.node_id, "vec_width", [1, 2, 4], default_idx=2, scope="cuda"))
-            knobs.append(KnobSpec(s0.node_id, "unroll", [1, 2, 4], default_idx=1, scope="cuda"))
-        else:
-            knobs.append(KnobSpec(s0.node_id, "simd_width", [1, 4, 8], default_idx=2, scope="cpu"))
-
-    # Auto-derive coupled diagonal moves (e.g. tile_m up <-> tile_chunk down to cross SMEM cliffs)
-    key_to_idx = {k.key: i for i, k in enumerate(knobs)}
-    if "p0.tile_m" in key_to_idx and "f0.tile_chunk" in key_to_idx:
-        coupled.append(CoupledMove(key_to_idx["p0.tile_m"], key_to_idx["f0.tile_chunk"], +1, -1,
-                                   "balance_smem_m_vs_chunk"))
-    if "f0.tile_chunk" in key_to_idx and "f0.pipe_stages" in key_to_idx:
-        coupled.append(CoupledMove(key_to_idx["f0.tile_chunk"], key_to_idx["f0.pipe_stages"], +1, -1,
-                                   "balance_smem_chunk_vs_stages"))
-
-    return ScheduleSchema(program_name=prog.name, target=target, knobs=knobs, coupled_moves=coupled)
-
-
-# ============================================================================
-# Target-Neutral ScheduleIR + Explicit Verification Metadata
-# ============================================================================
-
-@dataclass
-class LoweringStepMeta:
-    pass_name: str
-    is_exact: bool
-    reason: str = ""
-
-
-@dataclass
-class SwizzleMeta:
-    B: int
-    M: int
-    S: int
-    slab_elems: int             # Guaranteed multiple of 2^(M + B) for domain closure!
-    width_bytes: int            # Instruction width (4, 8, or 16) for phase bank check
-
-
-@dataclass
-class SmemPipeMeta:
-    stages: int
-    threads_per_cta: int
-    wait_depth: int
-    g2s_write_injective: bool = True
-
-
-@dataclass
-class ScheduleIR:
-    program: BeanProgram
-    target: str
-    schema: ScheduleSchema
-    q_vec: List[int]
-    sched: Dict[str, Any]
-    kernel_kind: str            # 'rmsnorm_swiglu' | 'flce_fwd' | 'generic_multi_contract'
-    lowering_steps: List[LoweringStepMeta]
-    sync_ops: List[str]         # Lean `SyncOp` list for uniformity/deadlock certificate
-    swizzle: Optional[SwizzleMeta]
-    smem_pipe: Optional[SmemPipeMeta]
-    uses_atomic: bool
-    vec_width: int
-    elem_bytes: int
-    smem_bytes: int
-    est_flops_per_unit: float
-    est_bytes_per_unit: float
-
-
-def lower_to_schedule_ir(prog: BeanProgram, schema: ScheduleSchema, q_vec: List[int]) -> ScheduleIR:
-    """Lower (MathIR, ScheduleSchema, q_vec) -> target-neutral ScheduleIR with explicit proof metadata."""
-    sched = schema.unpack(q_vec)
-    steps: List[LoweringStepMeta] = []
-    sync_ops: List[str] = []
-    swizzle: Optional[SwizzleMeta] = None
-    smem_pipe: Optional[SmemPipeMeta] = None
-
-    # Classify kernel archetype structurally from MathIR AST
-    folds: List[TileFoldExpr] = []
-    contracts: List[ContractExpr] = []
-    stores: List[StoreStmt] = []
-    for st in prog.body:
-        _walk_stmt(st, [], folds, contracts, stores)
-
-    uses_atomic = any(s.is_atomic for s in stores)
-
-    if prog.name == "rmsnorm_swiglu" or (len(contracts) == 0 and len(folds) == 1 and folds[0].monoid == "Sum"):
-        kind = "rmsnorm_swiglu"
-        math_mode = sched.get("f0.math_mode", "ieee")
-        vec_w = sched.get("s0.vec_width", sched.get("s0.simd_width", 4))
-        steps.append(LoweringStepMeta("tile_fold_sum_chunking", True))
-        steps.append(LoweringStepMeta("u64_aligned_vec_with_scalar_tail", True))
-        if math_mode == "fast":
-            steps.append(LoweringStepMeta("fast_rsqrt_exp", False,
-                                          "Uses fast rsqrtf / __expf approximation"))
-        if schema.target == "cuda":
-            blk = sched["p0.block_size"]
-            reduce_mode = sched["f0.reduce_mode"]
-            if reduce_mode == "warp_shfl":
-                sync_ops = [
-                    "(.earlyReturn .ctaUniform)",
-                    "(.warpShuffle 0xFFFFFFFF)",
-                    ".ctaBarrier",
-                    "(.enterGuard .laneVarying)",
-                    ".exitGuard",
-                    ".ctaBarrier",
-                ]
-            else:
-                sync_ops = [
-                    "(.earlyReturn .ctaUniform)",
-                    ".ctaBarrier",
-                    ".ctaBarrier",
-                ]
-            smem_pipe = SmemPipeMeta(stages=1, threads_per_cta=blk, wait_depth=0, g2s_write_injective=True)
-            smem_bytes = blk * 4
-        else:
-            sync_ops = ["(.earlyReturn .ctaUniform)"]
-            smem_bytes = 0
-        est_flops = 8.0
-        est_bytes = 12.0  # read X + read U + write Y (3 * 4B)
-
-    elif prog.name == "flce_fwd" or (len(contracts) == 1 and len(folds) == 1 and "OnlineLSE" in folds[0].monoid):
-        kind = "flce_fwd"
-        math_mode = sched.get("f0.math_mode", "ieee")
-        vec_w = sched.get("c0.vec_load", sched.get("c0.simd_width", 4))
-        steps.append(LoweringStepMeta("tile_fold_online_lse_x_sum_chunking", True))
-        steps.append(LoweringStepMeta("tiled_contract_k_reduction", True))
-        steps.append(LoweringStepMeta("u64_aligned_vec_with_scalar_tail", True))
-        if math_mode == "fast":
-            steps.append(LoweringStepMeta("fast_exp2_log", False,
-                                          "Uses fast __expf / exp2f approximation"))
-        if schema.target == "cuda":
-            warps = sched["p0.warps"]
-            bt = sched["p0.tile_m"]
-            bv = sched["f0.tile_chunk"]
-            bk = sched["c0.tile_k"]
-            stages = sched["f0.pipe_stages"]
-            swz_B = sched["c0.swz_B"]
-            # For float32 sW[bv][bk], element idx = v * bk + k.
-            # Swizzle<B, M=0, S=log2(bk)> XORs row bits into low bank bits [0..B) when B <= log2(bk).
-            log2_bk = bk.bit_length() - 1
-            eff_B = min(swz_B, log2_bk)
-            swz_M = 0
-            swz_S = max(eff_B, log2_bk)
-            raw_slab = bv * bk
-            align_unit = 1 << (swz_M + eff_B)
-            slab_elems = ((raw_slab + align_unit - 1) // align_unit) * align_unit
-            swizzle = SwizzleMeta(B=eff_B, M=swz_M, S=swz_S, slab_elems=slab_elems, width_bytes=4)
-            smem_pipe = SmemPipeMeta(
-                stages=stages,
-                threads_per_cta=warps * 32,
-                wait_depth=stages - 1,
-                g2s_write_injective=True,
-            )
-            # Ring-buffered H tile [bt, bk] + W tile [slab_elems] in float32 across `stages`
-            smem_bytes = stages * (bt * bk + slab_elems) * 4
-            sync_ops = [
-                "(.earlyReturn .ctaUniform)",
-                ".ctaBarrier",
-                ".ctaBarrier",
-            ]
-        else:
-            sync_ops = ["(.earlyReturn .ctaUniform)"]
-            smem_bytes = 0
-        est_flops = 2.0   # 2 * BT * V * D
-        est_bytes = 4.0
-
+                knobs.append(KnobSpec(f.node_id, "vec_width", [1, 2, 4], default_idx=2, scope="cuda"))
+                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+                knobs.append(KnobSpec(f.node_id, "unroll", [1, 2, 4], default_idx=1, scope="cuda"))
+            elif isinstance(st, ParStmt):
+                knobs.append(KnobSpec(st.node_id, "vec_width", [1, 2, 4], default_idx=2, scope="cuda"))
+                knobs.append(KnobSpec(st.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+                knobs.append(KnobSpec(st.node_id, "unroll", [1, 2, 4], default_idx=1, scope="cuda"))
     else:
-        kind = "generic_multi_contract"
-        vec_w = 1
-        steps.append(LoweringStepMeta("multi_contract_schema_check", True))
-        sync_ops = ["(.earlyReturn .ctaUniform)"]
-        smem_bytes = 0
-        est_flops = 2.0 * max(1, len(contracts))
-        est_bytes = 4.0
+        knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
+        for st in p0.body:
+            if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+                f = st.rhs
+                knobs.append(KnobSpec(f.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cpu"))
+                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
+            elif isinstance(st, ParStmt):
+                knobs.append(KnobSpec(st.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cpu"))
+    return knobs
 
-    return ScheduleIR(
-        program=prog,
-        target=schema.target,
-        schema=schema,
-        q_vec=list(q_vec),
-        sched=sched,
-        kernel_kind=kind,
-        lowering_steps=steps,
-        sync_ops=sync_ops,
-        swizzle=swizzle,
-        smem_pipe=smem_pipe,
-        uses_atomic=uses_atomic,
-        vec_width=vec_w,
-        elem_bytes=4,
-        smem_bytes=smem_bytes,
-        est_flops_per_unit=est_flops,
-        est_bytes_per_unit=est_bytes,
-    )
+
+def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactive: bool = True) -> ScheduleSchema:
+    """Derive a per-node ScheduleSchema and automatically eliminate inactive coordinates!"""
+    raw_knobs = _candidate_knobs(tp, target)
+    if not prune_inactive:
+        return ScheduleSchema(tp.program.name, target, raw_knobs)
+
+    # Probe every knob across its domain against lowered executable KernelIR!
+    # Also test at a non-default probe point (e.g. max values) so conditionally active knobs
+    # (like `mma_order` when `tile_chunk == 64`) are retained while genuinely dead knobs are pruned!
+    base_default = {k.key: k.values[k.default_idx] for k in raw_knobs}
+    base_max = {k.key: k.values[-1] for k in raw_knobs}
+
+    active: List[KnobSpec] = []
+    pruned: List[str] = []
+
+    for k in raw_knobs:
+        if k.limit <= 1:
+            pruned.append(k.key)
+            continue
+        is_active = False
+        for base in (base_default, base_max):
+            fps = set()
+            for v in k.values:
+                s = dict(base)
+                s[k.key] = v
+                km = lower_typed_program(tp, target, s, [0] * len(raw_knobs))
+                fps.add(kernel_ir_fingerprint(km))
+            if len(fps) > 1:
+                is_active = True
+                break
+        if is_active:
+            active.append(k)
+        else:
+            pruned.append(k.key)
+
+    return ScheduleSchema(tp.program.name, target, active, pruned_knobs=pruned)

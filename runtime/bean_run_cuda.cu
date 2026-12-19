@@ -1,0 +1,276 @@
+// Bean 100% Generic CUDA Kernel Runner, Anti-Hack Auditor & L2-Flushed Timer
+//
+// ZERO operator-specific code! Invokes ANY Bean-compiled CUDA kernel via Driver API `void* args[]`,
+// enforces hard 0-byte spill/lmem gate, Poison-NaN + 16 KB canary guard bands, full-tensor audit
+// against external FP64 AST-interpreter reference binaries, and >= 2.5x L2 flushed timing.
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <nvrtc.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static constexpr size_t kCanaryU32   = 4096; // 16 KB each side
+static constexpr uint32_t kCanaryPat = 0xDEADBEEFu;
+static constexpr uint32_t kPoisonNaN = 0x7FC0BEEFu;
+
+__global__ void fill_u32_k(uint32_t *buf, size_t n, uint32_t val) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) buf[i] = val;
+}
+
+__global__ void l2_flush_k(uint32_t *buf, size_t n, uint32_t seed) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) buf[i] = buf[i] ^ seed;
+}
+
+static bool read_bin(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return false;
+    size_t sz = (size_t)f.tellg();
+    f.seekg(0);
+    out.resize(sz);
+    return (sz == 0) || bool(f.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+static int parse_ptxas_int(const std::string &log, const std::string &key) {
+    size_t p = log.find(key);
+    if (p == std::string::npos) return 0;
+    size_t end = p;
+    while (end > 0 && (log[end - 1] == ' ' || log[end - 1] == '\t')) --end;
+    size_t beg = end;
+    while (beg > 0 && std::isdigit((unsigned char)log[beg - 1])) --beg;
+    return (beg < end) ? std::atoi(log.substr(beg, end - beg).c_str()) : 0;
+}
+
+static int pick_best_gpu(int req) {
+    int cnt = 0; cudaGetDeviceCount(&cnt);
+    if (req >= 0 && req < cnt) return req;
+    int best = 0, best_cc = -1;
+    for (int i = 0; i < cnt; ++i) {
+        cudaDeviceProp p{}; cudaGetDeviceProperties(&p, i);
+        int cc = p.major * 10 + p.minor;
+        if (cc > best_cc) { best_cc = cc; best = i; }
+    }
+    return best;
+}
+
+struct ArgEntry {
+    std::string kind; // in_f32 | in_i32 | in_scalar_f32 | out_f32 | dim
+    std::string path;
+    std::string ref_path;
+    size_t      count = 0;
+    float       fval  = 0.0f;
+    int         ival  = 0;
+    void       *d_ptr = nullptr;
+    uint32_t   *d_raw = nullptr; // for guarded outputs
+};
+
+int main(int argc, char **argv) {
+    std::string cu_path, kname;
+    int gx = 1, gy = 1, gz = 1, bx = 1, by = 1, bz = 1;
+    int smem_bytes = 0, iters = 0, gpu_req = -1, is_atomic = 0;
+    double tol = 1e-3;
+    std::vector<ArgEntry> entries;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if      (a == "--cu"     && i + 1 < argc) cu_path    = argv[++i];
+        else if (a == "--kernel" && i + 1 < argc) kname      = argv[++i];
+        else if (a == "--grid"   && i + 1 < argc) std::sscanf(argv[++i], "%d,%d,%d", &gx, &gy, &gz);
+        else if (a == "--block"  && i + 1 < argc) std::sscanf(argv[++i], "%d,%d,%d", &bx, &by, &bz);
+        else if (a == "--smem"   && i + 1 < argc) smem_bytes = std::atoi(argv[++i]);
+        else if (a == "--iters"  && i + 1 < argc) iters      = std::atoi(argv[++i]);
+        else if (a == "--gpu"    && i + 1 < argc) gpu_req    = std::atoi(argv[++i]);
+        else if (a == "--tol"    && i + 1 < argc) tol        = std::atof(argv[++i]);
+        else if (a == "--atomic" && i + 1 < argc) is_atomic  = std::atoi(argv[++i]);
+        else if (a == "--in-f32" && i + 1 < argc) {
+            ArgEntry e; e.kind = "in_f32"; e.path = argv[++i]; entries.push_back(e);
+        } else if (a == "--in-i32" && i + 1 < argc) {
+            ArgEntry e; e.kind = "in_i32"; e.path = argv[++i]; entries.push_back(e);
+        } else if (a == "--in-scalar-f32" && i + 1 < argc) {
+            ArgEntry e; e.kind = "in_scalar_f32"; e.fval = std::strtof(argv[++i], nullptr); entries.push_back(e);
+        } else if (a == "--out-f32" && i + 1 < argc) {
+            // format: count:ref_path  (ref_path may be "-" for timing-only mode)
+            std::string s = argv[++i];
+            size_t col = s.find(':');
+            ArgEntry e; e.kind = "out_f32";
+            e.count = (size_t)std::strtoull(s.substr(0, col).c_str(), nullptr, 10);
+            e.ref_path = (col == std::string::npos) ? "-" : s.substr(col + 1);
+            entries.push_back(e);
+        } else if (a == "--dim" && i + 1 < argc) {
+            ArgEntry e; e.kind = "dim"; e.ival = std::atoi(argv[++i]); entries.push_back(e);
+        }
+    }
+
+    int gpu = pick_best_gpu(gpu_req);
+    cudaSetDevice(gpu);
+    cuInit(0);
+    cudaDeviceProp prop{}; cudaGetDeviceProperties(&prop, gpu);
+
+    // Compile .cu via NVRTC
+    std::ifstream cf(cu_path);
+    if (!cf.is_open()) { std::printf("{\"passed\":false,\"reason\":\"OPEN_FAIL\"}\n"); return 1; }
+    std::ostringstream ss; ss << cf.rdbuf();
+    std::string src = ss.str();
+
+    nvrtcProgram prog;
+    nvrtcCreateProgram(&prog, src.c_str(), cu_path.c_str(), 0, nullptr, nullptr);
+    std::string arch_opt = "--gpu-architecture=compute_" + std::to_string(prop.major * 10 + prop.minor);
+    const char *opts[] = { arch_opt.c_str(), "--std=c++17" };
+    nvrtcResult nr = nvrtcCompileProgram(prog, 2, opts);
+    if (nr != NVRTC_SUCCESS) {
+        size_t lsz = 0; nvrtcGetProgramLogSize(prog, &lsz);
+        std::string log(lsz, '\0'); nvrtcGetProgramLog(prog, &log[0]);
+        nvrtcDestroyProgram(&prog);
+        std::fprintf(stderr, "NVRTC_LOG:\n%s\n", log.c_str());
+        std::printf("{\"passed\":false,\"reason\":\"NVRTC_FAIL\"}\n");
+        return 1;
+    }
+    size_t psz = 0; nvrtcGetPTXSize(prog, &psz);
+    std::string ptx(psz, '\0'); nvrtcGetPTX(prog, &ptx[0]);
+    nvrtcDestroyProgram(&prog);
+
+    char info_buf[8192] = {}, err_buf[4096] = {};
+    unsigned int isz = sizeof(info_buf), esz = sizeof(err_buf);
+    CUjit_option jopts[] = {
+        CU_JIT_INFO_LOG_BUFFER, CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+        CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+        CU_JIT_LOG_VERBOSE
+    };
+    void *jvals[] = { info_buf, (void*)(uintptr_t)isz, err_buf, (void*)(uintptr_t)esz, (void*)(uintptr_t)1 };
+    CUmodule mod = nullptr; CUfunction fn = nullptr;
+    if (cuModuleLoadDataEx(&mod, ptx.c_str(), 5, jopts, jvals) != CUDA_SUCCESS ||
+        cuModuleGetFunction(&fn, mod, kname.c_str()) != CUDA_SUCCESS) {
+        std::fprintf(stderr, "JIT_ERR:\n%s\n", err_buf);
+        std::printf("{\"passed\":false,\"reason\":\"JIT_FAIL\"}\n");
+        return 1;
+    }
+    if (smem_bytes > 48 * 1024)
+        cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_bytes);
+
+    std::string jlog(info_buf);
+    int regs = parse_ptxas_int(jlog, "registers");
+    int spill_st = parse_ptxas_int(jlog, "bytes spill stores");
+    int spill_ld = parse_ptxas_int(jlog, "bytes spill loads");
+    int lmem = parse_ptxas_int(jlog, "bytes lmem");
+    int attr_r = 0, attr_l = 0;
+    if (cuFuncGetAttribute(&attr_r, CU_FUNC_ATTRIBUTE_NUM_REGS, fn) == CUDA_SUCCESS && attr_r > 0) regs = attr_r;
+    if (cuFuncGetAttribute(&attr_l, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn) == CUDA_SUCCESS && attr_l > lmem) lmem = attr_l;
+    int spill = std::max({spill_st, spill_ld, lmem});
+    if (spill > 0) {
+        std::printf("{\"passed\":false,\"reason\":\"SPILL_GATE\",\"regs\":%d,\"spill_bytes\":%d}\n", regs, spill);
+        cuModuleUnload(mod); return 1;
+    }
+
+    // Allocate device buffers
+    std::vector<void*> kargs;
+    for (auto &e : entries) {
+        if (e.kind == "in_f32" || e.kind == "in_i32") {
+            std::vector<uint8_t> raw;
+            if (!read_bin(e.path, raw)) { std::printf("{\"passed\":false,\"reason\":\"READ_IN_FAIL\"}\n"); return 1; }
+            cudaMalloc(&e.d_ptr, std::max<size_t>(raw.size(), 4));
+            if (!raw.empty()) cudaMemcpy(e.d_ptr, raw.data(), raw.size(), cudaMemcpyHostToDevice);
+            kargs.push_back(&e.d_ptr);
+        } else if (e.kind == "in_scalar_f32") {
+            kargs.push_back(&e.fval);
+        } else if (e.kind == "out_f32") {
+            size_t tot = e.count + 2 * kCanaryU32;
+            cudaMalloc(&e.d_raw, tot * sizeof(uint32_t));
+            e.d_ptr = reinterpret_cast<void *>(e.d_raw + kCanaryU32);
+            fill_u32_k<<<(tot + 255) / 256, 256>>>(e.d_raw, tot, kCanaryPat);
+            fill_u32_k<<<(e.count + 255) / 256, 256>>>(e.d_raw + kCanaryU32, e.count, is_atomic ? 0u : kPoisonNaN);
+            kargs.push_back(&e.d_ptr);
+        } else if (e.kind == "dim") {
+            kargs.push_back(&e.ival);
+        }
+    }
+    cudaDeviceSynchronize();
+
+    // Launch kernel once and audit every output against AST-interpreter reference
+    CUresult cr = cuLaunchKernel(fn, (unsigned)gx, (unsigned)gy, (unsigned)gz,
+                                 (unsigned)bx, (unsigned)by, (unsigned)bz,
+                                 (unsigned)smem_bytes, nullptr, kargs.data(), nullptr);
+    cudaError_t ce = cudaDeviceSynchronize();
+    if (cr != CUDA_SUCCESS || ce != cudaSuccess) {
+        std::printf("{\"passed\":false,\"reason\":\"LAUNCH_ERR\",\"cu\":%d,\"ce\":%d}\n", (int)cr, (int)ce);
+        cuModuleUnload(mod); return 1;
+    }
+
+    double max_abs = 0.0;
+    for (auto &e : entries) {
+        if (e.kind != "out_f32") continue;
+        size_t tot = e.count + 2 * kCanaryU32;
+        std::vector<uint32_t> h(tot);
+        cudaMemcpy(h.data(), e.d_raw, tot * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        for (size_t i = 0; i < kCanaryU32; ++i) {
+            if (h[i] != kCanaryPat || h[kCanaryU32 + e.count + i] != kCanaryPat) {
+                std::printf("{\"passed\":false,\"reason\":\"CANARY_CORRUPT\"}\n");
+                cuModuleUnload(mod); return 1;
+            }
+        }
+        std::vector<uint8_t> ref_bytes;
+        bool has_ref = (e.ref_path != "-");
+        if (has_ref && !read_bin(e.ref_path, ref_bytes)) {
+            std::printf("{\"passed\":false,\"reason\":\"READ_REF_FAIL\"}\n");
+            cuModuleUnload(mod); return 1;
+        }
+        const float *ref = has_ref ? reinterpret_cast<const float *>(ref_bytes.data()) : nullptr;
+        for (size_t i = 0; i < e.count; ++i) {
+            float v; std::memcpy(&v, &h[kCanaryU32 + i], 4);
+            if (!std::isfinite(v)) {
+                std::printf("{\"passed\":false,\"reason\":\"NAN_OR_UNWRITTEN\"}\n");
+                cuModuleUnload(mod); return 1;
+            }
+            if (has_ref) {
+                double err = std::fabs((double)v - (double)ref[i]);
+                if (err > max_abs) max_abs = err;
+            }
+        }
+    }
+    if (max_abs > tol) {
+        std::printf("{\"passed\":false,\"reason\":\"ERR_EXCEEDS_TOL\",\"max_abs_err\":%.6e,\"tol\":%.6e}\n", max_abs, tol);
+        cuModuleUnload(mod); return 1;
+    }
+
+    // Optional L2-flushed timing
+    double cand_ms = 0.0;
+    if (iters > 0) {
+        size_t l2_bytes = std::max<size_t>((size_t)prop.l2CacheSize, 4ULL << 20);
+        size_t felems = ((l2_bytes * 3) + 3) / 4;
+        uint32_t *d_fl = nullptr; cudaMalloc(&d_fl, felems * 4);
+        cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+        std::vector<float> ts;
+        for (int it = 0; it < iters; ++it) {
+            l2_flush_k<<<(felems + 255) / 256, 256>>>(d_fl, felems, (uint32_t)(it + 1));
+            cudaEventRecord(e0);
+            cuLaunchKernel(fn, (unsigned)gx, (unsigned)gy, (unsigned)gz,
+                           (unsigned)bx, (unsigned)by, (unsigned)bz,
+                           (unsigned)smem_bytes, nullptr, kargs.data(), nullptr);
+            cudaEventRecord(e1); cudaEventSynchronize(e1);
+            float ms = 0.0f; cudaEventElapsedTime(&ms, e0, e1);
+            ts.push_back(ms);
+        }
+        std::sort(ts.begin(), ts.end());
+        cand_ms = ts[ts.size() / 2];
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaFree(d_fl);
+    }
+
+    std::printf("{\"passed\":true,\"gpu\":\"%s\",\"sm\":%d,\"regs\":%d,\"spill_bytes\":%d,\"max_abs_err\":%.6e,\"cand_ms\":%.4f}\n",
+                prop.name, prop.major * 10 + prop.minor, regs, spill, max_abs, cand_ms);
+
+    for (auto &e : entries) {
+        if (e.d_raw) cudaFree(e.d_raw);
+        else if (e.d_ptr) cudaFree(e.d_ptr);
+    }
+    cuModuleUnload(mod);
+    return 0;
+}

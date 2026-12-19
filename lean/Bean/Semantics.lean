@@ -84,7 +84,7 @@ structure SmemPipelineSpec where
   threadsPerCta   : Nat
   arriveCount     : Nat
   waitDepth       : Nat       -- e.g. cp.async.wait_group (stages - 1) during steady state
-  g2sWriteInjective : Bool    -- cooperative G2S load maps distinct threads to distinct SMEM slots
+  coopThreads     : Nat       -- > 0 guarantees strided G2S injectivity via `g2s_strided_injective`
   deriving Repr
 
 def checkSmemPipelineSafe (p : SmemPipelineSpec) : Bool :=
@@ -92,7 +92,8 @@ def checkSmemPipelineSafe (p : SmemPipelineSpec) : Bool :=
   p.threadsPerCta > 0 &&
   p.arriveCount == p.threadsPerCta &&
   p.waitDepth < p.stages &&
-  p.g2sWriteInjective
+  p.coopThreads > 0 &&
+  p.coopThreads == p.threadsPerCta
 
 /-- Epoch disjointness theorem: in a ring buffer of depth `S ≥ 1`, two distinct iterations
     `t1 < t2` map to the same SMEM slot iff `t2 ≥ t1 + S`, guaranteeing at least `S`

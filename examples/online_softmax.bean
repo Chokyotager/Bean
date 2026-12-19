@@ -1,0 +1,16 @@
+// Unseen Operator 2: Temperature-Scaled Online Softmax
+// Exercises OnlineLSE `tile_fold` without contraction + pointwise normalization pass.
+bean online_softmax(
+    X: f32[R, C],
+    inv_temp: f32
+) -> (P: f32[R, C]) {
+  par r in 0..R {
+    let (m, l) = tile_fold c in 0..C using OnlineLSE {
+      lift_lse(X[r, c] * inv_temp)
+    }
+    let lse = m + log(l)
+    par c in 0..C {
+      P[r, c] := exp(X[r, c] * inv_temp - lse)
+    }
+  }
+}

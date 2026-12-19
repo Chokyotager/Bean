@@ -3,9 +3,9 @@ CXX   ?= g++
 ARCH  ?= native
 BUILD := build
 
-.PHONY: all lean_core runtime compile verify clean
+.PHONY: all lean_core runtime compile test clean
 
-all: lean_core runtime compile verify
+all: lean_core runtime compile test
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -13,26 +13,24 @@ $(BUILD):
 lean_core:
 	cd lean && lake build
 
-runtime: $(BUILD)/bean_verify_cuda $(BUILD)/bean_verify_cpu
+runtime: $(BUILD)/bean_run_cuda $(BUILD)/bean_run_cpu
 
-$(BUILD)/bean_verify_cuda: runtime/bean_verify_cuda.cu | $(BUILD)
+$(BUILD)/bean_run_cuda: runtime/bean_run_cuda.cu | $(BUILD)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) $< -o $@ -lnvrtc -lcuda
 
-$(BUILD)/bean_verify_cpu: runtime/bean_verify_cpu.cpp | $(BUILD)
-	$(CXX) -O3 -std=c++17 -march=native $< -o $@ -ldl
+$(BUILD)/bean_run_cpu: runtime/bean_run_cpu.cpp | $(BUILD)
+	$(CXX) -O3 -std=c++17 -march=native -fopenmp $< -o $@ -ldl
 
 compile: lean_core
 	mkdir -p out
-	python3 src/beanc.py expand examples/flce_fwd.gbean -o out/flce_fwd_expanded.bean
-	python3 src/beanc.py expand examples/rmsnorm_swiglu.gbean -o out/rmsnorm_swiglu_expanded.bean
 	python3 src/beanc.py compile examples/flce_fwd.gbean --targets lean,cuda,cpu --check-lean
 	python3 src/beanc.py compile examples/rmsnorm_swiglu.gbean --targets lean,cuda,cpu --check-lean
+	python3 src/beanc.py compile examples/layernorm_gelu.bean --targets lean,cuda,cpu --check-lean
+	python3 src/beanc.py compile examples/online_softmax.bean --targets lean,cuda,cpu --check-lean
+	python3 src/beanc.py compile examples/fused_swiglu_linear.bean --targets lean,cuda,cpu --check-lean
 
-verify: runtime compile
-	./$(BUILD)/bean_verify_cuda --kind flce_fwd --cu out/flce_fwd_cuda.cu --kernel bean_flce_fwd_cuda --block 128 --smem 16384 --bt-tile 32
-	./$(BUILD)/bean_verify_cuda --kind rmsnorm_swiglu --cu out/rmsnorm_swiglu_cuda.cu --kernel bean_rmsnorm_swiglu_cuda --block 256
-	./$(BUILD)/bean_verify_cpu --kind flce_fwd --cpp out/flce_fwd_cpu.cpp --sym bean_flce_fwd_cpu
-	./$(BUILD)/bean_verify_cpu --kind rmsnorm_swiglu --cpp out/rmsnorm_swiglu_cpu.cpp --sym bean_rmsnorm_swiglu_cpu
+test: runtime lean_core
+	python3 tests/test_bean_suite.py
 
 clean:
-	rm -rf $(BUILD) out src/__pycache__
+	rm -rf $(BUILD) out src/__pycache__ runtime/__pycache__

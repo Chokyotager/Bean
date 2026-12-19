@@ -1,0 +1,17 @@
+// Unseen Operator 3: Fused Dual-Projection SwiGLU Linear Layer
+// Exercises 2D `par m { par n }` with TWO independent `contract` nodes (c0, c1) + bias + SiLU gate.
+bean fused_swiglu_linear(
+    X: f32[M, K],
+    Wgate: f32[N, K],
+    Wup: f32[N, K],
+    Bgate: f32[N],
+    Bup: f32[N]
+) -> (Y: f32[M, N]) {
+  par m in 0..M {
+    par n in 0..N {
+      let g = contract(X[m, :], Wgate[n, :]^T) + Bgate[n]
+      let u = contract(X[m, :], Wup[n, :]^T) + Bup[n]
+      Y[m, n] := (g / (1.0 + exp(-g))) * u
+    }
+  }
+}

@@ -1,0 +1,24 @@
+// Unseen Operator 1: Fused LayerNorm + Tanh-Approx GELU
+// Exercises 2 sequential `tile_fold` Sum reductions (mean, then centered variance) + tanh GELU.
+bean layernorm_gelu(
+    X: f32[R, D],
+    G: f32[D],
+    B: f32[D],
+    eps: f32
+) -> (Y: f32[R, D]) {
+  par r in 0..R {
+    let sum_x = tile_fold d in 0..D using Sum {
+      X[r, d]
+    }
+    let mu = sum_x / f32(D)
+    let sum_var = tile_fold d in 0..D using Sum {
+      (X[r, d] - mu) * (X[r, d] - mu)
+    }
+    let inv_std = rsqrt(sum_var / f32(D) + eps)
+    par d in 0..D {
+      let z = (X[r, d] - mu) * inv_std * G[d] + B[d]
+      let g = 0.5 * z * (1.0 + tanh(0.79788456 * (z + 0.044715 * z * z * z)))
+      Y[r, d] := g
+    }
+  }
+}

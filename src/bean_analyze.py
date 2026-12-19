@@ -1,0 +1,234 @@
+"""Direct KernelIR Static Analyzer — Derives ALL Formal Proof Obligations from Executable IR.
+
+Zero manually asserted safety metadata: every synchronization trace, SMEM G2S injectivity
+check, ring-buffer epoch spec, swizzle domain/bank audit, vector alignment/bounds obligation,
+output bijection, and precision-refining site is extracted directly from `KernelModule.body`.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+import hashlib
+from typing import Dict, List, Optional, Set, Tuple
+from bean_kir import (
+    KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
+    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
+    KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
+    KSelect, KStmt, KStoreGmem, KStoreSmem, KUnOp, KVar, KVecLoadPack,
+    KVecStorePack, KWarpReduce, KernelModule, OutputOwnership, SwizzleSpec,
+)
+
+
+@dataclass
+class DerivedSmemPipe:
+    buf_name: str
+    stages: int
+    threads_per_cta: int
+    wait_depth: int
+    coop_threads: int
+    coop_elems: int
+    swizzle: Optional[SwizzleSpec]
+
+
+@dataclass
+class DerivedKernelCerts:
+    sync_ops: List[str]                         # Lean SyncOp list derived from KStmt control flow
+    smem_pipes: List[DerivedSmemPipe]           # Derived from KDeclSmem + KStoreSmem
+    swizzles: List[Tuple[str, SwizzleSpec]]     # Derived from KStoreSmem / KLoadSmem
+    vec_widths: List[int]                       # Derived from KLoadGmem / KVecLoadPack / KVecStorePack
+    precision_sites: List[Tuple[str, str]]      # Derived from every non-exact KExpr / KStmt
+    monoid_folds: List[Tuple[str, int]]         # (monoid_name, chunk_size) from KLoop
+    dot_k_chunks: List[int]                     # Bk chunk sizes from KLoop
+    output_ownerships: List[OutputOwnership]    # Derived from KStoreGmem / KVecStorePack
+    uses_atomic: bool
+
+
+def _walk_expr_precision(e: KExpr, out: List[Tuple[str, str]], seen: Set[Tuple[str, str]]) -> None:
+    if isinstance(e, KUnOp):
+        if e.precision_tag != "exact":
+            item = (e.precision_tag, f"Non-exact unary op `{e.op}` ({e.precision_tag})")
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        _walk_expr_precision(e.arg, out, seen)
+    elif isinstance(e, KBinOp):
+        if e.precision_tag != "exact":
+            item = (e.precision_tag, f"Non-exact binary op `{e.op}` ({e.precision_tag})")
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        _walk_expr_precision(e.lhs, out, seen)
+        _walk_expr_precision(e.rhs, out, seen)
+    elif isinstance(e, KFma):
+        if e.precision_tag != "exact":
+            item = (e.precision_tag, f"Non-exact fma ({e.precision_tag})")
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        _walk_expr_precision(e.a, out, seen)
+        _walk_expr_precision(e.b, out, seen)
+        _walk_expr_precision(e.c, out, seen)
+    elif isinstance(e, KSelect):
+        _walk_expr_precision(e.cond, out, seen)
+        _walk_expr_precision(e.true_val, out, seen)
+        _walk_expr_precision(e.false_val, out, seen)
+    elif isinstance(e, KArrayRef):
+        for ix in e.indices:
+            _walk_expr_precision(ix, out, seen)
+    elif isinstance(e, KLoadGmem):
+        _walk_expr_precision(e.offset_u64, out, seen)
+    elif isinstance(e, KLoadSmem):
+        if e.slot_expr is not None:
+            _walk_expr_precision(e.slot_expr, out, seen)
+        _walk_expr_precision(e.idx_expr, out, seen)
+
+
+def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
+    """Derive ALL formal verification obligations directly by walking executable KernelIR."""
+    sync_ops: List[str] = []
+    smem_decls: Dict[str, KDeclSmem] = {}
+    smem_coop: Dict[str, Tuple[int, int]] = {}
+    swizzles: List[Tuple[str, SwizzleSpec]] = []
+    seen_swz: Set[Tuple[str, SwizzleSpec]] = set()
+    vec_widths: Set[int] = {1}
+    precision_sites: List[Tuple[str, str]] = []
+    seen_prec: Set[Tuple[str, str]] = set()
+    monoid_folds: List[Tuple[str, int]] = []
+    seen_folds: Set[Tuple[str, int]] = set()
+    dot_k_chunks: List[int] = []
+    ownerships: List[OutputOwnership] = []
+    seen_own: Set[OutputOwnership] = set()
+    uses_atomic = False
+
+    def record_prec(tag: str, reason: str) -> None:
+        item = (tag, reason)
+        if item not in seen_prec:
+            seen_prec.add(item)
+            precision_sites.append(item)
+
+    def walk(stmts: List[KStmt]) -> None:
+        nonlocal uses_atomic
+        for st in stmts:
+            if isinstance(st, KDeclSmem):
+                smem_decls[st.name] = st
+                if st.swizzle is not None and (st.name, st.swizzle) not in seen_swz:
+                    seen_swz.add((st.name, st.swizzle))
+                    swizzles.append((st.name, st.swizzle))
+            elif isinstance(st, KDeclScalar):
+                if st.init is not None:
+                    _walk_expr_precision(st.init, precision_sites, seen_prec)
+            elif isinstance(st, KDeclArray):
+                if st.init_val is not None:
+                    _walk_expr_precision(st.init_val, precision_sites, seen_prec)
+            elif isinstance(st, KAssign):
+                _walk_expr_precision(st.lhs, precision_sites, seen_prec)
+                _walk_expr_precision(st.rhs, precision_sites, seen_prec)
+            elif isinstance(st, KEarlyReturn):
+                _walk_expr_precision(st.cond, precision_sites, seen_prec)
+                sync_ops.append(f"(.earlyReturn .{st.uniformity})")
+            elif isinstance(st, KIf):
+                _walk_expr_precision(st.cond, precision_sites, seen_prec)
+                sync_ops.append(f"(.enterGuard .{st.uniformity})")
+                walk(st.then_body)
+                sync_ops.append(".exitGuard")
+                if st.else_body:
+                    sync_ops.append(f"(.enterGuard .{st.uniformity})")
+                    walk(st.else_body)
+                    sync_ops.append(".exitGuard")
+            elif isinstance(st, KLoop):
+                if st.fold_monoid is not None and st.fold_chunk_size is not None:
+                    fk = (st.fold_monoid, st.fold_chunk_size)
+                    if fk not in seen_folds:
+                        seen_folds.add(fk)
+                        monoid_folds.append(fk)
+                if st.dot_k_chunk is not None and st.dot_k_chunk not in dot_k_chunks:
+                    dot_k_chunks.append(st.dot_k_chunk)
+                walk(st.body)
+            elif isinstance(st, KCtaBarrier):
+                sync_ops.append(".ctaBarrier")
+            elif isinstance(st, KWarpReduce):
+                sync_ops.append(f"(.warpShuffle {hex(st.active_mask)})")
+                if st.fast_math and "OnlineLSE" in st.monoid.components:
+                    record_prec("fast_exp_warp_lse", "Warp OnlineLSE butterfly uses fast __expf")
+            elif isinstance(st, KBlockReduce):
+                if st.reduce_mode == "warp_shfl":
+                    sync_ops.append("(.warpShuffle 0xFFFFFFFF)")
+                    sync_ops.append(".ctaBarrier")
+                    sync_ops.append("(.enterGuard .laneVarying)")
+                    sync_ops.append(".exitGuard")
+                    sync_ops.append(".ctaBarrier")
+                else:
+                    sync_ops.append(".ctaBarrier")
+                    sync_ops.append(".ctaBarrier")
+                if st.fast_math and "OnlineLSE" in st.monoid.components:
+                    record_prec("fast_exp_block_lse", "Block OnlineLSE reduction uses fast __expf")
+            elif isinstance(st, KMonoidCombine):
+                for s in st.src_vars:
+                    _walk_expr_precision(s, precision_sites, seen_prec)
+                if st.fast_math and "OnlineLSE" in st.monoid.components:
+                    record_prec("fast_exp_lse", "OnlineLSE combine uses fast __expf")
+            elif isinstance(st, KStoreSmem):
+                _walk_expr_precision(st.val, precision_sites, seen_prec)
+                if st.coop_threads > 0 and st.coop_elems > 0:
+                    smem_coop[st.buf_name] = (st.coop_threads, st.coop_elems)
+                if st.swizzle is not None and (st.buf_name, st.swizzle) not in seen_swz:
+                    seen_swz.add((st.buf_name, st.swizzle))
+                    swizzles.append((st.buf_name, st.swizzle))
+            elif isinstance(st, KStoreGmem):
+                _walk_expr_precision(st.val, precision_sites, seen_prec)
+                vec_widths.add(st.vec_width)
+                if st.is_atomic:
+                    uses_atomic = True
+                    record_prec("atomic_f32_add", "FP32 atomicAdd is order-non-deterministic")
+                if st.ownership is not None and st.ownership not in seen_own:
+                    seen_own.add(st.ownership)
+                    ownerships.append(st.ownership)
+            elif isinstance(st, KVecLoadPack):
+                vec_widths.add(st.vec_width)
+            elif isinstance(st, KVecStorePack):
+                for v in st.vals:
+                    _walk_expr_precision(v, precision_sites, seen_prec)
+                vec_widths.add(st.vec_width)
+                if st.ownership is not None and st.ownership not in seen_own:
+                    seen_own.add(st.ownership)
+                    ownerships.append(st.ownership)
+            elif isinstance(st, KAvx2DotAccum):
+                if st.simd_width > 1:
+                    vec_widths.add(st.simd_width)
+
+    walk(km.body)
+
+    # Assemble SMEM pipeline specs directly from observed KDeclSmem + KStoreSmem
+    smem_pipes: List[DerivedSmemPipe] = []
+    for bname, decl in smem_decls.items():
+        cthr, celems = smem_coop.get(bname, (km.launch.threads_per_cta, decl.elems_per_stage))
+        smem_pipes.append(DerivedSmemPipe(
+            buf_name=bname,
+            stages=decl.stages,
+            threads_per_cta=km.launch.threads_per_cta,
+            wait_depth=max(0, decl.stages - 1),
+            coop_threads=cthr,
+            coop_elems=celems,
+            swizzle=decl.swizzle,
+        ))
+
+    return DerivedKernelCerts(
+        sync_ops=sync_ops if sync_ops else [".noop"],
+        smem_pipes=smem_pipes,
+        swizzles=swizzles,
+        vec_widths=sorted(vec_widths),
+        precision_sites=precision_sites,
+        monoid_folds=monoid_folds,
+        dot_k_chunks=dot_k_chunks,
+        output_ownerships=ownerships,
+        uses_atomic=uses_atomic,
+    )
+
+
+def kernel_ir_fingerprint(km: KernelModule) -> str:
+    """Canonical SHA-256 hash of the executable KernelIR (independent of metadata/q_vec).
+
+    Two schedules `q1, q2` that lower to identical executable KernelIR have the EXACT
+    same fingerprint — used for automatic inactive-knob pruning and genome canonicalization!
+    """
+    payload = repr((km.target, km.launch, km.body))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]

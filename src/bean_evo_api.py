@@ -1,0 +1,385 @@
+"""First-Class Evolution Interface for Bean (Algorithm-Agnostic).
+
+Separates and makes independently serializable, mutable, and searchable:
+  1. Mathematical AST (`BeanProgram` <-> JSON / `.bean` / `.gbean`)
+  2. Algebraic Transformation Sequences (`TransformSeq` + dynamic `TransformSchema`)
+  3. Execution Schedules (`ScheduleSchema` + dynamic `q[D]` + explicit `ValidityConstraint`s)
+
+Mathematical immutability is strictly scoped to a single `CompilationCampaign` (pinning
+`spec_hash` + `NumericalContract`), while higher-level evolutionary processes remain free
+to mutate or synthesize arbitrary new `BeanProgram` ASTs and launch new campaigns.
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+import hashlib
+import json
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from bean_ast import (
+    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, IndexExpr,
+    LetStmt, MaskExpr, NumLit, Param, ParStmt, Stmt, StoreStmt,
+    TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+)
+from bean_typecheck import TypedProgram, typecheck_program
+from bean_sched import KnobSpec, ScheduleSchema, derive_schedule_schema
+from bean_lower import lower_typed_program
+from bean_analyze import kernel_ir_fingerprint
+from bean_kir import KernelModule
+
+
+# ============================================================================
+# 1. Independent JSON Serialization of Mathematical ASTs
+# ============================================================================
+
+def expr_to_dict(e: Expr) -> Dict[str, Any]:
+    if isinstance(e, NumLit):
+        return {"k": "NumLit", "v": e.value}
+    if isinstance(e, VarRef):
+        return {"k": "VarRef", "n": e.name}
+    if isinstance(e, IndexExpr):
+        return {
+            "k": "IndexExpr", "t": e.tensor,
+            "idx": [None if ix is None else expr_to_dict(ix) for ix in e.indices],
+            "T": e.transposed,
+        }
+    if isinstance(e, UnaryOp):
+        return {"k": "UnaryOp", "op": e.op, "a": expr_to_dict(e.arg)}
+    if isinstance(e, BinOp):
+        return {"k": "BinOp", "op": e.op, "l": expr_to_dict(e.lhs), "r": expr_to_dict(e.rhs)}
+    if isinstance(e, MaskExpr):
+        return {"k": "MaskExpr", "c": expr_to_dict(e.cond), "t": expr_to_dict(e.true_val), "f": expr_to_dict(e.false_val)}
+    if isinstance(e, ContractExpr):
+        return {"k": "ContractExpr", "id": e.node_id, "l": expr_to_dict(e.lhs), "r": expr_to_dict(e.rhs)}
+    if isinstance(e, TupleExpr):
+        return {"k": "TupleExpr", "el": [expr_to_dict(x) for x in e.elems]}
+    if isinstance(e, TileFoldExpr):
+        return {
+            "k": "TileFoldExpr", "id": e.node_id, "v": e.var, "b": e.bound, "m": e.monoid,
+            "st": [stmt_to_dict(s) for s in e.body_stmts], "res": expr_to_dict(e.result),
+        }
+    raise TypeError(f"Unknown Expr {type(e)}")
+
+
+def expr_from_dict(d: Dict[str, Any]) -> Expr:
+    k = d["k"]
+    if k == "NumLit":
+        return NumLit(float(d["v"]))
+    if k == "VarRef":
+        return VarRef(d["n"])
+    if k == "IndexExpr":
+        return IndexExpr(d["t"], [None if ix is None else expr_from_dict(ix) for ix in d["idx"]], bool(d["T"]))
+    if k == "UnaryOp":
+        return UnaryOp(d["op"], expr_from_dict(d["a"]))
+    if k == "BinOp":
+        return BinOp(d["op"], expr_from_dict(d["l"]), expr_from_dict(d["r"]))
+    if k == "MaskExpr":
+        return MaskExpr(expr_from_dict(d["c"]), expr_from_dict(d["t"]), expr_from_dict(d["f"]))
+    if k == "ContractExpr":
+        return ContractExpr(d["id"], expr_from_dict(d["l"]), expr_from_dict(d["r"]))
+    if k == "TupleExpr":
+        return TupleExpr([expr_from_dict(x) for x in d["el"]])
+    if k == "TileFoldExpr":
+        return TileFoldExpr(d["id"], d["v"], d["b"], d["m"], [stmt_from_dict(s) for s in d["st"]], expr_from_dict(d["res"]))
+    raise ValueError(f"Unknown Expr kind {k!r}")
+
+
+def stmt_to_dict(s: Stmt) -> Dict[str, Any]:
+    if isinstance(s, ParStmt):
+        return {"k": "ParStmt", "id": s.node_id, "v": s.var, "b": s.bound, "body": [stmt_to_dict(x) for x in s.body]}
+    if isinstance(s, LetStmt):
+        return {"k": "LetStmt", "tgts": list(s.targets), "rhs": expr_to_dict(s.rhs)}
+    if isinstance(s, StoreStmt):
+        return {
+            "k": "StoreStmt", "id": s.node_id, "t": s.target,
+            "idx": [expr_to_dict(x) for x in s.indices], "rhs": expr_to_dict(s.rhs), "atom": s.is_atomic,
+        }
+    raise TypeError(f"Unknown Stmt {type(s)}")
+
+
+def stmt_from_dict(d: Dict[str, Any]) -> Stmt:
+    k = d["k"]
+    if k == "ParStmt":
+        return ParStmt(d["id"], d["v"], d["b"], [stmt_from_dict(x) for x in d["body"]])
+    if k == "LetStmt":
+        return LetStmt(list(d["tgts"]), expr_from_dict(d["rhs"]))
+    if k == "StoreStmt":
+        return StoreStmt(d["id"], d["t"], [expr_from_dict(x) for x in d["idx"]], expr_from_dict(d["rhs"]), bool(d["atom"]))
+    raise ValueError(f"Unknown Stmt kind {k!r}")
+
+
+def program_to_dict(prog: BeanProgram) -> Dict[str, Any]:
+    return {
+        "name": prog.name,
+        "inputs": [{"n": p.name, "dt": p.dtype, "sh": list(p.shape)} for p in prog.inputs],
+        "outputs": [{"n": p.name, "dt": p.dtype, "sh": list(p.shape)} for p in prog.outputs],
+        "body": [stmt_to_dict(s) for s in prog.body],
+    }
+
+
+def program_from_dict(d: Dict[str, Any]) -> BeanProgram:
+    ins = [Param(p["n"], p["dt"], list(p["sh"]), is_output=False) for p in d["inputs"]]
+    outs = [Param(p["n"], p["dt"], list(p["sh"]), is_output=True) for p in d["outputs"]]
+    return BeanProgram(d["name"], ins, outs, [stmt_from_dict(s) for s in d["body"]])
+
+
+def math_spec_hash(prog: BeanProgram) -> str:
+    payload = json.dumps(program_to_dict(prog), sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+# ============================================================================
+# 2. Independently Serializable & Searchable Algebraic Transform Sequences
+# ============================================================================
+
+@dataclass(frozen=True)
+class TransformStep:
+    rule: str                   # 'commute_binop' | 'rsqrt_to_inv_sqrt' | 'inv_sqrt_to_rsqrt'
+    site_idx: int               # 0-based index of matching AST site in preorder traversal
+    preserves_exact_real: bool = True
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"rule": self.rule, "site_idx": self.site_idx, "exact": self.preserves_exact_real}
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> TransformStep:
+        return TransformStep(d["rule"], int(d["site_idx"]), bool(d.get("exact", True)))
+
+
+@dataclass
+class TransformSeq:
+    steps: List[TransformStep] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"steps": [s.to_dict() for s in self.steps]}
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> TransformSeq:
+        return TransformSeq([TransformStep.from_dict(s) for s in d.get("steps", [])])
+
+
+def _map_expr_tree(prog: BeanProgram, fn: Callable[[Expr], Expr]) -> BeanProgram:
+    def me(e: Expr) -> Expr:
+        if isinstance(e, UnaryOp):
+            return fn(UnaryOp(e.op, me(e.arg)))
+        if isinstance(e, BinOp):
+            return fn(BinOp(e.op, me(e.lhs), me(e.rhs)))
+        if isinstance(e, MaskExpr):
+            return fn(MaskExpr(me(e.cond), me(e.true_val), me(e.false_val)))
+        if isinstance(e, TupleExpr):
+            return fn(TupleExpr([me(x) for x in e.elems]))
+        if isinstance(e, TileFoldExpr):
+            return fn(TileFoldExpr(e.node_id, e.var, e.bound, e.monoid, [ms(s) for s in e.body_stmts], me(e.result)))
+        return fn(e)
+
+    def ms(s: Stmt) -> Stmt:
+        if isinstance(s, ParStmt):
+            return ParStmt(s.node_id, s.var, s.bound, [ms(x) for x in s.body])
+        if isinstance(s, LetStmt):
+            return LetStmt(list(s.targets), me(s.rhs))
+        if isinstance(s, StoreStmt):
+            return StoreStmt(s.node_id, s.target, [me(ix) for ix in s.indices], me(s.rhs), s.is_atomic)
+        return s
+
+    return BeanProgram(prog.name, list(prog.inputs), list(prog.outputs), [ms(s) for s in prog.body])
+
+
+def apply_transform_seq(prog: BeanProgram, seq: TransformSeq) -> BeanProgram:
+    """Apply an ordered sequence of algebraic rewrite steps to a BeanProgram."""
+    cur = prog
+    for step in seq.steps:
+        seen = [0]
+        if step.rule == "commute_binop":
+            def rw(e: Expr) -> Expr:
+                if isinstance(e, BinOp) and e.op in ("+", "*") and e.lhs != e.rhs:
+                    idx = seen[0]; seen[0] += 1
+                    if idx == step.site_idx:
+                        return BinOp(e.op, e.rhs, e.lhs)
+                return e
+            cur = _map_expr_tree(cur, rw)
+        elif step.rule == "rsqrt_to_inv_sqrt":
+            def rw2(e: Expr) -> Expr:
+                if isinstance(e, UnaryOp) and e.op == "rsqrt":
+                    idx = seen[0]; seen[0] += 1
+                    if idx == step.site_idx:
+                        return BinOp("/", NumLit(1.0), UnaryOp("sqrt", e.arg))
+                return e
+            cur = _map_expr_tree(cur, rw2)
+        elif step.rule == "inv_sqrt_to_rsqrt":
+            def rw3(e: Expr) -> Expr:
+                if isinstance(e, BinOp) and e.op == "/" and isinstance(e.lhs, NumLit) and e.lhs.value == 1.0 and isinstance(e.rhs, UnaryOp) and e.rhs.op == "sqrt":
+                    idx = seen[0]; seen[0] += 1
+                    if idx == step.site_idx:
+                        return UnaryOp("rsqrt", e.rhs.arg)
+                return e
+            cur = _map_expr_tree(cur, rw3)
+        else:
+            raise BeanCompileError(f"Unknown algebraic transform rule {step.rule!r}")
+    return cur
+
+
+def discover_transform_schema(prog: BeanProgram) -> List[TransformStep]:
+    """Dynamically enumerate all valid single-step algebraic rewrites for any BeanProgram."""
+    avail: List[TransformStep] = []
+    counts = {"commute": 0, "rsqrt": 0, "inv_sqrt": 0}
+
+    def scan(e: Expr) -> Expr:
+        if isinstance(e, BinOp) and e.op in ("+", "*") and e.lhs != e.rhs:
+            avail.append(TransformStep("commute_binop", counts["commute"], True))
+            counts["commute"] += 1
+        if isinstance(e, UnaryOp) and e.op == "rsqrt":
+            avail.append(TransformStep("rsqrt_to_inv_sqrt", counts["rsqrt"], True))
+            counts["rsqrt"] += 1
+        if isinstance(e, BinOp) and e.op == "/" and isinstance(e.lhs, NumLit) and e.lhs.value == 1.0 and isinstance(e.rhs, UnaryOp) and e.rhs.op == "sqrt":
+            avail.append(TransformStep("inv_sqrt_to_rsqrt", counts["inv_sqrt"], True))
+            counts["inv_sqrt"] += 1
+        return e
+
+    _map_expr_tree(prog, scan)
+    return avail
+
+
+# ============================================================================
+# 3. Explicit Schedule Validity Constraints & Hardware Limits
+# ============================================================================
+
+@dataclass(frozen=True)
+class HardwareLimits:
+    max_smem_bytes: int = 49152         # 48 KB default (98304 with opt-in)
+    max_threads_per_cta: int = 1024
+    max_spill_bytes: int = 0
+
+
+@dataclass
+class ValidityResult:
+    valid: bool
+    violations: List[str]
+    smem_bytes: int
+    threads_per_cta: int
+    canonical_q: List[int]
+
+
+def check_schedule_validity(
+    tp: TypedProgram,
+    schema: ScheduleSchema,
+    q: List[int],
+    limits: HardwareLimits = HardwareLimits(),
+) -> ValidityResult:
+    """Explicitly validate any schedule vector `q` against structural and hardware constraints."""
+    violations: List[str] = []
+    if len(q) != schema.dim:
+        return ValidityResult(False, [f"len(q)={len(q)} != schema.dim={schema.dim}"], 0, 0, [])
+    for d, (val, knob) in enumerate(zip(q, schema.knobs)):
+        if val < 0 or val >= knob.limit:
+            violations.append(f"q[{d}] ({knob.key})={val} out of [0, {knob.limit})")
+    if violations:
+        return ValidityResult(False, violations, 0, 0, [])
+
+    q_canon = schema.canonicalize(q)
+    sched = schema.unpack(q_canon)
+    km = lower_typed_program(tp, schema.target, sched, q_canon)
+
+    if schema.target == "cuda":
+        if km.launch.threads_per_cta > limits.max_threads_per_cta:
+            violations.append(f"threads_per_cta={km.launch.threads_per_cta} > {limits.max_threads_per_cta}")
+        if km.launch.dynamic_smem_bytes > limits.max_smem_bytes:
+            violations.append(f"dynamic_smem_bytes={km.launch.dynamic_smem_bytes} > {limits.max_smem_bytes}")
+        if "p0.tile_m" in sched and "p0.warps" in sched:
+            if int(sched["p0.tile_m"]) < int(sched["p0.warps"]):
+                violations.append(f"tile_m={sched['p0.tile_m']} < warps={sched['p0.warps']} (idle warps)")
+
+    return ValidityResult(
+        valid=(len(violations) == 0),
+        violations=violations,
+        smem_bytes=km.launch.dynamic_smem_bytes,
+        threads_per_cta=km.launch.threads_per_cta,
+        canonical_q=q_canon,
+    )
+
+
+def schema_to_dict(schema: ScheduleSchema) -> Dict[str, Any]:
+    return {
+        "program": schema.program_name,
+        "target": schema.target,
+        "dim": schema.dim,
+        "knobs": [
+            {"key": k.key, "values": k.values, "default_idx": k.default_idx, "scope": k.scope}
+            for k in schema.knobs
+        ],
+        "pruned_knobs": list(schema.pruned_knobs),
+    }
+
+
+# ============================================================================
+# 4. Campaign-Scoped Mathematical Immutability (`CompilationCampaign`)
+# ============================================================================
+
+@dataclass(frozen=True)
+class NumericalContract:
+    max_abs_err: float = 1e-3
+    require_zero_spill: bool = True
+    require_exact_transforms: bool = True
+
+
+class CompilationCampaign:
+    """Pins a mathematical AST (`spec_hash`) and numerical contract for ONE campaign.
+
+    Inside this campaign, `self.spec` is strictly immutable — schedule and transform search
+    cannot silently alter the target math. Higher-level meta-evolution can mutate or synthesize
+    arbitrary new `BeanProgram` ASTs and instantiate a fresh `CompilationCampaign` for each.
+    """
+
+    def __init__(
+        self,
+        spec: BeanProgram,
+        target: str = "cuda",
+        contract: NumericalContract = NumericalContract(),
+        hw_limits: HardwareLimits = HardwareLimits(),
+    ):
+        self._spec_json = json.dumps(program_to_dict(spec), sort_keys=True)
+        self._spec = program_from_dict(json.loads(self._spec_json))  # Defensive immutable copy
+        self.spec_hash = math_spec_hash(self._spec)
+        self.typed_spec = typecheck_program(self._spec)
+        self.target = target
+        self.contract = contract
+        self.hw_limits = hw_limits
+        self.schedule_schema = derive_schedule_schema(self.typed_spec, target=target, prune_inactive=True)
+        self.transform_schema = discover_transform_schema(self._spec)
+
+    @property
+    def spec(self) -> BeanProgram:
+        # Return fresh deserialized copy so caller mutations cannot corrupt campaign spec!
+        return program_from_dict(json.loads(self._spec_json))
+
+    def materialize(
+        self,
+        q_vec: List[int],
+        transforms: Optional[TransformSeq] = None,
+    ) -> Tuple[KernelModule, ValidityResult, str]:
+        """Validate transforms + schedule under campaign constraints and lower to KernelModule."""
+        tseq = transforms or TransformSeq()
+        if self.contract.require_exact_transforms:
+            for st in tseq.steps:
+                if not st.preserves_exact_real:
+                    raise BeanCompileError(f"Campaign forbids non-exact transform {st.rule!r}")
+        prog_t = apply_transform_seq(self.spec, tseq)
+        tp_t = typecheck_program(prog_t)
+        schema_t = derive_schedule_schema(tp_t, target=self.target, prune_inactive=True)
+        val = check_schedule_validity(tp_t, schema_t, q_vec, self.hw_limits)
+        if not val.valid:
+            raise BeanCompileError(f"Invalid schedule for campaign {self.spec_hash}: {val.violations}")
+        km = lower_typed_program(tp_t, self.target, schema_t.unpack(val.canonical_q), val.canonical_q)
+        return km, val, kernel_ir_fingerprint(km)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "spec_hash": self.spec_hash,
+            "spec": json.loads(self._spec_json),
+            "target": self.target,
+            "schedule_schema": schema_to_dict(self.schedule_schema),
+            "transform_schema": [t.to_dict() for t in self.transform_schema],
+            "contract": {
+                "max_abs_err": self.contract.max_abs_err,
+                "require_zero_spill": self.contract.require_zero_spill,
+                "require_exact_transforms": self.contract.require_exact_transforms,
+            },
+        }

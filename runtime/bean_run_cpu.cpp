@@ -1,0 +1,162 @@
+// Bean 100% Generic CPU Kernel Runner, Anti-Hack Auditor & LLC-Flushed Timer
+//
+// ZERO operator-specific code! Compiles ANY Bean-generated C++17+OpenMP+AVX2 kernel into `.so`,
+// invokes `<sym>_dispatch(void** args)` via dlopen/dlsym, audits Poison-NaN + 16 KB canaries
+// against FP64 AST-interpreter reference binaries, and runs 96 MB LLC-flushed timing.
+
+#include <dlfcn.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+static constexpr size_t kCanaryU32   = 4096;
+static constexpr uint32_t kCanaryPat = 0xDEADBEEFu;
+static constexpr uint32_t kPoisonNaN = 0x7FC0BEEFu;
+
+using DispatchFn = void(*)(void**);
+
+static bool read_bin(const std::string &path, std::vector<uint8_t> &out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return false;
+    size_t sz = (size_t)f.tellg();
+    f.seekg(0);
+    out.resize(sz);
+    return (sz == 0) || bool(f.read(reinterpret_cast<char *>(out.data()), sz));
+}
+
+struct CpuArg {
+    std::string kind;
+    std::string path;
+    std::string ref_path;
+    size_t      count = 0;
+    float       fval  = 0.0f;
+    int         ival  = 0;
+    std::vector<uint32_t> in_buf;
+    std::vector<uint32_t> out_raw;
+};
+
+int main(int argc, char **argv) {
+    std::string cpp_path, sym;
+    int iters = 0, is_atomic = 0;
+    double tol = 1e-3;
+    std::vector<CpuArg> entries;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if      (a == "--cpp"    && i + 1 < argc) cpp_path  = argv[++i];
+        else if (a == "--sym"    && i + 1 < argc) sym       = argv[++i];
+        else if (a == "--iters"  && i + 1 < argc) iters     = std::atoi(argv[++i]);
+        else if (a == "--tol"    && i + 1 < argc) tol       = std::atof(argv[++i]);
+        else if (a == "--atomic" && i + 1 < argc) is_atomic = std::atoi(argv[++i]);
+        else if (a == "--in-f32" && i + 1 < argc) {
+            CpuArg e; e.kind = "in_f32"; e.path = argv[++i]; entries.push_back(e);
+        } else if (a == "--in-i32" && i + 1 < argc) {
+            CpuArg e; e.kind = "in_i32"; e.path = argv[++i]; entries.push_back(e);
+        } else if (a == "--in-scalar-f32" && i + 1 < argc) {
+            CpuArg e; e.kind = "in_scalar_f32"; e.fval = std::strtof(argv[++i], nullptr); entries.push_back(e);
+        } else if (a == "--out-f32" && i + 1 < argc) {
+            std::string s = argv[++i];
+            size_t col = s.find(':');
+            CpuArg e; e.kind = "out_f32";
+            e.count = (size_t)std::strtoull(s.substr(0, col).c_str(), nullptr, 10);
+            e.ref_path = (col == std::string::npos) ? "-" : s.substr(col + 1);
+            entries.push_back(e);
+        } else if (a == "--dim" && i + 1 < argc) {
+            CpuArg e; e.kind = "dim"; e.ival = std::atoi(argv[++i]); entries.push_back(e);
+        }
+    }
+
+    std::string so_path = cpp_path + ".so";
+    std::string cmd = "g++ -O3 -march=native -fopenmp -shared -fPIC " + cpp_path + " -o " + so_path;
+    if (std::system(cmd.c_str()) != 0) {
+        std::printf("{\"passed\":false,\"reason\":\"GCC_FAIL\"}\n"); return 1;
+    }
+    void *handle = dlopen(so_path.c_str(), RTLD_NOW);
+    if (!handle) { std::printf("{\"passed\":false,\"reason\":\"DLOPEN_FAIL\"}\n"); return 1; }
+    auto fn = reinterpret_cast<DispatchFn>(dlsym(handle, (sym + "_dispatch").c_str()));
+    if (!fn) { std::printf("{\"passed\":false,\"reason\":\"DLSYM_FAIL\"}\n"); dlclose(handle); return 1; }
+
+    std::vector<void*> args;
+    for (auto &e : entries) {
+        if (e.kind == "in_f32" || e.kind == "in_i32") {
+            std::vector<uint8_t> raw;
+            if (!read_bin(e.path, raw)) {
+                std::printf("{\"passed\":false,\"reason\":\"READ_IN_FAIL\"}\n"); return 1;
+            }
+            e.in_buf.resize((raw.size() + 3) / 4, 0u);
+            if (!raw.empty()) std::memcpy(e.in_buf.data(), raw.data(), raw.size());
+            args.push_back(e.in_buf.data());
+        } else if (e.kind == "in_scalar_f32") {
+            args.push_back(&e.fval);
+        } else if (e.kind == "out_f32") {
+            e.out_raw.assign(e.count + 2 * kCanaryU32, kCanaryPat);
+            for (size_t i = 0; i < e.count; ++i)
+                e.out_raw[kCanaryU32 + i] = is_atomic ? 0u : kPoisonNaN;
+            args.push_back(e.out_raw.data() + kCanaryU32);
+        } else if (e.kind == "dim") {
+            args.push_back(&e.ival);
+        }
+    }
+
+    fn(args.data());
+
+    double max_abs = 0.0;
+    for (auto &e : entries) {
+        if (e.kind != "out_f32") continue;
+        for (size_t i = 0; i < kCanaryU32; ++i) {
+            if (e.out_raw[i] != kCanaryPat || e.out_raw[kCanaryU32 + e.count + i] != kCanaryPat) {
+                std::printf("{\"passed\":false,\"reason\":\"CANARY_CORRUPT\"}\n"); std::fflush(stdout); return 1;
+            }
+        }
+        std::vector<uint8_t> ref_bytes;
+        bool has_ref = (e.ref_path != "-");
+        if (has_ref && !read_bin(e.ref_path, ref_bytes)) {
+            std::printf("{\"passed\":false,\"reason\":\"READ_REF_FAIL\"}\n"); std::fflush(stdout); return 1;
+        }
+        const float *ref = has_ref ? reinterpret_cast<const float *>(ref_bytes.data()) : nullptr;
+        for (size_t i = 0; i < e.count; ++i) {
+            float v; std::memcpy(&v, &e.out_raw[kCanaryU32 + i], 4);
+            if (!std::isfinite(v)) {
+                std::printf("{\"passed\":false,\"reason\":\"NAN_OR_UNWRITTEN\"}\n"); std::fflush(stdout); return 1;
+            }
+            if (has_ref) {
+                double err = std::fabs((double)v - (double)ref[i]);
+                if (err > max_abs) max_abs = err;
+            }
+        }
+    }
+    if (max_abs > tol) {
+        std::printf("{\"passed\":false,\"reason\":\"ERR_EXCEEDS_TOL\",\"max_abs_err\":%.6e,\"tol\":%.6e}\n", max_abs, tol);
+        std::fflush(stdout);
+        return 1;
+    }
+
+    double cand_ms = 0.0;
+    if (iters > 0) {
+        std::vector<uint32_t> llc(24 * 1024 * 1024, 1u); // 96 MB LLC flush
+        std::vector<double> ts;
+        for (int it = 0; it < iters; ++it) {
+            uint32_t acc = 0;
+            for (size_t i = 0; i < llc.size(); i += 16) { llc[i] ^= (uint32_t)(it + 1); acc += llc[i]; }
+            volatile uint32_t sink = acc; (void)sink;
+            auto t0 = std::chrono::steady_clock::now();
+            fn(args.data());
+            auto t1 = std::chrono::steady_clock::now();
+            ts.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        std::sort(ts.begin(), ts.end());
+        cand_ms = ts[ts.size() / 2];
+    }
+
+    std::printf("{\"passed\":true,\"max_abs_err\":%.6e,\"cand_ms\":%.4f}\n", max_abs, cand_ms);
+    std::fflush(stdout);
+    // Do not dlclose OpenMP .so while libgomp worker pool is alive; OS reclaims on exit.
+    return 0;
+}
