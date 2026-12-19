@@ -13,13 +13,16 @@ $(BUILD):
 lean_core:
 	cd lean && lake build
 
-runtime: $(BUILD)/bean_run_cuda $(BUILD)/bean_run_cpu
+runtime: $(BUILD)/bean_run_cuda $(BUILD)/bean_run_cpu $(BUILD)/libbean_alg_vm.so
 
 $(BUILD)/bean_run_cuda: runtime/bean_run_cuda.cu | $(BUILD)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) $< -o $@ -lnvrtc -lcuda
 
 $(BUILD)/bean_run_cpu: runtime/bean_run_cpu.cpp | $(BUILD)
 	$(CXX) -O3 -std=c++17 -march=native -fopenmp $< -o $@ -ldl
+
+$(BUILD)/libbean_alg_vm.so: runtime/bean_alg_vm.cu | $(BUILD)
+	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -shared -Xcompiler -fPIC $< -o $@
 
 compile: lean_core
 	mkdir -p out

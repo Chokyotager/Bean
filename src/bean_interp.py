@@ -514,17 +514,19 @@ def _interpret_core(
     cnt = counters if counters is not None else {"steps": 0, "oracles": 0}
 
     def check_step_budget() -> None:
-        cnt["steps"] += 1
         if budget is not None:
-            if cnt["steps"] > budget.max_steps:
+            if cnt["steps"] >= budget.max_steps:
                 raise BeanNumericalDomainError(
-                    "step_budget_exceeded", f"Step budget exceeded ({cnt['steps']} > {budget.max_steps})"
+                    "step_budget_exceeded", f"Step budget exceeded ({cnt['steps']} >= {budget.max_steps})"
                 )
+            cnt["steps"] += 1
             if (cnt["steps"] & 1023) == 0:
                 if (time.perf_counter() - t_start) * 1000.0 > budget.max_wall_ms:
                     raise BeanNumericalDomainError(
                         "wall_budget_exceeded", f"Wall time exceeded {budget.max_wall_ms} ms"
                     )
+        else:
+            cnt["steps"] += 1
 
     def resolve_bound(bound: str, env: Dict[str, Any]) -> int:
         if bound.isdigit():
@@ -630,12 +632,12 @@ def _interpret_core(
                 raise BeanCompileError(f"Oracle {e.oracle} expected vector arg")
             for xv in vec:
                 _check_finite(float(xv), f"oracle({e.oracle}) arg")
-            cnt["oracles"] += 1
-            if budget is not None and cnt["oracles"] > budget.max_oracle_evals:
+            if budget is not None and cnt["oracles"] >= budget.max_oracle_evals:
                 raise BeanNumericalDomainError(
                     "oracle_budget_exceeded",
-                    f"Oracle eval budget exceeded ({cnt['oracles']} > {budget.max_oracle_evals})",
+                    f"Oracle eval budget exceeded ({cnt['oracles']} >= {budget.max_oracle_evals})",
                 )
+            cnt["oracles"] += 1
             # Strictly read-only isolated copy passed to external objective
             ro_vec = tuple(float(x) for x in vec)
             res = float(oracle_fns[e.oracle](ro_vec))
@@ -791,6 +793,8 @@ def _interpret_core(
         raise BeanCompileError(f"Interpreter unsupported expr {type(e).__name__}")
 
     def exec_stmt(st: Stmt, env: Dict[str, Any]) -> None:
+        if budget is not None:
+            check_step_budget()
         if isinstance(st, ParStmt):
             bound = resolve_bound(st.bound, env)
             penv = dict(env)

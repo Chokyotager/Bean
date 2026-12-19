@@ -24,7 +24,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from bean_ast import BeanCompileError, BeanProgram
 from bean_gbean import GBeanFile
@@ -35,6 +35,7 @@ from bean_interp import (
 )
 from bean_lower import lower_typed_program
 from bean_emit import emit_cpu, emit_lean
+from bean_cuda_vm import CudaAlgVM, OBJ_KIND_MAP
 
 
 # ============================================================================
@@ -291,39 +292,320 @@ class CompiledBeanAlgorithm:
 
 
 # ============================================================================
-# Independent Task Distributions & Meta-Optimization Campaign
+# Frozen Objective Implementations & Deep-Frozen Task Distributions
 # ============================================================================
 
-@dataclass(frozen=True)
+def _freeze_value(v: Any) -> Any:
+    """Recursively deep-freeze Python values into canonical JSON-serializable immutable forms."""
+    if isinstance(v, (bool, int, float, str)) or v is None:
+        return v
+    if isinstance(v, (list, tuple)):
+        return tuple(_freeze_value(x) for x in v)
+    if isinstance(v, dict):
+        return tuple(sorted((str(k), _freeze_value(val)) for k, val in v.items()))
+    return repr(v)
+
+
+def _hash_callable_impl(fn: Callable[..., Any]) -> str:
+    """Hash a Python callable's bytecode, constants, names, defaults, and live closure cell snapshots."""
+    h = hashlib.sha256()
+    code = getattr(fn, "__code__", None)
+    if code is not None:
+        h.update(code.co_code)
+        h.update(repr(code.co_consts).encode("utf-8"))
+        h.update(repr(code.co_names).encode("utf-8"))
+        h.update(repr(code.co_varnames).encode("utf-8"))
+    else:
+        h.update(repr(type(fn)).encode("utf-8"))
+    defaults = getattr(fn, "__defaults__", None)
+    if defaults is not None:
+        h.update(repr(_freeze_value(defaults)).encode("utf-8"))
+    closure = getattr(fn, "__closure__", None)
+    if closure is not None:
+        for cell in closure:
+            try:
+                cv = cell.cell_contents
+            except ValueError:
+                cv = "<empty>"
+            # If a closure captures another callable, hash it recursively too
+            if callable(cv) and hasattr(cv, "__code__"):
+                h.update(_hash_callable_impl(cv).encode("utf-8"))
+            else:
+                h.update(repr(_freeze_value(cv)).encode("utf-8"))
+    return h.hexdigest()
+
+
+class FrozenObjective:
+    """Tamper-evident, immutable objective specification (implementation + numeric parameters).
+
+    Supports BOTH:
+      - Device-native parametric objectives (`quadratic`, `rosenbrock`, `rastrigin`, `ackley`,
+        `schedule_landscape`) that execute identically on Python FP64, C++17, AND the CUDA VM!
+      - Frozen host callables (`host_callable`) whose code bytecode + closure snapshots are
+        SHA-256 pinned at construction and re-verified before every evaluation.
+    """
+
+    _LOCKED = frozenset({
+        "_kind", "_shift", "_scale", "_weights", "_alpha", "_host_fn", "_frozen_sha256",
+        "kind", "shift", "scale", "weights", "alpha",
+    })
+
+    def __init__(
+        self,
+        kind: str,
+        shift: Sequence[float] = (),
+        scale: Sequence[float] = (),
+        weights: Sequence[float] = (),
+        alpha: float = 10.0,
+        host_fn: Optional[Callable[[Tuple[float, ...]], float]] = None,
+    ):
+        object.__setattr__(self, "_ready", False)
+        if kind not in OBJ_KIND_MAP and kind != "host_callable":
+            raise BeanCompileError(f"Unsupported FrozenObjective kind {kind!r}")
+        if kind == "host_callable" and host_fn is None:
+            raise BeanCompileError("FrozenObjective(kind='host_callable') requires host_fn")
+        sh = tuple(float(x) for x in shift)
+        sc = tuple(float(x) for x in scale)
+        wt = tuple(float(x) for x in weights)
+        al = float(alpha)
+
+        object.__setattr__(self, "_kind", kind)
+        object.__setattr__(self, "_shift", sh)
+        object.__setattr__(self, "_scale", sc)
+        object.__setattr__(self, "_weights", wt)
+        object.__setattr__(self, "_alpha", al)
+        object.__setattr__(self, "_host_fn", host_fn)
+        sha = self._compute_sha256()
+        object.__setattr__(self, "_frozen_sha256", sha)
+        object.__setattr__(self, "_ready", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_ready", False) and name in self._LOCKED:
+            raise AttributeError(f"FrozenObjective attribute {name!r} is immutable")
+        object.__setattr__(self, name, value)
+
+    @property
+    def kind(self) -> str:
+        return self._kind
+
+    @property
+    def shift(self) -> Tuple[float, ...]:
+        return self._shift
+
+    @property
+    def scale(self) -> Tuple[float, ...]:
+        return self._scale
+
+    @property
+    def weights(self) -> Tuple[float, ...]:
+        return self._weights
+
+    @property
+    def alpha(self) -> float:
+        return self._alpha
+
+    @property
+    def is_device_native(self) -> bool:
+        return self._kind in OBJ_KIND_MAP
+
+    def _compute_sha256(self) -> str:
+        payload: Dict[str, Any] = {
+            "kind": self._kind,
+            "shift": list(self._shift),
+            "scale": list(self._scale),
+            "weights": list(self._weights),
+            "alpha": self._alpha,
+        }
+        if self._kind == "host_callable":
+            assert self._host_fn is not None
+            payload["host_impl_sha256"] = _hash_callable_impl(self._host_fn)
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def sha256(self) -> str:
+        self.verify_integrity()
+        return self._frozen_sha256
+
+    def verify_integrity(self) -> None:
+        actual = self._compute_sha256()
+        if actual != self._frozen_sha256:
+            raise BeanCompileError(
+                f"FrozenObjective integrity failure ({self._kind}): live SHA-256 {actual[:16]} != frozen {self._frozen_sha256[:16]}"
+            )
+
+    def __call__(self, x: Tuple[float, ...]) -> float:
+        self.verify_integrity()
+        if self._kind == "host_callable":
+            assert self._host_fn is not None
+            return float(self._host_fn(tuple(float(v) for v in x)))
+        D = len(x)
+        sh = self._shift + (0.0,) * max(0, D - len(self._shift))
+        sc = self._scale + (1.0,) * max(0, D - len(self._scale))
+        wt = self._weights + (1.0,) * max(0, D - len(self._weights))
+        if self._kind == "quadratic":
+            return sum(sc[i] * (x[i] - sh[i]) ** 2 for i in range(D))
+        if self._kind == "rosenbrock":
+            tot = 0.0
+            for j in range(0, D - 1, 2):
+                a = x[j] - sh[j]
+                b = x[j + 1] - sh[j + 1]
+                tot += (1.0 - a) ** 2 + self._alpha * (b - a * a) ** 2
+            return tot
+        if self._kind == "rastrigin":
+            return 10.0 * D + sum((x[i] - sh[i]) ** 2 - 10.0 * math.cos(2.0 * math.pi * (x[i] - sh[i])) for i in range(D))
+        if self._kind == "ackley":
+            s1 = sum((x[i] - sh[i]) ** 2 for i in range(D))
+            s2 = sum(math.cos(2.0 * math.pi * (x[i] - sh[i])) for i in range(D))
+            return -20.0 * math.exp(-0.2 * math.sqrt(s1 / D)) - math.exp(s2 / D) + 20.0 + math.e
+        if self._kind == "schedule_landscape":
+            tot = 0.0
+            for i in range(D):
+                lim = max(1, int(sc[i]))
+                q = abs(int(round(x[i] * 2.0))) % lim
+                tot += wt[i] * abs(float(q) - sh[i])
+            return tot
+        raise BeanCompileError(f"Unknown FrozenObjective kind {self._kind!r}")
+
+    @staticmethod
+    def quadratic(shift: Sequence[float], scale: Sequence[float]) -> FrozenObjective:
+        return FrozenObjective("quadratic", shift=shift, scale=scale)
+
+    @staticmethod
+    def rosenbrock(shift: Sequence[float], alpha: float = 10.0) -> FrozenObjective:
+        return FrozenObjective("rosenbrock", shift=shift, alpha=alpha)
+
+    @staticmethod
+    def rastrigin(shift: Sequence[float]) -> FrozenObjective:
+        return FrozenObjective("rastrigin", shift=shift)
+
+    @staticmethod
+    def ackley(shift: Sequence[float]) -> FrozenObjective:
+        return FrozenObjective("ackley", shift=shift)
+
+    @staticmethod
+    def schedule_landscape(
+        opt_coords: Sequence[float], limits: Sequence[int], weights: Sequence[float]
+    ) -> FrozenObjective:
+        return FrozenObjective("schedule_landscape", shift=opt_coords, scale=[float(l) for l in limits], weights=weights)
+
+    @staticmethod
+    def from_callable(fn: Callable[[Tuple[float, ...]], float]) -> FrozenObjective:
+        return FrozenObjective("host_callable", host_fn=fn)
+
+
 class TaskInstance:
-    """Single isolated optimization task with read-only external objective."""
+    """Single isolated, deeply-frozen optimization task with SHA-256-pinned objective & inputs."""
 
-    task_id: str
-    dims: Dict[str, int]
-    inputs: Dict[str, Any]
-    oracle_fn: Callable[[Tuple[float, ...]], float]
-    oracle_name: str = "eval_obj"
-    solution_output: str = "out_x"
-    spec_metadata: Dict[str, Any] = field(default_factory=dict)
+    _LOCKED = frozenset({
+        "_task_id", "_dims_frozen", "_inputs_frozen", "_objective",
+        "_oracle_name", "_solution_output", "_meta_json", "_frozen_digest",
+        "task_id", "dims", "inputs", "objective", "oracle_fn", "oracle_name", "solution_output",
+    })
 
-    def digest(self) -> str:
+    def __init__(
+        self,
+        task_id: str,
+        dims: Dict[str, int],
+        inputs: Dict[str, Any],
+        oracle_fn: Optional[Callable[[Tuple[float, ...]], float]] = None,
+        oracle_name: str = "eval_obj",
+        solution_output: str = "out_x",
+        spec_metadata: Optional[Dict[str, Any]] = None,
+        objective: Optional[FrozenObjective] = None,
+    ):
+        object.__setattr__(self, "_ready", False)
+        if objective is None:
+            if oracle_fn is None:
+                raise BeanCompileError(f"TaskInstance {task_id!r} requires either `objective` or `oracle_fn`")
+            obj = oracle_fn if isinstance(oracle_fn, FrozenObjective) else FrozenObjective.from_callable(oracle_fn)
+        else:
+            obj = objective
+
+        dims_f = tuple(sorted((str(k), int(v)) for k, v in dims.items()))
+        if not dims_f or any(v <= 0 for _, v in dims_f):
+            raise BeanCompileError(f"TaskInstance {task_id!r} requires positive dims, got {dims}")
+        inputs_f = tuple(
+            sorted(
+                (str(k), tuple(float(x) if isinstance(x, float) else int(x) for x in v) if isinstance(v, (list, tuple)) else v)
+                for k, v in inputs.items()
+            )
+        )
+        meta_json = json.dumps(spec_metadata or {}, sort_keys=True)
+
+        object.__setattr__(self, "_task_id", str(task_id))
+        object.__setattr__(self, "_dims_frozen", dims_f)
+        object.__setattr__(self, "_inputs_frozen", inputs_f)
+        object.__setattr__(self, "_objective", obj)
+        object.__setattr__(self, "_oracle_name", str(oracle_name))
+        object.__setattr__(self, "_solution_output", str(solution_output))
+        object.__setattr__(self, "_meta_json", meta_json)
+        dig = self._compute_digest()
+        object.__setattr__(self, "_frozen_digest", dig)
+        object.__setattr__(self, "_ready", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_ready", False) and name in self._LOCKED:
+            raise AttributeError(f"TaskInstance attribute {name!r} is immutable")
+        object.__setattr__(self, name, value)
+
+    @property
+    def task_id(self) -> str:
+        return self._task_id
+
+    @property
+    def dims(self) -> Dict[str, int]:
+        return dict(self._dims_frozen)
+
+    @property
+    def inputs(self) -> Dict[str, Any]:
+        return {k: (list(v) if isinstance(v, tuple) else v) for k, v in self._inputs_frozen}
+
+    @property
+    def objective(self) -> FrozenObjective:
+        return self._objective
+
+    @property
+    def oracle_fn(self) -> FrozenObjective:
+        return self._objective
+
+    @property
+    def oracle_name(self) -> str:
+        return self._oracle_name
+
+    @property
+    def solution_output(self) -> str:
+        return self._solution_output
+
+    def _compute_digest(self) -> str:
         payload = json.dumps(
             {
-                "task_id": self.task_id,
-                "dims": self.dims,
-                "inputs": self.inputs,
-                "oracle_name": self.oracle_name,
-                "solution_output": self.solution_output,
-                "spec_metadata": self.spec_metadata,
+                "task_id": self._task_id,
+                "dims": list(self._dims_frozen),
+                "inputs": [(k, list(v) if isinstance(v, tuple) else v) for k, v in self._inputs_frozen],
+                "objective_sha256": self._objective.sha256(),
+                "oracle_name": self._oracle_name,
+                "solution_output": self._solution_output,
+                "spec_metadata": self._meta_json,
             },
             sort_keys=True,
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    def verify_integrity(self) -> None:
+        self._objective.verify_integrity()
+        actual = self._compute_digest()
+        if actual != self._frozen_digest:
+            raise BeanCompileError(
+                f"TaskInstance {self._task_id!r} integrity failure: {actual[:16]} != {self._frozen_digest[:16]}"
+            )
+
+    def digest(self) -> str:
+        self.verify_integrity()
+        return self._frozen_digest
+
 
 @dataclass(frozen=True)
 class TaskDistribution:
-    """Independent distribution of tasks for meta-evaluating candidate Bean algorithms."""
+    """Independent, deeply-frozen distribution of tasks for meta-evaluating Bean algorithms."""
 
     name: str
     tasks: Tuple[TaskInstance, ...]
@@ -332,7 +614,12 @@ class TaskDistribution:
         if not self.tasks:
             raise BeanCompileError(f"TaskDistribution {self.name!r} must contain at least one TaskInstance")
 
+    def verify_integrity(self) -> None:
+        for t in self.tasks:
+            t.verify_integrity()
+
     def sha256(self) -> str:
+        self.verify_integrity()
         payload = json.dumps(
             {"name": self.name, "task_digests": [t.digest() for t in self.tasks]},
             sort_keys=True,
@@ -601,3 +888,106 @@ class MetaOptimizationCampaign:
         finally:
             if compiled is not None:
                 compiled.close()
+
+    def evaluate_batch_cuda_vm(
+        self,
+        candidates: Sequence[GBeanFile],
+        vm: Optional[CudaAlgVM] = None,
+    ) -> Tuple[List[MetaEvalReport], float]:
+        """Evaluate B `.gbean` candidate algorithms x T frozen device-side tasks in ONE GPU launch!
+
+        Zero per-candidate compilation, strict SHA-256 campaign/objective integrity verification,
+        strict per-slot runtime budgets (`steps_used <= max_steps`, `evals_used <= max_oracle_evals`,
+        `state_bytes <= max_state_bytes`), and independent device-side anti-spoofing re-verification.
+        """
+        sig_tp = self._verify_integrity()
+        if not candidates:
+            raise BeanCompileError("evaluate_batch_cuda_vm requires at least one candidate GBeanFile")
+
+        sig_prog = sig_tp.program
+        # Verify all tasks have device-native frozen objectives
+        dev_tasks = []
+        for task in self._dist.tasks:
+            obj = task.objective
+            if not obj.is_device_native:
+                raise BeanCompileError(
+                    f"Task {task.task_id!r} objective {obj.kind!r} is not device-native; "
+                    f"use FrozenObjective.quadratic/rosenbrock/rastrigin/ackley/schedule_landscape for CUDA VM"
+                )
+            d_map = task.dims
+            ins_map = task.inputs
+            P = int(d_map["P"])
+            D = int(d_map["D"])
+            steps = int(ins_map.get("steps", 20))
+            seed = int(ins_map.get("seed", 1))
+            init_pop = ins_map.get("init_pop", [0.0] * (P * D))
+            dev_tasks.append((P, D, steps, seed, obj.kind, obj.alpha, init_pop, obj.shift, obj.scale, obj.weights))
+
+        # Validate every candidate's signature matches frozen campaign signature template
+        genomes: List[List[int]] = []
+        for idx_c, cand in enumerate(candidates):
+            cand_tp = typecheck_program(cand.program)
+            sig_err = check_signature_match(cand_tp, sig_tp)
+            if sig_err is not None:
+                raise BeanCompileError(f"Candidate {idx_c} signature mismatch: {sig_err}")
+            genomes.append(list(cand.genes))
+
+        vm_inst = vm if vm is not None else CudaAlgVM()
+        batch_out = vm_inst.run_batch(
+            genomes=genomes,
+            sig_inputs=sig_prog.inputs,
+            sig_outputs=sig_prog.outputs,
+            sig_states=sig_prog.states,
+            sig_oracles=sig_prog.oracles,
+            device_tasks=dev_tasks,
+            budget=self._budget,
+            return_out_x=True,
+        )
+
+        reports: List[MetaEvalReport] = []
+        n_tasks = len(self._dist.tasks)
+        for b_i in range(len(candidates)):
+            row = batch_out.slot_outcomes[b_i]
+            details: List[TaskEvalDetail] = []
+            tot_steps = 0
+            tot_evals = 0
+            fail_cnt = 0
+            first_fault: Optional[str] = None
+            for t_i, so in enumerate(row):
+                task = self._dist.tasks[t_i]
+                tot_steps += so.steps_used
+                tot_evals += so.evals_used
+                if not so.ok:
+                    fail_cnt += 1
+                    if first_fault is None:
+                        first_fault = so.fault_name or "domain_fault"
+                details.append(TaskEvalDetail(
+                    task_id=task.task_id,
+                    ok=so.ok,
+                    verified_objective=so.verified_obj,
+                    steps_used=so.steps_used,
+                    oracle_evals_used=so.evals_used,
+                    domain_fault=so.fault_name,
+                    penalty=so.penalty,
+                ))
+            fail_rate = fail_cnt / float(n_tasks)
+            mean_obj = sum(d.verified_objective for d in details) / float(n_tasks)
+            meta_loss = mean_obj + self._fitness_spec.eval_cost_weight * (tot_evals / float(n_tasks))
+            if fail_rate > self._fitness_spec.max_allowed_failure_rate:
+                status = (
+                    "BUDGET_EXCEEDED"
+                    if first_fault in ("step_budget_exceeded", "oracle_budget_exceeded", "state_budget_exceeded", "wall_budget_exceeded")
+                    else "DOMAIN_VIOLATION"
+                )
+                reports.append(MetaEvalReport(
+                    passed=False, status=status, meta_loss=meta_loss, mean_objective=mean_obj,
+                    total_steps=tot_steps, total_oracle_evals=tot_evals, lean_verified=False,
+                    task_details=details, detail=f"Task failure rate {fail_rate:.2f} (first fault: {first_fault})",
+                ))
+            else:
+                reports.append(MetaEvalReport(
+                    passed=True, status="PASS", meta_loss=meta_loss, mean_objective=mean_obj,
+                    total_steps=tot_steps, total_oracle_evals=tot_evals, lean_verified=False,
+                    task_details=details,
+                ))
+        return reports, batch_out.gpu_ms

@@ -31,9 +31,18 @@ from bean_interp import (
     interpret_bean, interpret_bean_safe,
 )
 from bean_meta import (
-    CompiledBeanAlgorithm, MetaFitnessSpec, MetaOptimizationCampaign,
-    TaskDistribution, TaskInstance,
+    CompiledBeanAlgorithm, FrozenObjective, MetaFitnessSpec,
+    MetaOptimizationCampaign, TaskDistribution, TaskInstance,
 )
+from bean_alg_isa import (
+    BOUND_D, BOUND_P, BOUND_STEPS, OP_BINOP_F, OP_CAST_CONST, OP_CMP_B,
+    OP_ELSE, OP_END_BLOCK, OP_ENTER_FOR, OP_ENTER_IF, OP_GATHER,
+    OP_ORACLE_EVAL, OP_POP_OP, OP_RAND_F, OP_SAFE_IDX, OP_SCATTER,
+    OP_STORE_OUT, OP_UNOP_F, T_BEST_F, T_BEST_X, T_FIT, T_INIT_POP,
+    T_OUT_F, T_OUT_X, T_POP, T_TRIAL, decode_algorithmic_bytecode,
+    encode_alg_instr,
+)
+from bean_cuda_vm import CudaAlgVM
 from bean_sched import derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
@@ -970,24 +979,16 @@ def test_14_nested_meta_optimization_and_isolation() -> None:
     anneal_prog = parse_bean_file(str(ROOT / "examples/meta_anneal_opt.bean"))
     pop_prog = parse_bean_file(str(ROOT / "examples/meta_pop_opt.bean"))
 
-    # Build independent 4-task distribution (shifted quadratics + non-convex Rosenbrock-2D-paired)
+    # Build independent 4-task distribution using deeply frozen device-native FrozenObjectives
     def make_task(tid: str, shift: tuple[float, ...], scale: tuple[float, ...], rosen: bool, seed: int) -> TaskInstance:
         r = random.Random(seed)
         init_pop = [r.uniform(-2.5, 2.5) for _ in range(8 * 4)]
-        def obj(x: tuple[float, ...]) -> float:
-            if rosen:
-                tot = 0.0
-                for j in range(0, len(x) - 1, 2):
-                    a = x[j] - shift[j]
-                    b = x[j + 1] - shift[j + 1]
-                    tot += (1.0 - a) ** 2 + 10.0 * (b - a * a) ** 2
-                return tot
-            return sum(s * (xi - ci) ** 2 for xi, ci, s in zip(x, shift, scale))
+        obj = FrozenObjective.rosenbrock(shift, alpha=10.0) if rosen else FrozenObjective.quadratic(shift, scale)
         return TaskInstance(
             task_id=tid,
             dims={"P": 8, "D": 4},
             inputs={"init_pop": init_pop, "steps": 40, "seed": seed + 777},
-            oracle_fn=obj,
+            objective=obj,
             spec_metadata={"shift": list(shift), "scale": list(scale), "rosen": rosen},
         )
 
@@ -1045,25 +1046,57 @@ def test_14_nested_meta_optimization_and_isolation() -> None:
     assert rep_spoof.meta_loss > 100.0, f"Anti-spoofing failed: {rep_spoof}"
     print(f"  [PASS] anti-spoofing independent oracle re-verification defeated self-reported -999999 (true meta_loss={rep_spoof.meta_loss:.1f})")
 
-    # 14d. Outer evolutionary meta-optimization over raw .gbean byte genomes (external search loop!)
+    # 14d. Outer evolutionary meta-optimization over pure compositional .gbean bytecode on the CUDA VM!
     rng = random.Random(20261223)
-    best_genes = [rng.randrange(256) for _ in range(36)]
-    def eval_genes(genes: list[int]) -> MetaEvalReport:
-        gf = GBeanFile("evolved_opt", anneal_prog.inputs, anneal_prog.outputs, genes, states=anneal_prog.states, oracles=anneal_prog.oracles)
-        return camp.evaluate_algorithm(gf, mode="native", check_lean=False)
+    vm = CudaAlgVM()
+    pop_size = 64
+    pop_g = [[rng.randrange(256) for _ in range(rng.randint(24, 64))] for _ in range(pop_size)]
 
-    best_rep = eval_genes(best_genes)
-    start_loss = best_rep.meta_loss
-    for _gen in range(25):
-        cand_g = list(best_genes)
-        for _ in range(rng.randint(1, 3)):
-            cand_g[rng.randrange(len(cand_g))] = rng.randrange(256)
-        rep = eval_genes(cand_g)
-        if rep.passed and rep.meta_loss < best_rep.meta_loss:
-            best_genes = cand_g
-            best_rep = rep
+    def eval_pop_gpu(glist: list[list[int]]) -> tuple[list, float]:
+        cands = [
+            GBeanFile(f"evo_{i}", anneal_prog.inputs, anneal_prog.outputs, g, states=anneal_prog.states, oracles=anneal_prog.oracles)
+            for i, g in enumerate(glist)
+        ]
+        return camp.evaluate_batch_cuda_vm(cands, vm=vm)
 
-    # Verify the winning evolved .gbean genome in unmodified Lean 4 (0 sorry) AND native==interpreter!
+    reps, ms0 = eval_pop_gpu(pop_g)
+    best_idx = min(range(pop_size), key=lambda i: reps[i].meta_loss)
+    start_loss = reps[best_idx].meta_loss
+    best_genes = list(pop_g[best_idx])
+    best_loss = start_loss
+
+    for _gen in range(30):
+        # Elitist tournament + 4-byte compositional instruction mutation/insertion/crossover (external to Bean!)
+        ranked = sorted(range(pop_size), key=lambda i: reps[i].meta_loss)
+        elites = [list(pop_g[i]) for i in ranked[:8]]
+        nxt_pop = list(elites)
+        while len(nxt_pop) < pop_size:
+            p1 = list(elites[rng.randrange(len(elites))])
+            if rng.random() < 0.35:
+                p2 = elites[rng.randrange(len(elites))]
+                cut = (rng.randrange(min(len(p1), len(p2)) // 4 + 1)) * 4
+                child = p1[:cut] + p2[cut:]
+            else:
+                child = p1
+            op_m = rng.choice(["flip", "flip", "insert_instr", "delete_instr"])
+            if op_m == "flip" and child:
+                for _ in range(rng.randint(1, 3)):
+                    child[rng.randrange(len(child))] = rng.randrange(256)
+            elif op_m == "insert_instr" and len(child) < 96:
+                pos = (rng.randrange(len(child) // 4 + 1)) * 4
+                child[pos:pos] = [rng.randrange(256) for _ in range(4)]
+            elif op_m == "delete_instr" and len(child) >= 16:
+                pos = (rng.randrange(len(child) // 4)) * 4
+                del child[pos:pos + 4]
+            nxt_pop.append(child)
+        pop_g = nxt_pop
+        reps, _ms = eval_pop_gpu(pop_g)
+        gi = min(range(pop_size), key=lambda i: reps[i].meta_loss)
+        if reps[gi].passed and reps[gi].meta_loss < best_loss:
+            best_loss = reps[gi].meta_loss
+            best_genes = list(pop_g[gi])
+
+    # Verify winning evolved compositional .gbean in unmodified Lean 4 (0 sorry) AND native==interpreter!
     winner_gf = GBeanFile("evolved_opt", anneal_prog.inputs, anneal_prog.outputs, best_genes, states=anneal_prog.states, oracles=anneal_prog.oracles)
     win_verified = camp.evaluate_algorithm(winner_gf, mode="both", check_lean=True, repro_tol=1e-3)
     assert win_verified.passed and win_verified.lean_verified
@@ -1073,7 +1106,7 @@ def test_14_nested_meta_optimization_and_isolation() -> None:
     ) / len(tasks)
     assert win_verified.meta_loss < init_baseline, f"Evolved .gbean did not beat initial population ({win_verified.meta_loss} vs {init_baseline})"
     print(
-        f"  [PASS] evolved 36B .gbean algorithm via outer meta-optimization: "
+        f"  [PASS] evolved {len(best_genes)}B compositional .gbean on compile-once CUDA VM ({pop_size}x4={pop_size*4} runs in {ms0:.2f}ms/batch): "
         f"init_pop={init_baseline:.3f}, gen0={start_loss:.3f} -> evolved={win_verified.meta_loss:.3f} (Lean4 0 sorry + native==interp)"
     )
 
@@ -1119,6 +1152,244 @@ def test_14_nested_meta_optimization_and_isolation() -> None:
     )
 
 
+def test_15_compositional_bytecode_frozen_objectives_and_cuda_vm() -> None:
+    print("\n=== [TEST 15] Compositional Bytecode (0 Unused Genes), Frozen Objectives, Strict Budgets & Compile-Once CUDA VM ===")
+    import random
+
+    sig_prog = parse_bean_file(str(ROOT / "examples/meta_anneal_opt.bean"))
+    ins_p, outs_p, sts_p, ors_p = sig_prog.inputs, sig_prog.outputs, sig_prog.states, sig_prog.oracles
+
+    # 15a. Zero unused genes across an 80-byte (20-instruction) compositional genome!
+    base_80 = [(i * 37 + 13) & 0xFF for i in range(80)]
+    cb_80 = decode_algorithmic_bytecode(ins_p, outs_p, sts_p, ors_p, base_80)
+    assert cb_80.consumed_bytes == 80 and cb_80.raw_gene_len == 80
+    ast_80 = decode_total_genome("comp_80", ins_p, outs_p, base_80, states=sts_p, oracles=ors_p)
+    typecheck_program(ast_80)
+    active_slots = 0
+    for k in range(20):
+        mut = list(base_80)
+        mut[k * 4] = (mut[k * 4] + 1) & 0xFF  # mutate opcode byte at instruction k (0..19)
+        ast_m = decode_total_genome("comp_80", ins_p, outs_p, mut, states=sts_p, oracles=ors_p)
+        if ast_m != ast_80:
+            active_slots += 1
+    assert active_slots == 20, f"Found unused instruction slots: only {active_slots}/20 active!"
+    print("  [PASS] 20/20 instruction slots (bytes 0..79) actively decoded with ZERO unused genes")
+
+    # 15b. Frozen objective implementations & parameters (tamper-evident!)
+    sh_mut = [0.5, -0.5, 1.0, -1.0]
+    sc_mut = [1.0, 2.0, 1.5, 0.5]
+    obj_q = FrozenObjective.quadratic(sh_mut, sc_mut)
+    v_before = obj_q((0.0, 0.0, 0.0, 0.0))
+    sh_mut[0] = 999.0; sc_mut[0] = 999.0  # mutating caller lists must have ZERO effect!
+    assert obj_q((0.0, 0.0, 0.0, 0.0)) == v_before
+    try:
+        obj_q.shift = (0.0,)  # type: ignore[misc]
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("FrozenObjective allowed attribute mutation!")
+
+    # Closure mutation on FrozenObjective.from_callable MUST fail SHA-256 integrity verification!
+    captured = [1.0, 2.0]
+    def closure_obj(x: tuple[float, ...]) -> float:
+        return sum((xi - captured[0]) ** 2 for xi in x) + captured[1]
+    obj_c = FrozenObjective.from_callable(closure_obj)
+    _ = obj_c((0.5, 0.5))
+    captured[0] = -50.0  # tamper with closure cell!
+    try:
+        obj_c((0.5, 0.5))
+    except BeanCompileError as err:
+        assert "integrity" in str(err).lower()
+        print(f"  [PASS] FrozenObjective caught closure parameter tampering: {err}")
+    else:
+        raise AssertionError("FrozenObjective failed to detect closure tampering!")
+
+    # Swapping callable implementation on FrozenObjective MUST fail SHA-256 integrity verification!
+    obj_c2 = FrozenObjective.from_callable(lambda x: sum(v * v for v in x))
+    object.__setattr__(obj_c2, "_host_fn", lambda x: -999.0)
+    try:
+        obj_c2.verify_integrity()
+    except BeanCompileError as err:
+        assert "integrity" in str(err).lower()
+        print(f"  [PASS] FrozenObjective caught objective implementation swap: {err}")
+    else:
+        raise AssertionError("FrozenObjective failed to detect implementation swap!")
+
+    # Mutating caller's init_pop list after TaskInstance creation must have ZERO effect!
+    init_list = [1.0] * (6 * 4)
+    t_imm = TaskInstance("imm_task", {"P": 6, "D": 4}, {"init_pop": init_list, "steps": 10, "seed": 7}, objective=obj_q)
+    init_list[0] = 9999.0
+    assert t_imm.inputs["init_pop"][0] == 1.0
+
+    # 15c. Compile-once CUDA VM: exact parity vs FP64 AST interpreter across ALL 5 device-side objective families!
+    r_init = random.Random(707)
+    init_pop_4 = [r_init.uniform(-1.5, 1.5) for _ in range(6 * 4)]
+    all_obj_tasks = (
+        TaskInstance("t_quad",  {"P": 6, "D": 4}, {"init_pop": init_pop_4, "steps": 12, "seed": 11}, objective=FrozenObjective.quadratic((0.4, -0.6, 0.2, -0.3), (1.0, 2.0, 0.5, 1.5))),
+        TaskInstance("t_rosen", {"P": 6, "D": 4}, {"init_pop": init_pop_4, "steps": 12, "seed": 22}, objective=FrozenObjective.rosenbrock((0.2, -0.1, 0.3, -0.2), alpha=10.0)),
+        TaskInstance("t_rastr", {"P": 6, "D": 4}, {"init_pop": init_pop_4, "steps": 12, "seed": 33}, objective=FrozenObjective.rastrigin((0.3, -0.2, 0.1, -0.4))),
+        TaskInstance("t_ackle", {"P": 6, "D": 4}, {"init_pop": init_pop_4, "steps": 12, "seed": 44}, objective=FrozenObjective.ackley((0.1, -0.3, 0.2, -0.1))),
+        TaskInstance("t_sched", {"P": 6, "D": 4}, {"init_pop": init_pop_4, "steps": 12, "seed": 55}, objective=FrozenObjective.schedule_landscape((2.0, 1.0, 0.0, 3.0), (4, 3, 2, 4), (1.0, 2.0, 1.5, 0.5))),
+    )
+    dist_5 = TaskDistribution("five_device_objs", all_obj_tasks)
+    budget_vm = ResourceBudget(max_steps=40_000, max_oracle_evals=100, max_state_bytes=1024 * 1024)
+    camp_5 = MetaOptimizationCampaign(sig_prog, dist_5, budget_vm)
+
+    # Hand-assemble a clean compositional bytecode optimizer using encode_alg_instr + 7 random genomes!
+    # Compositional bytecode: loop over steps -> random Gaussian trial -> eval_obj -> scatter best_x/best_f if improved
+    assembled_g = (
+        encode_alg_instr(OP_ENTER_FOR, BOUND_P, 0, 0, 0)         # for p in 0..P
+        + encode_alg_instr(OP_ENTER_FOR, BOUND_D, 0, 0, 0)       #   for d in 0..D
+        + encode_alg_instr(OP_GATHER, 0, 0, 1, 1)                #     v = gather(init_pop, p, d)
+        + encode_alg_instr(OP_SCATTER, 0, 0, 1 | (1 << 3), 8)    #     pop[p, d] := v
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)             #   end d
+        + encode_alg_instr(OP_ORACLE_EVAL, 0, 0, 1, 0)           #   f = eval_obj(pop[p, :])
+        + encode_alg_instr(OP_SCATTER, 0, 1, 1, 8)               #   fit[p] := f
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)             # end p
+        + encode_alg_instr(OP_POP_OP, 0, 0, 0, 0)                # b0 = argmin(fit)
+        + encode_alg_instr(OP_ENTER_FOR, BOUND_D, 0, 0, 0)       # for d in 0..D
+        + encode_alg_instr(OP_GATHER, 0, 1, 1, 1)                #   v = gather(pop, b0, d)
+        + encode_alg_instr(OP_SCATTER, 0, 3, 1, 8)               #   best_x[d] := v
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)             # end d
+        + encode_alg_instr(OP_GATHER, 0, 2, 1, 0)                # bf = gather(fit, b0)
+        + encode_alg_instr(OP_SCATTER, 0, 4, 0, 8)               # best_f[0] := bf
+        + encode_alg_instr(OP_ENTER_FOR, BOUND_STEPS, 0, 0, 0)   # for s in 0..steps
+        + encode_alg_instr(OP_ENTER_FOR, BOUND_D, 0, 0, 0)       #   for d in 0..D
+        + encode_alg_instr(OP_GATHER, 0, 4, 1, 0)                #     bx = best_x[d]
+        + encode_alg_instr(OP_RAND_F, 1, 7, 6, 19)               #     rn = rand_norm(seed, d+19, s)
+        + encode_alg_instr(OP_BINOP_F, 2, 4, 10, 0)              #     step = 0.25 * rn
+        + encode_alg_instr(OP_BINOP_F, 0, 9, 11, 0)              #     prop = bx + step
+        + encode_alg_instr(OP_SCATTER, 0, 2, 1, 12)              #     trial[d] := prop
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)             #   end d
+        + encode_alg_instr(OP_ORACLE_EVAL, 0, 1, 0, 0)           #   ftr = eval_obj(trial)
+        + encode_alg_instr(OP_GATHER, 0, 5, 0, 0)                #   cur_bf = best_f[0]
+        + encode_alg_instr(OP_CMP_B, 0, 9, 10, 0)                #   imp = (ftr < cur_bf)
+        + encode_alg_instr(OP_ENTER_IF, 0, 2, 0, 0)              #   if imp
+        + encode_alg_instr(OP_SCATTER, 0, 4, 0, 9)               #     best_f[0] := ftr
+        + encode_alg_instr(OP_ENTER_FOR, BOUND_D, 0, 0, 0)       #     for d in 0..D
+        + encode_alg_instr(OP_GATHER, 0, 3, 1, 0)                #       td = trial[d]
+        + encode_alg_instr(OP_SCATTER, 0, 3, 1, 11)              #       best_x[d] := td
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)             #     end d
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)             #   end if
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)             # end s
+    )
+
+    rng_p = random.Random(20261224)
+    parity_genomes = [assembled_g] + [[rng_p.randrange(256) for _ in range(rng_p.randint(8, 48))] for _ in range(7)]
+    parity_cands = [
+        GBeanFile(f"par_{i}", ins_p, outs_p, g, states=sts_p, oracles=ors_p)
+        for i, g in enumerate(parity_genomes)
+    ]
+    vm = CudaAlgVM()
+    gpu_reps_1, gpu_ms_1 = camp_5.evaluate_batch_cuda_vm(parity_cands, vm=vm)
+    gpu_reps_2, _ = camp_5.evaluate_batch_cuda_vm(parity_cands, vm=vm)
+
+    # Bit-exact repeatability across GPU launches AND cross-backend parity with FP64 AST interpreter!
+    max_parity_err = 0.0
+    for b_i, cand in enumerate(parity_cands):
+        assert gpu_reps_1[b_i].meta_loss == gpu_reps_2[b_i].meta_loss
+        assert gpu_reps_1[b_i].total_oracle_evals == gpu_reps_2[b_i].total_oracle_evals
+        int_rep = camp_5.evaluate_algorithm(cand, mode="interpreter", check_lean=False)
+        assert gpu_reps_1[b_i].passed == int_rep.passed, f"Pass mismatch on cand {b_i}: gpu={gpu_reps_1[b_i]} vs int={int_rep}"
+        assert gpu_reps_1[b_i].total_oracle_evals == int_rep.total_oracle_evals, (
+            f"Eval count mismatch on cand {b_i}: gpu={gpu_reps_1[b_i].total_oracle_evals} vs int={int_rep.total_oracle_evals}"
+        )
+        for td_g, td_i in zip(gpu_reps_1[b_i].task_details, int_rep.task_details):
+            assert td_g.ok == td_i.ok
+            assert td_g.oracle_evals_used <= budget_vm.max_oracle_evals
+            assert td_g.steps_used <= budget_vm.max_steps
+            if td_g.ok:
+                err = abs(td_g.verified_objective - td_i.verified_objective)
+                max_parity_err = max(max_parity_err, err)
+                assert err < 2e-3, f"CUDA VM vs FP64 interp divergence {err} on cand {b_i} task {td_g.task_id}"
+    print(f"  [PASS] CUDA VM == FP64 AST interpreter parity across 8 genomes x 5 device objectives ({gpu_ms_1:.2f}ms, max_err={max_parity_err:.2e}, exact GPU repeat)")
+
+    # 15d. Strict runtime budget invariants on CUDA VM (evals_used <= max_evals, steps_used <= max_steps, state_bytes)
+    for b_lbl, tight_b, exp_fault in [
+        ("vm_oracle_budget", ResourceBudget(max_steps=40_000, max_oracle_evals=5), "oracle_budget_exceeded"),
+        ("vm_step_budget",   ResourceBudget(max_steps=15, max_oracle_evals=100), "step_budget_exceeded"),
+        ("vm_state_budget",  ResourceBudget(max_steps=40_000, max_oracle_evals=100, max_state_bytes=16), "state_budget_exceeded"),
+    ]:
+        c_t = MetaOptimizationCampaign(sig_prog, dist_5, tight_b)
+        r_t, _ = c_t.evaluate_batch_cuda_vm([parity_cands[0]], vm=vm)
+        assert not r_t[0].passed and r_t[0].status == "BUDGET_EXCEEDED"
+        for td in r_t[0].task_details:
+            assert td.domain_fault == exp_fault
+            assert td.oracle_evals_used <= tight_b.max_oracle_evals
+            assert td.steps_used <= tight_b.max_steps
+        print(f"  [PASS] CUDA VM enforced {b_lbl} -> {exp_fault} with strict <= budget invariants")
+
+    # CUDA VM numerical-domain fault detection (div_by_zero, log(0) -> NO silent clamping!)
+    div0_g = encode_alg_instr(OP_BINOP_F, 3, 1, 0, 0)  # 1.0 / 0.0
+    log0_g = encode_alg_instr(OP_UNOP_F, 2, 0, 0, 0)   # log(0.0)
+    dom_cands = [
+        GBeanFile("vm_div0", ins_p, outs_p, div0_g, states=sts_p, oracles=ors_p),
+        GBeanFile("vm_log0", ins_p, outs_p, log0_g, states=sts_p, oracles=ors_p),
+    ]
+    r_dom, _ = camp_5.evaluate_batch_cuda_vm(dom_cands, vm=vm)
+    assert not r_dom[0].passed and r_dom[0].task_details[0].domain_fault == "div_by_zero"
+    assert not r_dom[1].passed and r_dom[1].task_details[0].domain_fault == "log_domain"
+    print("  [PASS] CUDA VM caught div_by_zero and log_domain without silent clamping")
+
+    # 15e. Nested GPU Meta-Optimization: Evolve compositional .gbean optimizers over device-side Bean kernel schedule landscapes!
+    inner_rms = CompilationCampaign(parse_bean_file(str(ROOT / "examples/rmsnorm_swiglu.bean")), target="cuda")
+    inner_flce = CompilationCampaign(parse_bean_file(str(ROOT / "examples/flce_fwd.bean")), target="cuda")
+    sc_r = inner_rms.schedule_schema
+    sc_f = inner_flce.schedule_schema
+    r_sc = random.Random(515)
+    sched_tasks = (
+        TaskInstance(
+            "gpu_rms_sched", {"P": 6, "D": sc_r.dim},
+            {"init_pop": [r_sc.uniform(-2.0, 2.0) for _ in range(6 * sc_r.dim)], "steps": 25, "seed": 1001},
+            objective=FrozenObjective.schedule_landscape(
+                [float(k.default_idx) for k in sc_r.knobs], [k.limit for k in sc_r.knobs], [1.0] * sc_r.dim
+            ),
+        ),
+        TaskInstance(
+            "gpu_flce_sched", {"P": 6, "D": sc_f.dim},
+            {"init_pop": [r_sc.uniform(-2.0, 2.0) for _ in range(6 * sc_f.dim)], "steps": 25, "seed": 2002},
+            objective=FrozenObjective.schedule_landscape(
+                [float(k.default_idx) for k in sc_f.knobs], [k.limit for k in sc_f.knobs], [1.0] * sc_f.dim
+            ),
+        ),
+    )
+    nested_gpu_camp = MetaOptimizationCampaign(
+        sig_prog,
+        TaskDistribution("gpu_bean_kernel_schedules", sched_tasks),
+        ResourceBudget(max_steps=60_000, max_oracle_evals=80),
+    )
+    # Seed a batch of 32 candidates (assembled + random + mutants) and evolve on RTX 3090 in batched GPU launches!
+    rng_n = random.Random(808)
+    n_pop = [list(assembled_g)] + [[rng_n.randrange(256) for _ in range(rng_n.randint(24, 64))] for _ in range(31)]
+    best_n_loss = float("inf")
+    best_n_g = n_pop[0]
+    total_gpu_ms = 0.0
+    for _g in range(15):
+        n_cands = [GBeanFile(f"ng_{i}", ins_p, outs_p, g, states=sts_p, oracles=ors_p) for i, g in enumerate(n_pop)]
+        n_reps, gms = nested_gpu_camp.evaluate_batch_cuda_vm(n_cands, vm=vm)
+        total_gpu_ms += gms
+        ranked = sorted(range(len(n_pop)), key=lambda i: n_reps[i].meta_loss)
+        if n_reps[ranked[0]].passed and n_reps[ranked[0]].meta_loss < best_n_loss:
+            best_n_loss = n_reps[ranked[0]].meta_loss
+            best_n_g = list(n_pop[ranked[0]])
+        elites = [list(n_pop[i]) for i in ranked[:6]]
+        nxt = list(elites)
+        while len(nxt) < 32:
+            ch = list(elites[rng_n.randrange(len(elites))])
+            if ch:
+                ch[rng_n.randrange(len(ch))] = rng_n.randrange(256)
+            nxt.append(ch)
+        n_pop = nxt
+
+    win_n_gf = GBeanFile("gpu_sched_opt", ins_p, outs_p, best_n_g, states=sts_p, oracles=ors_p)
+    win_n_lean = nested_gpu_camp.evaluate_algorithm(win_n_gf, mode="both", check_lean=True, repro_tol=1e-3)
+    assert win_n_lean.passed and win_n_lean.lean_verified
+    print(
+        f"  [PASS] nested GPU Bean-on-Bean meta-optimization (15 gens x 32x2=960 runs in {total_gpu_ms:.2f}ms total GPU): "
+        f"best_sched_loss={best_n_loss:.3f} (Lean4 0 sorry + native==interp)"
+    )
+
+
 def main() -> int:
     test_1_roundtrip_and_precedence()
     test_2_contracts_and_rejections()
@@ -1134,7 +1405,8 @@ def main() -> int:
     test_12_liger_and_pytorch_full_coverage()
     test_13_composable_algorithmic_primitives_and_total_gbean()
     test_14_nested_meta_optimization_and_isolation()
-    print("\nALL 14 SEMANTICS-DRIVEN COMPILER, LIGER/PYTORCH & META-OPTIMIZATION SUITES PASSED!")
+    test_15_compositional_bytecode_frozen_objectives_and_cuda_vm()
+    print("\nALL 15 SEMANTICS-DRIVEN COMPILER, LIGER/PYTORCH, COMPOSITIONAL BYTECODE & CUDA-VM SUITES PASSED!")
     return 0
 
 

@@ -1000,7 +1000,8 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
         "}",
         "static inline float bean_invoke_oracle(BeanOracleFn fn, void* ctx, const float* src, int len, BeanAlgBudget* b) {",
         "  if (b->fault_code != 0) return 0.0f;",
-        "  if (++b->evals_used > b->max_evals) { b->fault_code = 2; return 0.0f; }",
+        "  if (b->evals_used >= b->max_evals) { b->fault_code = 2; return 0.0f; }",
+        "  ++b->evals_used;",
         "  std::vector<float> ro_copy(len);",
         "  for (int i = 0; i < len; ++i) {",
         "    if (!std::isfinite(src[i])) { b->fault_code = 3; return 0.0f; }",
@@ -1132,6 +1133,8 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                 ct = _c_dtype(st.dtype)
                 if st.init is not None:
                     lines.append(f"{pad}{ct} {st.name} = {_emit_kexpr(st.init, smem_offsets, False)};")
+                    if is_alg and st.dtype == "f32":
+                        lines.append(f"{pad}if (!std::isfinite({st.name})) {{ __budget->fault_code = 3; return; }}")
                 else:
                     lines.append(f"{pad}{ct} {st.name};")
             elif isinstance(st, KDeclArray):
@@ -1166,7 +1169,8 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                 lines.append(f"{pad}for (int {st.var} = {s_e}; {st.var} < {e_e}; {st.var} += {step_e}) {{")
                 if is_alg:
                     lines.append(f"{pad}  if (__budget->fault_code != 0) return;")
-                    lines.append(f"{pad}  if (++__budget->steps_used > __budget->max_steps) {{ __budget->fault_code = 1; return; }}")
+                    lines.append(f"{pad}  if (__budget->steps_used >= __budget->max_steps) {{ __budget->fault_code = 1; return; }}")
+                    lines.append(f"{pad}  ++__budget->steps_used;")
                 emit_stmts(st.body, ind + 2)
                 lines.append(f"{pad}}}")
             elif isinstance(st, KStoreGmem):
