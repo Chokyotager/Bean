@@ -84,9 +84,11 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
     for et in exec_targets:
         schema = derive_schedule_schema(tp, target=et, prune_inactive=True)
-        # Use .gbean schedule vector only if its length matches active schema dim
-        if et in g_scheds and len(g_scheds[et]) == schema.dim:
-            q = list(g_scheds[et])
+        # Total modulo-wrapped schedule byte decoding: ANY byte list length/values are valid!
+        if et in g_scheds and schema.dim > 0:
+            raw_q = g_scheds[et]
+            q = [(raw_q[i] if i < len(raw_q) else schema.knobs[i].default_idx) % schema.knobs[i].limit
+                 for i in range(schema.dim)]
         else:
             q = schema.default_vector()
         if overrides:

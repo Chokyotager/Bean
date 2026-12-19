@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "runtime"))
 
 from bean_ast import BeanCompileError, parse_bean_file, parse_bean_source
-from bean_gbean import format_bean, format_gbean, parse_gbean_file, parse_gbean_source
+from bean_gbean import decode_total_genome, format_bean, format_gbean_file, parse_gbean_file, parse_gbean_source
 from bean_typecheck import typecheck_program
 from bean_interp import interpret_bean
 from bean_sched import derive_schedule_schema
@@ -42,24 +42,32 @@ from bean_verify import benchmark_program, verify_compiled_program
 
 
 def test_1_roundtrip_and_precedence() -> None:
-    print("\n=== [TEST 1] Lossless .gbean <-> .bean Round-Trip & Precedence ===")
-    # 1a. All 5 example files bidirectional lossless round-trip
+    print("\n=== [TEST 1] Lossless .bean Round-Trip, Precedence & Total .gbean Equivalence ===")
+    # 1a. All 5 `.bean` files lossless format_bean -> parse_bean round-trip
     for name in ["flce_fwd", "rmsnorm_swiglu", "layernorm_gelu", "online_softmax", "fused_swiglu_linear"]:
         prog = parse_bean_file(str(ROOT / "examples" / f"{name}.bean"))
-        gtxt = format_gbean(prog)
-        prog_from_g = parse_gbean_source(gtxt).program
-        btxt = format_bean(prog_from_g)
+        btxt = format_bean(prog)
         prog_rt = parse_bean_source(btxt)
-        assert prog == prog_from_g, f"bean -> gbean AST mismatch on {name}"
-        assert prog == prog_rt, f"gbean -> bean AST mismatch on {name}"
-        print(f"  [PASS] bidirectional lossless round-trip: {name}")
+        assert prog == prog_rt, f"bean -> format_bean -> parse_bean AST mismatch on {name}"
+        print(f"  [PASS] lossless .bean round-trip: {name}")
 
-    # 1b. Existing .gbean files match their .bean counterparts
-    for name in ["flce_fwd", "rmsnorm_swiglu"]:
-        p_b = parse_bean_file(str(ROOT / "examples" / f"{name}.bean"))
-        p_g = parse_gbean_file(str(ROOT / "examples" / f"{name}.gbean")).program
-        assert p_b == p_g, f"examples/{name}.gbean AST != examples/{name}.bean"
-        print(f"  [PASS] examples/{name}.gbean == examples/{name}.bean")
+    # 1b. Total byte-genome `.gbean` files match their `.bean` reference semantics to FP64 precision!
+    for name, dims in [("flce_fwd", {"BT": 16, "V": 64, "D": 32}), ("rmsnorm_swiglu", {"R": 16, "D": 32})]:
+        gf = parse_gbean_file(str(ROOT / "examples" / f"{name}.gbean"))
+        assert parse_gbean_source(format_gbean_file(gf)) == gf
+        p_g = gf.program
+        # Also verify expanded .bean round-trips losslessly!
+        assert parse_bean_source(format_bean(p_g)) == p_g
+        tp_b = typecheck_program(parse_bean_file(str(ROOT / "examples" / f"{name}.bean")))
+        tp_g = typecheck_program(p_g)
+        from bean_verify import generate_inputs
+        ins = generate_inputs(tp_b, dims, seed=777)
+        yb = interpret_bean(tp_b, ins, dims)
+        yg = interpret_bean(tp_g, ins, dims)
+        for k in yb:
+            err = max(abs(a - b) for a, b in zip(yb[k], yg[k]))
+            assert err < 1e-12, f"{name}.gbean output {k} mismatch vs .bean: {err}"
+        print(f"  [PASS] total {len(gf.genes)}B genome examples/{name}.gbean matches examples/{name}.bean (FP64 err < 1e-12)")
 
     # 1c. Precedence torture test: non-associative `-`, `/`, unary `-`, comparisons!
     torture_src = """
@@ -79,12 +87,9 @@ def test_1_roundtrip_and_precedence() -> None:
     """
     p0 = parse_bean_source(torture_src)
     tp0 = typecheck_program(p0)
-    g_str = format_gbean(p0)
-    p1 = parse_gbean_source(g_str).program
-    b_str = format_bean(p1)
+    b_str = format_bean(p0)
     p2 = parse_bean_source(b_str)
-    assert p0 == p1 == p2, f"Precedence round-trip FAILED!\ngbean:\n{g_str}\nbean:\n{b_str}"
-    # Also verify numerical equivalence under AST interpreter!
+    assert p0 == p2, f"Precedence round-trip FAILED!\nbean:\n{b_str}"
     ins = {"A": [5.0, 2.0, -3.0], "B": [3.0, 4.0, 1.5], "C": [2.0, 0.5, 2.5]}
     y0 = interpret_bean(tp0, ins, {"N": 3})["Y"]
     y2 = interpret_bean(typecheck_program(p2), ins, {"N": 3})["Y"]
@@ -387,6 +392,100 @@ def test_8_evolution_first_class_api() -> None:
     print(f"  [PASS] campaign-scoped immutability: outer meta-evolution opened fresh campaign {camp2.spec_hash} != {camp.spec_hash}")
 
 
+def test_9_total_gbean_fuzz() -> None:
+    print("\n=== [TEST 9] 100% Total .gbean Byte-Genome Fuzz Test (Random Bytes & Mutations) ===")
+    import random
+    rng = random.Random(20261219)
+    sigs = [
+        parse_gbean_file(str(ROOT / "examples/flce_fwd.gbean")),
+        parse_gbean_file(str(ROOT / "examples/rmsnorm_swiglu.gbean")),
+        # Also test a 2D dual-contraction signature!
+        type("Sig", (), {
+            "name": "fuzz_2d",
+            "inputs": parse_bean_file(str(ROOT / "examples/fused_swiglu_linear.bean")).inputs,
+            "outputs": parse_bean_file(str(ROOT / "examples/fused_swiglu_linear.bean")).outputs,
+            "genes": [],
+        })(),
+    ]
+
+    # 9a. 200 completely random byte arrays (including empty [], 1B, 3B, ..., 128B)
+    lengths = [0, 1, 2, 3, 7, 16, 32, 64, 128]
+    total_checked = 0
+    for i in range(200):
+        sg = sigs[i % len(sigs)]
+        L = lengths[i] if i < len(lengths) else rng.randint(0, 100)
+        rand_bytes = [rng.randrange(256) for _ in range(L)]
+        prog = decode_total_genome(sg.name, sg.inputs, sg.outputs, rand_bytes)
+        tp = typecheck_program(prog)
+        for tgt in ("cuda", "cpu"):
+            sc = derive_schedule_schema(tp, tgt, prune_inactive=True)
+            # Even random schedule bytes modulo-wrap cleanly!
+            q = [rng.randrange(256) % k.limit for k in sc.knobs]
+            q = sc.canonicalize(q)
+            km = lower_typed_program(tp, tgt, sc.unpack(q), q)
+            _ = emit_cuda(km, f"k_{i}") if tgt == "cuda" else emit_cpu(km, f"f_{i}")
+            _ = emit_lean(km, f"Fuzz_{i}_{tgt}")
+        total_checked += 1
+    print(f"  [PASS] {total_checked}/200 completely random byte arrays decoded, typechecked, lowered & emitted cleanly (100.0%)")
+
+    # 9b. 100 random point mutations / insertions / deletions on flce_fwd.gbean & rmsnorm_swiglu.gbean
+    mut_checked = 0
+    for base in sigs[:2]:
+        for _ in range(50):
+            g = list(base.genes)
+            op = rng.choice(["flip", "insert", "delete", "truncate"])
+            if op == "flip" and g:
+                g[rng.randrange(len(g))] = rng.randrange(256)
+            elif op == "insert":
+                g.insert(rng.randrange(len(g) + 1), rng.randrange(256))
+            elif op == "delete" and g:
+                g.pop(rng.randrange(len(g)))
+            elif op == "truncate":
+                g = g[:rng.randrange(len(g) + 1)]
+            prog = decode_total_genome(base.name, base.inputs, base.outputs, g)
+            tp = typecheck_program(prog)
+            sc = derive_schedule_schema(tp, "cuda", prune_inactive=True)
+            km = lower_typed_program(tp, "cuda", sc.unpack(sc.default_vector()), sc.default_vector())
+            _ = emit_cuda(km, "km")
+            _ = emit_lean(km, "MutFuzz")
+            mut_checked += 1
+    print(f"  [PASS] {mut_checked}/100 random flip/insert/delete/truncate mutations compiled cleanly (100.0%)")
+
+    # 9c. Live external toolchain check (unmodified Lean 4 + NVRTC + g++) on 6 pure-random byte genomes!
+    with tempfile.TemporaryDirectory(prefix="bean_rand_") as td:
+        work = Path(td)
+        for i in range(6):
+            sg = sigs[i % len(sigs)]
+            rand_bytes = [rng.randrange(256) for _ in range(rng.randint(8, 64))]
+            prog = decode_total_genome(f"rand_{i}", sg.inputs, sg.outputs, rand_bytes)
+            tp = typecheck_program(prog)
+            # CUDA + Lean 4
+            sc_cu = derive_schedule_schema(tp, "cuda", prune_inactive=True)
+            q_cu = sc_cu.canonicalize(sc_cu.default_vector())
+            km_cu = lower_typed_program(tp, "cuda", sc_cu.unpack(q_cu), q_cu)
+            cu_p = work / f"rand_{i}.cu"
+            cu_p.write_text(emit_cuda(km_cu, f"rand_{i}_k"), encoding="utf-8")
+            lean_p = work / f"RandCert_{i}.lean"
+            lean_p.write_text(emit_lean(km_cu, f"RandCert_{i}"), encoding="utf-8")
+            # Check Lean 4 (0 sorry!)
+            lr = subprocess.run(["lake", "env", "lean", str(lean_p)], cwd=str(ROOT / "lean"), capture_output=True, text=True)
+            assert lr.returncode == 0 and "sorryAx" not in lr.stdout, f"Random genome {i} Lean failed:\n{lr.stdout}\n{lr.stderr}"
+            # Check CUDA PTX compilation via nvcc --ptx
+            nr = subprocess.run(["/usr/local/cuda/bin/nvcc", "--ptx", "-std=c++17", "-arch=compute_70", str(cu_p), "-o", str(work / f"rand_{i}.ptx")],
+                                capture_output=True, text=True)
+            assert nr.returncode == 0, f"Random genome {i} CUDA compile failed:\n{nr.stderr}"
+            # Check g++ CPU compilation
+            sc_cp = derive_schedule_schema(tp, "cpu", prune_inactive=True)
+            q_cp = sc_cp.canonicalize(sc_cp.default_vector())
+            km_cp = lower_typed_program(tp, "cpu", sc_cp.unpack(q_cp), q_cp)
+            cpp_p = work / f"rand_{i}.cpp"
+            cpp_p.write_text(emit_cpu(km_cp, f"rand_{i}_f"), encoding="utf-8")
+            gr = subprocess.run(["g++", "-O2", "-std=c++17", "-march=native", "-fopenmp", "-shared", "-fPIC", str(cpp_p), "-o", str(work / f"rand_{i}.so")],
+                                capture_output=True, text=True)
+            assert gr.returncode == 0, f"Random genome {i} CPU compile failed:\n{gr.stderr}"
+        print("  [PASS] 6/6 pure-random byte genomes compiled cleanly with unmodified Lean 4 (0 sorry), CUDA (nvcc --ptx), and CPU (g++)!")
+
+
 def main() -> int:
     test_1_roundtrip_and_precedence()
     test_2_contracts_and_rejections()
@@ -396,7 +495,8 @@ def main() -> int:
     test_6_frozen_controls_and_benchmarks()
     test_7_three_unseen_operators()
     test_8_evolution_first_class_api()
-    print("\nALL 8 SEMANTICS-DRIVEN COMPILER VERIFICATION SUITES PASSED!")
+    test_9_total_gbean_fuzz()
+    print("\nALL 9 SEMANTICS-DRIVEN COMPILER & TOTAL-GENOME SUITES PASSED!")
     return 0
 
 

@@ -1,5 +1,7 @@
-// Compact genomic form (.gbean) of Fused RMSNorm + SwiGLU
-rmsnorm_swiglu(X:f32[R,D],W:f32[D],U:f32[R,D],eps:f32)->(Y:f32[R,D])
-P r:R{ ss=F d:D,+{ X[r,d]*X[r,d] }; inv_rms=R(ss/f32(D)+eps); P d:D{ z=X[r,d]*inv_rms*W[d]; Y[r,d]:=(z/(1.0+E(-z)))*U[r,d] } }
-@cuda 2 2 0 0 2 1
-@cpu  3 2 2 0 2
+// 100% Total Evolvable Byte Genome (.gbean) for Fused RMSNorm + SwiGLU
+// Literally ANY sequence of bytes after `gene` (empty, random, or mutated) decodes to a
+// valid, type-checked, terminating .bean program compiling to Lean 4, CUDA, and CPU!
+sig rmsnorm_swiglu(X: f32[R, D], W: f32[D], U: f32[R, D], eps: f32) -> (Y: f32[R, D])
+gene 0 0 1 2 11 11 0 0 3 3 11 10 0 0 12 8 0 8 13 0 0 7 2 11 17 0 2 18 12 0 4 19 0 0 5 20 0 0 0 1 21 0 3 19 22 0 2 23 13 0 0
+@cuda 2 0 0 2 1 2 0 1
+@cpu  3
