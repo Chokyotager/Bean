@@ -467,6 +467,11 @@ class _ParallelPyTorchEmitter:
         def _count_var_uses(e: Expr, nm: str) -> int:
             if isinstance(e, VarRef):
                 return 1 if e.name == nm else 0
+            if isinstance(e, IndexExpr):
+                c = 1 if e.tensor == nm else 0
+                return c + sum(_count_var_uses(ix, nm) for ix in e.indices if ix is not None)
+            if isinstance(e, ContractExpr):
+                return _count_var_uses(e.lhs, nm) + _count_var_uses(e.rhs, nm)
             if isinstance(e, UnaryOp):
                 return _count_var_uses(e.arg, nm)
             if isinstance(e, BinOp):
@@ -500,12 +505,11 @@ class _ParallelPyTorchEmitter:
             if prod is not None:
                 lc, la, _ = self._emit_expr(prod[0], fold_axes)
                 rc, ra, _ = self._emit_expr(prod[1], fold_axes)
-                if f.var in la or f.var in ra:
-                    cc, ca = self._emit_contract_pair(lc, la, rc, ra, f.var, outer_axes, fold_len_expr)
-                    out_lines.append(f"{indent}{tgt} = {cc}")
-                    res_axes[tgt] = ca
-                    res_kind[tgt] = "f32"
-                    return
+                cc, ca = self._emit_contract_pair(lc, la, rc, ra, f.var, outer_axes, fold_len_expr)
+                out_lines.append(f"{indent}{tgt} = {cc}")
+                res_axes[tgt] = ca
+                res_kind[tgt] = "f32"
+                return
             rc, ra, _ = self._emit_expr(expr, fold_axes)
             if f.var in ra:
                 d_ax = ra.index(f.var)
@@ -648,57 +652,71 @@ class _ParallelPyTorchEmitter:
         saved_axes = dict(self.var_axes)
         saved_kind = dict(self.var_kind)
 
-        # Branch 1: Unchunked fast path (single fused matmul/einsum)
-        self.lines.append(f"    if {cs_var} is None or {cs_var} >= {f.bound}:")
+        # Generate unchunked fast path lines (single fused matmul/einsum)
         u_lines, u_ax, u_kd = self._emit_fold_body_and_reduce(f, targets, outer_axes, f.bound, "        ")
-        self.lines.extend(u_lines)
 
-        # Branch 2: Chunked streaming path (exact associative monoid combine, autograd-safe)
+        # Generate chunked streaming path lines (exact associative monoid combine, autograd-safe)
         self.var_axes = dict(saved_axes)
         self.var_kind = dict(saved_kind)
         c0_v = self._fresh("_c0")
         c1_v = self._fresh("_c1")
         clen_v = self._fresh("_clen")
         c_targets = [f"_ch_{t}" for t in targets]
-        self.lines.append("    else:")
-        self.lines.append(f"        for {c0_v} in range(0, {f.bound}, {cs_var}):")
-        self.lines.append(f"            {c1_v} = min({c0_v} + {cs_var}, {f.bound})")
-        self.lines.append(f"            {clen_v} = {c1_v} - {c0_v}")
         self.chunk_slice[f.var] = (c0_v, c1_v)
         c_lines, c_ax, c_kd = self._emit_fold_body_and_reduce(f, c_targets, outer_axes, clen_v, "            ")
         del self.chunk_slice[f.var]
-        self.lines.extend(c_lines)
 
-        # Exact monoid combine (out-of-place for full PyTorch autograd compatibility!)
-        self.lines.append(f"            if {c0_v} == 0:")
-        for t, ct in zip(targets, c_targets):
-            self.lines.append(f"                {t} = {ct}")
-        self.lines.append("            else:")
+        def _expand_to_axes(expr_s: str, src_ax: Tuple[str, ...], tgt_ax: Tuple[str, ...], vec_dim: Optional[str] = None) -> str:
+            dims = [vec_dim if ax == "__vec__" else self.var_dim[ax] for ax in tgt_ax]
+            sh_s = _shape_tuple_str(dims) if dims else "()"
+            if not src_ax:
+                self.needs_tensor_helpers = True
+                return f"_bean_fill({expr_s}, {sh_s}, _dev, torch.float32)"
+            al = self._align(expr_s, src_ax, tgt_ax)
+            if len(src_ax) < len(tgt_ax):
+                return f"({al}).expand({sh_s})"
+            return al
+
+        # Compute post-alignment for unchunked branch, chunked init (_c0 == 0), and combine (_c0 > 0)
+        # so unchunked, 1-chunk, and multi-chunk paths always preserve exact axis/shape invariants.
+        u_post_lines: List[str] = []
+        init_lines: List[str] = [f"                {t} = {ct}" for t, ct in zip(targets, c_targets)]
+        combine_lines: List[str] = []
+
         if minfo.components == ("Sum",) or minfo.components == ("SumVec",):
-            self.lines.append(f"                {targets[0]} = {targets[0]} + {c_targets[0]}")
+            combine_lines.append(f"                {targets[0]} = {targets[0]} + {c_targets[0]}")
         elif minfo.components == ("Max",):
             self.needs_tensor_helpers = True
-            self.lines.append(
+            combine_lines.append(
                 f"                {targets[0]} = torch.maximum(_bean_to_tensor({targets[0]}, _dev, torch.float32), "
                 f"_bean_to_tensor({c_targets[0]}, _dev, torch.float32))"
             )
-        elif minfo.components == ("OnlineLSE",):
+        elif minfo.components in (("OnlineLSE",), ("OnlineLSE", "Sum")):
             tm, tl = targets[0], targets[1]
             cm, cl = c_targets[0], c_targets[1]
             mn = self._fresh("_mn")
+            a1 = self._fresh("_a1")
+            a2 = self._fresh("_a2")
             self.needs_tensor_helpers = True
-            self.lines.append(f"                {mn} = torch.maximum(_bean_to_tensor({tm}, _dev, torch.float32), _bean_to_tensor({cm}, _dev, torch.float32))")
-            self.lines.append(f"                {tl} = {tl} * torch.exp({tm} - {mn}) + {cl} * torch.exp({cm} - {mn})")
-            self.lines.append(f"                {tm} = {mn}")
-        elif minfo.components == ("OnlineLSE", "Sum"):
-            tm, tl, ts = targets[0], targets[1], targets[2]
-            cm, cl, cs = c_targets[0], c_targets[1], c_targets[2]
-            mn = self._fresh("_mn")
-            self.needs_tensor_helpers = True
-            self.lines.append(f"                {mn} = torch.maximum(_bean_to_tensor({tm}, _dev, torch.float32), _bean_to_tensor({cm}, _dev, torch.float32))")
-            self.lines.append(f"                {tl} = {tl} * torch.exp({tm} - {mn}) + {cl} * torch.exp({cm} - {mn})")
-            self.lines.append(f"                {tm} = {mn}")
-            self.lines.append(f"                {ts} = {ts} + {cs}")
+            m_ax = u_ax[tm]
+            l_ax = u_ax[tl]
+            comb_l_ax = self._union_axes(l_ax, m_ax, outer_axes)
+            if comb_l_ax != l_ax:
+                u_post_lines.append(f"        {tl} = {_expand_to_axes(tl, l_ax, comb_l_ax)}")
+                init_lines[1] = f"                {tl} = {_expand_to_axes(cl, l_ax, comb_l_ax)}"
+                u_ax[tl] = comb_l_ax
+            combine_lines.append(
+                f"                {mn} = torch.maximum(_bean_to_tensor({tm}, _dev, torch.float32), _bean_to_tensor({cm}, _dev, torch.float32))"
+            )
+            combine_lines.append(f"                {a1} = torch.exp({tm} - {mn})")
+            combine_lines.append(f"                {a2} = torch.exp({cm} - {mn})")
+            a1_l = self._align(a1, m_ax, comb_l_ax)
+            a2_l = self._align(a2, m_ax, comb_l_ax)
+            cl_l = self._align(cl, l_ax, comb_l_ax)
+            combine_lines.append(f"                {tl} = {tl} * {a1_l} + {cl_l} * {a2_l}")
+            combine_lines.append(f"                {tm} = {mn}")
+            if minfo.components == ("OnlineLSE", "Sum"):
+                combine_lines.append(f"                {targets[2]} = {targets[2]} + {c_targets[2]}")
         elif minfo.components == ("OnlineSoftmax",):
             tm, tl, to = targets[0], targets[1], targets[2]
             cm, cl, co = c_targets[0], c_targets[1], c_targets[2]
@@ -707,26 +725,50 @@ class _ParallelPyTorchEmitter:
             a2 = self._fresh("_a2")
             self.needs_tensor_helpers = True
             m_ax = u_ax[tm]
+            l_ax = u_ax[tl]
             o_ax = u_ax[to]
             o_outer = o_ax[:-1]
+            comb_l_ax = self._union_axes(l_ax, m_ax, outer_axes)
             comb_outer = self._union_axes(m_ax, o_outer, outer_axes)
-            self.lines.append(f"                {mn} = torch.maximum(_bean_to_tensor({tm}, _dev, torch.float32), _bean_to_tensor({cm}, _dev, torch.float32))")
-            self.lines.append(f"                {a1} = torch.exp({tm} - {mn})")
-            self.lines.append(f"                {a2} = torch.exp({cm} - {mn})")
-            self.lines.append(f"                {tl} = {tl} * {a1} + {cl} * {a2}")
+            comb_o_ax = comb_outer + ("__vec__",)
+            if comb_l_ax != l_ax:
+                u_post_lines.append(f"        {tl} = {_expand_to_axes(tl, l_ax, comb_l_ax)}")
+                init_lines[1] = f"                {tl} = {_expand_to_axes(cl, l_ax, comb_l_ax)}"
+                u_ax[tl] = comb_l_ax
+            if comb_outer != o_outer:
+                u_post_lines.append(f"        {to} = {_expand_to_axes(to, o_ax, comb_o_ax, minfo.vec_dim)}")
+                init_lines[2] = f"                {to} = {_expand_to_axes(co, o_ax, comb_o_ax, minfo.vec_dim)}"
+                u_ax[to] = comb_o_ax
+            combine_lines.append(
+                f"                {mn} = torch.maximum(_bean_to_tensor({tm}, _dev, torch.float32), _bean_to_tensor({cm}, _dev, torch.float32))"
+            )
+            combine_lines.append(f"                {a1} = torch.exp({tm} - {mn})")
+            combine_lines.append(f"                {a2} = torch.exp({cm} - {mn})")
+            a1_l = self._align(a1, m_ax, comb_l_ax)
+            a2_l = self._align(a2, m_ax, comb_l_ax)
+            cl_l = self._align(cl, l_ax, comb_l_ax)
+            combine_lines.append(f"                {tl} = {tl} * {a1_l} + {cl_l} * {a2_l}")
             a1_al = self._align(a1, m_ax, comb_outer)
             a2_al = self._align(a2, m_ax, comb_outer)
-            a1_u = f"({a1_al}).unsqueeze(-1)" if comb_outer else a1_al
-            a2_u = f"({a2_al}).unsqueeze(-1)" if comb_outer else a2_al
-            to_al = self._align(to, o_ax, comb_outer + ("__vec__",))
-            co_al = self._align(co, o_ax, comb_outer + ("__vec__",))
-            self.lines.append(f"                {to} = {to_al} * {a1_u} + {co_al} * {a2_u}")
-            self.lines.append(f"                {tm} = {mn}")
-            if comb_outer != o_outer:
-                # Ensure unchunked branch matches exact same axis tuple as chunked branch
-                u_al = self._align(to, o_ax, comb_outer + ("__vec__",))
-                self.lines.insert(len(self.lines) - len(c_lines) - 16, f"        {to} = {u_al}")
-                u_ax[to] = comb_outer + ("__vec__",)
+            a1_u = f"({a1_al}).unsqueeze(-1)" if m_ax else a1_al
+            a2_u = f"({a2_al}).unsqueeze(-1)" if m_ax else a2_al
+            co_al = self._align(co, o_ax, comb_o_ax)
+            combine_lines.append(f"                {to} = {to} * {a1_u} + {co_al} * {a2_u}")
+            combine_lines.append(f"                {tm} = {mn}")
+
+        # Emit both branches cleanly
+        self.lines.append(f"    if {cs_var} is None or {cs_var} >= {f.bound}:")
+        self.lines.extend(u_lines)
+        self.lines.extend(u_post_lines)
+        self.lines.append("    else:")
+        self.lines.append(f"        for {c0_v} in range(0, {f.bound}, {cs_var}):")
+        self.lines.append(f"            {c1_v} = min({c0_v} + {cs_var}, {f.bound})")
+        self.lines.append(f"            {clen_v} = {c1_v} - {c0_v}")
+        self.lines.extend(c_lines)
+        self.lines.append(f"            if {c0_v} == 0:")
+        self.lines.extend(init_lines)
+        self.lines.append("            else:")
+        self.lines.extend(combine_lines)
 
         self.var_axes = dict(saved_axes)
         self.var_kind = dict(saved_kind)
@@ -845,10 +887,15 @@ class _ParallelPyTorchEmitter:
                 continue
             if first_tensor is None:
                 first_tensor = p.name
-            unseen = [(i, d) for i, d in enumerate(p.shape) if not d.isdigit() and d not in bound_dims]
+            unseen: List[Tuple[int, str]] = []
+            seen_here: Set[str] = set()
+            for i, d in enumerate(p.shape):
+                if not d.isdigit() and d not in bound_dims and d not in seen_here:
+                    unseen.append((i, d))
+                    seen_here.add(d)
             if not unseen:
                 continue
-            if len(unseen) == len(p.shape):
+            if len(p.shape) > 1 and len(unseen) == len(p.shape):
                 dim_lines.append(f"    {', '.join(d for _, d in unseen)} = {p.name}.shape")
             else:
                 for i, d in unseen:

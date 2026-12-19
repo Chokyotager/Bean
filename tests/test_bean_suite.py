@@ -2535,7 +2535,131 @@ Yt = ns_rms["rmsnorm_swiglu"](Xt, Wt, Ut, 1e-5)
 for gt, gr in [(Xt.grad, Xr.grad), (Wt.grad, Wr.grad), (Ut.grad, Ur.grad)]:
     assert (gt - gr).abs().max().item() < 1e-4
 
-print(f"OK inv_reductions=5 contractions=4 chunked=3 rand_gbean={{ok_rand}} domain=4 grads=3x(unchunked+chunked) devs={{devs}}")
+# 6. Regression tests for 3 PyTorch emitter edge-case bugs:
+# (6a) Deferred multiplication independent of reduction axis + (6c) 1D & repeated-dim input shape binding!
+def_1d_specs = [
+    ("deferred_mul_inv_1d", '''
+bean deferred_mul_inv_1d(A: f32[N], B: f32[N], C: f32[M]) -> (Y: f32[N]) {{
+  par i in 0..N {{
+    let s = tile_fold k in 0..M using Sum {{
+      let p = A[i] * B[i]
+      p
+    }}
+    Y[i] := s
+  }}
+}}''', {{"N": 5, "M": 4}}, lambda: {{"A": [1.0, 2.0, -3.0, 0.5, 4.0], "B": [2.0, -1.0, 0.5, 3.0, 0.25], "C": [0.0]*4}}),
+    ("deferred_mul_scalar_inv", '''
+bean deferred_mul_scalar_inv(A: f32[N], C: f32[M]) -> (Y: f32[N]) {{
+  par i in 0..N {{
+    let s = tile_fold k in 0..M using Sum {{
+      let p = 2.0 * 3.0
+      p
+    }}
+    Y[i] := s + A[i]
+  }}
+}}''', {{"N": 4, "M": 5}}, lambda: {{"A": [0.1, 0.2, 0.3, 0.4], "C": [0.0]*5}}),
+    ("deferred_mul_lse_sum_inv", '''
+bean deferred_mul_lse_sum_inv(A: f32[N], B: f32[N], C: f32[M]) -> (Y: f32[N]) {{
+  par i in 0..N {{
+    let (m, l, s) = tile_fold k in 0..M using Product(OnlineLSE, Sum) {{
+      let p = A[i] * B[i]
+      (lift_lse(C[k]), p)
+    }}
+    Y[i] := m + log(l) + s
+  }}
+}}''', {{"N": 4, "M": 5}}, lambda: {{"A": [1.0, -1.0, 2.0, 0.5], "B": [0.5, 2.0, -1.5, 3.0], "C": [0.1, -0.2, 0.3, 0.4, -0.5]}}),
+    ("deferred_scale_sumvec_inv", '''
+bean deferred_scale_sumvec_inv(A: f32[N], V: f32[N, D], C: f32[M]) -> (Y: f32[N, D]) {{
+  par i in 0..N {{
+    let acc = tile_fold k in 0..M using SumVec(D) {{
+      let p = A[i] * V[i, :]
+      p
+    }}
+    par d in 0..D {{ Y[i, d] := acc[d] }}
+  }}
+}}''', {{"N": 3, "M": 4, "D": 5}}, lambda: {{"A": [1.5, -2.0, 0.5], "V": [float(x + 1) * 0.1 for x in range(15)], "C": [0.0]*4}}),
+    ("repeated_dim_2d", '''
+bean repeated_dim_2d(A: f32[N, N]) -> (Y: f32[N]) {{
+  par i in 0..N {{
+    let s = tile_fold j in 0..N using Sum {{ A[i, j] }}
+    Y[i] := s
+  }}
+}}''', {{"N": 4}}, lambda: {{"A": [float(x) * 0.25 for x in range(16)]}}),
+]
+for nm, bsrc, dims, mk_ins in def_1d_specs:
+    tp = typecheck_program(parse_bean_source(bsrc))
+    ins = mk_ins()
+    ref = interpret_bean(tp, ins, dims)
+    src_e = emit_pytorch(tp)
+    if nm == "deferred_mul_inv_1d":
+        assert "N = A.shape[0]" in src_e and "N = A.shape\\n" not in src_e, f"Bad 1D shape binding:\\n{{src_e}}"
+        assert "M = C.shape[0]" in src_e and "M = C.shape\\n" not in src_e, f"Bad 1D shape binding:\\n{{src_e}}"
+    if nm == "repeated_dim_2d":
+        assert "N = A.shape[0]" in src_e and "N, N = A.shape" not in src_e, f"Bad repeated-dim shape binding:\\n{{src_e}}"
+    for dev in devs:
+        _, outs = run_pt(tp, ins, dims, dev=dev)
+        got = outs[tp.program.outputs[0].name].detach().float().cpu()
+        assert list(got.shape) == [dims[d] for d in tp.program.outputs[0].shape], f"Shape mismatch {{nm}}: {{got.shape}}"
+        err_ref = max(abs(a - b) for a, b in zip(got.reshape(-1).tolist(), ref[tp.program.outputs[0].name]))
+        assert err_ref < 1e-5, f"{{nm}} diverged from FP64 oracle: {{err_ref}}"
+
+# (6b) Attention scores computed from contract(Q[q,:], Q[q,:]^T) (unchunked, 1-chunk, 2-chunk, multi-chunk & autograd!)
+self_q_specs = [
+    ("self_q_attn_norm", '''
+bean self_q_attn_norm(Q: f32[N, D], V: f32[M, D]) -> (O: f32[N, D]) {{
+  par q in 0..N {{
+    let (m, l, o) = tile_fold kv in 0..M using OnlineSoftmax(D) {{
+      let s = contract(Q[q, :], Q[q, :]^T)
+      (lift_lse(s), V[kv, :])
+    }}
+    par d in 0..D {{ O[q, d] := o[d] / l }}
+  }}
+}}''', {{"N": 4, "M": 7, "D": 5}}),
+    ("self_q_attn_raw_o", '''
+bean self_q_attn_raw_o(Q: f32[N, D], V: f32[M, D]) -> (O: f32[N, D]) {{
+  par q in 0..N {{
+    let (m, l, o) = tile_fold kv in 0..M using OnlineSoftmax(D) {{
+      let s = contract(Q[q, :], Q[q, :]^T)
+      (lift_lse(s), V[kv, :])
+    }}
+    par d in 0..D {{ O[q, d] := o[d] }}
+  }}
+}}''', {{"N": 4, "M": 7, "D": 5}}),
+    ("self_q_lse_contract", '''
+bean self_q_lse_contract(Q: f32[N, D], V: f32[M, D]) -> (Y: f32[N, D]) {{
+  par q in 0..N {{
+    let (m, l) = tile_fold kv in 0..M using OnlineLSE {{
+      let s = contract(Q[q, :], Q[q, :]^T)
+      lift_lse(s)
+    }}
+    par d in 0..D {{ Y[q, d] := m + log(l) + Q[q, d] }}
+  }}
+}}''', {{"N": 4, "M": 7, "D": 5}}),
+]
+for nm, bsrc, dims in self_q_specs:
+    tp = typecheck_program(parse_bean_source(bsrc))
+    ins_rand = generate_inputs(tp, dims, seed=911)
+    ref_rand = interpret_bean(tp, ins_rand, dims)
+    for dev in devs:
+        for cs in (None, dims["M"], 4, 2, 1):
+            _, outs = run_pt(tp, ins_rand, dims, dev=dev, extra_kw={{"chunk_size": cs}})
+            got = outs[tp.program.outputs[0].name].detach().float().cpu()
+            assert list(got.shape) == [dims["N"], dims["D"]], f"{{nm}} cs={{cs}} bad shape {{got.shape}}"
+            err_ref = max(abs(a - b) for a, b in zip(got.reshape(-1).tolist(), ref_rand[tp.program.outputs[0].name]))
+            assert err_ref < 1e-5, f"{{nm}} cs={{cs}} dev={{dev}} diverged: {{err_ref}}"
+    # Verify autograd works cleanly on self_q_attn_norm for unchunked & multi-chunk!
+    if nm == "self_q_attn_norm":
+        ns_sq = {{}}; exec(compile(emit_pytorch(tp), nm, "exec"), ns_sq)
+        for cs in (None, 2, 1):
+            Qs = torch.randn(4, 5, device=dev_g, requires_grad=True)
+            Vs = torch.ones(4, 5, device=dev_g, requires_grad=True)
+            Os = ns_sq[nm](Qs, Vs, chunk_size=cs)
+            assert list(Os.shape) == [4, 5] and (Os - 1.0).abs().max().item() < 1e-6, f"Unit self-Q attn cs={{cs}} got {{Os}}"
+            Os.sum().backward()
+            assert Vs.grad is not None and (Vs.grad - 1.0).abs().max().item() < 1e-6
+            assert Qs.grad is None or Qs.grad.abs().max().item() < 1e-6
+
+print(f"OK inv_reductions=5 contractions=4 chunked=3 rand_gbean={{ok_rand}} domain=4 grads=3x(unchunked+chunked) edge_regs=8 devs={{devs}}")
 """
     pr_diff = subprocess.run([torch_py, "-c", diff_py_script], capture_output=True, text=True)
     assert pr_diff.returncode == 0, f"Test 17 PyTorch differential/gradient suite failed:\n{pr_diff.stdout}\n{pr_diff.stderr}"
