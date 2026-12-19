@@ -89,11 +89,12 @@ class ScheduleSchema:
                     if valid:
                         out[key_idx[k.key]] = k.values.index(max(valid))
 
-        # Rule 2: If `c*.mma_order` only takes effect when `vpl = ceil(tile_chunk / 32) > 1`,
-        # canonicalize to 'row' (idx 0) whenever `tile_chunk <= 32`!
+        # Rule 2: If `c*.mma_order` only takes effect when `vpl = ceil(tile_chunk / wave_size) > 1`,
+        # canonicalize to 'row' (idx 0) whenever `tile_chunk <= wave_size`!
+        wave_sz = int(s.get("p0.wave_size", 32))
         chunk_vals = [int(v) for k_name, v in s.items() if k_name.endswith(".tile_chunk")]
-        max_chunk = max(chunk_vals) if chunk_vals else 32
-        if max_chunk <= 32:
+        max_chunk = max(chunk_vals) if chunk_vals else wave_sz
+        if max_chunk <= wave_sz:
             for k in self.knobs:
                 if k.field == "mma_order":
                     out[key_idx[k.key]] = 0
@@ -129,16 +130,18 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 len(contracts) > 0
                 and all(tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in ("bf16", "f16") for c in contracts)
             )
-            if target == "cuda":
-                knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cuda"))
-                knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope="cuda"))
-                knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+            if target in ("cuda", "rocm"):
+                if target == "rocm":
+                    knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
+                knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope=target))
+                knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope=target))
+                knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 for ci_i, c in enumerate(contracts):
                     if all_low_prec and ci_i == 0:
-                        knobs.append(KnobSpec(c.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=1, scope="cuda"))
-                    knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope="cuda"))
-                    knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope="cuda"))
-                    knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cuda"))
+                        knobs.append(KnobSpec(c.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=1, scope=target))
+                    knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope=target))
+                    knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope=target))
+                    knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope=target))
             else:
                 knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
                 knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cpu"))
@@ -157,11 +160,13 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
         if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and tp.monoids[st.rhs.node_id].vec_dim is not None
     ]
     if vec_folds:
-        if target == "cuda":
-            knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256], default_idx=1, scope="cuda"))
+        if target in ("cuda", "rocm"):
+            if target == "rocm":
+                knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
+            knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256], default_idx=1, scope=target))
             for f in vec_folds:
-                knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64], default_idx=1, scope="cuda"))
-                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+                knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64], default_idx=1, scope=target))
+                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
             for f in vec_folds:
@@ -175,18 +180,22 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             st.rhs for st in inner_body
             if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and find_contracts_in_expr(st.rhs)
         ]
-        if target == "cuda":
-            knobs.append(KnobSpec(p0.node_id, "warps", [2, 4, 8], default_idx=1, scope="cuda"))
-            knobs.append(KnobSpec(p0.node_id, "tile_m", [16, 32, 64], default_idx=1, scope="cuda"))
+        if target in ("cuda", "rocm"):
+            if target == "rocm":
+                knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
+                knobs.append(KnobSpec(p0.node_id, "warps", [2, 4], default_idx=1, scope="rocm"))
+            else:
+                knobs.append(KnobSpec(p0.node_id, "warps", [2, 4, 8], default_idx=1, scope="cuda"))
+            knobs.append(KnobSpec(p0.node_id, "tile_m", [16, 32, 64], default_idx=1, scope=target))
             for f in contract_folds:
-                knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64], default_idx=1, scope="cuda"))
-                knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2], default_idx=1, scope="cuda"))
-                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+                knobs.append(KnobSpec(f.node_id, "tile_chunk", [32, 64] if target == "rocm" else [16, 32, 64], default_idx=1, scope=target))
+                knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2], default_idx=1, scope=target))
+                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
             for c in all_contracts:
-                knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope="cuda"))
-                knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope="cuda"))
-                knobs.append(KnobSpec(c.node_id, "mma_order", ["row", "snake"], default_idx=0, scope="cuda"))
-                knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cuda"))
+                knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope=target))
+                knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope=target))
+                knobs.append(KnobSpec(c.node_id, "mma_order", ["row", "snake"], default_idx=0, scope=target))
+                knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope=target))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
             knobs.append(KnobSpec(p0.node_id, "tile_m", [4, 8, 16, 32], default_idx=2, scope="cpu"))
@@ -200,20 +209,22 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
         return knobs
 
     # Pattern 1: N-D Row-Block (0+ non-contract tile_folds + 0+ inner par loops)
-    if target == "cuda":
-        knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256, 512], default_idx=2, scope="cuda"))
-        knobs.append(KnobSpec(p0.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+    if target in ("cuda", "rocm"):
+        if target == "rocm":
+            knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
+        knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256, 512], default_idx=2, scope=target))
+        knobs.append(KnobSpec(p0.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
         for st in inner_body:
             if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
                 f = st.rhs
-                knobs.append(KnobSpec(f.node_id, "reduce_mode", ["warp_shfl", "smem_tree"], default_idx=0, scope="cuda"))
-                knobs.append(KnobSpec(f.node_id, "vec_width", [1, 2, 4], default_idx=2, scope="cuda"))
-                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
-                knobs.append(KnobSpec(f.node_id, "unroll", [1, 2, 4], default_idx=1, scope="cuda"))
+                knobs.append(KnobSpec(f.node_id, "reduce_mode", ["warp_shfl", "smem_tree"], default_idx=0, scope=target))
+                knobs.append(KnobSpec(f.node_id, "vec_width", [1, 2, 4], default_idx=2, scope=target))
+                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
+                knobs.append(KnobSpec(f.node_id, "unroll", [1, 2, 4], default_idx=1, scope=target))
             elif isinstance(st, ParStmt):
-                knobs.append(KnobSpec(st.node_id, "vec_width", [1, 2, 4], default_idx=2, scope="cuda"))
-                knobs.append(KnobSpec(st.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
-                knobs.append(KnobSpec(st.node_id, "unroll", [1, 2, 4], default_idx=1, scope="cuda"))
+                knobs.append(KnobSpec(st.node_id, "vec_width", [1, 2, 4], default_idx=2, scope=target))
+                knobs.append(KnobSpec(st.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
+                knobs.append(KnobSpec(st.node_id, "unroll", [1, 2, 4], default_idx=1, scope=target))
     else:
         knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
         for st in inner_body:

@@ -442,7 +442,8 @@ def _lower_row_block(
     atomic_outputs = _collect_atomic_outputs(p0)
     uses_atomic = len(atomic_outputs) > 0
 
-    if target == "cuda":
+    if target in ("cuda", "rocm"):
+        ws = int(sched.get(f"{p0.node_id}.wave_size", 64)) if target == "rocm" else 32
         blk = int(sched[f"{p0.node_id}.block_size"])
         if is_1d_outer:
             body.append(KDeclScalar(row_var, "i32", KVar("blockIdx.x")))
@@ -565,6 +566,7 @@ def _lower_row_block(
                 body.append(KBlockReduce(
                     monoid=minfo, state_vars=state_vars, smem_buf="sm_red",
                     blk_size=blk, reduce_mode=red_mode, fast_math=lse_fast,
+                    warp_size=ws,
                 ))
 
             elif isinstance(st, LetStmt):
@@ -676,9 +678,9 @@ def _lower_row_block(
                 body.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=[store_stmt]))
 
         launch = LaunchMeta(
-            target="cuda", grid_expr=(grid_x_expr, "1", "1"), block_dims=(blk, 1, 1),
+            target=target, grid_expr=(grid_x_expr, "1", "1"), block_dims=(blk, 1, 1),
             dynamic_smem_bytes=0, threads_per_cta=blk, uses_atomic=uses_atomic,
-            atomic_outputs=atomic_outputs,
+            atomic_outputs=atomic_outputs, warp_size=ws,
         )
 
     else:
@@ -822,16 +824,19 @@ def _lower_tiled_contract_fold(
         st for st in p0.body if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and st.rhs.node_id == fold.node_id
     )
 
-    if target == "cuda":
+    if target in ("cuda", "rocm"):
+        ws = int(sched.get(f"{p0.node_id}.wave_size", 64)) if target == "rocm" else 32
+        log2_ws = ws.bit_length() - 1
+        wmask = 0xFFFFFFFFFFFFFFFF if ws == 64 else 0xFFFFFFFF
         warps = int(sched[f"{p0.node_id}.warps"])
-        thr = warps * 32
+        thr = warps * ws
         bt = int(sched[f"{p0.node_id}.tile_m"])
         bv = int(sched[f"{fold.node_id}.tile_chunk"])
         stages = int(sched[f"{fold.node_id}.pipe_stages"])
         fast_math = sched.get(f"{fold.node_id}.math_mode", "ieee") == "fast"
         lse_fast = fast_math and ("OnlineLSE" in minfo.components)
         rpw = (bt + warps - 1) // warps
-        vpl = (bv + 31) // 32
+        vpl = (bv + ws - 1) // ws
         exact_bt = (bt % warps == 0)
 
         # General LICM: hoist read-only 1D loads indexed solely by `row_var` out of the `v0` loop!
@@ -840,8 +845,8 @@ def _lower_tiled_contract_fold(
         body.append(KDeclScalar("t_base", "i32", KBinOp("*", KVar("blockIdx.x"), KLit(bt, "i32"))))
         body.append(KEarlyReturn(KBinOp(">=", KVar("t_base"), KVar(row_bound)), uniformity="ctaUniform"))
         body.append(KDeclScalar("tid", "i32", KVar("threadIdx.x")))
-        body.append(KDeclScalar("wid", "i32", KBinOp(">>", KVar("tid"), KLit(5, "i32"))))
-        body.append(KDeclScalar("lane", "i32", KBinOp("&", KVar("tid"), KLit(31, "i32"))))
+        body.append(KDeclScalar("wid", "i32", KBinOp(">>", KVar("tid"), KLit(log2_ws, "i32"))))
+        body.append(KDeclScalar("lane", "i32", KBinOp("&", KVar("tid"), KLit(ws - 1, "i32"))))
 
         # Allocate SMEM slabs for each contract node inside the fold
         total_smem_floats = 0
@@ -956,13 +961,13 @@ def _lower_tiled_contract_fold(
                     KDeclArray("w_reg", "f32", [vpl]),
                 ]
                 for vp in range(vpl):
-                    vc = KVar("lane") if vp == 0 else KBinOp("+", KVar("lane"), KLit(vp * 32, "i32"))
+                    vc = KVar("lane") if vp == 0 else KBinOp("+", KVar("lane"), KLit(vp * ws, "i32"))
                     sm_load = KLoadSmem(
                         f"sB_{c.node_id}", slot_expr,
                         KBinOp("+", KBinOp("<<", vc, KLit(log2_bk, "i32")), KVar("kk")),
                         swizzle=swz, width_bytes=4,
                     )
-                    w_val: KExpr = sm_load if ((vp + 1) * 32 <= bv) else KSelect(KBinOp("<", vc, KLit(bv, "i32")), sm_load, KLit(0.0, "f32"))
+                    w_val: KExpr = sm_load if ((vp + 1) * ws <= bv) else KSelect(KBinOp("<", vc, KLit(bv, "i32")), sm_load, KLit(0.0, "f32"))
                     w_loads.append(KAssign(KArrayRef("w_reg", [KLit(vp, "i32")]), w_val))
 
                 r_body: List[KStmt] = [
@@ -1026,12 +1031,12 @@ def _lower_tiled_contract_fold(
             (hname, (row_var,)): KArrayRef(f"hoist_{hname}", [KVar("r")]) for hname in hoisted_1d
         }
         for vp in range(vpl):
-            vc_e = KVar("lane") if vp == 0 else KBinOp("+", KVar("lane"), KLit(vp * 32, "i32"))
+            vc_e = KVar("lane") if vp == 0 else KBinOp("+", KVar("lane"), KLit(vp * ws, "i32"))
             gv_e = KBinOp("+", KVar("v0"), vc_e)
             valid_cond = KBinOp(
                 "&&",
                 KBinOp(">=", KVar("gr_row"), KLit(0, "i32")),
-                KBinOp("<", gv_e, KVar(col_bound)) if ((vp + 1) * 32 <= bv)
+                KBinOp("<", gv_e, KVar(col_bound)) if ((vp + 1) * ws <= bv)
                 else KBinOp("&&", KBinOp("<", vc_e, KLit(bv, "i32")), KBinOp("<", gv_e, KVar(col_bound))),
             )
             vmap = {row_var: KVar("gr_row"), col_var: gv_e}
@@ -1051,7 +1056,7 @@ def _lower_tiled_contract_fold(
             vp_body.append(KMonoidCombine(minfo, loc_vars, src_vars, fast_math=lse_fast))
             red_r_body.append(KIf(valid_cond, uniformity="laneVarying", then_body=vp_body))
 
-        red_r_body.append(KWarpReduce(minfo, loc_vars, active_mask=0xFFFFFFFF, fast_math=lse_fast))
+        red_r_body.append(KWarpReduce(minfo, loc_vars, active_mask=wmask, fast_math=lse_fast, warp_size=ws))
         red_r_body.append(KMonoidCombine(
             minfo, [KArrayRef(f"run_{t}", [KVar("r")]) for t in fold_let.targets], loc_vars, fast_math=lse_fast
         ))
@@ -1096,12 +1101,13 @@ def _lower_tiled_contract_fold(
         ))
 
         launch = LaunchMeta(
-            target="cuda",
+            target=target,
             grid_expr=(f"({row_bound} + {bt - 1}) / {bt}", "1", "1"),
             block_dims=(thr, 1, 1),
             dynamic_smem_bytes=total_smem_floats * 4,
             threads_per_cta=thr,
             uses_atomic=uses_atomic,
+            warp_size=ws,
         )
 
     else:
@@ -1245,16 +1251,17 @@ def _lower_par2d(
     body: List[KStmt] = []
     atomic_outputs = _collect_atomic_outputs(p0)
     uses_atomic = len(atomic_outputs) > 0
-    fast_math = (target == "cuda") and (sched.get(f"{p1.node_id}.math_mode", "ieee") == "fast")
+    fast_math = (target in ("cuda", "rocm")) and (sched.get(f"{p1.node_id}.math_mode", "ieee") == "fast")
+    ws_p3 = int(sched.get(f"{p0.node_id}.wave_size", 64)) if target == "rocm" else 32
 
     use_tc_mma = (
-        target == "cuda"
+        target in ("cuda", "rocm")
         and len(contracts) > 0
         and all(tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in ("bf16", "f16") for c in contracts)
         and sched.get(f"{contracts[0].node_id}.mma_mode", "fma") == "tc_mma"
     )
 
-    if target == "cuda" and use_tc_mma:
+    if target in ("cuda", "rocm") and use_tc_mma:
         # Warp-level Tensor Core MMA (m16n8k16): 2 warps (64 threads) per 16x16 CTA tile!
         bm, bn, thr = 16, 16, 64
         body.append(KDeclScalar("m_base", "i32", KBinOp("*", KVar("blockIdx.y"), KLit(bm, "i32"))))
@@ -1367,16 +1374,17 @@ def _lower_par2d(
             body.extend(epi_s)
 
         launch = LaunchMeta(
-            target="cuda",
+            target=target,
             grid_expr=(f"({n_bound} + {bn - 1}) / {bn}", f"({m_bound} + {bm - 1}) / {bm}", "1"),
             block_dims=(thr, 1, 1),
             dynamic_smem_bytes=total_smem_floats * 4,
             threads_per_cta=thr,
             uses_atomic=uses_atomic,
             atomic_outputs=atomic_outputs,
+            warp_size=ws_p3,
         )
 
-    elif target == "cuda":
+    elif target in ("cuda", "rocm"):
         bm = int(sched[f"{p0.node_id}.tile_m"])
         bn = int(sched[f"{p1.node_id}.tile_n"])
         thr = bm * bn
@@ -1482,13 +1490,14 @@ def _lower_par2d(
             uniformity="laneVarying", then_body=epi,
         ))
         launch = LaunchMeta(
-            target="cuda",
+            target=target,
             grid_expr=(f"({n_bound} + {bn - 1}) / {bn}", f"({m_bound} + {bm - 1}) / {bm}", "1"),
             block_dims=(thr, 1, 1),
             dynamic_smem_bytes=total_smem_floats * 4,
             threads_per_cta=thr,
             uses_atomic=uses_atomic,
             atomic_outputs=atomic_outputs,
+            warp_size=ws_p3,
         )
 
     else:
@@ -1627,7 +1636,7 @@ def _lower_vector_fold(
     contracts = find_contracts_in_expr(fold)
     atomic_outputs = _collect_atomic_outputs(p0)
     uses_atomic = len(atomic_outputs) > 0
-    fast_math = (target == "cuda") and (sched.get(f"{fold.node_id}.math_mode", "ieee") == "fast")
+    fast_math = (target in ("cuda", "rocm")) and (sched.get(f"{fold.node_id}.math_mode", "ieee") == "fast")
 
     if is_softmax:
         assert isinstance(fold.result, TupleExpr) and len(fold.result.elems) == 2
@@ -1650,9 +1659,12 @@ def _lower_vector_fold(
             continue
         (post_stmts if seen_fold else pre_stmts).append(st)
 
-    if target == "cuda":
+    if target in ("cuda", "rocm"):
+        ws = int(sched.get(f"{p0.node_id}.wave_size", 64)) if target == "rocm" else 32
+        log2_ws = ws.bit_length() - 1
+        wmask = 0xFFFFFFFFFFFFFFFF if ws == 64 else 0xFFFFFFFF
         blk = int(sched[f"{p0.node_id}.block_size"])
-        warps = blk // 32
+        warps = blk // ws
         bc = int(sched[f"{fold.node_id}.tile_chunk"])
 
         if len(outer_pars) == 1:
@@ -1674,8 +1686,8 @@ def _lower_vector_fold(
             grid_x_expr = " * ".join(op.bound for op in outer_pars)
 
         body.append(KDeclScalar("tid", "i32", KVar("threadIdx.x")))
-        body.append(KDeclScalar("wid", "i32", KBinOp(">>", KVar("tid"), KLit(5, "i32"))))
-        body.append(KDeclScalar("lane", "i32", KBinOp("&", KVar("tid"), KLit(31, "i32"))))
+        body.append(KDeclScalar("wid", "i32", KBinOp(">>", KVar("tid"), KLit(log2_ws, "i32"))))
+        body.append(KDeclScalar("lane", "i32", KBinOp("&", KVar("tid"), KLit(ws - 1, "i32"))))
 
         for pst in pre_stmts:
             if isinstance(pst, LetStmt):
@@ -1714,7 +1726,7 @@ def _lower_vector_fold(
             r_lhs = _lower_index_expr(ci.lhs_row_expr, tp, {}, {}, fast_math)
             r_rhs = _lower_index_expr(ci.rhs_row_expr, tp, {}, {}, fast_math)
             score_j_body.append(KDeclScalar(acc_c, "f32", KLit(0.0, "f32")))
-            score_j_body.append(KLoop("kk", KVar("lane"), KVar(ci.k_dim), KLit(32, "i32"), [
+            score_j_body.append(KLoop("kk", KVar("lane"), KVar(ci.k_dim), KLit(ws, "i32"), [
                 KAssign(
                     KVar(acc_c),
                     KFma(
@@ -1723,8 +1735,8 @@ def _lower_vector_fold(
                         KVar(acc_c),
                     ),
                 ),
-            ], dot_k_chunk=32))
-            score_j_body.append(KWarpReduce(sum_monoid, [KVar(acc_c)], 0xFFFFFFFF, fast_math=False))
+            ], dot_k_chunk=ws))
+            score_j_body.append(KWarpReduce(sum_monoid, [KVar(acc_c)], wmask, fast_math=False, warp_size=ws))
 
         lane0_body: List[KStmt] = []
         for bst in fold.body_stmts:
@@ -1824,9 +1836,9 @@ def _lower_vector_fold(
 
         body.append(KLoop("d0", KLit(0, "i32"), KVar(vdim), KLit(blk, "i32"), d0_body))
         launch = LaunchMeta(
-            target="cuda", grid_expr=(grid_x_expr, "1", "1"), block_dims=(blk, 1, 1),
+            target=target, grid_expr=(grid_x_expr, "1", "1"), block_dims=(blk, 1, 1),
             dynamic_smem_bytes=0, threads_per_cta=blk, uses_atomic=uses_atomic,
-            atomic_outputs=atomic_outputs,
+            atomic_outputs=atomic_outputs, warp_size=ws,
         )
 
     else:

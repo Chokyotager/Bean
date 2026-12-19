@@ -262,6 +262,7 @@ class KWarpReduce(KStmt):
     state_vars: List[KExpr]
     active_mask: int = 0xFFFFFFFF
     fast_math: bool = False
+    warp_size: int = 32
 
 
 @dataclass(eq=True)
@@ -273,6 +274,7 @@ class KBlockReduce(KStmt):
     blk_size: int
     reduce_mode: str            # 'warp_shfl' | 'smem_tree'
     fast_math: bool = False
+    warp_size: int = 32
 
 
 @dataclass(eq=True)
@@ -315,7 +317,7 @@ class KAvx2DotAccum(KStmt):
 
 @dataclass(eq=True)
 class KTcMmaTile(KStmt):
-    """Warp-level Tensor Core MMA (m16n8k16, sm_80+ bf16/f16 -> f32) with portable fallback."""
+    """Warp/wavefront Matrix Core MMA (CUDA m16n8k16 / ROCm MFMA) with portable FMA fallback."""
     acc_vars: List[str]          # 4 f32 fragment accumulators [d0, d1, d2, d3]
     smem_a: str                  # f32/u16 SMEM tile A[bm, bk]
     smem_b: str                  # f32/u16 SMEM tile B[bn, bk]
@@ -323,23 +325,25 @@ class KTcMmaTile(KStmt):
     bk: int                      # multiple of 16
     warp_m_off: KExpr            # row offset of this warp's 16x8 tile inside sA
     warp_n_off: KExpr            # col offset of this warp's 16x8 tile inside sB
+    warp_size: int = 32
 
 
 @dataclass
 class LaunchMeta:
-    target: str                 # 'cuda' | 'cpu'
+    target: str                 # 'cuda' | 'rocm' | 'cpu'
     grid_expr: Tuple[str, str, str]  # symbolic grid dims in terms of dim symbols, e.g. ('R', '1', '1')
     block_dims: Tuple[int, int, int]
     dynamic_smem_bytes: int
     threads_per_cta: int
     uses_atomic: bool
     atomic_outputs: List[str] = field(default_factory=list)
+    warp_size: int = 32
 
 
 @dataclass
 class KernelModule:
     name: str
-    target: str                 # 'cuda' | 'cpu'
+    target: str                 # 'cuda' | 'rocm' | 'cpu'
     program: BeanProgram
     params: List[Param]         # inputs + outputs in exact ABI order
     dim_args: List[str]         # runtime int dim arguments in exact ABI order

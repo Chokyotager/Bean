@@ -16,7 +16,8 @@ from bean_typecheck import typecheck_program
 from bean_sched import derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
-from bean_emit import emit_cpu, emit_cuda, emit_lean
+from bean_emit import emit_cpu, emit_cuda, emit_lean, emit_rocm
+from bean_emit_pytorch import emit_pytorch
 
 
 def _load_program(path: str) -> Tuple[BeanProgram, Dict[str, List[int]]]:
@@ -33,6 +34,21 @@ def cmd_expand(args: argparse.Namespace) -> int:
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"[beanc] expanded {args.gbean_file} -> {args.out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_decompile(args: argparse.Namespace) -> int:
+    prog, _ = _load_program(args.bean_file)
+    tp = typecheck_program(prog)
+    if args.to == "pytorch":
+        text = emit_pytorch(tp)
+    else:
+        text = format_bean(prog)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"[beanc] decompiled {args.bean_file} ({args.to}) -> {args.out}")
     else:
         sys.stdout.write(text)
     return 0
@@ -69,8 +85,8 @@ def cmd_compile(args: argparse.Namespace) -> int:
             except ValueError:
                 overrides[k] = v
 
-    exec_targets = [t for t in targets if t in ("cuda", "cpu")]
-    if not exec_targets:
+    exec_targets = [t for t in targets if t in ("cuda", "rocm", "cpu")]
+    if not exec_targets and "lean" in targets:
         exec_targets = ["cuda"]
 
     manifest: Dict = {
@@ -81,6 +97,12 @@ def cmd_compile(args: argparse.Namespace) -> int:
         "targets": {},
     }
     contract_kdims = {cid: ci.k_dim for cid, ci in tp.contracts.items()}
+
+    if "pytorch" in targets:
+        py_path = out_dir / f"{prog.name}_pytorch.py"
+        py_path.write_text(emit_pytorch(tp), encoding="utf-8")
+        manifest["targets"]["pytorch"] = {"path": str(py_path), "function": prog.name}
+        print(f"[beanc] wrote PyTorch:     {py_path}")
 
     for et in exec_targets:
         schema = derive_schedule_schema(tp, target=et, prune_inactive=True)
@@ -118,6 +140,24 @@ def cmd_compile(args: argparse.Namespace) -> int:
                 "atomic_outputs": list(km.launch.atomic_outputs),
             }
             print(f"[beanc] wrote CUDA kernel: {cu_path}  (fp={fp}, {schema.summary(q)})")
+
+        if et == "rocm":
+            hip_path = out_dir / f"{prog.name}_rocm.hip"
+            hip_path.write_text(emit_rocm(km, f"bean_{prog.name}_rocm"), encoding="utf-8")
+            manifest["targets"]["rocm"] = {
+                "path": str(hip_path),
+                "kernel": f"bean_{prog.name}_rocm",
+                "q": q,
+                "sched": sched,
+                "fingerprint": fp,
+                "grid_expr": list(km.launch.grid_expr),
+                "block_dims": list(km.launch.block_dims),
+                "smem_bytes": km.launch.dynamic_smem_bytes,
+                "wave_size": km.launch.warp_size,
+                "uses_atomic": km.launch.uses_atomic,
+                "atomic_outputs": list(km.launch.atomic_outputs),
+            }
+            print(f"[beanc] wrote ROCm kernel: {hip_path}  (fp={fp}, wave={km.launch.warp_size}, {schema.summary(q)})")
 
         if et == "cpu":
             cpp_path = out_dir / f"{prog.name}_cpu.cpp"
@@ -160,7 +200,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="beanc", description="Bean Semantics-Driven Lean4+CUDA+CPU Compiler")
+    ap = argparse.ArgumentParser(prog="beanc", description="Bean Semantics-Driven Lean4+CUDA+ROCm+CPU+PyTorch Compiler")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sp_ex = sub.add_parser("expand", help="Translate compact .gbean genome to readable .bean")
@@ -168,12 +208,18 @@ def main() -> int:
     sp_ex.add_argument("-o", "--out", default="")
     sp_ex.set_defaults(func=cmd_expand)
 
+    sp_dc = sub.add_parser("decompile", help="Decompile .gbean or .bean into standalone readable PyTorch or .bean")
+    sp_dc.add_argument("bean_file")
+    sp_dc.add_argument("--to", choices=["pytorch", "bean"], default="pytorch")
+    sp_dc.add_argument("-o", "--out", default="")
+    sp_dc.set_defaults(func=cmd_decompile)
+
     sp_sc = sub.add_parser("schema", help="Inspect active ScheduleSchema (auto-pruned)")
     sp_sc.add_argument("bean_file")
-    sp_sc.add_argument("--target", choices=["cuda", "cpu"], default="cuda")
+    sp_sc.add_argument("--target", choices=["cuda", "rocm", "cpu"], default="cuda")
     sp_sc.set_defaults(func=cmd_schema)
 
-    sp_co = sub.add_parser("compile", help="Compile .bean/.gbean simultaneously to Lean 4, CUDA, and/or CPU")
+    sp_co = sub.add_parser("compile", help="Compile .bean/.gbean simultaneously to Lean 4, CUDA, ROCm, CPU, and/or PyTorch")
     sp_co.add_argument("bean_file")
     sp_co.add_argument("--targets", default="lean,cuda,cpu")
     sp_co.add_argument("--sched", default="")

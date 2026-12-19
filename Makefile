@@ -1,9 +1,10 @@
 NVCC  ?= /usr/local/cuda/bin/nvcc
+HIPCC ?= hipcc
 CXX   ?= g++
 ARCH  ?= native
 BUILD := build
 
-.PHONY: all lean_core runtime compile test clean
+.PHONY: all lean_core runtime runtime_rocm compile test clean
 
 all: lean_core runtime compile test
 
@@ -23,6 +24,14 @@ $(BUILD)/bean_run_cpu: runtime/bean_run_cpu.cpp | $(BUILD)
 
 $(BUILD)/libbean_alg_vm.so: runtime/bean_alg_vm.cu | $(BUILD)
 	$(NVCC) -O3 -std=c++17 -arch=$(ARCH) -shared -Xcompiler -fPIC $< -o $@
+
+runtime_rocm: $(BUILD)/bean_run_rocm $(BUILD)/libbean_alg_vm_rocm.so
+
+$(BUILD)/bean_run_rocm: runtime/bean_run_rocm.cpp | $(BUILD)
+	$(HIPCC) -O3 -std=c++17 $< -o $@ -lhiprtc
+
+$(BUILD)/libbean_alg_vm_rocm.so: runtime/bean_alg_vm_rocm.cpp | $(BUILD)
+	$(HIPCC) -O3 -std=c++17 -shared -fPIC $< -o $@
 
 compile: lean_core
 	mkdir -p out

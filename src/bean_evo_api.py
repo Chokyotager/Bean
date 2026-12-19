@@ -336,7 +336,7 @@ def check_schedule_validity(
     sched = schema.unpack(q_canon)
     km = lower_typed_program(tp, schema.target, sched, q_canon)
 
-    if schema.target == "cuda":
+    if schema.target in ("cuda", "rocm"):
         if km.launch.threads_per_cta > limits.max_threads_per_cta:
             violations.append(f"threads_per_cta={km.launch.threads_per_cta} > {limits.max_threads_per_cta}")
         if km.launch.dynamic_smem_bytes > limits.max_smem_bytes:

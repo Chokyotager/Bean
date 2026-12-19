@@ -205,8 +205,9 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                 if st.fast_math and "OnlineLSE" in st.monoid.components:
                     record_prec("fast_exp_warp_lse", "Warp OnlineLSE butterfly uses fast __expf")
             elif isinstance(st, KBlockReduce):
+                wmask = "0xFFFFFFFFFFFFFFFF" if st.warp_size == 64 else "0xFFFFFFFF"
                 if st.reduce_mode == "warp_shfl":
-                    sync_ops.append("(.warpShuffle 0xFFFFFFFF)")
+                    sync_ops.append(f"(.warpShuffle {wmask})")
                     sync_ops.append(".ctaBarrier")
                     sync_ops.append("(.enterGuard .laneVarying)")
                     sync_ops.append(".exitGuard")
@@ -243,8 +244,9 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                     seen_own.add(st.ownership)
                     ownerships.append(st.ownership)
             elif isinstance(st, KTcMmaTile):
-                sync_ops.append("(.warpShuffle 0xFFFFFFFF)")
-                record_prec(f"tc_mma_{st.dtype}", f"Tensor Core mma.sync.m16n8k16 uses {st.dtype} inputs with f32 accum")
+                wmask = "0xFFFFFFFFFFFFFFFF" if st.warp_size == 64 else "0xFFFFFFFF"
+                sync_ops.append(f"(.warpShuffle {wmask})")
+                record_prec(f"tc_mma_{st.dtype}", f"Matrix Core MMA uses {st.dtype} inputs with f32 accum")
             elif isinstance(st, KVecLoadPack):
                 vec_widths.add(st.vec_width)
             elif isinstance(st, KVecStorePack):

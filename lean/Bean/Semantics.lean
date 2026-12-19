@@ -56,7 +56,7 @@ def checkUniformityList (stack : List Uniformity) : List SyncOp → Bool
     | .ctaBarrier =>
       (ctx == .ctaUniform) && checkUniformityList stack rest
     | .warpShuffle mask =>
-      (ctx != .laneVarying) && (mask == 0xFFFFFFFF) && checkUniformityList stack rest
+      (ctx != .laneVarying) && (mask == 0xFFFFFFFF || mask == 0xFFFFFFFFFFFFFFFF) && checkUniformityList stack rest
     | .earlyReturn g =>
       let eff := ctx.join g
       let restHasBar := hasCtaBarrierList rest

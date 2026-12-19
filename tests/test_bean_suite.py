@@ -47,7 +47,8 @@ from bean_cuda_vm import CudaAlgVM
 from bean_sched import derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
-from bean_emit import emit_cpu, emit_cuda, emit_lean
+from bean_emit import emit_cpu, emit_cuda, emit_lean, emit_rocm
+from bean_emit_pytorch import emit_pytorch
 from bean_kir import KCtaBarrier, KIf, KLit
 from bean_evo_api import (
     CompilationCampaign, HardwareLimits, NumericalContract, TransformSeq,
@@ -1918,6 +1919,221 @@ def test_15_compositional_bytecode_frozen_objectives_and_cuda_vm() -> None:
     print(f"  [PASS] Jump-address overflow prevention: 70,000-instr jump (jump_pc={cb_big.instrs[0].jump_pc} > 65535) exact FP64==CUDA VM + invalid jump_pc explicitly rejected")
 
 
+def test_16_pytorch_decompilation_and_rocm_backend() -> None:
+    print("\n=== [TEST 16] Standalone PyTorch Decompilation & ROCm/HIP Backend (Wave64/32 + Lean 4 0 sorry) ===")
+    import ast as py_ast
+    import random
+
+    # 16a. Decompile ALL 13 examples + 10 random .gbean genomes to standalone readable PyTorch!
+    all_ml_examples = [
+        "flce_fwd.gbean", "rmsnorm_swiglu.gbean", "layernorm_gelu.bean",
+        "online_softmax.bean", "fused_swiglu_linear.bean", "bf16_linear_gelu.bean",
+        "flash_attn_fwd.bean", "flce_bwd_dh.bean", "rmsnorm_bwd.bean",
+        "rope_fwd.bean", "groupnorm_fwd.bean",
+    ]
+    all_alg_examples = ["meta_anneal_opt.bean", "meta_pop_opt.bean"]
+
+    for fname in all_ml_examples + all_alg_examples:
+        fpath = ROOT / "examples" / fname
+        prog = parse_gbean_file(str(fpath)).program if fname.endswith(".gbean") else parse_bean_file(str(fpath))
+        tp = typecheck_program(prog)
+        py_src = emit_pytorch(tp)
+        py_ast.parse(py_src)
+        compile(py_src, f"{fname}_pytorch.py", "exec")
+        assert f"def {prog.name}(" in py_src and "import torch" in py_src
+
+    # Random .gbean kernels (both ML & algorithmic) decompile cleanly to valid Python/PyTorch!
+    rng_pt = random.Random(202616)
+    rms_g = parse_gbean_file(str(ROOT / "examples/rmsnorm_swiglu.gbean"))
+    alg_p = parse_bean_file(str(ROOT / "examples/meta_anneal_opt.bean"))
+    for k in range(10):
+        g_ml = [rng_pt.randrange(256) for _ in range(rng_pt.randint(12, 48))]
+        p_ml = decode_total_genome(f"rand_ml_{k}", rms_g.inputs, rms_g.outputs, g_ml)
+        py_ast.parse(emit_pytorch(typecheck_program(p_ml)))
+        g_al = [rng_pt.randrange(256) for _ in range(rng_pt.randint(12, 48))]
+        p_al = decode_total_genome(f"rand_al_{k}", alg_p.inputs, alg_p.outputs, g_al, states=alg_p.states, oracles=alg_p.oracles)
+        py_ast.parse(emit_pytorch(typecheck_program(p_al)))
+
+    # Verify CLI `beanc decompile --to pytorch`
+    dc_res = subprocess.run(
+        [sys.executable, str(ROOT / "src/beanc.py"), "decompile", str(ROOT / "examples/flce_fwd.gbean"), "--to", "pytorch"],
+        capture_output=True, text=True,
+    )
+    assert dc_res.returncode == 0 and "def flce_fwd(" in dc_res.stdout and "torch.matmul" in dc_res.stdout
+    py_ast.parse(dc_res.stdout)
+    print(f"  [PASS] Decompiled all 13 examples + 20 random .gbean kernels/algorithms to valid standalone PyTorch (CLI verified)")
+
+    # Live PyTorch numerical & autograd verification when a PyTorch interpreter is present on host
+    torch_py = None
+    for cand_py in [sys.executable, "/home/hilbert/miniconda3/envs/austere/bin/python"]:
+        if not Path(cand_py).exists():
+            continue
+        chk = subprocess.run([cand_py, "-c", "import torch"], capture_output=True)
+        if chk.returncode == 0:
+            torch_py = cand_py
+            break
+    if torch_py is not None:
+        verify_script = f"""
+import sys, random, torch
+sys.path.insert(0, {str(ROOT / "src")!r})
+from pathlib import Path
+from bean_ast import parse_bean_file
+from bean_gbean import parse_gbean_file
+from bean_typecheck import typecheck_program
+from bean_interp import generate_inputs, interpret_bean, interpret_bean_safe, IntDomain, ResourceBudget
+from bean_emit_pytorch import emit_pytorch
+
+EX = Path({str(ROOT / "examples")!r})
+dt_map = {{"f32": torch.float32, "f16": torch.float16, "bf16": torch.bfloat16, "i32": torch.int32}}
+ml_cases = [
+    ("flce_fwd.gbean",       {{"BT": 12, "D": 24, "V": 32}}, {{"target": IntDomain(0, "V")}}),
+    ("rmsnorm_swiglu.gbean", {{"R": 12, "D": 24}},           {{}}),
+    ("layernorm_gelu.bean",  {{"R": 12, "D": 24}},           {{}}),
+    ("online_softmax.bean",  {{"R": 12, "C": 24}},           {{}}),
+    ("fused_swiglu_linear.bean", {{"M": 12, "N": 16, "K": 24}}, {{}}),
+    ("bf16_linear_gelu.bean", {{"M": 12, "N": 16, "K": 24}}, {{}}),
+    ("flash_attn_fwd.bean",  {{"BH": 2, "M": 12, "N": 12, "D": 16}}, {{}}),
+    ("flce_bwd_dh.bean",     {{"BT": 8, "D": 16, "V": 24}},  {{"target": IntDomain(0, "V")}}),
+    ("rmsnorm_bwd.bean",     {{"R": 12, "D": 24}},           {{}}),
+    ("rope_fwd.bean",        {{"B": 2, "H": 2, "T": 8, "Dh": 8}}, {{}}),
+    ("groupnorm_fwd.bean",   {{"N": 2, "G": 4, "Cg": 8, "S": 4}}, {{}}),
+]
+devs = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+worst = 0.0
+for fn_n, dims, idoms in ml_cases:
+    p = EX / fn_n
+    prog = parse_gbean_file(str(p)).program if fn_n.endswith(".gbean") else parse_bean_file(str(p))
+    tp = typecheck_program(prog)
+    d_eff = {{d: dims.get(d, 8) for d in tp.dims}}
+    ns = {{}}
+    exec(compile(emit_pytorch(tp), fn_n, "exec"), ns)
+    fn = ns[prog.name]
+    ins = generate_inputs(tp, d_eff, seed=77, input_domains=idoms)
+    ref = interpret_bean(tp, ins, d_eff)
+    for dev in devs:
+        args = [torch.tensor(ins[pm.name], dtype=dt_map[pm.dtype], device=dev).reshape(tuple(int(d) if d.isdigit() else d_eff[d] for d in pm.shape)) if pm.shape else ins[pm.name] for pm in prog.inputs]
+        out = fn(*args)
+        outs = (out,) if len(prog.outputs) == 1 else out
+        for op, ot in zip(prog.outputs, outs):
+            err = max(abs(a - b) for a, b in zip(ot.detach().float().cpu().reshape(-1).tolist(), ref[op.name]))
+            worst = max(worst, err)
+            assert err < 2e-3, f"{{fn_n}} on {{dev}} err={{err}}"
+
+for fn_n in ("meta_anneal_opt.bean", "meta_pop_opt.bean"):
+    prog = parse_bean_file(str(EX / fn_n))
+    tp = typecheck_program(prog)
+    ns = {{}}; exec(compile(emit_pytorch(tp), fn_n, "exec"), ns)
+    rng = random.Random(19)
+    init_pop = [rng.uniform(-1.0, 1.0) for _ in range(6 * 4)]
+    obj = lambda x: sum((xi - 0.3) ** 2 for xi in x)
+    ref_o = interpret_bean_safe(tp, {{"init_pop": init_pop, "steps": 12, "seed": 55}}, {{"P": 6, "D": 4}}, oracles={{"eval_obj": obj}}, budget=ResourceBudget(max_steps=50_000, max_oracle_evals=100))
+    ox, of = ns[prog.name](torch.tensor(init_pop, dtype=torch.float32).reshape(6, 4), 12, 55, {{"eval_obj": obj}})
+    ex = max(abs(a - b) for a, b in zip(ox.tolist(), ref_o.outputs["out_x"]))
+    ef = abs(float(of[0].item()) - ref_o.outputs["out_f"][0])
+    worst = max(worst, ex, ef)
+    assert ex < 1e-5 and ef < 1e-5
+
+# Autograd backward check on decompiled flce_fwd.gbean
+prog = parse_gbean_file(str(EX / "flce_fwd.gbean")).program
+ns = {{}}; exec(compile(emit_pytorch(typecheck_program(prog)), "flce_ag", "exec"), ns)
+dev_ag = "cuda" if torch.cuda.is_available() else "cpu"
+H = torch.randn(8, 16, device=dev_ag, requires_grad=True)
+W = torch.randn(24, 16, device=dev_ag, requires_grad=True)
+tgt = torch.randint(0, 24, (8,), dtype=torch.int32, device=dev_ag)
+loss, lse = ns["flce_fwd"](H, W, tgt)
+loss.sum().backward()
+assert H.grad is not None and W.grad is not None and torch.isfinite(H.grad).all() and torch.isfinite(W.grad).all()
+print(f"OK worst_err={{worst:.2e}} devs={{devs}}")
+"""
+        pr = subprocess.run([torch_py, "-c", verify_script], capture_output=True, text=True)
+        assert pr.returncode == 0, f"Live PyTorch verification failed:\n{pr.stdout}\n{pr.stderr}"
+        print(f"  [PASS] Live PyTorch execution + autograd verified across all 13 examples: {pr.stdout.strip()}")
+
+    # 16b. ROCm / HIP Backend: Wave64 (CDNA) & Wave32 (RDNA) codegen, schedules, campaigns & Lean 4 (0 sorry)!
+    rocm_lean_cases = [
+        "flce_fwd.gbean",
+        "rmsnorm_swiglu.gbean",
+        "bf16_linear_gelu.bean",
+        "flash_attn_fwd.bean",
+        "rmsnorm_bwd.bean",
+    ]
+    lean_dir = ROOT / "lean"
+    with tempfile.TemporaryDirectory(prefix="bean_rocm_") as td:
+        tdp = Path(td)
+        for fname in all_ml_examples:
+            fpath = ROOT / "examples" / fname
+            prog = parse_gbean_file(str(fpath)).program if fname.endswith(".gbean") else parse_bean_file(str(fpath))
+            tp = typecheck_program(prog)
+            sc_rocm = derive_schedule_schema(tp, target="rocm", prune_inactive=True)
+            assert sc_rocm.target == "rocm" and sc_rocm.dim > 0
+            q_def = sc_rocm.canonicalize(sc_rocm.default_vector())
+            sched_def = sc_rocm.unpack(q_def)
+
+            # Test BOTH wave64 (AMD CDNA) and wave32 (AMD RDNA) whenever wave_size is an active knob
+            wave_opts = [64, 32] if "p0.wave_size" in sched_def else [sched_def.get("p0.wave_size", 64)]
+            for ws in wave_opts:
+                s_w = dict(sched_def)
+                if "p0.wave_size" in s_w:
+                    s_w["p0.wave_size"] = ws
+                q_w = sc_rocm.canonicalize(sc_rocm.pack(s_w)) if "p0.wave_size" in sched_def else q_def
+                s_w = sc_rocm.unpack(q_w)
+                km_r = lower_typed_program(tp, "rocm", s_w, q_w)
+                assert km_r.target == "rocm" and km_r.launch.target == "rocm"
+                hip_src = emit_rocm(km_r, f"bean_{prog.name}_rocm_w{ws}")
+                # Strict HIP hygiene: zero NVIDIA PTX or masked CUDA shuffles!
+                assert "#include <hip/hip_runtime.h>" in hip_src
+                assert "__HIPCC_RTC__" in hip_src
+                assert "__shfl_xor_sync" not in hip_src
+                assert "mma.sync.aligned" not in hip_src
+                assert "cvt.f32.f16" not in hip_src
+                if "__shfl_xor(" in hip_src:
+                    exp_off = ws // 2
+                    assert f"int __off = {exp_off};" in hip_src, f"{fname} wave={ws} missing __off={exp_off}"
+
+                # Verify Lean 4 certificate (0 sorry, standard axioms only) for wave64 & wave32!
+                if fname in rocm_lean_cases:
+                    mod_r = f"BeanCert_{prog.name}_rocm_w{ws}"
+                    lp = tdp / f"{mod_r}.lean"
+                    kdims = {cid: ci.k_dim for cid, ci in tp.contracts.items()}
+                    lp.write_text(emit_lean(km_r, mod_r, kdims), encoding="utf-8")
+                    lr = subprocess.run(["lake", "env", "lean", str(lp)], cwd=str(lean_dir), capture_output=True, text=True)
+                    assert lr.returncode == 0 and "sorryAx" not in lr.stdout and "sorryAx" not in lr.stderr, (
+                        f"Lean 4 ROCm check failed for {mod_r}:\n{lr.stdout}\n{lr.stderr}"
+                    )
+
+        # Verify CompilationCampaign + check_schedule_validity + @rocm .gbean + CLI `--targets lean,rocm,pytorch`
+        flce_gf = parse_gbean_file(str(ROOT / "examples/flce_fwd.gbean"))
+        flce_rocm_camp = CompilationCampaign(flce_gf.program, target="rocm", hw_limits=HardwareLimits(max_smem_bytes=65536))
+        vr_r = check_schedule_validity(
+            flce_rocm_camp.typed_spec, flce_rocm_camp.schedule_schema,
+            flce_rocm_camp.schedule_schema.default_vector(), flce_rocm_camp.hw_limits,
+        )
+        assert vr_r.valid and flce_rocm_camp.target == "rocm"
+
+        # Verify @rocm schedule round-trip in .gbean
+        flce_gf.schedules["rocm"] = flce_rocm_camp.schedule_schema.default_vector()
+        gb_rt = parse_gbean_source(format_gbean_file(flce_gf))
+        assert "rocm" in gb_rt.schedules and gb_rt.schedules["rocm"] == flce_gf.schedules["rocm"]
+
+        cli_r = subprocess.run(
+            [
+                sys.executable, str(ROOT / "src/beanc.py"), "compile",
+                str(ROOT / "examples/rmsnorm_swiglu.gbean"),
+                "--targets", "lean,rocm,pytorch", "--out-dir", str(tdp), "--check-lean",
+            ],
+            capture_output=True, text=True,
+        )
+        assert cli_r.returncode == 0, f"beanc ROCm+PyTorch CLI failed:\n{cli_r.stdout}\n{cli_r.stderr}"
+        assert (tdp / "rmsnorm_swiglu_rocm.hip").exists()
+        assert (tdp / "rmsnorm_swiglu_pytorch.py").exists()
+        assert (tdp / "BeanCert_rmsnorm_swiglu_rocm.lean").exists()
+
+    # Confirm ROCm runtimes exist
+    assert (ROOT / "runtime/bean_run_rocm.cpp").exists()
+    assert (ROOT / "runtime/bean_alg_vm_rocm.cpp").exists()
+    print(f"  [PASS] ROCm/HIP backend verified across all {len(all_ml_examples)} ML kernels (wave64 CDNA + wave32 RDNA, 0 PTX, Lean 4 0 sorry, CLI + @rocm .gbean)")
+
+
 def main() -> int:
     test_1_roundtrip_and_precedence()
     test_2_contracts_and_rejections()
@@ -1934,7 +2150,8 @@ def main() -> int:
     test_13_composable_algorithmic_primitives_and_total_gbean()
     test_14_nested_meta_optimization_and_isolation()
     test_15_compositional_bytecode_frozen_objectives_and_cuda_vm()
-    print("\nALL 15 SEMANTICS-DRIVEN COMPILER, LIGER/PYTORCH, COMPOSITIONAL BYTECODE & CUDA-VM SUITES PASSED!")
+    test_16_pytorch_decompilation_and_rocm_backend()
+    print("\nALL 16 SEMANTICS-DRIVEN COMPILER, LIGER/PYTORCH, ROCM/HIP, COMPOSITIONAL BYTECODE & CUDA-VM SUITES PASSED!")
     return 0
 
 
