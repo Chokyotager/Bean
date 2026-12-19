@@ -1,0 +1,60 @@
+// Adaptive Stochastic Chain Optimizer expressed purely in generic Bean primitives
+// Uses bounded `for`, persistent `state`, `if`, counter PRNG, safe dynamic indexing,
+// gather/scatter, population argmin, and read-only external oracle evaluation.
+bean meta_anneal_opt(
+    init_pop: f32[P, D],
+    steps: i32,
+    seed: i32
+) state (
+    pop: f32[P, D],
+    fit: f32[P],
+    trial: f32[D],
+    best_x: f32[D],
+    best_f: f32[1]
+) oracle (
+    eval_obj(x: f32[D]) -> f32
+) -> (out_x: f32[D], out_f: f32[1]) {
+  for p in 0..P {
+    for d in 0..D {
+      pop[p, d] := init_pop[p, d]
+    }
+    fit[p] := eval_obj(pop[p, :])
+  }
+  let b0 = argmin(fit)
+  for d in 0..D {
+    best_x[d] := gather(pop, b0, d)
+  }
+  best_f[0] := gather(fit, b0)
+
+  for s in 0..steps {
+    let frac = f32(s) / max(f32(steps), 1.0)
+    let sigma = 0.6 * (1.0 - 0.85 * frac)
+    let temp = 0.5 * exp(-3.5 * frac) + 0.01
+    let idx = wrap_idx(s, P)
+    let cur_f = gather(fit, idx)
+    for d in 0..D {
+      let base_v = gather(pop, idx, d)
+      trial[d] := base_v + sigma * rand_norm(seed, d + 31, s)
+    }
+    let f_tr = eval_obj(trial)
+    let u = rand_u01(seed, 997, s)
+    let log_acc = min(max((cur_f - f_tr) / temp, -12.0), 0.0)
+    if (f_tr < cur_f) || (u < exp(log_acc)) {
+      for d in 0..D {
+        scatter pop[idx, d] := trial[d]
+      }
+      scatter fit[idx] := f_tr
+    }
+    if f_tr < best_f[0] {
+      best_f[0] := f_tr
+      for d in 0..D {
+        best_x[d] := trial[d]
+      }
+    }
+  }
+
+  for d in 0..D {
+    out_x[d] := best_x[d]
+  }
+  out_f[0] := best_f[0]
+}

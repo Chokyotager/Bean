@@ -17,9 +17,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 from bean_ast import (
-    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, IndexExpr,
-    LetStmt, MaskExpr, NumLit, Param, ParStmt, Stmt, StoreStmt,
-    TileFoldExpr, TupleExpr, UnaryOp, VarRef, parse_bean_source,
+    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, ForStmt,
+    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
+    OracleDecl, Param, ParStmt, PopOpExpr, RandExpr, SafeIdxExpr, Stmt,
+    StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, parse_bean_source,
 )
 
 # Curated numeric constant pool for total byte decoding (index 0 is always 0.0!)
@@ -44,10 +45,15 @@ class GBeanFile:
     outputs: List[Param]
     genes: List[int]
     schedules: Dict[str, List[int]] = field(default_factory=dict)
+    states: List[Param] = field(default_factory=list)
+    oracles: List[OracleDecl] = field(default_factory=list)
 
     @property
     def program(self) -> BeanProgram:
-        return decode_total_genome(self.name, self.inputs, self.outputs, self.genes)
+        return decode_total_genome(
+            self.name, self.inputs, self.outputs, self.genes,
+            states=self.states, oracles=self.oracles,
+        )
 
 
 # ============================================================================
@@ -246,15 +252,279 @@ def _decode_ssa_block(
     return stmts, regs
 
 
+def _decode_algorithmic_genome(
+    name: str,
+    inputs: List[Param],
+    outputs: List[Param],
+    states: List[Param],
+    oracles: List[OracleDecl],
+    genes: List[int],
+) -> BeanProgram:
+    """100% TOTAL decoder for composable bounded stateful/population/oracle Bean algorithms.
+
+    Composes ONLY generic language primitives (`for`, persistent `state`, `if`, counter PRNG,
+    safe dynamic indexing `clamp_idx`/`wrap_idx`/`rand_idx`, `gather`/`scatter`, population ops
+    `argmin`/`argmax`/`reduce_*`/`rank_of`, and read-only `oracle` calls) from arbitrary bytes
+    `0..255` without embedding any fixed optimization algorithm or search strategy.
+    """
+    rd = _ByteReader(genes)
+    s_counter = [0]
+    l_counter = [0]
+    if_counter = [0]
+
+    def fresh_s() -> str:
+        sid = f"s{s_counter[0]}"; s_counter[0] += 1; return sid
+
+    def fresh_l() -> str:
+        lid = f"l{l_counter[0]}"; l_counter[0] += 1; return lid
+
+    def fresh_if() -> str:
+        iid = f"if{if_counter[0]}"; if_counter[0] += 1; return iid
+
+    # Discover generic structural handles from the signature (by shape/dtype only, zero name dispatch!)
+    all_params = inputs + states + outputs
+    dims: List[str] = []
+    for p in all_params:
+        for d in p.shape:
+            if not d.isdigit() and d not in dims:
+                dims.append(d)
+
+    i32_scalars = [p.name for p in inputs if not p.shape and p.dtype == "i32"]
+    f32_scalars = [p.name for p in inputs if not p.shape and p.dtype in FLOAT_DTYPES]
+    seed_expr: Expr = VarRef(i32_scalars[-1]) if i32_scalars else NumLit(1.0)
+    step_bound: str = i32_scalars[0] if len(i32_scalars) >= 2 else (dims[0] if dims else "16")
+
+    # Classify state buffers purely by rank & shape
+    st_2d = [p for p in states if len(p.shape) == 2 and p.dtype in FLOAT_DTYPES]
+    st_1d_f = [p for p in states if len(p.shape) == 1 and p.dtype in FLOAT_DTYPES and not p.shape[0].isdigit()]
+    st_scalar_f = [p for p in states if len(p.shape) == 1 and p.shape[0] == "1" and p.dtype in FLOAT_DTYPES]
+    in_2d = [p for p in inputs if len(p.shape) == 2 and p.dtype in FLOAT_DTYPES]
+
+    # Identify population dim P and vector dim D from signature geometry
+    vec_dim = oracles[0].arg_dim if oracles else (st_2d[0].shape[1] if st_2d else (st_1d_f[0].shape[0] if st_1d_f else dims[0]))
+    pop_state = next((p for p in st_2d if p.shape[1] == vec_dim), st_2d[0] if st_2d else None)
+    pop_dim = pop_state.shape[0] if pop_state is not None else (st_1d_f[0].shape[0] if st_1d_f else vec_dim)
+    fit_state = next((p for p in st_1d_f if p.shape[0] == pop_dim and p.shape[0] != vec_dim), None)
+    if fit_state is None:
+        fit_state = next((p for p in st_1d_f if p.shape[0] == pop_dim), None)
+    vec_states = [p for p in st_1d_f if p.shape[0] == vec_dim and p is not fit_state]
+    trial_state = vec_states[0] if len(vec_states) >= 1 else None
+    best_x_state = vec_states[1] if len(vec_states) >= 2 else trial_state
+    best_f_state = st_scalar_f[0] if st_scalar_f else None
+    init_pop_in = next((p for p in in_2d if pop_state is not None and p.shape == pop_state.shape), None)
+
+    body: List[Stmt] = []
+
+    # 1. Generic typed state initialization (copy matching 2D input if present, evaluate initial oracle)
+    if pop_state is not None and init_pop_in is not None:
+        init_d = ForStmt(fresh_l(), "d", vec_dim, [
+            StoreStmt(fresh_s(), pop_state.name, [VarRef("p"), VarRef("d")], IndexExpr(init_pop_in.name, [VarRef("p"), VarRef("d")]))
+        ])
+        init_p_body: List[Stmt] = [init_d]
+        if fit_state is not None and oracles:
+            init_p_body.append(StoreStmt(
+                fresh_s(), fit_state.name, [VarRef("p")],
+                OracleCallExpr(oracles[0].name, IndexExpr(pop_state.name, [VarRef("p"), None])),
+            ))
+        body.append(ForStmt(fresh_l(), "p", pop_dim, init_p_body))
+
+    if best_x_state is not None and pop_state is not None:
+        idx0_expr: Expr = PopOpExpr("argmin", fit_state.name) if fit_state is not None else SafeIdxExpr("clamp_idx", NumLit(0.0), pop_dim)
+        body.append(LetStmt(["_init_b"], idx0_expr))
+        body.append(ForStmt(fresh_l(), "d", vec_dim, [
+            StoreStmt(fresh_s(), best_x_state.name, [VarRef("d")], GatherExpr(pop_state.name, [VarRef("_init_b"), VarRef("d")]))
+        ]))
+        if best_f_state is not None and fit_state is not None:
+            body.append(StoreStmt(fresh_s(), best_f_state.name, [NumLit(0.0)], GatherExpr(fit_state.name, [VarRef("_init_b")])))
+
+    # 2. Bounded sequential loop `for s in 0..step_bound` composing generic primitives from bytes!
+    step_body: List[Stmt] = []
+    # Build generic dynamic index selector helper over pop_dim
+    def decode_pop_idx(vname: str, stream_salt: int) -> None:
+        mode = rd.next_byte() % 6
+        offset = (rd.next_byte() % 7) - 3
+        if mode == 0 and fit_state is not None:
+            ix: Expr = PopOpExpr("argmin", fit_state.name)
+        elif mode == 1 and fit_state is not None:
+            ix = PopOpExpr("argmax", fit_state.name)
+        elif mode == 2:
+            ix = RandExpr("rand_idx", seed_expr, NumLit(float(stream_salt)), VarRef("s"), pop_dim)
+        elif mode == 3:
+            ix = SafeIdxExpr("wrap_idx", BinOp("+", VarRef("s"), NumLit(float(offset))), pop_dim)
+        elif mode == 4:
+            ix = SafeIdxExpr("clamp_idx", BinOp("+", VarRef("s"), NumLit(float(offset))), pop_dim)
+        else:
+            ix = RandExpr("rand_idx", seed_expr, NumLit(float(stream_salt + 13)), BinOp("+", VarRef("s"), NumLit(float(offset + 5))), pop_dim)
+        step_body.append(LetStmt([vname], ix))
+
+    if pop_state is not None:
+        decode_pop_idx("ix_t", 11)
+        decode_pop_idx("ix_a", 23)
+        decode_pop_idx("ix_b", 37)
+        decode_pop_idx("ix_dst", 53)
+
+    # Generic scalar feature pool at step `s`
+    step_f32: List[Expr] = [
+        NumLit(c) for c in [0.0, 1.0, -1.0, 0.5, 0.25, 0.1, 0.05, 2.0]
+    ] + [
+        UnaryOp("f32", VarRef("s")),
+        BinOp("/", UnaryOp("f32", VarRef("s")), BinOp("max", UnaryOp("f32", VarRef(step_bound)), NumLit(1.0))),
+        RandExpr("rand_u01", seed_expr, NumLit(71.0), VarRef("s")),
+        RandExpr("rand_norm", seed_expr, NumLit(83.0), VarRef("s")),
+    ]
+    for sc in f32_scalars:
+        step_f32.append(VarRef(sc))
+    if fit_state is not None:
+        step_f32.extend([
+            PopOpExpr("reduce_min", fit_state.name),
+            PopOpExpr("reduce_max", fit_state.name),
+            PopOpExpr("reduce_mean", fit_state.name),
+            GatherExpr(fit_state.name, [VarRef("ix_t")]),
+            GatherExpr(fit_state.name, [VarRef("ix_dst")]),
+            UnaryOp("f32", PopOpExpr("rank_of", fit_state.name, VarRef("ix_t"))),
+        ])
+    if best_f_state is not None:
+        step_f32.append(IndexExpr(best_f_state.name, [NumLit(0.0)]))
+
+    # Decode 4 generic step-level scalar SSA ops (no fixed schedule or formula!)
+    alg_ops_map = ["+", "-", "*", "max", "min"]
+    step_regs = list(step_f32)
+    for k in range(4):
+        op_b = rd.next_byte() % 9
+        a = step_regs[rd.next_byte() % len(step_regs)]
+        b = step_regs[rd.next_byte() % len(step_regs)]
+        if op_b < 5:
+            rhs: Expr = BinOp(alg_ops_map[op_b], a, b)
+        elif op_b == 5:
+            rhs = UnaryOp("tanh", a)
+        elif op_b == 6:
+            rhs = UnaryOp("abs", a)
+        elif op_b == 7:
+            rhs = UnaryOp("exp", BinOp("min", BinOp("max", a, NumLit(-8.0)), NumLit(2.0)))
+        else:
+            rhs = BinOp("/", a, BinOp("+", UnaryOp("abs", b), NumLit(1.0)))
+        vn = f"sc{k}"
+        step_body.append(LetStmt([vn], rhs))
+        step_regs.append(VarRef(vn))
+
+    # Decode vector update loop over `d in 0..vec_dim` into `trial_state` (or `pop_state[ix_dst, d]`)
+    coeff_w0 = step_regs[len(step_regs) - 1 - (rd.next_byte() % len(step_regs))]
+    coeff_w1 = step_regs[len(step_regs) - 1 - (rd.next_byte() % len(step_regs))]
+    coeff_w2 = step_regs[len(step_regs) - 1 - (rd.next_byte() % len(step_regs))]
+    noise_scale = BinOp("*", NumLit(0.25), UnaryOp("tanh", step_regs[len(step_regs) - 1 - (rd.next_byte() % len(step_regs))]))
+    d_mode = rd.next_byte() % 4
+
+    if pop_state is not None and trial_state is not None:
+        va = GatherExpr(pop_state.name, [VarRef("ix_a"), VarRef("d")])
+        vb = GatherExpr(pop_state.name, [VarRef("ix_b"), VarRef("d")])
+        vt = GatherExpr(pop_state.name, [VarRef("ix_t"), VarRef("d")])
+        vbest = GatherExpr(best_x_state.name, [VarRef("d")]) if best_x_state is not None else va
+        rn = RandExpr("rand_norm", seed_expr, BinOp("+", VarRef("d"), NumLit(101.0)), VarRef("s"))
+        ru = RandExpr("rand_u01", seed_expr, BinOp("+", VarRef("d"), NumLit(211.0)), VarRef("s"))
+        p_keep = BinOp("+", NumLit(0.25), BinOp("*", NumLit(0.5), UnaryOp("tanh", coeff_w2)))
+        if d_mode == 0:
+            prop_e: Expr = BinOp("+", va, BinOp("*", noise_scale, rn))
+        elif d_mode == 1:
+            prop_e = BinOp("+", va, BinOp("+", BinOp("*", UnaryOp("tanh", coeff_w0), BinOp("-", vb, vt)), BinOp("*", noise_scale, rn)))
+        elif d_mode == 2:
+            prop_e = BinOp("+", BinOp("*", NumLit(0.5), BinOp("+", vbest, va)), BinOp("*", noise_scale, rn))
+        else:
+            prop_e = MaskExpr(BinOp("<", ru, p_keep), BinOp("+", vbest, BinOp("*", noise_scale, rn)), vt)
+        step_body.append(ForStmt(fresh_l(), "d", vec_dim, [
+            StoreStmt(fresh_s(), trial_state.name, [VarRef("d")], prop_e)
+        ]))
+
+        # Evaluate read-only external oracle on `trial_state`
+        if oracles:
+            step_body.append(LetStmt(["f_tr"], OracleCallExpr(oracles[0].name, VarRef(trial_state.name))))
+            # Byte-selected conditional acceptance gate (generic comparisons!)
+            cmp_mode = rd.next_byte() % 4
+            f_dst_e: Expr = GatherExpr(fit_state.name, [VarRef("ix_dst")]) if fit_state is not None else NumLit(0.0)
+            u_acc = RandExpr("rand_u01", seed_expr, NumLit(307.0), VarRef("s"))
+            if cmp_mode == 0:
+                cond_e: Expr = BinOp("<", VarRef("f_tr"), f_dst_e)
+            elif cmp_mode == 1:
+                temp_e = BinOp("+", NumLit(0.05), UnaryOp("abs", coeff_w1))
+                delta_e = BinOp("min", BinOp("max", BinOp("/", BinOp("-", f_dst_e, VarRef("f_tr")), temp_e), NumLit(-10.0)), NumLit(0.0))
+                cond_e = BinOp("||", BinOp("<", VarRef("f_tr"), f_dst_e), BinOp("<", u_acc, UnaryOp("exp", delta_e)))
+            elif cmp_mode == 2 and fit_state is not None:
+                cond_e = BinOp("<", VarRef("f_tr"), PopOpExpr("reduce_mean", fit_state.name))
+            else:
+                cond_e = BinOp("<=", VarRef("f_tr"), f_dst_e)
+
+            acc_then: List[Stmt] = [
+                ForStmt(fresh_l(), "d", vec_dim, [
+                    StoreStmt(fresh_s(), pop_state.name, [VarRef("ix_dst"), VarRef("d")], IndexExpr(trial_state.name, [VarRef("d")]))
+                ])
+            ]
+            if fit_state is not None:
+                acc_then.append(StoreStmt(fresh_s(), fit_state.name, [VarRef("ix_dst")], VarRef("f_tr")))
+            step_body.append(IfStmt(fresh_if(), cond_e, acc_then, []))
+
+            # Conditional global-best update into persistent state
+            if best_x_state is not None and best_f_state is not None:
+                upd_best: List[Stmt] = [
+                    StoreStmt(fresh_s(), best_f_state.name, [NumLit(0.0)], VarRef("f_tr")),
+                    ForStmt(fresh_l(), "d", vec_dim, [
+                        StoreStmt(fresh_s(), best_x_state.name, [VarRef("d")], IndexExpr(trial_state.name, [VarRef("d")]))
+                    ]),
+                ]
+                step_body.append(IfStmt(fresh_if(), BinOp("<", VarRef("f_tr"), IndexExpr(best_f_state.name, [NumLit(0.0)])), upd_best, []))
+
+    body.append(ForStmt(fresh_l(), "s", step_bound, step_body))
+
+    # 3. Write every declared output tensor from persistent state (guaranteed total output coverage!)
+    for out_p in outputs:
+        if len(out_p.shape) == 1 and out_p.shape[0] == "1":
+            val_e: Expr = IndexExpr(best_f_state.name, [NumLit(0.0)]) if best_f_state is not None else (
+                PopOpExpr("reduce_min", fit_state.name) if fit_state is not None else NumLit(0.0)
+            )
+            body.append(StoreStmt(fresh_s(), out_p.name, [NumLit(0.0)], val_e))
+        elif len(out_p.shape) == 1 and out_p.shape[0] == vec_dim and best_x_state is not None:
+            body.append(ForStmt(fresh_l(), "d", vec_dim, [
+                StoreStmt(fresh_s(), out_p.name, [VarRef("d")], IndexExpr(best_x_state.name, [VarRef("d")]))
+            ]))
+        elif len(out_p.shape) == 1 and out_p.shape[0] == pop_dim and fit_state is not None:
+            body.append(ForStmt(fresh_l(), "p", pop_dim, [
+                StoreStmt(fresh_s(), out_p.name, [VarRef("p")], IndexExpr(fit_state.name, [VarRef("p")]))
+            ]))
+        elif len(out_p.shape) == 2 and pop_state is not None and out_p.shape == pop_state.shape:
+            body.append(ForStmt(fresh_l(), "p", pop_dim, [
+                ForStmt(fresh_l(), "d", vec_dim, [
+                    StoreStmt(fresh_s(), out_p.name, [VarRef("p"), VarRef("d")], IndexExpr(pop_state.name, [VarRef("p"), VarRef("d")]))
+                ])
+            ]))
+        else:
+            # Generic fallback for any other output shape
+            def make_fill(ax: int, idxs: List[Expr]) -> List[Stmt]:
+                if ax == len(out_p.shape):
+                    return [StoreStmt(fresh_s(), out_p.name, idxs, NumLit(0.0))]
+                ds = out_p.shape[ax]
+                if ds.isdigit():
+                    res: List[Stmt] = []
+                    for k in range(int(ds)):
+                        res.extend(make_fill(ax + 1, idxs + [NumLit(float(k))]))
+                    return res
+                vn = f"ox{ax}"
+                return [ForStmt(fresh_l(), vn, ds, make_fill(ax + 1, idxs + [VarRef(vn)]))]
+            body.extend(make_fill(0, []))
+
+    return BeanProgram(name=name, inputs=inputs, outputs=outputs, body=body, states=states, oracles=oracles)
+
+
 def decode_total_genome(
     name: str,
     inputs: List[Param],
     outputs: List[Param],
     genes: List[int],
+    states: Optional[List[Param]] = None,
+    oracles: Optional[List[OracleDecl]] = None,
 ) -> BeanProgram:
     """100% TOTAL decoder: ANY finite list of bytes -> valid, type-checked, compilable BeanProgram!"""
     if not outputs:
         raise BeanCompileError("Signature must declare at least one output tensor")
+    if states or oracles:
+        return _decode_algorithmic_genome(name, inputs, outputs, list(states or []), list(oracles or []), genes)
 
     dims: List[str] = []
     for p in inputs + outputs:
@@ -467,11 +737,11 @@ def decode_total_genome(
 # `.gbean` File Parser & Formatter
 # ============================================================================
 
-def _parse_sig_line(sig_line: str) -> Tuple[str, List[Param], List[Param]]:
+def _parse_sig_line(sig_line: str) -> Tuple[str, List[Param], List[Param], List[Param], List[OracleDecl]]:
     # Reuse BeanParser by wrapping `sig ...` as a stub `bean ... { }`!
     stub = "bean " + sig_line[len("sig"):].strip() + " { }"
     p = parse_bean_source(stub)
-    return p.name, p.inputs, p.outputs
+    return p.name, p.inputs, p.outputs, p.states, p.oracles
 
 
 def parse_gbean_source(src: str) -> GBeanFile:
@@ -494,8 +764,8 @@ def parse_gbean_source(src: str) -> GBeanFile:
             raise BeanCompileError(f"Invalid .gbean directive: {line!r}")
     if not sig_line:
         raise BeanCompileError("Missing `sig name(...) -> (...)` header in .gbean file")
-    name, ins, outs = _parse_sig_line(sig_line)
-    return GBeanFile(name=name, inputs=ins, outputs=outs, genes=genes, schedules=schedules)
+    name, ins, outs, sts, ors = _parse_sig_line(sig_line)
+    return GBeanFile(name=name, inputs=ins, outputs=outs, genes=genes, schedules=schedules, states=sts, oracles=ors)
 
 
 def parse_gbean_file(path: str) -> GBeanFile:
@@ -503,11 +773,20 @@ def parse_gbean_file(path: str) -> GBeanFile:
         return parse_gbean_source(f.read())
 
 
+def _fmt_oracle(o: OracleDecl) -> str:
+    return f"{o.name}(x: {o.arg_dtype}[{o.arg_dim}]) -> {o.ret_dtype}"
+
+
 def format_gbean_file(gf: GBeanFile) -> str:
     ins = ", ".join(_fmt_param(p, False) for p in gf.inputs)
     outs = ", ".join(_fmt_param(p, False) for p in gf.outputs)
+    extra = ""
+    if gf.states:
+        extra += " state (" + ", ".join(_fmt_param(p, False) for p in gf.states) + ")"
+    if gf.oracles:
+        extra += " oracle (" + ", ".join(_fmt_oracle(o) for o in gf.oracles) + ")"
     lines = [
-        f"sig {gf.name}({ins}) -> ({outs})",
+        f"sig {gf.name}({ins}){extra} -> ({outs})",
         "gene " + " ".join(str(b & 0xFF) for b in gf.genes),
     ]
     for tgt, vec in gf.schedules.items():
@@ -520,12 +799,16 @@ def format_gbean_file(gf: GBeanFile) -> str:
 # ============================================================================
 
 def _op_prec(op: str) -> int:
-    if op in ("==", "!=", "<", "<=", ">", ">="):
+    if op == "||":
+        return 0
+    if op == "&&":
         return 1
-    if op in ("+", "-"):
+    if op in ("==", "!=", "<", "<=", ">", ">="):
         return 2
-    if op in ("*", "/"):
+    if op in ("+", "-"):
         return 3
+    if op in ("*", "/"):
+        return 4
     return 10
 
 
@@ -555,14 +838,29 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
         idxs = ", ".join(":" if x is None else _fmt_expr(x) for x in e.indices)
         return f"{e.tensor}[{idxs}]" + ("^T" if e.transposed else "")
     if isinstance(e, UnaryOp):
-        if e.op == "-":
+        if e.op in ("-", "!"):
             inner = _fmt_expr(e.arg)
             if isinstance(e.arg, (BinOp, UnaryOp)) and not (
                 isinstance(e.arg, BinOp) and e.arg.op in ("max", "min")
-            ) and not (isinstance(e.arg, UnaryOp) and e.arg.op != "-"):
-                return f"-({inner})"
-            return f"-{inner}"
+            ) and not (isinstance(e.arg, UnaryOp) and e.arg.op not in ("-", "!")):
+                return f"{e.op}({inner})"
+            return f"{e.op}{inner}"
         return f"{e.op}({_fmt_expr(e.arg)})"
+    if isinstance(e, RandExpr):
+        if e.bound_dim is not None:
+            return f"{e.op}({_fmt_expr(e.seed)}, {_fmt_expr(e.stream)}, {_fmt_expr(e.step)}, {e.bound_dim})"
+        return f"{e.op}({_fmt_expr(e.seed)}, {_fmt_expr(e.stream)}, {_fmt_expr(e.step)})"
+    if isinstance(e, SafeIdxExpr):
+        return f"{e.op}({_fmt_expr(e.expr)}, {e.bound_dim})"
+    if isinstance(e, GatherExpr):
+        idxs = ", ".join(_fmt_expr(x) for x in e.indices)
+        return f"gather({e.tensor}, {idxs})"
+    if isinstance(e, PopOpExpr):
+        if e.arg is not None:
+            return f"{e.op}({e.tensor}, {_fmt_expr(e.arg)})"
+        return f"{e.op}({e.tensor})"
+    if isinstance(e, OracleCallExpr):
+        return f"{e.oracle}({_fmt_expr(e.arg)})"
     if isinstance(e, BinOp):
         if e.op in ("max", "min"):
             return f"{e.op}({_fmt_expr(e.lhs)}, {_fmt_expr(e.rhs)})"
@@ -599,6 +897,22 @@ def _fmt_stmt_bean(st: Stmt, ind: int) -> str:
             lines.append(_fmt_stmt_bean(sub, ind + 2))
         lines.append(f"{pad}}}")
         return "\n".join(lines)
+    if isinstance(st, ForStmt):
+        lines = [f"{pad}for {st.var} in 0..{st.bound} {{"]
+        for sub in st.body:
+            lines.append(_fmt_stmt_bean(sub, ind + 2))
+        lines.append(f"{pad}}}")
+        return "\n".join(lines)
+    if isinstance(st, IfStmt):
+        lines = [f"{pad}if {_fmt_expr(st.cond, ind)} {{"]
+        for sub in st.then_body:
+            lines.append(_fmt_stmt_bean(sub, ind + 2))
+        if st.else_body:
+            lines.append(f"{pad}}} else {{")
+            for sub in st.else_body:
+                lines.append(_fmt_stmt_bean(sub, ind + 2))
+        lines.append(f"{pad}}}")
+        return "\n".join(lines)
     if isinstance(st, LetStmt):
         lhs = st.targets[0] if len(st.targets) == 1 else "(" + ", ".join(st.targets) + ")"
         return f"{pad}let {lhs} = {_fmt_expr(st.rhs, ind)}"
@@ -621,7 +935,12 @@ def _fmt_param(p: Param, compact: bool = False) -> str:
 def format_bean(prog: BeanProgram) -> str:
     ins = ",\n    ".join(_fmt_param(p, False) for p in prog.inputs)
     outs = ", ".join(_fmt_param(p, False) for p in prog.outputs)
-    lines = [f"bean {prog.name}(", f"    {ins}", f") -> ({outs}) {{"]
+    extra = ""
+    if prog.states:
+        extra += " state (" + ", ".join(_fmt_param(p, False) for p in prog.states) + ")"
+    if prog.oracles:
+        extra += " oracle (" + ", ".join(_fmt_oracle(o) for o in prog.oracles) + ")"
+    lines = [f"bean {prog.name}(", f"    {ins}", f"){extra} -> ({outs}) {{"]
     for st in prog.body:
         lines.append(_fmt_stmt_bean(st, 2))
     lines.append("}")

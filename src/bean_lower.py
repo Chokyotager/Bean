@@ -13,18 +13,19 @@ Lowering inspects ONLY the typed AST structure:
 from __future__ import annotations
 from typing import Any, Dict, List, Optional, Set, Tuple
 from bean_ast import (
-    BeanCompileError, BinOp, ContractExpr, Expr, IndexExpr, LetStmt,
-    MaskExpr, NumLit, ParStmt, Stmt, StoreStmt, TileFoldExpr, TupleExpr,
-    UnaryOp, VarRef,
+    BeanCompileError, BinOp, ContractExpr, Expr, ForStmt, GatherExpr, IfStmt,
+    IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, ParStmt, PopOpExpr,
+    RandExpr, SafeIdxExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp,
+    VarRef,
 )
 from bean_typecheck import MonoidInfo, TypedProgram
 from bean_kir import (
     KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
     KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
     KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
-    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaTile, KUnOp, KVar,
-    KVecLoadPack, KVecStorePack, KWarpReduce, KernelModule, LaunchMeta,
-    OutputOwnership, SwizzleSpec,
+    KOracleCall, KPopOp, KRand, KSafeIdx, KSelect, KStmt, KStoreGmem,
+    KStoreSmem, KTcMmaTile, KUnOp, KVar, KVecLoadPack, KVecStorePack,
+    KWarpReduce, KernelModule, LaunchMeta, OutputOwnership, SwizzleSpec,
 )
 
 
@@ -117,13 +118,51 @@ def _lower_expr(
                 return vec_load_subst[sig]
             if (e.tensor, ("*",)) in vec_load_subst:
                 return vec_load_subst[(e.tensor, ("*",))]
-        param = tp.input_map[e.tensor]
+        param = tp.input_map.get(e.tensor) or tp.state_map[e.tensor]
         kidxs = [
             _lower_index_expr(ix, tp, var_subst, contract_subst, fast_math, vec_load_subst)
             for ix in e.indices if ix is not None
         ]
         off = _u64_offset(param.shape, kidxs)
         return KLoadGmem(tensor=e.tensor, offset_u64=off, dtype=param.dtype)
+    if isinstance(e, GatherExpr):
+        param = tp.input_map.get(e.tensor) or tp.state_map[e.tensor]
+        kidxs = [
+            _lower_index_expr(ix, tp, var_subst, contract_subst, fast_math, vec_load_subst)
+            for ix in e.indices
+        ]
+        return KLoadGmem(tensor=e.tensor, offset_u64=_u64_offset(param.shape, kidxs), dtype=param.dtype)
+    if isinstance(e, RandExpr):
+        sd = _lower_index_expr(e.seed, tp, var_subst, contract_subst, fast_math, vec_load_subst)
+        st = _lower_index_expr(e.stream, tp, var_subst, contract_subst, fast_math, vec_load_subst)
+        sp = _lower_index_expr(e.step, tp, var_subst, contract_subst, fast_math, vec_load_subst)
+        be = None if e.bound_dim is None else (KLit(int(e.bound_dim), "i32") if e.bound_dim.isdigit() else KVar(e.bound_dim))
+        return KRand(e.op, sd, st, sp, be)
+    if isinstance(e, SafeIdxExpr):
+        ev = _lower_index_expr(e.expr, tp, var_subst, contract_subst, fast_math, vec_load_subst)
+        be = KLit(int(e.bound_dim), "i32") if e.bound_dim.isdigit() else KVar(e.bound_dim)
+        return KSafeIdx(e.op, ev, be)
+    if isinstance(e, PopOpExpr):
+        param = tp.input_map.get(e.tensor) or tp.state_map[e.tensor]
+        pdim = param.shape[0]
+        len_e: KExpr = KLit(int(pdim), "i32") if pdim.isdigit() else KVar(pdim)
+        arg_e = None if e.arg is None else _lower_index_expr(e.arg, tp, var_subst, contract_subst, fast_math, vec_load_subst)
+        return KPopOp(e.op, e.tensor, len_e, arg_e)
+    if isinstance(e, OracleCallExpr):
+        odecl = tp.oracle_map[e.oracle]
+        vlen: KExpr = KLit(int(odecl.arg_dim), "i32") if odecl.arg_dim.isdigit() else KVar(odecl.arg_dim)
+        if isinstance(e.arg, VarRef):
+            param = tp.input_map.get(e.arg.name) or tp.state_map[e.arg.name]
+            return KOracleCall(e.oracle, e.arg.name, KLit(0, "u64"), vlen, param.dtype)
+        if isinstance(e.arg, IndexExpr) and e.arg.indices[-1] is None:
+            param = tp.input_map.get(e.arg.tensor) or tp.state_map[e.arg.tensor]
+            prefix = [
+                _lower_index_expr(ix, tp, var_subst, contract_subst, fast_math, vec_load_subst)
+                for ix in e.arg.indices[:-1] if ix is not None
+            ]
+            base_off = _u64_offset(param.shape, prefix + [KLit(0, "i32")])
+            return KOracleCall(e.oracle, e.arg.tensor, base_off, vlen, param.dtype)
+        raise BeanCompileError(f"Unsupported oracle vector argument {type(e.arg).__name__}")
     if isinstance(e, UnaryOp):
         arg = _lower_expr(e.arg, tp, var_subst, contract_subst, fast_math, vec_load_subst)
         if e.op == "lift_lse":
@@ -260,8 +299,11 @@ def _collect_output_ast_exprs(tp: TypedProgram) -> List[Tuple[str, Any]]:
     def walk(stmts: List[Stmt], env: Dict[str, Any]) -> None:
         cur = dict(env)
         for st in stmts:
-            if isinstance(st, ParStmt):
+            if isinstance(st, (ParStmt, ForStmt)):
                 walk(st.body, cur)
+            elif isinstance(st, IfStmt):
+                walk(st.then_body, cur)
+                walk(st.else_body, cur)
             elif isinstance(st, LetStmt):
                 if isinstance(st.rhs, TileFoldExpr):
                     f = st.rhs
@@ -326,8 +368,13 @@ def lower_typed_program(
 ) -> KernelModule:
     """Lower ANY valid TypedProgram -> Executable KernelModule without operator-name dispatch."""
     prog = tp.program
+
+    # Pattern 5: Composable Algorithmic / Stateful / Oracle Programs (bounded for/if/state/RNG/pop/oracle)
+    if prog.is_algorithmic:
+        return _lower_algorithmic(tp, target, sched, q_vec)
+
     if len(prog.body) != 1 or not isinstance(prog.body[0], ParStmt):
-        raise BeanCompileError("Top-level Bean program body must be a single `par` region")
+        raise BeanCompileError("Top-level Bean kernel body must be a single `par` region (or use `for`/`state`/`oracle`)")
 
     p0 = prog.body[0]
 
@@ -1936,6 +1983,138 @@ def _lower_vector_fold(
 
     return KernelModule(
         name=prog.name, target=target, program=prog,
+        params=prog.all_params(), dim_args=tp.dims, launch=launch,
+        body=body, sched_dict=sched, q_vec=list(q_vec),
+        output_ast_exprs=_collect_output_ast_exprs(tp),
+    )
+
+
+# ============================================================================
+# Pattern 5: Composable Bounded Stateful / Population / Oracle Algorithmic Lowering
+# ============================================================================
+
+def _infer_alg_scalar_dtype(e: Expr, tp: TypedProgram, int_vars: Set[str], bool_vars: Set[str]) -> str:
+    if isinstance(e, RandExpr):
+        return "i32" if e.op == "rand_idx" else "f32"
+    if isinstance(e, SafeIdxExpr):
+        return "i32"
+    if isinstance(e, PopOpExpr):
+        return "i32" if e.op in ("argmin", "argmax", "rank_of") else "f32"
+    if isinstance(e, UnaryOp):
+        if e.op == "!":
+            return "bool"
+        if e.op == "i32":
+            return "i32"
+        return "f32"
+    if isinstance(e, BinOp):
+        if e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
+            return "bool"
+        return "f32"
+    if isinstance(e, VarRef):
+        if e.name in bool_vars:
+            return "bool"
+        if e.name in int_vars:
+            return "i32"
+        return "f32"
+    if isinstance(e, (IndexExpr, GatherExpr)):
+        p = tp.input_map.get(e.tensor) or tp.state_map.get(e.tensor)
+        if p is not None and p.dtype == "i32":
+            return "i32"
+        return "f32"
+    return "f32"
+
+
+def _lower_algorithmic(
+    tp: TypedProgram,
+    target: str,
+    sched: Dict[str, Any],
+    q_vec: List[int],
+) -> KernelModule:
+    """Lower arbitrary composable bounded for/par/if/state/RNG/gather-scatter/pop/oracle programs."""
+    prog = tp.program
+    if target != "cpu" and prog.oracles:
+        raise BeanCompileError("Programs with host external `oracle` callbacks target `cpu` execution")
+
+    write_map = {**tp.output_map, **tp.state_map}
+    int_vars: Set[str] = set(tp.dims) | {p.name for p in prog.inputs if not p.shape and p.dtype == "i32"}
+    bool_vars: Set[str] = set()
+    atomic_outs: Set[str] = set()
+
+    def lower_stmts(stmts: List[Stmt], cur_ints: Set[str], cur_bools: Set[str]) -> List[KStmt]:
+        out: List[KStmt] = []
+        li = set(cur_ints)
+        lb = set(cur_bools)
+        for st in stmts:
+            if isinstance(st, ForStmt):
+                b_expr: KExpr = KLit(int(st.bound), "i32") if st.bound.isdigit() else KVar(st.bound)
+                out.append(KLoop(
+                    var=st.var, start=KLit(0, "i32"), end=b_expr, step=KLit(1, "i32"),
+                    body=lower_stmts(st.body, li | {st.var}, lb),
+                ))
+            elif isinstance(st, ParStmt):
+                b_expr = KLit(int(st.bound), "i32") if st.bound.isdigit() else KVar(st.bound)
+                out.append(KLoop(
+                    var=st.var, start=KLit(0, "i32"), end=b_expr, step=KLit(1, "i32"),
+                    body=lower_stmts(st.body, li | {st.var}, lb),
+                ))
+            elif isinstance(st, IfStmt):
+                out.append(KIf(
+                    cond=_lower_expr(st.cond, tp, {}, {}, False),
+                    uniformity="ctaUniform",
+                    then_body=lower_stmts(st.then_body, li, lb),
+                    else_body=lower_stmts(st.else_body, li, lb),
+                ))
+            elif isinstance(st, LetStmt):
+                if isinstance(st.rhs, TileFoldExpr):
+                    f = st.rhs
+                    minfo = tp.monoids[f.node_id]
+                    svars = [KVar(t) for t in st.targets]
+                    for t in st.targets:
+                        out.append(KDeclScalar(t, "f32"))
+                    out.append(KMonoidInit(minfo, svars))
+                    fb = lower_stmts(f.body_stmts, li | {f.var}, lb)
+                    comp_exprs = _monoid_component_inputs(f.result, minfo)
+                    src_vars: List[KExpr] = []
+                    for comp, ce in zip(minfo.components, comp_exprs):
+                        kv = _lower_expr(ce, tp, {}, {}, False)
+                        src_vars.extend([kv, KLit(1.0, "f32")] if comp == "OnlineLSE" else [kv])
+                    fb.append(KMonoidCombine(minfo, svars, src_vars, fast_math=False))
+                    out.append(KLoop(
+                        var=f.var, start=KLit(0, "i32"), end=KVar(f.bound), step=KLit(1, "i32"),
+                        body=fb, fold_monoid=minfo.name, fold_chunk_size=1,
+                    ))
+                else:
+                    dt = _infer_alg_scalar_dtype(st.rhs, tp, li, lb)
+                    k_rhs = _lower_expr(st.rhs, tp, {}, {}, False)
+                    out.append(KDeclScalar(st.targets[0], dt, k_rhs))
+                    if dt == "i32":
+                        li.add(st.targets[0])
+                    elif dt == "bool":
+                        lb.add(st.targets[0])
+            elif isinstance(st, StoreStmt):
+                wp = write_map[st.target]
+                kidxs = [_lower_index_expr(ix, tp, {}, {}, False) for ix in st.indices]
+                if st.is_atomic and st.target in tp.output_map:
+                    atomic_outs.add(st.target)
+                out.append(KStoreGmem(
+                    tensor=st.target,
+                    offset_u64=_u64_offset(wp.shape, kidxs),
+                    val=_lower_expr(st.rhs, tp, {}, {}, False),
+                    dtype=wp.dtype,
+                    is_atomic=st.is_atomic,
+                ))
+            else:
+                raise BeanCompileError(f"Unsupported algorithmic stmt {type(st).__name__}")
+        return out
+
+    body = lower_stmts(prog.body, int_vars, bool_vars)
+    launch = LaunchMeta(
+        target="cpu", grid_expr=("1", "1", "1"), block_dims=(1, 1, 1),
+        dynamic_smem_bytes=0, threads_per_cta=1, uses_atomic=len(atomic_outs) > 0,
+        atomic_outputs=sorted(atomic_outs),
+    )
+    return KernelModule(
+        name=prog.name, target="cpu", program=prog,
         params=prog.all_params(), dim_args=tp.dims, launch=launch,
         body=body, sched_dict=sched, q_vec=list(q_vec),
         output_ast_exprs=_collect_output_ast_exprs(tp),

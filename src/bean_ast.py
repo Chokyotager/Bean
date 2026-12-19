@@ -1,7 +1,7 @@
 """Bean AST and recursive-descent parser for standalone `.bean` programs (stdlib only)."""
 
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 from typing import List, Optional
 
@@ -17,9 +17,18 @@ class BeanCompileError(Exception):
 @dataclass(eq=True)
 class Param:
     name: str
-    dtype: str                  # f32, i32
+    dtype: str                  # f32, f16, bf16, i32
     shape: List[str]            # empty list => scalar param (e.g. eps: f32)
     is_output: bool = False
+    is_state: bool = False
+
+
+@dataclass(eq=True)
+class OracleDecl:
+    name: str
+    arg_dtype: str              # f32
+    arg_dim: str                # e.g. D
+    ret_dtype: str = "f32"
 
 
 @dataclass(eq=True)
@@ -81,9 +90,44 @@ class TileFoldExpr(Expr):
     node_id: str
     var: str
     bound: str
-    monoid: str                 # 'Sum', 'Max', 'OnlineLSE', 'OnlineSoftmax', 'Product(A, B)'
+    monoid: str                 # 'Sum', 'Max', 'OnlineLSE', 'OnlineSoftmax(D)', 'SumVec(D)', 'Product(A, B)'
     body_stmts: List[Stmt]
     result: Expr
+
+
+@dataclass(eq=True)
+class RandExpr(Expr):
+    op: str                     # 'rand_u01' | 'rand_norm' | 'rand_idx'
+    seed: Expr
+    stream: Expr
+    step: Expr
+    bound_dim: Optional[str] = None
+
+
+@dataclass(eq=True)
+class SafeIdxExpr(Expr):
+    op: str                     # 'clamp_idx' | 'wrap_idx'
+    expr: Expr
+    bound_dim: str
+
+
+@dataclass(eq=True)
+class GatherExpr(Expr):
+    tensor: str
+    indices: List[Expr]
+
+
+@dataclass(eq=True)
+class PopOpExpr(Expr):
+    op: str                     # 'argmin' | 'argmax' | 'reduce_min' | 'reduce_max' | 'reduce_mean' | 'reduce_sum' | 'rank_of'
+    tensor: str
+    arg: Optional[Expr] = None
+
+
+@dataclass(eq=True)
+class OracleCallExpr(Expr):
+    oracle: str
+    arg: Expr
 
 
 @dataclass(eq=True)
@@ -115,14 +159,32 @@ class ParStmt(Stmt):
 
 
 @dataclass(eq=True)
+class ForStmt(Stmt):
+    node_id: str
+    var: str
+    bound: str
+    body: List[Stmt]
+
+
+@dataclass(eq=True)
+class IfStmt(Stmt):
+    node_id: str
+    cond: Expr
+    then_body: List[Stmt]
+    else_body: List[Stmt] = field(default_factory=list)
+
+
+@dataclass(eq=True)
 class BeanProgram:
     name: str
     inputs: List[Param]
     outputs: List[Param]
     body: List[Stmt]
+    states: List[Param] = field(default_factory=list)
+    oracles: List[OracleDecl] = field(default_factory=list)
 
     def all_params(self) -> List[Param]:
-        return self.inputs + self.outputs
+        return self.inputs + self.states + self.outputs
 
     def dim_symbols(self) -> List[str]:
         seen: List[str] = []
@@ -130,7 +192,23 @@ class BeanProgram:
             for d in p.shape:
                 if not d.isdigit() and d not in seen:
                     seen.append(d)
+        for o in self.oracles:
+            if not o.arg_dim.isdigit() and o.arg_dim not in seen:
+                seen.append(o.arg_dim)
         return seen
+
+    @property
+    def is_algorithmic(self) -> bool:
+        if self.states or self.oracles:
+            return True
+        def has_alg(stmts: List[Stmt]) -> bool:
+            for s in stmts:
+                if isinstance(s, (ForStmt, IfStmt)):
+                    return True
+                if isinstance(s, ParStmt) and has_alg(s.body):
+                    return True
+            return False
+        return has_alg(self.body)
 
 
 # ============================================================================
@@ -148,10 +226,12 @@ TOKEN_SPEC = [
     ("NEQ",     r"!="),
     ("LE",      r"<="),
     ("GE",      r">="),
+    ("AND",     r"&&"),
+    ("OR",      r"\|\|"),
     ("FLOAT",   r"\d+\.\d+"),
     ("INT",     r"\d+"),
     ("IDENT",   r"[A-Za-z_][A-Za-z0-9_]*"),
-    ("SYM",     r"[()\[\]{},:+\-*/^=<>]"),
+    ("SYM",     r"[()\[\]{},:+\-*/^=<>!]"),
 ]
 TOKEN_RE = re.compile("|".join(f"(?P<{k}>{v})" for k, v in TOKEN_SPEC))
 
@@ -190,7 +270,8 @@ class BeanParser:
     def __init__(self, tokens: List[Token]):
         self.toks = tokens
         self.i = 0
-        self._counts = {"p": 0, "f": 0, "c": 0, "s": 0}
+        self._counts = {"p": 0, "f": 0, "c": 0, "s": 0, "l": 0, "if": 0}
+        self._oracle_names: set[str] = set()
 
     def _fresh(self, prefix: str) -> str:
         idx = self._counts[prefix]
@@ -213,14 +294,45 @@ class BeanParser:
     def parse_program(self) -> BeanProgram:
         self.eat("bean")
         name = self.eat("IDENT").text
-        inputs = self.parse_param_list(is_output=False)
+        inputs = self.parse_param_list(is_output=False, is_state=False)
+        states: List[Param] = []
+        oracles: List[OracleDecl] = []
+        while self.peek().text in ("state", "oracle"):
+            if self.peek().text == "state":
+                self.eat("state")
+                states = self.parse_param_list(is_output=False, is_state=True)
+            elif self.peek().text == "oracle":
+                self.eat("oracle")
+                oracles = self.parse_oracle_list()
+                self._oracle_names = {o.name for o in oracles}
         self.eat("ARROW")
-        outputs = self.parse_param_list(is_output=True)
+        outputs = self.parse_param_list(is_output=True, is_state=False)
         body = self.parse_block()
         self.eat("EOF")
-        return BeanProgram(name=name, inputs=inputs, outputs=outputs, body=body)
+        return BeanProgram(name=name, inputs=inputs, outputs=outputs, body=body, states=states, oracles=oracles)
 
-    def parse_param_list(self, is_output: bool) -> List[Param]:
+    def parse_oracle_list(self) -> List[OracleDecl]:
+        self.eat("(")
+        out: List[OracleDecl] = []
+        while self.peek().text != ")":
+            oname = self.eat("IDENT").text
+            self.eat("(")
+            _arg_name = self.eat("IDENT").text
+            self.eat(":")
+            arg_dt = self.eat("IDENT").text
+            self.eat("[")
+            arg_dim = self.eat().text
+            self.eat("]")
+            self.eat(")")
+            self.eat("ARROW")
+            ret_dt = self.eat("IDENT").text
+            out.append(OracleDecl(name=oname, arg_dtype=arg_dt, arg_dim=arg_dim, ret_dtype=ret_dt))
+            if self.peek().text == ",":
+                self.eat(",")
+        self.eat(")")
+        return out
+
+    def parse_param_list(self, is_output: bool, is_state: bool = False) -> List[Param]:
         self.eat("(")
         params: List[Param] = []
         while self.peek().text != ")":
@@ -238,7 +350,7 @@ class BeanParser:
                     if self.peek().text == ",":
                         self.eat(",")
                 self.eat("]")
-            params.append(Param(pname, dtype, shape, is_output=is_output))
+            params.append(Param(pname, dtype, shape, is_output=is_output, is_state=is_state))
             if self.peek().text == ",":
                 self.eat(",")
         self.eat(")")
@@ -264,6 +376,28 @@ class BeanParser:
             bound = self.eat("IDENT").text
             body = self.parse_block()
             return ParStmt(nid, var, bound, body)
+        if t.text == "for":
+            self.eat("for")
+            nid = self._fresh("l")
+            var = self.eat("IDENT").text
+            self.eat("in")
+            self.eat("0")
+            self.eat("DOTDOT")
+            btok = self.eat()
+            if btok.kind not in ("IDENT", "INT"):
+                raise BeanCompileError(f"Bounded `for` requires dimension/int bound, got {btok.text!r}")
+            body = self.parse_block()
+            return ForStmt(nid, var, btok.text, body)
+        if t.text == "if":
+            self.eat("if")
+            nid = self._fresh("if")
+            cond = self.parse_expr()
+            then_b = self.parse_block()
+            else_b: List[Stmt] = []
+            if self.peek().text == "else":
+                self.eat("else")
+                else_b = self.parse_block()
+            return IfStmt(nid, cond, then_b, else_b)
         if t.text == "let":
             self.eat("let")
             targets: List[str] = []
@@ -282,6 +416,9 @@ class BeanParser:
         if t.text == "scatter_add":
             self.eat("scatter_add")
             return self.parse_store(is_atomic=True)
+        if t.text == "scatter":
+            self.eat("scatter")
+            return self.parse_store(is_atomic=False)
         return self.parse_store(is_atomic=False)
 
     def parse_store(self, is_atomic: bool) -> StoreStmt:
@@ -301,7 +438,21 @@ class BeanParser:
     def parse_expr(self) -> Expr:
         if self.peek().text == "tile_fold":
             return self.parse_tile_fold()
-        return self.parse_cmp()
+        return self.parse_or()
+
+    def parse_or(self) -> Expr:
+        e = self.parse_and()
+        while self.peek().text == "||":
+            op = self.eat().text
+            e = BinOp(op, e, self.parse_and())
+        return e
+
+    def parse_and(self) -> Expr:
+        e = self.parse_cmp()
+        while self.peek().text == "&&":
+            op = self.eat().text
+            e = BinOp(op, e, self.parse_cmp())
+        return e
 
     def parse_tile_fold(self) -> TileFoldExpr:
         self.eat("tile_fold")
@@ -359,6 +510,9 @@ class BeanParser:
         if self.peek().text == "-":
             self.eat("-")
             return UnaryOp("-", self.parse_unary())
+        if self.peek().text == "!":
+            self.eat("!")
+            return UnaryOp("!", self.parse_unary())
         return self.parse_primary()
 
     def parse_primary(self) -> Expr:
@@ -400,6 +554,34 @@ class BeanParser:
                     if len(args) != 2:
                         raise BeanCompileError(f"{name}() takes exactly 2 arguments")
                     return BinOp(name, args[0], args[1])
+                if name in ("rand_u01", "rand_norm"):
+                    if len(args) != 3:
+                        raise BeanCompileError(f"{name}(seed, stream, step) takes 3 arguments")
+                    return RandExpr(name, args[0], args[1], args[2], None)
+                if name == "rand_idx":
+                    if len(args) != 4 or not isinstance(args[3], VarRef):
+                        raise BeanCompileError("rand_idx(seed, stream, step, Dim) requires 4 arguments with a dimension symbol")
+                    return RandExpr(name, args[0], args[1], args[2], args[3].name)
+                if name in ("clamp_idx", "wrap_idx"):
+                    if len(args) != 2 or not isinstance(args[1], VarRef):
+                        raise BeanCompileError(f"{name}(expr, Dim) requires 2 arguments with a dimension symbol")
+                    return SafeIdxExpr(name, args[0], args[1].name)
+                if name == "gather":
+                    if len(args) < 2 or not isinstance(args[0], VarRef):
+                        raise BeanCompileError("gather(Tensor, idx0, ...) requires a tensor name and >= 1 index")
+                    return GatherExpr(args[0].name, args[1:])
+                if name in ("argmin", "argmax", "reduce_min", "reduce_max", "reduce_mean", "reduce_sum"):
+                    if len(args) != 1 or not isinstance(args[0], VarRef):
+                        raise BeanCompileError(f"{name}(Tensor) requires 1 tensor argument")
+                    return PopOpExpr(name, args[0].name, None)
+                if name == "rank_of":
+                    if len(args) != 2 or not isinstance(args[0], VarRef):
+                        raise BeanCompileError("rank_of(Tensor, idx) requires 2 arguments")
+                    return PopOpExpr(name, args[0].name, args[1])
+                if name in self._oracle_names:
+                    if len(args) != 1:
+                        raise BeanCompileError(f"Oracle {name}(vec) takes exactly 1 vector argument")
+                    return OracleCallExpr(name, args[0])
                 if len(args) == 1:
                     return UnaryOp(name, args[0])
                 raise BeanCompileError(f"Unsupported call {name}({len(args)} args)")

@@ -108,6 +108,8 @@ class ScheduleSchema:
 def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
     """Generate candidate per-node knobs strictly from TypedProgram AST structure."""
     prog = tp.program
+    if prog.is_algorithmic:
+        return []
     if len(prog.body) != 1 or not isinstance(prog.body[0], ParStmt):
         raise BeanCompileError("Top-level Bean body must be a single `par` region")
 

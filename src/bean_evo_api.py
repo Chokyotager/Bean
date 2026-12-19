@@ -19,9 +19,10 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from bean_ast import (
-    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, IndexExpr,
-    LetStmt, MaskExpr, NumLit, Param, ParStmt, Stmt, StoreStmt,
-    TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, ForStmt,
+    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
+    OracleDecl, Param, ParStmt, PopOpExpr, RandExpr, SafeIdxExpr, Stmt,
+    StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
 from bean_gbean import GBeanFile, format_bean, format_gbean_file
 from bean_typecheck import TypedProgram, check_signature_match, typecheck_program
@@ -62,6 +63,20 @@ def expr_to_dict(e: Expr) -> Dict[str, Any]:
             "k": "TileFoldExpr", "id": e.node_id, "v": e.var, "b": e.bound, "m": e.monoid,
             "st": [stmt_to_dict(s) for s in e.body_stmts], "res": expr_to_dict(e.result),
         }
+    if isinstance(e, RandExpr):
+        return {
+            "k": "RandExpr", "op": e.op,
+            "s": expr_to_dict(e.seed), "st": expr_to_dict(e.stream), "k2": expr_to_dict(e.step),
+            "d": e.bound_dim,
+        }
+    if isinstance(e, SafeIdxExpr):
+        return {"k": "SafeIdxExpr", "op": e.op, "e": expr_to_dict(e.expr), "d": e.bound_dim}
+    if isinstance(e, GatherExpr):
+        return {"k": "GatherExpr", "t": e.tensor, "idx": [expr_to_dict(x) for x in e.indices]}
+    if isinstance(e, PopOpExpr):
+        return {"k": "PopOpExpr", "op": e.op, "t": e.tensor, "a": None if e.arg is None else expr_to_dict(e.arg)}
+    if isinstance(e, OracleCallExpr):
+        return {"k": "OracleCallExpr", "o": e.oracle, "a": expr_to_dict(e.arg)}
     raise TypeError(f"Unknown Expr {type(e)}")
 
 
@@ -85,12 +100,29 @@ def expr_from_dict(d: Dict[str, Any]) -> Expr:
         return TupleExpr([expr_from_dict(x) for x in d["el"]])
     if k == "TileFoldExpr":
         return TileFoldExpr(d["id"], d["v"], d["b"], d["m"], [stmt_from_dict(s) for s in d["st"]], expr_from_dict(d["res"]))
+    if k == "RandExpr":
+        return RandExpr(d["op"], expr_from_dict(d["s"]), expr_from_dict(d["st"]), expr_from_dict(d["k2"]), d.get("d"))
+    if k == "SafeIdxExpr":
+        return SafeIdxExpr(d["op"], expr_from_dict(d["e"]), d["d"])
+    if k == "GatherExpr":
+        return GatherExpr(d["t"], [expr_from_dict(x) for x in d["idx"]])
+    if k == "PopOpExpr":
+        return PopOpExpr(d["op"], d["t"], None if d.get("a") is None else expr_from_dict(d["a"]))
+    if k == "OracleCallExpr":
+        return OracleCallExpr(d["o"], expr_from_dict(d["a"]))
     raise ValueError(f"Unknown Expr kind {k!r}")
 
 
 def stmt_to_dict(s: Stmt) -> Dict[str, Any]:
     if isinstance(s, ParStmt):
         return {"k": "ParStmt", "id": s.node_id, "v": s.var, "b": s.bound, "body": [stmt_to_dict(x) for x in s.body]}
+    if isinstance(s, ForStmt):
+        return {"k": "ForStmt", "id": s.node_id, "v": s.var, "b": s.bound, "body": [stmt_to_dict(x) for x in s.body]}
+    if isinstance(s, IfStmt):
+        return {
+            "k": "IfStmt", "id": s.node_id, "c": expr_to_dict(s.cond),
+            "t": [stmt_to_dict(x) for x in s.then_body], "e": [stmt_to_dict(x) for x in s.else_body],
+        }
     if isinstance(s, LetStmt):
         return {"k": "LetStmt", "tgts": list(s.targets), "rhs": expr_to_dict(s.rhs)}
     if isinstance(s, StoreStmt):
@@ -105,6 +137,10 @@ def stmt_from_dict(d: Dict[str, Any]) -> Stmt:
     k = d["k"]
     if k == "ParStmt":
         return ParStmt(d["id"], d["v"], d["b"], [stmt_from_dict(x) for x in d["body"]])
+    if k == "ForStmt":
+        return ForStmt(d["id"], d["v"], d["b"], [stmt_from_dict(x) for x in d["body"]])
+    if k == "IfStmt":
+        return IfStmt(d["id"], expr_from_dict(d["c"]), [stmt_from_dict(x) for x in d["t"]], [stmt_from_dict(x) for x in d["e"]])
     if k == "LetStmt":
         return LetStmt(list(d["tgts"]), expr_from_dict(d["rhs"]))
     if k == "StoreStmt":
@@ -113,18 +149,28 @@ def stmt_from_dict(d: Dict[str, Any]) -> Stmt:
 
 
 def program_to_dict(prog: BeanProgram) -> Dict[str, Any]:
-    return {
+    d: Dict[str, Any] = {
         "name": prog.name,
         "inputs": [{"n": p.name, "dt": p.dtype, "sh": list(p.shape)} for p in prog.inputs],
         "outputs": [{"n": p.name, "dt": p.dtype, "sh": list(p.shape)} for p in prog.outputs],
         "body": [stmt_to_dict(s) for s in prog.body],
     }
+    if prog.states:
+        d["states"] = [{"n": p.name, "dt": p.dtype, "sh": list(p.shape)} for p in prog.states]
+    if prog.oracles:
+        d["oracles"] = [
+            {"n": o.name, "adt": o.arg_dtype, "adim": o.arg_dim, "rdt": o.ret_dtype}
+            for o in prog.oracles
+        ]
+    return d
 
 
 def program_from_dict(d: Dict[str, Any]) -> BeanProgram:
-    ins = [Param(p["n"], p["dt"], list(p["sh"]), is_output=False) for p in d["inputs"]]
-    outs = [Param(p["n"], p["dt"], list(p["sh"]), is_output=True) for p in d["outputs"]]
-    return BeanProgram(d["name"], ins, outs, [stmt_from_dict(s) for s in d["body"]])
+    ins = [Param(p["n"], p["dt"], list(p["sh"]), is_output=False, is_state=False) for p in d["inputs"]]
+    sts = [Param(p["n"], p["dt"], list(p["sh"]), is_output=False, is_state=True) for p in d.get("states", [])]
+    ors = [OracleDecl(o["n"], o["adt"], o["adim"], o.get("rdt", "f32")) for o in d.get("oracles", [])]
+    outs = [Param(p["n"], p["dt"], list(p["sh"]), is_output=True, is_state=False) for p in d["outputs"]]
+    return BeanProgram(d["name"], ins, outs, [stmt_from_dict(s) for s in d["body"]], states=sts, oracles=ors)
 
 
 def math_spec_hash(prog: BeanProgram) -> str:
@@ -179,13 +225,20 @@ def _map_expr_tree(prog: BeanProgram, fn: Callable[[Expr], Expr]) -> BeanProgram
     def ms(s: Stmt) -> Stmt:
         if isinstance(s, ParStmt):
             return ParStmt(s.node_id, s.var, s.bound, [ms(x) for x in s.body])
+        if isinstance(s, ForStmt):
+            return ForStmt(s.node_id, s.var, s.bound, [ms(x) for x in s.body])
+        if isinstance(s, IfStmt):
+            return IfStmt(s.node_id, me(s.cond), [ms(x) for x in s.then_body], [ms(x) for x in s.else_body])
         if isinstance(s, LetStmt):
             return LetStmt(list(s.targets), me(s.rhs))
         if isinstance(s, StoreStmt):
             return StoreStmt(s.node_id, s.target, [me(ix) for ix in s.indices], me(s.rhs), s.is_atomic)
         return s
 
-    return BeanProgram(prog.name, list(prog.inputs), list(prog.outputs), [ms(s) for s in prog.body])
+    return BeanProgram(
+        prog.name, list(prog.inputs), list(prog.outputs), [ms(s) for s in prog.body],
+        states=list(prog.states), oracles=list(prog.oracles),
+    )
 
 
 def apply_transform_seq(prog: BeanProgram, seq: TransformSeq) -> BeanProgram:

@@ -110,6 +110,39 @@ class KLoadSmem(KExpr):
     width_bytes: int = 4
 
 
+@dataclass(eq=True)
+class KRand(KExpr):
+    op: str                     # 'rand_u01' | 'rand_norm' | 'rand_idx'
+    seed: KExpr
+    stream: KExpr
+    step: KExpr
+    bound_expr: Optional[KExpr] = None
+
+
+@dataclass(eq=True)
+class KSafeIdx(KExpr):
+    op: str                     # 'clamp_idx' | 'wrap_idx'
+    expr: KExpr
+    bound_expr: KExpr
+
+
+@dataclass(eq=True)
+class KPopOp(KExpr):
+    op: str                     # 'argmin' | 'argmax' | 'reduce_min' | 'reduce_max' | 'reduce_mean' | 'reduce_sum' | 'rank_of'
+    tensor: str
+    length_expr: KExpr
+    arg_expr: Optional[KExpr] = None
+
+
+@dataclass(eq=True)
+class KOracleCall(KExpr):
+    oracle: str
+    tensor: str
+    base_offset_u64: KExpr
+    vec_len_expr: KExpr
+    dtype: str = "f32"
+
+
 # ============================================================================
 # Executable KernelIR Statements
 # ============================================================================

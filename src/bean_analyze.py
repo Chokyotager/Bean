@@ -13,9 +13,9 @@ from bean_kir import (
     KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
     KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
     KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
-    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaTile, KUnOp, KVar,
-    KVecLoadPack, KVecStorePack, KWarpReduce, KernelModule, OutputOwnership,
-    SwizzleSpec,
+    KOracleCall, KPopOp, KRand, KSafeIdx, KSelect, KStmt, KStoreGmem,
+    KStoreSmem, KTcMmaTile, KUnOp, KVar, KVecLoadPack, KVecStorePack,
+    KWarpReduce, KernelModule, OutputOwnership, SwizzleSpec,
 )
 
 
@@ -41,6 +41,10 @@ class DerivedKernelCerts:
     dot_k_chunks: List[int]                     # Bk chunk sizes from KLoop
     output_ownerships: List[OutputOwnership]    # Derived from KStoreGmem / KVecStorePack
     uses_atomic: bool
+    alg_ops: List[str] = field(default_factory=list)
+    uses_rng: bool = False
+    uses_safe_idx: bool = False
+    uses_oracle: bool = False
 
 
 def _walk_expr_precision(e: KExpr, out: List[Tuple[str, str]], seen: Set[Tuple[str, str]]) -> None:
@@ -104,6 +108,41 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
     ownerships: List[OutputOwnership] = []
     seen_own: Set[OutputOwnership] = set()
     uses_atomic = False
+    alg_ops: List[str] = []
+    alg_flags = {"rng": False, "safe_idx": False, "oracle": False}
+
+    def scan_alg_expr(e: KExpr) -> None:
+        if isinstance(e, KRand):
+            alg_flags["rng"] = True
+            alg_ops.append(".rngDraw")
+            if e.op == "rand_idx":
+                alg_flags["safe_idx"] = True
+            scan_alg_expr(e.seed); scan_alg_expr(e.stream); scan_alg_expr(e.step)
+        elif isinstance(e, KSafeIdx):
+            alg_flags["safe_idx"] = True
+            scan_alg_expr(e.expr)
+        elif isinstance(e, KPopOp):
+            if e.op in ("argmin", "argmax"):
+                alg_flags["safe_idx"] = True
+            if e.arg_expr is not None:
+                scan_alg_expr(e.arg_expr)
+        elif isinstance(e, KOracleCall):
+            alg_flags["oracle"] = True
+            alg_ops.append("(.oracleEval true)")
+            scan_alg_expr(e.base_offset_u64)
+        elif isinstance(e, KUnOp):
+            scan_alg_expr(e.arg)
+        elif isinstance(e, KBinOp):
+            scan_alg_expr(e.lhs); scan_alg_expr(e.rhs)
+        elif isinstance(e, KFma):
+            scan_alg_expr(e.a); scan_alg_expr(e.b); scan_alg_expr(e.c)
+        elif isinstance(e, KSelect):
+            scan_alg_expr(e.cond); scan_alg_expr(e.true_val); scan_alg_expr(e.false_val)
+        elif isinstance(e, KLoadGmem):
+            scan_alg_expr(e.offset_u64)
+        elif isinstance(e, KArrayRef):
+            for ix in e.indices:
+                scan_alg_expr(ix)
 
     def record_prec(tag: str, reason: str) -> None:
         item = (tag, reason)
@@ -122,24 +161,32 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
             elif isinstance(st, KDeclScalar):
                 if st.init is not None:
                     _walk_expr_precision(st.init, precision_sites, seen_prec)
+                    scan_alg_expr(st.init)
             elif isinstance(st, KDeclArray):
                 if st.init_val is not None:
                     _walk_expr_precision(st.init_val, precision_sites, seen_prec)
+                    scan_alg_expr(st.init_val)
             elif isinstance(st, KAssign):
                 _walk_expr_precision(st.lhs, precision_sites, seen_prec)
                 _walk_expr_precision(st.rhs, precision_sites, seen_prec)
+                scan_alg_expr(st.rhs)
             elif isinstance(st, KEarlyReturn):
                 _walk_expr_precision(st.cond, precision_sites, seen_prec)
                 sync_ops.append(f"(.earlyReturn .{st.uniformity})")
             elif isinstance(st, KIf):
                 _walk_expr_precision(st.cond, precision_sites, seen_prec)
+                scan_alg_expr(st.cond)
                 sync_ops.append(f"(.enterGuard .{st.uniformity})")
+                alg_ops.append(".enterIf")
                 walk(st.then_body)
                 sync_ops.append(".exitGuard")
+                alg_ops.append(".exitIf")
                 if st.else_body:
                     sync_ops.append(f"(.enterGuard .{st.uniformity})")
+                    alg_ops.append(".enterIf")
                     walk(st.else_body)
                     sync_ops.append(".exitGuard")
+                    alg_ops.append(".exitIf")
             elif isinstance(st, KLoop):
                 if st.fold_monoid is not None and st.fold_chunk_size is not None:
                     fk = (st.fold_monoid, st.fold_chunk_size)
@@ -148,7 +195,9 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                         monoid_folds.append(fk)
                 if st.dot_k_chunk is not None and st.dot_k_chunk not in dot_k_chunks:
                     dot_k_chunks.append(st.dot_k_chunk)
+                alg_ops.append("(.enterBoundedFor 1)")
                 walk(st.body)
+                alg_ops.append(".exitBoundedFor")
             elif isinstance(st, KCtaBarrier):
                 sync_ops.append(".ctaBarrier")
             elif isinstance(st, KWarpReduce):
@@ -181,6 +230,9 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                     swizzles.append((st.buf_name, st.swizzle))
             elif isinstance(st, KStoreGmem):
                 _walk_expr_precision(st.val, precision_sites, seen_prec)
+                scan_alg_expr(st.offset_u64)
+                scan_alg_expr(st.val)
+                alg_ops.append("(.stateWrite true)")
                 vec_widths.add(st.vec_width)
                 if st.dtype in ("f16", "bf16"):
                     record_prec(f"store_{st.dtype}", f"Mixed-precision store narrows f32 to {st.dtype}")
@@ -235,6 +287,10 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
         dot_k_chunks=dot_k_chunks,
         output_ownerships=ownerships,
         uses_atomic=uses_atomic,
+        alg_ops=alg_ops,
+        uses_rng=alg_flags["rng"],
+        uses_safe_idx=alg_flags["safe_idx"],
+        uses_oracle=alg_flags["oracle"],
     )
 
 

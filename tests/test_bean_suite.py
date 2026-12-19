@@ -26,7 +26,14 @@ sys.path.insert(0, str(ROOT / "runtime"))
 from bean_ast import BeanCompileError, parse_bean_file, parse_bean_source
 from bean_gbean import GBeanFile, decode_total_genome, format_bean, format_gbean_file, parse_gbean_file, parse_gbean_source
 from bean_typecheck import typecheck_program
-from bean_interp import BeanNumericalDomainError, IntDomain, generate_inputs, interpret_bean, interpret_bean_safe
+from bean_interp import (
+    BeanNumericalDomainError, IntDomain, ResourceBudget, generate_inputs,
+    interpret_bean, interpret_bean_safe,
+)
+from bean_meta import (
+    CompiledBeanAlgorithm, MetaFitnessSpec, MetaOptimizationCampaign,
+    TaskDistribution, TaskInstance,
+)
 from bean_sched import derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
@@ -845,6 +852,273 @@ def test_12_liger_and_pytorch_full_coverage() -> None:
     print("  [PASS] 60/60 random .gbean byte arrays decoded & compiled cleanly across mixed-shape bwd, BF16, 4D RoPE, and 3D GroupNorm signatures!")
 
 
+def test_13_composable_algorithmic_primitives_and_total_gbean() -> None:
+    print("\n=== [TEST 13] Composable Stateful/RNG/Dynamic-Idx/Gather-Scatter/Pop/Oracle Primitives & Total Algorithmic .gbean ===")
+    import random
+
+    # 13a. Lossless .bean & JSON AST round-trip for both distinct Bean optimizers
+    for name in ("meta_anneal_opt", "meta_pop_opt"):
+        prog = parse_bean_file(str(ROOT / "examples" / f"{name}.bean"))
+        assert parse_bean_source(format_bean(prog)) == prog, f"Lossless .bean round-trip failed for {name}"
+        assert program_from_dict(json.loads(json.dumps(program_to_dict(prog)))) == prog, f"JSON round-trip failed for {name}"
+        typecheck_program(prog)
+    print("  [PASS] lossless .bean and JSON AST round-trip for meta_anneal_opt & meta_pop_opt")
+
+    # 13b. Static safety & capability rejections for algorithmic primitives
+    bad_alg_cases = [
+        ("write_readonly_input_in_for", """
+            bean b1(X: f32[P]) state (S: f32[P]) -> (Y: f32[P]) {
+              for p in 0..P { X[p] := 0.0  Y[p] := S[p] }
+            }"""),
+        ("read_writeonly_output_in_for", """
+            bean b2(X: f32[P]) state (S: f32[P]) -> (Y: f32[P]) {
+              for p in 0..P { S[p] := Y[p]  Y[p] := X[p] }
+            }"""),
+        ("unsafe_unclamped_dynamic_idx", """
+            bean b3(X: f32[P]) state (S: f32[P]) -> (Y: f32[P]) {
+              for p in 0..P {
+                let raw = i32(X[p])
+                Y[p] := gather(S, raw)
+              }
+            }"""),
+        ("oracle_dim_mismatch", """
+            bean b4(X: f32[P, D]) state (S: f32[P]) oracle (ev(x: f32[D]) -> f32) -> (Y: f32[P]) {
+              for p in 0..P { Y[p] := ev(S) }
+            }"""),
+    ]
+    for label, src in bad_alg_cases:
+        try:
+            typecheck_program(parse_bean_source(src))
+        except BeanCompileError as err:
+            print(f"  [PASS] rejected {label}: {err}")
+        else:
+            raise AssertionError(f"Expected BeanCompileError for {label}")
+
+    # 13c. Lean 4 certification (0 sorry) + native C++17 vs FP64 interpreter exact reproducibility!
+    rng_init = random.Random(12345)
+    init_pop = [rng_init.uniform(-2.0, 2.0) for _ in range(8 * 4)]
+    target_pt = (0.7, -1.1, 0.4, -0.5)
+    def sphere_obj(x: tuple[float, ...]) -> float:
+        return sum((a - b) * (a - b) for a, b in zip(x, target_pt))
+
+    t0 = TaskInstance(
+        task_id="sphere_4d",
+        dims={"P": 8, "D": 4},
+        inputs={"init_pop": init_pop, "steps": 35, "seed": 2026},
+        oracle_fn=sphere_obj,
+    )
+    dist = TaskDistribution("repro_check", (t0,))
+    anneal_prog = parse_bean_file(str(ROOT / "examples/meta_anneal_opt.bean"))
+    pop_prog = parse_bean_file(str(ROOT / "examples/meta_pop_opt.bean"))
+    camp = MetaOptimizationCampaign(anneal_prog, dist, ResourceBudget(max_steps=50_000, max_oracle_evals=200))
+
+    for label, p_alg in [("meta_anneal_opt", anneal_prog), ("meta_pop_opt", pop_prog)]:
+        r1 = camp.evaluate_algorithm(p_alg, mode="both", check_lean=True, repro_tol=1e-4)
+        r2 = camp.evaluate_algorithm(p_alg, mode="native", check_lean=False)
+        assert r1.passed and r1.lean_verified, f"{label} failed Lean/repro check: {r1}"
+        assert r2.passed and r1.meta_loss == r2.meta_loss and r1.total_oracle_evals == r2.total_oracle_evals
+        init_best = min(sphere_obj(tuple(init_pop[i*4:(i+1)*4])) for i in range(8))
+        assert r1.meta_loss < init_best, f"{label} failed to improve over initial population ({r1.meta_loss} vs {init_best})"
+        print(
+            f"  [PASS] {label:<16s} Lean4(0 sorry) + native==interp repro + exact repeat: "
+            f"init_best={init_best:.4f} -> opt={r1.meta_loss:.4f} (evals={r1.total_oracle_evals})"
+        )
+
+    # 13d. 100% total algorithmic .gbean fuzzing: 200 random/mutated byte genomes -> 0 unhandled exceptions!
+    rng = random.Random(20261222)
+    alg_sig_gbean_src = (
+        "sig alg_fuzz(init_pop: f32[P, D], steps: i32, seed: i32) "
+        "state (pop: f32[P, D], fit: f32[P], trial: f32[D], best_x: f32[D], best_f: f32[1]) "
+        "oracle (eval_obj(x: f32[D]) -> f32) -> (out_x: f32[D], out_f: f32[1])\n"
+        "gene 0 1 2 3 4 5\n"
+    )
+    base_gf = parse_gbean_source(alg_sig_gbean_src)
+    assert parse_gbean_source(format_gbean_file(base_gf)) == base_gf
+
+    fuzz_budget = ResourceBudget(max_steps=50_000, max_oracle_evals=100)
+    ok_n = 0
+    for i in range(200):
+        L = [0, 1, 2, 5, 16, 32, 64][i] if i < 7 else rng.randint(0, 80)
+        g = [rng.randrange(256) for _ in range(L)]
+        p_rand = decode_total_genome(
+            f"alg_rand_{i}", base_gf.inputs, base_gf.outputs, g,
+            states=base_gf.states, oracles=base_gf.oracles,
+        )
+        tp_r = typecheck_program(p_rand)
+        out = interpret_bean_safe(
+            tp_r, {"init_pop": list(init_pop), "steps": 12, "seed": 99},
+            {"P": 8, "D": 4}, oracles={"eval_obj": sphere_obj}, budget=fuzz_budget,
+        )
+        assert out.ok or out.domain_fault is not None
+        if out.ok:
+            ok_n += 1
+    print(f"  [PASS] 200/200 random algorithmic .gbean byte arrays decoded, typechecked & executed safely ({ok_n} ok, 0 crashes)")
+
+    # 13e. Live Lean 4 (0 sorry) + native C++17 compilation & native==interp check on 4 pure-random algorithmic .gbean genomes!
+    for i in range(4):
+        g = [rng.randrange(256) for _ in range(rng.randint(12, 48))]
+        gf_i = GBeanFile(f"rand_alg_{i}", base_gf.inputs, base_gf.outputs, g, states=base_gf.states, oracles=base_gf.oracles)
+        rep = camp.evaluate_algorithm(gf_i, mode="both", check_lean=True, repro_tol=1e-3)
+        assert rep.lean_verified and rep.status != "COMPILE_FAIL" and rep.status != "REPRO_MISMATCH", f"Random alg {i} failed: {rep}"
+    print("  [PASS] 4/4 pure-random algorithmic .gbean genomes certified in unmodified Lean 4 (0 sorry) & verified native==interpreter!")
+
+
+def test_14_nested_meta_optimization_and_isolation() -> None:
+    print("\n=== [TEST 14] Nested Meta-Optimization, Budget Enforcement, Oracle Isolation & Bean-on-Bean Schedule Search ===")
+    import random
+
+    anneal_prog = parse_bean_file(str(ROOT / "examples/meta_anneal_opt.bean"))
+    pop_prog = parse_bean_file(str(ROOT / "examples/meta_pop_opt.bean"))
+
+    # Build independent 4-task distribution (shifted quadratics + non-convex Rosenbrock-2D-paired)
+    def make_task(tid: str, shift: tuple[float, ...], scale: tuple[float, ...], rosen: bool, seed: int) -> TaskInstance:
+        r = random.Random(seed)
+        init_pop = [r.uniform(-2.5, 2.5) for _ in range(8 * 4)]
+        def obj(x: tuple[float, ...]) -> float:
+            if rosen:
+                tot = 0.0
+                for j in range(0, len(x) - 1, 2):
+                    a = x[j] - shift[j]
+                    b = x[j + 1] - shift[j + 1]
+                    tot += (1.0 - a) ** 2 + 10.0 * (b - a * a) ** 2
+                return tot
+            return sum(s * (xi - ci) ** 2 for xi, ci, s in zip(x, shift, scale))
+        return TaskInstance(
+            task_id=tid,
+            dims={"P": 8, "D": 4},
+            inputs={"init_pop": init_pop, "steps": 40, "seed": seed + 777},
+            oracle_fn=obj,
+            spec_metadata={"shift": list(shift), "scale": list(scale), "rosen": rosen},
+        )
+
+    tasks = (
+        make_task("quad_a", (1.2, -0.8, 0.5, -1.4), (1.0, 2.0, 0.5, 3.0), False, 101),
+        make_task("quad_b", (-1.5, 1.1, -0.9, 0.7), (2.5, 0.7, 1.5, 1.0), False, 202),
+        make_task("quad_c", (0.3, 1.6, -1.2, 0.9), (0.8, 1.2, 2.0, 1.5), False, 303),
+        make_task("rosen_d", (0.2, -0.3, 0.4, -0.1), (1.0, 1.0, 1.0, 1.0), True, 404),
+    )
+    dist = TaskDistribution("meta_bench_4", tasks)
+    budget = ResourceBudget(max_steps=80_000, max_oracle_evals=80, max_state_bytes=1024 * 1024)
+    camp = MetaOptimizationCampaign(anneal_prog, dist, budget, MetaFitnessSpec(reverify_solution_on_oracle=True))
+
+    # 14a. Reject empty TaskDistribution & detect tampered frozen campaign
+    try:
+        TaskDistribution("empty", ())
+    except BeanCompileError:
+        pass
+    else:
+        raise AssertionError("Empty TaskDistribution was not rejected!")
+
+    tampered = MetaOptimizationCampaign(anneal_prog, dist, budget)
+    object.__setattr__(tampered, "_sig_json", tampered._sig_json.replace("meta_anneal_opt", "spoofed"))
+    try:
+        tampered.evaluate_algorithm(anneal_prog, mode="interpreter")
+    except BeanCompileError as err:
+        assert "integrity" in str(err).lower()
+        print(f"  [PASS] MetaOptimizationCampaign SHA-256 tamper detection verified: {err}")
+    else:
+        raise AssertionError("Tampered MetaOptimizationCampaign was not rejected!")
+
+    # 14b. Enforced ResourceBudget gates (oracle_budget, step_budget, state_budget) on BOTH native & interpreter!
+    for b_label, bad_budget, exp_fault in [
+        ("tight_oracle_budget", ResourceBudget(max_steps=80_000, max_oracle_evals=5), "oracle_budget_exceeded"),
+        ("tight_step_budget", ResourceBudget(max_steps=10, max_oracle_evals=200), "step_budget_exceeded"),
+        ("tight_state_budget", ResourceBudget(max_steps=80_000, max_oracle_evals=200, max_state_bytes=16), "state_budget_exceeded"),
+    ]:
+        c_tight = MetaOptimizationCampaign(anneal_prog, dist, bad_budget)
+        rn = c_tight.evaluate_algorithm(anneal_prog, mode="native")
+        ri = c_tight.evaluate_algorithm(anneal_prog, mode="interpreter")
+        assert not rn.passed and rn.status == "BUDGET_EXCEEDED" and rn.task_details[0].domain_fault == exp_fault, f"Native {b_label}: {rn}"
+        assert not ri.passed and ri.status == "BUDGET_EXCEEDED" and ri.task_details[0].domain_fault == exp_fault, f"Interp {b_label}: {ri}"
+        print(f"  [PASS] enforced {b_label} -> {exp_fault} on BOTH native C++ and FP64 interpreter")
+
+    # 14c. Anti-spoofing oracle isolation: cheating algorithm reporting out_f[0] = -1e9 is caught!
+    spoof_src = """
+        bean spoof_opt(init_pop: f32[P, D], steps: i32, seed: i32)
+        state (pop: f32[P, D], fit: f32[P], trial: f32[D], best_x: f32[D], best_f: f32[1])
+        oracle (eval_obj(x: f32[D]) -> f32) -> (out_x: f32[D], out_f: f32[1]) {
+          for d in 0..D { out_x[d] := 9.0 }
+          out_f[0] := -999999.0
+        }
+    """
+    rep_spoof = camp.evaluate_algorithm(parse_bean_source(spoof_src), mode="native")
+    assert rep_spoof.meta_loss > 100.0, f"Anti-spoofing failed: {rep_spoof}"
+    print(f"  [PASS] anti-spoofing independent oracle re-verification defeated self-reported -999999 (true meta_loss={rep_spoof.meta_loss:.1f})")
+
+    # 14d. Outer evolutionary meta-optimization over raw .gbean byte genomes (external search loop!)
+    rng = random.Random(20261223)
+    best_genes = [rng.randrange(256) for _ in range(36)]
+    def eval_genes(genes: list[int]) -> MetaEvalReport:
+        gf = GBeanFile("evolved_opt", anneal_prog.inputs, anneal_prog.outputs, genes, states=anneal_prog.states, oracles=anneal_prog.oracles)
+        return camp.evaluate_algorithm(gf, mode="native", check_lean=False)
+
+    best_rep = eval_genes(best_genes)
+    start_loss = best_rep.meta_loss
+    for _gen in range(25):
+        cand_g = list(best_genes)
+        for _ in range(rng.randint(1, 3)):
+            cand_g[rng.randrange(len(cand_g))] = rng.randrange(256)
+        rep = eval_genes(cand_g)
+        if rep.passed and rep.meta_loss < best_rep.meta_loss:
+            best_genes = cand_g
+            best_rep = rep
+
+    # Verify the winning evolved .gbean genome in unmodified Lean 4 (0 sorry) AND native==interpreter!
+    winner_gf = GBeanFile("evolved_opt", anneal_prog.inputs, anneal_prog.outputs, best_genes, states=anneal_prog.states, oracles=anneal_prog.oracles)
+    win_verified = camp.evaluate_algorithm(winner_gf, mode="both", check_lean=True, repro_tol=1e-3)
+    assert win_verified.passed and win_verified.lean_verified
+    init_baseline = sum(
+        min(t.oracle_fn(tuple(t.inputs["init_pop"][i*4:(i+1)*4])) for i in range(8))
+        for t in tasks
+    ) / len(tasks)
+    assert win_verified.meta_loss < init_baseline, f"Evolved .gbean did not beat initial population ({win_verified.meta_loss} vs {init_baseline})"
+    print(
+        f"  [PASS] evolved 36B .gbean algorithm via outer meta-optimization: "
+        f"init_pop={init_baseline:.3f}, gen0={start_loss:.3f} -> evolved={win_verified.meta_loss:.3f} (Lean4 0 sorry + native==interp)"
+    )
+
+    # 14e. Nested Bean-on-Bean Meta-Optimization: Bean optimizer searching an inner Bean kernel's ScheduleSchema!
+    inner_prog = parse_bean_file(str(ROOT / "examples/rmsnorm_swiglu.bean"))
+    inner_camp = CompilationCampaign(inner_prog, target="cuda")
+    sc = inner_camp.schedule_schema
+    dim_q = sc.dim
+    assert dim_q >= 4
+
+    def kernel_schedule_oracle(x_vec: tuple[float, ...]) -> float:
+        # Map continuous candidate vector -> discrete canonical schedule q for inner Bean kernel
+        q = [int(abs(round(xv * 2.0))) % k.limit for xv, k in zip(x_vec, sc.knobs)]
+        vr = check_schedule_validity(inner_camp.typed_spec, sc, q, inner_camp.hw_limits)
+        if not vr.valid:
+            return 1000.0
+        sched = sc.unpack(vr.canonical_q)
+        # Independent proxy objective rewarding wider vectorization, warp shuffle, and higher unroll
+        vw_pen = 4.0 / float(sched.get("p1.vec_width", 1))
+        red_pen = 0.0 if sched.get("f0.reduce_mode", "warp_shfl") == "warp_shfl" else 2.0
+        unr_pen = 4.0 / float(sched.get("f0.unroll", 1))
+        blk_pen = abs(float(sched.get("p0.block_size", 256)) - 256.0) / 256.0
+        return vw_pen + red_pen + unr_pen + blk_pen
+
+    r_nested = random.Random(909)
+    nested_init = [r_nested.uniform(-1.5, 1.5) for _ in range(6 * dim_q)]
+    nested_task = TaskInstance(
+        task_id="rmsnorm_cuda_sched_search",
+        dims={"P": 6, "D": dim_q},
+        inputs={"init_pop": nested_init, "steps": 30, "seed": 4242},
+        oracle_fn=kernel_schedule_oracle,
+    )
+    nested_camp = MetaOptimizationCampaign(
+        pop_prog,
+        TaskDistribution("bean_on_bean_sched", (nested_task,)),
+        ResourceBudget(max_steps=50_000, max_oracle_evals=100),
+    )
+    rep_nested = nested_camp.evaluate_algorithm(pop_prog, mode="both", check_lean=True, repro_tol=1e-4)
+    assert rep_nested.passed and rep_nested.lean_verified and rep_nested.meta_loss <= 3.0, f"Nested Bean-on-Bean failed: {rep_nested}"
+    print(
+        f"  [PASS] nested Bean-on-Bean meta-optimization (meta_pop_opt -> rmsnorm_swiglu CUDA ScheduleSchema dim={dim_q}): "
+        f"best_cost={rep_nested.meta_loss:.3f}, evals={rep_nested.total_oracle_evals} (Lean4 0 sorry + native==interp)"
+    )
+
+
 def main() -> int:
     test_1_roundtrip_and_precedence()
     test_2_contracts_and_rejections()
@@ -858,7 +1132,9 @@ def main() -> int:
     test_10_numerical_totality_and_independent_spec()
     test_11_evaluation_loophole_regressions()
     test_12_liger_and_pytorch_full_coverage()
-    print("\nALL 12 SEMANTICS-DRIVEN COMPILER, LOOPHOLE-CLOSURE & LIGER/PYTORCH SUITES PASSED!")
+    test_13_composable_algorithmic_primitives_and_total_gbean()
+    test_14_nested_meta_optimization_and_isolation()
+    print("\nALL 14 SEMANTICS-DRIVEN COMPILER, LIGER/PYTORCH & META-OPTIMIZATION SUITES PASSED!")
     return 0
 
 

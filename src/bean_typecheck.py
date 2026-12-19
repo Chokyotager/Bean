@@ -11,18 +11,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 from bean_ast import (
-    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, IndexExpr,
-    LetStmt, MaskExpr, NumLit, Param, ParStmt, Stmt, StoreStmt,
-    TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, ForStmt,
+    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
+    OracleDecl, Param, ParStmt, PopOpExpr, RandExpr, SafeIdxExpr, Stmt,
+    StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
 
 SUPPORTED_DTYPES = {"f32", "f16", "bf16", "i32"}
 FLOAT_DTYPES = {"f32", "f16", "bf16"}
 SUPPORTED_UNARY_OPS = {
-    "-", "exp", "log", "sqrt", "rsqrt", "tanh", "abs", "erf", "sin", "cos",
-    "f32", "f16", "bf16", "lift_lse",
+    "-", "!", "exp", "log", "sqrt", "rsqrt", "tanh", "abs", "erf", "sin", "cos",
+    "f32", "f16", "bf16", "i32", "lift_lse",
 }
-SUPPORTED_BIN_OPS = {"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "max", "min"}
+SUPPORTED_BIN_OPS = {
+    "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "max", "min",
+}
 
 
 def _is_int_type(t: str) -> bool:
@@ -101,6 +104,8 @@ class TypedProgram:
     dims: List[str]
     contracts: Dict[str, ContractInfo] = field(default_factory=dict)
     monoids: Dict[str, MonoidInfo] = field(default_factory=dict)
+    state_map: Dict[str, Param] = field(default_factory=dict)
+    oracle_map: Dict[str, OracleDecl] = field(default_factory=dict)
 
 
 def typecheck_program(prog: BeanProgram) -> TypedProgram:
@@ -108,24 +113,48 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
         raise BeanCompileError(f"Program {prog.name!r} must declare at least one output tensor")
 
     in_map: Dict[str, Param] = {}
+    state_map: Dict[str, Param] = {}
     out_map: Dict[str, Param] = {}
+    oracle_map: Dict[str, OracleDecl] = {}
+
     for p in prog.inputs:
         if p.dtype not in SUPPORTED_DTYPES:
             raise BeanCompileError(f"Unsupported input dtype {p.dtype!r} on {p.name!r}")
         if p.name in in_map:
             raise BeanCompileError(f"Duplicate input parameter {p.name!r}")
         in_map[p.name] = p
+    for p in prog.states:
+        if p.dtype not in SUPPORTED_DTYPES:
+            raise BeanCompileError(f"Unsupported state dtype {p.dtype!r} on {p.name!r}")
+        if not p.shape:
+            raise BeanCompileError(f"State {p.name!r} must be a typed tensor (e.g. f32[1] for scalar state)")
+        if p.name in in_map or p.name in state_map:
+            raise BeanCompileError(f"Duplicate parameter {p.name!r}")
+        state_map[p.name] = p
     for p in prog.outputs:
         if p.dtype not in SUPPORTED_DTYPES:
             raise BeanCompileError(f"Unsupported output dtype {p.dtype!r} on {p.name!r}")
         if not p.shape:
             raise BeanCompileError(f"Output {p.name!r} must be a tensor, not a scalar")
-        if p.name in in_map or p.name in out_map:
+        if p.name in in_map or p.name in state_map or p.name in out_map:
             raise BeanCompileError(f"Duplicate parameter {p.name!r}")
         out_map[p.name] = p
 
     dims = prog.dim_symbols()
     dim_set = set(dims)
+    scalar_i32_inputs = {p.name for p in prog.inputs if not p.shape and p.dtype == "i32"}
+
+    for o in prog.oracles:
+        if o.arg_dtype not in FLOAT_DTYPES or o.ret_dtype != "f32":
+            raise BeanCompileError(f"Oracle {o.name!r} must have float vector arg and f32 return")
+        if o.name in oracle_map or o.name in in_map or o.name in state_map or o.name in out_map:
+            raise BeanCompileError(f"Duplicate oracle name {o.name!r}")
+        if not o.arg_dim.isdigit() and o.arg_dim not in dim_set:
+            raise BeanCompileError(f"Oracle {o.name!r} arg dim {o.arg_dim!r} is undeclared")
+        oracle_map[o.name] = o
+
+    read_map: Dict[str, Param] = {**in_map, **state_map}
+    write_map: Dict[str, Param] = {**out_map, **state_map}
     contracts: Dict[str, ContractInfo] = {}
     monoids: Dict[str, MonoidInfo] = {}
     written_outputs: Set[str] = set()
@@ -167,6 +196,8 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
         if isinstance(e, VarRef):
             if e.name in out_map:
                 raise BeanCompileError(f"Capability violation: cannot read write-only output {e.name!r}")
+            if e.name in read_map and len(read_map[e.name].shape) == 1 and read_map[e.name].dtype in FLOAT_DTYPES:
+                return f"vec:{read_map[e.name].shape[0]}"
             if e.name not in env:
                 raise BeanCompileError(f"Undefined variable {e.name!r}")
             return env[e.name]
@@ -182,9 +213,9 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 return "f32"
             if e.tensor in out_map:
                 raise BeanCompileError(f"Capability violation: cannot read write-only output {e.tensor!r}")
-            if e.tensor not in in_map:
-                raise BeanCompileError(f"Unknown input tensor {e.tensor!r}")
-            param = in_map[e.tensor]
+            if e.tensor not in read_map:
+                raise BeanCompileError(f"Unknown input/state tensor {e.tensor!r}")
+            param = read_map[e.tensor]
             if not param.shape:
                 raise BeanCompileError(f"Cannot index scalar parameter {e.tensor!r}")
             if len(e.indices) != len(param.shape):
@@ -193,8 +224,8 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 )
             if e.transposed:
                 raise BeanCompileError(f"Transpose `^T` on {e.tensor!r} is only valid inside contract()")
-            # Allow trailing row slice `T[i0, ..., :]` as a `vec:<last_dim>` value!
-            if e.indices[-1] is None and len(e.indices) >= 2 and all(ix is not None for ix in e.indices[:-1]):
+            # Allow trailing row slice `T[i0, ..., :]` as a `vec:<last_dim>` value (including 1D `T[:]`)!
+            if e.indices[-1] is None and all(ix is not None for ix in e.indices[:-1]):
                 if param.dtype not in FLOAT_DTYPES:
                     raise BeanCompileError(f"Row slice `:` requires float tensor, got {param.dtype}")
                 for axis, (idx, expected_dim) in enumerate(zip(e.indices[:-1], param.shape[:-1])):
@@ -209,14 +240,78 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 assert idx is not None
                 check_dim_index(idx, expected_dim, e.tensor, axis, env)
             return "f32" if param.dtype in FLOAT_DTYPES else param.dtype
+        if isinstance(e, GatherExpr):
+            if e.tensor in out_map:
+                raise BeanCompileError(f"Capability violation: cannot gather from write-only output {e.tensor!r}")
+            if e.tensor not in read_map:
+                raise BeanCompileError(f"Unknown tensor {e.tensor!r} in gather()")
+            param = read_map[e.tensor]
+            if len(e.indices) != len(param.shape):
+                raise BeanCompileError(
+                    f"Rank mismatch in gather({e.tensor}): expected {len(param.shape)} indices, got {len(e.indices)}"
+                )
+            for axis, (idx, expected_dim) in enumerate(zip(e.indices, param.shape)):
+                check_dim_index(idx, expected_dim, e.tensor, axis, env)
+            return "f32" if param.dtype in FLOAT_DTYPES else param.dtype
+        if isinstance(e, RandExpr):
+            for sub in (e.seed, e.stream, e.step):
+                st_t = check_expr(sub, env, allow_fold=False)
+                if not _is_numeric_type(st_t):
+                    raise BeanCompileError(f"{e.op}() args must be numeric, got {st_t}")
+            if e.op == "rand_idx":
+                assert e.bound_dim is not None
+                if e.bound_dim not in dim_set:
+                    raise BeanCompileError(f"rand_idx() target dim {e.bound_dim!r} is not a declared tensor dimension")
+                return f"idx:{e.bound_dim}"
+            return "f32"
+        if isinstance(e, SafeIdxExpr):
+            et = check_expr(e.expr, env, allow_fold=False)
+            if not _is_numeric_type(et):
+                raise BeanCompileError(f"{e.op}() arg must be numeric, got {et}")
+            if e.bound_dim not in dim_set:
+                raise BeanCompileError(f"{e.op}() target dim {e.bound_dim!r} is not a declared tensor dimension")
+            return f"idx:{e.bound_dim}"
+        if isinstance(e, PopOpExpr):
+            if e.tensor in out_map:
+                raise BeanCompileError(f"Capability violation: cannot run {e.op}() on write-only output {e.tensor!r}")
+            if e.tensor not in read_map:
+                raise BeanCompileError(f"Unknown tensor {e.tensor!r} in {e.op}()")
+            param = read_map[e.tensor]
+            if len(param.shape) != 1 or param.dtype not in FLOAT_DTYPES:
+                raise BeanCompileError(f"{e.op}() requires a 1D float tensor, got {e.tensor}:{param.dtype}{param.shape}")
+            pdim = param.shape[0]
+            if e.op in ("argmin", "argmax"):
+                return f"idx:{pdim}"
+            if e.op == "rank_of":
+                assert e.arg is not None
+                check_dim_index(e.arg, pdim, e.tensor, 0, env)
+                return "i32"
+            return "f32"
+        if isinstance(e, OracleCallExpr):
+            if e.oracle not in oracle_map:
+                raise BeanCompileError(f"Undeclared external oracle {e.oracle!r}")
+            odecl = oracle_map[e.oracle]
+            at = check_expr(e.arg, env, allow_fold=False)
+            expected = f"vec:{odecl.arg_dim}"
+            if at != expected:
+                raise BeanCompileError(f"Oracle {e.oracle}() expects read-only {expected}, got {at}")
+            return "f32"
         if isinstance(e, UnaryOp):
             if e.op not in SUPPORTED_UNARY_OPS:
                 raise BeanCompileError(f"Unsupported unary operator {e.op!r}")
             arg_t = check_expr(e.arg, env, allow_fold=False)
+            if e.op == "!":
+                if arg_t != "bool":
+                    raise BeanCompileError(f"Logical `!` expects bool arg, got {arg_t}")
+                return "bool"
             if e.op == "lift_lse":
                 if not _is_numeric_type(arg_t):
                     raise BeanCompileError(f"lift_lse() expects scalar numeric arg, got {arg_t}")
                 return "lse_item"
+            if e.op == "i32":
+                if not _is_numeric_type(arg_t):
+                    raise BeanCompileError(f"i32() expects numeric arg, got {arg_t}")
+                return "i32"
             if e.op in ("f32", "f16", "bf16"):
                 if not _is_numeric_type(arg_t):
                     raise BeanCompileError(f"{e.op}() expects numeric arg, got {arg_t}")
@@ -229,6 +324,10 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(f"Unsupported binary operator {e.op!r}")
             lt = check_expr(e.lhs, env, allow_fold=False)
             rt = check_expr(e.rhs, env, allow_fold=False)
+            if e.op in ("&&", "||"):
+                if lt != "bool" or rt != "bool":
+                    raise BeanCompileError(f"Logical op {e.op!r} requires bool operands, got ({lt}, {rt})")
+                return "bool"
             # Vector scaling & elementwise vector arithmetic (e.g., `p * W[v, :]`, `v1 + v2`)
             if lt.startswith("vec:") or rt.startswith("vec:"):
                 if e.op == "*" and lt.startswith("vec:") and _is_numeric_type(rt):
@@ -351,6 +450,30 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             for sub in st.body:
                 check_stmt(sub, penv, depth + 1)
             return
+        if isinstance(st, ForStmt):
+            if st.bound.isdigit():
+                if int(st.bound) <= 0:
+                    raise BeanCompileError(f"Bounded `for` requires positive bound, got {st.bound}")
+            elif st.bound not in dim_set and st.bound not in scalar_i32_inputs:
+                raise BeanCompileError(
+                    f"Bounded `for` bound {st.bound!r} must be a declared dimension, scalar i32 input, or positive integer"
+                )
+            fenv = dict(env)
+            fenv[st.var] = f"idx:{st.bound}"
+            for sub in st.body:
+                check_stmt(sub, fenv, depth + 1)
+            return
+        if isinstance(st, IfStmt):
+            ct = check_expr(st.cond, env, allow_fold=False)
+            if ct != "bool":
+                raise BeanCompileError(f"`if` condition must be boolean, got {ct}")
+            tenv = dict(env)
+            for sub in st.then_body:
+                check_stmt(sub, tenv, depth + 1)
+            eenv = dict(env)
+            for sub in st.else_body:
+                check_stmt(sub, eenv, depth + 1)
+            return
         if isinstance(st, LetStmt):
             rhs_t = check_expr(st.rhs, env, allow_fold=True)
             if rhs_t.startswith("monoid_vec:"):
@@ -378,9 +501,9 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
         if isinstance(st, StoreStmt):
             if st.target in in_map:
                 raise BeanCompileError(f"Capability violation: cannot write to read-only input {st.target!r}")
-            if st.target not in out_map:
-                raise BeanCompileError(f"Unknown output tensor {st.target!r}")
-            op = out_map[st.target]
+            if st.target not in write_map:
+                raise BeanCompileError(f"Unknown output/state tensor {st.target!r}")
+            op = write_map[st.target]
             if len(st.indices) != len(op.shape):
                 raise BeanCompileError(
                     f"Rank mismatch storing {st.target!r}: expected {len(op.shape)} indices, got {len(st.indices)}"
@@ -390,14 +513,16 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             vt = check_expr(st.rhs, env, allow_fold=False)
             if not _is_numeric_type(vt):
                 raise BeanCompileError(f"Store RHS for {st.target!r} must be numeric, got {vt}")
-            written_outputs.add(st.target)
+            if st.target in out_map:
+                written_outputs.add(st.target)
             return
         raise BeanCompileError(f"Unsupported statement node {type(st).__name__}")
 
     if not prog.body:
         raise BeanCompileError(f"Program {prog.name!r} has an empty body")
+    root_env = dict(base_env)
     for st in prog.body:
-        check_stmt(st, dict(base_env), depth=0)
+        check_stmt(st, root_env, depth=0)
 
     missing = set(out_map.keys()) - written_outputs
     if missing:
@@ -410,18 +535,32 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
         dims=dims,
         contracts=contracts,
         monoids=monoids,
+        state_map=state_map,
+        oracle_map=oracle_map,
     )
 
 
 def check_signature_match(cand_tp: TypedProgram, spec_tp: TypedProgram) -> Optional[str]:
-    """Verify candidate program signature matches frozen task spec (inputs, outputs, dtypes, shapes)."""
+    """Verify candidate program signature matches frozen task spec (inputs, states, oracles, outputs)."""
     c_in, s_in = cand_tp.program.inputs, spec_tp.program.inputs
+    c_st, s_st = cand_tp.program.states, spec_tp.program.states
+    c_or, s_or = cand_tp.program.oracles, spec_tp.program.oracles
     c_out, s_out = cand_tp.program.outputs, spec_tp.program.outputs
     if len(c_in) != len(s_in):
         return f"input arity mismatch: candidate has {len(c_in)}, spec has {len(s_in)}"
     for cp, sp in zip(c_in, s_in):
         if (cp.name, cp.dtype, cp.shape) != (sp.name, sp.dtype, sp.shape):
             return f"input mismatch: candidate {cp.name}:{cp.dtype}{cp.shape} != spec {sp.name}:{sp.dtype}{sp.shape}"
+    if len(c_st) != len(s_st):
+        return f"state arity mismatch: candidate has {len(c_st)}, spec has {len(s_st)}"
+    for cp, sp in zip(c_st, s_st):
+        if (cp.name, cp.dtype, cp.shape) != (sp.name, sp.dtype, sp.shape):
+            return f"state mismatch: candidate {cp.name}:{cp.dtype}{cp.shape} != spec {sp.name}:{sp.dtype}{sp.shape}"
+    if len(c_or) != len(s_or):
+        return f"oracle arity mismatch: candidate has {len(c_or)}, spec has {len(s_or)}"
+    for co, so in zip(c_or, s_or):
+        if co != so:
+            return f"oracle mismatch: candidate {co} != spec {so}"
     if len(c_out) != len(s_out):
         return f"output arity mismatch: candidate has {len(c_out)}, spec has {len(s_out)}"
     for cp, sp in zip(c_out, s_out):

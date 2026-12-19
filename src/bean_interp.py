@@ -13,16 +13,18 @@ from dataclasses import dataclass, field
 import math
 import random
 import struct
-from typing import Any, Dict, List, Optional, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from bean_ast import (
-    BeanCompileError, BinOp, ContractExpr, Expr, IndexExpr, LetStmt,
-    MaskExpr, NumLit, ParStmt, Stmt, StoreStmt, TileFoldExpr, TupleExpr,
-    UnaryOp, VarRef,
+    BeanCompileError, BinOp, ContractExpr, Expr, ForStmt, GatherExpr, IfStmt,
+    IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, ParStmt, PopOpExpr,
+    RandExpr, SafeIdxExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp,
+    VarRef,
 )
 from bean_typecheck import MonoidInfo, TypedProgram
 
 
-# Finite deterministic fitness penalties for numerical domain violations
+# Finite deterministic fitness penalties for numerical domain and budget violations
 DOMAIN_FAULT_PENALTIES: Dict[str, float] = {
     "div_by_zero": 1e6,
     "log_domain": 1e6,
@@ -32,7 +34,76 @@ DOMAIN_FAULT_PENALTIES: Dict[str, float] = {
     "nonfinite_intermediate": 1e6,
     "nonfinite_output": 1e6,
     "oob_index": 2e6,
+    "step_budget_exceeded": 1.5e6,
+    "oracle_budget_exceeded": 1.5e6,
+    "state_budget_exceeded": 1.5e6,
+    "wall_budget_exceeded": 1.5e6,
 }
+
+
+@dataclass(frozen=True)
+class ResourceBudget:
+    """Enforced execution resource budget for stateful/algorithmic Bean programs."""
+
+    max_steps: int = 200_000
+    max_oracle_evals: int = 2_000
+    max_state_bytes: int = 16 * 1024 * 1024
+    max_wall_ms: float = 5_000.0
+
+    def validate(self) -> None:
+        if self.max_steps <= 0 or self.max_oracle_evals < 0 or self.max_state_bytes <= 0 or self.max_wall_ms <= 0:
+            raise BeanCompileError(f"Invalid non-positive ResourceBudget: {self}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "max_steps": self.max_steps,
+            "max_oracle_evals": self.max_oracle_evals,
+            "max_state_bytes": self.max_state_bytes,
+            "max_wall_ms": self.max_wall_ms,
+        }
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> ResourceBudget:
+        return ResourceBudget(
+            max_steps=int(d.get("max_steps", 200_000)),
+            max_oracle_evals=int(d.get("max_oracle_evals", 2_000)),
+            max_state_bytes=int(d.get("max_state_bytes", 16 * 1024 * 1024)),
+            max_wall_ms=float(d.get("max_wall_ms", 5_000.0)),
+        )
+
+
+def prng_mix32(seed: int, stream: int, step: int) -> int:
+    """Bit-exact counter-based PRNG matching Lean `Bean.prngMix32` and C++/CUDA."""
+    z = (
+        (int(seed) & 0xFFFFFFFF)
+        ^ (((int(stream) & 0xFFFFFFFF) * 0x9E3779B9) & 0xFFFFFFFF)
+        ^ (((int(step) & 0xFFFFFFFF) * 0x85EBCA6B) & 0xFFFFFFFF)
+    )
+    z = (z + 0x9E3779B9) & 0xFFFFFFFF
+    z = ((z ^ (z >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
+    z = ((z ^ (z >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+    z = (z ^ (z >> 16)) & 0xFFFFFFFF
+    return z
+
+
+def prng_u01(seed: int, stream: int, step: int) -> float:
+    """Strictly open (0, 1) reproducible uniform draw."""
+    h = prng_mix32(seed, stream, step)
+    return ((h >> 8) + 0.5) / 16777216.0
+
+
+def prng_norm(seed: int, stream: int, step: int) -> float:
+    """Reproducible standard normal N(0, 1) via Box-Muller on counter-based uniforms."""
+    s2 = (int(step) * 2) & 0xFFFFFFFF
+    u1 = prng_u01(seed, stream, s2)
+    u2 = prng_u01(seed, stream, (s2 + 1) & 0xFFFFFFFF)
+    return math.sqrt(-2.0 * math.log(u1)) * math.cos(6.283185307179586 * u2)
+
+
+def prng_idx(seed: int, stream: int, step: int, bound: int) -> int:
+    if bound <= 0:
+        raise BeanNumericalDomainError("oob_index", f"rand_idx bound must be > 0, got {bound}")
+    return prng_mix32(seed, stream, step) % bound
 
 
 class BeanNumericalDomainError(Exception):
@@ -54,6 +125,9 @@ class EvalOutcome:
     detail: str = ""
     nonfinite_count: int = 0
     fitness_penalty: float = 0.0
+    steps_used: int = 0
+    oracle_evals_used: int = 0
+    final_states: Dict[str, List[float]] = field(default_factory=dict)
 
 
 def domain_fault_penalty(fault: Optional[str]) -> float:
@@ -380,47 +454,199 @@ def _interpret_core(
     tp: TypedProgram,
     inputs: Dict[str, Any],
     dims: Dict[str, int],
-) -> Dict[str, List[float]]:
+    states: Optional[Dict[str, List[Any]]] = None,
+    oracles: Optional[Dict[str, Callable[[Tuple[float, ...]], float]]] = None,
+    budget: Optional[ResourceBudget] = None,
+    counters: Optional[Dict[str, int]] = None,
+) -> Tuple[Dict[str, List[float]], Dict[str, List[Any]]]:
     prog = tp.program
+    t_start = time.perf_counter()
+    if budget is not None:
+        budget.validate()
+
+    # Allocate isolated mutable state buffers (enforcing max_state_bytes)
+    state_bufs: Dict[str, List[Any]] = {}
+    total_state_bytes = 0
+    for p in prog.states:
+        sz = tensor_size(p.shape, dims)
+        elem_b = 2 if p.dtype in ("f16", "bf16") else 4
+        total_state_bytes += sz * elem_b
+        if states is not None and p.name in states:
+            src = states[p.name]
+            if len(src) != sz:
+                raise BeanCompileError(f"Initial state {p.name!r} length {len(src)} != expected {sz}")
+            state_bufs[p.name] = [int(v) if p.dtype == "i32" else float(v) for v in src]
+        else:
+            state_bufs[p.name] = [0 if p.dtype == "i32" else 0.0] * sz
+    if budget is not None and total_state_bytes > budget.max_state_bytes:
+        raise BeanNumericalDomainError(
+            "state_budget_exceeded",
+            f"State footprint {total_state_bytes}B exceeds budget {budget.max_state_bytes}B",
+        )
+
+    oracle_fns = oracles or {}
+    for o in prog.oracles:
+        if o.name not in oracle_fns:
+            raise BeanCompileError(f"Missing external oracle callback for {o.name!r}")
+
+    read_bufs: Dict[str, Any] = {}
+    for p in prog.inputs:
+        if p.shape:
+            read_bufs[p.name] = inputs[p.name]
+    for p in prog.states:
+        read_bufs[p.name] = state_bufs[p.name]
+
+    read_params = {**tp.input_map, **tp.state_map}
+    write_params = {**tp.output_map, **tp.state_map}
+
     outputs: Dict[str, List[float]] = {
         p.name: [0.0] * tensor_size(p.shape, dims) for p in prog.outputs
     }
+    write_bufs: Dict[str, List[Any]] = {**outputs, **state_bufs}
 
     base_env: Dict[str, Any] = {}
     for d, v in dims.items():
         base_env[d] = int(v)
     for p in prog.inputs:
         if not p.shape:
-            base_env[p.name] = float(inputs[p.name])
+            base_env[p.name] = int(inputs[p.name]) if p.dtype == "i32" else float(inputs[p.name])
+
+    cnt = counters if counters is not None else {"steps": 0, "oracles": 0}
+
+    def check_step_budget() -> None:
+        cnt["steps"] += 1
+        if budget is not None:
+            if cnt["steps"] > budget.max_steps:
+                raise BeanNumericalDomainError(
+                    "step_budget_exceeded", f"Step budget exceeded ({cnt['steps']} > {budget.max_steps})"
+                )
+            if (cnt["steps"] & 1023) == 0:
+                if (time.perf_counter() - t_start) * 1000.0 > budget.max_wall_ms:
+                    raise BeanNumericalDomainError(
+                        "wall_budget_exceeded", f"Wall time exceeded {budget.max_wall_ms} ms"
+                    )
+
+    def resolve_bound(bound: str, env: Dict[str, Any]) -> int:
+        if bound.isdigit():
+            return int(bound)
+        if bound in dims:
+            return int(dims[bound])
+        return int(env[bound])
 
     def eval_expr(e: Expr, env: Dict[str, Any]) -> Any:
         if isinstance(e, NumLit):
             return float(e.value)
         if isinstance(e, VarRef):
+            if e.name in read_params and len(read_params[e.name].shape) == 1 and e.name not in env:
+                return [float(x) for x in read_bufs[e.name]]
             return env[e.name]
         if isinstance(e, IndexExpr):
-            # Local vector accumulator indexing (e.g., O_vec[d])
             if e.tensor in env and isinstance(env[e.tensor], list):
                 vec = env[e.tensor]
                 idx = int(eval_expr(e.indices[0], env))  # type: ignore[arg-type]
                 if idx < 0 or idx >= len(vec):
                     raise BeanNumericalDomainError("oob_index", f"Vector OOB: {e.tensor}[{idx}] len={len(vec)}")
                 return float(vec[idx])
-            param = tp.input_map[e.tensor]
-            # Row slice `T[i0, ..., :]` -> vector list[float]
+            param = read_params[e.tensor]
             if e.indices[-1] is None:
                 prefix_idxs = [int(eval_expr(x, env)) for x in e.indices[:-1]]  # type: ignore[arg-type]
                 last_dim = int(param.shape[-1]) if param.shape[-1].isdigit() else dims[param.shape[-1]]
                 base = _flat_index(param.shape, dims, prefix_idxs + [0]) if last_dim > 0 else 0
-                arr = inputs[e.tensor]
+                arr = read_bufs[e.tensor]
                 return [float(arr[base + d]) for d in range(last_dim)]
             idxs = [int(eval_expr(x, env)) for x in e.indices]  # type: ignore[arg-type]
             flat = _flat_index(param.shape, dims, idxs)
-            v = inputs[e.tensor][flat]
+            v = read_bufs[e.tensor][flat]
             return int(v) if param.dtype == "i32" else float(v)
+        if isinstance(e, GatherExpr):
+            param = read_params[e.tensor]
+            idxs = [int(eval_expr(x, env)) for x in e.indices]
+            flat = _flat_index(param.shape, dims, idxs)
+            v = read_bufs[e.tensor][flat]
+            return int(v) if param.dtype == "i32" else float(v)
+        if isinstance(e, RandExpr):
+            sd = int(eval_expr(e.seed, env))
+            st_id = int(eval_expr(e.stream, env))
+            sp = int(eval_expr(e.step, env))
+            if e.op == "rand_u01":
+                return prng_u01(sd, st_id, sp)
+            if e.op == "rand_norm":
+                return _check_finite(prng_norm(sd, st_id, sp), "rand_norm")
+            if e.op == "rand_idx":
+                assert e.bound_dim is not None
+                return prng_idx(sd, st_id, sp, resolve_bound(e.bound_dim, env))
+            raise BeanCompileError(f"Unsupported RandExpr {e.op!r}")
+        if isinstance(e, SafeIdxExpr):
+            raw = int(eval_expr(e.expr, env))
+            b = resolve_bound(e.bound_dim, env)
+            if b <= 0:
+                raise BeanNumericalDomainError("oob_index", f"{e.op} bound {b} <= 0")
+            if e.op == "clamp_idx":
+                return 0 if raw < 0 else (raw if raw < b else b - 1)
+            if e.op == "wrap_idx":
+                return raw % b
+            raise BeanCompileError(f"Unsupported SafeIdxExpr {e.op!r}")
+        if isinstance(e, PopOpExpr):
+            arr = [float(x) for x in read_bufs[e.tensor]]
+            if not arr:
+                raise BeanNumericalDomainError("oob_index", f"{e.op} on empty tensor {e.tensor!r}")
+            for x in arr:
+                _check_finite(x, f"{e.op}({e.tensor})")
+            if e.op == "argmin":
+                best_i, best_v = 0, arr[0]
+                for i_a in range(1, len(arr)):
+                    if arr[i_a] < best_v:
+                        best_v = arr[i_a]; best_i = i_a
+                return best_i
+            if e.op == "argmax":
+                best_i, best_v = 0, arr[0]
+                for i_a in range(1, len(arr)):
+                    if arr[i_a] > best_v:
+                        best_v = arr[i_a]; best_i = i_a
+                return best_i
+            if e.op == "reduce_min":
+                return min(arr)
+            if e.op == "reduce_max":
+                return max(arr)
+            if e.op == "reduce_sum":
+                return _check_finite(sum(arr), f"reduce_sum({e.tensor})")
+            if e.op == "reduce_mean":
+                return _check_finite(sum(arr) / float(len(arr)), f"reduce_mean({e.tensor})")
+            if e.op == "rank_of":
+                assert e.arg is not None
+                idx = int(eval_expr(e.arg, env))
+                if idx < 0 or idx >= len(arr):
+                    raise BeanNumericalDomainError("oob_index", f"rank_of idx={idx} OOB len={len(arr)}")
+                v_i = arr[idx]
+                rank = 0
+                for j_a, v_j in enumerate(arr):
+                    if v_j < v_i or (v_j == v_i and j_a < idx):
+                        rank += 1
+                return rank
+            raise BeanCompileError(f"Unsupported PopOpExpr {e.op!r}")
+        if isinstance(e, OracleCallExpr):
+            vec = eval_expr(e.arg, env)
+            if not isinstance(vec, list):
+                raise BeanCompileError(f"Oracle {e.oracle} expected vector arg")
+            for xv in vec:
+                _check_finite(float(xv), f"oracle({e.oracle}) arg")
+            cnt["oracles"] += 1
+            if budget is not None and cnt["oracles"] > budget.max_oracle_evals:
+                raise BeanNumericalDomainError(
+                    "oracle_budget_exceeded",
+                    f"Oracle eval budget exceeded ({cnt['oracles']} > {budget.max_oracle_evals})",
+                )
+            # Strictly read-only isolated copy passed to external objective
+            ro_vec = tuple(float(x) for x in vec)
+            res = float(oracle_fns[e.oracle](ro_vec))
+            return _check_finite(res, f"oracle({e.oracle}) return")
         if isinstance(e, UnaryOp):
+            if e.op == "!":
+                return not bool(eval_expr(e.arg, env))
             v = float(eval_expr(e.arg, env))
             _check_finite(v, f"unary({e.op}) arg")
+            if e.op == "i32":
+                return int(v)
             if e.op == "-":
                 return -v
             if e.op == "exp":
@@ -459,6 +685,10 @@ def _interpret_core(
                 return v
             raise BeanCompileError(f"Interpreter unsupported unary op {e.op!r}")
         if isinstance(e, BinOp):
+            if e.op == "&&":
+                return bool(eval_expr(e.lhs, env)) and bool(eval_expr(e.rhs, env))
+            if e.op == "||":
+                return bool(eval_expr(e.lhs, env)) or bool(eval_expr(e.rhs, env))
             l = eval_expr(e.lhs, env)
             r = eval_expr(e.rhs, env)
             # Vector arithmetic
@@ -521,12 +751,12 @@ def _interpret_core(
             k_len = dims[ci.k_dim]
             r_lhs = int(eval_expr(ci.lhs_row_expr, env))
             r_rhs = int(eval_expr(ci.rhs_row_expr, env))
-            lhs_p = tp.input_map[ci.lhs_tensor]
-            rhs_p = tp.input_map[ci.rhs_tensor]
+            lhs_p = read_params[ci.lhs_tensor]
+            rhs_p = read_params[ci.rhs_tensor]
             off_a = _flat_index(lhs_p.shape, dims, [r_lhs, 0]) if k_len > 0 else 0
             off_b = _flat_index(rhs_p.shape, dims, [r_rhs, 0]) if k_len > 0 else 0
-            arr_a = inputs[ci.lhs_tensor]
-            arr_b = inputs[ci.rhs_tensor]
+            arr_a = read_bufs[ci.lhs_tensor]
+            arr_b = read_bufs[ci.rhs_tensor]
             acc = 0.0
             for k in range(k_len):
                 acc += float(arr_a[off_a + k]) * float(arr_b[off_b + k])
@@ -562,12 +792,30 @@ def _interpret_core(
 
     def exec_stmt(st: Stmt, env: Dict[str, Any]) -> None:
         if isinstance(st, ParStmt):
-            bound = dims[st.bound]
+            bound = resolve_bound(st.bound, env)
             penv = dict(env)
             for it in range(bound):
+                check_step_budget()
                 penv[st.var] = it
                 for sub in st.body:
                     exec_stmt(sub, penv)
+            return
+        if isinstance(st, ForStmt):
+            bound = resolve_bound(st.bound, env)
+            if bound < 0:
+                raise BeanNumericalDomainError("oob_index", f"Negative for bound {bound}")
+            fenv = dict(env)
+            for it in range(bound):
+                check_step_budget()
+                fenv[st.var] = it
+                for sub in st.body:
+                    exec_stmt(sub, fenv)
+            return
+        if isinstance(st, IfStmt):
+            branch = st.then_body if bool(eval_expr(st.cond, env)) else st.else_body
+            benv = dict(env)
+            for sub in branch:
+                exec_stmt(sub, benv)
             return
         if isinstance(st, LetStmt):
             val = eval_expr(st.rhs, env)
@@ -581,14 +829,21 @@ def _interpret_core(
                     env[tgt] = v
             return
         if isinstance(st, StoreStmt):
-            param = tp.output_map[st.target]
+            param = write_params[st.target]
             idxs = [int(eval_expr(x, env)) for x in st.indices]
             flat = _flat_index(param.shape, dims, idxs)
+            if param.dtype == "i32":
+                ival = int(eval_expr(st.rhs, env))
+                if st.is_atomic:
+                    write_bufs[st.target][flat] = int(write_bufs[st.target][flat]) + ival
+                else:
+                    write_bufs[st.target][flat] = ival
+                return
             val = float(eval_expr(st.rhs, env))
             _check_finite(val, f"store({st.target})", fault="nonfinite_output")
             if st.is_atomic:
                 nv = _check_finite(
-                    outputs[st.target][flat] + val, f"atomic_store({st.target})", fault="nonfinite_output"
+                    float(write_bufs[st.target][flat]) + val, f"atomic_store({st.target})", fault="nonfinite_output"
                 )
             else:
                 nv = val
@@ -596,30 +851,29 @@ def _interpret_core(
                 nv = quantize_f16(nv)
             elif param.dtype == "bf16":
                 nv = quantize_bf16(nv)
-            outputs[st.target][flat] = nv
+            write_bufs[st.target][flat] = nv
             return
         raise BeanCompileError(f"Interpreter unsupported stmt {type(st).__name__}")
 
+    root_env = dict(base_env)
     for st in prog.body:
-        exec_stmt(st, dict(base_env))
+        exec_stmt(st, root_env)
 
-    return outputs
+    return outputs, state_bufs
 
 
 def interpret_bean_safe(
     tp: TypedProgram,
     inputs: Dict[str, Any],
     dims: Dict[str, int],
+    states: Optional[Dict[str, List[Any]]] = None,
+    oracles: Optional[Dict[str, Callable[[Tuple[float, ...]], float]]] = None,
+    budget: Optional[ResourceBudget] = None,
 ) -> EvalOutcome:
-    """Total FP64 interpreter: NEVER raises arithmetic exceptions on numerical domain faults.
-
-    Preserves ordinary mathematical semantics while returning a structured `EvalOutcome`
-    with `ok=False`, explicit `domain_fault`, and a finite `fitness_penalty` whenever
-    division by zero, `log(<=0)`, `sqrt(<0)`, `rsqrt(<=0)`, `exp` overflow, or
-    non-finite values occur.
-    """
+    """Total FP64 interpreter: NEVER raises arithmetic/budget exceptions on numerical or resource faults."""
+    counters = {"steps": 0, "oracles": 0}
     try:
-        outs = _interpret_core(tp, inputs, dims)
+        outs, final_states = _interpret_core(tp, inputs, dims, states=states, oracles=oracles, budget=budget, counters=counters)
     except BeanNumericalDomainError as err:
         return EvalOutcome(
             ok=False,
@@ -628,6 +882,8 @@ def interpret_bean_safe(
             detail=err.detail,
             nonfinite_count=1,
             fitness_penalty=domain_fault_penalty(err.fault),
+            steps_used=counters["steps"],
+            oracle_evals_used=counters["oracles"],
         )
     except ZeroDivisionError as err:
         return EvalOutcome(
@@ -637,6 +893,8 @@ def interpret_bean_safe(
             detail=str(err),
             nonfinite_count=1,
             fitness_penalty=domain_fault_penalty("div_by_zero"),
+            steps_used=counters["steps"],
+            oracle_evals_used=counters["oracles"],
         )
     except ValueError as err:
         return EvalOutcome(
@@ -646,6 +904,8 @@ def interpret_bean_safe(
             detail=str(err),
             nonfinite_count=1,
             fitness_penalty=domain_fault_penalty("log_domain"),
+            steps_used=counters["steps"],
+            oracle_evals_used=counters["oracles"],
         )
     except OverflowError as err:
         return EvalOutcome(
@@ -655,8 +915,20 @@ def interpret_bean_safe(
             detail=str(err),
             nonfinite_count=1,
             fitness_penalty=domain_fault_penalty("exp_overflow"),
+            steps_used=counters["steps"],
+            oracle_evals_used=counters["oracles"],
         )
-    return EvalOutcome(ok=True, outputs=outs, domain_fault=None, detail="", nonfinite_count=0, fitness_penalty=0.0)
+    return EvalOutcome(
+        ok=True,
+        outputs=outs,
+        domain_fault=None,
+        detail="",
+        nonfinite_count=0,
+        fitness_penalty=0.0,
+        steps_used=counters["steps"],
+        oracle_evals_used=counters["oracles"],
+        final_states=final_states,
+    )
 
 
 def interpret_bean(

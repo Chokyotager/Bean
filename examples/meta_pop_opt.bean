@@ -1,0 +1,65 @@
+// Population Recombination & Rank-Guided Replacement expressed purely in generic Bean primitives
+// Demonstrates a completely different algorithm sharing the exact same Bean primitives and signature.
+bean meta_pop_opt(
+    init_pop: f32[P, D],
+    steps: i32,
+    seed: i32
+) state (
+    pop: f32[P, D],
+    fit: f32[P],
+    trial: f32[D],
+    best_x: f32[D],
+    best_f: f32[1]
+) oracle (
+    eval_obj(x: f32[D]) -> f32
+) -> (out_x: f32[D], out_f: f32[1]) {
+  for p in 0..P {
+    for d in 0..D {
+      pop[p, d] := init_pop[p, d]
+    }
+    fit[p] := eval_obj(pop[p, :])
+  }
+  let b0 = argmin(fit)
+  for d in 0..D {
+    best_x[d] := gather(pop, b0, d)
+  }
+  best_f[0] := gather(fit, b0)
+
+  for s in 0..steps {
+    let frac = f32(s) / max(f32(steps), 1.0)
+    let best_i = argmin(fit)
+    let worst_i = argmax(fit)
+    let r1 = rand_idx(seed, 17, s, P)
+    let r2 = rand_idx(seed, 59, s, P)
+    let rk1 = rank_of(fit, r1)
+    let rk2 = rank_of(fit, r2)
+    let mean_f = reduce_mean(fit)
+    let f_scale = 0.65 * (1.0 - 0.5 * frac)
+    let jitter = 0.15 * (1.0 - 0.8 * frac)
+    for d in 0..D {
+      let xb = gather(pop, best_i, d)
+      let x1 = gather(pop, r1, d)
+      let x2 = gather(pop, r2, d)
+      let dir = mask(rk1 <= rk2, x1 - x2, x2 - x1)
+      trial[d] := xb + f_scale * dir + jitter * rand_norm(seed, d + 73, s)
+    }
+    let f_tr = eval_obj(trial)
+    if (f_tr < gather(fit, worst_i)) || (f_tr < mean_f) {
+      for d in 0..D {
+        scatter pop[worst_i, d] := trial[d]
+      }
+      scatter fit[worst_i] := f_tr
+    }
+    if f_tr < best_f[0] {
+      best_f[0] := f_tr
+      for d in 0..D {
+        best_x[d] := trial[d]
+      }
+    }
+  }
+
+  for d in 0..D {
+    out_x[d] := best_x[d]
+  }
+  out_f[0] := best_f[0]
+}
