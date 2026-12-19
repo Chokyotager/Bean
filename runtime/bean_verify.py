@@ -31,6 +31,7 @@ from bean_interp import (
     IntDomain, f32_to_bf16_u16, f32_to_f16_u16, generate_inputs,
     interpret_bean_safe, tensor_size,
 )
+from bean_hw import detect_gpu_hardware, validate_wave_size_compat
 
 
 def _eval_grid_expr(expr: str, dims: Dict[str, int]) -> int:
@@ -87,9 +88,9 @@ def _verify_core(
         if not dims or any(int(v) <= 0 for v in dims.values()):
             raise BeanCompileError(f"Verification case {label!r} must have positive dimensions, got {dims}")
     if not targets:
-        raise BeanCompileError("Hardware verification requires at least one target ('cuda' or 'cpu')")
+        raise BeanCompileError("Hardware verification requires at least one target ('cuda', 'rocm', or 'cpu')")
     for t in targets:
-        if t not in ("cuda", "cpu"):
+        if t not in ("cuda", "rocm", "cpu"):
             raise BeanCompileError(f"Unsupported hardware verification target {t!r}")
 
     # Parse and typecheck candidate first (catches syntax/dimension/index errors cleanly)
@@ -232,12 +233,37 @@ def _verify_core(
             for tgt in targets:
                 tmeta = manifest["targets"][tgt]
                 atomic_outs = set(tmeta.get("atomic_outputs", []))
-                if tgt == "cuda":
+                if tgt in ("cuda", "rocm"):
+                    hw = detect_gpu_hardware(tgt, root=ROOT)
+                    runner_bin = ROOT / "build" / ("bean_run_cuda" if tgt == "cuda" else "bean_run_rocm")
+                    if not hw.available or not runner_bin.exists():
+                        reason_detail = (
+                            f"{tgt.upper()} hardware/runner unavailable: {hw.detail}"
+                            + ("" if runner_bin.exists() else f" (missing {runner_bin})")
+                        )
+                        rep = {"passed": False, "reason": "HARDWARE_UNAVAILABLE", "detail": reason_detail}
+                        case_res[tgt] = rep
+                        results["passed"] = False
+                        if fail_reason is None:
+                            fail_reason = "HARDWARE_UNAVAILABLE"
+                            results["detail"] = reason_detail
+                        continue
+                    ws = int(tmeta.get("wave_size", 32))
+                    ws_err = validate_wave_size_compat(tgt, ws, hw.supported_wave_sizes)
+                    if ws_err is not None:
+                        rep = {"passed": False, "reason": "UNSUPPORTED_WAVE_SIZE", "detail": ws_err}
+                        case_res[tgt] = rep
+                        results["passed"] = False
+                        if fail_reason is None:
+                            fail_reason = "UNSUPPORTED_WAVE_SIZE"
+                            results["detail"] = ws_err
+                        continue
                     gx, gy, gz = [_eval_grid_expr(e, dims) for e in tmeta["grid_expr"]]
                     bx, by, bz = tmeta["block_dims"]
+                    src_flag = "--cu" if tgt == "cuda" else "--hip"
                     rcmd = [
-                        str(ROOT / "build" / "bean_run_cuda"),
-                        "--cu", tmeta["path"],
+                        str(runner_bin),
+                        src_flag, tmeta["path"],
                         "--kernel", tmeta["kernel"],
                         "--grid", f"{gx},{gy},{gz}",
                         "--block", f"{bx},{by},{bz}",
@@ -298,6 +324,12 @@ def _verify_core(
                 results["status"] = "DOMAIN_VIOLATION"
                 results["domain_fault"] = "nonfinite_output"
                 results["fitness_penalty"] = 1e6
+            elif fail_reason == "HARDWARE_UNAVAILABLE":
+                results["status"] = "HARDWARE_UNAVAILABLE"
+                results["fitness_penalty"] = 1e5
+            elif fail_reason == "UNSUPPORTED_WAVE_SIZE":
+                results["status"] = "UNSUPPORTED_WAVE_SIZE"
+                results["fitness_penalty"] = 1e5
             else:
                 results["status"] = "HARDWARE_GATE_FAIL"
                 results["detail"] = fail_reason or "hardware gate failed"
@@ -412,7 +444,17 @@ def benchmark_program(
     iters: int = 11,
     sched: str = "",
 ) -> Dict[str, Any]:
-    """Run L2/LLC-flushed timing on large shapes using the generic runner."""
+    """Run L2/LLC-flushed timing on large shapes using the generic runner (`cuda`, `rocm`, or `cpu`)."""
+    if target not in ("cuda", "rocm", "cpu"):
+        raise BeanCompileError(f"Unsupported benchmark target {target!r} (expected 'cuda', 'rocm', or 'cpu')")
+    if target in ("cuda", "rocm"):
+        hw = detect_gpu_hardware(target, root=ROOT)
+        runner_bin = ROOT / "build" / ("bean_run_cuda" if target == "cuda" else "bean_run_rocm")
+        if not hw.available or not runner_bin.exists():
+            raise BeanCompileError(
+                f"Cannot benchmark on {target.upper()}: {hw.detail}"
+                + ("" if runner_bin.exists() else f" (missing {runner_bin}; build with `make runtime{'_rocm' if target == 'rocm' else ''}`)")
+            )
     with tempfile.TemporaryDirectory(prefix="bean_bench_") as td:
         work = Path(td)
         cmd = [
@@ -428,6 +470,13 @@ def benchmark_program(
         manifest = json.loads((work / f"{prog.name}_manifest.json").read_text(encoding="utf-8"))
         tmeta = manifest["targets"][target]
 
+        if target in ("cuda", "rocm"):
+            hw = detect_gpu_hardware(target, root=ROOT)
+            ws = int(tmeta.get("wave_size", 32))
+            ws_err = validate_wave_size_compat(target, ws, hw.supported_wave_sizes)
+            if ws_err is not None:
+                raise BeanCompileError(ws_err)
+
         in_files: Dict[str, Path] = {}
         for p in prog.inputs:
             if p.shape:
@@ -435,16 +484,22 @@ def benchmark_program(
                 fpath = work / f"in_{p.name}.bin"
                 if p.dtype == "i32":
                     write_bin_i32(fpath, [7] * sz)
+                elif p.dtype == "f16":
+                    write_bin_f16(fpath, [0.05] * sz)
+                elif p.dtype == "bf16":
+                    write_bin_bf16(fpath, [0.05] * sz)
                 else:
                     write_bin_f32(fpath, [0.05] * sz)
                 in_files[p.name] = fpath
 
-        if target == "cuda":
+        if target in ("cuda", "rocm"):
             gx, gy, gz = [_eval_grid_expr(e, dims) for e in tmeta["grid_expr"]]
             bx, by, bz = tmeta["block_dims"]
+            runner_bin = ROOT / "build" / ("bean_run_cuda" if target == "cuda" else "bean_run_rocm")
+            src_flag = "--cu" if target == "cuda" else "--hip"
             rcmd = [
-                str(ROOT / "build" / "bean_run_cuda"),
-                "--cu", tmeta["path"], "--kernel", tmeta["kernel"],
+                str(runner_bin),
+                src_flag, tmeta["path"], "--kernel", tmeta["kernel"],
                 "--grid", f"{gx},{gy},{gz}", "--block", f"{bx},{by},{bz}",
                 "--smem", str(tmeta["smem_bytes"]), "--iters", str(iters),
                 "--atomic", "1" if tmeta["uses_atomic"] else "0",
@@ -460,10 +515,20 @@ def benchmark_program(
                 rcmd.extend(["--in-scalar-f32", "1e-5"])
             elif p.dtype == "i32":
                 rcmd.extend(["--in-i32", str(in_files[p.name])])
+            elif p.dtype == "f16":
+                rcmd.extend(["--in-f16", str(in_files[p.name])])
+            elif p.dtype == "bf16":
+                rcmd.extend(["--in-bf16", str(in_files[p.name])])
             else:
                 rcmd.extend(["--in-f32", str(in_files[p.name])])
         for p in prog.outputs:
-            rcmd.extend(["--out-f32", f"{tensor_size(p.shape, dims)}:-"])
+            cnt = tensor_size(p.shape, dims)
+            if p.dtype == "f16":
+                rcmd.extend(["--out-f16", f"{cnt}:-"])
+            elif p.dtype == "bf16":
+                rcmd.extend(["--out-bf16", f"{cnt}:-"])
+            else:
+                rcmd.extend(["--out-f32", f"{cnt}:-"])
         for d in tp.dims:
             rcmd.extend(["--dim", str(dims[d])])
 

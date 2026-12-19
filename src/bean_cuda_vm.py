@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from bean_ast import BeanCompileError, OracleDecl, Param
 from bean_alg_isa import VM_INSTR_WORDS, decode_algorithmic_bytecode, pack_vm_instrs_u32
+from bean_hw import detect_gpu_hardware
 from bean_interp import ResourceBudget, domain_fault_penalty
 
 # Must match runtime/bean_alg_vm.cu
@@ -82,16 +83,40 @@ class CudaVMBatchOutput:
     slot_outcomes: List[List[CudaVMSlotOutcome]]  # [B][T]
 
 
-_CACHED_LIB: Optional[ctypes.CDLL] = None
+_CACHED_LIBS: Dict[str, ctypes.CDLL] = {}
 
 
-def _get_vm_lib() -> ctypes.CDLL:
-    global _CACHED_LIB
-    if _CACHED_LIB is not None:
-        return _CACHED_LIB
-    so_path = Path(__file__).resolve().parent.parent / "build" / "libbean_alg_vm.so"
+def _resolve_vm_backend(backend: str = "cuda") -> str:
+    if backend in ("cuda", "rocm"):
+        return backend
+    if backend == "auto":
+        root = Path(__file__).resolve().parent.parent
+        cu = detect_gpu_hardware("cuda", root=root)
+        if cu.available and cu.vm_lib_path is not None:
+            return "cuda"
+        ro = detect_gpu_hardware("rocm", root=root)
+        if ro.available and ro.vm_lib_path is not None:
+            return "rocm"
+        raise BeanCompileError(
+            f"No GPU algorithmic VM backend available for backend='auto' "
+            f"(cuda: {cu.detail}, lib={cu.vm_lib_path}; rocm: {ro.detail}, lib={ro.vm_lib_path})"
+        )
+    raise BeanCompileError(f"Unsupported GPU VM backend {backend!r} (expected 'cuda', 'rocm', or 'auto')")
+
+
+def _get_vm_lib(backend: str = "cuda") -> Tuple[str, ctypes.CDLL]:
+    resolved = _resolve_vm_backend(backend)
+    if resolved in _CACHED_LIBS:
+        return resolved, _CACHED_LIBS[resolved]
+    root = Path(__file__).resolve().parent.parent
+    hw = detect_gpu_hardware(resolved, root=root)
+    so_name = "libbean_alg_vm.so" if resolved == "cuda" else "libbean_alg_vm_rocm.so"
+    make_tgt = "runtime" if resolved == "cuda" else "runtime_rocm"
+    so_path = root / "build" / so_name
+    if not hw.available:
+        raise BeanCompileError(f"{resolved.upper()} GPU hardware unavailable: {hw.detail}")
     if not so_path.exists():
-        raise BeanCompileError(f"CUDA VM library not found at {so_path}; run `make runtime` first")
+        raise BeanCompileError(f"{resolved.upper()} VM library not found at {so_path}; run `make {make_tgt}` first")
     lib = ctypes.CDLL(str(so_path))
     lib.bean_vm_run_batch.argtypes = [
         ctypes.c_int32,                       # B
@@ -117,15 +142,15 @@ def _get_vm_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_double),      # out_gpu_ms
     ]
     lib.bean_vm_run_batch.restype = ctypes.c_int
-    _CACHED_LIB = lib
-    return lib
+    _CACHED_LIBS[resolved] = lib
+    return resolved, lib
 
 
 class CudaAlgVM:
-    """Compile-once CUDA-resident batched bytecode interpreter for Bean algorithmic genomes."""
+    """Compile-once GPU-resident batched bytecode interpreter for Bean algorithmic genomes (`cuda` | `rocm` | `auto`)."""
 
-    def __init__(self) -> None:
-        self._lib = _get_vm_lib()
+    def __init__(self, backend: str = "cuda") -> None:
+        self.backend, self._lib = _get_vm_lib(backend)
 
     def run_batch(
         self,
@@ -247,3 +272,11 @@ class CudaAlgVM:
             grid_out.append(row)
 
         return CudaVMBatchOutput(gpu_ms=float(gpu_ms.value), slot_outcomes=grid_out)
+
+
+GpuAlgVM = CudaAlgVM
+
+
+def RocmAlgVM() -> CudaAlgVM:
+    """Convenience constructor for the ROCm/HIP batched algorithmic VM."""
+    return CudaAlgVM(backend="rocm")

@@ -30,6 +30,7 @@ from bean_interp import IntDomain, generate_inputs, interpret_bean_safe
 from bean_sched import KnobSpec, ScheduleSchema, derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
+from bean_hw import GpuHardwareInfo, detect_gpu_hardware, validate_wave_size_compat
 from bean_kir import KernelModule
 
 
@@ -302,9 +303,30 @@ def discover_transform_schema(prog: BeanProgram) -> List[TransformStep]:
 
 @dataclass(frozen=True)
 class HardwareLimits:
-    max_smem_bytes: int = 49152         # 48 KB default (98304 with opt-in)
+    max_smem_bytes: int = 49152         # 48 KB default (64 KB on ROCm LDS, 96 KB opt-in on Ampere+)
     max_threads_per_cta: int = 1024
     max_spill_bytes: int = 0
+    supported_wave_sizes: Optional[Tuple[int, ...]] = None
+
+    @staticmethod
+    def for_target(target: str, hw: Optional[GpuHardwareInfo] = None) -> HardwareLimits:
+        if target == "rocm":
+            info = hw or detect_gpu_hardware("rocm")
+            return HardwareLimits(
+                max_smem_bytes=info.max_smem_bytes,
+                max_threads_per_cta=info.max_threads_per_cta,
+                max_spill_bytes=0,
+                supported_wave_sizes=info.supported_wave_sizes if info.available else (64, 32),
+            )
+        if target == "cuda":
+            info = hw or detect_gpu_hardware("cuda")
+            return HardwareLimits(
+                max_smem_bytes=49152,
+                max_threads_per_cta=info.max_threads_per_cta,
+                max_spill_bytes=0,
+                supported_wave_sizes=(32,),
+            )
+        return HardwareLimits()
 
 
 @dataclass
@@ -337,8 +359,20 @@ def check_schedule_validity(
     km = lower_typed_program(tp, schema.target, sched, q_canon)
 
     if schema.target in ("cuda", "rocm"):
+        ws = km.launch.warp_size
+        ws_err = validate_wave_size_compat(schema.target, ws, limits.supported_wave_sizes)
+        if ws_err is not None:
+            violations.append(ws_err)
         if km.launch.threads_per_cta > limits.max_threads_per_cta:
             violations.append(f"threads_per_cta={km.launch.threads_per_cta} > {limits.max_threads_per_cta}")
+        if schema.target == "rocm" and ws > 0 and (km.launch.threads_per_cta % ws) != 0:
+            violations.append(
+                f"threads_per_cta={km.launch.threads_per_cta} is not a multiple of ROCm wave_size={ws}"
+            )
+        if "p0.block_size" in sched and ws > 0 and (int(sched["p0.block_size"]) % ws) != 0:
+            violations.append(
+                f"block_size={sched['p0.block_size']} is not a multiple of wave_size={ws}"
+            )
         if km.launch.dynamic_smem_bytes > limits.max_smem_bytes:
             violations.append(f"dynamic_smem_bytes={km.launch.dynamic_smem_bytes} > {limits.max_smem_bytes}")
         if "p0.tile_m" in sched and "p0.warps" in sched:
@@ -558,9 +592,9 @@ class CompilationCampaign:
         if not ast_only:
             eval_targets = (self.target,) if targets is None else tuple(targets)
             if not eval_targets:
-                raise BeanCompileError("Hardware evaluation mode requires at least one target ('cuda' or 'cpu')")
+                raise BeanCompileError("Hardware evaluation mode requires at least one target ('cuda', 'rocm', or 'cpu')")
             for t in eval_targets:
-                if t not in ("cuda", "cpu"):
+                if t not in ("cuda", "rocm", "cpu"):
                     raise BeanCompileError(f"Unsupported hardware target {t!r}")
 
         # 3. Require explicit task-defined IntDomain for every i32 tensor input

@@ -3,11 +3,15 @@
 Translates ANY typed `BeanProgram` (both parallel ML kernels AND stateful/algorithmic
 programs) into clean, standalone, human-readable PyTorch Python code (`torch.*`).
   - Zero third-party dependencies in the Bean compiler itself (pure stdlib to emit).
-  - Vectorizes parallel `par`, `tile_fold`, `contract`, `mask`, `scatter_add`, mixed-precision
-    BF16/FP16 casts, 4D RoPE, 3D GroupNorm, FlashAttention, FLCE, RMSNorm, and arbitrary
-    `.gbean` kernels into idiomatic `torch.*` tensor ops (supporting CPU/CUDA/ROCm/MPS + autograd).
+  - Exact reduction semantics when expressions are independent of the reduction variable
+    (scalar constants, broadcasted expressions, and `OnlineSoftmax` / `OnlineLSE` denominators).
+  - Generic contraction recognition: replaces broadcast-multiply-reduce expressions across
+    `Sum`, `SumVec(D)`, and `OnlineSoftmax(D)` with `torch.matmul` or `torch.einsum` whenever
+    mathematically valid, eliminating unnecessary 3D intermediates (`[N, M, D]`, `[BT, V, D]`).
+  - Monoid-exact chunked streaming (`chunk_size`) for contracting `tile_fold`s to bound peak
+    memory while preserving exact `autograd` differentiability.
   - Emits exact reproducible PyTorch/Python code for bounded stateful/algorithmic `.bean`/`.gbean`
-    programs (with bit-exact counter PRNG, safe indexing, population ops, and read-only oracles).
+    programs (bit-exact counter PRNG, safe indexing, population ops, read-only oracles).
 """
 
 from __future__ import annotations
@@ -39,8 +43,44 @@ def _shape_tuple_str(shape: Sequence[str]) -> str:
     return "(" + ", ".join(_dim_expr(d) for d in shape) + ")"
 
 
+def _expr_has_contract(e: Expr) -> bool:
+    if isinstance(e, ContractExpr):
+        return True
+    if isinstance(e, UnaryOp):
+        return _expr_has_contract(e.arg)
+    if isinstance(e, BinOp):
+        return _expr_has_contract(e.lhs) or _expr_has_contract(e.rhs)
+    if isinstance(e, MaskExpr):
+        return _expr_has_contract(e.cond) or _expr_has_contract(e.true_val) or _expr_has_contract(e.false_val)
+    if isinstance(e, TupleExpr):
+        return any(_expr_has_contract(el) for el in e.elems)
+    if isinstance(e, TileFoldExpr):
+        return any(_stmt_has_contract(s) for s in e.body_stmts) or _expr_has_contract(e.result)
+    return False
+
+
+def _stmt_has_contract(st: Stmt) -> bool:
+    if isinstance(st, LetStmt):
+        return _expr_has_contract(st.rhs)
+    if isinstance(st, StoreStmt):
+        return _expr_has_contract(st.rhs)
+    if isinstance(st, ParStmt):
+        return any(_stmt_has_contract(s) for s in st.body)
+    return False
+
+
+def _prog_has_contract_fold(stmts: List[Stmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, ParStmt) and _prog_has_contract_fold(st.body):
+            return True
+        if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+            if any(_stmt_has_contract(s) for s in st.rhs.body_stmts) or _expr_has_contract(st.rhs.result):
+                return True
+    return False
+
+
 # ============================================================================
-# Part 1: Vectorized Parallel ML Kernel -> Idiomatic PyTorch
+# Part 1: Vectorized Parallel ML Kernel -> Idiomatic, Memory-Efficient PyTorch
 # ============================================================================
 
 class _ParallelPyTorchEmitter:
@@ -55,6 +95,10 @@ class _ParallelPyTorchEmitter:
         self.emitted_aranges: Set[str] = set()
         self.arange_decls: List[str] = []
         self.tmp_cnt = 0
+        self.needs_tensor_helpers = False
+        self.has_chunkable_fold = _prog_has_contract_fold(self.prog.body)
+        # Active chunk slice mapping: fold_var -> ("_c0", "_c1") when emitting inside a chunked fold
+        self.chunk_slice: Dict[str, Tuple[str, str]] = {}
 
         # Pre-check which outputs need pre-allocation (static-slice, atomic, or multi-store)
         store_counts: Dict[str, int] = {p.name: 0 for p in self.prog.outputs}
@@ -70,12 +114,10 @@ class _ParallelPyTorchEmitter:
                         need_prealloc.add(st.target)
                     else:
                         out_p = self.tp.output_map[st.target]
-                        # Needs prealloc if any index is a static literal or non-simple expression
                         for ix in st.indices:
                             if not (isinstance(ix, VarRef) and ix.name in par_vars):
                                 need_prealloc.add(st.target)
                                 break
-                        # Or if duplicate axis variable in indices
                         ix_names = [ix.name for ix in st.indices if isinstance(ix, VarRef)]
                         if len(set(ix_names)) != len(out_p.shape):
                             need_prealloc.add(st.target)
@@ -91,20 +133,22 @@ class _ParallelPyTorchEmitter:
         self.tmp_cnt += 1
         return name
 
-    def _ensure_arange(self, var_name: str, bound: str) -> None:
+    def _ensure_arange(self, var_name: str, bound: str) -> str:
+        if var_name in self.chunk_slice:
+            c0, c1 = self.chunk_slice[var_name]
+            return f"torch.arange({c0}, {c1}, device=_dev, dtype=torch.int64)"
         if var_name not in self.emitted_aranges:
             self.emitted_aranges.add(var_name)
             self.arange_decls.append(f"    {var_name} = torch.arange({bound}, device=_dev, dtype=torch.int64)")
+        return var_name
 
     def _align(self, code: str, src_axes: Tuple[str, ...], tgt_axes: Tuple[str, ...]) -> str:
-        """Align a PyTorch tensor expression from `src_axes` to `tgt_axes` via clean permute/unsqueeze."""
+        """Align a PyTorch tensor expression from `src_axes` to `tgt_axes` via permute/unsqueeze."""
         if not src_axes or src_axes == tgt_axes:
             return code
-        # Ensure all src_axes are in tgt_axes
         pos_in_tgt = [tgt_axes.index(a) for a in src_axes]
         cur = code
         cur_axes = list(src_axes)
-        # Permute if relative order differs
         if pos_in_tgt != sorted(pos_in_tgt):
             order = sorted(range(len(cur_axes)), key=lambda i: pos_in_tgt[i])
             perm_s = ", ".join(str(i) for i in order)
@@ -112,7 +156,6 @@ class _ParallelPyTorchEmitter:
             cur_axes = [cur_axes[i] for i in order]
         if tuple(cur_axes) == tgt_axes:
             return cur
-        # Insert singleton dimensions for missing target axes
         missing = [i for i, ax in enumerate(tgt_axes) if ax not in cur_axes]
         if len(missing) == 1:
             dim_arg = -1 if missing[0] == len(tgt_axes) - 1 else missing[0]
@@ -121,11 +164,22 @@ class _ParallelPyTorchEmitter:
         base = f"({cur})" if any(c in cur for c in " +-*/") else cur
         return f"{base}[{', '.join(slices)}]"
 
+    def _permute_to(self, code: str, src_axes: Tuple[str, ...], tgt_axes: Tuple[str, ...]) -> str:
+        """Permute a tensor whose axes are a permutation of `tgt_axes`."""
+        if src_axes == tgt_axes:
+            return code
+        if len(src_axes) == 2 and src_axes[0] == tgt_axes[1] and src_axes[1] == tgt_axes[0]:
+            base = f"({code})" if any(c in code for c in " +-*/") else code
+            return f"{base}.transpose(-1, -2)"
+        order = [src_axes.index(ax) for ax in tgt_axes]
+        return f"({code}).permute({', '.join(str(i) for i in order)})"
+
     def _to_tensor(self, code: str, axes: Tuple[str, ...], kind: str) -> str:
         if axes:
             return code
+        self.needs_tensor_helpers = True
         dt = "torch.int64" if kind == "i32" else ("torch.bool" if kind == "bool" else "torch.float32")
-        return f"torch.tensor({code}, device=_dev, dtype={dt})"
+        return f"_bean_to_tensor({code}, _dev, {dt})"
 
     def _union_axes(self, a: Tuple[str, ...], b: Tuple[str, ...], active: Tuple[str, ...]) -> Tuple[str, ...]:
         present = set(a) | set(b)
@@ -138,7 +192,7 @@ class _ParallelPyTorchEmitter:
     def _emit_index_expr(self, e: IndexExpr, active: Tuple[str, ...]) -> Tuple[str, Tuple[str, ...], str]:
         # Case 1: Indexing a local vector-valued variable (from OnlineSoftmax(D) / SumVec(D))
         if e.tensor in self.var_kind and self.var_kind[e.tensor].startswith("vec:"):
-            base_axes = self.var_axes[e.tensor]  # outer_axes + ("__vec__",)
+            base_axes = self.var_axes[e.tensor]  # outer_axes_subset + ("__vec__",)
             ix0 = e.indices[0]
             if isinstance(ix0, VarRef) and ix0.name in active:
                 new_axes = base_axes[:-1] + (ix0.name,)
@@ -152,11 +206,11 @@ class _ParallelPyTorchEmitter:
         base = f"{e.tensor}.float()" if param.dtype in ("f16", "bf16", "f32") else f"{e.tensor}.to(torch.int64)"
         kind = "i32" if param.dtype == "i32" else "f32"
 
-        # Fast path: all indices are distinct active loop variables or trailing `:` slice
+        # Fast path: all indices are distinct active loop variables, static ints, or trailing `:` slice
         simple_axes: List[str] = []
         slice_parts: List[str] = []
         all_simple = True
-        has_static = False
+        needs_slice = False
         seen_vars: Set[str] = set()
         for ix in e.indices:
             if ix is None:
@@ -164,19 +218,23 @@ class _ParallelPyTorchEmitter:
                 simple_axes.append("__slice__")
             elif isinstance(ix, VarRef) and ix.name in active and ix.name not in seen_vars:
                 seen_vars.add(ix.name)
-                slice_parts.append(":")
+                if ix.name in self.chunk_slice:
+                    c0, c1 = self.chunk_slice[ix.name]
+                    slice_parts.append(f"{c0}:{c1}")
+                    needs_slice = True
+                else:
+                    slice_parts.append(":")
                 simple_axes.append(ix.name)
             elif isinstance(ix, NumLit):
-                has_static = True
+                needs_slice = True
                 slice_parts.append(str(int(ix.value)))
             else:
                 all_simple = False
                 break
 
         if all_simple:
-            if not has_static:
+            if not needs_slice:
                 return (base, tuple(simple_axes), kind)
-            # Collapse leading `:` to `...` when cleaner
             return (f"{base}[{', '.join(slice_parts)}]", tuple(simple_axes), kind)
 
         # General fancy indexing (e.g., repeated loop var `X[t, t]` or dynamic tensor index)
@@ -200,46 +258,102 @@ class _ParallelPyTorchEmitter:
             out_axes = union_ax
         return (f"{base}[{', '.join(aligned_idxs)}]", out_axes, kind)
 
+    def _emit_contract_pair(
+        self,
+        lc: str,
+        la: Tuple[str, ...],
+        rc: str,
+        ra: Tuple[str, ...],
+        red_axis: str,
+        order_hint: Tuple[str, ...],
+        fold_len_expr: str = "1",
+    ) -> Tuple[str, Tuple[str, ...]]:
+        """Generic tensor contraction `sum_{red_axis} (L * R)` -> `torch.matmul` or `torch.einsum`.
+
+        Eliminates broadcast-multiply-reduce intermediates (`[N, M, D]`, `[BT, V, D]`, etc.)
+        wherever mathematically valid, and pulls reduction-invariant factors outside the sum.
+        """
+        l_has = red_axis in la
+        r_has = red_axis in ra
+
+        # Case 1: Both independent of reduction axis -> scale product by fold length
+        if not l_has and not r_has:
+            u = self._union_axes(la, ra, order_hint)
+            la_al = self._align(lc, la, u)
+            ra_al = self._align(rc, ra, u)
+            return (f"(({la_al} * {ra_al}) * float({fold_len_expr}))", u)
+
+        # Case 2: Only RHS depends on reduction axis -> pull LHS outside sum
+        if not l_has and r_has:
+            r_dim = ra.index(red_axis)
+            r_red = f"({rc}).sum(dim={r_dim})"
+            r_rem = tuple(ax for ax in ra if ax != red_axis)
+            u = self._union_axes(la, r_rem, order_hint)
+            la_al = self._align(lc, la, u)
+            ra_al = self._align(r_red, r_rem, u)
+            return (f"({la_al} * {ra_al})", u)
+
+        # Case 3: Only LHS depends on reduction axis -> pull RHS outside sum
+        if l_has and not r_has:
+            l_dim = la.index(red_axis)
+            l_red = f"({lc}).sum(dim={l_dim})"
+            l_rem = tuple(ax for ax in la if ax != red_axis)
+            u = self._union_axes(l_rem, ra, order_hint)
+            la_al = self._align(l_red, l_rem, u)
+            ra_al = self._align(rc, ra, u)
+            return (f"({la_al} * {ra_al})", u)
+
+        # Case 4: True contraction (`red_axis in la` AND `red_axis in ra`)!
+        batch = [ax for ax in order_hint if ax != red_axis and ax in la and ax in ra]
+        for ax in la:
+            if ax != red_axis and ax in ra and ax not in batch:
+                batch.append(ax)
+        l_free = [ax for ax in la if ax != red_axis and ax not in batch]
+        r_free = [ax for ax in ra if ax != red_axis and ax not in batch]
+
+        # Clean `torch.matmul` fast path (0D/1D/2D/batched matmul: zero 3D broadcast intermediate!)
+        if len(l_free) <= 1 and len(r_free) <= 1 and (len(l_free) + len(r_free) >= 1):
+            l_tgt = tuple(batch + l_free + [red_axis])
+            r_tgt = tuple(batch + [red_axis] + r_free)
+            l_ord = self._permute_to(lc, la, l_tgt)
+            r_ord = self._permute_to(rc, ra, r_tgt)
+            out_ax = tuple(batch + l_free + r_free)
+            return (f"torch.matmul({l_ord}, {r_ord})", out_ax)
+
+        # General `torch.einsum` contraction (also zero broadcast intermediate!)
+        out_list: List[str] = []
+        for ax in order_hint:
+            if ax != red_axis and (ax in la or ax in ra) and ax not in out_list:
+                out_list.append(ax)
+        for ax in la + ra:
+            if ax != red_axis and ax not in out_list:
+                out_list.append(ax)
+        letters = "abcdefghijlmnopqrstuvwxyz"
+        ax_ch = {red_axis: "k"}
+        li = 0
+        for ax in out_list:
+            ax_ch[ax] = letters[li]
+            li += 1
+        sub_l = "".join(ax_ch[ax] for ax in la)
+        sub_r = "".join(ax_ch[ax] for ax in ra)
+        sub_o = "".join(ax_ch[ax] for ax in out_list)
+        return (f'torch.einsum("{sub_l},{sub_r}->{sub_o}", {lc}, {rc})', tuple(out_list))
+
     def _emit_contract(self, e: ContractExpr, active: Tuple[str, ...]) -> Tuple[str, Tuple[str, ...], str]:
         assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
         lc, la, _ = self._emit_index_expr(e.lhs, active)
         rc, ra, _ = self._emit_index_expr(e.rhs, active)
         assert la and la[-1] == "__slice__" and ra and ra[-1] == "__slice__"
-        la_pre = la[:-1]
-        ra_pre = ra[:-1]
-
-        # Clean matmul fast paths (FLCE, Linear, FlashAttention QK^T)
-        if len(la_pre) == 1 and len(ra_pre) == 1 and la_pre[0] != ra_pre[0]:
-            return (f"torch.matmul({lc}, {rc}.transpose(-1, -2))", (la_pre[0], ra_pre[0]), "f32")
-        if len(la_pre) >= 2 and len(ra_pre) >= 2 and la_pre[:-1] == ra_pre[:-1] and la_pre[-1] != ra_pre[-1]:
-            return (
-                f"torch.matmul({lc}, {rc}.transpose(-1, -2))",
-                la_pre[:-1] + (la_pre[-1], ra_pre[-1]),
-                "f32",
-            )
-
-        # General einsum fallback for arbitrary contraction index patterns
-        ax_list: List[str] = []
-        for ax in active:
-            if ax in la_pre or ax in ra_pre:
-                ax_list.append(ax)
-        for ax in la_pre + ra_pre:
-            if ax not in ax_list:
-                ax_list.append(ax)
-        letters = "abcdefghijlmnopqrstuvwxyz"
-        ax_ch = {ax: letters[i] for i, ax in enumerate(ax_list)}
-        sub_l = "".join(ax_ch[ax] for ax in la_pre) + "k"
-        sub_r = "".join(ax_ch[ax] for ax in ra_pre) + "k"
-        sub_o = "".join(ax_ch[ax] for ax in ax_list)
-        return (f'torch.einsum("{sub_l},{sub_r}->{sub_o}", {lc}, {rc})', tuple(ax_list), "f32")
+        code, out_ax = self._emit_contract_pair(lc, la, rc, ra, "__slice__", active)
+        return (code, out_ax, "f32")
 
     def _emit_expr(self, e: Expr, active: Tuple[str, ...]) -> Tuple[str, Tuple[str, ...], str]:
         if isinstance(e, NumLit):
             return (repr(float(e.value)), (), "f32")
         if isinstance(e, VarRef):
             if e.name in self.var_dim:
-                self._ensure_arange(e.name, self.var_dim[e.name])
-                return (e.name, (e.name,), "i32")
+                arr = self._ensure_arange(e.name, self.var_dim[e.name])
+                return (arr, (e.name,), "i32")
             if e.name in self.var_axes:
                 return (e.name, self.var_axes[e.name], self.var_kind[e.name])
             if e.name in self.tp.dims:
@@ -285,7 +399,6 @@ class _ParallelPyTorchEmitter:
             if e.op == "scale":
                 sc, sa, _ = self._emit_expr(e.lhs, active)
                 vc, va, _ = self._emit_expr(e.rhs, active)
-                # va ends with "__slice__"
                 outer_a = self._union_axes(sa, va[:-1], active)
                 sa_al = self._align(sc, sa, outer_a)
                 va_al = self._align(vc, va, outer_a + ("__slice__",))
@@ -318,108 +431,313 @@ class _ParallelPyTorchEmitter:
             return (f"torch.where({ca_al}, {ta_al}, {fa_al})", out_ax, "f32")
         raise BeanCompileError(f"PyTorch emitter unsupported expression {type(e).__name__}")
 
-    def _emit_tile_fold(self, targets: List[str], f: TileFoldExpr, outer_axes: Tuple[str, ...]) -> None:
+    def _unpack_product_for_contraction(
+        self, expr: Expr, deferred_prods: Dict[str, Tuple[Expr, Expr]]
+    ) -> Optional[Tuple[Expr, Expr]]:
+        """Detect a product (`L * R` or `scale(L, R)`) directly or through a single-use Let alias."""
+        if isinstance(expr, BinOp) and expr.op in ("*", "scale"):
+            return (expr.lhs, expr.rhs)
+        if isinstance(expr, VarRef) and expr.name in deferred_prods:
+            return deferred_prods[expr.name]
+        return None
+
+    def _emit_fold_body_and_reduce(
+        self,
+        f: TileFoldExpr,
+        targets: List[str],
+        outer_axes: Tuple[str, ...],
+        fold_len_expr: str,
+        indent: str,
+    ) -> Tuple[List[str], Dict[str, Tuple[str, ...]], Dict[str, str]]:
+        """Emit fold body + monoid reduction into `targets` with exact invariant & contraction handling."""
         minfo = self.tp.monoids[f.node_id]
         fold_axes = outer_axes + (f.var,)
-        self.var_dim[f.var] = f.bound
-        self.lines.append(f"    # tile_fold {f.var} in 0..{f.bound} using {f.monoid}")
-        for bst in f.body_stmts:
+        out_lines: List[str] = []
+        res_axes: Dict[str, Tuple[str, ...]] = {}
+        res_kind: Dict[str, str] = {}
+
+        # Detect single-use product `let tmp = L * R` or `let tmp = scale(L, R)` returned directly as fold result
+        # so we don't materialize the broadcasted product tensor before contracting!
+        result_refs: Set[str] = set()
+        if minfo.components in (("Sum",), ("SumVec",)) and isinstance(f.result, VarRef):
+            result_refs.add(f.result.name)
+        elif minfo.components == ("OnlineLSE", "Sum") and isinstance(f.result, TupleExpr) and isinstance(f.result.elems[1], VarRef):
+            result_refs.add(f.result.elems[1].name)
+
+        def _count_var_uses(e: Expr, nm: str) -> int:
+            if isinstance(e, VarRef):
+                return 1 if e.name == nm else 0
+            if isinstance(e, UnaryOp):
+                return _count_var_uses(e.arg, nm)
+            if isinstance(e, BinOp):
+                return _count_var_uses(e.lhs, nm) + _count_var_uses(e.rhs, nm)
+            if isinstance(e, MaskExpr):
+                return _count_var_uses(e.cond, nm) + _count_var_uses(e.true_val, nm) + _count_var_uses(e.false_val, nm)
+            if isinstance(e, TupleExpr):
+                return sum(_count_var_uses(x, nm) for x in e.elems)
+            return 0
+
+        deferred_prods: Dict[str, Tuple[Expr, Expr]] = {}
+        for i_st, bst in enumerate(f.body_stmts):
             assert isinstance(bst, LetStmt)
-            ec, ea, ek = self._emit_expr(bst.rhs, fold_axes)
             vn = bst.targets[0]
-            self.lines.append(f"    {vn} = {ec}")
+            if (
+                vn in result_refs
+                and isinstance(bst.rhs, BinOp)
+                and bst.rhs.op in ("*", "scale")
+                and all(_count_var_uses(later.rhs, vn) == 0 for later in f.body_stmts[i_st + 1:] if isinstance(later, LetStmt))
+                and _count_var_uses(f.result, vn) == 1
+            ):
+                deferred_prods[vn] = (bst.rhs.lhs, bst.rhs.rhs)
+                continue
+            ec, ea, ek = self._emit_expr(bst.rhs, fold_axes)
+            out_lines.append(f"{indent}{vn} = {ec}")
             self.var_axes[vn] = ea
             self.var_kind[vn] = ek
 
-        def reduce_sum(expr: Expr, tgt: str) -> None:
-            rc, ra, rk = self._emit_expr(expr, fold_axes)
+        def emit_sum_reduce(expr: Expr, tgt: str) -> None:
+            prod = self._unpack_product_for_contraction(expr, deferred_prods)
+            if prod is not None:
+                lc, la, _ = self._emit_expr(prod[0], fold_axes)
+                rc, ra, _ = self._emit_expr(prod[1], fold_axes)
+                if f.var in la or f.var in ra:
+                    cc, ca = self._emit_contract_pair(lc, la, rc, ra, f.var, outer_axes, fold_len_expr)
+                    out_lines.append(f"{indent}{tgt} = {cc}")
+                    res_axes[tgt] = ca
+                    res_kind[tgt] = "f32"
+                    return
+            rc, ra, _ = self._emit_expr(expr, fold_axes)
             if f.var in ra:
-                al = self._align(rc, ra, fold_axes)
-                self.lines.append(f"    {tgt} = ({al}).sum(dim=-1)")
-                self.var_axes[tgt] = outer_axes
+                d_ax = ra.index(f.var)
+                rem = tuple(ax for ax in ra if ax != f.var)
+                out_lines.append(f"{indent}{tgt} = ({rc}).sum(dim={d_ax})")
+                res_axes[tgt] = rem
             else:
-                al = self._align(rc, ra, outer_axes)
-                self.lines.append(f"    {tgt} = ({al}) * float({f.bound})")
-                self.var_axes[tgt] = outer_axes if ra else ()
-            self.var_kind[tgt] = "f32"
+                out_lines.append(f"{indent}{tgt} = ({rc}) * float({fold_len_expr})")
+                res_axes[tgt] = ra
+            res_kind[tgt] = "f32"
 
-        def reduce_max(expr: Expr, tgt: str) -> None:
-            rc, ra, rk = self._emit_expr(expr, fold_axes)
+        def emit_max_reduce(expr: Expr, tgt: str) -> None:
+            rc, ra, _ = self._emit_expr(expr, fold_axes)
             if f.var in ra:
-                al = self._align(rc, ra, fold_axes)
-                self.lines.append(f"    {tgt} = ({al}).amax(dim=-1)")
-                self.var_axes[tgt] = outer_axes
+                d_ax = ra.index(f.var)
+                rem = tuple(ax for ax in ra if ax != f.var)
+                out_lines.append(f"{indent}{tgt} = ({rc}).amax(dim={d_ax})")
+                res_axes[tgt] = rem
             else:
-                al = self._align(rc, ra, outer_axes)
-                self.lines.append(f"    {tgt} = {al}")
-                self.var_axes[tgt] = outer_axes if ra else ()
-            self.var_kind[tgt] = "f32"
+                out_lines.append(f"{indent}{tgt} = {rc}")
+                res_axes[tgt] = ra
+            res_kind[tgt] = "f32"
 
-        def reduce_lse(expr: Expr, tm: str, tl: str) -> None:
-            rc, ra, rk = self._emit_expr(expr, fold_axes)
+        def emit_lse_reduce(expr: Expr, tm: str, tl: str) -> None:
+            rc, ra, _ = self._emit_expr(expr, fold_axes)
             if f.var in ra:
-                al = self._align(rc, ra, fold_axes)
+                d_ax = ra.index(f.var)
+                rem = tuple(ax for ax in ra if ax != f.var)
                 tmp = self._fresh("_lse_x")
-                self.lines.append(f"    {tmp} = {al}")
-                self.lines.append(f"    {tm} = {tmp}.amax(dim=-1)")
-                self.lines.append(f"    {tl} = torch.exp({tmp} - {tm}.unsqueeze(-1)).sum(dim=-1)")
-                self.var_axes[tm] = outer_axes
-                self.var_axes[tl] = outer_axes
+                out_lines.append(f"{indent}{tmp} = {rc}")
+                out_lines.append(f"{indent}{tm} = {tmp}.amax(dim={d_ax})")
+                out_lines.append(f"{indent}{tl} = torch.exp({tmp} - {tm}.unsqueeze({d_ax})).sum(dim={d_ax})")
+                res_axes[tm] = rem
+                res_axes[tl] = rem
             else:
-                al = self._align(rc, ra, outer_axes)
-                self.lines.append(f"    {tm} = {al}")
-                self.lines.append(f"    {tl} = torch.full_like({tm}, float({f.bound}))" if ra else f"    {tl} = float({f.bound})")
-                self.var_axes[tm] = outer_axes if ra else ()
-                self.var_axes[tl] = outer_axes if ra else ()
-            self.var_kind[tm] = "f32"
-            self.var_kind[tl] = "f32"
+                # Score independent of reduction variable: m = score, l = sum(exp(0)) = fold_len!
+                out_lines.append(f"{indent}{tm} = {rc}")
+                out_lines.append(f"{indent}{tl} = float({fold_len_expr})")
+                res_axes[tm] = ra
+                res_axes[tl] = ()
+            res_kind[tm] = "f32"
+            res_kind[tl] = "f32"
 
         if minfo.components == ("Sum",):
-            reduce_sum(f.result, targets[0])
+            emit_sum_reduce(f.result, targets[0])
         elif minfo.components == ("Max",):
-            reduce_max(f.result, targets[0])
+            emit_max_reduce(f.result, targets[0])
         elif minfo.components == ("OnlineLSE",):
-            reduce_lse(f.result, targets[0], targets[1])
+            emit_lse_reduce(f.result, targets[0], targets[1])
         elif minfo.components == ("OnlineLSE", "Sum"):
             assert isinstance(f.result, TupleExpr) and len(f.result.elems) == 2
-            reduce_lse(f.result.elems[0], targets[0], targets[1])
-            reduce_sum(f.result.elems[1], targets[2])
+            emit_lse_reduce(f.result.elems[0], targets[0], targets[1])
+            emit_sum_reduce(f.result.elems[1], targets[2])
         elif minfo.components == ("OnlineSoftmax",):
             assert isinstance(f.result, TupleExpr) and len(f.result.elems) == 2
             sc, sa, _ = self._emit_expr(f.result.elems[0], fold_axes)
             vc, va, _ = self._emit_expr(f.result.elems[1], fold_axes)
             tm, tl, to = targets[0], targets[1], targets[2]
-            s_tmp = self._fresh("_sm_s")
-            w_tmp = self._fresh("_sm_w")
-            s_al = self._align(sc, sa, fold_axes) if f.var in sa else self._align(sc, sa, outer_axes) + ".unsqueeze(-1)"
-            v_al = self._align(vc, va, fold_axes + ("__slice__",))
-            self.lines.append(f"    {s_tmp} = {s_al}")
-            self.lines.append(f"    {tm} = {s_tmp}.amax(dim=-1)")
-            self.lines.append(f"    {w_tmp} = torch.exp({s_tmp} - {tm}.unsqueeze(-1))")
-            self.lines.append(f"    {tl} = {w_tmp}.sum(dim=-1)")
-            self.lines.append(f"    {to} = ({w_tmp}.unsqueeze(-1) * {v_al}).sum(dim=-2)")
-            self.var_axes[tm] = outer_axes
-            self.var_axes[tl] = outer_axes
-            self.var_axes[to] = outer_axes + ("__vec__",)
-            self.var_kind[tm] = "f32"
-            self.var_kind[tl] = "f32"
-            self.var_kind[to] = f"vec:{minfo.vec_dim}"
+            if f.var not in sa:
+                # Score is independent of reduction variable (scalar constant OR outer-only broadcast):
+                # every element in 0..fold_len has weight exp(s - s) = 1.0 -> denominator l = fold_len!
+                out_lines.append(f"{indent}{tm} = {sc}")
+                out_lines.append(f"{indent}{tl} = float({fold_len_expr})")
+                if f.var in va:
+                    v_dim = va.index(f.var)
+                    v_rem = tuple(ax for ax in va if ax != f.var)
+                    out_lines.append(f"{indent}{to} = ({vc}).sum(dim={v_dim})")
+                else:
+                    v_rem = va
+                    out_lines.append(f"{indent}{to} = ({vc}) * float({fold_len_expr})")
+                res_axes[tm] = sa
+                res_axes[tl] = ()
+                res_axes[to] = tuple("__vec__" if ax == "__slice__" else ax for ax in v_rem)
+            else:
+                s_dim = sa.index(f.var)
+                s_rem = tuple(ax for ax in sa if ax != f.var)
+                s_tmp = self._fresh("_sm_s")
+                w_tmp = self._fresh("_sm_w")
+                out_lines.append(f"{indent}{s_tmp} = {sc}")
+                out_lines.append(f"{indent}{tm} = {s_tmp}.amax(dim={s_dim})")
+                out_lines.append(f"{indent}{w_tmp} = torch.exp({s_tmp} - {tm}.unsqueeze({s_dim}))")
+                out_lines.append(f"{indent}{tl} = {w_tmp}.sum(dim={s_dim})")
+                # Contract w_tmp * vec directly via torch.matmul / torch.einsum (NO [N, M, D] tensor!)
+                oc, oa = self._emit_contract_pair(w_tmp, sa, vc, va, f.var, outer_axes + ("__slice__",), fold_len_expr)
+                out_lines.append(f"{indent}{to} = {oc}")
+                res_axes[tm] = s_rem
+                res_axes[tl] = s_rem
+                res_axes[to] = tuple("__vec__" if ax == "__slice__" else ax for ax in oa)
+            res_kind[tm] = "f32"
+            res_kind[tl] = "f32"
+            res_kind[to] = f"vec:{minfo.vec_dim}"
         elif minfo.components == ("SumVec",):
-            vc, va, _ = self._emit_expr(f.result, fold_axes)
-            v_al = self._align(vc, va, fold_axes + ("__slice__",))
             tgt = targets[0]
-            self.lines.append(f"    {tgt} = ({v_al}).sum(dim=-2)")
-            self.var_axes[tgt] = outer_axes + ("__vec__",)
-            self.var_kind[tgt] = f"vec:{minfo.vec_dim}"
+            prod = self._unpack_product_for_contraction(f.result, deferred_prods)
+            if prod is not None:
+                lc, la, _ = self._emit_expr(prod[0], fold_axes)
+                rc, ra, _ = self._emit_expr(prod[1], fold_axes)
+                oc, oa = self._emit_contract_pair(lc, la, rc, ra, f.var, outer_axes + ("__slice__",), fold_len_expr)
+                out_lines.append(f"{indent}{tgt} = {oc}")
+                res_axes[tgt] = tuple("__vec__" if ax == "__slice__" else ax for ax in oa)
+            else:
+                vc, va, _ = self._emit_expr(f.result, fold_axes)
+                if f.var in va:
+                    v_dim = va.index(f.var)
+                    v_rem = tuple(ax for ax in va if ax != f.var)
+                    out_lines.append(f"{indent}{tgt} = ({vc}).sum(dim={v_dim})")
+                else:
+                    v_rem = va
+                    out_lines.append(f"{indent}{tgt} = ({vc}) * float({fold_len_expr})")
+                res_axes[tgt] = tuple("__vec__" if ax == "__slice__" else ax for ax in v_rem)
+            res_kind[tgt] = f"vec:{minfo.vec_dim}"
         else:
             raise BeanCompileError(f"PyTorch emitter unsupported monoid {minfo.name}")
+
+        return out_lines, res_axes, res_kind
+
+    def _emit_tile_fold(self, targets: List[str], f: TileFoldExpr, outer_axes: Tuple[str, ...]) -> None:
+        minfo = self.tp.monoids[f.node_id]
+        self.var_dim[f.var] = f.bound
+        has_contract = any(_stmt_has_contract(s) for s in f.body_stmts) or _expr_has_contract(f.result)
+        self.lines.append(f"    # tile_fold {f.var} in 0..{f.bound} using {f.monoid}")
+
+        if not has_contract:
+            flines, r_ax, r_kd = self._emit_fold_body_and_reduce(f, targets, outer_axes, f.bound, "    ")
+            self.lines.extend(flines)
+            self.var_axes.update(r_ax)
+            self.var_kind.update(r_kd)
+            return
+
+        # Contracting tile_fold: emit fast unchunked path + monoid-exact chunked streaming path!
+        # Auto-chunks when outer_elems * fold_bound > 2M floats (~8 MB) OR when caller passes `chunk_size`.
+        outer_prod = " * ".join(self.var_dim[ax] for ax in outer_axes) if outer_axes else "1"
+        cs_var = self._fresh("_cs")
+        self.lines.append(
+            f"    {cs_var} = chunk_size if chunk_size is not None else "
+            f"(max(1, min({f.bound}, 2097152 // max(1, {outer_prod}))) if ({outer_prod}) * {f.bound} > 2097152 and {f.bound} > 256 else None)"
+        )
+
+        # Save emitter state so both branches start cleanly
+        saved_axes = dict(self.var_axes)
+        saved_kind = dict(self.var_kind)
+
+        # Branch 1: Unchunked fast path (single fused matmul/einsum)
+        self.lines.append(f"    if {cs_var} is None or {cs_var} >= {f.bound}:")
+        u_lines, u_ax, u_kd = self._emit_fold_body_and_reduce(f, targets, outer_axes, f.bound, "        ")
+        self.lines.extend(u_lines)
+
+        # Branch 2: Chunked streaming path (exact associative monoid combine, autograd-safe)
+        self.var_axes = dict(saved_axes)
+        self.var_kind = dict(saved_kind)
+        c0_v = self._fresh("_c0")
+        c1_v = self._fresh("_c1")
+        clen_v = self._fresh("_clen")
+        c_targets = [f"_ch_{t}" for t in targets]
+        self.lines.append("    else:")
+        self.lines.append(f"        for {c0_v} in range(0, {f.bound}, {cs_var}):")
+        self.lines.append(f"            {c1_v} = min({c0_v} + {cs_var}, {f.bound})")
+        self.lines.append(f"            {clen_v} = {c1_v} - {c0_v}")
+        self.chunk_slice[f.var] = (c0_v, c1_v)
+        c_lines, c_ax, c_kd = self._emit_fold_body_and_reduce(f, c_targets, outer_axes, clen_v, "            ")
+        del self.chunk_slice[f.var]
+        self.lines.extend(c_lines)
+
+        # Exact monoid combine (out-of-place for full PyTorch autograd compatibility!)
+        self.lines.append(f"            if {c0_v} == 0:")
+        for t, ct in zip(targets, c_targets):
+            self.lines.append(f"                {t} = {ct}")
+        self.lines.append("            else:")
+        if minfo.components == ("Sum",) or minfo.components == ("SumVec",):
+            self.lines.append(f"                {targets[0]} = {targets[0]} + {c_targets[0]}")
+        elif minfo.components == ("Max",):
+            self.needs_tensor_helpers = True
+            self.lines.append(
+                f"                {targets[0]} = torch.maximum(_bean_to_tensor({targets[0]}, _dev, torch.float32), "
+                f"_bean_to_tensor({c_targets[0]}, _dev, torch.float32))"
+            )
+        elif minfo.components == ("OnlineLSE",):
+            tm, tl = targets[0], targets[1]
+            cm, cl = c_targets[0], c_targets[1]
+            mn = self._fresh("_mn")
+            self.needs_tensor_helpers = True
+            self.lines.append(f"                {mn} = torch.maximum(_bean_to_tensor({tm}, _dev, torch.float32), _bean_to_tensor({cm}, _dev, torch.float32))")
+            self.lines.append(f"                {tl} = {tl} * torch.exp({tm} - {mn}) + {cl} * torch.exp({cm} - {mn})")
+            self.lines.append(f"                {tm} = {mn}")
+        elif minfo.components == ("OnlineLSE", "Sum"):
+            tm, tl, ts = targets[0], targets[1], targets[2]
+            cm, cl, cs = c_targets[0], c_targets[1], c_targets[2]
+            mn = self._fresh("_mn")
+            self.needs_tensor_helpers = True
+            self.lines.append(f"                {mn} = torch.maximum(_bean_to_tensor({tm}, _dev, torch.float32), _bean_to_tensor({cm}, _dev, torch.float32))")
+            self.lines.append(f"                {tl} = {tl} * torch.exp({tm} - {mn}) + {cl} * torch.exp({cm} - {mn})")
+            self.lines.append(f"                {tm} = {mn}")
+            self.lines.append(f"                {ts} = {ts} + {cs}")
+        elif minfo.components == ("OnlineSoftmax",):
+            tm, tl, to = targets[0], targets[1], targets[2]
+            cm, cl, co = c_targets[0], c_targets[1], c_targets[2]
+            mn = self._fresh("_mn")
+            a1 = self._fresh("_a1")
+            a2 = self._fresh("_a2")
+            self.needs_tensor_helpers = True
+            m_ax = u_ax[tm]
+            o_ax = u_ax[to]
+            o_outer = o_ax[:-1]
+            comb_outer = self._union_axes(m_ax, o_outer, outer_axes)
+            self.lines.append(f"                {mn} = torch.maximum(_bean_to_tensor({tm}, _dev, torch.float32), _bean_to_tensor({cm}, _dev, torch.float32))")
+            self.lines.append(f"                {a1} = torch.exp({tm} - {mn})")
+            self.lines.append(f"                {a2} = torch.exp({cm} - {mn})")
+            self.lines.append(f"                {tl} = {tl} * {a1} + {cl} * {a2}")
+            a1_al = self._align(a1, m_ax, comb_outer)
+            a2_al = self._align(a2, m_ax, comb_outer)
+            a1_u = f"({a1_al}).unsqueeze(-1)" if comb_outer else a1_al
+            a2_u = f"({a2_al}).unsqueeze(-1)" if comb_outer else a2_al
+            to_al = self._align(to, o_ax, comb_outer + ("__vec__",))
+            co_al = self._align(co, o_ax, comb_outer + ("__vec__",))
+            self.lines.append(f"                {to} = {to_al} * {a1_u} + {co_al} * {a2_u}")
+            self.lines.append(f"                {tm} = {mn}")
+            if comb_outer != o_outer:
+                # Ensure unchunked branch matches exact same axis tuple as chunked branch
+                u_al = self._align(to, o_ax, comb_outer + ("__vec__",))
+                self.lines.insert(len(self.lines) - len(c_lines) - 16, f"        {to} = {u_al}")
+                u_ax[to] = comb_outer + ("__vec__",)
+
+        self.var_axes = dict(saved_axes)
+        self.var_kind = dict(saved_kind)
+        self.var_axes.update(u_ax)
+        self.var_kind.update(u_kd)
 
     def _emit_store(self, st: StoreStmt, active: Tuple[str, ...]) -> None:
         out_p = self.tp.output_map[st.target]
         dt = _TORCH_DTYPE[out_p.dtype]
         rc, ra, rk = self._emit_expr(st.rhs, active)
 
-        # Build index axes and static slices
         slice_parts: List[str] = []
         idx_axes: List[str] = []
         has_static = False
@@ -436,21 +754,14 @@ class _ParallelPyTorchEmitter:
         idx_axes_t = tuple(idx_axes)
 
         if st.is_atomic:
-            # Reduce rhs over all active par axes NOT indexed by this output!
-            # First align rhs to full `active` (scaling by missing active dims if rhs doesn't depend on them)
-            full_rc = self._align(rc, ra, active) if ra else self._to_tensor(rc, (), rk)
-            reduce_dims = [i for i, ax in enumerate(active) if ax not in idx_axes_t]
             missing_in_rhs = [ax for ax in active if ax not in ra]
             if not ra:
+                self.needs_tensor_helpers = True
                 scale = " * ".join(f"float({self.var_dim[ax]})" for ax in active if ax not in idx_axes_t)
-                val_expr = f"({full_rc} * {scale})" if scale else full_rc
-                if idx_axes_t:
-                    tgt_shape = _shape_tuple_str([self.var_dim[ax] for ax in idx_axes_t])
-                    val_expr = f"torch.full({tgt_shape}, {val_expr}, device=_dev, dtype={dt})"
-                else:
-                    val_expr = f"({val_expr}).to({dt})"
+                scaled = f"({rc} * {scale})" if scale else rc
+                tgt_shape = _shape_tuple_str([self.var_dim[ax] for ax in idx_axes_t]) if idx_axes_t else "()"
+                val_expr = f"_bean_fill({scaled}, {tgt_shape}, _dev, {dt})"
             else:
-                # If rhs is missing a reduced axis, multiply by its bound; sum over axes in rhs that are reduced
                 mult_bounds = [self.var_dim[ax] for ax in missing_in_rhs if ax not in idx_axes_t]
                 sum_dims = [i for i, ax in enumerate(ra) if ax not in idx_axes_t]
                 rem_axes = tuple(ax for ax in ra if ax in idx_axes_t)
@@ -460,10 +771,15 @@ class _ParallelPyTorchEmitter:
                     cur = f"({cur}).sum(dim={dim_arg})"
                 if mult_bounds:
                     cur = f"({cur}) * " + " * ".join(f"float({b})" for b in mult_bounds)
-                cur = self._align(cur, rem_axes, idx_axes_t)
-                if len(rem_axes) < len(idx_axes_t):
-                    cur = f"({cur}).expand({_shape_tuple_str([self.var_dim[ax] for ax in idx_axes_t])})"
-                val_expr = f"({cur}).to({dt})"
+                if not rem_axes:
+                    self.needs_tensor_helpers = True
+                    tgt_shape = _shape_tuple_str([self.var_dim[ax] for ax in idx_axes_t]) if idx_axes_t else "()"
+                    val_expr = f"_bean_fill({cur}, {tgt_shape}, _dev, {dt})"
+                else:
+                    cur = self._align(cur, rem_axes, idx_axes_t)
+                    if len(rem_axes) < len(idx_axes_t):
+                        cur = f"({cur}).expand({_shape_tuple_str([self.var_dim[ax] for ax in idx_axes_t])})"
+                    val_expr = f"({cur}).to({dt})"
             if has_static:
                 self.lines.append(f"    {st.target}[{', '.join(slice_parts)}] = {st.target}[{', '.join(slice_parts)}] + {val_expr}")
             else:
@@ -472,17 +788,14 @@ class _ParallelPyTorchEmitter:
 
         # Non-atomic store
         if not ra:
-            # Scalar rhs broadcast to target slice shape
-            slice_shape = [self.var_dim[ax] for ax in idx_axes_t]
-            val_expr = (
-                f"torch.full({_shape_tuple_str(slice_shape)}, float({rc}), device=_dev, dtype={dt})"
-                if slice_shape else f"torch.tensor({rc}, device=_dev, dtype={dt})"
-            )
+            self.needs_tensor_helpers = True
+            slice_shape = _shape_tuple_str([self.var_dim[ax] for ax in idx_axes_t]) if idx_axes_t else "()"
+            val_expr = f"_bean_fill({rc}, {slice_shape}, _dev, {dt})"
         else:
             aligned = self._align(rc, ra, idx_axes_t)
             if len(ra) < len(idx_axes_t):
-                slice_shape = [self.var_dim[ax] for ax in idx_axes_t]
-                val_expr = f"({aligned}).expand({_shape_tuple_str(slice_shape)}).to({dt}).clone()"
+                slice_shape = _shape_tuple_str([self.var_dim[ax] for ax in idx_axes_t])
+                val_expr = f"({aligned}).expand({slice_shape}).to({dt}).clone()"
             else:
                 val_expr = f"({aligned}).to({dt})"
 
@@ -514,7 +827,6 @@ class _ParallelPyTorchEmitter:
                 raise BeanCompileError(f"PyTorch parallel emitter unsupported stmt {type(st).__name__}")
 
     def emit(self) -> str:
-        # Build parameter list
         sig_args = []
         for p in self.prog.inputs:
             if p.shape:
@@ -522,8 +834,9 @@ class _ParallelPyTorchEmitter:
             else:
                 ann = "int" if p.dtype == "i32" else "float"
                 sig_args.append(f"{p.name}: {ann}")
+        if self.has_chunkable_fold:
+            sig_args.append("*, chunk_size: int | None = None")
 
-        # Dimension extraction lines
         dim_lines: List[str] = []
         bound_dims: Set[str] = set()
         first_tensor: Optional[str] = None
@@ -543,7 +856,6 @@ class _ParallelPyTorchEmitter:
             for _, d in unseen:
                 bound_dims.add(d)
 
-        # Pre-allocate outputs that require slice/atomic/multi-store accumulation
         prealloc_lines: List[str] = []
         for p in self.prog.outputs:
             if p.name in self.prealloc_outs:
@@ -551,10 +863,8 @@ class _ParallelPyTorchEmitter:
                     f"    {p.name} = torch.zeros({_shape_tuple_str(p.shape)}, dtype={_TORCH_DTYPE[p.dtype]}, device=_dev)"
                 )
 
-        # Emit body
         self._emit_stmts(self.prog.body, ())
 
-        # Assemble clean standalone Python module
         ins_doc = ", ".join(f"{p.name}: {p.dtype}{'[' + ', '.join(p.shape) + ']' if p.shape else ''}" for p in self.prog.inputs)
         outs_doc = ", ".join(f"{p.name}: {p.dtype}[{', '.join(p.shape)}]" for p in self.prog.outputs)
         out_names = [p.name for p in self.prog.outputs]
@@ -565,10 +875,22 @@ class _ParallelPyTorchEmitter:
             f"# Program: {self.prog.name}",
             "import torch",
             "",
+        ]
+        if self.needs_tensor_helpers:
+            header.extend([
+                "def _bean_to_tensor(v, dev, dtype):",
+                "    return v.to(device=dev, dtype=dtype) if isinstance(v, torch.Tensor) else torch.tensor(v, device=dev, dtype=dtype)",
+                "",
+                "def _bean_fill(v, shape, dev, dtype):",
+                "    t = _bean_to_tensor(v, dev, dtype)",
+                "    return t.expand(shape).clone() if shape else t",
+                "",
+            ])
+        header.extend([
             "",
             f"def {self.fn_name}({', '.join(sig_args)}):",
             f'    """Bean kernel `{self.prog.name}({ins_doc}) -> ({outs_doc})`."""',
-        ]
+        ])
         dev_line = f"    _dev = {first_tensor}.device" if first_tensor else "    _dev = torch.device('cpu')"
         all_lines = header + dim_lines + [dev_line] + self.arange_decls + prealloc_lines + self.lines + [ret_line, ""]
         return "\n".join(all_lines)
@@ -736,7 +1058,6 @@ def _emit_algorithmic_pytorch(tp: TypedProgram, fn_name: str) -> str:
                 bound_dims.add(d)
     lines.append(f"    _dev = {first_tensor}.device" if first_tensor else "    _dev = torch.device('cpu')")
 
-    # Initialize isolated mutable state tensors
     for p in prog.states:
         dt = _TORCH_DTYPE[p.dtype]
         sh = _shape_tuple_str(p.shape)
@@ -744,7 +1065,6 @@ def _emit_algorithmic_pytorch(tp: TypedProgram, fn_name: str) -> str:
             f"    {p.name} = (init_states[{p.name!r}].clone().to(device=_dev, dtype={dt}) "
             f"if (init_states and {p.name!r} in init_states) else torch.zeros({sh}, dtype={dt}, device=_dev))"
         )
-    # Allocate output tensors
     for p in prog.outputs:
         dt = _TORCH_DTYPE[p.dtype]
         sh = _shape_tuple_str(p.shape)

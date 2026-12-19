@@ -1331,6 +1331,7 @@ def _lower_par2d(
                     bk=bk,
                     warp_m_off=KLit(0, "i32"),
                     warp_n_off=KBinOp("*", KVar("wid"), KLit(8, "i32")),
+                    warp_size=ws_p3,
                 ),
                 KCtaBarrier(),
             ]

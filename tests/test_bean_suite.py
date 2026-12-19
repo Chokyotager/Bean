@@ -43,7 +43,11 @@ from bean_alg_isa import (
     audit_genome_neutrality, decode_algorithmic_bytecode, encode_alg_instr,
     pack_vm_instrs_u32,
 )
-from bean_cuda_vm import CudaAlgVM
+from bean_cuda_vm import CudaAlgVM, GpuAlgVM, RocmAlgVM
+from bean_hw import (
+    detect_cuda_hardware, detect_gpu_hardware, detect_rocm_hardware,
+    rocm_arch_wave_sizes, validate_wave_size_compat,
+)
 from bean_sched import derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
@@ -2134,6 +2138,410 @@ print(f"OK worst_err={{worst:.2e}} devs={{devs}}")
     print(f"  [PASS] ROCm/HIP backend verified across all {len(all_ml_examples)} ML kernels (wave64 CDNA + wave32 RDNA, 0 PTX, Lean 4 0 sorry, CLI + @rocm .gbean)")
 
 
+def test_17_rocm_integration_pytorch_reductions_contractions_and_differential() -> None:
+    print("\n=== [TEST 17] ROCm Integration, PyTorch Invariant Reductions, Contraction Recognition & Cross-Backend Differential Suite ===")
+    import random
+
+    # 17a. ROCm hardware detection, wavefront compatibility, resource constraints & explicit rejection!
+    assert rocm_arch_wave_sizes("gfx90a") == (64, (64,))
+    assert rocm_arch_wave_sizes("gfx942") == (64, (64,))
+    assert rocm_arch_wave_sizes("gfx1100") == (32, (32, 64))
+    assert validate_wave_size_compat("cuda", 32, (32,)) is None
+    assert validate_wave_size_compat("cuda", 64, (32,)) is not None
+    assert validate_wave_size_compat("rocm", 64, (64,)) is None
+    assert validate_wave_size_compat("rocm", 32, (64,)) is not None   # CDNA-only rejects wave32
+    assert validate_wave_size_compat("rocm", 16, (64, 32)) is not None
+
+    cu_hw = detect_cuda_hardware(ROOT)
+    ro_hw = detect_rocm_hardware(ROOT)
+    assert cu_hw.backend == "cuda" and ro_hw.backend == "rocm"
+    auto_hw = detect_gpu_hardware("auto", ROOT)
+    assert auto_hw.available == (cu_hw.available or ro_hw.available)
+
+    # Enforce ROCm wavefront & LDS constraints in check_schedule_validity()!
+    rms_prog = parse_gbean_file(str(ROOT / "examples/rmsnorm_swiglu.gbean")).program
+    rms_tp = typecheck_program(rms_prog)
+    rms_sc_rocm = derive_schedule_schema(rms_tp, target="rocm", prune_inactive=True)
+    q_w32 = rms_sc_rocm.pack({**rms_sc_rocm.unpack(rms_sc_rocm.default_vector()), "p0.wave_size": 32})
+    q_w64 = rms_sc_rocm.pack({**rms_sc_rocm.unpack(rms_sc_rocm.default_vector()), "p0.wave_size": 64})
+    cdna_limits = HardwareLimits(max_smem_bytes=65536, max_threads_per_cta=1024, supported_wave_sizes=(64,))
+    assert check_schedule_validity(rms_tp, rms_sc_rocm, q_w64, cdna_limits).valid
+    vr_bad_wave = check_schedule_validity(rms_tp, rms_sc_rocm, q_w32, cdna_limits)
+    assert not vr_bad_wave.valid and any("wave_size=32" in v for v in vr_bad_wave.violations)
+
+    # LDS overflow constraint rejection on ROCm FLCE
+    flce_prog = parse_gbean_file(str(ROOT / "examples/flce_fwd.gbean")).program
+    flce_tp = typecheck_program(flce_prog)
+    flce_sc_rocm = derive_schedule_schema(flce_tp, target="rocm", prune_inactive=True)
+    vr_lds = check_schedule_validity(flce_tp, flce_sc_rocm, flce_sc_rocm.default_vector(), HardwareLimits(max_smem_bytes=1024))
+    assert not vr_lds.valid and any("dynamic_smem_bytes" in v for v in vr_lds.violations)
+
+    # Full ROCm wiring in verify_compiler_lowering, verify_against_spec, CompilationCampaign.evaluate_candidate, benchmark_program & VM loader
+    rocm_camp = CompilationCampaign(rms_prog, target="rocm", hw_limits=HardwareLimits.for_target("rocm"))
+    rep_rocm_low = verify_compiler_lowering(str(ROOT / "examples/rmsnorm_swiglu.gbean"), [("small", {"R": 8, "D": 32}, False)], targets=("rocm",), check_lean=True)
+    rep_rocm_spec = verify_against_spec(str(ROOT / "examples/rmsnorm_swiglu.gbean"), rms_tp, [("small", {"R": 8, "D": 32}, False)], targets=("rocm",), check_lean=True)
+    rep_rocm_camp = rocm_camp.evaluate_candidate(rms_prog, [("small", {"R": 8, "D": 32}, False)], check_lean=True)
+    if ro_hw.available and ro_hw.runner_path is not None:
+        assert rep_rocm_low["passed"] and rep_rocm_spec["passed"] and rep_rocm_camp.passed
+        b_rocm = benchmark_program(str(ROOT / "examples/rmsnorm_swiglu.gbean"), {"R": 256, "D": 256}, target="rocm", iters=5)
+        assert b_rocm.get("passed")
+        print(f"  [PASS] Live ROCm verification & benchmark passed on {ro_hw.device_name} ({ro_hw.arch})")
+    else:
+        # Must explicitly report HARDWARE_UNAVAILABLE (NEVER silently fall back to CUDA or CPU!)
+        assert not rep_rocm_low["passed"] and rep_rocm_low["status"] == "HARDWARE_UNAVAILABLE"
+        assert not rep_rocm_spec["passed"] and rep_rocm_spec["status"] == "HARDWARE_UNAVAILABLE"
+        assert not rep_rocm_camp.passed and rep_rocm_camp.status == "HARDWARE_UNAVAILABLE"
+        try:
+            benchmark_program(str(ROOT / "examples/rmsnorm_swiglu.gbean"), {"R": 64, "D": 64}, target="rocm", iters=3)
+        except BeanCompileError as err:
+            assert "rocm" in str(err).lower()
+        else:
+            raise AssertionError("benchmark_program(target='rocm') did not reject unavailable ROCm host!")
+        try:
+            RocmAlgVM()
+        except BeanCompileError as err:
+            assert "rocm" in str(err).lower()
+        else:
+            raise AssertionError("RocmAlgVM() did not reject unavailable ROCm host!")
+        print(f"  [PASS] ROCm integration explicitly reports HARDWARE_UNAVAILABLE on non-ROCm host (no silent fallback; wave/LDS gates verified)")
+
+    # Auto VM backend selection resolves cleanly to active GPU (CUDA on NVIDIA host)
+    auto_vm = GpuAlgVM(backend="auto")
+    assert auto_vm.backend in ("cuda", "rocm")
+    print(f"  [PASS] GpuAlgVM(backend='auto') auto-selected '{auto_vm.backend}' cleanly")
+
+    # 17b. Mandatory PyTorch invariant reduction, generic contraction recognition, chunked memory & full differential suite!
+    torch_py = None
+    for cand_py in [sys.executable, "/home/hilbert/miniconda3/envs/austere/bin/python"]:
+        if Path(cand_py).exists() and subprocess.run([cand_py, "-c", "import torch"], capture_output=True).returncode == 0:
+            torch_py = cand_py
+            break
+    assert torch_py is not None, "Expected PyTorch interpreter for Test 17 differential/gradient verification"
+
+    # Also test invariant-reduction & degenerate-dim programs on CPU + CUDA runners directly via verify_compiler_lowering!
+    const_attn_scalar_src = """
+bean const_attn_scalar(Q: f32[N, D], V: f32[M, D]) -> (O: f32[N, D]) {
+  par q in 0..N {
+    let (m, l, O_vec) = tile_fold kv in 0..M using OnlineSoftmax(D) {
+      (lift_lse(0.0), V[kv, :])
+    }
+    par d in 0..D {
+      O[q, d] := O_vec[d] / l
+    }
+  }
+}
+"""
+    const_attn_bcast_src = """
+bean const_attn_bcast(Q: f32[N, D], bias: f32[N], V: f32[M, D]) -> (O: f32[N, D]) {
+  par q in 0..N {
+    let (m, l, O_vec) = tile_fold kv in 0..M using OnlineSoftmax(D) {
+      (lift_lse(bias[q]), V[kv, :])
+    }
+    par d in 0..D {
+      O[q, d] := O_vec[d] / l
+    }
+  }
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="bean_t17_") as td:
+        tdp = Path(td)
+        for nm, bsrc in [("const_attn_scalar", const_attn_scalar_src), ("const_attn_bcast", const_attn_bcast_src)]:
+            bp = tdp / f"{nm}.bean"
+            bp.write_text(bsrc, encoding="utf-8")
+            vr = verify_compiler_lowering(str(bp), [("m4", {"N": 3, "M": 4, "D": 5}, False), ("deg1", {"N": 1, "M": 1, "D": 1}, False)], targets=("cuda", "cpu"), check_lean=True)
+            assert vr["passed"], f"{nm} failed CUDA/CPU verification: {vr}"
+
+        # Degenerate dimensions (1x1x1, prime/odd non-divisible) on frozen ML kernels (CUDA + CPU + Lean)!
+        for fname, dcases, idoms in [
+            ("flce_fwd.gbean",       [("deg1", {"BT": 1, "D": 1, "V": 1}, False), ("prime", {"BT": 5, "D": 7, "V": 11}, False)], {"target": IntDomain(0, "V")}),
+            ("rmsnorm_swiglu.gbean", [("deg1", {"R": 1, "D": 1}, False), ("prime", {"R": 3, "D": 7}, False)], {}),
+            ("flash_attn_fwd.bean",  [("deg1", {"BH": 1, "M": 1, "N": 1, "D": 1}, False), ("prime", {"BH": 1, "M": 5, "N": 3, "D": 7}, False)], {}),
+            ("flce_bwd_dh.bean",     [("deg1", {"BT": 1, "D": 1, "V": 1}, False), ("prime", {"BT": 3, "D": 5, "V": 7}, False)], {"target": IntDomain(0, "V")}),
+            ("rmsnorm_bwd.bean",     [("deg1", {"R": 1, "D": 1}, False), ("prime", {"R": 3, "D": 7}, False)], {}),
+        ]:
+            # Only pass dims that exist in the program
+            fpath = ROOT / "examples" / fname
+            p_ex = parse_gbean_file(str(fpath)).program if fname.endswith(".gbean") else parse_bean_file(str(fpath))
+            tp_ex = typecheck_program(p_ex)
+            filt_cases = [(lbl, {d: dm[d] for d in tp_ex.dims}, sp) for lbl, dm, sp in dcases]
+            vr = verify_compiler_lowering(str(fpath), filt_cases, targets=("cuda", "cpu"), check_lean=False, input_domains=idoms)
+            assert vr["passed"], f"Degenerate/prime dim test failed on {fname}: {vr}"
+
+        # Random .gbean genomes differential check: FP64 AST == CUDA == CPU!
+        rng_d = random.Random(202617)
+        diff_checked = 0
+        for k in range(30):
+            if diff_checked >= 6:
+                break
+            g = [rng_d.randrange(256) for _ in range(rng_d.randint(16, 40))]
+            cand_p = decode_total_genome(f"diff_g_{k}", rms_prog.inputs, rms_prog.outputs, g)
+            cand_tp = typecheck_program(cand_p)
+            dims_d = {"R": 5, "D": 7}
+            ins_d = generate_inputs(cand_tp, dims_d, seed=300 + k)
+            out_d = interpret_bean_safe(cand_tp, ins_d, dims_d)
+            if not out_d.ok:
+                continue
+            gp = tdp / f"diff_g_{k}.bean"
+            gp.write_text(format_bean(cand_p), encoding="utf-8")
+            vr = verify_compiler_lowering(str(gp), [("d5x7", dims_d, False)], targets=("cuda", "cpu"), check_lean=False, tol=5e-3)
+            assert vr["passed"], f"Random genome diff_g_{k} diverged on CUDA/CPU: {vr}"
+            diff_checked += 1
+        assert diff_checked >= 6
+        print(f"  [PASS] Degenerate (1x1x1) & prime dims + {diff_checked} random .gbean genomes verified FP64 == CUDA == CPU")
+
+    # Run PyTorch-side differential, invariant-reduction, contraction-recognition, chunked-memory, domain-violation,
+    # mixed-precision, and independent autograd gradient verification!
+    diff_py_script = f"""
+import math, random, sys, torch
+import torch.nn.functional as F
+sys.path.insert(0, {str(ROOT / "src")!r})
+from pathlib import Path
+from bean_ast import parse_bean_source, parse_bean_file
+from bean_gbean import parse_gbean_file, decode_total_genome
+from bean_typecheck import typecheck_program
+from bean_interp import generate_inputs, interpret_bean, interpret_bean_safe, IntDomain, ResourceBudget
+from bean_emit_pytorch import emit_pytorch
+
+EX = Path({str(ROOT / "examples")!r})
+dt_map = {{"f32": torch.float32, "f16": torch.float16, "bf16": torch.bfloat16, "i32": torch.int32}}
+devs = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+
+def run_pt(tp, ins, dims, dev="cpu", extra_kw=None):
+    src = emit_pytorch(tp)
+    ns = {{}}
+    exec(compile(src, tp.program.name, "exec"), ns)
+    fn = ns[tp.program.name]
+    args = []
+    for pm in tp.program.inputs:
+        v = ins[pm.name]
+        if pm.shape:
+            sh = tuple(int(d) if d.isdigit() else dims[d] for d in pm.shape)
+            args.append(torch.tensor(v, dtype=dt_map[pm.dtype], device=dev).reshape(sh))
+        else:
+            args.append(v)
+    out = fn(*args, **(extra_kw or {{}}))
+    outs = (out,) if len(tp.program.outputs) == 1 else out
+    return src, {{op.name: ot for op, ot in zip(tp.program.outputs, outs)}}
+
+# 1. MANDATORY OnlineSoftmax invariant-score regressions: 4 identical unit values -> 1.0 (NOT 4.0!)
+inv_specs = [
+    ("const_attn_scalar", '''
+bean const_attn_scalar(Q: f32[N, D], V: f32[M, D]) -> (O: f32[N, D]) {{
+  par q in 0..N {{
+    let (m, l, O_vec) = tile_fold kv in 0..M using OnlineSoftmax(D) {{ (lift_lse(0.0), V[kv, :]) }}
+    par d in 0..D {{ O[q, d] := O_vec[d] / l }}
+  }}
+}}''', {{"N": 3, "M": 4, "D": 5}}, lambda: {{"Q": [0.0]*15, "V": [1.0]*20}}, 1.0),
+    ("const_attn_bcast", '''
+bean const_attn_bcast(Q: f32[N, D], bias: f32[N], V: f32[M, D]) -> (O: f32[N, D]) {{
+  par q in 0..N {{
+    let (m, l, O_vec) = tile_fold kv in 0..M using OnlineSoftmax(D) {{ (lift_lse(bias[q]), V[kv, :]) }}
+    par d in 0..D {{ O[q, d] := O_vec[d] / l }}
+  }}
+}}''', {{"N": 3, "M": 4, "D": 5}}, lambda: {{"Q": [0.0]*15, "bias": [1.5, -2.0, 0.7], "V": [1.0]*20}}, 1.0),
+    ("const_attn_both_inv", '''
+bean const_attn_both_inv(Q: f32[N, D], V: f32[M, D]) -> (O: f32[N, D]) {{
+  par q in 0..N {{
+    let (m, l, O_vec) = tile_fold kv in 0..M using OnlineSoftmax(D) {{ (lift_lse(2.5), Q[q, :]) }}
+    par d in 0..D {{ O[q, d] := O_vec[d] / l }}
+  }}
+}}''', {{"N": 3, "M": 4, "D": 5}}, lambda: {{"Q": [1.0]*15, "V": [9.0]*20}}, 1.0),
+    ("inv_sum_max_lse", '''
+bean inv_sum_max_lse(X: f32[R, D], B: f32[R]) -> (Y: f32[R, D]) {{
+  par r in 0..R {{
+    let s1 = tile_fold d in 0..D using Sum {{ 2.0 }}
+    let s2 = tile_fold d in 0..D using Sum {{ B[r] }}
+    let mx = tile_fold d in 0..D using Max {{ B[r] }}
+    let (lm, ll) = tile_fold d in 0..D using OnlineLSE {{ lift_lse(B[r]) }}
+    par d in 0..D {{
+      Y[r, d] := s1 + s2 + mx + lm + log(ll)
+    }}
+  }}
+}}''', {{"R": 3, "D": 4}}, lambda: {{"X": [0.5]*12, "B": [1.0, -0.5, 2.0]}}, None),
+    ("inv_sumvec", '''
+bean inv_sumvec(X: f32[N, D], V: f32[M, D]) -> (O: f32[N, D]) {{
+  par q in 0..N {{
+    let acc = tile_fold kv in 0..M using SumVec(D) {{ 0.5 * X[q, :] }}
+    par d in 0..D {{ O[q, d] := acc[d] }}
+  }}
+}}''', {{"N": 3, "M": 4, "D": 5}}, lambda: {{"X": [1.0]*15, "V": [0.0]*20}}, 2.0),
+]
+for nm, bsrc, dims, mk_ins, exp_const in inv_specs:
+    tp = typecheck_program(parse_bean_source(bsrc))
+    ins = mk_ins()
+    ref = interpret_bean(tp, ins, dims)
+    for dev in devs:
+        _, outs = run_pt(tp, ins, dims, dev=dev)
+        got = outs[tp.program.outputs[0].name].detach().float().cpu()
+        assert list(got.shape) == [dims[d] for d in tp.program.outputs[0].shape], f"Shape mismatch {{nm}}: {{got.shape}}"
+        err_ref = max(abs(a - b) for a, b in zip(got.reshape(-1).tolist(), ref[tp.program.outputs[0].name]))
+        assert err_ref < 1e-5, f"{{nm}} diverged from FP64 oracle: {{err_ref}}"
+        if exp_const is not None:
+            assert (got - exp_const).abs().max().item() < 1e-6, f"{{nm}} expected {{exp_const}}, got {{got}}"
+
+# 2. Generic contraction recognition: matmul / einsum with ZERO [N,M,D] or [BT,V,D] broadcast intermediates!
+for fn_n in ("flash_attn_fwd.bean", "flce_bwd_dh.bean", "flce_fwd.gbean"):
+    p = parse_gbean_file(str(EX / fn_n)).program if fn_n.endswith(".gbean") else parse_bean_file(str(EX / fn_n))
+    src = emit_pytorch(typecheck_program(p))
+    assert "torch.matmul(" in src, f"{{fn_n}} did not emit matmul"
+    assert ".unsqueeze(-1) * V" not in src and ".unsqueeze(-1) * W" not in src
+
+# General Sum-of-product contraction (scalar Sum fold -> matmul & higher-rank einsum)
+prod_sum_p = parse_bean_source('''
+bean prod_sum_contract(A: f32[M, K], B: f32[N, K]) -> (C: f32[M, N]) {{
+  par m in 0..M {{
+    par n in 0..N {{
+      let dot = tile_fold k in 0..K using Sum {{ A[m, k] * B[n, k] }}
+      C[m, n] := dot
+    }}
+  }}
+}}''')
+tp_ps = typecheck_program(prod_sum_p)
+src_ps = emit_pytorch(tp_ps)
+assert "torch.matmul(" in src_ps, f"Expected matmul for Sum(A[m,k]*B[n,k]):\\n{{src_ps}}"
+ins_ps = generate_inputs(tp_ps, {{"M": 5, "N": 6, "K": 7}}, seed=11)
+ref_ps = interpret_bean(tp_ps, ins_ps, {{"M": 5, "N": 6, "K": 7}})
+_, outs_ps = run_pt(tp_ps, ins_ps, {{"M": 5, "N": 6, "K": 7}}, dev=devs[-1])
+assert max(abs(a - b) for a, b in zip(outs_ps["C"].cpu().reshape(-1).tolist(), ref_ps["C"])) < 1e-5
+
+# 3. Chunked streaming exact parity (chunk_size=1, 7, None) & CUDA peak memory check!
+for fn_n, dims, idoms in [
+    ("flce_fwd.gbean",      {{"BT": 9, "D": 13, "V": 19}}, {{"target": IntDomain(0, "V")}}),
+    ("flash_attn_fwd.bean", {{"N": 9, "M": 19, "D": 13}},  {{}}),
+    ("flce_bwd_dh.bean",    {{"BT": 9, "D": 13, "V": 19}}, {{"target": IntDomain(0, "V")}}),
+]:
+    p = parse_gbean_file(str(EX / fn_n)).program if fn_n.endswith(".gbean") else parse_bean_file(str(EX / fn_n))
+    tp = typecheck_program(p)
+    ins = generate_inputs(tp, dims, seed=51, input_domains=idoms)
+    ref = interpret_bean(tp, ins, dims)
+    for cs in (None, 7, 1):
+        _, outs = run_pt(tp, ins, dims, dev=devs[-1], extra_kw={{"chunk_size": cs}})
+        for op in p.outputs:
+            err = max(abs(a - b) for a, b in zip(outs[op.name].detach().float().cpu().reshape(-1).tolist(), ref[op.name]))
+            assert err < 2e-3, f"Chunked {{fn_n}} cs={{cs}} err={{err}}"
+
+# 4. Degenerate (1x1x1), broadcasting, mixed-precision (f16/bf16), random .gbean, & adversarial mutations!
+mixed_p = parse_bean_source('''
+bean mixed_cast_test(X: f16[R, D], Y: bf16[R, D]) -> (Z: bf16[R, D]) {{
+  par r in 0..R {{
+    par d in 0..D {{
+      let a = f16(X[r, d] + 0.25)
+      let b = bf16(Y[r, d] * 1.5)
+      Z[r, d] := a + b
+    }}
+  }}
+}}''')
+tp_mp = typecheck_program(mixed_p)
+for dims_m in ({{"R": 1, "D": 1}}, {{"R": 5, "D": 7}}):
+    ins_m = generate_inputs(tp_mp, dims_m, seed=61)
+    ref_m = interpret_bean(tp_mp, ins_m, dims_m)
+    _, outs_m = run_pt(tp_mp, ins_m, dims_m, dev=devs[-1])
+    err_m = max(abs(a - b) for a, b in zip(outs_m["Z"].float().cpu().reshape(-1).tolist(), ref_m["Z"]))
+    assert err_m < 2e-2, f"Mixed precision err={{err_m}}"
+
+# Random .gbean differential testing against FP64 AST oracle (12 random ML genomes)
+rms_g = parse_gbean_file(str(EX / "rmsnorm_swiglu.gbean"))
+rng_r = random.Random(2026170)
+ok_rand = 0
+for k in range(30):
+    if ok_rand >= 12:
+        break
+    g = [rng_r.randrange(256) for _ in range(rng_r.randint(12, 48))]
+    tp_r = typecheck_program(decode_total_genome(f"r_pt_{{k}}", rms_g.inputs, rms_g.outputs, g))
+    dims_r = {{"R": 5, "D": 7}}
+    ins_r = generate_inputs(tp_r, dims_r, seed=700 + k)
+    out_r = interpret_bean_safe(tp_r, ins_r, dims_r)
+    if not out_r.ok:
+        continue
+    _, outs_r = run_pt(tp_r, ins_r, dims_r, dev=devs[-1])
+    err_r = max(abs(a - b) for a, b in zip(outs_r["Y"].float().cpu().reshape(-1).tolist(), out_r.outputs["Y"]))
+    assert err_r < 5e-3, f"Random genome r_pt_{{k}} PyTorch vs FP64 err={{err_r}}"
+    ok_rand += 1
+assert ok_rand >= 12
+
+# Numerical domain violations in PyTorch (must produce non-finite or exception, NEVER silent clamping!)
+for dnm, dexpr in [("div0", "X[r, d] / 0.0"), ("log0", "log(0.0)"), ("sqrt_neg", "sqrt(-1.0)"), ("rsqrt0", "rsqrt(0.0)")]:
+    dp = parse_bean_source("bean dom_" + dnm + "(X: f32[R, D]) -> (Y: f32[R, D]) {{ par r in 0..R {{ par d in 0..D {{ Y[r, d] := " + dexpr + " }} }} }}")
+    dtp = typecheck_program(dp)
+    ins_dm = {{"X": [1.0, 2.0, 3.0, 4.0]}}
+    assert not interpret_bean_safe(dtp, ins_dm, {{"R": 2, "D": 2}}).ok
+    try:
+        _, outs_dm = run_pt(dtp, ins_dm, {{"R": 2, "D": 2}}, dev="cpu")
+        assert not torch.isfinite(outs_dm["Y"]).all(), f"Domain violation {{dnm}} silently returned finite tensor!"
+    except (ZeroDivisionError, ValueError, RuntimeError):
+        pass
+
+# 5. PyTorch autograd gradient correctness against INDEPENDENT mathematical references!
+dev_g = devs[-1]
+torch.manual_seed(123)
+
+# (a) FLCE fwd gradients (both unchunked & chunked cs=7) vs torch.nn.functional.cross_entropy AND flce_bwd_dh!
+p_flce = parse_gbean_file(str(EX / "flce_fwd.gbean")).program
+ns_flce = {{}}; exec(compile(emit_pytorch(typecheck_program(p_flce)), "flce_g", "exec"), ns_flce)
+p_fbwd = parse_bean_file(str(EX / "flce_bwd_dh.bean"))
+ns_fbwd = {{}}; exec(compile(emit_pytorch(typecheck_program(p_fbwd)), "fbwd_g", "exec"), ns_fbwd)
+
+H0 = (torch.randn(10, 16, device=dev_g) * 0.3)
+W0 = (torch.randn(23, 16, device=dev_g) * 0.3)
+tgt0 = torch.randint(0, 23, (10,), dtype=torch.int32, device=dev_g)
+H_ref = H0.clone().detach().requires_grad_(True)
+W_ref = W0.clone().detach().requires_grad_(True)
+F.cross_entropy(H_ref @ W_ref.T, tgt0.long(), reduction="sum").backward()
+
+for cs in (None, 7):
+    H_t = H0.clone().detach().requires_grad_(True)
+    W_t = W0.clone().detach().requires_grad_(True)
+    loss, lse = ns_flce["flce_fwd"](H_t, W_t, tgt0, chunk_size=cs)
+    loss.sum().backward()
+    assert (H_t.grad - H_ref.grad).abs().max().item() < 1e-4
+    assert (W_t.grad - W_ref.grad).abs().max().item() < 1e-4
+    # Cross-check against Bean's own flce_bwd_dh kernel too!
+    dH_bean = ns_fbwd["flce_bwd_dh"](H0, W0, lse.detach(), torch.ones(10, device=dev_g), tgt0, chunk_size=cs)
+    assert (dH_bean - H_ref.grad).abs().max().item() < 1e-4
+
+# (b) FlashAttention gradients (unchunked & chunked cs=5) vs independent softmax reference!
+p_fa = parse_bean_file(str(EX / "flash_attn_fwd.bean"))
+ns_fa = {{}}; exec(compile(emit_pytorch(typecheck_program(p_fa)), "fa_g", "exec"), ns_fa)
+Q0 = torch.randn(9, 12, device=dev_g) * 0.3
+K0 = torch.randn(14, 12, device=dev_g) * 0.3
+V0 = torch.randn(14, 12, device=dev_g) * 0.3
+gO = torch.randn(9, 12, device=dev_g)
+Qr, Kr, Vr = Q0.clone().requires_grad_(True), K0.clone().requires_grad_(True), V0.clone().requires_grad_(True)
+O_ref = torch.softmax((Qr @ Kr.T) * 0.25, dim=-1) @ Vr
+(O_ref * gO).sum().backward()
+for cs in (None, 5):
+    Qt, Kt, Vt = Q0.clone().requires_grad_(True), K0.clone().requires_grad_(True), V0.clone().requires_grad_(True)
+    Ot = ns_fa["flash_attn_fwd"](Qt, Kt, Vt, 0.25, chunk_size=cs)
+    (Ot * gO).sum().backward()
+    assert (Qt.grad - Qr.grad).abs().max().item() < 1e-4
+    assert (Kt.grad - Kr.grad).abs().max().item() < 1e-4
+    assert (Vt.grad - Vr.grad).abs().max().item() < 1e-4
+
+# (c) RMSNorm + SwiGLU gradients vs independent PyTorch reference!
+p_rms = parse_gbean_file(str(EX / "rmsnorm_swiglu.gbean")).program
+ns_rms = {{}}; exec(compile(emit_pytorch(typecheck_program(p_rms)), "rms_g", "exec"), ns_rms)
+X0 = torch.randn(6, 12, device=dev_g) * 0.5
+Wg0 = torch.randn(12, device=dev_g) * 0.5
+U0 = torch.randn(6, 12, device=dev_g) * 0.5
+gY = torch.randn(6, 12, device=dev_g)
+Xr, Wr, Ur = [t.clone().requires_grad_(True) for t in (X0, Wg0, U0)]
+inv_r = torch.rsqrt((Xr * Xr).mean(dim=-1, keepdim=True) + 1e-5)
+norm_r = Xr * inv_r * Wr
+Y_ref = (norm_r * torch.sigmoid(norm_r)) * Ur
+(Y_ref * gY).sum().backward()
+Xt, Wt, Ut = [t.clone().requires_grad_(True) for t in (X0, Wg0, U0)]
+Yt = ns_rms["rmsnorm_swiglu"](Xt, Wt, Ut, 1e-5)
+(Yt * gY).sum().backward()
+for gt, gr in [(Xt.grad, Xr.grad), (Wt.grad, Wr.grad), (Ut.grad, Ur.grad)]:
+    assert (gt - gr).abs().max().item() < 1e-4
+
+print(f"OK inv_reductions=5 contractions=4 chunked=3 rand_gbean={{ok_rand}} domain=4 grads=3x(unchunked+chunked) devs={{devs}}")
+"""
+    pr_diff = subprocess.run([torch_py, "-c", diff_py_script], capture_output=True, text=True)
+    assert pr_diff.returncode == 0, f"Test 17 PyTorch differential/gradient suite failed:\n{pr_diff.stdout}\n{pr_diff.stderr}"
+    print(f"  [PASS] PyTorch invariant reductions, contractions, chunking, random .gbean, mixed-prec, domain faults & gradients: {pr_diff.stdout.strip()}")
+
+
 def main() -> int:
     test_1_roundtrip_and_precedence()
     test_2_contracts_and_rejections()
@@ -2151,7 +2559,8 @@ def main() -> int:
     test_14_nested_meta_optimization_and_isolation()
     test_15_compositional_bytecode_frozen_objectives_and_cuda_vm()
     test_16_pytorch_decompilation_and_rocm_backend()
-    print("\nALL 16 SEMANTICS-DRIVEN COMPILER, LIGER/PYTORCH, ROCM/HIP, COMPOSITIONAL BYTECODE & CUDA-VM SUITES PASSED!")
+    test_17_rocm_integration_pytorch_reductions_contractions_and_differential()
+    print("\nALL 17 SEMANTICS-DRIVEN COMPILER, LIGER/PYTORCH, ROCM/HIP, COMPOSITIONAL BYTECODE & DIFFERENTIAL SUITES PASSED!")
     return 0
 
 
