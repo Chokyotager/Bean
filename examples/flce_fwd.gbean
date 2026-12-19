@@ -1,0 +1,5 @@
+// Compact genomic form (.gbean) of Fused Linear Cross-Entropy Forward
+flce_fwd(H:f32[BT,D],W:f32[V,D],target:i32[BT])->(loss:f32[BT],lse:f32[BT])
+P t:BT{ (m,l,z_tgt)=F v:V,LSE*+{ z=C(H[t,:],W[v,:]^T); lse_v=L(z); hit=M(v==target[t],z,0.0); (lse_v,hit) }; lse_val=m+G(l); lse[t]:=lse_val; loss[t]:=lse_val-z_tgt }
+@cuda 1 1 1 1 0 1 4 2 0 2
+@cpu  3 2 2 2 0 2 2 1

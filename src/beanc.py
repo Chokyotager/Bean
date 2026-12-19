@@ -1,40 +1,54 @@
 #!/usr/bin/env python3
-"""beanc — Minimal simultaneous Lean 4 + CUDA + CPU compiler CLI for `.bean` programs."""
+"""beanc — Minimal simultaneous Lean 4 + CUDA + CPU compiler CLI for `.bean` and `.gbean`."""
 
 from __future__ import annotations
 import argparse
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bean_ast import parse_bean_file
+from bean_ast import BeanProgram, parse_bean_file
+from bean_gbean import format_bean, parse_gbean_file
 from bean_sched import derive_schedule_schema, lower_to_schedule_ir
 from bean_emit import emit_cpu, emit_cuda, emit_lean
 
 
+def _load_program(path: str) -> Tuple[BeanProgram, Dict[str, List[int]]]:
+    if path.endswith(".gbean"):
+        gf = parse_gbean_file(path)
+        return gf.program, gf.schedules
+    return parse_bean_file(path), {}
+
+
+def cmd_expand(args: argparse.Namespace) -> int:
+    gf = parse_gbean_file(args.gbean_file)
+    text = format_bean(gf.program)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"[beanc] expanded {args.gbean_file} -> {args.out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def cmd_schema(args: argparse.Namespace) -> int:
-    prog = parse_bean_file(args.bean_file)
+    prog, _ = _load_program(args.bean_file)
     schema = derive_schedule_schema(prog, target=args.target)
     print(f"Program: {prog.name} (target={schema.target}, dim={schema.dim})")
     for i, k in enumerate(schema.knobs):
         print(f"  q[{i:2d}]  {k.key:<22s}  domain={k.values}  default={k.values[k.default_idx]}")
-    if schema.coupled_moves:
-        print("Coupled reversible macro-moves:")
-        for cm in schema.coupled_moves:
-            print(f"  (q[{cm.coord_a}] {cm.delta_a:+d}, q[{cm.coord_b}] {cm.delta_b:+d})  [{cm.reason}]")
     return 0
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
-    prog = parse_bean_file(args.bean_file)
+    prog, g_scheds = _load_program(args.bean_file)
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Parse optional schedule overrides `key=val,key2=val2`
     overrides = {}
     if args.sched:
         for item in args.sched.split(","):
@@ -47,7 +61,6 @@ def cmd_compile(args: argparse.Namespace) -> int:
             except ValueError:
                 overrides[k] = v
 
-    # Determine execution target(s)
     exec_targets = [t for t in targets if t in ("cuda", "cpu")]
     if not exec_targets:
         exec_targets = ["cuda"]
@@ -56,7 +69,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
     for et in exec_targets:
         schema = derive_schedule_schema(prog, target=et)
-        q = schema.default_vector()
+        q = list(g_scheds[et]) if et in g_scheds else schema.default_vector()
         if overrides:
             cur = schema.unpack(q)
             for k, v in overrides.items():
@@ -121,12 +134,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog="beanc", description="Bean Simultaneous Lean4+CUDA+CPU Compiler")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sp_sc = sub.add_parser("schema", help="Inspect dynamically derived ScheduleSchema (no frozen genome)")
+    sp_ex = sub.add_parser("expand", help="Translate a compact .gbean genome into readable .bean")
+    sp_ex.add_argument("gbean_file")
+    sp_ex.add_argument("-o", "--out", default="", help="Optional output .bean path (default: stdout)")
+    sp_ex.set_defaults(func=cmd_expand)
+
+    sp_sc = sub.add_parser("schema", help="Inspect dynamically derived ScheduleSchema")
     sp_sc.add_argument("bean_file")
     sp_sc.add_argument("--target", choices=["cuda", "cpu"], default="cuda")
     sp_sc.set_defaults(func=cmd_schema)
 
-    sp_co = sub.add_parser("compile", help="Compile .bean simultaneously to Lean 4, CUDA, and/or CPU")
+    sp_co = sub.add_parser("compile", help="Compile .bean or .gbean simultaneously to Lean 4, CUDA, and/or CPU")
     sp_co.add_argument("bean_file")
     sp_co.add_argument("--targets", default="lean,cuda,cpu")
     sp_co.add_argument("--sched", default="", help="Optional schedule overrides, e.g. p0.block_size=128,f0.math_mode=fast")

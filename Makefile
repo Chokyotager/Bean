@@ -22,8 +22,11 @@ $(BUILD)/bean_verify_cpu: runtime/bean_verify_cpu.cpp | $(BUILD)
 	$(CXX) -O3 -std=c++17 -march=native $< -o $@ -ldl
 
 compile: lean_core
-	python3 src/beanc.py compile examples/flce_fwd.bean --targets lean,cuda,cpu --check-lean
-	python3 src/beanc.py compile examples/rmsnorm_swiglu.bean --targets lean,cuda,cpu --check-lean
+	mkdir -p out
+	python3 src/beanc.py expand examples/flce_fwd.gbean -o out/flce_fwd_expanded.bean
+	python3 src/beanc.py expand examples/rmsnorm_swiglu.gbean -o out/rmsnorm_swiglu_expanded.bean
+	python3 src/beanc.py compile examples/flce_fwd.gbean --targets lean,cuda,cpu --check-lean
+	python3 src/beanc.py compile examples/rmsnorm_swiglu.gbean --targets lean,cuda,cpu --check-lean
 
 verify: runtime compile
 	./$(BUILD)/bean_verify_cuda --kind flce_fwd --cu out/flce_fwd_cuda.cu --kernel bean_flce_fwd_cuda --block 128 --smem 16384 --bt-tile 32
