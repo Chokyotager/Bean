@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from bean_ast import BeanCompileError, OracleDecl, Param
-from bean_alg_isa import decode_algorithmic_bytecode, pack_vm_instrs_u32
+from bean_alg_isa import VM_INSTR_WORDS, decode_algorithmic_bytecode, pack_vm_instrs_u32
 from bean_interp import ResourceBudget, domain_fault_penalty
 
 # Must match runtime/bean_alg_vm.cu
@@ -30,6 +30,7 @@ FAULT_CODE_TO_NAME: Dict[int, Optional[str]] = {
     2: "oracle_budget_exceeded",
     3: "state_budget_exceeded",
     4: "wall_budget_exceeded",
+    9: "invalid_pc",
     10: "div_by_zero",
     11: "log_domain",
     12: "sqrt_domain",
@@ -156,7 +157,7 @@ class CudaAlgVM:
         prog_lens: List[int] = []
         for g in genomes:
             cb = decode_algorithmic_bytecode(sig_inputs, sig_outputs, sig_states, sig_oracles, list(g))
-            prog_offsets.append(len(all_words) // 3)
+            prog_offsets.append(len(all_words) // VM_INSTR_WORDS)
             prog_lens.append(len(cb.instrs))
             all_words.extend(pack_vm_instrs_u32(cb))
 

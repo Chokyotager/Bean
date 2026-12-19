@@ -58,6 +58,8 @@ MAX_I_REGS   = 16
 MAX_B_REGS   = 8
 MAX_IDX_REGS = 8
 MAX_NESTING  = 3
+VM_INSTR_WORDS = 4
+MAX_VM_JUMP_PC = 0x7FFFFFFF
 
 # Canonical tensor slot IDs (discovered structurally from signature — zero name dispatch!)
 T_INIT_POP = 0  # 2D input [P, D]
@@ -406,7 +408,7 @@ def decode_algorithmic_bytecode(
         elif op == OP_ENTER_FOR:
             # Choose bound among {steps, P, D}
             bound_id = (sub + b1) % 3
-            saved = (f_cnt, i_cnt, b_cnt, dict(idx_cnt))
+            saved = (f_cnt, i_cnt, b_cnt, dict(idx_cnt), dict(rot))
             iv_dst = alloc_i()
             idx_dst = alloc_idx(bound_id) if bound_id in (BOUND_P, BOUND_D) else 0
             enter_pc = len(instrs)
@@ -415,16 +417,17 @@ def decode_algorithmic_bytecode(
 
         elif op == OP_ENTER_IF:
             cond_b = b1 % b_cnt
-            saved = (f_cnt, i_cnt, b_cnt, dict(idx_cnt))
+            saved = (f_cnt, i_cnt, b_cnt, dict(idx_cnt), dict(rot))
             enter_pc = len(instrs)
             instrs.append(VMInstr(OP_ENTER_IF, 0, 0, cond_b, 0, 0))
             block_stack.append(["if", enter_pc, -1, saved])
 
         elif op == OP_ELSE:
             top = block_stack[-1]
-            # Pop then-branch registers back to parent watermark for clean else scope
-            f_cnt, i_cnt, b_cnt, saved_idx = top[3]
+            # Pop then-branch registers and rotation watermarks back to parent scope for clean else branch
+            f_cnt, i_cnt, b_cnt, saved_idx, saved_rot = top[3]
             idx_cnt = dict(saved_idx)
+            rot = dict(saved_rot)
             else_pc = len(instrs)
             top[2] = else_pc
             instrs.append(VMInstr(OP_ELSE, 0, 0, 0, 0, 0))
@@ -432,8 +435,9 @@ def decode_algorithmic_bytecode(
         elif op == OP_END_BLOCK:
             top = block_stack.pop()
             kind, enter_pc, else_pc, saved = top
-            f_cnt, i_cnt, b_cnt, saved_idx = saved
+            f_cnt, i_cnt, b_cnt, saved_idx, saved_rot = saved
             idx_cnt = dict(saved_idx)
+            rot = dict(saved_rot)
             end_pc = len(instrs)
             if kind == "for":
                 en = instrs[enter_pc]
@@ -441,8 +445,9 @@ def decode_algorithmic_bytecode(
                 instrs.append(VMInstr(OP_END_BLOCK, 1, 0, 0, 0, 0, jump_pc=enter_pc))
             else:
                 en = instrs[enter_pc]
+                has_else = 1 if else_pc != -1 else 0
                 false_target = (else_pc + 1) if else_pc != -1 else (end_pc + 1)
-                instrs[enter_pc] = VMInstr(en.op, en.subop, en.dst, en.a, en.b, en.c, en.imm_f, jump_pc=false_target)
+                instrs[enter_pc] = VMInstr(en.op, has_else, en.dst, en.a, en.b, en.c, en.imm_f, jump_pc=false_target)
                 if else_pc != -1:
                     el = instrs[else_pc]
                     instrs[else_pc] = VMInstr(el.op, el.subop, el.dst, el.a, el.b, el.c, el.imm_f, jump_pc=end_pc + 1)
@@ -479,8 +484,9 @@ def decode_algorithmic_bytecode(
     while block_stack:
         top = block_stack.pop()
         kind, enter_pc, else_pc, saved = top
-        f_cnt, i_cnt, b_cnt, saved_idx = saved
+        f_cnt, i_cnt, b_cnt, saved_idx, saved_rot = saved
         idx_cnt = dict(saved_idx)
+        rot = dict(saved_rot)
         end_pc = len(instrs)
         if kind == "for":
             en = instrs[enter_pc]
@@ -488,8 +494,9 @@ def decode_algorithmic_bytecode(
             instrs.append(VMInstr(OP_END_BLOCK, 1, 0, 0, 0, 0, jump_pc=enter_pc))
         else:
             en = instrs[enter_pc]
+            has_else = 1 if else_pc != -1 else 0
             false_target = (else_pc + 1) if else_pc != -1 else (end_pc + 1)
-            instrs[enter_pc] = VMInstr(en.op, en.subop, en.dst, en.a, en.b, en.c, en.imm_f, jump_pc=false_target)
+            instrs[enter_pc] = VMInstr(en.op, has_else, en.dst, en.a, en.b, en.c, en.imm_f, jump_pc=false_target)
             if else_pc != -1:
                 el = instrs[else_pc]
                 instrs[else_pc] = VMInstr(el.op, el.subop, el.dst, el.a, el.b, el.c, el.imm_f, jump_pc=end_pc + 1)
@@ -568,13 +575,9 @@ def bytecode_to_bean_program(
         BOUND_D: [SafeIdxExpr("clamp_idx", NumLit(0.0), layout.vec_dim)] * MAX_IDX_REGS,
     }
 
-    # Prelude initializes idx_P[0] and idx_D[0] once as SSA variables
-    root_stmts: List[Stmt] = [
-        LetStmt(["_xp0"], SafeIdxExpr("clamp_idx", NumLit(0.0), layout.pop_dim)),
-        LetStmt(["_xd0"], SafeIdxExpr("clamp_idx", NumLit(0.0), layout.vec_dim)),
-    ]
-    idx_slots[BOUND_P][0] = VarRef("_xp0")
-    idx_slots[BOUND_D][0] = VarRef("_xd0")
+    # No phantom prelude LetStmts: idx_slots[BOUND_P/D][0] inline `clamp_idx(0, dim)` so AST
+    # statements match VM bytecode instructions 1-to-1 for unified logical step accounting!
+    root_stmts: List[Stmt] = []
 
     # Block stack: (kind, node_id, header_info, cur_stmts, then_stmts_if_else, saved_slots)
     cur_body: List[Stmt] = root_stmts
@@ -771,20 +774,35 @@ def bytecode_to_bean_program(
 
 
 def pack_vm_instrs_u32(cb: CompiledBytecode) -> List[int]:
-    """Pack `CompiledBytecode` into 3 × uint32_t words per instruction for the CUDA VM.
+    """Pack `CompiledBytecode` into 4 × uint32_t words per instruction for the CUDA VM.
 
-    Layout per instruction (12 bytes, 4-byte aligned):
+    Layout per instruction (16 bytes, 16-byte aligned, full 32-bit jump_pc with overflow rejection):
       word0: op (bits 0..7) | subop (8..15) | dst (16..23) | a (24..31)
-      word1: b (bits 0..7) | c_signed_i8 (8..15) | jump_pc (16..31)
+      word1: b (bits 0..7) | c_signed_i8 (8..15) | reserved (16..31)
       word2: IEEE-754 float32 bit pattern of `imm_f`
+      word3: uint32_t `jump_pc` (explicitly validated in [0, min(len(instrs), MAX_VM_JUMP_PC)])
     """
     import struct
+    n_instrs = len(cb.instrs)
+    if n_instrs > MAX_VM_JUMP_PC:
+        raise BeanCompileError(f"Program length {n_instrs} exceeds MAX_VM_JUMP_PC ({MAX_VM_JUMP_PC})")
     words: List[int] = []
-    for ins in cb.instrs:
+    for pc, ins in enumerate(cb.instrs):
+        if not (0 <= ins.op <= 255 and 0 <= ins.subop <= 255 and 0 <= ins.dst <= 255 and 0 <= ins.a <= 255 and 0 <= ins.b <= 255):
+            raise BeanCompileError(f"VM instruction field out of 8-bit range at pc={pc}: {ins}")
+        if not (-128 <= ins.c <= 255):
+            raise BeanCompileError(f"VM instruction c field out of range at pc={pc}: {ins.c}")
+        if ins.jump_pc < 0 or ins.jump_pc > MAX_VM_JUMP_PC:
+            raise BeanCompileError(f"VM jump_pc overflow at pc={pc}: {ins.jump_pc} not in [0, {MAX_VM_JUMP_PC}]")
+        if ins.op in (OP_ENTER_FOR, OP_ENTER_IF, OP_ELSE, OP_END_BLOCK) and ins.jump_pc > n_instrs:
+            raise BeanCompileError(
+                f"VM jump_pc out of bounds at pc={pc} (op={ins.op}): jump_pc={ins.jump_pc} > prog_len={n_instrs}"
+            )
         w0 = (ins.op & 0xFF) | ((ins.subop & 0xFF) << 8) | ((ins.dst & 0xFF) << 16) | ((ins.a & 0xFF) << 24)
-        w1 = (ins.b & 0xFF) | ((ins.c & 0xFF) << 8) | ((ins.jump_pc & 0xFFFF) << 16)
+        w1 = (ins.b & 0xFF) | ((ins.c & 0xFF) << 8)
         w2 = struct.unpack("<I", struct.pack("<f", float(ins.imm_f)))[0]
-        words.extend([w0, w1, w2])
+        w3 = int(ins.jump_pc)
+        words.extend([w0, w1, w2, w3])
     return words
 
 

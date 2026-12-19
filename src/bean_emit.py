@@ -1186,6 +1186,8 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                     emit_stmts(st.else_body, ind + 2)
                 lines.append(f"{pad}}}")
             elif isinstance(st, KLoop):
+                if is_alg:
+                    lines.append(f"{pad}if (!bean_tick_step(__budget)) return;")
                 if st.is_omp and not is_alg:
                     lines.append(f"{pad}#pragma omp parallel for schedule(static) num_threads({st.omp_threads})")
                 s_e = _emit_kexpr(st.start, smem_offsets, False)

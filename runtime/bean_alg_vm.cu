@@ -69,12 +69,68 @@ static constexpr int FAULT_STEP_BUDGET   = 1;
 static constexpr int FAULT_ORACLE_BUDGET = 2;
 static constexpr int FAULT_STATE_BUDGET  = 3;
 static constexpr int FAULT_WALL_BUDGET   = 4;
+static constexpr int FAULT_INVALID_PC    = 9;
 static constexpr int FAULT_DIV_ZERO      = 10;
 static constexpr int FAULT_LOG_DOMAIN    = 11;
 static constexpr int FAULT_SQRT_DOMAIN   = 12;
 static constexpr int FAULT_RSQRT_DOMAIN  = 13;
 static constexpr int FAULT_EXP_OVERFLOW  = 14;
 static constexpr int FAULT_NONFINITE     = 15;
+
+static constexpr int VM_INSTR_WORDS      = 4;
+
+struct VMRegFrame {
+    float   rf[MAX_F_REGS];
+    int     ri[MAX_I_REGS];
+    uint8_t rb[MAX_B_REGS];
+    int     rx_p[MAX_IDX_REGS];
+    int     rx_d[MAX_IDX_REGS];
+};
+
+__device__ __forceinline__ void vm_save_frame(
+    VMRegFrame &dst,
+    const float *rf, const int *ri, const uint8_t *rb,
+    const int *rx_p, const int *rx_d
+) {
+    for (int k = 0; k < MAX_F_REGS; ++k) dst.rf[k] = rf[k];
+    for (int k = 0; k < MAX_I_REGS; ++k) dst.ri[k] = ri[k];
+    for (int k = 0; k < MAX_B_REGS; ++k) dst.rb[k] = rb[k];
+    for (int k = 0; k < MAX_IDX_REGS; ++k) { dst.rx_p[k] = rx_p[k]; dst.rx_d[k] = rx_d[k]; }
+}
+
+__device__ __forceinline__ void vm_restore_frame(
+    const VMRegFrame &src,
+    float *rf, int *ri, uint8_t *rb,
+    int *rx_p, int *rx_d
+) {
+    for (int k = 0; k < MAX_F_REGS; ++k) rf[k] = src.rf[k];
+    for (int k = 0; k < MAX_I_REGS; ++k) ri[k] = src.ri[k];
+    for (int k = 0; k < MAX_B_REGS; ++k) rb[k] = src.rb[k];
+    for (int k = 0; k < MAX_IDX_REGS; ++k) { rx_p[k] = src.rx_p[k]; rx_d[k] = src.rx_d[k]; }
+}
+
+__device__ __forceinline__ bool vm_tick_step(
+    int &steps_used,
+    int max_steps,
+    uint64_t t_start_ns,
+    uint64_t max_wall_ns,
+    int &fault
+) {
+    if (steps_used >= max_steps) {
+        fault = FAULT_STEP_BUDGET;
+        return false;
+    }
+    ++steps_used;
+    if ((steps_used & 63) == 0 && max_wall_ns > 0) {
+        uint64_t now_ns;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now_ns));
+        if (now_ns - t_start_ns > max_wall_ns) {
+            fault = FAULT_WALL_BUDGET;
+            return false;
+        }
+    }
+    return true;
+}
 
 extern "C" {
 
@@ -275,13 +331,15 @@ __global__ void bean_alg_vm_kernel(
 
     for (int k = 0; k < MAX_IDX_REGS; ++k) { rx_p[k] = 0; rx_d[k] = 0; }
 
-    // Bounded loop runtime stack
+    // Bounded loop + lexical register scope stack
     int loop_iter[MAX_NESTING];
     int loop_bound[MAX_NESTING];
     int loop_iv_dst[MAX_NESTING];
     int loop_idx_dim[MAX_NESTING];
     int loop_idx_dst[MAX_NESTING];
     int loop_sp = 0;
+    VMRegFrame scope_stack[MAX_NESTING];
+    int scope_sp = 0;
 
     int prog_off = d_prog_offsets[b_id];
     int prog_len = d_prog_lens[b_id];
@@ -292,18 +350,11 @@ __global__ void bean_alg_vm_kernel(
     const uint64_t t_start_ns = vm_globaltimer_ns();
 
     while (pc < prog_len && fault == FAULT_OK) {
-        if (steps_used >= max_steps) { fault = FAULT_STEP_BUDGET; break; }
-        ++steps_used;
-        if ((steps_used & 63) == 0 && max_wall_ns > 0) {
-            if (vm_globaltimer_ns() - t_start_ns > max_wall_ns) {
-                fault = FAULT_WALL_BUDGET;
-                break;
-            }
-        }
-
-        uint32_t w0 = d_instrs[(prog_off + pc) * 3 + 0];
-        uint32_t w1 = d_instrs[(prog_off + pc) * 3 + 1];
-        uint32_t w2 = d_instrs[(prog_off + pc) * 3 + 2];
+        size_t iidx = ((size_t)prog_off + (size_t)pc) * (size_t)VM_INSTR_WORDS;
+        uint32_t w0 = d_instrs[iidx + 0];
+        uint32_t w1 = d_instrs[iidx + 1];
+        uint32_t w2 = d_instrs[iidx + 2];
+        uint32_t w3 = d_instrs[iidx + 3];
 
         int op      = (int)(w0 & 0xFFu);
         int sub     = (int)((w0 >> 8) & 0xFFu);
@@ -312,8 +363,14 @@ __global__ void bean_alg_vm_kernel(
         int b       = (int)(w1 & 0xFFu);
         int c_s     = (int)(int8_t)((w1 >> 8) & 0xFFu);
         int c_u     = (int)((w1 >> 8) & 0xFFu);
-        int jump_pc = (int)((w1 >> 16) & 0xFFFFu);
+        int jump_pc = (int)w3;
         float imm_f = __uint_as_float(w2);
+
+        // Unified logical step accounting: every statement & control-entry costs 1 logical step;
+        // structural block-close markers (OP_ELSE, OP_END_BLOCK) do not add phantom steps.
+        if (op != OP_ELSE && op != OP_END_BLOCK) {
+            if (!vm_tick_step(steps_used, max_steps, t_start_ns, max_wall_ns, fault)) break;
+        }
 
         switch (op) {
         case OP_BINOP_F: {
@@ -490,9 +547,13 @@ __global__ void bean_alg_vm_kernel(
         }
         case OP_ENTER_FOR: {
             int lim = (sub == BOUND_STEPS) ? task.steps : ((sub == BOUND_P) ? P : D);
+            if (jump_pc < 0 || jump_pc >= prog_len) { fault = FAULT_INVALID_PC; break; }
             if (lim <= 0) {
                 pc = jump_pc + 1;
             } else {
+                if (!vm_tick_step(steps_used, max_steps, t_start_ns, max_wall_ns, fault)) break;
+                if (loop_sp >= MAX_NESTING || scope_sp >= MAX_NESTING) { fault = FAULT_INVALID_PC; break; }
+                vm_save_frame(scope_stack[scope_sp++], rf, ri, rb, rx_p, rx_d);
                 loop_iter[loop_sp] = 0;
                 loop_bound[loop_sp] = lim;
                 loop_iv_dst[loop_sp] = dst;
@@ -507,29 +568,47 @@ __global__ void bean_alg_vm_kernel(
             break;
         }
         case OP_ENTER_IF: {
-            if (rb[a]) ++pc;
-            else pc = jump_pc;
+            if (jump_pc < 0 || jump_pc > prog_len) { fault = FAULT_INVALID_PC; break; }
+            if (rb[a]) {
+                if (scope_sp >= MAX_NESTING) { fault = FAULT_INVALID_PC; break; }
+                vm_save_frame(scope_stack[scope_sp++], rf, ri, rb, rx_p, rx_d);
+                ++pc;
+            } else {
+                if (sub == 1) { // has else branch -> push scope frame for else body
+                    if (scope_sp >= MAX_NESTING) { fault = FAULT_INVALID_PC; break; }
+                    vm_save_frame(scope_stack[scope_sp++], rf, ri, rb, rx_p, rx_d);
+                }
+                pc = jump_pc;
+            }
             break;
         }
         case OP_ELSE: {
+            if (jump_pc < 0 || jump_pc > prog_len || scope_sp <= 0) { fault = FAULT_INVALID_PC; break; }
+            vm_restore_frame(scope_stack[--scope_sp], rf, ri, rb, rx_p, rx_d);
             pc = jump_pc;
             break;
         }
         case OP_END_BLOCK: {
             if (sub == 1) { // END of FOR loop
+                if (loop_sp <= 0 || scope_sp <= 0 || jump_pc < 0 || jump_pc >= prog_len) { fault = FAULT_INVALID_PC; break; }
                 int top = loop_sp - 1;
                 int nxt = loop_iter[top] + 1;
                 if (nxt < loop_bound[top]) {
+                    if (!vm_tick_step(steps_used, max_steps, t_start_ns, max_wall_ns, fault)) break;
+                    vm_restore_frame(scope_stack[scope_sp - 1], rf, ri, rb, rx_p, rx_d);
                     loop_iter[top] = nxt;
                     ri[loop_iv_dst[top]] = nxt;
                     if (loop_idx_dim[top] == BOUND_P) rx_p[loop_idx_dst[top]] = nxt;
                     else if (loop_idx_dim[top] == BOUND_D) rx_d[loop_idx_dst[top]] = nxt;
                     pc = jump_pc + 1;
                 } else {
+                    vm_restore_frame(scope_stack[--scope_sp], rf, ri, rb, rx_p, rx_d);
                     --loop_sp;
                     ++pc;
                 }
             } else { // END of IF block
+                if (scope_sp <= 0) { fault = FAULT_INVALID_PC; break; }
+                vm_restore_frame(scope_stack[--scope_sp], rf, ri, rb, rx_p, rx_d);
                 ++pc;
             }
             break;
@@ -621,6 +700,14 @@ extern "C" int bean_vm_run_batch(
     double *out_gpu_ms
 ) {
     if (B <= 0 || T <= 0) return -1;
+    if (total_instr_words < 0 || (total_instr_words % VM_INSTR_WORDS) != 0) return -3;
+    int64_t total_instrs = (int64_t)total_instr_words / (int64_t)VM_INSTR_WORDS;
+    for (int b = 0; b < B; ++b) {
+        if (h_prog_offsets[b] < 0 || h_prog_lens[b] < 0 ||
+            (int64_t)h_prog_offsets[b] + (int64_t)h_prog_lens[b] > total_instrs) {
+            return -3;
+        }
+    }
     vm_select_best_gpu();
 
     // Compute per-slot workspace size & enforce strict state byte budget!

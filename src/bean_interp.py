@@ -38,6 +38,7 @@ DOMAIN_FAULT_PENALTIES: Dict[str, float] = {
     "oracle_budget_exceeded": 1.5e6,
     "state_budget_exceeded": 1.5e6,
     "wall_budget_exceeded": 1.5e6,
+    "invalid_pc": 2.0e6,
 }
 
 
@@ -793,8 +794,7 @@ def _interpret_core(
         raise BeanCompileError(f"Interpreter unsupported expr {type(e).__name__}")
 
     def exec_stmt(st: Stmt, env: Dict[str, Any]) -> None:
-        if budget is not None:
-            check_step_budget()
+        check_step_budget()
         if isinstance(st, ParStmt):
             bound = resolve_bound(st.bound, env)
             penv = dict(env)

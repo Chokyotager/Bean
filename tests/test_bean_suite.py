@@ -35,12 +35,13 @@ from bean_meta import (
     MetaOptimizationCampaign, TaskDistribution, TaskInstance,
 )
 from bean_alg_isa import (
-    BOUND_D, BOUND_P, BOUND_STEPS, OP_BINOP_F, OP_CAST_CONST, OP_CMP_B,
-    OP_ELSE, OP_END_BLOCK, OP_ENTER_FOR, OP_ENTER_IF, OP_GATHER,
-    OP_ORACLE_EVAL, OP_POP_OP, OP_RAND_F, OP_SAFE_IDX, OP_SCATTER,
-    OP_STORE_OUT, OP_UNOP_F, T_BEST_F, T_BEST_X, T_FIT, T_INIT_POP,
-    T_OUT_F, T_OUT_X, T_POP, T_TRIAL, audit_genome_neutrality,
-    decode_algorithmic_bytecode, encode_alg_instr,
+    BOUND_D, BOUND_P, BOUND_STEPS, CompiledBytecode, MAX_VM_JUMP_PC,
+    OP_BINOP_F, OP_CAST_CONST, OP_CMP_B, OP_ELSE, OP_END_BLOCK, OP_ENTER_FOR,
+    OP_ENTER_IF, OP_GATHER, OP_ORACLE_EVAL, OP_POP_OP, OP_RAND_F, OP_SAFE_IDX,
+    OP_SCATTER, OP_STORE_OUT, OP_UNOP_F, T_BEST_F, T_BEST_X, T_FIT,
+    T_INIT_POP, T_OUT_F, T_OUT_X, T_POP, T_TRIAL, VMInstr,
+    audit_genome_neutrality, decode_algorithmic_bytecode, encode_alg_instr,
+    pack_vm_instrs_u32,
 )
 from bean_cuda_vm import CudaAlgVM
 from bean_sched import derive_schedule_schema
@@ -1623,6 +1624,298 @@ def test_15_compositional_bytecode_frozen_objectives_and_cuda_vm() -> None:
         assert rep_w.task_details[0].domain_fault == "wall_budget_exceeded", f"{backend_name} got {rep_w.task_details[0].domain_fault}"
         assert dt_ms < 2000.0, f"{backend_name} wall-clock guard took too long ({dt_ms:.1f}ms)"
     print("  [PASS] Wall-clock budget (max_wall_ms=1.0ms on non-oracle loop) enforced consistently across FP64 interp, Native C++17 & CUDA VM")
+
+    # 15h. Adversarial Register Exhaustion & Nested Lexical Scoping Parity (CUDA VM == Native C++17 == FP64 AST)
+    # Exhaust all 24 mutable float regs rf[8..31]: rf[8] = 1.0 + 2.0 = 3.0; rf[9..31] = 0.5
+    exhaust_f = encode_alg_instr(OP_BINOP_F, 0, 1, 6, 0)  # rf[8] = 1.0 + 2.0 = 3.0
+    for _ in range(23):
+        exhaust_f += encode_alg_instr(OP_BINOP_F, 0, 3, 0, 0)  # rf[9..31] = 0.5 + 0.0
+
+    # (A) Exhausted rf[8..31] + overwrite rf[8] inside if(true) -> outer rf[8] MUST remain 3.0 after end_if!
+    g_exh_if_t = (
+        exhaust_f
+        + encode_alg_instr(OP_ENTER_IF, 0, 0, 0, 0)         # if (b[0] == true)
+        + encode_alg_instr(OP_BINOP_F, 1, 0, 6, 0)          #   wraps to rf[8] = 0.0 - 2.0 = -2.0
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)        # end_if
+        + encode_alg_instr(OP_SCATTER, 0, 3, 0, 8)          # best_x[0] := outer rf[8] (MUST be 3.0!)
+    )
+    # (B) Exhausted rf[8..31] + overwrite rf[8] inside if(false) {} else { rf[8] = -2.0 } -> outer rf[8] MUST remain 3.0!
+    g_exh_if_else = (
+        exhaust_f
+        + encode_alg_instr(OP_ENTER_IF, 0, 1, 0, 0)         # if (b[1] == false)
+        + encode_alg_instr(OP_BINOP_F, 0, 1, 1, 0)          #   then: rf[8] = 2.0
+        + encode_alg_instr(OP_ELSE, 0, 0, 0, 0)             # else
+        + encode_alg_instr(OP_BINOP_F, 1, 0, 6, 0)          #   else: wraps to rf[8] = -2.0
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)        # end_if
+        + encode_alg_instr(OP_SCATTER, 0, 3, 0, 8)          # best_x[0] := outer rf[8] (MUST be 3.0!)
+    )
+    # (C) Exhausted rf[8..31] + for loop reading outer rf[8] BEFORE overwriting rf[8] inside body!
+    # Every iteration MUST read outer rf[8] == 3.0 (NOT previous iter's -2.0!), so sum over steps=5 is 15.0!
+    g_exh_for_loop = (
+        exhaust_f
+        + encode_alg_instr(OP_ENTER_FOR, BOUND_STEPS, 0, 0, 0)  # for s in 0..5
+        + encode_alg_instr(OP_SCATTER, 1, 3, 0, 8)              #   best_x[0] += outer rf[8] (+3.0 each iter -> 15.0)
+        + encode_alg_instr(OP_BINOP_F, 1, 0, 6, 0)              #   wraps to rf[8] = -2.0 (scoped to this iter!)
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)            # end_for
+        + encode_alg_instr(OP_SAFE_IDX, (BOUND_D << 0) | 1, 1, 0, 7)  # idx_d[1] = clamp(1 + 0, D) = 1
+        + encode_alg_instr(OP_SCATTER, 0, 3, 1, 8)              # best_x[1] := outer rf[8] (MUST be 3.0!)
+    )
+    # (D) Exhaust ri[6..15] AND rx_d[1..7] + nested for->if overwriting collided loop iv & idx -> must restore!
+    exhaust_ix = []
+    for _ in range(10):
+        exhaust_ix += encode_alg_instr(OP_CAST_CONST, 1, 0, 0, 0)  # fill ri[6..15]
+    for _ in range(7):
+        exhaust_ix += encode_alg_instr(OP_SAFE_IDX, 1, 0, 0, 7)    # fill rx_d[1..7] (dim=D, clamp, off=0)
+    g_exh_nested_ix = (
+        exhaust_ix
+        + encode_alg_instr(OP_ENTER_FOR, BOUND_D, 0, 0, 0)         # for d in 0..D -> wraps to ri[6], rx_d[1]
+        + encode_alg_instr(OP_ENTER_IF, 0, 0, 0, 0)                #   if (true)
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     wraps to ri[7]
+        + encode_alg_instr(OP_SAFE_IDX, 1, 0, 0, 7)                #     wraps to rx_d[2]
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     ri[8]
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     ri[9]
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     ri[10]
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     ri[11]
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     ri[12]
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     ri[13]
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     ri[14]
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     ri[15]
+        + encode_alg_instr(OP_CAST_CONST, 1, 6, 0, 0)              #     COLLIDES with outer loop's ri[6] = 2!
+        + encode_alg_instr(OP_SAFE_IDX, 1, 0, 0, 7)                #     rx_d[3]
+        + encode_alg_instr(OP_SAFE_IDX, 1, 0, 0, 7)                #     rx_d[4]
+        + encode_alg_instr(OP_SAFE_IDX, 1, 0, 0, 7)                #     rx_d[5]
+        + encode_alg_instr(OP_SAFE_IDX, 1, 0, 0, 7)                #     rx_d[6]
+        + encode_alg_instr(OP_SAFE_IDX, 1, 0, 0, 7)                #     rx_d[7]
+        + encode_alg_instr(OP_SAFE_IDX, 1, 0, 0, 7)                #     COLLIDES with outer loop's rx_d[1] = 0!
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)               #   end_if (MUST restore ri[6]=d, rx_d[1]=d!)
+        + encode_alg_instr(OP_CAST_CONST, 0, 6, 0, 0)              #   rf[8] = f32(ri[6]) == float(d)
+        + encode_alg_instr(OP_SCATTER, 0, 3, 1, 8)                 #   best_x[rx_d[1]] := rf[8] (MUST be [0,1,2,3]!)
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)               # end_for
+    )
+
+    t_sc = TaskInstance(
+        "scope_t", {"P": 4, "D": 4},
+        {"init_pop": [0.0] * 16, "steps": 5, "seed": 7},
+        objective=FrozenObjective.quadratic((0.1, 0.2, 0.3, 0.4), (1.0, 2.0, 3.0, 4.0)),
+    )
+    sc_camp = MetaOptimizationCampaign(sig_prog, TaskDistribution("scope_dist", (t_sc,)), ResourceBudget(max_steps=50_000, max_oracle_evals=50))
+    sc_cases = [
+        ("exhaust_if_true",  g_exh_if_t,      (3.0, 0.0, 0.0, 0.0)),
+        ("exhaust_if_else",  g_exh_if_else,   (3.0, 0.0, 0.0, 0.0)),
+        ("exhaust_for_loop", g_exh_for_loop,  (15.0, 3.0, 0.0, 0.0)),
+        ("exhaust_nested_ix", g_exh_nested_ix, (0.0, 1.0, 2.0, 3.0)),
+    ]
+    sc_cands = [GBeanFile(nm, ins_p, outs_p, g, states=sts_p, oracles=ors_p) for nm, g, _ in sc_cases]
+    vm_sc_batch = vm.run_batch(
+        [c.genes for c in sc_cands], ins_p, outs_p, sts_p, ors_p,
+        [(4, 4, 5, 7, "quadratic", 10.0, [0.0] * 16, (0.1, 0.2, 0.3, 0.4), (1.0, 2.0, 3.0, 4.0), (1.0,) * 4)],
+        budget=ResourceBudget(max_steps=50_000, max_oracle_evals=50),
+        return_out_x=True,
+    )
+    for idx_s, (nm, g, exp_x) in enumerate(sc_cases):
+        cand = sc_cands[idx_s]
+        tp_s = typecheck_program(cand.program)
+        out_i = interpret_bean_safe(tp_s, t_sc.inputs, t_sc.dims, oracles={t_sc.oracle_name: t_sc.oracle_fn}, budget=sc_camp.budget)
+        comp_s = CompiledBeanAlgorithm(cand.program)
+        try:
+            out_n = comp_s.run_native(t_sc.inputs, t_sc.dims, oracles={t_sc.oracle_name: t_sc.oracle_fn}, budget=sc_camp.budget)
+        finally:
+            comp_s.close()
+        out_g = vm_sc_batch.slot_outcomes[idx_s][0]
+        assert out_i.ok and out_n.ok and out_g.ok, f"Scoping test {nm} failed: i={out_i}, n={out_n}, g={out_g}"
+        for d_i in range(4):
+            assert abs(out_i.outputs["out_x"][d_i] - exp_x[d_i]) < 1e-5, f"{nm} interp out_x[{d_i}]={out_i.outputs['out_x'][d_i]} != {exp_x[d_i]}"
+            assert abs(out_n.outputs["out_x"][d_i] - exp_x[d_i]) < 1e-5, f"{nm} native out_x[{d_i}]={out_n.outputs['out_x'][d_i]} != {exp_x[d_i]}"
+            assert abs(out_g.out_x[d_i] - exp_x[d_i]) < 1e-5, f"{nm} cuda_vm out_x[{d_i}]={out_g.out_x[d_i]} != {exp_x[d_i]}"
+        assert out_i.steps_used == out_n.steps_used == out_g.steps_used, (
+            f"{nm} step count mismatch: interp={out_i.steps_used}, native={out_n.steps_used}, cuda_vm={out_g.steps_used}"
+        )
+    print("  [PASS] Adversarial register exhaustion & nested lexical scoping (if/else/for/colliding-idx): exact out_x & steps_used across FP64 == Native C++17 == CUDA VM")
+
+    # 15i. Unified Exact Logical Instruction Accounting & Exact Boundary Enforcement across ALL 3 Backends!
+    rng_acct = random.Random(2026999)
+    acct_cases = [
+        ("straight_12", straight_g[:48], 4),
+        ("if_true_no_else", g_exh_if_t, 5),
+        ("if_false_no_else", encode_alg_instr(OP_ENTER_IF, 0, 1, 0, 0) + encode_alg_instr(OP_BINOP_F, 0, 1, 2, 0) + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0), 4),
+        ("if_else_false", g_exh_if_else, 5),
+        ("zero_trip_for", encode_alg_instr(OP_ENTER_FOR, BOUND_STEPS, 0, 0, 0) + encode_alg_instr(OP_BINOP_F, 0, 1, 2, 0) + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0), 0),
+        ("assembled_opt", assembled_g, 6),
+    ] + [(f"rand_acct_{k}", [rng_acct.randrange(256) for _ in range(32)], 4) for k in range(5)]
+
+    for nm, g_a, n_steps in acct_cases:
+        cand_a = GBeanFile(nm, ins_p, outs_p, g_a, states=sts_p, oracles=ors_p)
+        t_a = TaskInstance(
+            f"acct_{nm}", {"P": 4, "D": 4},
+            {"init_pop": [0.25] * 16, "steps": n_steps, "seed": 13},
+            objective=FrozenObjective.quadratic((0.1, -0.2, 0.3, -0.4), (1.0,) * 4),
+        )
+        c_open = MetaOptimizationCampaign(sig_prog, TaskDistribution(f"d_{nm}", (t_a,)), ResourceBudget(max_steps=100_000, max_oracle_evals=100))
+        ri = c_open.evaluate_algorithm(cand_a, mode="interpreter")
+        rn = c_open.evaluate_algorithm(cand_a, mode="native")
+        rg = c_open.evaluate_batch_cuda_vm([cand_a], vm=vm)[0][0]
+        assert ri.total_steps == rn.total_steps == rg.total_steps, (
+            f"Unified step mismatch on {nm}: interp={ri.total_steps}, native={rn.total_steps}, cuda_vm={rg.total_steps}"
+        )
+        assert ri.passed == rn.passed == rg.passed
+        if ri.passed and ri.total_steps >= 2:
+            exact_s = ri.total_steps
+            c_eq = MetaOptimizationCampaign(sig_prog, TaskDistribution(f"deq_{nm}", (t_a,)), ResourceBudget(max_steps=exact_s, max_oracle_evals=100))
+            c_m1 = MetaOptimizationCampaign(sig_prog, TaskDistribution(f"dm1_{nm}", (t_a,)), ResourceBudget(max_steps=exact_s - 1, max_oracle_evals=100))
+            for b_lbl, r_eq, r_m1 in [
+                ("FP64", c_eq.evaluate_algorithm(cand_a, mode="interpreter"), c_m1.evaluate_algorithm(cand_a, mode="interpreter")),
+                ("Native", c_eq.evaluate_algorithm(cand_a, mode="native"), c_m1.evaluate_algorithm(cand_a, mode="native")),
+                ("CUDA_VM", c_eq.evaluate_batch_cuda_vm([cand_a], vm=vm)[0][0], c_m1.evaluate_batch_cuda_vm([cand_a], vm=vm)[0][0]),
+            ]:
+                assert r_eq.passed and r_eq.total_steps == exact_s, f"{b_lbl} failed at exact max_steps={exact_s} on {nm}: {r_eq}"
+                assert not r_m1.passed and r_m1.task_details[0].domain_fault == "step_budget_exceeded" and r_m1.total_steps == exact_s - 1, (
+                    f"{b_lbl} failed exact boundary max_steps={exact_s - 1} on {nm}: {r_m1}"
+                )
+    print(f"  [PASS] Unified exact logical step accounting & exact (S vs S-1) boundary parity across all 3 backends on {len(acct_cases)} control-flow & random genomes")
+
+    # 15j. Adversarial Mutable Class Attributes, Inherited MRO Attributes, Properties & Method Monkey-Patching on FrozenObjective!
+    class _BaseCfg:
+        BIAS = 0.5
+
+    class _SubCfg(_BaseCfg):
+        SCALE = 2.0
+        WEIGHTS = [1.0, 3.0]
+
+        @classmethod
+        def get_scale(cls) -> float:
+            return cls.SCALE
+
+        @staticmethod
+        def shift_val() -> float:
+            return _SubCfg.BIAS
+
+    class _CallableObj:
+        GAIN = 1.5
+        _hidden_bias = 0.25
+
+        @property
+        def bias(self) -> float:
+            return self._hidden_bias
+
+        def __call__(self, x: tuple[float, ...]) -> float:
+            return self.GAIN * sum((xi - self.bias) ** 2 for xi in x)
+
+    o_cls_scalar = FrozenObjective.from_callable(lambda x: _SubCfg.SCALE * sum(v * v for v in x))
+    o_cls_list   = FrozenObjective.from_callable(lambda x: sum((v - _SubCfg.WEIGHTS[0]) ** 2 for v in x))
+    o_cls_mro    = FrozenObjective.from_callable(lambda x: sum((v - _SubCfg.BIAS) ** 2 for v in x))
+    o_cls_cm     = FrozenObjective.from_callable(lambda x: _SubCfg.get_scale() * sum(v * v for v in x))
+    inst_obj     = _CallableObj()
+    o_inst_cattr = FrozenObjective.from_callable(inst_obj)
+    o_inst_meth  = FrozenObjective.from_callable(inst_obj)
+    o_inst_prop  = FrozenObjective.from_callable(inst_obj)
+    for o_chk in (o_cls_scalar, o_cls_list, o_cls_mro, o_cls_cm, o_inst_cattr, o_inst_meth, o_inst_prop):
+        _ = o_chk((0.1, 0.2))
+
+    # 1. Direct class scalar mutation
+    _SubCfg.SCALE = -99.0
+    for lbl, obj_t in [("class_scalar", o_cls_scalar), ("classmethod_dep", o_cls_cm)]:
+        try:
+            obj_t((0.1, 0.2))
+        except BeanCompileError as err:
+            assert "integrity" in str(err).lower()
+        else:
+            raise AssertionError(f"FrozenObjective missed {lbl} mutation!")
+    _SubCfg.SCALE = 2.0
+
+    # 2. Direct class mutable container mutation
+    _SubCfg.WEIGHTS[0] = 999.0
+    try:
+        o_cls_list((0.1, 0.2))
+    except BeanCompileError as err:
+        assert "integrity" in str(err).lower()
+    else:
+        raise AssertionError("FrozenObjective missed class list attribute mutation!")
+    _SubCfg.WEIGHTS[0] = 1.0
+
+    # 3. Inherited MRO base-class attribute mutation
+    _BaseCfg.BIAS = -42.0
+    try:
+        o_cls_mro((0.1, 0.2))
+    except BeanCompileError as err:
+        assert "integrity" in str(err).lower()
+    else:
+        raise AssertionError("FrozenObjective missed inherited MRO base-class attribute mutation!")
+    _BaseCfg.BIAS = 0.5
+
+    # 4. Callable instance's class attribute mutation
+    _CallableObj.GAIN = -50.0
+    try:
+        o_inst_cattr((0.1, 0.2))
+    except BeanCompileError as err:
+        assert "integrity" in str(err).lower()
+    else:
+        raise AssertionError("FrozenObjective missed callable instance class-attribute mutation!")
+    _CallableObj.GAIN = 1.5
+
+    # 5. Monkey-patching class __call__ method
+    orig_call = _CallableObj.__call__
+    _CallableObj.__call__ = lambda self, x: -9999.0  # type: ignore[method-assign]
+    try:
+        o_inst_meth((0.1, 0.2))
+    except BeanCompileError as err:
+        assert "integrity" in str(err).lower()
+    else:
+        raise AssertionError("FrozenObjective missed class __call__ monkey-patching!")
+    _CallableObj.__call__ = orig_call  # type: ignore[method-assign]
+
+    # 6. Property-backed class attribute mutation
+    _CallableObj._hidden_bias = 77.0
+    try:
+        o_inst_prop((0.1, 0.2))
+    except BeanCompileError as err:
+        assert "integrity" in str(err).lower()
+    else:
+        raise AssertionError("FrozenObjective missed property-backed class attribute mutation!")
+    _CallableObj._hidden_bias = 0.25
+    print("  [PASS] FrozenObjective caught class scalar, class container, inherited MRO, callable-instance class attr, __call__ monkey-patch & property-backed tampering")
+
+    # 15k. Jump-Address Overflow Prevention (>65,536-instruction program + explicit out-of-range rejection!)
+    n_skip = 70_000
+    # if (b[1] == false) { 70,000 skipped instructions } -> rf[8] = 2.5 -> out_x[0] = 2.5 -> out_f[0] = 2.5
+    # OP_CAST_CONST sub=2: ((b1 - 128) + ((b2 & 0xF) - 8)/16) / 32 = 2.5 -> b1 = 208, b2 = 8
+    g_big_jump = (
+        encode_alg_instr(OP_ENTER_IF, 0, 1, 0, 0)
+        + encode_alg_instr(OP_BINOP_F, 0, 1, 2, 0) * n_skip
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)
+        + encode_alg_instr(OP_CAST_CONST, 2, 208, 8, 0)  # rf[8] = 2.5
+        + encode_alg_instr(OP_STORE_OUT, 0, 0, 0, 8)     # out_x[0] := 2.5
+        + encode_alg_instr(OP_STORE_OUT, 0, 1, 0, 8)     # out_f[0] := 2.5
+    )
+    cb_big = decode_algorithmic_bytecode(ins_p, outs_p, sts_p, ors_p, g_big_jump)
+    assert cb_big.instrs[0].jump_pc == n_skip + 2 and cb_big.instrs[0].jump_pc > 65535
+    big_cand = GBeanFile("big_jump_70k", ins_p, outs_p, g_big_jump, states=sts_p, oracles=ors_p)
+    t_big = TaskInstance("big_j", {"P": 2, "D": 4}, {"init_pop": [0.0] * 8, "steps": 2, "seed": 1}, objective=FrozenObjective.quadratic((0.0,) * 4, (1.0,) * 4))
+    c_big = MetaOptimizationCampaign(sig_prog, TaskDistribution("big_j_dist", (t_big,)), ResourceBudget(max_steps=100, max_oracle_evals=10))
+    r_big_i = c_big.evaluate_algorithm(big_cand, mode="interpreter")
+    r_big_g = c_big.evaluate_batch_cuda_vm([big_cand], vm=vm)[0][0]
+    assert r_big_i.passed and r_big_g.passed, f"70k-instr jump failed: interp={r_big_i}, gpu={r_big_g}"
+    assert r_big_i.total_steps == r_big_g.total_steps == 4, f"Expected exact 4 logical steps, got i={r_big_i.total_steps}, g={r_big_g.total_steps}"
+    assert abs(r_big_i.mean_objective - 6.25) < 1e-4 and abs(r_big_g.mean_objective - 6.25) < 1e-4, (
+        f"70k-instr jump sentinel mismatch: i={r_big_i.mean_objective}, g={r_big_g.mean_objective}"
+    )
+
+    # Explicit rejection of overflowing / negative / out-of-bounds jump_pc in pack_vm_instrs_u32!
+    for bad_lbl, bad_jpc in [
+        ("overflow_32bit", MAX_VM_JUMP_PC + 1),
+        ("negative_jump", -1),
+        ("oob_jump", 10),
+    ]:
+        bad_cb = CompiledBytecode(
+            instrs=[VMInstr(OP_ENTER_IF, 0, 0, 1, 0, 0, jump_pc=bad_jpc)],
+            layout=cb_big.layout, consumed_bytes=4, raw_gene_len=4,
+        )
+        try:
+            pack_vm_instrs_u32(bad_cb)
+        except BeanCompileError:
+            pass
+        else:
+            raise AssertionError(f"pack_vm_instrs_u32 silently accepted invalid jump_pc ({bad_lbl}: {bad_jpc})!")
+    print(f"  [PASS] Jump-address overflow prevention: 70,000-instr jump (jump_pc={cb_big.instrs[0].jump_pc} > 65535) exact FP64==CUDA VM + invalid jump_pc explicitly rejected")
 
 
 def main() -> int:
