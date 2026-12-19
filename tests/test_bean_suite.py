@@ -39,8 +39,8 @@ from bean_alg_isa import (
     OP_ELSE, OP_END_BLOCK, OP_ENTER_FOR, OP_ENTER_IF, OP_GATHER,
     OP_ORACLE_EVAL, OP_POP_OP, OP_RAND_F, OP_SAFE_IDX, OP_SCATTER,
     OP_STORE_OUT, OP_UNOP_F, T_BEST_F, T_BEST_X, T_FIT, T_INIT_POP,
-    T_OUT_F, T_OUT_X, T_POP, T_TRIAL, decode_algorithmic_bytecode,
-    encode_alg_instr,
+    T_OUT_F, T_OUT_X, T_POP, T_TRIAL, audit_genome_neutrality,
+    decode_algorithmic_bytecode, encode_alg_instr,
 )
 from bean_cuda_vm import CudaAlgVM
 from bean_sched import derive_schedule_schema
@@ -1152,30 +1152,81 @@ def test_14_nested_meta_optimization_and_isolation() -> None:
     )
 
 
+# Module-level mutable globals used exclusively to test FrozenObjective global-tamper detection in Test 15b.
+_T15_GLOBAL_SCALAR = 1.25
+_T15_GLOBAL_LIST = [1.0, 2.0]
+_T15_GLOBAL_DICT = {"scale": 2.0}
+_T15_HELPER_BIAS = 0.5
+
+
+def _t15_helper_fn(v: float) -> float:
+    return (v - _T15_HELPER_BIAS) ** 2
+
+
 def test_15_compositional_bytecode_frozen_objectives_and_cuda_vm() -> None:
-    print("\n=== [TEST 15] Compositional Bytecode (0 Unused Genes), Frozen Objectives, Strict Budgets & Compile-Once CUDA VM ===")
+    print("\n=== [TEST 15] Compositional Bytecode, Neutrality Audit, Frozen Objectives, Cross-Backend Budgets & 256D CUDA VM ===")
     import random
+    import time
 
     sig_prog = parse_bean_file(str(ROOT / "examples/meta_anneal_opt.bean"))
     ins_p, outs_p, sts_p, ors_p = sig_prog.inputs, sig_prog.outputs, sig_prog.states, sig_prog.oracles
 
-    # 15a. Zero unused genes across an 80-byte (20-instruction) compositional genome!
+    # 15a. Full-length parsing (no fixed length truncation) + empirical genome neutrality audit!
     base_80 = [(i * 37 + 13) & 0xFF for i in range(80)]
     cb_80 = decode_algorithmic_bytecode(ins_p, outs_p, sts_p, ors_p, base_80)
     assert cb_80.consumed_bytes == 80 and cb_80.raw_gene_len == 80
     ast_80 = decode_total_genome("comp_80", ins_p, outs_p, base_80, states=sts_p, oracles=ors_p)
     typecheck_program(ast_80)
-    active_slots = 0
+    active_op_slots = 0
     for k in range(20):
         mut = list(base_80)
         mut[k * 4] = (mut[k * 4] + 1) & 0xFF  # mutate opcode byte at instruction k (0..19)
         ast_m = decode_total_genome("comp_80", ins_p, outs_p, mut, states=sts_p, oracles=ors_p)
         if ast_m != ast_80:
-            active_slots += 1
-    assert active_slots == 20, f"Found unused instruction slots: only {active_slots}/20 active!"
-    print("  [PASS] 20/20 instruction slots (bytes 0..79) actively decoded with ZERO unused genes")
+            active_op_slots += 1
+    assert active_op_slots == 20, f"Expected all 20 opcode words parsed without truncation, got {active_op_slots}/20!"
 
-    # 15b. Frozen objective implementations & parameters (tamper-evident!)
+    # Audit per-byte syntactic & semantic neutrality honestly (no unsupported zero-unused-gene claim!)
+    audit_80 = audit_genome_neutrality(base_80, ins_p, outs_p, sts_p, ors_p)
+    assert audit_80.total_bytes == 80
+    assert audit_80.syntactically_active_bytes + audit_80.syntactically_neutral_bytes == 80
+    assert 0.0 <= audit_80.syntactic_neutrality_rate <= 1.0
+
+    # Explicit genome containing known syntactically neutral operand bytes (OP_ENTER_FOR b2,b3 & OP_END_BLOCK b1,b2,b3)
+    # and a dead SSA instruction (syntactically active, semantically neutral)
+    probe_g = (
+        encode_alg_instr(OP_ENTER_FOR, BOUND_D, 0, 99, 77)  # b2=99, b3=77 are unused operand bytes -> syntactically neutral!
+        + encode_alg_instr(OP_BINOP_F, 0, 1, 2, 0)          # dead SSA reg -> syntactically active, semantically neutral!
+        + encode_alg_instr(OP_END_BLOCK, 0, 11, 22, 33)     # b1,b2,b3 unused -> syntactically neutral!
+    )
+    audit_probe_task = TaskInstance(
+        "neutral_probe", {"P": 2, "D": 4},
+        {"init_pop": [0.5] * 8, "steps": 2, "seed": 1},
+        objective=FrozenObjective.quadratic((0.0,) * 4, (1.0,) * 4),
+    )
+
+    def _eval_probe_genes(g: list[int]) -> tuple[bool, tuple[float, ...]]:
+        gp = decode_total_genome("np", ins_p, outs_p, g, states=sts_p, oracles=ors_p)
+        out = interpret_bean_safe(
+            typecheck_program(gp), audit_probe_task.inputs, audit_probe_task.dims,
+            oracles={audit_probe_task.oracle_name: audit_probe_task.oracle_fn},
+            budget=ResourceBudget(max_steps=5000, max_oracle_evals=10),
+        )
+        return (out.ok, tuple(round(v, 5) for v in out.outputs.get("out_x", ())))
+
+    audit_probe = audit_genome_neutrality(probe_g, ins_p, outs_p, sts_p, ors_p, eval_fn=_eval_probe_genes)
+    assert 2 in audit_probe.syntactically_neutral_positions and 3 in audit_probe.syntactically_neutral_positions
+    assert audit_probe.syntactically_neutral_bytes >= 5
+    assert audit_probe.semantically_neutral_bytes is not None
+    assert audit_probe.semantically_neutral_bytes > audit_probe.syntactically_neutral_bytes
+    print(
+        f"  [PASS] 20/20 words parsed without truncation; neutrality audit on 80B genome: "
+        f"syn_active={audit_80.syntactically_active_bytes}/80, syn_neutral={audit_80.syntactically_neutral_bytes}/80 "
+        f"({audit_80.syntactic_neutrality_rate:.1%}); probe syn={audit_probe.syntactically_neutral_bytes}/12, "
+        f"sem={audit_probe.semantically_neutral_bytes}/12"
+    )
+
+    # 15b. Frozen objective implementations & parameters (closures + mutable globals tamper-evident!)
     sh_mut = [0.5, -0.5, 1.0, -1.0]
     sc_mut = [1.0, 2.0, 1.5, 0.5]
     obj_q = FrozenObjective.quadratic(sh_mut, sc_mut)
@@ -1203,6 +1254,71 @@ def test_15_compositional_bytecode_frozen_objectives_and_cuda_vm() -> None:
         print(f"  [PASS] FrozenObjective caught closure parameter tampering: {err}")
     else:
         raise AssertionError("FrozenObjective failed to detect closure tampering!")
+
+    # Mutable global dependencies (scalar reassignment, list mutation, dict mutation, helper global mutation)!
+    global _T15_GLOBAL_SCALAR, _T15_HELPER_BIAS
+    orig_scalar, orig_list, orig_dict, orig_bias = (
+        _T15_GLOBAL_SCALAR, list(_T15_GLOBAL_LIST), dict(_T15_GLOBAL_DICT), _T15_HELPER_BIAS,
+    )
+    try:
+        def global_scalar_obj(x: tuple[float, ...]) -> float:
+            return sum((xi - _T15_GLOBAL_SCALAR) ** 2 for xi in x)
+
+        def global_list_obj(x: tuple[float, ...]) -> float:
+            return sum((xi - _T15_GLOBAL_LIST[0]) ** 2 for xi in x) + _T15_GLOBAL_LIST[1]
+
+        def global_dict_obj(x: tuple[float, ...]) -> float:
+            return _T15_GLOBAL_DICT["scale"] * sum(xi * xi for xi in x)
+
+        def global_helper_obj(x: tuple[float, ...]) -> float:
+            return sum(_t15_helper_fn(xi) for xi in x)
+
+        o_gs = FrozenObjective.from_callable(global_scalar_obj)
+        o_gl = FrozenObjective.from_callable(global_list_obj)
+        o_gd = FrozenObjective.from_callable(global_dict_obj)
+        o_gh = FrozenObjective.from_callable(global_helper_obj)
+        _ = (o_gs((0.2, 0.3)), o_gl((0.2, 0.3)), o_gd((0.2, 0.3)), o_gh((0.2, 0.3)))
+
+        _T15_GLOBAL_SCALAR = -77.0
+        for lbl, fn_check in [("global_scalar", o_gs)]:
+            try:
+                fn_check((0.2, 0.3))
+            except BeanCompileError as err:
+                assert "integrity" in str(err).lower()
+            else:
+                raise AssertionError(f"FrozenObjective failed to detect {lbl} tampering!")
+
+        _T15_GLOBAL_LIST[0] = 999.0
+        try:
+            o_gl((0.2, 0.3))
+        except BeanCompileError as err:
+            assert "integrity" in str(err).lower()
+        else:
+            raise AssertionError("FrozenObjective failed to detect global list tampering!")
+
+        _T15_GLOBAL_DICT["scale"] = -42.0
+        try:
+            o_gd((0.2, 0.3))
+        except BeanCompileError as err:
+            assert "integrity" in str(err).lower()
+        else:
+            raise AssertionError("FrozenObjective failed to detect global dict tampering!")
+
+        _T15_HELPER_BIAS = 123.0
+        try:
+            o_gh((0.2, 0.3))
+        except BeanCompileError as err:
+            assert "integrity" in str(err).lower()
+        else:
+            raise AssertionError("FrozenObjective failed to detect helper global tampering!")
+
+        print("  [PASS] FrozenObjective caught mutable global scalar, list, dict, and helper-function dependency tampering")
+    finally:
+        _T15_GLOBAL_SCALAR = orig_scalar
+        _T15_GLOBAL_LIST[:] = orig_list
+        _T15_GLOBAL_DICT.clear()
+        _T15_GLOBAL_DICT.update(orig_dict)
+        _T15_HELPER_BIAS = orig_bias
 
     # Swapping callable implementation on FrozenObjective MUST fail SHA-256 integrity verification!
     obj_c2 = FrozenObjective.from_callable(lambda x: sum(v * v for v in x))
@@ -1388,6 +1504,125 @@ def test_15_compositional_bytecode_frozen_objectives_and_cuda_vm() -> None:
         f"  [PASS] nested GPU Bean-on-Bean meta-optimization (15 gens x 32x2=960 runs in {total_gpu_ms:.2f}ms total GPU): "
         f"best_sched_loss={best_n_loss:.3f} (Lean4 0 sorry + native==interp)"
     )
+
+    # 15f. Cross-Backend Regression up to D = 256 (CUDA VM == FP64 AST Interpreter == Native C++17)
+    # Explicitly puts non-zero targets/shifts in indices 64..D-1 so any 64-element truncation fails immediately!
+    rng_hi = random.Random(2026256)
+    hi_rand_g1 = [rng_hi.randrange(256) for _ in range(32)]
+    hi_rand_g2 = [rng_hi.randrange(256) for _ in range(40)]
+    hi_cands = [
+        GBeanFile("hi_asm", ins_p, outs_p, assembled_g, states=sts_p, oracles=ors_p),
+        GBeanFile("hi_r1", ins_p, outs_p, hi_rand_g1, states=sts_p, oracles=ors_p),
+        GBeanFile("hi_r2", ins_p, outs_p, hi_rand_g2, states=sts_p, oracles=ors_p),
+    ]
+    for D_hi in (64, 128, 256):
+        P_hi = 4
+        init_hi = [rng_hi.uniform(-1.0, 1.0) for _ in range(P_hi * D_hi)]
+        sh_hi = [0.0 if i < 64 else (0.5 + 0.01 * (i % 25)) for i in range(D_hi)]
+        sc_hi = [1.0 + 0.25 * (i % 5) for i in range(D_hi)]
+        sh_alt = [(-0.3 if (i % 2 == 0) else 0.4) * (1.0 if i < 64 else 1.5) for i in range(D_hi)]
+        lim_hi = [2 + (i % 4) for i in range(D_hi)]
+        opt_hi = [float(i % lim_hi[i]) for i in range(D_hi)]
+        wt_hi = [0.5 + 0.1 * (i % 7) for i in range(D_hi)]
+
+        hi_tasks = (
+            TaskInstance(f"q_{D_hi}", {"P": P_hi, "D": D_hi}, {"init_pop": init_hi, "steps": 4, "seed": 101}, objective=FrozenObjective.quadratic(sh_hi, sc_hi)),
+            TaskInstance(f"r_{D_hi}", {"P": P_hi, "D": D_hi}, {"init_pop": init_hi, "steps": 4, "seed": 102}, objective=FrozenObjective.rosenbrock(sh_alt, alpha=5.0)),
+            TaskInstance(f"ras_{D_hi}", {"P": P_hi, "D": D_hi}, {"init_pop": init_hi, "steps": 4, "seed": 103}, objective=FrozenObjective.rastrigin(sh_alt)),
+            TaskInstance(f"ack_{D_hi}", {"P": P_hi, "D": D_hi}, {"init_pop": init_hi, "steps": 4, "seed": 104}, objective=FrozenObjective.ackley(sh_alt)),
+            TaskInstance(f"sch_{D_hi}", {"P": P_hi, "D": D_hi}, {"init_pop": init_hi, "steps": 4, "seed": 105}, objective=FrozenObjective.schedule_landscape(opt_hi, lim_hi, wt_hi)),
+        )
+        hi_budget = ResourceBudget(max_steps=200_000, max_oracle_evals=100, max_state_bytes=4 * 1024 * 1024)
+        hi_camp = MetaOptimizationCampaign(sig_prog, TaskDistribution(f"hi_d{D_hi}", hi_tasks), hi_budget)
+
+        gpu_hi, gpu_hi_ms = hi_camp.evaluate_batch_cuda_vm(hi_cands, vm=vm)
+        max_hi_err = 0.0
+        for ci, cand in enumerate(hi_cands):
+            int_hi = hi_camp.evaluate_algorithm(cand, mode="interpreter", check_lean=False)
+            nat_hi = hi_camp.evaluate_algorithm(cand, mode="native", check_lean=False)
+            assert gpu_hi[ci].passed == int_hi.passed == nat_hi.passed, (
+                f"D={D_hi} cand {ci} pass mismatch: gpu={gpu_hi[ci].status}, int={int_hi.status}, nat={nat_hi.status}"
+            )
+            assert gpu_hi[ci].total_oracle_evals == int_hi.total_oracle_evals == nat_hi.total_oracle_evals
+            for tg, ti, tn in zip(gpu_hi[ci].task_details, int_hi.task_details, nat_hi.task_details):
+                assert tg.ok == ti.ok == tn.ok
+                if tg.ok:
+                    tol = 1e-2 + 2e-4 * max(abs(ti.verified_objective), 1.0)
+                    e_gi = abs(tg.verified_objective - ti.verified_objective)
+                    e_ni = abs(tn.verified_objective - ti.verified_objective)
+                    max_hi_err = max(max_hi_err, e_gi, e_ni)
+                    assert e_gi <= tol, f"D={D_hi} {tg.task_id} CUDA VM vs FP64 err {e_gi:.3e} > {tol:.3e} ({tg.verified_objective} vs {ti.verified_objective})"
+                    assert e_ni <= tol, f"D={D_hi} {tg.task_id} Native vs FP64 err {e_ni:.3e} > {tol:.3e} ({tn.verified_objective} vs {ti.verified_objective})"
+        print(f"  [PASS] D={D_hi} cross-backend parity (CUDA VM == Native C++17 == FP64 AST) across 3 genomes x 5 objectives ({gpu_hi_ms:.2f}ms, max_err={max_hi_err:.2e})")
+
+    # Direct tail-sensitivity proof at D=256: tail shift on indices 64..255 MUST change GPU objective!
+    zero_g = encode_alg_instr(OP_CAST_CONST, 2, 128, 8, 0)  # no-op -> out_x == [0.0]*256
+    zero_cand = GBeanFile("tail_chk", ins_p, outs_p, zero_g, states=sts_p, oracles=ors_p)
+    t_tail_0 = TaskInstance("tail0", {"P": 2, "D": 256}, {"init_pop": [0.0] * 512, "steps": 1, "seed": 1}, objective=FrozenObjective.quadratic([0.0] * 256, [1.0] * 256))
+    t_tail_1 = TaskInstance("tail1", {"P": 2, "D": 256}, {"init_pop": [0.0] * 512, "steps": 1, "seed": 1}, objective=FrozenObjective.quadratic([0.0] * 64 + [1.0] * 192, [1.0] * 256))
+    c_tail = MetaOptimizationCampaign(sig_prog, TaskDistribution("tail_256", (t_tail_0, t_tail_1)), ResourceBudget(max_steps=50_000, max_oracle_evals=10))
+    r_tail, _ = c_tail.evaluate_batch_cuda_vm([zero_cand], vm=vm)
+    assert r_tail[0].passed
+    assert abs(r_tail[0].task_details[0].verified_objective - 0.0) < 1e-4
+    assert abs(r_tail[0].task_details[1].verified_objective - 192.0) < 1e-2, f"Expected tail sum 192.0, got {r_tail[0].task_details[1].verified_objective}"
+    print("  [PASS] D=256 tail-index sensitivity verified on CUDA VM (indices 64..255 contribute exact 192.0)")
+
+    # 15g. Consistent instruction-level (`max_steps`) & wall-clock (`max_wall_ms`) budgets across ALL 3 backends!
+    # Straight-line loop-free 20-instruction genome (0 loops, 0 oracle calls)
+    straight_g = []
+    for _ in range(20):
+        straight_g.extend(encode_alg_instr(OP_BINOP_F, 0, 1, 2, 0))
+    straight_cand = GBeanFile("straight_20", ins_p, outs_p, straight_g, states=sts_p, oracles=ors_p)
+    t_b = TaskInstance("budget_t", {"P": 4, "D": 4}, {"init_pop": [0.5] * 16, "steps": 4, "seed": 7}, objective=FrozenObjective.quadratic((0.0,) * 4, (1.0,) * 4))
+
+    tight_step_camp = MetaOptimizationCampaign(sig_prog, TaskDistribution("straight_tight", (t_b,)), ResourceBudget(max_steps=8, max_oracle_evals=10))
+    ok_step_camp = MetaOptimizationCampaign(sig_prog, TaskDistribution("straight_ok", (t_b,)), ResourceBudget(max_steps=200, max_oracle_evals=10))
+    for backend_name, rep_tight, rep_ok in [
+        ("FP64 interp", tight_step_camp.evaluate_algorithm(straight_cand, mode="interpreter"), ok_step_camp.evaluate_algorithm(straight_cand, mode="interpreter")),
+        ("Native C++17", tight_step_camp.evaluate_algorithm(straight_cand, mode="native"), ok_step_camp.evaluate_algorithm(straight_cand, mode="native")),
+        ("CUDA VM", tight_step_camp.evaluate_batch_cuda_vm([straight_cand], vm=vm)[0][0], ok_step_camp.evaluate_batch_cuda_vm([straight_cand], vm=vm)[0][0]),
+    ]:
+        assert not rep_tight.passed and rep_tight.status == "BUDGET_EXCEEDED", f"{backend_name} failed to enforce straight-line step budget: {rep_tight}"
+        assert rep_tight.task_details[0].domain_fault == "step_budget_exceeded"
+        assert rep_tight.task_details[0].steps_used <= 8, f"{backend_name} steps_used={rep_tight.task_details[0].steps_used} > 8"
+        assert rep_ok.passed, f"{backend_name} rejected valid straight-line genome under max_steps=200: {rep_ok}"
+    print("  [PASS] Straight-line (loop-free) step budget enforced consistently across FP64 interp, Native C++17 & CUDA VM")
+
+    # Wall-clock budget (`max_wall_ms`) on a heavy non-oracle nested loop across ALL 3 backends!
+    heavy_loop_g = (
+        encode_alg_instr(OP_ENTER_FOR, BOUND_STEPS, 0, 0, 0)
+        + encode_alg_instr(OP_ENTER_FOR, BOUND_P, 0, 0, 0)
+        + encode_alg_instr(OP_ENTER_FOR, BOUND_D, 0, 0, 0)
+        + encode_alg_instr(OP_BINOP_F, 0, 1, 2, 0)
+        + encode_alg_instr(OP_BINOP_F, 2, 8, 3, 0)
+        + encode_alg_instr(OP_SCATTER, 0, 0, 1 | (1 << 3), 9)
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)
+        + encode_alg_instr(OP_END_BLOCK, 0, 0, 0, 0)
+    )
+    heavy_cand = GBeanFile("heavy_wall", ins_p, outs_p, heavy_loop_g, states=sts_p, oracles=ors_p)
+    t_wall = TaskInstance(
+        "wall_t", {"P": 64, "D": 64},
+        {"init_pop": [0.1] * (64 * 64), "steps": 5000, "seed": 9},
+        objective=FrozenObjective.quadratic((0.0,) * 64, (1.0,) * 64),
+    )
+    wall_camp = MetaOptimizationCampaign(
+        sig_prog,
+        TaskDistribution("wall_dist", (t_wall,)),
+        ResourceBudget(max_steps=500_000_000, max_oracle_evals=10, max_state_bytes=4 * 1024 * 1024, max_wall_ms=1.0),
+    )
+    for backend_name, runner in [
+        ("FP64 interp", lambda: wall_camp.evaluate_algorithm(heavy_cand, mode="interpreter")),
+        ("Native C++17", lambda: wall_camp.evaluate_algorithm(heavy_cand, mode="native")),
+        ("CUDA VM", lambda: wall_camp.evaluate_batch_cuda_vm([heavy_cand], vm=vm)[0][0]),
+    ]:
+        t_s = time.perf_counter()
+        rep_w = runner()
+        dt_ms = (time.perf_counter() - t_s) * 1000.0
+        assert not rep_w.passed and rep_w.status == "BUDGET_EXCEEDED", f"{backend_name} failed to enforce wall_budget: {rep_w}"
+        assert rep_w.task_details[0].domain_fault == "wall_budget_exceeded", f"{backend_name} got {rep_w.task_details[0].domain_fault}"
+        assert dt_ms < 2000.0, f"{backend_name} wall-clock guard took too long ({dt_ms:.1f}ms)"
+    print("  [PASS] Wall-clock budget (max_wall_ms=1.0ms on non-oracle loop) enforced consistently across FP64 interp, Native C++17 & CUDA VM")
 
 
 def main() -> int:

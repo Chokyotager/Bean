@@ -29,6 +29,7 @@ FAULT_CODE_TO_NAME: Dict[int, Optional[str]] = {
     1: "step_budget_exceeded",
     2: "oracle_budget_exceeded",
     3: "state_budget_exceeded",
+    4: "wall_budget_exceeded",
     10: "div_by_zero",
     11: "log_domain",
     12: "sqrt_domain",
@@ -108,6 +109,7 @@ def _get_vm_lib() -> ctypes.CDLL:
         ctypes.c_int32,                       # max_steps
         ctypes.c_int32,                       # max_evals
         ctypes.c_int32,                       # max_state_bytes
+        ctypes.c_double,                      # max_wall_ms
         ctypes.POINTER(_CSlotResult),         # h_results
         ctypes.POINTER(ctypes.c_float),       # h_out_xs
         ctypes.c_int32,                       # max_D
@@ -206,6 +208,7 @@ class CudaAlgVM:
             c_init, len(all_init_pops),
             c_sh, c_sc, c_wt, len(all_shifts),
             int(budget.max_steps), int(budget.max_oracle_evals), int(budget.max_state_bytes),
+            float(budget.max_wall_ms),
             c_res,
             c_out_xs if c_out_xs is not None else ctypes.POINTER(ctypes.c_float)(),
             max_D,

@@ -520,7 +520,7 @@ def _interpret_core(
                     "step_budget_exceeded", f"Step budget exceeded ({cnt['steps']} >= {budget.max_steps})"
                 )
             cnt["steps"] += 1
-            if (cnt["steps"] & 1023) == 0:
+            if (cnt["steps"] & 63) == 0:
                 if (time.perf_counter() - t_start) * 1000.0 > budget.max_wall_ms:
                     raise BeanNumericalDomainError(
                         "wall_budget_exceeded", f"Wall time exceeded {budget.max_wall_ms} ms"
@@ -862,6 +862,11 @@ def _interpret_core(
     root_env = dict(base_env)
     for st in prog.body:
         exec_stmt(st, root_env)
+
+    if budget is not None and (time.perf_counter() - t_start) * 1000.0 > budget.max_wall_ms:
+        raise BeanNumericalDomainError(
+            "wall_budget_exceeded", f"Wall time exceeded {budget.max_wall_ms} ms"
+        )
 
     return outputs, state_bufs
 

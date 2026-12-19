@@ -260,7 +260,7 @@ def _decode_algorithmic_genome(
     oracles: List[OracleDecl],
     genes: List[int],
 ) -> BeanProgram:
-    """100% compositional, structurally valid bytecode decoder (ZERO predefined search strategies, ZERO unused genes)."""
+    """100% compositional, structurally valid bytecode decoder (no predefined search strategies, no fixed length truncation)."""
     from bean_alg_isa import bytecode_to_bean_program
     return bytecode_to_bean_program(name, inputs, outputs, states, oracles, genes)
 

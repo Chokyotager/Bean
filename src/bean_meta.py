@@ -17,14 +17,17 @@ Contains ZERO hardcoded optimization algorithm or search strategy.
 from __future__ import annotations
 import ctypes
 from dataclasses import dataclass, field
+import functools
 import hashlib
 import json
 import math
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+import types
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from bean_ast import BeanCompileError, BeanProgram
 from bean_gbean import GBeanFile
@@ -48,6 +51,8 @@ class _CBeanAlgBudget(ctypes.Structure):
         ("max_steps", ctypes.c_int64),
         ("evals_used", ctypes.c_int64),
         ("max_evals", ctypes.c_int64),
+        ("start_ns", ctypes.c_int64),
+        ("max_wall_ns", ctypes.c_int64),
         ("fault_code", ctypes.c_int32),
     ]
 
@@ -181,6 +186,8 @@ class CompiledBeanAlgorithm:
             max_steps=budget.max_steps,
             evals_used=0,
             max_evals=budget.max_oracle_evals,
+            start_ns=0,
+            max_wall_ns=max(1, int(budget.max_wall_ms * 1_000_000.0)),
             fault_code=0,
         )
         t0 = time.perf_counter()
@@ -220,11 +227,11 @@ class CompiledBeanAlgorithm:
         self._dispatch(c_args)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if wall_exceeded[0] or elapsed_ms > budget.max_wall_ms:
+        if c_budget.fault_code == 4 or wall_exceeded[0] or elapsed_ms > budget.max_wall_ms:
             return EvalOutcome(
                 ok=False,
                 domain_fault="wall_budget_exceeded",
-                detail=f"Wall time {elapsed_ms:.1f}ms > budget {budget.max_wall_ms:.1f}ms",
+                detail=f"Wall time {elapsed_ms:.3f}ms > budget {budget.max_wall_ms:.3f}ms",
                 nonfinite_count=1,
                 fitness_penalty=domain_fault_penalty("wall_budget_exceeded"),
                 steps_used=int(c_budget.steps_used),
@@ -295,43 +302,227 @@ class CompiledBeanAlgorithm:
 # Frozen Objective Implementations & Deep-Frozen Task Distributions
 # ============================================================================
 
-def _freeze_value(v: Any) -> Any:
-    """Recursively deep-freeze Python values into canonical JSON-serializable immutable forms."""
-    if isinstance(v, (bool, int, float, str)) or v is None:
-        return v
+def _collect_code_names(code: types.CodeType, out: Set[str]) -> None:
+    """Recursively collect all referenced global/attribute names across a code object and nested code objects."""
+    for nm in code.co_names:
+        out.add(nm)
+    for c in code.co_consts:
+        if isinstance(c, types.CodeType):
+            _collect_code_names(c, out)
+
+
+def _hash_code_obj(code: types.CodeType, h: Any) -> None:
+    h.update(b"<code:")
+    h.update(code.co_code)
+    h.update(repr(code.co_names).encode("utf-8"))
+    h.update(repr(code.co_varnames).encode("utf-8"))
+    h.update(repr(code.co_freevars).encode("utf-8"))
+    h.update(repr(code.co_cellvars).encode("utf-8"))
+    for c in code.co_consts:
+        if isinstance(c, types.CodeType):
+            _hash_code_obj(c, h)
+        else:
+            h.update(repr(c).encode("utf-8"))
+    h.update(b">")
+
+
+def _hash_value_recursive(
+    v: Any,
+    h: Any,
+    active: Set[int],
+    depth: int = 0,
+    attr_hints: Optional[Set[str]] = None,
+) -> None:
+    """Recursively hash live Python values (containers, callables, globals, objects) with cycle protection."""
+    if depth > 32:
+        h.update(b"<maxdepth>")
+        return
+    if v is None:
+        h.update(b"None;")
+        return
+    if isinstance(v, bool):
+        h.update(b"bool:1;" if v else b"bool:0;")
+        return
+    if isinstance(v, int):
+        h.update(f"int:{v};".encode("utf-8"))
+        return
+    if isinstance(v, float):
+        h.update(b"flt:" + struct.pack("!d", v) + b";")
+        return
+    if isinstance(v, str):
+        h.update(b"str:" + v.encode("utf-8") + b";")
+        return
+    if isinstance(v, (bytes, bytearray)):
+        h.update(b"bytes:" + bytes(v) + b";")
+        return
+
+    oid = id(v)
+    if oid in active:
+        h.update(b"<cycle>;")
+        return
+
+    if isinstance(v, types.ModuleType):
+        h.update(f"mod:{v.__name__}:{getattr(v, '__file__', '')};".encode("utf-8"))
+        if attr_hints:
+            active.add(oid)
+            try:
+                for an in sorted(attr_hints):
+                    if hasattr(v, an):
+                        av = getattr(v, an)
+                        if not isinstance(av, types.ModuleType):
+                            h.update(f"mattr:{an}=".encode("utf-8"))
+                            _hash_value_recursive(av, h, active, depth + 1, None)
+            finally:
+                active.discard(oid)
+        return
+
+    if isinstance(v, functools.partial):
+        active.add(oid)
+        try:
+            h.update(b"partial:")
+            _hash_value_recursive(v.func, h, active, depth + 1, None)
+            _hash_value_recursive(v.args, h, active, depth + 1, None)
+            _hash_value_recursive(v.keywords, h, active, depth + 1, None)
+        finally:
+            active.discard(oid)
+        return
+
+    if isinstance(v, types.MethodType):
+        active.add(oid)
+        try:
+            h.update(b"method:")
+            _hash_value_recursive(v.__func__, h, active, depth + 1, None)
+            _hash_value_recursive(v.__self__, h, active, depth + 1, None)
+        finally:
+            active.discard(oid)
+        return
+
+    if isinstance(v, types.FunctionType) or (callable(v) and hasattr(v, "__code__")):
+        active.add(oid)
+        try:
+            _hash_callable_into(v, h, active, depth + 1)
+        finally:
+            active.discard(oid)
+        return
+
     if isinstance(v, (list, tuple)):
-        return tuple(_freeze_value(x) for x in v)
+        active.add(oid)
+        try:
+            h.update(f"{type(v).__name__}[{len(v)}]:".encode("utf-8"))
+            for item in v:
+                _hash_value_recursive(item, h, active, depth + 1, None)
+        finally:
+            active.discard(oid)
+        return
+
+    if isinstance(v, (set, frozenset)):
+        active.add(oid)
+        try:
+            sub_hashes: List[bytes] = []
+            for item in v:
+                sh = hashlib.sha256()
+                _hash_value_recursive(item, sh, active, depth + 1, None)
+                sub_hashes.append(sh.digest())
+            sub_hashes.sort()
+            h.update(f"{type(v).__name__}{{{len(v)}}}:".encode("utf-8"))
+            for d in sub_hashes:
+                h.update(d)
+        finally:
+            active.discard(oid)
+        return
+
     if isinstance(v, dict):
-        return tuple(sorted((str(k), _freeze_value(val)) for k, val in v.items()))
-    return repr(v)
+        active.add(oid)
+        try:
+            h.update(f"dict{{{len(v)}}}:".encode("utf-8"))
+            for k in sorted(v.keys(), key=lambda x: (type(x).__qualname__, repr(x))):
+                _hash_value_recursive(k, h, active, depth + 1, None)
+                h.update(b"=>")
+                _hash_value_recursive(v[k], h, active, depth + 1, None)
+        finally:
+            active.discard(oid)
+        return
+
+    if isinstance(v, type):
+        h.update(f"type:{v.__module__}.{v.__qualname__};".encode("utf-8"))
+        return
+
+    if isinstance(v, (types.BuiltinFunctionType, types.BuiltinMethodType)):
+        h.update(f"builtin:{getattr(v, '__module__', '')}.{getattr(v, '__qualname__', repr(v))};".encode("utf-8"))
+        return
+
+    # Custom object instances (inspect __dict__ and __slots__ so mutable stateful objects cannot slip past!)
+    inst_dict = getattr(v, "__dict__", None)
+    slots = getattr(type(v), "__slots__", None)
+    if inst_dict is not None or slots is not None:
+        active.add(oid)
+        try:
+            h.update(f"obj:{type(v).__module__}.{type(v).__qualname__}:".encode("utf-8"))
+            if inst_dict is not None:
+                _hash_value_recursive(inst_dict, h, active, depth + 1, None)
+            if slots is not None:
+                slot_names = (slots,) if isinstance(slots, str) else tuple(slots)
+                for sn in sorted(slot_names):
+                    if sn == "__dict__":
+                        continue
+                    if hasattr(v, sn):
+                        h.update(f"slot:{sn}=".encode("utf-8"))
+                        _hash_value_recursive(getattr(v, sn), h, active, depth + 1, None)
+        finally:
+            active.discard(oid)
+        return
+
+    h.update(f"other:{type(v).__qualname__}:{repr(v)};".encode("utf-8"))
 
 
-def _hash_callable_impl(fn: Callable[..., Any]) -> str:
-    """Hash a Python callable's bytecode, constants, names, defaults, and live closure cell snapshots."""
-    h = hashlib.sha256()
+def _hash_callable_into(fn: Callable[..., Any], h: Any, active: Set[int], depth: int) -> None:
+    """Hash a callable's bytecode, defaults, closures, AND all live referenced module globals."""
+    h.update(b"fn:")
     code = getattr(fn, "__code__", None)
-    if code is not None:
-        h.update(code.co_code)
-        h.update(repr(code.co_consts).encode("utf-8"))
-        h.update(repr(code.co_names).encode("utf-8"))
-        h.update(repr(code.co_varnames).encode("utf-8"))
+    names: Set[str] = set()
+    if isinstance(code, types.CodeType):
+        _hash_code_obj(code, h)
+        _collect_code_names(code, names)
     else:
         h.update(repr(type(fn)).encode("utf-8"))
+
     defaults = getattr(fn, "__defaults__", None)
     if defaults is not None:
-        h.update(repr(_freeze_value(defaults)).encode("utf-8"))
+        h.update(b"defaults:")
+        _hash_value_recursive(defaults, h, active, depth + 1, None)
+
+    kwdefaults = getattr(fn, "__kwdefaults__", None)
+    if kwdefaults is not None:
+        h.update(b"kwdefaults:")
+        _hash_value_recursive(kwdefaults, h, active, depth + 1, None)
+
     closure = getattr(fn, "__closure__", None)
     if closure is not None:
+        h.update(b"closure:")
         for cell in closure:
             try:
                 cv = cell.cell_contents
             except ValueError:
-                cv = "<empty>"
-            # If a closure captures another callable, hash it recursively too
-            if callable(cv) and hasattr(cv, "__code__"):
-                h.update(_hash_callable_impl(cv).encode("utf-8"))
+                h.update(b"<empty_cell>;")
             else:
-                h.update(repr(_freeze_value(cv)).encode("utf-8"))
+                _hash_value_recursive(cv, h, active, depth + 1, None)
+
+    fn_globals = getattr(fn, "__globals__", None)
+    if isinstance(fn_globals, dict) and names:
+        h.update(b"globals:")
+        for nm in sorted(names):
+            if nm in fn_globals:
+                h.update(f"g:{nm}=".encode("utf-8"))
+                _hash_value_recursive(fn_globals[nm], h, active, depth + 1, attr_hints=names)
+            else:
+                h.update(f"g:{nm}=<absent>;".encode("utf-8"))
+
+
+def _hash_callable_impl(fn: Callable[..., Any]) -> str:
+    """Hash a Python callable's bytecode, constants, defaults, closures, and live referenced globals."""
+    h = hashlib.sha256()
+    active: Set[int] = set()
+    _hash_value_recursive(fn, h, active, depth=0, attr_hints=None)
     return h.hexdigest()
 
 

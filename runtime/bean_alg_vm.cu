@@ -22,7 +22,6 @@ static constexpr int MAX_I_REGS   = 16;
 static constexpr int MAX_B_REGS   = 8;
 static constexpr int MAX_IDX_REGS = 8;
 static constexpr int MAX_NESTING  = 4;
-static constexpr int MAX_VEC_COPY = 64;
 
 // Opcodes (must match src/bean_alg_isa.py)
 static constexpr int OP_BINOP_F     = 0;
@@ -69,6 +68,7 @@ static constexpr int FAULT_OK            = 0;
 static constexpr int FAULT_STEP_BUDGET   = 1;
 static constexpr int FAULT_ORACLE_BUDGET = 2;
 static constexpr int FAULT_STATE_BUDGET  = 3;
+static constexpr int FAULT_WALL_BUDGET   = 4;
 static constexpr int FAULT_DIV_ZERO      = 10;
 static constexpr int FAULT_LOG_DOMAIN    = 11;
 static constexpr int FAULT_SQRT_DOMAIN   = 12;
@@ -137,6 +137,12 @@ __device__ __forceinline__ int vm_wrap_idx(int i, int bound) {
     if (bound <= 0) return 0;
     int r = i % bound;
     return (r < 0) ? (r + bound) : r;
+}
+
+__device__ __forceinline__ uint64_t vm_globaltimer_ns() {
+    uint64_t ns;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+    return ns;
 }
 
 // ============================================================================
@@ -220,10 +226,11 @@ __global__ void bean_alg_vm_kernel(
     const float    * __restrict__ d_shifts,
     const float    * __restrict__ d_scales,
     const float    * __restrict__ d_weights,
-    float          * __restrict__ d_workspace,    // per-slot isolated state+output buffers
+    float          * __restrict__ d_workspace,    // per-slot isolated state+output+ro_buf
     int32_t                       slot_stride_f,  // floats per (b, t) slot
     int32_t                       max_steps,
     int32_t                       max_evals,
+    uint64_t                      max_wall_ns,
     SlotResult     * __restrict__ d_results,
     float          * __restrict__ d_out_xs,       // optional [B*T, max_D] returned out_x
     int32_t                       max_D
@@ -237,7 +244,7 @@ __global__ void bean_alg_vm_kernel(
     const int P = task.P;
     const int D = task.D;
 
-    // Partition isolated workspace for this (candidate, task) slot
+    // Partition isolated workspace for this (candidate, task) slot (supports arbitrary D!)
     float *ws     = d_workspace + (size_t)slot * (size_t)slot_stride_f;
     float *pop    = ws;
     float *fit    = pop    + P * D;
@@ -246,6 +253,7 @@ __global__ void bean_alg_vm_kernel(
     float *best_f = best_x + D;
     float *out_x  = best_f + 1;
     float *out_f  = out_x  + D;
+    float *ro_buf = out_f  + 1;
     const float *init_pop = d_init_pops + task.init_pop_offset;
 
     // Initialize isolated register file (exact match to src/bean_alg_isa.py!)
@@ -281,10 +289,17 @@ __global__ void bean_alg_vm_kernel(
     int steps_used = 0;
     int evals_used = 0;
     int fault = FAULT_OK;
+    const uint64_t t_start_ns = vm_globaltimer_ns();
 
     while (pc < prog_len && fault == FAULT_OK) {
         if (steps_used >= max_steps) { fault = FAULT_STEP_BUDGET; break; }
         ++steps_used;
+        if ((steps_used & 63) == 0 && max_wall_ns > 0) {
+            if (vm_globaltimer_ns() - t_start_ns > max_wall_ns) {
+                fault = FAULT_WALL_BUDGET;
+                break;
+            }
+        }
 
         uint32_t w0 = d_instrs[(prog_off + pc) * 3 + 0];
         uint32_t w1 = d_instrs[(prog_off + pc) * 3 + 1];
@@ -466,10 +481,8 @@ __global__ void bean_alg_vm_kernel(
             else if (sub == T_INIT_POP) src = init_pop + rx_p[a] * D;
             else if (sub == T_TRIAL)    src = trial;
             else                        src = best_x;
-            float ro_copy[MAX_VEC_COPY];
-            int lim_d = (D < MAX_VEC_COPY) ? D : MAX_VEC_COPY;
-            for (int k = 0; k < lim_d; ++k) ro_copy[k] = src[k];
-            float fval = device_eval_objective(task, ro_copy, d_shifts, d_scales, d_weights, fault);
+            for (int k = 0; k < D; ++k) ro_buf[k] = src[k];
+            float fval = device_eval_objective(task, ro_buf, d_shifts, d_scales, d_weights, fault);
             if (fault != FAULT_OK) break;
             rf[dst] = fval;
             ++pc;
@@ -542,13 +555,11 @@ __global__ void bean_alg_vm_kernel(
         }
     }
 
-    // Independent anti-spoofing device-side re-verification of returned `out_x`!
+    // Independent device-side re-verification of returned `out_x` across ALL D elements!
     float ver_obj = 0.0f;
     if (fault == FAULT_OK) {
-        float ro_out[MAX_VEC_COPY];
-        int lim_d = (D < MAX_VEC_COPY) ? D : MAX_VEC_COPY;
-        for (int k = 0; k < lim_d; ++k) ro_out[k] = out_x[k];
-        ver_obj = device_eval_objective(task, ro_out, d_shifts, d_scales, d_weights, fault);
+        for (int k = 0; k < D; ++k) ro_buf[k] = out_x[k];
+        ver_obj = device_eval_objective(task, ro_buf, d_shifts, d_scales, d_weights, fault);
     }
 
     if (d_out_xs != nullptr) {
@@ -603,6 +614,7 @@ extern "C" int bean_vm_run_batch(
     int32_t max_steps,
     int32_t max_evals,
     int32_t max_state_bytes,
+    double  max_wall_ms,
     SlotResult *h_results,
     float *h_out_xs,
     int32_t max_D,
@@ -629,8 +641,10 @@ extern "C" int bean_vm_run_batch(
         return 0;
     }
 
-    int32_t slot_stride_f = max_P * max_d_seen + max_P + 3 * max_d_seen + 2;
+    // pop[P*D] + fit[P] + trial[D] + best_x[D] + best_f[1] + out_x[D] + out_f[1] + ro_buf[D]
+    int32_t slot_stride_f = max_P * max_d_seen + max_P + 4 * max_d_seen + 2;
     size_t total_slots = (size_t)B * (size_t)T;
+    uint64_t max_wall_ns = (max_wall_ms > 0.0) ? (uint64_t)(max_wall_ms * 1.0e6) : 0ULL;
 
     uint32_t *d_instrs = nullptr;
     int32_t *d_poff = nullptr, *d_plen = nullptr;
@@ -676,7 +690,7 @@ extern "C" int bean_vm_run_batch(
     cudaEventRecord(e0);
     bean_alg_vm_kernel<<<blocks, threads>>>(
         B, T, d_instrs, d_poff, d_plen, d_tasks, d_init, d_sh, d_sc, d_wt,
-        d_ws, slot_stride_f, max_steps, max_evals, d_res, d_out_xs, max_D
+        d_ws, slot_stride_f, max_steps, max_evals, max_wall_ns, d_res, d_out_xs, max_D
     );
     cudaEventRecord(e1);
     cudaError_t ce = cudaDeviceSynchronize();

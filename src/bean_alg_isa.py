@@ -2,8 +2,9 @@
 
 Replaces any hardcoded algorithmic template with a 100% compositional, structurally valid,
 algorithm-agnostic bytecode representation where:
-  - Every byte of `genes` is consumed into typed 4-byte instructions `(op_sub, a, b, c)`
-    (ZERO unused genes!).
+  - Every 4-byte instruction word in `genes` is parsed with no fixed genome-length truncation
+    (individual operand bytes, modulo-collapsed selectors, or dead SSA registers may still
+    be syntactically or semantically neutral; measure empirically via `audit_genome_neutrality`).
   - ZERO predefined optimization strategies or search templates are embedded.
   - Structured block scoping (`ENTER_FOR`, `ENTER_IF`, `ELSE`, `END_BLOCK`) guarantees
     well-bracketed control flow, bounded termination, and dimension-safe indexing for
@@ -16,7 +17,7 @@ algorithm-agnostic bytecode representation where:
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from bean_ast import (
     BeanCompileError, BeanProgram, BinOp, Expr, ForStmt, GatherExpr, IfStmt,
@@ -210,9 +211,11 @@ def decode_algorithmic_bytecode(
 ) -> CompiledBytecode:
     """Decode ANY raw byte array `genes` into a 100% structurally valid `CompiledBytecode`.
 
-    Consumes EVERY byte in `genes` (zero unused genes!) and embeds ZERO predefined search
-    strategies. Guarantees balanced bounded control flow, valid register/index slots, and
-    total output coverage.
+    Parses every 4-byte instruction word in `genes` without fixed length truncation and embeds
+    ZERO predefined search strategies. Note that individual operand bytes (e.g., unused operand
+    slots on control-flow opcodes or modulo-collapsed selectors) and dead SSA registers may still
+    be syntactically or semantically neutral; use `audit_genome_neutrality()` to measure neutrality.
+    Guarantees balanced bounded control flow, valid register/index slots, and total output coverage.
     """
     layout = discover_tensor_layout(inputs, outputs, states, oracles)
     raw = [int(x) & 0xFF for x in genes]
@@ -275,7 +278,7 @@ def decode_algorithmic_bytecode(
         sub = (b0 >> 4) & 0x0F
 
         # Structural fallbacks when a control-flow/oracle opcode isn't applicable at this exact PC
-        # (ensures the 4 bytes are STILL actively decoded — zero ignored genes!)
+        # (rewrites the word into an executable fallback opcode instead of dropping the word)
         if op == OP_ENTER_FOR and len(block_stack) >= MAX_NESTING:
             op = OP_BINOP_F
         elif op == OP_ENTER_IF and len(block_stack) >= MAX_NESTING:
@@ -783,3 +786,108 @@ def pack_vm_instrs_u32(cb: CompiledBytecode) -> List[int]:
         w2 = struct.unpack("<I", struct.pack("<f", float(ins.imm_f)))[0]
         words.extend([w0, w1, w2])
     return words
+
+
+@dataclass(frozen=True)
+class NeutralityAudit:
+    """Empirical per-byte syntactic and (optional) semantic neutrality report for a genome."""
+
+    total_bytes: int
+    syntactically_active_bytes: int
+    syntactically_neutral_bytes: int
+    syntactic_neutrality_rate: float
+    syntactically_neutral_positions: Tuple[int, ...]
+    semantically_active_bytes: Optional[int] = None
+    semantically_neutral_bytes: Optional[int] = None
+    semantic_neutrality_rate: Optional[float] = None
+    semantically_neutral_positions: Optional[Tuple[int, ...]] = None
+
+
+def audit_genome_neutrality(
+    genes: Sequence[int],
+    sig_inputs: List[Param],
+    sig_outputs: List[Param],
+    sig_states: List[Param],
+    sig_oracles: List[OracleDecl],
+    eval_fn: Optional[Callable[[List[int]], Any]] = None,
+    deltas: Sequence[int] = (1, 2, 3, 7, 16, 64, 128),
+) -> NeutralityAudit:
+    """Measure per-byte syntactic and (optional) semantic neutrality across all positions in `genes`.
+
+    A byte position `i` is:
+      - *syntactically neutral* if none of the additive probes `((genes[i] + d) & 0xFF)` alters
+        the decoded `BeanProgram` AST (e.g. unused operand bytes on `OP_ENTER_FOR`, `OP_END_BLOCK`,
+        or selectors modulo-wrapped to a singleton set).
+      - *semantically neutral* (when `eval_fn` is provided) if none of the probes alters the
+        observable output returned by `eval_fn(mut_genes)` (captures dead SSA registers / introns).
+    """
+    raw = [int(x) & 0xFF for x in genes]
+    n = len(raw)
+    if n == 0:
+        return NeutralityAudit(
+            total_bytes=0,
+            syntactically_active_bytes=0,
+            syntactically_neutral_bytes=0,
+            syntactic_neutrality_rate=0.0,
+            syntactically_neutral_positions=(),
+            semantically_active_bytes=0 if eval_fn is not None else None,
+            semantically_neutral_bytes=0 if eval_fn is not None else None,
+            semantic_neutrality_rate=0.0 if eval_fn is not None else None,
+            semantically_neutral_positions=() if eval_fn is not None else None,
+        )
+
+    base_prog = bytecode_to_bean_program("audit", sig_inputs, sig_outputs, sig_states, sig_oracles, raw)
+    base_val = eval_fn(list(raw)) if eval_fn is not None else None
+
+    syn_neutral: List[int] = []
+    sem_neutral: List[int] = []
+
+    for i in range(n):
+        orig = raw[i]
+        syn_changed = False
+        sem_changed = False
+        mut = list(raw)
+        for d in deltas:
+            cand_b = (orig + d) & 0xFF
+            if cand_b == orig:
+                continue
+            mut[i] = cand_b
+            mp = bytecode_to_bean_program("audit", sig_inputs, sig_outputs, sig_states, sig_oracles, mut)
+            if mp != base_prog:
+                syn_changed = True
+                if eval_fn is not None:
+                    if eval_fn(list(mut)) != base_val:
+                        sem_changed = True
+                        break
+                else:
+                    break
+        if not syn_changed:
+            syn_neutral.append(i)
+            if eval_fn is not None:
+                sem_neutral.append(i)
+        elif eval_fn is not None and not sem_changed:
+            sem_neutral.append(i)
+
+    syn_n = len(syn_neutral)
+    syn_a = n - syn_n
+    if eval_fn is not None:
+        sem_n = len(sem_neutral)
+        sem_a = n - sem_n
+        return NeutralityAudit(
+            total_bytes=n,
+            syntactically_active_bytes=syn_a,
+            syntactically_neutral_bytes=syn_n,
+            syntactic_neutrality_rate=syn_n / float(n),
+            syntactically_neutral_positions=tuple(syn_neutral),
+            semantically_active_bytes=sem_a,
+            semantically_neutral_bytes=sem_n,
+            semantic_neutrality_rate=sem_n / float(n),
+            semantically_neutral_positions=tuple(sem_neutral),
+        )
+    return NeutralityAudit(
+        total_bytes=n,
+        syntactically_active_bytes=syn_a,
+        syntactically_neutral_bytes=syn_n,
+        syntactic_neutrality_rate=syn_n / float(n),
+        syntactically_neutral_positions=tuple(syn_neutral),
+    )
