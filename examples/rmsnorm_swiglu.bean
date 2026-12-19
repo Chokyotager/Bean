@@ -1,0 +1,18 @@
+// Flagship 1: Fused RMSNorm + SwiGLU (pure unquantized MathIR)
+bean rmsnorm_swiglu(
+    X: f32[R, D],
+    W: f32[D],
+    U: f32[R, D],
+    eps: f32
+) -> (Y: f32[R, D]) {
+  par r in 0..R {
+    let ss = tile_fold d in 0..D using Sum {
+      X[r, d] * X[r, d]
+    }
+    let inv_rms = rsqrt(ss / f32(D) + eps)
+    par d in 0..D {
+      let z = X[r, d] * inv_rms * W[d]
+      Y[r, d] := (z / (1.0 + exp(-z))) * U[r, d]
+    }
+  }
+}

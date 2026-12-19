@@ -1,0 +1,19 @@
+// Flagship 2: Fused Linear Cross-Entropy Forward (pure unquantized MathIR)
+// Streams over vocab chunks V without ever materializing [BT, V] logits in memory!
+bean flce_fwd(
+    H: f32[BT, D],
+    W: f32[V, D],
+    target: i32[BT]
+) -> (loss: f32[BT], lse: f32[BT]) {
+  par t in 0..BT {
+    let (m, l, z_tgt) = tile_fold v in 0..V using Product(OnlineLSE, Sum) {
+      let z     = contract(H[t, :], W[v, :]^T)
+      let lse_v = lift_lse(z)
+      let hit   = mask(v == target[t], z, 0.0)
+      (lse_v, hit)
+    }
+    let lse_val = m + log(l)
+    lse[t]     := lse_val
+    loss[t]    := lse_val - z_tgt
+  }
+}
