@@ -1,0 +1,15 @@
+// BF16 Mixed-Precision Linear + Exact ERF-GELU (Liger / PyTorch Tensor Core Kernel)
+// Compiles to sm_80+ Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`
+// on RTX 3090 with Lean 4 fragment bijection + precision audit certificates.
+bean bf16_linear_gelu(
+    X: bf16[M, K],
+    W: bf16[N, K],
+    Bias: bf16[N]
+) -> (Y: bf16[M, N]) {
+  par m in 0..M {
+    par n in 0..N {
+      let z = contract(X[m, :], W[n, :]^T) + Bias[n]
+      Y[m, n] := 0.5 * z * (1.0 + erf(z * 0.70710678))
+    }
+  }
+}

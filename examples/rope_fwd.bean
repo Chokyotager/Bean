@@ -1,0 +1,20 @@
+// Rotary Position Embedding (Liger / HuggingFace Half-Split RoPE Forward)
+// Zero-copy PyTorch view [B*H, T, 2, D/2] with statically bounds-checked half indices 0, 1.
+bean rope_fwd(
+    Q: f32[BH, T, 2, Dh],
+    Cos: f32[T, Dh],
+    Sin: f32[T, Dh]
+) -> (Out: f32[BH, T, 2, Dh]) {
+  par bh in 0..BH {
+    par t in 0..T {
+      par d in 0..Dh {
+        let q0 = Q[bh, t, 0, d]
+        let q1 = Q[bh, t, 1, d]
+        let c = Cos[t, d]
+        let s = Sin[t, d]
+        Out[bh, t, 0, d] := q0 * c - q1 * s
+        Out[bh, t, 1, d] := q1 * c + q0 * s
+      }
+    }
+  }
+}

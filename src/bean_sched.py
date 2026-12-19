@@ -16,7 +16,10 @@ from bean_ast import (
     TileFoldExpr,
 )
 from bean_typecheck import TypedProgram
-from bean_lower import find_contracts_in_expr, find_contracts_in_stmt, lower_typed_program
+from bean_lower import (
+    find_contracts_in_expr, find_contracts_in_stmt, lower_typed_program,
+    unwrap_outer_pars,
+)
 from bean_analyze import kernel_ir_fingerprint
 
 
@@ -111,33 +114,63 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
     p0 = prog.body[0]
     knobs: List[KnobSpec] = []
 
-    # Pattern 3: 2D nested par m { par n { ... } }
+    # Pattern 3: Exact 2D nested par m { par n { ... } } (no nested par / tile_fold)
     if len(p0.body) == 1 and isinstance(p0.body[0], ParStmt):
         p1 = p0.body[0]
-        contracts = find_contracts_in_stmt(p1)
+        p1_has_nested = any(
+            isinstance(st, ParStmt) or (isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr))
+            for st in p1.body
+        )
+        if not p1_has_nested:
+            contracts = find_contracts_in_stmt(p1)
+            all_low_prec = (
+                len(contracts) > 0
+                and all(tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in ("bf16", "f16") for c in contracts)
+            )
+            if target == "cuda":
+                knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cuda"))
+                knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope="cuda"))
+                knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
+                for ci_i, c in enumerate(contracts):
+                    if all_low_prec and ci_i == 0:
+                        knobs.append(KnobSpec(c.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=1, scope="cuda"))
+                    knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope="cuda"))
+                    knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope="cuda"))
+                    knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cuda"))
+            else:
+                knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
+                knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cpu"))
+                knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope="cpu"))
+                knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
+                for c in contracts:
+                    knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64, 128], default_idx=2, scope="cpu"))
+                    knobs.append(KnobSpec(c.node_id, "simd_width", [1, 8], default_idx=1, scope="cpu"))
+            return knobs
+
+    outer_pars, inner_body = unwrap_outer_pars(p0)
+
+    # Pattern 4: Vector-valued tile_fold (OnlineSoftmax(D) / SumVec(D))
+    vec_folds = [
+        st.rhs for st in inner_body
+        if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and tp.monoids[st.rhs.node_id].vec_dim is not None
+    ]
+    if vec_folds:
         if target == "cuda":
-            knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cuda"))
-            knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope="cuda"))
-            knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
-            for c in contracts:
-                knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope="cuda"))
-                knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope="cuda"))
-                knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cuda"))
+            knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256], default_idx=1, scope="cuda"))
+            for f in vec_folds:
+                knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64], default_idx=1, scope="cuda"))
+                knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
-            knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cpu"))
-            knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope="cpu"))
-            knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
-            for c in contracts:
-                knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64, 128], default_idx=2, scope="cpu"))
-                knobs.append(KnobSpec(c.node_id, "simd_width", [1, 8], default_idx=1, scope="cpu"))
+            for f in vec_folds:
+                knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64], default_idx=1, scope="cpu"))
         return knobs
 
-    # Pattern 2: 1D par with a contracting tile_fold
+    # Pattern 2: 1D par with a scalar contracting tile_fold
     all_contracts = find_contracts_in_stmt(p0)
     if all_contracts:
         contract_folds = [
-            st.rhs for st in p0.body
+            st.rhs for st in inner_body
             if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and find_contracts_in_expr(st.rhs)
         ]
         if target == "cuda":
@@ -164,11 +197,11 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 knobs.append(KnobSpec(c.node_id, "prefetch", [0, 1], default_idx=1, scope="cpu"))
         return knobs
 
-    # Pattern 1: 1D Row-Block (0+ non-contract tile_folds + 0+ inner par loops)
+    # Pattern 1: N-D Row-Block (0+ non-contract tile_folds + 0+ inner par loops)
     if target == "cuda":
         knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256, 512], default_idx=2, scope="cuda"))
         knobs.append(KnobSpec(p0.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cuda"))
-        for st in p0.body:
+        for st in inner_body:
             if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
                 f = st.rhs
                 knobs.append(KnobSpec(f.node_id, "reduce_mode", ["warp_shfl", "smem_tree"], default_idx=0, scope="cuda"))
@@ -181,7 +214,7 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 knobs.append(KnobSpec(st.node_id, "unroll", [1, 2, 4], default_idx=1, scope="cuda"))
     else:
         knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
-        for st in p0.body:
+        for st in inner_body:
             if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
                 f = st.rhs
                 knobs.append(KnobSpec(f.node_id, "unroll", [1, 2, 4], default_idx=2, scope="cpu"))
@@ -198,9 +231,10 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
         return ScheduleSchema(tp.program.name, target, raw_knobs)
 
     # Probe every knob across its domain against lowered executable KernelIR!
-    # Also test at a non-default probe point (e.g. max values) so conditionally active knobs
-    # (like `mma_order` when `tile_chunk == 64`) are retained while genuinely dead knobs are pruned!
+    # Also test at min/max probe points so conditionally active knobs (e.g. `mma_order` when
+    # `tile_chunk == 64`, or FMA tile knobs when `mma_mode == 'fma'`) are retained while dead knobs are pruned!
     base_default = {k.key: k.values[k.default_idx] for k in raw_knobs}
+    base_min = {k.key: k.values[0] for k in raw_knobs}
     base_max = {k.key: k.values[-1] for k in raw_knobs}
 
     active: List[KnobSpec] = []
@@ -211,7 +245,7 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
             pruned.append(k.key)
             continue
         is_active = False
-        for base in (base_default, base_max):
+        for base in (base_default, base_min, base_max):
             fps = set()
             for v in k.values:
                 s = dict(base)

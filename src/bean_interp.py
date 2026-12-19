@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import random
+import struct
 from typing import Any, Dict, List, Optional, Tuple
 from bean_ast import (
     BeanCompileError, BinOp, ContractExpr, Expr, IndexExpr, LetStmt,
@@ -68,21 +69,174 @@ def tensor_size(shape: List[str], dims: Dict[str, int]) -> int:
     return sz
 
 
+def f32_to_bf16_u16(x: float) -> int:
+    """Exact IEEE-754 round-to-nearest-even float32 -> bfloat16 uint16."""
+    u = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    if (u & 0x7FFFFFFF) > 0x7F800000:
+        return 0x7FC0
+    rounding_bias = 0x7FFF + ((u >> 16) & 1)
+    return ((u + rounding_bias) >> 16) & 0xFFFF
+
+
+def bf16_u16_to_f32(h: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", (int(h) & 0xFFFF) << 16))[0]
+
+
+def f32_to_f16_u16(x: float) -> int:
+    """Exact IEEE-754 round-to-nearest-even float32 -> binary16 uint16."""
+    try:
+        return struct.unpack("<H", struct.pack("<e", float(x)))[0]
+    except OverflowError as exc:
+        raise BeanNumericalDomainError("nonfinite_overflow", f"f16 overflow on {x}") from exc
+
+
+def f16_u16_to_f32(h: int) -> float:
+    return float(struct.unpack("<e", struct.pack("<H", int(h) & 0xFFFF))[0])
+
+
+def quantize_f16(x: float) -> float:
+    return _check_finite(f16_u16_to_f32(f32_to_f16_u16(x)), f"f16({x})", fault="nonfinite_overflow")
+
+
+def quantize_bf16(x: float) -> float:
+    return _check_finite(bf16_u16_to_f32(f32_to_bf16_u16(x)), f"bf16({x})", fault="nonfinite_overflow")
+
+
+@dataclass(frozen=True)
+class IntDomain:
+    """Explicit task-defined domain [low, high) for an `i32` input tensor."""
+
+    low: int = 0
+    high_dim: Optional[str] = None
+    high_val: Optional[int] = None
+    include_boundaries: bool = True
+
+    def resolve_bounds(self, dims: Dict[str, int]) -> Tuple[int, int]:
+        if self.high_dim is not None and self.high_val is not None:
+            raise BeanCompileError("IntDomain cannot specify both high_dim and high_val")
+        if self.high_dim is not None:
+            if self.high_dim not in dims:
+                raise BeanCompileError(f"IntDomain high_dim {self.high_dim!r} not in dims {sorted(dims.keys())}")
+            hi = int(dims[self.high_dim])
+        elif self.high_val is not None:
+            hi = int(self.high_val)
+        else:
+            raise BeanCompileError("IntDomain must specify either high_dim or high_val")
+        lo = int(self.low)
+        if hi <= lo:
+            raise BeanCompileError(f"Empty IntDomain [{lo}, {hi})")
+        return lo, hi
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "low": self.low,
+            "high_dim": self.high_dim,
+            "high_val": self.high_val,
+            "include_boundaries": self.include_boundaries,
+        }
+
+    @staticmethod
+    def from_dict(d: Dict[str, Any]) -> IntDomain:
+        return IntDomain(
+            low=int(d.get("low", 0)),
+            high_dim=d.get("high_dim"),
+            high_val=None if d.get("high_val") is None else int(d["high_val"]),
+            include_boundaries=bool(d.get("include_boundaries", True)),
+        )
+
+
+def _infer_i32_compare_dim(tp: TypedProgram, tensor_name: str) -> Optional[str]:
+    """Best-effort AST inference for non-campaign compiler tests: find loop dim compared with `tensor[...]`."""
+    found: List[str] = []
+
+    def walk_expr(e: Expr, loop_dims: Dict[str, str]) -> None:
+        if isinstance(e, BinOp):
+            if e.op in ("==", "!=", "<", "<=", ">", ">="):
+                if isinstance(e.lhs, VarRef) and e.lhs.name in loop_dims and isinstance(e.rhs, IndexExpr) and e.rhs.tensor == tensor_name:
+                    found.append(loop_dims[e.lhs.name])
+                elif isinstance(e.rhs, VarRef) and e.rhs.name in loop_dims and isinstance(e.lhs, IndexExpr) and e.lhs.tensor == tensor_name:
+                    found.append(loop_dims[e.rhs.name])
+            walk_expr(e.lhs, loop_dims)
+            walk_expr(e.rhs, loop_dims)
+        elif isinstance(e, UnaryOp):
+            walk_expr(e.arg, loop_dims)
+        elif isinstance(e, MaskExpr):
+            walk_expr(e.cond, loop_dims)
+            walk_expr(e.true_val, loop_dims)
+            walk_expr(e.false_val, loop_dims)
+        elif isinstance(e, TupleExpr):
+            for el in e.elems:
+                walk_expr(el, loop_dims)
+        elif isinstance(e, TileFoldExpr):
+            ld = dict(loop_dims)
+            ld[e.var] = e.bound
+            for bs in e.body_stmts:
+                walk_stmt(bs, ld)
+            walk_expr(e.result, ld)
+
+    def walk_stmt(s: Stmt, loop_dims: Dict[str, str]) -> None:
+        if isinstance(s, ParStmt):
+            ld = dict(loop_dims)
+            ld[s.var] = s.bound
+            for sub in s.body:
+                walk_stmt(sub, ld)
+        elif isinstance(s, LetStmt):
+            walk_expr(s.rhs, loop_dims)
+        elif isinstance(s, StoreStmt):
+            walk_expr(s.rhs, loop_dims)
+
+    for st in tp.program.body:
+        walk_stmt(st, {})
+    return found[0] if found else None
+
+
 def generate_inputs(
-    tp: TypedProgram, dims: Dict[str, int], seed: int, spike: bool = False
+    tp: TypedProgram,
+    dims: Dict[str, int],
+    seed: int,
+    spike: bool = False,
+    input_domains: Optional[Dict[str, IntDomain]] = None,
+    require_int_domains: bool = False,
 ) -> Dict[str, Any]:
-    """Deterministic generic input generator for any TypedProgram."""
+    """Deterministic generic input generator with explicit integer-tensor domain enforcement."""
     rng = random.Random(seed)
     inputs: Dict[str, Any] = {}
+    domains = input_domains or {}
     for p in tp.program.inputs:
         if not p.shape:
             inputs[p.name] = 1e-5 if "eps" in p.name else 0.75
             continue
         sz = tensor_size(p.shape, dims)
         if p.dtype == "i32":
-            non_first = [dims[d] for d in tp.dims if d not in p.shape]
-            vmax = non_first[0] if non_first else 16
-            inputs[p.name] = [rng.randrange(vmax) for _ in range(sz)]
+            if p.name in domains:
+                dom = domains[p.name]
+                lo, hi = dom.resolve_bounds(dims)
+                inc_bounds = dom.include_boundaries
+            elif require_int_domains:
+                raise BeanCompileError(
+                    f"Missing explicit task-defined IntDomain for integer input tensor {p.name!r}"
+                )
+            else:
+                inferred = _infer_i32_compare_dim(tp, p.name)
+                if inferred is not None and inferred in dims:
+                    lo, hi = 0, int(dims[inferred])
+                else:
+                    non_shape = [dims[d] for d in tp.dims if d not in p.shape]
+                    lo, hi = 0, (max(non_shape) if non_shape else 16)
+                inc_bounds = True
+            vals_i = [rng.randrange(lo, hi) for _ in range(sz)]
+            if inc_bounds and sz > 0:
+                span = hi - lo
+                mandatory = [
+                    lo,
+                    hi - 1,
+                    lo + span // 2,
+                    min(lo + 1, hi - 1),
+                    max(lo, hi - 2),
+                ]
+                for idx_b, bval in enumerate(mandatory[:sz]):
+                    vals_i[idx_b] = bval
+            inputs[p.name] = vals_i
         else:
             scale = 0.25 if tp.contracts else 1.0
             vals = [rng.gauss(0.0, scale) for _ in range(sz)]
@@ -91,6 +245,10 @@ def generate_inputs(
                 rows = sz // max(stride, 1)
                 for r in range(rows):
                     vals[r * stride + ((r * 29 + 13) % stride)] = (12.0 if (r & 1) else -12.0) * scale
+            if p.dtype == "f16":
+                vals = [quantize_f16(v) for v in vals]
+            elif p.dtype == "bf16":
+                vals = [quantize_bf16(v) for v in vals]
             inputs[p.name] = vals
     return inputs
 
@@ -133,7 +291,32 @@ def _lse_combine(
     return (mn, ln)
 
 
-def _monoid_init(minfo: MonoidInfo) -> List[Any]:
+def _online_softmax_combine(
+    s1: Optional[Tuple[float, float, List[float]]],
+    s2: Optional[Tuple[float, float, List[float]]],
+) -> Optional[Tuple[float, float, List[float]]]:
+    if s2 is None:
+        return s1
+    if s1 is None:
+        return s2
+    m1, l1, o1 = s1
+    m2, l2, o2 = s2
+    _check_finite(m1, "OnlineSoftmax.m1")
+    _check_finite(l1, "OnlineSoftmax.l1")
+    _check_finite(m2, "OnlineSoftmax.m2")
+    _check_finite(l2, "OnlineSoftmax.l2")
+    mn = m1 if m1 >= m2 else m2
+    try:
+        a1 = math.exp(m1 - mn)
+        a2 = math.exp(m2 - mn)
+    except OverflowError as exc:
+        raise BeanNumericalDomainError("exp_overflow", f"OnlineSoftmax exp overflow: {exc}") from exc
+    ln = _check_finite(l1 * a1 + l2 * a2, "OnlineSoftmax.l")
+    on = [_check_finite(v1 * a1 + v2 * a2, "OnlineSoftmax.o") for v1, v2 in zip(o1, o2)]
+    return (mn, ln, on)
+
+
+def _monoid_init(minfo: MonoidInfo, dims: Dict[str, int]) -> List[Any]:
     st: List[Any] = []
     for c in minfo.components:
         if c == "Sum":
@@ -142,26 +325,46 @@ def _monoid_init(minfo: MonoidInfo) -> List[Any]:
             st.append(-math.inf)
         elif c == "OnlineLSE":
             st.append(None)  # Option (m, l)
+        elif c == "OnlineSoftmax":
+            st.append(None)  # Option (m, l, vec[D])
+        elif c == "SumVec":
+            assert minfo.vec_dim is not None
+            st.append([0.0] * dims[minfo.vec_dim])
         else:
             raise BeanCompileError(f"Interpreter unsupported monoid component {c}")
     return st
 
 
-def _monoid_step(minfo: MonoidInfo, state: List[Any], vals: List[float]) -> List[Any]:
+def _monoid_step(minfo: MonoidInfo, state: List[Any], vals: List[Any]) -> List[Any]:
+    if minfo.components == ("OnlineSoftmax",):
+        score = _check_finite(float(vals[0]), "OnlineSoftmax score")
+        vec = [_check_finite(float(x), "OnlineSoftmax vec") for x in vals[1]]
+        return [_online_softmax_combine(state[0], (score, 1.0, vec))]
+    if minfo.components == ("SumVec",):
+        vec = [_check_finite(float(x), "SumVec input") for x in vals[0]]
+        return [[_check_finite(a + b, "SumVec combine") for a, b in zip(state[0], vec)]]
     out: List[Any] = []
     for c, st, v in zip(minfo.components, state, vals):
-        _check_finite(v, f"monoid({c}) input")
+        fv = _check_finite(float(v), f"monoid({c}) input")
         if c == "Sum":
-            out.append(_check_finite(st + v, "Sum monoid combine"))
+            out.append(_check_finite(st + fv, "Sum monoid combine"))
         elif c == "Max":
-            out.append(v if v > st else st)
+            out.append(fv if fv > st else st)
         elif c == "OnlineLSE":
-            out.append(_lse_combine(st, (v, 1.0)))
+            out.append(_lse_combine(st, (fv, 1.0)))
     return out
 
 
-def _monoid_unpack(minfo: MonoidInfo, state: List[Any]) -> List[float]:
-    out: List[float] = []
+def _monoid_unpack(minfo: MonoidInfo, state: List[Any], dims: Dict[str, int]) -> List[Any]:
+    if minfo.components == ("OnlineSoftmax",):
+        st = state[0]
+        assert minfo.vec_dim is not None
+        if st is None:
+            return [-1e300, 0.0, [0.0] * dims[minfo.vec_dim]]
+        return [float(st[0]), float(st[1]), [float(x) for x in st[2]]]
+    if minfo.components == ("SumVec",):
+        return [[float(x) for x in state[0]]]
+    out: List[Any] = []
     for c, st in zip(minfo.components, state):
         if c in ("Sum", "Max"):
             out.append(float(st))
@@ -196,7 +399,21 @@ def _interpret_core(
         if isinstance(e, VarRef):
             return env[e.name]
         if isinstance(e, IndexExpr):
+            # Local vector accumulator indexing (e.g., O_vec[d])
+            if e.tensor in env and isinstance(env[e.tensor], list):
+                vec = env[e.tensor]
+                idx = int(eval_expr(e.indices[0], env))  # type: ignore[arg-type]
+                if idx < 0 or idx >= len(vec):
+                    raise BeanNumericalDomainError("oob_index", f"Vector OOB: {e.tensor}[{idx}] len={len(vec)}")
+                return float(vec[idx])
             param = tp.input_map[e.tensor]
+            # Row slice `T[i0, ..., :]` -> vector list[float]
+            if e.indices[-1] is None:
+                prefix_idxs = [int(eval_expr(x, env)) for x in e.indices[:-1]]  # type: ignore[arg-type]
+                last_dim = int(param.shape[-1]) if param.shape[-1].isdigit() else dims[param.shape[-1]]
+                base = _flat_index(param.shape, dims, prefix_idxs + [0]) if last_dim > 0 else 0
+                arr = inputs[e.tensor]
+                return [float(arr[base + d]) for d in range(last_dim)]
             idxs = [int(eval_expr(x, env)) for x in e.indices]  # type: ignore[arg-type]
             flat = _flat_index(param.shape, dims, idxs)
             v = inputs[e.tensor][flat]
@@ -228,12 +445,40 @@ def _interpret_core(
                 return math.tanh(v)
             if e.op == "abs":
                 return abs(v)
+            if e.op == "erf":
+                return math.erf(v)
+            if e.op == "sin":
+                return math.sin(v)
+            if e.op == "cos":
+                return math.cos(v)
+            if e.op == "f16":
+                return quantize_f16(v)
+            if e.op == "bf16":
+                return quantize_bf16(v)
             if e.op in ("f32", "lift_lse"):
                 return v
             raise BeanCompileError(f"Interpreter unsupported unary op {e.op!r}")
         if isinstance(e, BinOp):
             l = eval_expr(e.lhs, env)
             r = eval_expr(e.rhs, env)
+            # Vector arithmetic
+            if isinstance(l, list) or isinstance(r, list):
+                if e.op == "*" and isinstance(l, list) and not isinstance(r, list):
+                    rf = _check_finite(float(r), "vec_scale rhs")
+                    return [_check_finite(float(x) * rf, "vec_scale") for x in l]
+                if e.op == "*" and not isinstance(l, list) and isinstance(r, list):
+                    lf = _check_finite(float(l), "vec_scale lhs")
+                    return [_check_finite(lf * float(x), "vec_scale") for x in r]
+                if e.op == "/" and isinstance(l, list) and not isinstance(r, list):
+                    rf = float(r)
+                    if rf == 0.0:
+                        raise BeanNumericalDomainError("div_by_zero", "vector division by zero")
+                    return [_check_finite(float(x) / rf, "vec_div") for x in l]
+                if e.op == "+" and isinstance(l, list) and isinstance(r, list):
+                    return [_check_finite(float(a) + float(b), "vec_add") for a, b in zip(l, r)]
+                if e.op == "-" and isinstance(l, list) and isinstance(r, list):
+                    return [_check_finite(float(a) - float(b), "vec_sub") for a, b in zip(l, r)]
+                raise BeanCompileError(f"Interpreter unsupported vector binop {e.op!r}")
             if e.op == "+":
                 return _check_finite(float(l) + float(r), "binop(+)")
             if e.op == "-":
@@ -291,18 +536,27 @@ def _interpret_core(
         if isinstance(e, TileFoldExpr):
             minfo = tp.monoids[e.node_id]
             bound = dims[e.bound]
-            st = _monoid_init(minfo)
+            st = _monoid_init(minfo, dims)
             fenv = dict(env)
             for it in range(bound):
                 fenv[e.var] = it
                 for bst in e.body_stmts:
                     exec_stmt(bst, fenv)
                 rv = eval_expr(e.result, fenv)
-                vals = [float(x) for x in rv] if isinstance(rv, list) else [float(rv)]
+                if minfo.components == ("OnlineSoftmax",):
+                    vals: List[Any] = list(rv)
+                elif minfo.components == ("SumVec",):
+                    vals = [rv]
+                else:
+                    vals = [float(x) for x in rv] if isinstance(rv, list) else [float(rv)]
                 st = _monoid_step(minfo, st, vals)
-            unpacked = _monoid_unpack(minfo, st)
+            unpacked = _monoid_unpack(minfo, st, dims)
             for u in unpacked:
-                _check_finite(u, f"tile_fold({minfo.name}) unpack")
+                if isinstance(u, list):
+                    for uv in u:
+                        _check_finite(uv, f"tile_fold({minfo.name}) vec unpack")
+                else:
+                    _check_finite(u, f"tile_fold({minfo.name}) unpack")
             return unpacked
         raise BeanCompileError(f"Interpreter unsupported expr {type(e).__name__}")
 
@@ -318,7 +572,10 @@ def _interpret_core(
         if isinstance(st, LetStmt):
             val = eval_expr(st.rhs, env)
             if len(st.targets) == 1:
-                env[st.targets[0]] = val[0] if isinstance(val, list) else val
+                if isinstance(st.rhs, TileFoldExpr):
+                    env[st.targets[0]] = val[0]
+                else:
+                    env[st.targets[0]] = val
             else:
                 for tgt, v in zip(st.targets, val):
                     env[tgt] = v
@@ -330,11 +587,16 @@ def _interpret_core(
             val = float(eval_expr(st.rhs, env))
             _check_finite(val, f"store({st.target})", fault="nonfinite_output")
             if st.is_atomic:
-                outputs[st.target][flat] = _check_finite(
+                nv = _check_finite(
                     outputs[st.target][flat] + val, f"atomic_store({st.target})", fault="nonfinite_output"
                 )
             else:
-                outputs[st.target][flat] = val
+                nv = val
+            if param.dtype == "f16":
+                nv = quantize_f16(nv)
+            elif param.dtype == "bf16":
+                nv = quantize_bf16(nv)
+            outputs[st.target][flat] = nv
             return
         raise BeanCompileError(f"Interpreter unsupported stmt {type(st).__name__}")
 

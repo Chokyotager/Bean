@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "runtime"))
 from bean_ast import BeanCompileError, parse_bean_file, parse_bean_source
 from bean_gbean import GBeanFile, decode_total_genome, format_bean, format_gbean_file, parse_gbean_file, parse_gbean_source
 from bean_typecheck import typecheck_program
-from bean_interp import BeanNumericalDomainError, generate_inputs, interpret_bean, interpret_bean_safe
+from bean_interp import BeanNumericalDomainError, IntDomain, generate_inputs, interpret_bean, interpret_bean_safe
 from bean_sched import derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
@@ -255,9 +255,10 @@ def test_4_mandatory_mutations() -> None:
 
         # 3. Mutated CUDA & CPU kernels PASS compiler lowering check, FAIL independent original spec!
         cases = [("aligned", {"BT": 32, "V": 128, "D": 64}, False)]
-        rep_self = verify_compiler_lowering(str(mut_flce_path), cases, targets=("cuda", "cpu"), check_lean=True)
+        flce_doms = {"target": IntDomain(0, high_dim="V")}
+        rep_self = verify_compiler_lowering(str(mut_flce_path), cases, targets=("cuda", "cpu"), check_lean=True, input_domains=flce_doms)
         assert rep_self["passed"], f"Mutated FLCE failed its own oracle: {rep_self}"
-        rep_vs_orig = verify_against_spec(str(mut_flce_path), tp_orig, cases, targets=("cuda", "cpu"), check_lean=False)
+        rep_vs_orig = verify_against_spec(str(mut_flce_path), tp_orig, cases, targets=("cuda", "cpu"), check_lean=False, input_domains=flce_doms)
         assert not rep_vs_orig["passed"], "Mutated FLCE unexpectedly passed original oracle!"
         assert not rep_vs_orig["cases"]["aligned"]["cuda"]["passed"]
         assert not rep_vs_orig["cases"]["aligned"]["cpu"]["passed"]
@@ -597,7 +598,10 @@ def test_10_numerical_totality_and_independent_spec() -> None:
 
     # Campaign evaluation pins the original immutable FLCE spec -> MUST FAIL on mutated genome!
     orig_flce = parse_bean_file(str(ROOT / "examples/flce_fwd.bean"))
-    camp = CompilationCampaign(orig_flce, target="cuda", contract=NumericalContract(max_abs_err=2e-3))
+    flce_doms = {"target": IntDomain(0, high_dim="V")}
+    camp = CompilationCampaign(
+        orig_flce, target="cuda", contract=NumericalContract(max_abs_err=2e-3), input_domains=flce_doms
+    )
 
     ev_mut = camp.evaluate_candidate(mut_gf, cases, targets=("cuda", "cpu"), check_lean=False)
     assert not ev_mut.passed, f"Campaign failed to reject FLCE final-byte mutant: {ev_mut}"
@@ -620,6 +624,227 @@ def test_10_numerical_totality_and_independent_spec() -> None:
     print(f"  [PASS] Original flce_fwd.gbean PASSED independent campaign evaluation (Lean4 + CUDA + CPU, err={ev_ok.max_abs_err:.2e})")
 
 
+def test_11_evaluation_loophole_regressions() -> None:
+    print("\n=== [TEST 11] Evaluation Loophole Regressions (Int Domains, Frozen Spec Integrity, Non-Empty Cases/Targets) ===")
+    import math
+
+    orig_flce = parse_bean_file(str(ROOT / "examples/flce_fwd.bean"))
+    flce_gf = parse_gbean_file(str(ROOT / "examples/flce_fwd.gbean"))
+    mut_genes = list(flce_gf.genes)
+    mut_genes[-1] = 0
+    mut_gf = GBeanFile(flce_gf.name, flce_gf.inputs, flce_gf.outputs, mut_genes, dict(flce_gf.schedules))
+    cases = [("aligned", {"BT": 16, "V": 128, "D": 32}, False)]
+    flce_doms = {"target": IntDomain(0, high_dim="V", include_boundaries=True)}
+
+    # 11a. Loophole 1: Missing explicit IntDomain MUST be rejected; full-vocab domain MUST cover [0, V) + boundaries 0 & V-1!
+    camp_no_dom = CompilationCampaign(orig_flce, target="cuda", contract=NumericalContract(max_abs_err=2e-3))
+    try:
+        camp_no_dom.evaluate_candidate(flce_gf, cases, ast_only=True)
+    except BeanCompileError as err:
+        assert "IntDomain" in str(err)
+        print(f"  [PASS] rejected FLCE campaign evaluation missing explicit IntDomain: {err}")
+    else:
+        raise AssertionError("Campaign failed to reject missing IntDomain for i32 tensor 'target'!")
+
+    ins = generate_inputs(
+        typecheck_program(orig_flce), {"BT": 32, "V": 128, "D": 32}, seed=101,
+        input_domains=flce_doms, require_int_domains=True,
+    )
+    tgts = ins["target"]
+    assert 0 in tgts and 127 in tgts, f"Missing mandatory vocab boundary targets 0 and V-1=127 in {tgts[:8]}"
+    assert any(t >= 32 for t in tgts), f"Targets failed to span beyond D=32 into full vocabulary V=128: {tgts}"
+
+    # Mutant that silently drops targets >= D (would have passed under old [0, D) bug!) MUST FAIL!
+    trunc_src = (ROOT / "examples/flce_fwd.bean").read_text(encoding="utf-8").replace(
+        "mask(v == target[t], z, 0.0)",
+        "mask(v == target[t], mask(v < D, z, 0.0), 0.0)",
+    )
+    trunc_prog = parse_bean_source(trunc_src)
+    camp = CompilationCampaign(
+        orig_flce, target="cuda", contract=NumericalContract(max_abs_err=2e-3), input_domains=flce_doms
+    )
+    ev_trunc = camp.evaluate_candidate(trunc_prog, cases, ast_only=True)
+    assert not ev_trunc.passed and ev_trunc.status == "SPEC_MISMATCH" and ev_trunc.per_output_err["loss"] > 0.1
+    print(f"  [PASS] full-vocab IntDomain [0, V) + boundaries (0, V-1) caught target>=D truncation mutant (loss_err={ev_trunc.per_output_err['loss']:.3f})")
+
+    # 11b. Loophole 2: Recursive immutability & SHA-256 verification of frozen campaign spec
+    leaked_tp = camp.typed_spec
+    leaked_tp.program.body.clear()
+    leaked_tp.contracts.clear()
+    assert len(camp.typed_spec.program.body) == 1 and len(camp.typed_spec.contracts) == 1
+    ev_after_leak = camp.evaluate_candidate(mut_gf, cases, ast_only=True)
+    assert not ev_after_leak.passed and ev_after_leak.status == "SPEC_MISMATCH"
+    try:
+        camp.typed_spec = leaked_tp  # type: ignore[misc]
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("CompilationCampaign allowed reassigning typed_spec!")
+
+    # Even forced tampering with private frozen JSON must fail SHA-256 integrity verification!
+    tampered_camp = CompilationCampaign(orig_flce, target="cuda", input_domains=flce_doms)
+    object.__setattr__(tampered_camp, "_frozen_spec_json", tampered_camp._frozen_spec_json.replace("flce_fwd", "tampered"))
+    try:
+        tampered_camp.evaluate_candidate(flce_gf, cases, ast_only=True)
+    except BeanCompileError as err:
+        assert "integrity" in str(err).lower()
+        print(f"  [PASS] frozen campaign spec immutability & SHA-256 tamper detection verified: {err}")
+    else:
+        raise AssertionError("Tampered frozen campaign spec was not rejected!")
+
+    # 11c. Loophole 3: Empty verification cases & empty hardware target list MUST be rejected!
+    for label_bad, fn in [
+        ("empty_dim_cases_hw", lambda: camp.evaluate_candidate(mut_gf, dim_cases=[], targets=("cuda",))),
+        ("empty_dim_cases_ast", lambda: camp.evaluate_candidate(mut_gf, dim_cases=[], ast_only=True)),
+        ("empty_hw_targets", lambda: camp.evaluate_candidate(mut_gf, dim_cases=cases, targets=(), ast_only=False)),
+    ]:
+        try:
+            fn()
+        except BeanCompileError as err:
+            print(f"  [PASS] rejected {label_bad}: {err}")
+        else:
+            raise AssertionError(f"Campaign failed to reject {label_bad}!")
+
+    with tempfile.TemporaryDirectory(prefix="bean_loop_") as td:
+        p = Path(td) / "f.gbean"
+        p.write_text(format_gbean_file(mut_gf), encoding="utf-8")
+        for label_bad, fn in [
+            ("verify_empty_cases", lambda: verify_against_spec(str(p), camp.typed_spec, [], targets=("cpu",), input_domains=flce_doms)),
+            ("verify_empty_targets", lambda: verify_against_spec(str(p), camp.typed_spec, cases, targets=(), input_domains=flce_doms)),
+            ("verify_missing_int_domain", lambda: verify_against_spec(str(p), camp.typed_spec, cases, targets=("cpu",))),
+        ]:
+            try:
+                fn()
+            except BeanCompileError as err:
+                print(f"  [PASS] rejected {label_bad}: {err}")
+            else:
+                raise AssertionError(f"verify_against_spec failed to reject {label_bad}!")
+
+    # 11d. Confirm unrestricted outer meta-evolution + finite numerical-domain penalty are preserved!
+    bad_math = parse_bean_source("""
+        bean flce_fwd(H: f32[BT, D], W: f32[V, D], target: i32[BT]) -> (loss: f32[BT], lse: f32[BT]) {
+          par t in 0..BT { loss[t] := log(0.0)  lse[t] := 0.0 }
+        }
+    """)
+    ev_dom = camp.evaluate_candidate(bad_math, cases, ast_only=True)
+    assert not ev_dom.passed and ev_dom.status == "DOMAIN_VIOLATION" and ev_dom.domain_fault == "log_domain"
+    assert math.isfinite(ev_dom.fitness_penalty) and ev_dom.fitness_penalty > 0.0
+    print(f"  [PASS] numerical-domain penalty preserved under strict campaign evaluation ({ev_dom.domain_fault}, penalty={ev_dom.fitness_penalty:.0f})")
+
+
+def test_12_liger_and_pytorch_full_coverage() -> None:
+    print("\n=== [TEST 12] Full Liger Kernel & PyTorch Coverage (BF16/F16 TC MMA, FlashAttn, FLCE Bwd, RMSNorm Bwd, RoPE, GroupNorm) ===")
+    import random
+
+    # 12a. Lossless .bean round-trip on all 6 new Liger/PyTorch kernels
+    new_examples = [
+        "bf16_linear_gelu", "flash_attn_fwd", "flce_bwd_dh",
+        "rmsnorm_bwd", "rope_fwd", "groupnorm_fwd",
+    ]
+    for name in new_examples:
+        prog = parse_bean_file(str(ROOT / "examples" / f"{name}.bean"))
+        assert parse_bean_source(format_bean(prog)) == prog, f"Lossless round-trip failed for {name}"
+    print(f"  [PASS] lossless .bean round-trip for all 6 new Liger/PyTorch kernels")
+
+    # 12b. Static-dimension out-of-bounds index check (RoPE static dim=2 rejects index 2)
+    try:
+        typecheck_program(parse_bean_source("""
+            bean bad_static(Q: f32[BH, T, 2, Dh]) -> (Out: f32[BH, T, 2, Dh]) {
+              par bh in 0..BH { par t in 0..T { par d in 0..Dh {
+                Out[bh, t, 0, d] := Q[bh, t, 2, d]
+                Out[bh, t, 1, d] := Q[bh, t, 1, d]
+              }}}
+            }
+        """))
+    except BeanCompileError as err:
+        print(f"  [PASS] static-dim index bounds rejected OOB literal 2 on dim 2: {err}")
+    else:
+        raise AssertionError("Failed to reject OOB static dim index!")
+
+    # 12c. Compile, Lean-verify (0 sorry), and run CUDA + CPU on all 6 Liger/PyTorch kernels!
+    liger_specs = [
+        ("bf16_linear_gelu", "examples/bf16_linear_gelu.bean", [
+            ("aligned", {"M": 32, "N": 32, "K": 64}, False),
+            ("nondiv",  {"M": 29, "N": 35, "K": 51}, False),
+        ], 5e-2, None),
+        ("flash_attn_fwd", "examples/flash_attn_fwd.bean", [
+            ("aligned", {"N": 16, "M": 64, "D": 64}, False),
+            ("nondiv",  {"N": 13, "M": 71, "D": 67}, False),
+            ("spike",   {"N": 11, "M": 65, "D": 64}, True),
+        ], 1e-3, None),
+        ("flce_bwd_dh", "examples/flce_bwd_dh.bean", [
+            ("aligned", {"BT": 16, "V": 64, "D": 32}, False),
+            ("nondiv",  {"BT": 13, "V": 71, "D": 37}, False),
+        ], 2e-3, {"target": IntDomain(0, high_dim="V")}),
+        ("rmsnorm_bwd", "examples/rmsnorm_bwd.bean", [
+            ("aligned", {"R": 32, "D": 128}, False),
+            ("nondiv",  {"R": 29, "D": 135}, False),
+            ("spike",   {"R": 25, "D": 129}, True),
+        ], 2e-3, None),
+        ("rope_fwd", "examples/rope_fwd.bean", [
+            ("aligned", {"BH": 8, "T": 32, "Dh": 64}, False),
+            ("nondiv",  {"BH": 5, "T": 29, "Dh": 67}, False),
+        ], 1e-5, None),
+        ("groupnorm_fwd", "examples/groupnorm_fwd.bean", [
+            ("aligned", {"N": 4, "G": 8, "M": 128}, False),
+            ("nondiv",  {"N": 3, "G": 7, "M": 135}, False),
+            ("spike",   {"N": 3, "G": 5, "M": 131}, True),
+        ], 1e-3, None),
+    ]
+    for name, rel, cases, tol, doms in liger_specs:
+        rep = verify_compiler_lowering(str(ROOT / rel), cases, targets=("cuda", "cpu"), tol=tol, check_lean=True, input_domains=doms)
+        assert rep["passed"], f"Liger kernel {name} FAILED: {rep}"
+        w_cu = max(c["cuda"]["max_abs_err"] for c in rep["cases"].values())
+        w_cp = max(c["cpu"]["max_abs_err"] for c in rep["cases"].values())
+        regs = rep["cases"]["aligned"]["cuda"]["regs"]
+        spill = rep["cases"]["aligned"]["cuda"]["spill_bytes"]
+        print(f"  [PASS] {name:<20s} Lean4(0 sorry) + CUDA(regs={regs:3d}, spill={spill}B, err={w_cu:.2e}) + CPU(err={w_cp:.2e})")
+
+    # 12d. Verify F16 Tensor Core MMA + dynamic sin/cos RoPE kernel!
+    with tempfile.TemporaryDirectory(prefix="bean_f16_") as td:
+        f16_path = Path(td) / "f16_linear.bean"
+        f16_path.write_text("""
+            bean f16_linear(X: f16[M, K], W: f16[N, K]) -> (Y: f16[M, N]) {
+              par m in 0..M { par n in 0..N { Y[m, n] := contract(X[m, :], W[n, :]^T) } }
+            }
+        """, encoding="utf-8")
+        r_f16 = verify_compiler_lowering(str(f16_path), [("aligned", {"M": 32, "N": 32, "K": 64}, False), ("nondiv", {"M": 19, "N": 23, "K": 37}, False)],
+                                         targets=("cuda", "cpu"), tol=2e-2, check_lean=True)
+        assert r_f16["passed"], f"F16 Tensor Core linear failed: {r_f16}"
+        print(f"  [PASS] f16_linear (Tensor Core m16n8k16) Lean4(0 sorry) + CUDA(err={r_f16['cases']['aligned']['cuda']['max_abs_err']:.2e}) + CPU")
+
+        trig_path = Path(td) / "sincos_test.bean"
+        trig_path.write_text("""
+            bean sincos_act(X: f32[R, D]) -> (Y: f32[R, D]) {
+              par r in 0..R { par d in 0..D { Y[r, d] := sin(X[r, d]) * cos(X[r, d]) + erf(X[r, d]) } }
+            }
+        """, encoding="utf-8")
+        r_trig = verify_compiler_lowering(str(trig_path), [("aligned", {"R": 16, "D": 64}, False)], targets=("cuda", "cpu"), tol=1e-5, check_lean=True)
+        assert r_trig["passed"], f"sin/cos/erf kernel failed: {r_trig}"
+        print(f"  [PASS] sin/cos/erf scalar ops verified on Lean4 + CUDA + CPU (err={r_trig['cases']['aligned']['cuda']['max_abs_err']:.2e})")
+
+    # 12e. Total .gbean fuzzing on mixed-shape backward (dX[R,D], dW[D]), BF16, and 4D RoPE signatures!
+    rng = random.Random(20261221)
+    extra_sigs = [
+        parse_bean_file(str(ROOT / "examples/rmsnorm_bwd.bean")),
+        parse_bean_file(str(ROOT / "examples/bf16_linear_gelu.bean")),
+        parse_bean_file(str(ROOT / "examples/rope_fwd.bean")),
+        parse_bean_file(str(ROOT / "examples/groupnorm_fwd.bean")),
+    ]
+    for i in range(60):
+        sg = extra_sigs[i % len(extra_sigs)]
+        rb = [rng.randrange(256) for _ in range(rng.randint(0, 64))]
+        prog = decode_total_genome(sg.name, sg.inputs, sg.outputs, rb)
+        tp = typecheck_program(prog)
+        for tgt in ("cuda", "cpu"):
+            sc = derive_schedule_schema(tp, tgt, prune_inactive=True)
+            q = sc.canonicalize(sc.default_vector())
+            km = lower_typed_program(tp, tgt, sc.unpack(q), q)
+            _ = emit_cuda(km, f"k_{i}") if tgt == "cuda" else emit_cpu(km, f"f_{i}")
+            _ = emit_lean(km, f"LigerFuzz_{i}_{tgt}")
+    print("  [PASS] 60/60 random .gbean byte arrays decoded & compiled cleanly across mixed-shape bwd, BF16, 4D RoPE, and 3D GroupNorm signatures!")
+
+
 def main() -> int:
     test_1_roundtrip_and_precedence()
     test_2_contracts_and_rejections()
@@ -631,7 +856,9 @@ def main() -> int:
     test_8_evolution_first_class_api()
     test_9_total_gbean_fuzz()
     test_10_numerical_totality_and_independent_spec()
-    print("\nALL 10 SEMANTICS-DRIVEN COMPILER & TOTAL-GENOME SUITES PASSED!")
+    test_11_evaluation_loophole_regressions()
+    test_12_liger_and_pytorch_full_coverage()
+    print("\nALL 12 SEMANTICS-DRIVEN COMPILER, LOOPHOLE-CLOSURE & LIGER/PYTORCH SUITES PASSED!")
     return 0
 
 

@@ -276,6 +276,20 @@ class KAvx2DotAccum(KStmt):
     k_len: KExpr
     simd_width: int
     prefetch_rhs_next: Optional[KExpr] = None
+    lhs_dtype: str = "f32"
+    rhs_dtype: str = "f32"
+
+
+@dataclass(eq=True)
+class KTcMmaTile(KStmt):
+    """Warp-level Tensor Core MMA (m16n8k16, sm_80+ bf16/f16 -> f32) with portable fallback."""
+    acc_vars: List[str]          # 4 f32 fragment accumulators [d0, d1, d2, d3]
+    smem_a: str                  # f32/u16 SMEM tile A[bm, bk]
+    smem_b: str                  # f32/u16 SMEM tile B[bn, bk]
+    dtype: str                   # 'bf16' | 'f16'
+    bk: int                      # multiple of 16
+    warp_m_off: KExpr            # row offset of this warp's 16x8 tile inside sA
+    warp_n_off: KExpr            # col offset of this warp's 16x8 tile inside sB
 
 
 @dataclass
@@ -286,6 +300,7 @@ class LaunchMeta:
     dynamic_smem_bytes: int
     threads_per_cta: int
     uses_atomic: bool
+    atomic_outputs: List[str] = field(default_factory=list)
 
 
 @dataclass

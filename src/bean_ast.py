@@ -161,21 +161,28 @@ class Token:
     kind: str
     text: str
     pos: int
+    newline_before: bool = False
 
 
 def tokenize(src: str) -> List[Token]:
     out: List[Token] = []
     pos = 0
+    saw_nl = False
     while pos < len(src):
         m = TOKEN_RE.match(src, pos)
         if not m:
             raise BeanCompileError(f"Unexpected character {src[pos]!r} at offset {pos}")
         kind = m.lastgroup
         assert kind is not None
-        if kind not in ("WS", "COMMENT"):
-            out.append(Token(kind, m.group(), pos))
+        txt = m.group()
+        if kind in ("WS", "COMMENT"):
+            if "\n" in txt:
+                saw_nl = True
+        else:
+            out.append(Token(kind, txt, pos, newline_before=saw_nl))
+            saw_nl = False
         pos = m.end()
-    out.append(Token("EOF", "", pos))
+    out.append(Token("EOF", "", pos, newline_before=saw_nl))
     return out
 
 
@@ -373,7 +380,7 @@ class BeanParser:
             return first
         if t.kind == "IDENT":
             name = self.eat("IDENT").text
-            if self.peek().text == "(":
+            if self.peek().text == "(" and not self.peek().newline_before:
                 self.eat("(")
                 args: List[Expr] = []
                 while self.peek().text != ")":

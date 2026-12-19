@@ -1,0 +1,20 @@
+// RMSNorm Backward (Liger Kernel Mixed-Shape Multi-Output + Cross-Row Atomic dW)
+// Computes both dX[R, D] and weight gradient dW[D] = sum_r(dY[r, d] * x_hat[r, d]).
+bean rmsnorm_bwd(
+    X: f32[R, D],
+    W: f32[D],
+    dY: f32[R, D],
+    eps: f32
+) -> (dX: f32[R, D], dW: f32[D]) {
+  par r in 0..R {
+    let s_sq = tile_fold d in 0..D using Sum { X[r, d] * X[r, d] }
+    let inv_rms = rsqrt(s_sq / f32(D) + eps)
+    let dot_dw = tile_fold d in 0..D using Sum { dY[r, d] * W[d] * X[r, d] }
+    let coeff = dot_dw * inv_rms * inv_rms * inv_rms / f32(D)
+    par d in 0..D {
+      let x_hat = X[r, d] * inv_rms
+      dX[r, d] := dY[r, d] * W[d] * inv_rms - X[r, d] * coeff
+      scatter_add dW[d] += dY[r, d] * x_hat
+    }
+  }
+}

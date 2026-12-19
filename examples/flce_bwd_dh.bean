@@ -1,0 +1,20 @@
+// Fused Linear Cross-Entropy Backward dH (Liger Kernel FLCE Backward)
+// Streams over vocabulary V using `SumVec(D)` without materializing [BT, V] logits!
+bean flce_bwd_dh(
+    H: f32[BT, D],
+    W: f32[V, D],
+    lse: f32[BT],
+    dloss: f32[BT],
+    target: i32[BT]
+) -> (dH: f32[BT, D]) {
+  par t in 0..BT {
+    let dH_vec = tile_fold v in 0..V using SumVec(D) {
+      let z = contract(H[t, :], W[v, :]^T)
+      let p = exp(z - lse[t]) - mask(v == target[t], 1.0, 0.0)
+      (p * dloss[t]) * W[v, :]
+    }
+    par d in 0..D {
+      dH[t, d] := dH_vec[d]
+    }
+  }
+}

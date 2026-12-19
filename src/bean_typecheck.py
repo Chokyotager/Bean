@@ -16,8 +16,12 @@ from bean_ast import (
     TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
 
-SUPPORTED_DTYPES = {"f32", "i32"}
-SUPPORTED_UNARY_OPS = {"-", "exp", "log", "sqrt", "rsqrt", "tanh", "abs", "f32", "lift_lse"}
+SUPPORTED_DTYPES = {"f32", "f16", "bf16", "i32"}
+FLOAT_DTYPES = {"f32", "f16", "bf16"}
+SUPPORTED_UNARY_OPS = {
+    "-", "exp", "log", "sqrt", "rsqrt", "tanh", "abs", "erf", "sin", "cos",
+    "f32", "f16", "bf16", "lift_lse",
+}
 SUPPORTED_BIN_OPS = {"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "max", "min"}
 
 
@@ -25,16 +29,21 @@ def _is_int_type(t: str) -> bool:
     return t == "i32" or t.startswith("idx:")
 
 
+def _is_float_type(t: str) -> bool:
+    return t in FLOAT_DTYPES
+
+
 def _is_numeric_type(t: str) -> bool:
-    return t == "f32" or _is_int_type(t)
+    return _is_float_type(t) or _is_int_type(t)
 
 
 @dataclass(frozen=True)
 class MonoidInfo:
-    name: str                   # 'Sum', 'Max', 'OnlineLSE', 'Product(OnlineLSE, Sum)'
-    components: Tuple[str, ...] # e.g. ('OnlineLSE', 'Sum')
-    state_arity: int            # Sum->1, Max->1, OnlineLSE->2 (m,l), Product(OnlineLSE,Sum)->3
+    name: str                   # 'Sum', 'Max', 'OnlineLSE', 'OnlineSoftmax(D)', 'SumVec(D)', 'Product(...)'
+    components: Tuple[str, ...] # e.g. ('OnlineLSE', 'Sum') or ('OnlineSoftmax',) or ('SumVec',)
+    state_arity: int            # Sum->1, Max->1, OnlineLSE->2, OnlineSoftmax->3, SumVec->1, Product->sum
     input_arity: int            # number of tuple inputs in fold result
+    vec_dim: Optional[str] = None
 
 
 def parse_monoid_info(monoid: str) -> MonoidInfo:
@@ -45,6 +54,16 @@ def parse_monoid_info(monoid: str) -> MonoidInfo:
         return MonoidInfo("Max", ("Max",), state_arity=1, input_arity=1)
     if m == "OnlineLSE":
         return MonoidInfo("OnlineLSE", ("OnlineLSE",), state_arity=2, input_arity=1)
+    if m.startswith("OnlineSoftmax(") and m.endswith(")"):
+        vdim = m[len("OnlineSoftmax("):-1].strip()
+        if not vdim:
+            raise BeanCompileError(f"OnlineSoftmax requires a vector dimension, got {monoid!r}")
+        return MonoidInfo(f"OnlineSoftmax({vdim})", ("OnlineSoftmax",), state_arity=3, input_arity=2, vec_dim=vdim)
+    if m.startswith("SumVec(") and m.endswith(")"):
+        vdim = m[len("SumVec("):-1].strip()
+        if not vdim:
+            raise BeanCompileError(f"SumVec requires a vector dimension, got {monoid!r}")
+        return MonoidInfo(f"SumVec({vdim})", ("SumVec",), state_arity=1, input_arity=1, vec_dim=vdim)
     if m.startswith("Product(") and m.endswith(")"):
         inner = m[len("Product("):-1]
         parts = [p.strip() for p in inner.split(",")]
@@ -52,6 +71,8 @@ def parse_monoid_info(monoid: str) -> MonoidInfo:
             raise BeanCompileError(f"Product monoid requires 2 arguments, got {monoid!r}")
         m1 = parse_monoid_info(parts[0])
         m2 = parse_monoid_info(parts[1])
+        if m1.vec_dim is not None or m2.vec_dim is not None:
+            raise BeanCompileError(f"Vector monoids inside Product() are not supported: {monoid!r}")
         return MonoidInfo(
             f"Product({m1.name}, {m2.name})",
             m1.components + m2.components,
@@ -109,17 +130,29 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
     monoids: Dict[str, MonoidInfo] = {}
     written_outputs: Set[str] = set()
 
-    # env maps var_name -> dtype ('f32' | 'i32' | 'idx:<Dim>' | 'bool' | 'lse_item' | 'tuple:N')
+    # env maps var_name -> dtype ('f32' | 'i32' | 'idx:<Dim>' | 'vec:<Dim>' | 'bool' | 'lse_item' | 'tuple:N')
     base_env: Dict[str, str] = {}
     for p in prog.inputs:
         if not p.shape:
-            base_env[p.name] = p.dtype
+            base_env[p.name] = "f32" if p.dtype in FLOAT_DTYPES else p.dtype
     for d in dims:
         base_env[d] = "i32"
 
     def check_dim_index(
         idx_expr: Expr, expected_dim: str, tensor_name: str, axis: int, env: Dict[str, str]
     ) -> None:
+        if expected_dim.isdigit():
+            lim = int(expected_dim)
+            if isinstance(idx_expr, NumLit) and idx_expr.value == int(idx_expr.value):
+                ival = int(idx_expr.value)
+                if 0 <= ival < lim:
+                    return
+                raise BeanCompileError(
+                    f"Static index out of bounds on {tensor_name}[axis {axis}]: {ival} not in [0, {lim})"
+                )
+            raise BeanCompileError(
+                f"Static dimension {expected_dim} on {tensor_name}[axis {axis}] requires an integer literal in [0, {lim})"
+            )
         idx_t = check_expr(idx_expr, env, allow_fold=False)
         expected_t = f"idx:{expected_dim}"
         if idx_t != expected_t:
@@ -138,6 +171,15 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(f"Undefined variable {e.name!r}")
             return env[e.name]
         if isinstance(e, IndexExpr):
+            # Indexing a local vector accumulator (e.g. O_vec[d] from OnlineSoftmax(D) / SumVec(D))
+            if e.tensor in env and env[e.tensor].startswith("vec:"):
+                vdim = env[e.tensor][4:]
+                if e.transposed:
+                    raise BeanCompileError(f"Cannot transpose vector accumulator {e.tensor!r}")
+                if len(e.indices) != 1 or e.indices[0] is None:
+                    raise BeanCompileError(f"Vector accumulator {e.tensor!r} requires 1 scalar index over {vdim!r}")
+                check_dim_index(e.indices[0], vdim, e.tensor, 0, env)
+                return "f32"
             if e.tensor in out_map:
                 raise BeanCompileError(f"Capability violation: cannot read write-only output {e.tensor!r}")
             if e.tensor not in in_map:
@@ -149,16 +191,24 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(
                     f"Rank mismatch indexing {e.tensor!r}: expected {len(param.shape)} indices, got {len(e.indices)}"
                 )
-            if any(idx is None for idx in e.indices):
-                raise BeanCompileError(
-                    f"Slice `:` on {e.tensor!r} is only valid directly inside contract()"
-                )
             if e.transposed:
                 raise BeanCompileError(f"Transpose `^T` on {e.tensor!r} is only valid inside contract()")
+            # Allow trailing row slice `T[i0, ..., :]` as a `vec:<last_dim>` value!
+            if e.indices[-1] is None and len(e.indices) >= 2 and all(ix is not None for ix in e.indices[:-1]):
+                if param.dtype not in FLOAT_DTYPES:
+                    raise BeanCompileError(f"Row slice `:` requires float tensor, got {param.dtype}")
+                for axis, (idx, expected_dim) in enumerate(zip(e.indices[:-1], param.shape[:-1])):
+                    assert idx is not None
+                    check_dim_index(idx, expected_dim, e.tensor, axis, env)
+                return f"vec:{param.shape[-1]}"
+            if any(idx is None for idx in e.indices):
+                raise BeanCompileError(
+                    f"Slice `:` on {e.tensor!r} is only valid on the last axis or inside contract()"
+                )
             for axis, (idx, expected_dim) in enumerate(zip(e.indices, param.shape)):
                 assert idx is not None
                 check_dim_index(idx, expected_dim, e.tensor, axis, env)
-            return param.dtype
+            return "f32" if param.dtype in FLOAT_DTYPES else param.dtype
         if isinstance(e, UnaryOp):
             if e.op not in SUPPORTED_UNARY_OPS:
                 raise BeanCompileError(f"Unsupported unary operator {e.op!r}")
@@ -167,9 +217,9 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 if not _is_numeric_type(arg_t):
                     raise BeanCompileError(f"lift_lse() expects scalar numeric arg, got {arg_t}")
                 return "lse_item"
-            if e.op == "f32":
+            if e.op in ("f32", "f16", "bf16"):
                 if not _is_numeric_type(arg_t):
-                    raise BeanCompileError(f"f32() expects numeric arg, got {arg_t}")
+                    raise BeanCompileError(f"{e.op}() expects numeric arg, got {arg_t}")
                 return "f32"
             if not _is_numeric_type(arg_t):
                 raise BeanCompileError(f"Unary op {e.op!r} expects numeric arg, got {arg_t}")
@@ -179,6 +229,17 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(f"Unsupported binary operator {e.op!r}")
             lt = check_expr(e.lhs, env, allow_fold=False)
             rt = check_expr(e.rhs, env, allow_fold=False)
+            # Vector scaling & elementwise vector arithmetic (e.g., `p * W[v, :]`, `v1 + v2`)
+            if lt.startswith("vec:") or rt.startswith("vec:"):
+                if e.op == "*" and lt.startswith("vec:") and _is_numeric_type(rt):
+                    return lt
+                if e.op == "*" and _is_numeric_type(lt) and rt.startswith("vec:"):
+                    return rt
+                if e.op == "/" and lt.startswith("vec:") and _is_numeric_type(rt):
+                    return lt
+                if e.op in ("+", "-") and lt == rt and lt.startswith("vec:"):
+                    return lt
+                raise BeanCompileError(f"Invalid vector binary op {e.op!r} on ({lt}, {rt})")
             if not _is_numeric_type(lt) or not _is_numeric_type(rt):
                 raise BeanCompileError(f"Binary op {e.op!r} requires numeric operands, got ({lt}, {rt})")
             if e.op in ("==", "!=", "<", "<=", ">", ">="):
@@ -202,11 +263,18 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 if idx_e.tensor not in in_map:
                     raise BeanCompileError(f"Unknown tensor {idx_e.tensor!r} in contract() {side}")
                 tp = in_map[idx_e.tensor]
+                if tp.dtype not in FLOAT_DTYPES:
+                    raise BeanCompileError(f"contract() {side} tensor {idx_e.tensor!r} must be float, got {tp.dtype}")
                 if len(tp.shape) != 2 or len(idx_e.indices) != 2:
                     raise BeanCompileError(f"contract() {side} tensor {idx_e.tensor!r} must be 2D [M, K]")
                 if idx_e.indices[0] is None or idx_e.indices[1] is not None:
                     raise BeanCompileError(f"contract() {side} must slice inner dim: {idx_e.tensor}[row, :]")
                 check_dim_index(idx_e.indices[0], tp.shape[0], idx_e.tensor, 0, env)
+            if in_map[e.lhs.tensor].dtype != in_map[e.rhs.tensor].dtype:
+                raise BeanCompileError(
+                    f"contract() operand dtype mismatch: {e.lhs.tensor}:{in_map[e.lhs.tensor].dtype} vs "
+                    f"{e.rhs.tensor}:{in_map[e.rhs.tensor].dtype}"
+                )
             lhs_k = in_map[e.lhs.tensor].shape[1]
             rhs_k = in_map[e.rhs.tensor].shape[1]
             if lhs_k != rhs_k:
@@ -233,6 +301,8 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             if e.bound not in dim_set:
                 raise BeanCompileError(f"tile_fold bound {e.bound!r} is not a declared tensor dimension")
             minfo = parse_monoid_info(e.monoid)
+            if minfo.vec_dim is not None and minfo.vec_dim not in dim_set:
+                raise BeanCompileError(f"Vector monoid dimension {minfo.vec_dim!r} is not a declared tensor dimension")
             monoids[e.node_id] = minfo
             fenv = dict(env)
             fenv[e.var] = f"idx:{e.bound}"
@@ -241,6 +311,18 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                     raise BeanCompileError("Only let-bindings are permitted inside tile_fold body")
                 check_stmt(st, fenv, depth=99)
             rt = check_expr(e.result, fenv, allow_fold=False)
+            if minfo.components == ("OnlineSoftmax",):
+                expected_vec = f"vec:{minfo.vec_dim}"
+                if rt != f"tuple:lse_item,{expected_vec}":
+                    raise BeanCompileError(
+                        f"{minfo.name} tile_fold result must be (lift_lse(score), {expected_vec}), got {rt}"
+                    )
+                return f"monoid_vec:3:{minfo.vec_dim}"
+            if minfo.components == ("SumVec",):
+                expected_vec = f"vec:{minfo.vec_dim}"
+                if rt != expected_vec:
+                    raise BeanCompileError(f"{minfo.name} tile_fold result must be {expected_vec}, got {rt}")
+                return f"monoid_vec:1:{minfo.vec_dim}"
             if minfo.input_arity == 1:
                 if minfo.components[0] == "OnlineLSE" and rt != "lse_item":
                     raise BeanCompileError("OnlineLSE tile_fold result must be lift_lse(...)")
@@ -271,7 +353,16 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             return
         if isinstance(st, LetStmt):
             rhs_t = check_expr(st.rhs, env, allow_fold=True)
-            if rhs_t.startswith("monoid:"):
+            if rhs_t.startswith("monoid_vec:"):
+                _, ar_s, vdim = rhs_t.split(":", 2)
+                arity = int(ar_s)
+                if len(st.targets) != arity:
+                    raise BeanCompileError(
+                        f"Vector tile_fold monoid state arity mismatch: expected {arity} targets, got {len(st.targets)}"
+                    )
+                for i_t, tgt in enumerate(st.targets):
+                    env[tgt] = f"vec:{vdim}" if (i_t == arity - 1) else "f32"
+            elif rhs_t.startswith("monoid:"):
                 arity = int(rhs_t.split(":", 1)[1])
                 if len(st.targets) != arity:
                     raise BeanCompileError(

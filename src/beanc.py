@@ -115,6 +115,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                 "block_dims": list(km.launch.block_dims),
                 "smem_bytes": km.launch.dynamic_smem_bytes,
                 "uses_atomic": km.launch.uses_atomic,
+                "atomic_outputs": list(km.launch.atomic_outputs),
             }
             print(f"[beanc] wrote CUDA kernel: {cu_path}  (fp={fp}, {schema.summary(q)})")
 
@@ -128,6 +129,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                 "sched": sched,
                 "fingerprint": fp,
                 "uses_atomic": km.launch.uses_atomic,
+                "atomic_outputs": list(km.launch.atomic_outputs),
             }
             print(f"[beanc] wrote CPU kernel:  {cpp_path}  (fp={fp}, {schema.summary(q)})")
 

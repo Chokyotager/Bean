@@ -13,8 +13,9 @@ from bean_kir import (
     KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
     KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
     KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
-    KSelect, KStmt, KStoreGmem, KStoreSmem, KUnOp, KVar, KVecLoadPack,
-    KVecStorePack, KWarpReduce, KernelModule, OutputOwnership, SwizzleSpec,
+    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaTile, KUnOp, KVar,
+    KVecLoadPack, KVecStorePack, KWarpReduce, KernelModule, OutputOwnership,
+    SwizzleSpec,
 )
 
 
@@ -75,6 +76,11 @@ def _walk_expr_precision(e: KExpr, out: List[Tuple[str, str]], seen: Set[Tuple[s
         for ix in e.indices:
             _walk_expr_precision(ix, out, seen)
     elif isinstance(e, KLoadGmem):
+        if e.dtype in ("f16", "bf16"):
+            item = (f"load_{e.dtype}", f"Mixed-precision {e.dtype} load widened to f32")
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
         _walk_expr_precision(e.offset_u64, out, seen)
     elif isinstance(e, KLoadSmem):
         if e.slot_expr is not None:
@@ -176,12 +182,17 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
             elif isinstance(st, KStoreGmem):
                 _walk_expr_precision(st.val, precision_sites, seen_prec)
                 vec_widths.add(st.vec_width)
+                if st.dtype in ("f16", "bf16"):
+                    record_prec(f"store_{st.dtype}", f"Mixed-precision store narrows f32 to {st.dtype}")
                 if st.is_atomic:
                     uses_atomic = True
                     record_prec("atomic_f32_add", "FP32 atomicAdd is order-non-deterministic")
                 if st.ownership is not None and st.ownership not in seen_own:
                     seen_own.add(st.ownership)
                     ownerships.append(st.ownership)
+            elif isinstance(st, KTcMmaTile):
+                sync_ops.append("(.warpShuffle 0xFFFFFFFF)")
+                record_prec(f"tc_mma_{st.dtype}", f"Tensor Core mma.sync.m16n8k16 uses {st.dtype} inputs with f32 accum")
             elif isinstance(st, KVecLoadPack):
                 vec_widths.add(st.vec_width)
             elif isinstance(st, KVecStorePack):
@@ -192,7 +203,10 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                     seen_own.add(st.ownership)
                     ownerships.append(st.ownership)
             elif isinstance(st, KAvx2DotAccum):
-                if st.simd_width > 1:
+                if st.lhs_dtype in ("f16", "bf16") or st.rhs_dtype in ("f16", "bf16"):
+                    dt = st.lhs_dtype if st.lhs_dtype != "f32" else st.rhs_dtype
+                    record_prec(f"dot_{dt}", f"Mixed-precision {dt} dot product widened to f32")
+                if st.simd_width > 1 and st.lhs_dtype == "f32" and st.rhs_dtype == "f32":
                     vec_widths.add(st.simd_width)
 
     walk(km.body)

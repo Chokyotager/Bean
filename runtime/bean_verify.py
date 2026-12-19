@@ -27,7 +27,10 @@ sys.path.insert(0, str(ROOT / "src"))
 from bean_ast import BeanCompileError, parse_bean_file
 from bean_gbean import parse_gbean_file
 from bean_typecheck import TypedProgram, check_signature_match, typecheck_program
-from bean_interp import generate_inputs, interpret_bean_safe, tensor_size
+from bean_interp import (
+    IntDomain, f32_to_bf16_u16, f32_to_f16_u16, generate_inputs,
+    interpret_bean_safe, tensor_size,
+)
 
 
 def _eval_grid_expr(expr: str, dims: Dict[str, int]) -> int:
@@ -41,6 +44,16 @@ def write_bin_f32(path: Path, vals: List[float]) -> None:
 
 def write_bin_i32(path: Path, vals: List[int]) -> None:
     a = array.array("i", vals)
+    path.write_bytes(a.tobytes())
+
+
+def write_bin_f16(path: Path, vals: List[float]) -> None:
+    a = array.array("H", (f32_to_f16_u16(v) for v in vals))
+    path.write_bytes(a.tobytes())
+
+
+def write_bin_bf16(path: Path, vals: List[float]) -> None:
+    a = array.array("H", (f32_to_bf16_u16(v) for v in vals))
     path.write_bytes(a.tobytes())
 
 
@@ -64,9 +77,20 @@ def _verify_core(
     check_lean: bool = True,
     out_dir: Optional[Path] = None,
     require_independent_spec: bool = False,
+    input_domains: Optional[Dict[str, IntDomain]] = None,
 ) -> Dict[str, Any]:
     if require_independent_spec and not isinstance(oracle_tp, TypedProgram):
         raise TypeError("verify_against_spec requires an explicit immutable TypedProgram as frozen_spec_tp")
+    if not dim_cases:
+        raise BeanCompileError("Verification requires at least one non-empty dimension case")
+    for label, dims, _spike in dim_cases:
+        if not dims or any(int(v) <= 0 for v in dims.values()):
+            raise BeanCompileError(f"Verification case {label!r} must have positive dimensions, got {dims}")
+    if not targets:
+        raise BeanCompileError("Hardware verification requires at least one target ('cuda' or 'cpu')")
+    for t in targets:
+        if t not in ("cuda", "cpu"):
+            raise BeanCompileError(f"Unsupported hardware verification target {t!r}")
 
     # Parse and typecheck candidate first (catches syntax/dimension/index errors cleanly)
     try:
@@ -101,7 +125,14 @@ def _verify_core(
     case_inputs: List[Tuple[str, Dict[str, int], Dict[str, Any], Dict[str, List[float]], Dict[str, float]]] = []
     worst_ast_per_out: Dict[str, float] = {p.name: 0.0 for p in spec_tp.program.outputs}
     for idx, (label, dims, spike) in enumerate(dim_cases):
-        inputs = generate_inputs(spec_tp, dims, seed=101 + idx * 97, spike=spike)
+        inputs = generate_inputs(
+            spec_tp,
+            dims,
+            seed=101 + idx * 97,
+            spike=spike,
+            input_domains=input_domains,
+            require_int_domains=require_independent_spec,
+        )
 
         spec_outcome = interpret_bean_safe(spec_tp, inputs, dims)
         if not spec_outcome.ok:
@@ -184,6 +215,10 @@ def _verify_core(
                     fpath = work / f"in_{label}_{p.name}.bin"
                     if p.dtype == "i32":
                         write_bin_i32(fpath, inputs[p.name])
+                    elif p.dtype == "f16":
+                        write_bin_f16(fpath, inputs[p.name])
+                    elif p.dtype == "bf16":
+                        write_bin_bf16(fpath, inputs[p.name])
                     else:
                         write_bin_f32(fpath, inputs[p.name])
                     in_files[p.name] = fpath
@@ -196,6 +231,7 @@ def _verify_core(
             case_res: Dict[str, Any] = {}
             for tgt in targets:
                 tmeta = manifest["targets"][tgt]
+                atomic_outs = set(tmeta.get("atomic_outputs", []))
                 if tgt == "cuda":
                     gx, gy, gz = [_eval_grid_expr(e, dims) for e in tmeta["grid_expr"]]
                     bx, by, bz = tmeta["block_dims"]
@@ -207,7 +243,7 @@ def _verify_core(
                         "--block", f"{bx},{by},{bz}",
                         "--smem", str(tmeta["smem_bytes"]),
                         "--tol", str(tol),
-                        "--atomic", "1" if tmeta["uses_atomic"] else "0",
+                        "--atomic", "0",
                     ]
                 else:
                     rcmd = [
@@ -215,18 +251,29 @@ def _verify_core(
                         "--cpp", tmeta["path"],
                         "--sym", tmeta["symbol"],
                         "--tol", str(tol),
-                        "--atomic", "1" if tmeta["uses_atomic"] else "0",
+                        "--atomic", "0",
                     ]
                 for p in prog.inputs:
                     if not p.shape:
                         rcmd.extend(["--in-scalar-f32", repr(float(inputs[p.name]))])
                     elif p.dtype == "i32":
                         rcmd.extend(["--in-i32", str(in_files[p.name])])
+                    elif p.dtype == "f16":
+                        rcmd.extend(["--in-f16", str(in_files[p.name])])
+                    elif p.dtype == "bf16":
+                        rcmd.extend(["--in-bf16", str(in_files[p.name])])
                     else:
                         rcmd.extend(["--in-f32", str(in_files[p.name])])
                 for p in prog.outputs:
                     cnt = tensor_size(p.shape, dims)
-                    rcmd.extend(["--out-f32", f"{cnt}:{ref_files[p.name]}"])
+                    if p.name in atomic_outs:
+                        rcmd.extend(["--out-f32-atomic", f"{cnt}:{ref_files[p.name]}"])
+                    elif p.dtype == "f16":
+                        rcmd.extend(["--out-f16", f"{cnt}:{ref_files[p.name]}"])
+                    elif p.dtype == "bf16":
+                        rcmd.extend(["--out-bf16", f"{cnt}:{ref_files[p.name]}"])
+                    else:
+                        rcmd.extend(["--out-f32", f"{cnt}:{ref_files[p.name]}"])
                 for d in cand_tp.dims:
                     rcmd.extend(["--dim", str(dims[d])])
 
@@ -269,6 +316,7 @@ def verify_compiler_lowering(
     sched: str = "",
     check_lean: bool = True,
     out_dir: Optional[Path] = None,
+    input_domains: Optional[Dict[str, IntDomain]] = None,
 ) -> Dict[str, Any]:
     """Verify that the Bean compiler faithfully lowers `bean_path` to Lean 4, CUDA, and CPU.
 
@@ -286,6 +334,7 @@ def verify_compiler_lowering(
         check_lean=check_lean,
         out_dir=out_dir,
         require_independent_spec=False,
+        input_domains=input_domains,
     )
 
 
@@ -298,12 +347,13 @@ def verify_against_spec(
     sched: str = "",
     check_lean: bool = True,
     out_dir: Optional[Path] = None,
+    input_domains: Optional[Dict[str, IntDomain]] = None,
 ) -> Dict[str, Any]:
     """Verify ANY candidate `.bean`/`.gbean` against an explicit, immutable `frozen_spec_tp`.
 
-    Never falls back to the candidate's own AST: checks signature compatibility, numerical
-    domain totality across all inputs, and every output tensor of the compiled binaries
-    against `frozen_spec_tp`'s independent FP64 AST oracle.
+    Never falls back to the candidate's own AST: checks signature compatibility, explicit
+    integer-tensor domains, numerical domain totality across all inputs, and every output
+    tensor of the compiled binaries against `frozen_spec_tp`'s independent FP64 AST oracle.
     """
     return _verify_core(
         candidate_path=candidate_path,
@@ -315,6 +365,7 @@ def verify_against_spec(
         check_lean=check_lean,
         out_dir=out_dir,
         require_independent_spec=True,
+        input_domains=input_domains,
     )
 
 
@@ -327,6 +378,7 @@ def verify_compiled_program(
     check_lean: bool = True,
     ref_override_tp: Optional[TypedProgram] = None,
     out_dir: Optional[Path] = None,
+    input_domains: Optional[Dict[str, IntDomain]] = None,
 ) -> Dict[str, Any]:
     """Compatibility wrapper: dispatches to `verify_against_spec` or `verify_compiler_lowering`."""
     if ref_override_tp is not None:
@@ -339,6 +391,7 @@ def verify_compiled_program(
             sched=sched,
             check_lean=check_lean,
             out_dir=out_dir,
+            input_domains=input_domains,
         )
     return verify_compiler_lowering(
         bean_path=bean_path,
@@ -348,6 +401,7 @@ def verify_compiled_program(
         sched=sched,
         check_lean=check_lean,
         out_dir=out_dir,
+        input_domains=input_domains,
     )
 
 

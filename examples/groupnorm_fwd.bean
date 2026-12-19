@@ -1,0 +1,23 @@
+// GroupNorm Forward (Liger / PyTorch 3D Outer-Nested Row-Block Reduction)
+// Operates on [N, G, M] where M = (C / G) * H * W.
+bean groupnorm_fwd(
+    X: f32[N, G, M],
+    Gamma: f32[G, M],
+    Beta: f32[G, M],
+    eps: f32
+) -> (Y: f32[N, G, M]) {
+  par n in 0..N {
+    par g in 0..G {
+      let s = tile_fold m in 0..M using Sum { X[n, g, m] }
+      let mu = s / f32(M)
+      let v = tile_fold m in 0..M using Sum {
+        let dx = X[n, g, m] - mu
+        dx * dx
+      }
+      let inv_std = rsqrt(v / f32(M) + eps)
+      par m in 0..M {
+        Y[n, g, m] := (X[n, g, m] - mu) * inv_std * Gamma[g, m] + Beta[g, m]
+      }
+    }
+  }
+}

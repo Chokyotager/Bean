@@ -67,16 +67,19 @@ class _ByteReader:
         return 0
 
 
+FLOAT_DTYPES = ("f32", "f16", "bf16")
+
+
 def _find_contract_pairs(
     inputs: List[Param], row_dim: str, col_dim: str
 ) -> List[Tuple[str, str, str]]:
     """Find all legal (lhs_tensor, rhs_tensor, k_dim) pairs where lhs:[row_dim, K], rhs:[col_dim, K]."""
     pairs: List[Tuple[str, str, str]] = []
     for a in inputs:
-        if len(a.shape) == 2 and a.dtype == "f32" and a.shape[0] == row_dim:
+        if len(a.shape) == 2 and a.dtype in FLOAT_DTYPES and a.shape[0] == row_dim:
             k_dim = a.shape[1]
             for b in inputs:
-                if len(b.shape) == 2 and b.dtype == "f32" and b.shape[0] == col_dim and b.shape[1] == k_dim:
+                if len(b.shape) == 2 and b.dtype == a.dtype and b.shape[0] == col_dim and b.shape[1] == k_dim:
                     if (a.name, b.name, k_dim) not in pairs:
                         pairs.append((a.name, b.name, k_dim))
     return pairs
@@ -88,10 +91,10 @@ def _find_contract_fold_candidates(
     """Find candidate fold dims `V` that support >= 1 legal contraction with `row_dim`."""
     by_v: Dict[str, List[Tuple[str, str, str]]] = {}
     for a in inputs:
-        if len(a.shape) == 2 and a.dtype == "f32" and a.shape[0] == row_dim:
+        if len(a.shape) == 2 and a.dtype in FLOAT_DTYPES and a.shape[0] == row_dim:
             k_dim = a.shape[1]
             for b in inputs:
-                if len(b.shape) == 2 and b.dtype == "f32" and b.shape[1] == k_dim and b.name != a.name:
+                if len(b.shape) == 2 and b.dtype == a.dtype and b.shape[1] == k_dim and b.name != a.name:
                     v_dim = b.shape[0]
                     by_v.setdefault(v_dim, [])
                     if (a.name, b.name, k_dim) not in by_v[v_dim]:
@@ -116,14 +119,14 @@ def _seed_pools(
     # Scalar inputs & dim casts
     for p in inputs:
         if not p.shape:
-            if p.dtype == "f32":
+            if p.dtype in FLOAT_DTYPES:
                 f32_regs.append(VarRef(p.name))
             else:
                 i32_regs.append(VarRef(p.name))
     for d in dims:
         f32_regs.append(UnaryOp("f32", VarRef(d)))
 
-    # Indexed tensor inputs matching currently active loop variables
+    # Indexed tensor inputs matching currently active loop variables (1D..4D + static dims)
     dim_to_vars: Dict[str, List[str]] = {}
     for vname, dsym in active_vars.items():
         dim_to_vars.setdefault(dsym, []).append(vname)
@@ -134,12 +137,31 @@ def _seed_pools(
         if len(p.shape) == 1 and p.shape[0] in dim_to_vars:
             for vn in dim_to_vars[p.shape[0]]:
                 ex = IndexExpr(p.name, [VarRef(vn)])
-                (f32_regs if p.dtype == "f32" else i32_regs).append(ex)
+                (f32_regs if p.dtype in FLOAT_DTYPES else i32_regs).append(ex)
         elif len(p.shape) == 2 and p.shape[0] in dim_to_vars and p.shape[1] in dim_to_vars:
             for v0 in dim_to_vars[p.shape[0]]:
                 for v1 in dim_to_vars[p.shape[1]]:
                     ex = IndexExpr(p.name, [VarRef(v0), VarRef(v1)])
-                    (f32_regs if p.dtype == "f32" else i32_regs).append(ex)
+                    (f32_regs if p.dtype in FLOAT_DTYPES else i32_regs).append(ex)
+        elif len(p.shape) >= 3:
+            # Build axis choices (loop vars for symbolic dims, 0..k-1 for small static dims)
+            axis_opts: List[List[Expr]] = []
+            ok_nd = True
+            for dsym in p.shape:
+                if dsym.isdigit():
+                    axis_opts.append([NumLit(float(k)) for k in range(min(int(dsym), 4))])
+                elif dsym in dim_to_vars:
+                    axis_opts.append([VarRef(dim_to_vars[dsym][0])])
+                else:
+                    ok_nd = False
+                    break
+            if ok_nd:
+                combos: List[List[Expr]] = [[]]
+                for opts in axis_opts:
+                    combos = [c + [o] for c in combos for o in opts]
+                for idxs in combos:
+                    ex = IndexExpr(p.name, list(idxs))
+                    (f32_regs if p.dtype in FLOAT_DTYPES else i32_regs).append(ex)
 
     f32_regs.extend(extra_f32)
     if not i32_regs:
@@ -240,14 +262,38 @@ def decode_total_genome(
             if not d.isdigit() and d not in dims:
                 dims.append(d)
 
-    out_rank = len(outputs[0].shape)
-    if any(len(o.shape) != out_rank or o.shape != outputs[0].shape for o in outputs):
-        raise BeanCompileError("Total .gbean signature requires all outputs to share the same shape")
+    primary_out = max(outputs, key=lambda o: len(o.shape))
+    out_rank = len(primary_out.shape)
+    same_shape = all(o.shape == primary_out.shape for o in outputs)
 
     rd = _ByteReader(genes)
     c_counter = [0]
     f_counter = [0]
     s_counter = [0]
+
+    def _emit_out_store(out_p: Param, reg_pool: List[Expr], dim_vars: Dict[str, str], all_par_dims: List[str]) -> List[Stmt]:
+        """Emit dimension-safe StoreStmt(s) for any output (including mixed-shape scatter_add & static dims)."""
+        axis_opts: List[List[Expr]] = []
+        used_sym_dims: List[str] = []
+        for dsym in out_p.shape:
+            if dsym.isdigit():
+                axis_opts.append([NumLit(float(k)) for k in range(int(dsym))])
+            elif dsym in dim_vars:
+                axis_opts.append([VarRef(dim_vars[dsym])])
+                used_sym_dims.append(dsym)
+            else:
+                raise BeanCompileError(f"Output {out_p.name} dim {dsym!r} not covered by active par dims {list(dim_vars.keys())}")
+        # If an output covers a strict subset of active parallel dims (e.g., dW[D] inside par r:R { par d:D }), use scatter_add!
+        needs_atomic = any(d not in used_sym_dims for d in all_par_dims)
+        combos: List[List[Expr]] = [[]]
+        for opts in axis_opts:
+            combos = [c + [o] for c in combos for o in opts]
+        res_stmts: List[Stmt] = []
+        for idxs in combos:
+            sel = rd.next_byte() % len(reg_pool)
+            sid = f"s{s_counter[0]}"; s_counter[0] += 1
+            res_stmts.append(StoreStmt(sid, out_p.name, idxs, reg_pool[len(reg_pool) - 1 - sel], is_atomic=needs_atomic))
+        return res_stmts
 
     # ------------------------------------------------------------------
     # Case A: 1D Outputs `[R]` (e.g. FLCE Forward, row reductions)
@@ -336,15 +382,15 @@ def decode_total_genome(
         return BeanProgram(name=name, inputs=inputs, outputs=outputs, body=[ParStmt("p0", r_var, r_dim, p0_body)])
 
     # ------------------------------------------------------------------
-    # Case B: 2D Outputs `[R, D]` (e.g. RMSNorm+SwiGLU, LayerNorm, Softmax, SwiGLU Linear)
+    # Case B: 2D Primary Outputs `[R, D]` (supports mixed-shape secondary outputs like `dW: f32[D]`)
     # ------------------------------------------------------------------
     if out_rank == 2:
-        r_dim, d_dim = outputs[0].shape[0], outputs[0].shape[1]
+        r_dim, d_dim = primary_out.shape[0], primary_out.shape[1]
         r_var, d_var = "r", "d"
         c_pairs_2d = _find_contract_pairs(inputs, r_dim, d_dim)
 
         skels = ["row_block_1f", "row_block_2f"]
-        if c_pairs_2d:
+        if c_pairs_2d and same_shape:
             skels.append("par2d")
         skel = skels[rd.next_byte() % len(skels)]
 
@@ -352,9 +398,7 @@ def decode_total_genome(
             f32_2, i32_2 = _seed_pools(inputs, dims, {r_var: r_dim, d_var: d_dim}, [])
             s2, r2 = _decode_ssa_block(rd, "v", 10, f32_2, i32_2, c_pairs_2d, r_var, d_var, c_counter)
             for out_p in outputs:
-                sel = rd.next_byte() % len(r2)
-                sid = f"s{s_counter[0]}"; s_counter[0] += 1
-                s2.append(StoreStmt(sid, out_p.name, [VarRef(r_var), VarRef(d_var)], r2[len(r2) - 1 - sel]))
+                s2.extend(_emit_out_store(out_p, r2, {r_dim: r_var, d_dim: d_var}, [r_dim, d_dim]))
             p1 = ParStmt("p1", d_var, d_dim, s2)
             return BeanProgram(name=name, inputs=inputs, outputs=outputs, body=[ParStmt("p0", r_var, r_dim, [p1])])
 
@@ -391,11 +435,30 @@ def decode_total_genome(
         f32_in, i32_in = _seed_pools(inputs, dims, {r_var: r_dim, d_var: d_dim}, outer_f32)
         in_stmts, in_regs = _decode_ssa_block(rd, "iv", 10, f32_in, i32_in, [], None, None, c_counter)
         for out_p in outputs:
-            sel = rd.next_byte() % len(in_regs)
-            sid = f"s{s_counter[0]}"; s_counter[0] += 1
-            in_stmts.append(StoreStmt(sid, out_p.name, [VarRef(r_var), VarRef(d_var)], in_regs[len(in_regs) - 1 - sel]))
+            in_stmts.extend(_emit_out_store(out_p, in_regs, {r_dim: r_var, d_dim: d_var}, [r_dim, d_dim]))
         p0_body.append(ParStmt("p1", d_var, d_dim, in_stmts))
         return BeanProgram(name=name, inputs=inputs, outputs=outputs, body=[ParStmt("p0", r_var, r_dim, p0_body)])
+
+    # ------------------------------------------------------------------
+    # Case C: 3D/4D Outputs (e.g., GroupNorm `[N, G, M]`, RoPE `[BH, T, 2, Dh]`)
+    # ------------------------------------------------------------------
+    sym_dims = [d for d in primary_out.shape if not d.isdigit()]
+    if len(sym_dims) >= 2:
+        outer_dims = sym_dims[:-1]
+        inner_dim = sym_dims[-1]
+        var_names = [f"i{k}" for k in range(len(outer_dims))]
+        in_var = f"i{len(outer_dims)}"
+        active = {vn: d for vn, d in zip(var_names, outer_dims)}
+        active[in_var] = inner_dim
+        dim_vars = {d: vn for vn, d in active.items()}
+        f32_nd, i32_nd = _seed_pools(inputs, dims, active, [])
+        in_stmts, in_regs = _decode_ssa_block(rd, "nv", 10, f32_nd, i32_nd, [], None, None, c_counter)
+        for out_p in outputs:
+            in_stmts.extend(_emit_out_store(out_p, in_regs, dim_vars, sym_dims))
+        cur_stmt: Stmt = ParStmt(f"p{len(outer_dims)}", in_var, inner_dim, in_stmts)
+        for k in range(len(outer_dims) - 1, -1, -1):
+            cur_stmt = ParStmt(f"p{k}", var_names[k], outer_dims[k], [cur_stmt])
+        return BeanProgram(name=name, inputs=inputs, outputs=outputs, body=[cur_stmt])
 
     raise BeanCompileError(f"Unsupported output rank {out_rank} for total .gbean decoder")
 

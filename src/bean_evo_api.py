@@ -25,7 +25,7 @@ from bean_ast import (
 )
 from bean_gbean import GBeanFile, format_bean, format_gbean_file
 from bean_typecheck import TypedProgram, check_signature_match, typecheck_program
-from bean_interp import generate_inputs, interpret_bean_safe
+from bean_interp import IntDomain, generate_inputs, interpret_bean_safe
 from bean_sched import KnobSpec, ScheduleSchema, derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
@@ -342,12 +342,32 @@ class CandidateEvalResult:
 
 
 class CompilationCampaign:
-    """Pins a mathematical AST (`spec_hash`) and numerical contract for ONE campaign.
+    """Pins a mathematical AST (`spec_hash`), numerical contract, and input domains for ONE campaign.
 
-    Inside this campaign, `self.spec` is strictly immutable — schedule and transform search
-    cannot silently alter the target math. Higher-level meta-evolution can mutate or synthesize
-    arbitrary new `BeanProgram` ASTs and instantiate a fresh `CompilationCampaign` for each.
+    Inside this campaign, the pinned spec and domains are stored as hash-verified frozen JSON
+    and reconstructed fresh on every access/evaluation — mutating returned `spec` or `typed_spec`
+    objects cannot corrupt the campaign, and tampering with the frozen serialization fails SHA-256
+    integrity verification before use. Higher-level meta-evolution remains free to mutate or
+    synthesize arbitrary new `BeanProgram` ASTs and instantiate a fresh `CompilationCampaign`.
     """
+
+    _IMMUTABLE_ATTRS = frozenset({
+        "_frozen_spec_json",
+        "_frozen_spec_sha256",
+        "_spec_hash",
+        "_frozen_domains_json",
+        "_frozen_domains_sha256",
+        "_target",
+        "_contract",
+        "_hw_limits",
+        "spec",
+        "typed_spec",
+        "spec_hash",
+        "input_domains",
+        "target",
+        "contract",
+        "hw_limits",
+    })
 
     def __init__(
         self,
@@ -355,21 +375,83 @@ class CompilationCampaign:
         target: str = "cuda",
         contract: NumericalContract = NumericalContract(),
         hw_limits: HardwareLimits = HardwareLimits(),
+        input_domains: Optional[Dict[str, IntDomain]] = None,
     ):
-        self._spec_json = json.dumps(program_to_dict(spec), sort_keys=True)
-        self._spec = program_from_dict(json.loads(self._spec_json))  # Defensive immutable copy
-        self.spec_hash = math_spec_hash(self._spec)
-        self.typed_spec = typecheck_program(self._spec)
-        self.target = target
-        self.contract = contract
-        self.hw_limits = hw_limits
-        self.schedule_schema = derive_schedule_schema(self.typed_spec, target=target, prune_inactive=True)
-        self.transform_schema = discover_transform_schema(self._spec)
+        object.__setattr__(self, "_frozen_ready", False)
+        spec_json = json.dumps(program_to_dict(spec), sort_keys=True)
+        spec_sha256 = hashlib.sha256(spec_json.encode("utf-8")).hexdigest()
+        spec_copy = program_from_dict(json.loads(spec_json))
+        typed_copy = typecheck_program(spec_copy)
+
+        dom_dict = {k: v.to_dict() for k, v in (input_domains or {}).items()}
+        dom_json = json.dumps(dom_dict, sort_keys=True)
+        dom_sha256 = hashlib.sha256(dom_json.encode("utf-8")).hexdigest()
+
+        object.__setattr__(self, "_frozen_spec_json", spec_json)
+        object.__setattr__(self, "_frozen_spec_sha256", spec_sha256)
+        object.__setattr__(self, "_spec_hash", spec_sha256[:16])
+        object.__setattr__(self, "_frozen_domains_json", dom_json)
+        object.__setattr__(self, "_frozen_domains_sha256", dom_sha256)
+        object.__setattr__(self, "_target", target)
+        object.__setattr__(self, "_contract", contract)
+        object.__setattr__(self, "_hw_limits", hw_limits)
+        object.__setattr__(self, "schedule_schema", derive_schedule_schema(typed_copy, target=target, prune_inactive=True))
+        object.__setattr__(self, "transform_schema", discover_transform_schema(spec_copy))
+        object.__setattr__(self, "_frozen_ready", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if getattr(self, "_frozen_ready", False) and name in self._IMMUTABLE_ATTRS:
+            raise AttributeError(f"CompilationCampaign attribute {name!r} is immutable")
+        object.__setattr__(self, name, value)
+
+    def _reconstruct_verified_spec(self) -> Tuple[BeanProgram, TypedProgram]:
+        """Reconstruct fresh (BeanProgram, TypedProgram) from frozen JSON after SHA-256 verification."""
+        actual_sha = hashlib.sha256(self._frozen_spec_json.encode("utf-8")).hexdigest()
+        if actual_sha != self._frozen_spec_sha256 or actual_sha[:16] != self._spec_hash:
+            raise BeanCompileError(
+                f"Campaign spec integrity failure: frozen JSON SHA-256 {actual_sha[:16]} != expected {self._spec_hash}"
+            )
+        prog = program_from_dict(json.loads(self._frozen_spec_json))
+        if math_spec_hash(prog) != self._spec_hash:
+            raise BeanCompileError("Campaign reconstructed spec hash mismatch")
+        return prog, typecheck_program(prog)
+
+    def _reconstruct_verified_domains(self) -> Dict[str, IntDomain]:
+        actual_sha = hashlib.sha256(self._frozen_domains_json.encode("utf-8")).hexdigest()
+        if actual_sha != self._frozen_domains_sha256:
+            raise BeanCompileError("Campaign input_domains integrity failure: frozen JSON SHA-256 mismatch")
+        raw = json.loads(self._frozen_domains_json)
+        return {k: IntDomain.from_dict(v) for k, v in raw.items()}
+
+    @property
+    def spec_hash(self) -> str:
+        return self._spec_hash
+
+    @property
+    def target(self) -> str:
+        return self._target
+
+    @property
+    def contract(self) -> NumericalContract:
+        return self._contract
+
+    @property
+    def hw_limits(self) -> HardwareLimits:
+        return self._hw_limits
 
     @property
     def spec(self) -> BeanProgram:
-        # Return fresh deserialized copy so caller mutations cannot corrupt campaign spec!
-        return program_from_dict(json.loads(self._spec_json))
+        prog, _ = self._reconstruct_verified_spec()
+        return prog
+
+    @property
+    def typed_spec(self) -> TypedProgram:
+        _, tp = self._reconstruct_verified_spec()
+        return tp
+
+    @property
+    def input_domains(self) -> Dict[str, IntDomain]:
+        return self._reconstruct_verified_domains()
 
     def materialize(
         self,
@@ -377,12 +459,13 @@ class CompilationCampaign:
         transforms: Optional[TransformSeq] = None,
     ) -> Tuple[KernelModule, ValidityResult, str]:
         """Validate transforms + schedule under campaign constraints and lower to KernelModule."""
+        spec_prog, _ = self._reconstruct_verified_spec()
         tseq = transforms or TransformSeq()
         if self.contract.require_exact_transforms:
             for st in tseq.steps:
                 if not st.preserves_exact_real:
                     raise BeanCompileError(f"Campaign forbids non-exact transform {st.rule!r}")
-        prog_t = apply_transform_seq(self.spec, tseq)
+        prog_t = apply_transform_seq(spec_prog, tseq)
         tp_t = typecheck_program(prog_t)
         schema_t = derive_schedule_schema(tp_t, target=self.target, prune_inactive=True)
         val = check_schedule_validity(tp_t, schema_t, q_vec, self.hw_limits)
@@ -402,10 +485,38 @@ class CompilationCampaign:
     ) -> CandidateEvalResult:
         """Independently verify and score ANY candidate against this campaign's frozen spec.
 
-        ALWAYS uses `self.typed_spec` as the ground-truth task oracle across EVERY output
-        tensor (never falls back to the candidate's own AST), catches all numerical domain
-        faults via `interpret_bean_safe()`, and returns a finite fitness penalty on failure.
+        Reconstructs and hash-verifies `typed_spec` and `input_domains` from frozen JSON
+        before use, rejects empty `dim_cases`, empty hardware `targets`, and unspecified
+        integer tensor domains, catches all numerical domain faults via `interpret_bean_safe()`,
+        and returns a finite fitness penalty on failure.
         """
+        # 1. Reconstruct and SHA-256 verify frozen task spec and integer domains
+        _, spec_tp = self._reconstruct_verified_spec()
+        domains = self._reconstruct_verified_domains()
+
+        # 2. Reject empty verification cases and empty/invalid hardware target lists
+        if not dim_cases:
+            raise BeanCompileError("Campaign evaluation requires at least one non-empty dimension case")
+        for label, dims, _spike in dim_cases:
+            if not dims or any(int(v) <= 0 for v in dims.values()):
+                raise BeanCompileError(f"Campaign evaluation case {label!r} must have positive dimensions, got {dims}")
+
+        eval_targets: Tuple[str, ...] = ()
+        if not ast_only:
+            eval_targets = (self.target,) if targets is None else tuple(targets)
+            if not eval_targets:
+                raise BeanCompileError("Hardware evaluation mode requires at least one target ('cuda' or 'cpu')")
+            for t in eval_targets:
+                if t not in ("cuda", "cpu"):
+                    raise BeanCompileError(f"Unsupported hardware target {t!r}")
+
+        # 3. Require explicit task-defined IntDomain for every i32 tensor input
+        for p in spec_tp.program.inputs:
+            if p.shape and p.dtype == "i32" and p.name not in domains:
+                raise BeanCompileError(
+                    f"Campaign evaluation requires an explicit IntDomain for integer input tensor {p.name!r}"
+                )
+
         try:
             cand_prog = candidate.program if isinstance(candidate, GBeanFile) else candidate
             cand_tp = typecheck_program(cand_prog)
@@ -421,7 +532,7 @@ class CompilationCampaign:
             )
 
         cand_hash = math_spec_hash(cand_prog)
-        sig_err = check_signature_match(cand_tp, self.typed_spec)
+        sig_err = check_signature_match(cand_tp, spec_tp)
         if sig_err is not None:
             return CandidateEvalResult(
                 passed=False,
@@ -433,11 +544,18 @@ class CompilationCampaign:
                 detail=sig_err,
             )
 
-        # Evaluate numerical totality and per-output error against frozen `self.typed_spec`
-        worst_per_out: Dict[str, float] = {p.name: 0.0 for p in self.typed_spec.program.outputs}
+        # 4. Evaluate numerical totality and per-output error against frozen `spec_tp`
+        worst_per_out: Dict[str, float] = {p.name: 0.0 for p in spec_tp.program.outputs}
         for idx, (label, dims, spike) in enumerate(dim_cases):
-            inputs = generate_inputs(self.typed_spec, dims, seed=101 + idx * 97, spike=spike)
-            spec_out = interpret_bean_safe(self.typed_spec, inputs, dims)
+            inputs = generate_inputs(
+                spec_tp,
+                dims,
+                seed=101 + idx * 97,
+                spike=spike,
+                input_domains=domains,
+                require_int_domains=True,
+            )
+            spec_out = interpret_bean_safe(spec_tp, inputs, dims)
             if not spec_out.ok:
                 return CandidateEvalResult(
                     passed=False,
@@ -513,7 +631,6 @@ class CompilationCampaign:
             sys.path.insert(0, runtime_dir)
         from bean_verify import verify_against_spec
 
-        eval_targets = targets if targets is not None else (self.target,)
         with tempfile.TemporaryDirectory(prefix="bean_camp_eval_") as td:
             if isinstance(candidate, GBeanFile):
                 cand_path = Path(td) / f"{cand_prog.name}.gbean"
@@ -524,12 +641,13 @@ class CompilationCampaign:
 
             rep = verify_against_spec(
                 candidate_path=str(cand_path),
-                frozen_spec_tp=self.typed_spec,
+                frozen_spec_tp=spec_tp,
                 dim_cases=dim_cases,
                 targets=eval_targets,
                 tol=self.contract.max_abs_err,
                 sched=sched_str,
                 check_lean=check_lean,
+                input_domains=domains,
             )
 
         hw_err = float(rep.get("max_abs_err", ast_max_err))
@@ -552,7 +670,9 @@ class CompilationCampaign:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "spec_hash": self.spec_hash,
-            "spec": json.loads(self._spec_json),
+            "spec_sha256": self._frozen_spec_sha256,
+            "spec": json.loads(self._frozen_spec_json),
+            "input_domains": json.loads(self._frozen_domains_json),
             "target": self.target,
             "schedule_schema": schema_to_dict(self.schedule_schema),
             "transform_schema": [t.to_dict() for t in self.transform_schema],

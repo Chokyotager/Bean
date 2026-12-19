@@ -1,0 +1,19 @@
+// FlashAttention-2 Forward (OnlineSoftmax Vector-Valued Streaming Monoid)
+// Never materializes the [N, M] attention matrix; Lean 4 proves chunk-fusion
+// equivalence via `ExpField.onlineSoftmaxMonoid`.
+bean flash_attn_fwd(
+    Q: f32[N, D],
+    K: f32[M, D],
+    V: f32[M, D],
+    scale: f32
+) -> (O: f32[N, D]) {
+  par q in 0..N {
+    let (m, l, O_vec) = tile_fold kv in 0..M using OnlineSoftmax(D) {
+      let s = contract(Q[q, :], K[kv, :]^T) * scale
+      (lift_lse(s), V[kv, :])
+    }
+    par d in 0..D {
+      O[q, d] := O_vec[d] / l
+    }
+  }
+}

@@ -19,6 +19,34 @@
 static constexpr size_t kCanaryU32   = 4096;
 static constexpr uint32_t kCanaryPat = 0xDEADBEEFu;
 static constexpr uint32_t kPoisonNaN = 0x7FC0BEEFu;
+static constexpr uint16_t kPoisonF16 = 0x7E00u;
+static constexpr uint16_t kPoisonBF16 = 0x7FC0u;
+
+static inline float host_bf16_to_f32(uint16_t h) {
+    uint32_t u = ((uint32_t)h) << 16;
+    float f; std::memcpy(&f, &u, 4); return f;
+}
+
+static inline float host_f16_to_f32(uint16_t h) {
+    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x03FFu;
+    uint32_t u;
+    if (e == 0) {
+        if (m == 0) u = s;
+        else {
+            e = 1;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            u = s | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        u = s | 0x7F800000u | (m << 13);
+    } else {
+        u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f; std::memcpy(&f, &u, 4); return f;
+}
 
 using DispatchFn = void(*)(void**);
 
@@ -38,6 +66,8 @@ struct CpuArg {
     size_t      count = 0;
     float       fval  = 0.0f;
     int         ival  = 0;
+    bool        is_atomic_out = false;
+    size_t      payload_u32 = 0;
     std::vector<uint32_t> in_buf;
     std::vector<uint32_t> out_raw;
 };
@@ -57,14 +87,20 @@ int main(int argc, char **argv) {
         else if (a == "--atomic" && i + 1 < argc) is_atomic = std::atoi(argv[++i]);
         else if (a == "--in-f32" && i + 1 < argc) {
             CpuArg e; e.kind = "in_f32"; e.path = argv[++i]; entries.push_back(e);
+        } else if (a == "--in-f16" && i + 1 < argc) {
+            CpuArg e; e.kind = "in_f16"; e.path = argv[++i]; entries.push_back(e);
+        } else if (a == "--in-bf16" && i + 1 < argc) {
+            CpuArg e; e.kind = "in_bf16"; e.path = argv[++i]; entries.push_back(e);
         } else if (a == "--in-i32" && i + 1 < argc) {
             CpuArg e; e.kind = "in_i32"; e.path = argv[++i]; entries.push_back(e);
         } else if (a == "--in-scalar-f32" && i + 1 < argc) {
             CpuArg e; e.kind = "in_scalar_f32"; e.fval = std::strtof(argv[++i], nullptr); entries.push_back(e);
-        } else if (a == "--out-f32" && i + 1 < argc) {
+        } else if ((a == "--out-f32" || a == "--out-f32-atomic" || a == "--out-f16" || a == "--out-bf16") && i + 1 < argc) {
             std::string s = argv[++i];
             size_t col = s.find(':');
-            CpuArg e; e.kind = "out_f32";
+            CpuArg e;
+            e.kind = (a == "--out-f16") ? "out_f16" : (a == "--out-bf16" ? "out_bf16" : "out_f32");
+            e.is_atomic_out = (a == "--out-f32-atomic");
             e.count = (size_t)std::strtoull(s.substr(0, col).c_str(), nullptr, 10);
             e.ref_path = (col == std::string::npos) ? "-" : s.substr(col + 1);
             entries.push_back(e);
@@ -85,7 +121,7 @@ int main(int argc, char **argv) {
 
     std::vector<void*> args;
     for (auto &e : entries) {
-        if (e.kind == "in_f32" || e.kind == "in_i32") {
+        if (e.kind == "in_f32" || e.kind == "in_f16" || e.kind == "in_bf16" || e.kind == "in_i32") {
             std::vector<uint8_t> raw;
             if (!read_bin(e.path, raw)) {
                 std::printf("{\"passed\":false,\"reason\":\"READ_IN_FAIL\"}\n"); return 1;
@@ -95,10 +131,19 @@ int main(int argc, char **argv) {
             args.push_back(e.in_buf.data());
         } else if (e.kind == "in_scalar_f32") {
             args.push_back(&e.fval);
-        } else if (e.kind == "out_f32") {
-            e.out_raw.assign(e.count + 2 * kCanaryU32, kCanaryPat);
-            for (size_t i = 0; i < e.count; ++i)
-                e.out_raw[kCanaryU32 + i] = is_atomic ? 0u : kPoisonNaN;
+        } else if (e.kind == "out_f32" || e.kind == "out_f16" || e.kind == "out_bf16") {
+            bool is_16 = (e.kind == "out_f16" || e.kind == "out_bf16");
+            e.payload_u32 = is_16 ? ((e.count + 1) / 2) : e.count;
+            e.out_raw.assign(e.payload_u32 + 2 * kCanaryU32, kCanaryPat);
+            bool zero_init = e.is_atomic_out || (is_atomic != 0);
+            if (is_16) {
+                uint16_t pat16 = zero_init ? 0u : (e.kind == "out_f16" ? kPoisonF16 : kPoisonBF16);
+                uint16_t *p16 = reinterpret_cast<uint16_t *>(e.out_raw.data() + kCanaryU32);
+                for (size_t i = 0; i < e.count; ++i) p16[i] = pat16;
+            } else {
+                for (size_t i = 0; i < e.count; ++i)
+                    e.out_raw[kCanaryU32 + i] = zero_init ? 0u : kPoisonNaN;
+            }
             args.push_back(e.out_raw.data() + kCanaryU32);
         } else if (e.kind == "dim") {
             args.push_back(&e.ival);
@@ -109,9 +154,9 @@ int main(int argc, char **argv) {
 
     double max_abs = 0.0;
     for (auto &e : entries) {
-        if (e.kind != "out_f32") continue;
+        if (e.kind != "out_f32" && e.kind != "out_f16" && e.kind != "out_bf16") continue;
         for (size_t i = 0; i < kCanaryU32; ++i) {
-            if (e.out_raw[i] != kCanaryPat || e.out_raw[kCanaryU32 + e.count + i] != kCanaryPat) {
+            if (e.out_raw[i] != kCanaryPat || e.out_raw[kCanaryU32 + e.payload_u32 + i] != kCanaryPat) {
                 std::printf("{\"passed\":false,\"reason\":\"CANARY_CORRUPT\"}\n"); std::fflush(stdout); return 1;
             }
         }
@@ -121,8 +166,12 @@ int main(int argc, char **argv) {
             std::printf("{\"passed\":false,\"reason\":\"READ_REF_FAIL\"}\n"); std::fflush(stdout); return 1;
         }
         const float *ref = has_ref ? reinterpret_cast<const float *>(ref_bytes.data()) : nullptr;
+        const uint16_t *h16 = reinterpret_cast<const uint16_t *>(e.out_raw.data() + kCanaryU32);
         for (size_t i = 0; i < e.count; ++i) {
-            float v; std::memcpy(&v, &e.out_raw[kCanaryU32 + i], 4);
+            float v = 0.0f;
+            if (e.kind == "out_f32") std::memcpy(&v, &e.out_raw[kCanaryU32 + i], 4);
+            else if (e.kind == "out_f16") v = host_f16_to_f32(h16[i]);
+            else v = host_bf16_to_f32(h16[i]);
             if (!std::isfinite(v)) {
                 std::printf("{\"passed\":false,\"reason\":\"NAN_OR_UNWRITTEN\"}\n"); std::fflush(stdout); return 1;
             }

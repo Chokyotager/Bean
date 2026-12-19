@@ -15,8 +15,8 @@ from bean_kir import (
     KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
     KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
     KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
-    KSelect, KStmt, KStoreGmem, KStoreSmem, KUnOp, KVar, KVecLoadPack,
-    KVecStorePack, KWarpReduce, KernelModule, SwizzleSpec,
+    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaTile, KUnOp, KVar,
+    KVecLoadPack, KVecStorePack, KWarpReduce, KernelModule, SwizzleSpec,
 )
 from bean_analyze import analyze_kernel_ir, kernel_ir_fingerprint
 
@@ -36,6 +36,11 @@ def _ast_to_lean_expr(e: Expr, tp_contracts: Dict[str, str]) -> str:
             return f'(.load1 "{e.tensor}" {_ast_to_lean_expr(idxs[0], tp_contracts)})'
         if len(idxs) == 2:
             return f'(.load2 "{e.tensor}" {_ast_to_lean_expr(idxs[0], tp_contracts)} {_ast_to_lean_expr(idxs[1], tp_contracts)})'
+        if len(idxs) > 2:
+            acc = _ast_to_lean_expr(idxs[0], tp_contracts)
+            for ix in idxs[1:]:
+                acc = f'(.pair {acc} {_ast_to_lean_expr(ix, tp_contracts)})'
+            return f'(.load1 "{e.tensor}" {acc})'
         return f'(.var "{e.tensor}")'
     if isinstance(e, UnaryOp):
         return f'(.unop "{e.op}" {_ast_to_lean_expr(e.arg, tp_contracts)})'
@@ -141,6 +146,22 @@ def emit_lean(km: KernelModule, module_name: str, contract_kdims: Optional[Dict[
             lines.append(f"  ExpField.chunked_onlineLSE_denote_exact {chunk} (by omega) logits")
             lines.append("")
             thms.append(tname)
+        elif monoid.startswith("OnlineSoftmax("):
+            tname = f"fold_online_softmax_chunk_equiv_{idx}"
+            lines.append(f"theorem {tname} {{R : Type}} [ExpField R] (pairs : List (R × R)) :")
+            lines.append(f"    chunkFoldM (ExpField.onlineSoftmaxMonoid R) {chunk} (by omega) pairs =")
+            lines.append("    foldM (ExpField.onlineSoftmaxMonoid R) pairs :=")
+            lines.append(f"  chunkFold_eq_fold (ExpField.onlineSoftmaxMonoid R) {chunk} (by omega) pairs")
+            lines.append("")
+            thms.append(tname)
+        elif monoid.startswith("SumVec("):
+            tname = f"fold_sum_vec_chunk_equiv_{idx}"
+            lines.append(f"theorem {tname} {{R : Type}} [ExpField R] (xs : List R) :")
+            lines.append(f"    chunkFoldM (ExpField.sumMonoid R) {chunk} (by omega) xs =")
+            lines.append("    foldM (ExpField.sumMonoid R) xs :=")
+            lines.append(f"  chunkFold_eq_fold (ExpField.sumMonoid R) {chunk} (by omega) xs")
+            lines.append("")
+            thms.append(tname)
         elif monoid == "Product(OnlineLSE, Sum)":
             t1 = f"fold_lse_denote_equiv_{idx}"
             lines.append(f"theorem {t1} {{R : Type}} [ExpField R] (logits : List R) :")
@@ -240,6 +261,16 @@ def emit_lean(km: KernelModule, module_name: str, contract_kdims: Optional[Dict[
             lines.append("  decide +kernel")
             lines.append("")
             thms.append(tname)
+        elif own.kind == "tc_mma_16x8":
+            tname = f"output_coverage_bijective_{idx}"
+            lines.append(f"theorem {tname} :")
+            lines.append(
+                "    checkFragBijection 32 4 16 8 "
+                "(fun lane s => (lane / 4 + (s / 2) * 8, (lane % 4) * 2 + (s % 2))) = true := by"
+            )
+            lines.append("  decide +kernel")
+            lines.append("")
+            thms.append(tname)
         elif own.kind == "block_2d" and own.lanes == own.tile_m * own.tile_n and own.lanes > 1:
             tname = f"output_coverage_bijective_{idx}"
             lines.append(f"theorem {tname} :")
@@ -307,7 +338,14 @@ def _eval_phase_bank_free_py(sw: SwizzleSpec) -> bool:
 # ============================================================================
 
 def _c_dtype(dt: str) -> str:
-    return {"f32": "float", "i32": "int", "u64": "u64", "bool": "bool"}[dt]
+    return {
+        "f32": "float",
+        "f16": "unsigned short",
+        "bf16": "unsigned short",
+        "i32": "int",
+        "u64": "u64",
+        "bool": "bool",
+    }[dt]
 
 
 def _fmt_float_c(v: float) -> str:
@@ -336,6 +374,10 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"(-({a}))"
         if e.op == "f32":
             return f"((float)({a}))"
+        if e.op == "f16":
+            return f"bean_f16_to_f32(bean_f32_to_f16({a}))"
+        if e.op == "bf16":
+            return f"bean_bf16_to_f32(bean_f32_to_bf16({a}))"
         if is_cuda:
             if e.op == "exp":
                 return f"__expf({a})" if e.precision_tag != "exact" else f"expf({a})"
@@ -349,6 +391,12 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
                 return f"tanhf({a})"
             if e.op == "abs":
                 return f"fabsf({a})"
+            if e.op == "erf":
+                return f"erff({a})"
+            if e.op == "sin":
+                return f"sinf({a})"
+            if e.op == "cos":
+                return f"cosf({a})"
         else:
             if e.op == "exp":
                 return f"std::exp({a})"
@@ -362,6 +410,12 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
                 return f"std::tanh({a})"
             if e.op == "abs":
                 return f"std::fabs({a})"
+            if e.op == "erf":
+                return f"std::erf({a})"
+            if e.op == "sin":
+                return f"std::sin({a})"
+            if e.op == "cos":
+                return f"std::cos({a})"
         raise ValueError(f"Unsupported KUnOp {e.op}")
     if isinstance(e, KBinOp):
         l = _emit_kexpr(e.lhs, smem_offsets, is_cuda)
@@ -383,6 +437,10 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
         return f"(({c}) ? ({t}) : ({f}))"
     if isinstance(e, KLoadGmem):
         off = _emit_kexpr_u64(e.offset_u64, smem_offsets, is_cuda)
+        if e.dtype == "bf16":
+            return f"bean_bf16_to_f32({e.tensor}[{off}])"
+        if e.dtype == "f16":
+            return f"bean_f16_to_f32({e.tensor}[{off}])"
         return f"{e.tensor}[{off}]"
     if isinstance(e, KLoadSmem):
         idx = _emit_kexpr(e.idx_expr, smem_offsets, is_cuda)
@@ -475,6 +533,30 @@ def emit_cuda(km: KernelModule, kernel_name: str) -> str:
         "  float mn = fmaxf(m1, m2);",
         "  l1 = l1 * __expf(m1 - mn) + l2 * __expf(m2 - mn);",
         "  m1 = mn;",
+        "}",
+        "__device__ __forceinline__ float bean_bf16_to_f32(unsigned short h) {",
+        "  return __uint_as_float(((unsigned int)h) << 16);",
+        "}",
+        "__device__ __forceinline__ unsigned short bean_f32_to_bf16(float x) {",
+        "  unsigned int u = __float_as_uint(x);",
+        "  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;",
+        "  return (unsigned short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);",
+        "}",
+        "__device__ __forceinline__ float bean_f16_to_f32(unsigned short h) {",
+        "  float f;",
+        '  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));',
+        "  return f;",
+        "}",
+        "__device__ __forceinline__ unsigned short bean_f32_to_f16(float x) {",
+        "  unsigned short h;",
+        '  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));',
+        "  return h;",
+        "}",
+        "__device__ __forceinline__ unsigned int bean_pack_bf16x2(float a, float b) {",
+        "  return (unsigned int)bean_f32_to_bf16(a) | (((unsigned int)bean_f32_to_bf16(b)) << 16);",
+        "}",
+        "__device__ __forceinline__ unsigned int bean_pack_f16x2(float a, float b) {",
+        "  return (unsigned int)bean_f32_to_f16(a) | (((unsigned int)bean_f32_to_f16(b)) << 16);",
         "}",
         "",
     ]
@@ -586,8 +668,43 @@ def emit_cuda(km: KernelModule, kernel_name: str) -> str:
                 val = _emit_kexpr(st.val, smem_offsets, True)
                 if st.is_atomic:
                     lines.append(f"{pad}atomicAdd(&{st.tensor}[{off}], {val});")
+                elif st.dtype == "bf16":
+                    lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_bf16({val});")
+                elif st.dtype == "f16":
+                    lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_f16({val});")
                 else:
                     lines.append(f"{pad}{st.tensor}[{off}] = {val};")
+            elif isinstance(st, KTcMmaTile):
+                d0, d1, d2, d3 = st.acc_vars
+                mo = _emit_kexpr(st.warp_m_off, smem_offsets, True)
+                no = _emit_kexpr(st.warp_n_off, smem_offsets, True)
+                pack_fn = "bean_pack_bf16x2" if st.dtype == "bf16" else "bean_pack_f16x2"
+                ptx_dt = "bf16" if st.dtype == "bf16" else "f16"
+                sa, sb, bk = st.smem_a, st.smem_b, st.bk
+                lines.append(f"{pad}for (int __ks = 0; __ks < {bk}; __ks += 16) {{")
+                lines.append(f"{pad}#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)")
+                lines.append(f"{pad}  int __mo = ({mo}), __no = ({no});")
+                lines.append(f"{pad}  unsigned int __a0 = {pack_fn}({sa}[(__mo + mg) * {bk} + __ks + 2 * mt], {sa}[(__mo + mg) * {bk} + __ks + 2 * mt + 1]);")
+                lines.append(f"{pad}  unsigned int __a1 = {pack_fn}({sa}[(__mo + mg + 8) * {bk} + __ks + 2 * mt], {sa}[(__mo + mg + 8) * {bk} + __ks + 2 * mt + 1]);")
+                lines.append(f"{pad}  unsigned int __a2 = {pack_fn}({sa}[(__mo + mg) * {bk} + __ks + 2 * mt + 8], {sa}[(__mo + mg) * {bk} + __ks + 2 * mt + 9]);")
+                lines.append(f"{pad}  unsigned int __a3 = {pack_fn}({sa}[(__mo + mg + 8) * {bk} + __ks + 2 * mt + 8], {sa}[(__mo + mg + 8) * {bk} + __ks + 2 * mt + 9]);")
+                lines.append(f"{pad}  unsigned int __b0 = {pack_fn}({sb}[(__no + mg) * {bk} + __ks + 2 * mt], {sb}[(__no + mg) * {bk} + __ks + 2 * mt + 1]);")
+                lines.append(f"{pad}  unsigned int __b1 = {pack_fn}({sb}[(__no + mg) * {bk} + __ks + 2 * mt + 8], {sb}[(__no + mg) * {bk} + __ks + 2 * mt + 9]);")
+                lines.append(f'{pad}  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                lines.append(f'{pad}      : "+f"({d0}), "+f"({d1}), "+f"({d2}), "+f"({d3})')
+                lines.append(f'{pad}      : "r"(__a0), "r"(__a1), "r"(__a2), "r"(__a3), "r"(__b0), "r"(__b1));')
+                lines.append(f"{pad}#else")
+                lines.append(f"{pad}  int __mo = ({mo}), __no = ({no});")
+                lines.append(f"{pad}  for (int __kk = 0; __kk < 16; ++__kk) {{")
+                lines.append(f"{pad}    float __va0 = {sa}[(__mo + mg) * {bk} + __ks + __kk];")
+                lines.append(f"{pad}    float __va1 = {sa}[(__mo + mg + 8) * {bk} + __ks + __kk];")
+                lines.append(f"{pad}    float __vb0 = {sb}[(__no + 2 * mt) * {bk} + __ks + __kk];")
+                lines.append(f"{pad}    float __vb1 = {sb}[(__no + 2 * mt + 1) * {bk} + __ks + __kk];")
+                lines.append(f"{pad}    {d0} = fmaf(__va0, __vb0, {d0}); {d1} = fmaf(__va0, __vb1, {d1});")
+                lines.append(f"{pad}    {d2} = fmaf(__va1, __vb0, {d2}); {d3} = fmaf(__va1, __vb1, {d3});")
+                lines.append(f"{pad}  }}")
+                lines.append(f"{pad}#endif")
+                lines.append(f"{pad}}}")
             elif isinstance(st, KVecLoadPack):
                 vt = "float4" if st.vec_width == 4 else "float2"
                 base = _emit_kexpr_u64(st.base_offset_u64, smem_offsets, True)
@@ -712,11 +829,65 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
         f"// Program: {km.name} | KernelIR fingerprint: {fp}",
         "#include <cmath>",
         "#include <cstdint>",
+        "#include <cstring>",
         "#include <omp.h>",
         "#if defined(__AVX2__)",
         "#include <immintrin.h>",
         "#endif",
         "using u64 = uint64_t;",
+        "",
+        "static inline float bean_bf16_to_f32(unsigned short h) {",
+        "  uint32_t u = ((uint32_t)h) << 16;",
+        "  float f; std::memcpy(&f, &u, 4); return f;",
+        "}",
+        "static inline unsigned short bean_f32_to_bf16(float x) {",
+        "  uint32_t u; std::memcpy(&u, &x, 4);",
+        "  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;",
+        "  return (unsigned short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);",
+        "}",
+        "static inline float bean_f16_to_f32(unsigned short h) {",
+        "  uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;",
+        "  uint32_t e = (h >> 10) & 0x1Fu;",
+        "  uint32_t m = h & 0x03FFu;",
+        "  uint32_t u;",
+        "  if (e == 0) {",
+        "    if (m == 0) u = s;",
+        "    else {",
+        "      e = 1;",
+        "      while ((m & 0x0400u) == 0) { m <<= 1; --e; }",
+        "      m &= 0x03FFu;",
+        "      u = s | ((e + 112u) << 23) | (m << 13);",
+        "    }",
+        "  } else if (e == 31) {",
+        "    u = s | 0x7F800000u | (m << 13);",
+        "  } else {",
+        "    u = s | ((e + 112u) << 23) | (m << 13);",
+        "  }",
+        "  float f; std::memcpy(&f, &u, 4); return f;",
+        "}",
+        "static inline unsigned short bean_f32_to_f16(float x) {",
+        "  uint32_t u; std::memcpy(&u, &x, 4);",
+        "  uint32_t s = (u >> 16) & 0x8000u;",
+        "  int32_t e = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;",
+        "  uint32_t m = u & 0x007FFFFFu;",
+        "  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (unsigned short)(s | 0x7E00u);",
+        "  if (e >= 31) return (unsigned short)(s | 0x7C00u);",
+        "  if (e <= 0) {",
+        "    if (e < -10) return (unsigned short)s;",
+        "    m |= 0x00800000u;",
+        "    uint32_t sh = (uint32_t)(14 - e);",
+        "    uint32_t half_b = 1u << (sh - 1);",
+        "    uint32_t rem = m & ((1u << sh) - 1);",
+        "    uint32_t q = m >> sh;",
+        "    if (rem > half_b || (rem == half_b && (q & 1u))) ++q;",
+        "    return (unsigned short)(s | q);",
+        "  }",
+        "  uint32_t rem = m & 0x1FFFu;",
+        "  uint32_t q = m >> 13;",
+        "  if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) { ++q; if (q == 0x0400u) { q = 0; ++e; } }",
+        "  if (e >= 31) return (unsigned short)(s | 0x7C00u);",
+        "  return (unsigned short)(s | ((uint32_t)e << 10) | q);",
+        "}",
         "",
         "static inline void bean_lse_combine(float &m1, float &l1, float m2, float l2) {",
         "  if (l2 == 0.0f) return;",
@@ -741,6 +912,16 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
         "  }",
         "#endif",
         "  for (; k < len; ++k) s = std::fmaf(a[k], b[k], s);",
+        "  return s;",
+        "}",
+        "static inline float bean_dot_bf16(const unsigned short* __restrict__ a, const unsigned short* __restrict__ b, int len) {",
+        "  float s = 0.0f;",
+        "  for (int k = 0; k < len; ++k) s = std::fmaf(bean_bf16_to_f32(a[k]), bean_bf16_to_f32(b[k]), s);",
+        "  return s;",
+        "}",
+        "static inline float bean_dot_f16(const unsigned short* __restrict__ a, const unsigned short* __restrict__ b, int len) {",
+        "  float s = 0.0f;",
+        "  for (int k = 0; k < len; ++k) s = std::fmaf(bean_f16_to_f32(a[k]), bean_f16_to_f32(b[k]), s);",
         "  return s;",
         "}",
         "",
@@ -811,6 +992,10 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                 if st.is_atomic:
                     lines.append(f"{pad}#pragma omp atomic")
                     lines.append(f"{pad}{st.tensor}[{off}] += {val};")
+                elif st.dtype == "bf16":
+                    lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_bf16({val});")
+                elif st.dtype == "f16":
+                    lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_f16({val});")
                 else:
                     lines.append(f"{pad}{st.tensor}[{off}] = {val};")
             elif isinstance(st, KMonoidInit):
@@ -825,7 +1010,12 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                 if st.prefetch_rhs_next is not None:
                     poff = _emit_kexpr_u64(st.prefetch_rhs_next, smem_offsets, False)
                     lines.append(f"{pad}__builtin_prefetch({st.rhs_tensor} + {poff}, 0, 1);")
-                lines.append(f"{pad}{acc} += bean_dot_simd({st.lhs_tensor} + {loff}, {st.rhs_tensor} + {roff}, {klen}, {st.simd_width});")
+                if st.lhs_dtype == "bf16" and st.rhs_dtype == "bf16":
+                    lines.append(f"{pad}{acc} += bean_dot_bf16({st.lhs_tensor} + {loff}, {st.rhs_tensor} + {roff}, {klen});")
+                elif st.lhs_dtype == "f16" and st.rhs_dtype == "f16":
+                    lines.append(f"{pad}{acc} += bean_dot_f16({st.lhs_tensor} + {loff}, {st.rhs_tensor} + {roff}, {klen});")
+                else:
+                    lines.append(f"{pad}{acc} += bean_dot_simd({st.lhs_tensor} + {loff}, {st.rhs_tensor} + {roff}, {klen}, {st.simd_width});")
             else:
                 raise TypeError(f"Unsupported CPU KStmt {type(st)}")
 
