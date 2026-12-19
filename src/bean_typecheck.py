@@ -21,6 +21,14 @@ SUPPORTED_UNARY_OPS = {"-", "exp", "log", "sqrt", "rsqrt", "tanh", "abs", "f32",
 SUPPORTED_BIN_OPS = {"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "max", "min"}
 
 
+def _is_int_type(t: str) -> bool:
+    return t == "i32" or t.startswith("idx:")
+
+
+def _is_numeric_type(t: str) -> bool:
+    return t == "f32" or _is_int_type(t)
+
+
 @dataclass(frozen=True)
 class MonoidInfo:
     name: str                   # 'Sum', 'Max', 'OnlineLSE', 'Product(OnlineLSE, Sum)'
@@ -101,13 +109,24 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
     monoids: Dict[str, MonoidInfo] = {}
     written_outputs: Set[str] = set()
 
-    # env maps var_name -> dtype ('f32' | 'i32' | 'bool' | 'lse_item' | 'tuple:N')
+    # env maps var_name -> dtype ('f32' | 'i32' | 'idx:<Dim>' | 'bool' | 'lse_item' | 'tuple:N')
     base_env: Dict[str, str] = {}
     for p in prog.inputs:
         if not p.shape:
             base_env[p.name] = p.dtype
     for d in dims:
         base_env[d] = "i32"
+
+    def check_dim_index(
+        idx_expr: Expr, expected_dim: str, tensor_name: str, axis: int, env: Dict[str, str]
+    ) -> None:
+        idx_t = check_expr(idx_expr, env, allow_fold=False)
+        expected_t = f"idx:{expected_dim}"
+        if idx_t != expected_t:
+            raise BeanCompileError(
+                f"Index dimension mismatch on {tensor_name}[axis {axis}]: "
+                f"expected index over dimension {expected_dim!r} ({expected_t}), got {idx_t!r}"
+            )
 
     def check_expr(e: Expr, env: Dict[str, str], allow_fold: bool) -> str:
         if isinstance(e, NumLit):
@@ -136,21 +155,23 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 )
             if e.transposed:
                 raise BeanCompileError(f"Transpose `^T` on {e.tensor!r} is only valid inside contract()")
-            for idx in e.indices:
+            for axis, (idx, expected_dim) in enumerate(zip(e.indices, param.shape)):
                 assert idx is not None
-                check_expr(idx, env, allow_fold=False)
+                check_dim_index(idx, expected_dim, e.tensor, axis, env)
             return param.dtype
         if isinstance(e, UnaryOp):
             if e.op not in SUPPORTED_UNARY_OPS:
                 raise BeanCompileError(f"Unsupported unary operator {e.op!r}")
             arg_t = check_expr(e.arg, env, allow_fold=False)
             if e.op == "lift_lse":
-                if arg_t not in ("f32", "i32"):
+                if not _is_numeric_type(arg_t):
                     raise BeanCompileError(f"lift_lse() expects scalar numeric arg, got {arg_t}")
                 return "lse_item"
             if e.op == "f32":
+                if not _is_numeric_type(arg_t):
+                    raise BeanCompileError(f"f32() expects numeric arg, got {arg_t}")
                 return "f32"
-            if arg_t not in ("f32", "i32"):
+            if not _is_numeric_type(arg_t):
                 raise BeanCompileError(f"Unary op {e.op!r} expects numeric arg, got {arg_t}")
             return "f32"
         if isinstance(e, BinOp):
@@ -158,7 +179,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(f"Unsupported binary operator {e.op!r}")
             lt = check_expr(e.lhs, env, allow_fold=False)
             rt = check_expr(e.rhs, env, allow_fold=False)
-            if lt not in ("f32", "i32") or rt not in ("f32", "i32"):
+            if not _is_numeric_type(lt) or not _is_numeric_type(rt):
                 raise BeanCompileError(f"Binary op {e.op!r} requires numeric operands, got ({lt}, {rt})")
             if e.op in ("==", "!=", "<", "<=", ">", ">="):
                 return "bool"
@@ -185,7 +206,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                     raise BeanCompileError(f"contract() {side} tensor {idx_e.tensor!r} must be 2D [M, K]")
                 if idx_e.indices[0] is None or idx_e.indices[1] is not None:
                     raise BeanCompileError(f"contract() {side} must slice inner dim: {idx_e.tensor}[row, :]")
-                check_expr(idx_e.indices[0], env, allow_fold=False)
+                check_dim_index(idx_e.indices[0], tp.shape[0], idx_e.tensor, 0, env)
             lhs_k = in_map[e.lhs.tensor].shape[1]
             rhs_k = in_map[e.rhs.tensor].shape[1]
             if lhs_k != rhs_k:
@@ -214,7 +235,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             minfo = parse_monoid_info(e.monoid)
             monoids[e.node_id] = minfo
             fenv = dict(env)
-            fenv[e.var] = "i32"
+            fenv[e.var] = f"idx:{e.bound}"
             for st in e.body_stmts:
                 if not isinstance(st, LetStmt):
                     raise BeanCompileError("Only let-bindings are permitted inside tile_fold body")
@@ -223,7 +244,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             if minfo.input_arity == 1:
                 if minfo.components[0] == "OnlineLSE" and rt != "lse_item":
                     raise BeanCompileError("OnlineLSE tile_fold result must be lift_lse(...)")
-                if minfo.components[0] in ("Sum", "Max") and rt not in ("f32", "i32"):
+                if minfo.components[0] in ("Sum", "Max") and not _is_numeric_type(rt):
                     raise BeanCompileError(f"{minfo.name} tile_fold result must be numeric, got {rt}")
             else:
                 if not rt.startswith("tuple:"):
@@ -234,7 +255,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 for comp, pt in zip(minfo.components, parts):
                     if comp == "OnlineLSE" and pt != "lse_item":
                         raise BeanCompileError("Product OnlineLSE component must be lift_lse(...)")
-                    if comp in ("Sum", "Max") and pt not in ("f32", "i32"):
+                    if comp in ("Sum", "Max") and not _is_numeric_type(pt):
                         raise BeanCompileError(f"Product {comp} component must be numeric, got {pt}")
             return f"monoid:{minfo.state_arity}"
         raise BeanCompileError(f"Unsupported expression node {type(e).__name__}")
@@ -244,7 +265,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             if st.bound not in dim_set:
                 raise BeanCompileError(f"par bound {st.bound!r} is not a declared tensor dimension")
             penv = dict(env)
-            penv[st.var] = "i32"
+            penv[st.var] = f"idx:{st.bound}"
             for sub in st.body:
                 check_stmt(sub, penv, depth + 1)
             return
@@ -273,10 +294,10 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(
                     f"Rank mismatch storing {st.target!r}: expected {len(op.shape)} indices, got {len(st.indices)}"
                 )
-            for idx in st.indices:
-                check_expr(idx, env, allow_fold=False)
+            for axis, (idx, expected_dim) in enumerate(zip(st.indices, op.shape)):
+                check_dim_index(idx, expected_dim, st.target, axis, env)
             vt = check_expr(st.rhs, env, allow_fold=False)
-            if vt not in ("f32", "i32"):
+            if not _is_numeric_type(vt):
                 raise BeanCompileError(f"Store RHS for {st.target!r} must be numeric, got {vt}")
             written_outputs.add(st.target)
             return
@@ -299,3 +320,20 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
         contracts=contracts,
         monoids=monoids,
     )
+
+
+def check_signature_match(cand_tp: TypedProgram, spec_tp: TypedProgram) -> Optional[str]:
+    """Verify candidate program signature matches frozen task spec (inputs, outputs, dtypes, shapes)."""
+    c_in, s_in = cand_tp.program.inputs, spec_tp.program.inputs
+    c_out, s_out = cand_tp.program.outputs, spec_tp.program.outputs
+    if len(c_in) != len(s_in):
+        return f"input arity mismatch: candidate has {len(c_in)}, spec has {len(s_in)}"
+    for cp, sp in zip(c_in, s_in):
+        if (cp.name, cp.dtype, cp.shape) != (sp.name, sp.dtype, sp.shape):
+            return f"input mismatch: candidate {cp.name}:{cp.dtype}{cp.shape} != spec {sp.name}:{sp.dtype}{sp.shape}"
+    if len(c_out) != len(s_out):
+        return f"output arity mismatch: candidate has {len(c_out)}, spec has {len(s_out)}"
+    for cp, sp in zip(c_out, s_out):
+        if (cp.name, cp.dtype, cp.shape) != (sp.name, sp.dtype, sp.shape):
+            return f"output mismatch: candidate {cp.name}:{cp.dtype}{cp.shape} != spec {sp.name}:{sp.dtype}{sp.shape}"
+    return None

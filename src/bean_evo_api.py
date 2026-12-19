@@ -14,13 +14,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from bean_ast import (
     BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, IndexExpr,
     LetStmt, MaskExpr, NumLit, Param, ParStmt, Stmt, StoreStmt,
     TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
-from bean_typecheck import TypedProgram, typecheck_program
+from bean_gbean import GBeanFile, format_bean, format_gbean_file
+from bean_typecheck import TypedProgram, check_signature_match, typecheck_program
+from bean_interp import generate_inputs, interpret_bean_safe
 from bean_sched import KnobSpec, ScheduleSchema, derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
@@ -320,6 +325,22 @@ class NumericalContract:
     require_exact_transforms: bool = True
 
 
+@dataclass
+class CandidateEvalResult:
+    """Structured result from independent campaign evaluation against frozen `typed_spec`."""
+
+    passed: bool
+    status: str  # 'PASS' | 'SPEC_MISMATCH' | 'DOMAIN_VIOLATION' | 'SIGNATURE_MISMATCH' | 'INVALID_SCHEDULE' | 'COMPILE_FAIL' | 'HARDWARE_GATE_FAIL'
+    spec_hash: str
+    candidate_hash: str
+    max_abs_err: float
+    per_output_err: Dict[str, float] = field(default_factory=dict)
+    domain_fault: Optional[str] = None
+    fitness_penalty: float = 0.0
+    detail: str = ""
+    target_reports: Dict[str, Any] = field(default_factory=dict)
+
+
 class CompilationCampaign:
     """Pins a mathematical AST (`spec_hash`) and numerical contract for ONE campaign.
 
@@ -369,6 +390,164 @@ class CompilationCampaign:
             raise BeanCompileError(f"Invalid schedule for campaign {self.spec_hash}: {val.violations}")
         km = lower_typed_program(tp_t, self.target, schema_t.unpack(val.canonical_q), val.canonical_q)
         return km, val, kernel_ir_fingerprint(km)
+
+    def evaluate_candidate(
+        self,
+        candidate: Union[BeanProgram, GBeanFile],
+        dim_cases: List[Tuple[str, Dict[str, int], bool]],
+        q_vec: Optional[List[int]] = None,
+        targets: Optional[Tuple[str, ...]] = None,
+        check_lean: bool = True,
+        ast_only: bool = False,
+    ) -> CandidateEvalResult:
+        """Independently verify and score ANY candidate against this campaign's frozen spec.
+
+        ALWAYS uses `self.typed_spec` as the ground-truth task oracle across EVERY output
+        tensor (never falls back to the candidate's own AST), catches all numerical domain
+        faults via `interpret_bean_safe()`, and returns a finite fitness penalty on failure.
+        """
+        try:
+            cand_prog = candidate.program if isinstance(candidate, GBeanFile) else candidate
+            cand_tp = typecheck_program(cand_prog)
+        except BeanCompileError as err:
+            return CandidateEvalResult(
+                passed=False,
+                status="COMPILE_FAIL",
+                spec_hash=self.spec_hash,
+                candidate_hash="",
+                max_abs_err=float("inf"),
+                fitness_penalty=1e7,
+                detail=str(err),
+            )
+
+        cand_hash = math_spec_hash(cand_prog)
+        sig_err = check_signature_match(cand_tp, self.typed_spec)
+        if sig_err is not None:
+            return CandidateEvalResult(
+                passed=False,
+                status="SIGNATURE_MISMATCH",
+                spec_hash=self.spec_hash,
+                candidate_hash=cand_hash,
+                max_abs_err=float("inf"),
+                fitness_penalty=1e7,
+                detail=sig_err,
+            )
+
+        # Evaluate numerical totality and per-output error against frozen `self.typed_spec`
+        worst_per_out: Dict[str, float] = {p.name: 0.0 for p in self.typed_spec.program.outputs}
+        for idx, (label, dims, spike) in enumerate(dim_cases):
+            inputs = generate_inputs(self.typed_spec, dims, seed=101 + idx * 97, spike=spike)
+            spec_out = interpret_bean_safe(self.typed_spec, inputs, dims)
+            if not spec_out.ok:
+                return CandidateEvalResult(
+                    passed=False,
+                    status="DOMAIN_VIOLATION",
+                    spec_hash=self.spec_hash,
+                    candidate_hash=cand_hash,
+                    max_abs_err=float("inf"),
+                    domain_fault=spec_out.domain_fault,
+                    fitness_penalty=spec_out.fitness_penalty,
+                    detail=f"Campaign spec domain violation on case {label}: {spec_out.detail}",
+                )
+            cand_out = interpret_bean_safe(cand_tp, inputs, dims)
+            if not cand_out.ok:
+                return CandidateEvalResult(
+                    passed=False,
+                    status="DOMAIN_VIOLATION",
+                    spec_hash=self.spec_hash,
+                    candidate_hash=cand_hash,
+                    max_abs_err=float("inf"),
+                    domain_fault=cand_out.domain_fault,
+                    fitness_penalty=cand_out.fitness_penalty,
+                    detail=f"Candidate domain violation on case {label}: {cand_out.detail}",
+                )
+            for out_name, svals in spec_out.outputs.items():
+                cvals = cand_out.outputs[out_name]
+                err = max((abs(a - b) for a, b in zip(cvals, svals)), default=0.0)
+                if err > worst_per_out[out_name]:
+                    worst_per_out[out_name] = err
+
+        ast_max_err = max(worst_per_out.values(), default=0.0)
+        if ast_only:
+            if ast_max_err > self.contract.max_abs_err:
+                return CandidateEvalResult(
+                    passed=False,
+                    status="SPEC_MISMATCH",
+                    spec_hash=self.spec_hash,
+                    candidate_hash=cand_hash,
+                    max_abs_err=ast_max_err,
+                    per_output_err=worst_per_out,
+                    fitness_penalty=1e4 + min(ast_max_err, 1e6),
+                    detail=f"AST max_abs_err={ast_max_err:.6e} > tol={self.contract.max_abs_err:.6e}",
+                )
+            return CandidateEvalResult(
+                passed=True,
+                status="PASS",
+                spec_hash=self.spec_hash,
+                candidate_hash=cand_hash,
+                max_abs_err=ast_max_err,
+                per_output_err=worst_per_out,
+                fitness_penalty=0.0,
+            )
+
+        sched_str = ""
+        if q_vec is not None:
+            cand_schema = derive_schedule_schema(cand_tp, target=self.target, prune_inactive=True)
+            vr = check_schedule_validity(cand_tp, cand_schema, q_vec, self.hw_limits)
+            if not vr.valid:
+                return CandidateEvalResult(
+                    passed=False,
+                    status="INVALID_SCHEDULE",
+                    spec_hash=self.spec_hash,
+                    candidate_hash=cand_hash,
+                    max_abs_err=ast_max_err,
+                    per_output_err=worst_per_out,
+                    fitness_penalty=1e5,
+                    detail="; ".join(vr.violations),
+                )
+            sched_dict = cand_schema.unpack(vr.canonical_q)
+            sched_str = ",".join(f"{k}={v}" for k, v in sched_dict.items())
+
+        runtime_dir = str(Path(__file__).resolve().parent.parent / "runtime")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        from bean_verify import verify_against_spec
+
+        eval_targets = targets if targets is not None else (self.target,)
+        with tempfile.TemporaryDirectory(prefix="bean_camp_eval_") as td:
+            if isinstance(candidate, GBeanFile):
+                cand_path = Path(td) / f"{cand_prog.name}.gbean"
+                cand_path.write_text(format_gbean_file(candidate), encoding="utf-8")
+            else:
+                cand_path = Path(td) / f"{cand_prog.name}.bean"
+                cand_path.write_text(format_bean(cand_prog), encoding="utf-8")
+
+            rep = verify_against_spec(
+                candidate_path=str(cand_path),
+                frozen_spec_tp=self.typed_spec,
+                dim_cases=dim_cases,
+                targets=eval_targets,
+                tol=self.contract.max_abs_err,
+                sched=sched_str,
+                check_lean=check_lean,
+            )
+
+        hw_err = float(rep.get("max_abs_err", ast_max_err))
+        status = str(rep.get("status", "PASS" if rep.get("passed") else "HARDWARE_GATE_FAIL"))
+        if status == "COMPILE_OR_LEAN_FAIL":
+            status = "COMPILE_FAIL"
+        return CandidateEvalResult(
+            passed=bool(rep.get("passed", False)),
+            status=status,
+            spec_hash=self.spec_hash,
+            candidate_hash=cand_hash,
+            max_abs_err=max(hw_err, ast_max_err) if status == "SPEC_MISMATCH" else hw_err,
+            per_output_err=worst_per_out,
+            domain_fault=rep.get("domain_fault"),
+            fitness_penalty=float(rep.get("fitness_penalty", 0.0)),
+            detail=str(rep.get("detail", "")),
+            target_reports=rep.get("cases", {}),
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {

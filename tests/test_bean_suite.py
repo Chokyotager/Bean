@@ -24,9 +24,9 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "runtime"))
 
 from bean_ast import BeanCompileError, parse_bean_file, parse_bean_source
-from bean_gbean import decode_total_genome, format_bean, format_gbean_file, parse_gbean_file, parse_gbean_source
+from bean_gbean import GBeanFile, decode_total_genome, format_bean, format_gbean_file, parse_gbean_file, parse_gbean_source
 from bean_typecheck import typecheck_program
-from bean_interp import interpret_bean
+from bean_interp import BeanNumericalDomainError, generate_inputs, interpret_bean, interpret_bean_safe
 from bean_sched import derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
@@ -38,7 +38,10 @@ from bean_evo_api import (
     discover_transform_schema, math_spec_hash, program_from_dict,
     program_to_dict, schema_to_dict,
 )
-from bean_verify import benchmark_program, verify_compiled_program
+from bean_verify import (
+    benchmark_program, verify_against_spec, verify_compiled_program,
+    verify_compiler_lowering,
+)
 
 
 def test_1_roundtrip_and_precedence() -> None:
@@ -138,6 +141,22 @@ def test_2_contracts_and_rejections() -> None:
             bean bad8(X: f32[N]) -> (Y: f32[N], Z: f32[N]) {
               par i in 0..N { Y[i] := X[i] }
             }"""),
+        ("cross_dim_index_load", """
+            bean chk(X: f32[D]) -> (Y: f32[R]) {
+              par t in 0..R { Y[t] := X[t] }
+            }"""),
+        ("cross_dim_index_store", """
+            bean bad_store_dim(X: f32[R, D]) -> (Y: f32[R, D]) {
+              par r in 0..R { par d in 0..D { Y[d, r] := X[r, d] } }
+            }"""),
+        ("cross_dim_contract_row", """
+            bean bad_contract_dim(A: f32[M, K], B: f32[N, K]) -> (Y: f32[M, N]) {
+              par m in 0..M { par n in 0..N { Y[m, n] := contract(A[n, :], B[m, :]^T) } }
+            }"""),
+        ("unbounded_i32_index", """
+            bean bad_unbounded_idx(X: f32[V], idx: i32[R]) -> (Y: f32[R]) {
+              par r in 0..R { Y[r] := X[idx[r]] }
+            }"""),
     ]
     for label, src in bad_cases:
         try:
@@ -149,6 +168,14 @@ def test_2_contracts_and_rejections() -> None:
             print(f"  [PASS] rejected {label}: {err}")
             continue
         raise AssertionError(f"Expected BeanCompileError for {label}, but it compiled!")
+
+    # Also verify CompilationCampaign rejects cross-dimension indexing before materialization
+    try:
+        CompilationCampaign(parse_bean_source("bean chk(X: f32[D]) -> (Y: f32[R]) { par t in 0..R { Y[t] := X[t] } }"))
+    except BeanCompileError as err:
+        print(f"  [PASS] CompilationCampaign rejected cross-dim index program: {err}")
+    else:
+        raise AssertionError("CompilationCampaign failed to reject cross-dim index program!")
 
 
 def test_3_pruning_and_canonicalization() -> None:
@@ -226,11 +253,11 @@ def test_4_mandatory_mutations() -> None:
         assert lres.returncode == 0 and "sorryAx" not in lres.stdout, f"Lean mutation check failed:\n{lres.stdout}\n{lres.stderr}"
         print("  [PASS] Lean 4 proved `OrigFlce.kernelOutputs ≠ MutFlce.kernelOutputs` (0 sorry)")
 
-        # 3. Mutated CUDA & CPU kernels PASS against mutated AST oracle, FAIL against original oracle!
+        # 3. Mutated CUDA & CPU kernels PASS compiler lowering check, FAIL independent original spec!
         cases = [("aligned", {"BT": 32, "V": 128, "D": 64}, False)]
-        rep_self = verify_compiled_program(str(mut_flce_path), cases, targets=("cuda", "cpu"), check_lean=True)
+        rep_self = verify_compiler_lowering(str(mut_flce_path), cases, targets=("cuda", "cpu"), check_lean=True)
         assert rep_self["passed"], f"Mutated FLCE failed its own oracle: {rep_self}"
-        rep_vs_orig = verify_compiled_program(str(mut_flce_path), cases, targets=("cuda", "cpu"), check_lean=False, ref_override_tp=tp_orig)
+        rep_vs_orig = verify_against_spec(str(mut_flce_path), tp_orig, cases, targets=("cuda", "cpu"), check_lean=False)
         assert not rep_vs_orig["passed"], "Mutated FLCE unexpectedly passed original oracle!"
         assert not rep_vs_orig["cases"]["aligned"]["cuda"]["passed"]
         assert not rep_vs_orig["cases"]["aligned"]["cpu"]["passed"]
@@ -244,9 +271,9 @@ def test_4_mandatory_mutations() -> None:
         mut_rms_path.write_text(mut_rms_src, encoding="utf-8")
         tp_rms_orig = typecheck_program(parse_bean_source(orig_rms_src))
         rms_cases = [("aligned", {"R": 32, "D": 128}, False)]
-        r_self = verify_compiled_program(str(mut_rms_path), rms_cases, targets=("cuda", "cpu"), check_lean=True)
+        r_self = verify_compiler_lowering(str(mut_rms_path), rms_cases, targets=("cuda", "cpu"), check_lean=True)
         assert r_self["passed"], f"Mutated RMSNorm failed its own oracle: {r_self}"
-        r_vs_orig = verify_compiled_program(str(mut_rms_path), rms_cases, targets=("cuda", "cpu"), check_lean=False, ref_override_tp=tp_rms_orig)
+        r_vs_orig = verify_against_spec(str(mut_rms_path), tp_rms_orig, rms_cases, targets=("cuda", "cpu"), check_lean=False)
         assert not r_vs_orig["passed"]
         assert not r_vs_orig["cases"]["aligned"]["cuda"]["passed"]
         assert not r_vs_orig["cases"]["aligned"]["cpu"]["passed"]
@@ -486,6 +513,113 @@ def test_9_total_gbean_fuzz() -> None:
         print("  [PASS] 6/6 pure-random byte genomes compiled cleanly with unmodified Lean 4 (0 sorry), CUDA (nvcc --ptx), and CPU (g++)!")
 
 
+def test_10_numerical_totality_and_independent_spec() -> None:
+    print("\n=== [TEST 10] Numerical Totality (640 Mutants) & Independent Frozen-Spec Verification ===")
+    import math
+    import random
+
+    # 10a. Explicit mathematical domain faults: preserve ordinary math semantics, never crash in safe mode
+    fault_programs = [
+        ("log_domain", "bean f_log(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := log(0.0) } }"),
+        ("div_by_zero", "bean f_div(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := X[i] / 0.0 } }"),
+        ("sqrt_domain", "bean f_sqrt(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := sqrt(-1.0) } }"),
+        ("rsqrt_domain", "bean f_rsqrt(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := rsqrt(0.0) } }"),
+        ("exp_overflow", "bean f_exp(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := exp(1000.0) } }"),
+    ]
+    for expected_fault, src in fault_programs:
+        tp = typecheck_program(parse_bean_source(src))
+        out = interpret_bean_safe(tp, {"X": [1.0, 2.0]}, {"N": 2})
+        assert not out.ok and out.domain_fault == expected_fault, f"Expected {expected_fault}, got {out}"
+        assert math.isfinite(out.fitness_penalty) and out.fitness_penalty > 0.0
+        # Strict interpret_bean must still reject (no silent clamping!)
+        try:
+            interpret_bean(tp, {"X": [1.0, 2.0]}, {"N": 2})
+        except BeanNumericalDomainError as err:
+            assert err.fault == expected_fault
+        else:
+            raise AssertionError(f"Strict interpret_bean silently masked {expected_fault}!")
+    print("  [PASS] explicit domain faults (log(0), /0, sqrt(-1), rsqrt(0), exp(1000)) caught with finite penalty & no silent clamping")
+
+    # 10b. 640 .gbean mutants evaluated in FP64 safe interpreter -> 0 unhandled arithmetic exceptions!
+    rng = random.Random(20261220)
+    flce_gf = parse_gbean_file(str(ROOT / "examples/flce_fwd.gbean"))
+    rms_gf = parse_gbean_file(str(ROOT / "examples/rmsnorm_swiglu.gbean"))
+    flce_dims = {"BT": 4, "V": 8, "D": 4}
+    rms_dims = {"R": 4, "D": 8}
+    flce_ins = generate_inputs(typecheck_program(flce_gf.program), flce_dims, seed=42)
+    rms_ins = generate_inputs(typecheck_program(rms_gf.program), rms_dims, seed=42)
+
+    fault_hist: dict[str, int] = {}
+    ok_count = 0
+    for i in range(640):
+        base, ins, dims = (flce_gf, flce_ins, flce_dims) if (i % 2 == 0) else (rms_gf, rms_ins, rms_dims)
+        g = list(base.genes)
+        if i < 320 and g:
+            # Systematic + random point byte mutations
+            g[i % len(g)] = (g[i % len(g)] + 1 + (i // len(g))) & 0xFF
+        else:
+            pos = rng.randrange(len(g))
+            g[pos] = rng.randrange(256)
+        prog = decode_total_genome(base.name, base.inputs, base.outputs, g)
+        tp = typecheck_program(prog)
+        res = interpret_bean_safe(tp, ins, dims)
+        if res.ok:
+            ok_count += 1
+        else:
+            assert res.domain_fault is not None
+            assert math.isfinite(res.fitness_penalty) and res.fitness_penalty > 0.0
+            fault_hist[res.domain_fault] = fault_hist.get(res.domain_fault, 0) + 1
+    assert ok_count + sum(fault_hist.values()) == 640
+    print(f"  [PASS] 640/640 .gbean mutants evaluated with 0 unhandled exceptions (ok={ok_count}, caught_faults={fault_hist})")
+
+    # 10c. Independent frozen-spec verification catches FLCE final-byte mutation (1 -> 0: both outputs return loss)
+    assert flce_gf.genes[-1] == 1, f"Expected flce_fwd.gbean final byte == 1, got {flce_gf.genes[-1]}"
+    mut_genes = list(flce_gf.genes)
+    mut_genes[-1] = 0
+    mut_gf = GBeanFile(flce_gf.name, flce_gf.inputs, flce_gf.outputs, mut_genes, dict(flce_gf.schedules))
+    cases = [("aligned", {"BT": 16, "V": 64, "D": 32}, False)]
+
+    with tempfile.TemporaryDirectory(prefix="bean_indep_") as td:
+        mut_path = Path(td) / "flce_mut.gbean"
+        mut_path.write_text(format_gbean_file(mut_gf), encoding="utf-8")
+
+        # Compiler self-consistency verifier PASSES (proves compiler lowered the mutant faithfully)
+        rep_compiler = verify_compiler_lowering(str(mut_path), cases, targets=("cuda", "cpu"), tol=2e-3, check_lean=False)
+        assert rep_compiler["passed"], f"Compiler lowering verification unexpectedly failed: {rep_compiler}"
+
+        # verify_against_spec MUST reject omitted/None frozen_spec_tp
+        try:
+            verify_against_spec(str(mut_path), None, cases, targets=("cpu",), check_lean=False)  # type: ignore[arg-type]
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("verify_against_spec accepted frozen_spec_tp=None!")
+
+    # Campaign evaluation pins the original immutable FLCE spec -> MUST FAIL on mutated genome!
+    orig_flce = parse_bean_file(str(ROOT / "examples/flce_fwd.bean"))
+    camp = CompilationCampaign(orig_flce, target="cuda", contract=NumericalContract(max_abs_err=2e-3))
+
+    ev_mut = camp.evaluate_candidate(mut_gf, cases, targets=("cuda", "cpu"), check_lean=False)
+    assert not ev_mut.passed, f"Campaign failed to reject FLCE final-byte mutant: {ev_mut}"
+    assert ev_mut.status == "SPEC_MISMATCH", f"Expected SPEC_MISMATCH, got {ev_mut.status}"
+    assert ev_mut.per_output_err["loss"] < 1e-12, f"Expected loss unchanged, got {ev_mut.per_output_err}"
+    assert ev_mut.per_output_err["lse"] > 0.1, f"Expected large lse error, got {ev_mut.per_output_err}"
+    assert ev_mut.max_abs_err > 0.1
+    assert math.isfinite(ev_mut.fitness_penalty) and ev_mut.fitness_penalty > 0.0
+    assert not ev_mut.target_reports["aligned"]["cuda"]["passed"]
+    assert not ev_mut.target_reports["aligned"]["cpu"]["passed"]
+    print(
+        f"  [PASS] FLCE final-byte mutant (1->0): compiler_lowering=PASS (err={rep_compiler['max_abs_err']:.2e}), "
+        f"campaign_spec_eval=FAIL ({ev_mut.status}, loss_err={ev_mut.per_output_err['loss']:.2e}, "
+        f"lse_err={ev_mut.per_output_err['lse']:.3f}, penalty={ev_mut.fitness_penalty:.1f})"
+    )
+
+    # Original unmutated flce_fwd.gbean MUST PASS independent campaign evaluation on CUDA + CPU!
+    ev_ok = camp.evaluate_candidate(flce_gf, cases, targets=("cuda", "cpu"), check_lean=True)
+    assert ev_ok.passed and ev_ok.status == "PASS" and ev_ok.fitness_penalty == 0.0, f"Original flce_fwd.gbean failed campaign eval: {ev_ok}"
+    print(f"  [PASS] Original flce_fwd.gbean PASSED independent campaign evaluation (Lean4 + CUDA + CPU, err={ev_ok.max_abs_err:.2e})")
+
+
 def main() -> int:
     test_1_roundtrip_and_precedence()
     test_2_contracts_and_rejections()
@@ -496,7 +630,8 @@ def main() -> int:
     test_7_three_unseen_operators()
     test_8_evolution_first_class_api()
     test_9_total_gbean_fuzz()
-    print("\nALL 9 SEMANTICS-DRIVEN COMPILER & TOTAL-GENOME SUITES PASSED!")
+    test_10_numerical_totality_and_independent_spec()
+    print("\nALL 10 SEMANTICS-DRIVEN COMPILER & TOTAL-GENOME SUITES PASSED!")
     return 0
 
 
