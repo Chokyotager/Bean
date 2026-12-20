@@ -69,6 +69,7 @@ inductive KExpr where
   | binop      (op : String) (lhs rhs : KExpr) (precTag : PrecisionTag)
   | fma        (a b c : KExpr) (precTag : PrecisionTag)
   | select     (cond tVal fVal : KExpr)
+  | letExpr    (dtype : DType) (binds : List (String × DType × KExpr)) (res : KExpr)
   | loadGmem   (tensor : String) (offsetU64 : KExpr) (dtype : DType) (vecWidth laneIdx : Nat)
   | loadSmem   (bufName : String) (slot : Option KExpr) (idx : KExpr)
                (swz : Option KSwizzle) (widthBytes : Nat)
@@ -90,16 +91,23 @@ def kExprEq : KExpr → KExpr → Bool
   | .binop o1 l1 r1 p1, .binop o2 l2 r2 p2 => o1 == o2 && p1 == p2 && kExprEq l1 l2 && kExprEq r1 r2
   | .fma a1 b1 c1 p1, .fma a2 b2 c2 p2 => p1 == p2 && kExprEq a1 a2 && kExprEq b1 b2 && kExprEq c1 c2
   | .select c1 t1 f1, .select c2 t2 f2 => kExprEq c1 c2 && kExprEq t1 t2 && kExprEq f1 f2
+  | .letExpr d1 bs1 r1, .letExpr d2 bs2 r2 => d1 == d2 && kExprBindsEq bs1 bs2 && kExprEq r1 r2
   | .loadGmem t1 o1 d1 w1 l1, .loadGmem t2 o2 d2 w2 l2 =>
     t1 == t2 && d1 == d2 && w1 == w2 && l1 == l2 && kExprEq o1 o2
-  | .loadSmem b1 s1 i1 sw1 wb1, .loadSmem b2 s2 i2 sw2 wb2 =>
-    b1 == b2 && sw1 == sw2 && wb1 == wb2 && kExprOptEq s1 s2 && kExprEq i1 i2
-  | .rand o1 sd1 sm1 sp1 bd1, .rand o2 sd2 sm2 sp2 bd2 =>
-    o1 == o2 && kExprEq sd1 sd2 && kExprEq sm1 sm2 && kExprEq sp1 sp2 && kExprOptEq bd1 bd2
+  | .loadSmem b1 none i1 sw1 wb1, .loadSmem b2 none i2 sw2 wb2 =>
+    b1 == b2 && sw1 == sw2 && wb1 == wb2 && kExprEq i1 i2
+  | .loadSmem b1 (some s1) i1 sw1 wb1, .loadSmem b2 (some s2) i2 sw2 wb2 =>
+    b1 == b2 && sw1 == sw2 && wb1 == wb2 && kExprEq s1 s2 && kExprEq i1 i2
+  | .rand o1 sd1 sm1 sp1 none, .rand o2 sd2 sm2 sp2 none =>
+    o1 == o2 && kExprEq sd1 sd2 && kExprEq sm1 sm2 && kExprEq sp1 sp2
+  | .rand o1 sd1 sm1 sp1 (some bd1), .rand o2 sd2 sm2 sp2 (some bd2) =>
+    o1 == o2 && kExprEq sd1 sd2 && kExprEq sm1 sm2 && kExprEq sp1 sp2 && kExprEq bd1 bd2
   | .safeIdx o1 e1 b1, .safeIdx o2 e2 b2 =>
     o1 == o2 && kExprEq e1 e2 && kExprEq b1 b2
-  | .popOp o1 t1 l1 a1, .popOp o2 t2 l2 a2 =>
-    o1 == o2 && t1 == t2 && kExprEq l1 l2 && kExprOptEq a1 a2
+  | .popOp o1 t1 l1 none, .popOp o2 t2 l2 none =>
+    o1 == o2 && t1 == t2 && kExprEq l1 l2
+  | .popOp o1 t1 l1 (some a1), .popOp o2 t2 l2 (some a2) =>
+    o1 == o2 && t1 == t2 && kExprEq l1 l2 && kExprEq a1 a2
   | .oracleCall o1 t1 b1 v1 d1, .oracleCall o2 t2 b2 v2 d2 =>
     o1 == o2 && t1 == t2 && d1 == d2 && kExprEq b1 b2 && kExprEq v1 v2
   | _, _ => false
@@ -109,9 +117,10 @@ def kExprListEq : List KExpr → List KExpr → Bool
   | x :: xs, y :: ys => kExprEq x y && kExprListEq xs ys
   | _, _ => false
 
-def kExprOptEq : Option KExpr → Option KExpr → Bool
-  | none, none => true
-  | some x, some y => kExprEq x y
+def kExprBindsEq : List (String × DType × KExpr) → List (String × DType × KExpr) → Bool
+  | [], [] => true
+  | (n1, d1, e1) :: r1, (n2, d2, e2) :: r2 =>
+    n1 == n2 && d1 == d2 && kExprEq e1 e2 && kExprBindsEq r1 r2
   | _, _ => false
 end
 
@@ -249,6 +258,7 @@ def derivePrecExpr : KExpr → List PrecisionTag
     let own := if ptag != .exact then [ptag] else []
     own ++ derivePrecExpr a ++ derivePrecExpr b ++ derivePrecExpr c
   | .select c t f => derivePrecExpr c ++ derivePrecExpr t ++ derivePrecExpr f
+  | .letExpr _ binds res => derivePrecBinds binds ++ derivePrecExpr res
   | .loadGmem _ off dt _ _ =>
     let own := match dt with | .f16 => [.loadF16] | .bf16 => [.loadBF16] | _ => []
     own ++ derivePrecExpr off
@@ -267,6 +277,10 @@ def derivePrecExpr : KExpr → List PrecisionTag
 def derivePrecExprs : List KExpr → List PrecisionTag
   | [] => []
   | e :: es => derivePrecExpr e ++ derivePrecExprs es
+
+def derivePrecBinds : List (String × DType × KExpr) → List PrecisionTag
+  | [] => []
+  | (_, _, e) :: rest => derivePrecExpr e ++ derivePrecBinds rest
 end
 
 mutual
@@ -363,6 +377,7 @@ def checkSmemExpr (decls : List (String × Nat × Nat × Option KSwizzle)) : KEx
   | .binop _ l r _ => checkSmemExpr decls l && checkSmemExpr decls r
   | .fma a b c _ => checkSmemExpr decls a && checkSmemExpr decls b && checkSmemExpr decls c
   | .select c t f => checkSmemExpr decls c && checkSmemExpr decls t && checkSmemExpr decls f
+  | .letExpr _ binds res => checkSmemBinds decls binds && checkSmemExpr decls res
   | .loadGmem _ off _ _ _ => checkSmemExpr decls off
   | .loadSmem buf slot idx sw wb =>
     let hasDecl := decls.any (fun d => d.1 == buf && d.2.1 > 0 && d.2.2.1 ≥ 1)
@@ -382,6 +397,11 @@ def checkSmemExpr (decls : List (String × Nat × Nat × Option KSwizzle)) : KEx
 def checkSmemExprs (decls : List (String × Nat × Nat × Option KSwizzle)) : List KExpr → Bool
   | [] => true
   | e :: es => checkSmemExpr decls e && checkSmemExprs decls es
+
+def checkSmemBinds (decls : List (String × Nat × Nat × Option KSwizzle)) :
+    List (String × DType × KExpr) → Bool
+  | [] => true
+  | (_, _, e) :: rest => checkSmemExpr decls e && checkSmemBinds decls rest
 end
 
 mutual
@@ -718,9 +738,24 @@ def parseKCmpOp : String → Option CmpOp
   | "!=" => some .ne
   | _    => none
 
-/-- Authoritative executable evaluator for Algorithmic KernelIR expressions (parametric over `M`). -/
-def evalAlgKExpr {V : Type} (M : ArithModel V) (st : AlgKIRState V) :
-    KExpr → ExecResult (KVal V × Budget)
+/-- Exact integer comparison helper shared across `evalAlgKExpr` and `evalMLKExpr`. -/
+def evalIntCmp (op : CmpOp) (a b : Int) : Bool :=
+  match op with
+  | .lt => a < b | .le => a ≤ b | .gt => a > b
+  | .ge => a ≥ b | .eq => a == b | .ne => a != b
+
+/-- Exact loop iteration count for `for (i = start; i < end_; i += step)` with `step > 0`. -/
+def loopTripCount (startI endI stepI : Int) : Option Nat :=
+  if stepI ≤ 0 then none
+  else if endI ≤ startI then some 0
+  else some (((endI - startI - 1) / stepI + 1).toNat)
+
+-- Authoritative executable evaluator for Algorithmic KernelIR expressions (parametric over `M`,
+-- with true lazy short-circuiting for `select`, `&&`, `||` and branch-local `letExpr`!).
+mutual
+def evalAlgKExpr {V : Type} (M : ArithModel V) (st : AlgKIRState V) (e : KExpr) :
+    ExecResult (KVal V × Budget) :=
+  match e with
   | .litF r => .ok (.vF (M.ofRat r), st.budget)
   | .litI k => .ok (.vI k, st.budget)
   | .litB b => .ok (.vB b, st.budget)
@@ -752,23 +787,39 @@ def evalAlgKExpr {V : Type} (M : ArithModel V) (st : AlgKIRState V) :
           match M.unop uop fv with
           | some r => .ok (.vF r, b1)
           | none   => .fault .domainFault
+        | some .neg, .vI iv => .ok (.vI (-iv), b1)
         | _, _ => .fault .domainFault
   | .binop op l r _ =>
     match evalAlgKExpr M st l with
     | .fault k => .fault k
     | .ok (lv, b1) =>
-      match evalAlgKExpr M { st with budget := b1 } r with
-      | .fault k => .fault k
-      | .ok (rv, b2) =>
-        if op == "&&" then
-          match lv, rv with | .vB a, .vB b => .ok (.vB (a && b), b2) | _, _ => .fault .domainFault
-        else if op == "||" then
-          match lv, rv with | .vB a, .vB b => .ok (.vB (a || b), b2) | _, _ => .fault .domainFault
-        else
+      if op == "&&" then
+        match lv with
+        | .vB false => .ok (.vB false, b1)
+        | .vB true =>
+          match evalAlgKExpr M { st with budget := b1 } r with
+          | .fault k => .fault k
+          | .ok (.vB b, b2) => .ok (.vB b, b2)
+          | .ok _ => .fault .domainFault
+        | _ => .fault .domainFault
+      else if op == "||" then
+        match lv with
+        | .vB true => .ok (.vB true, b1)
+        | .vB false =>
+          match evalAlgKExpr M { st with budget := b1 } r with
+          | .fault k => .fault k
+          | .ok (.vB b, b2) => .ok (.vB b, b2)
+          | .ok _ => .fault .domainFault
+        | _ => .fault .domainFault
+      else
+        match evalAlgKExpr M { st with budget := b1 } r with
+        | .fault k => .fault k
+        | .ok (rv, b2) =>
           match parseKCmpOp op with
           | some cop =>
             match lv, rv with
             | .vF a, .vF b => .ok (.vB (M.cmp cop a b), b2)
+            | .vI a, .vI b => .ok (.vB (evalIntCmp cop a b), b2)
             | _, _ => .fault .domainFault
           | none =>
             match parseKBinOp op with
@@ -791,16 +842,14 @@ def evalAlgKExpr {V : Type} (M : ArithModel V) (st : AlgKIRState V) :
   | .select c t f =>
     match evalAlgKExpr M st c with
     | .fault k => .fault k
-    | .ok (cv, b1) =>
-      match evalAlgKExpr M { st with budget := b1 } t with
-      | .fault k => .fault k
-      | .ok (tv, b2) =>
-        match evalAlgKExpr M { st with budget := b2 } f with
-        | .fault k => .fault k
-        | .ok (fv, b3) =>
-          match cv with
-          | .vB b => .ok (if b then tv else fv, b3)
-          | _ => .fault .domainFault
+    | .ok (.vB b, b1) =>
+      if b then evalAlgKExpr M { st with budget := b1 } t
+      else evalAlgKExpr M { st with budget := b1 } f
+    | .ok _ => .fault .domainFault
+  | .letExpr _ binds res =>
+    match evalAlgKLetBinds M st binds with
+    | .fault k => .fault k
+    | .ok stLoc => evalAlgKExpr M stLoc res
   | .loadGmem tn off _ _ _ =>
     match evalAlgKExpr M st off with
     | .fault k => .fault k
@@ -914,8 +963,21 @@ def evalAlgKExpr {V : Type} (M : ArithModel V) (st : AlgKIRState V) :
         | .ok _ => .fault .domainFault
       | .ok _ => .fault .domainFault
   | _ => .fault .domainFault
+termination_by sizeOf e
 
--- Authoritative executable evaluator for Algorithmic KernelIR statements (Pattern 5).
+def evalAlgKLetBinds {V : Type} (M : ArithModel V) (st : AlgKIRState V)
+    (binds : List (String × DType × KExpr)) : ExecResult (AlgKIRState V) :=
+  match binds with
+  | [] => .ok st
+  | (nm, _, rhs) :: rest =>
+    match evalAlgKExpr M st rhs with
+    | .fault k => .fault k
+    | .ok (v, b1) => evalAlgKLetBinds M { st with env := (nm, v) :: st.env, budget := b1 } rest
+termination_by sizeOf binds
+end
+
+-- Authoritative executable evaluator for Algorithmic KernelIR statements (Pattern 5),
+-- honoring EXACT loop `(start, end_, step)` semantics!
 mutual
 def evalAlgKStmt {V : Type} (M : ArithModel V) (st : AlgKIRState V) (s : KStmt) :
     ExecResult (AlgKIRState V) :=
@@ -940,9 +1002,20 @@ def evalAlgKStmt {V : Type} (M : ArithModel V) (st : AlgKIRState V) (s : KStmt) 
           else
             let offNat := oi.toNat
             if (st.outputs.get? tn).isSome then
-              match st.outputs.writeAt tn offNat v with
-              | none => .fault .boundsFault
-              | some om' => .ok { st with outputs := om', budget := b3 }
+              let newValOpt :=
+                if isAtomic then
+                  match st.outputs.readAt tn offNat with
+                  | some oldV => M.binop .add oldV v
+                  | none => none
+                else some v
+              match newValOpt with
+              | none => .fault .domainFault
+              | some nv =>
+                if !M.isFinite nv then .fault .domainFault
+                else
+                  match st.outputs.writeAt tn offNat nv with
+                  | none => .fault .boundsFault
+                  | some om' => .ok { st with outputs := om', budget := b3 }
             else
               let newValOpt :=
                 if isAtomic then
@@ -969,28 +1042,39 @@ def evalAlgKStmt {V : Type} (M : ArithModel V) (st : AlgKIRState V) (s : KStmt) 
         | .fault k => .fault k
         | .ok st2 => .ok { st2 with env := st.env }
       | .ok _ => .fault .domainFault
-    | .loop iv _ endE _ body _ _ _ _ _ =>
-      match evalAlgKExpr M st1 endE with
+    | .loop iv startE endE stepE body _ _ _ _ _ =>
+      match evalAlgKExpr M st1 startE with
       | .fault k => .fault k
-      | .ok (.vI boundI, b2) =>
-        evalAlgKForIter M { st1 with budget := b2 } iv body 0 boundI.toNat
+      | .ok (.vI startI, b2) =>
+        match evalAlgKExpr M { st1 with budget := b2 } endE with
+        | .fault k => .fault k
+        | .ok (.vI endI, b3) =>
+          match evalAlgKExpr M { st1 with budget := b3 } stepE with
+          | .fault k => .fault k
+          | .ok (.vI stepI, b4) =>
+            match loopTripCount startI endI stepI with
+            | none => .fault .domainFault
+            | some trips =>
+              evalAlgKForIter M { st1 with budget := b4 } iv body startI stepI trips
+          | .ok _ => .fault .domainFault
+        | .ok _ => .fault .domainFault
       | .ok _ => .fault .domainFault
     | _ => .fault .domainFault
 termination_by (sizeOf s, 0)
 
 def evalAlgKForIter {V : Type} (M : ArithModel V) (st : AlgKIRState V)
-    (iv : String) (body : List KStmt) (i : Nat) : Nat → ExecResult (AlgKIRState V)
+    (iv : String) (body : List KStmt) (cur step : Int) : Nat → ExecResult (AlgKIRState V)
   | 0 => .ok st
   | rem + 1 =>
     match st.budget.tickStep with
     | .fault k => .fault k
     | .ok b1 =>
-      let stIn := { st with env := (iv, .vI (Int.ofNat i)) :: st.env, budget := b1 }
+      let stIn := { st with env := (iv, .vI cur) :: st.env, budget := b1 }
       match evalAlgKStmts M stIn body with
       | .fault k => .fault k
       | .ok stAfter =>
         let stRestored := { stAfter with env := st.env }
-        evalAlgKForIter M stRestored iv body (i + 1) rem
+        evalAlgKForIter M stRestored iv body (cur + step) step rem
 termination_by rem => (sizeOf body, rem + 1)
 
 def evalAlgKStmts {V : Type} (M : ArithModel V) (st : AlgKIRState V) :
@@ -1009,5 +1093,577 @@ def evalAlgKIR {V : Type} (M : ArithModel V) (layout : VMLayout) (kir : KProgram
   match evalAlgKStmts M (env.toAlgKIRState layout) kir.body with
   | .fault k => .fault k
   | .ok st'  => .ok (st'.states, st'.outputs, st'.budget)
+
+/-! ### 5. Authoritative Executable Semantics for ML KernelIR (`evalMLKIR`) -/
+
+/-- Local register array storage for tiled ML KernelIR execution (`KDeclArray`, `KArrayRef`). -/
+abbrev LocalArrMem (V : Type) := List (String × List Nat × Array (KVal V))
+
+def LocalArrMem.get? {V : Type} (m : LocalArrMem V) (nm : String) :
+    Option (List Nat × Array (KVal V)) :=
+  match m.find? (fun p => p.1 == nm) with
+  | some (_, dims, arr) => some (dims, arr)
+  | none => none
+
+def LocalArrMem.set {V : Type} (m : LocalArrMem V) (nm : String) (dims : List Nat)
+    (arr : Array (KVal V)) : LocalArrMem V :=
+  match m with
+  | [] => [(nm, dims, arr)]
+  | (k, d, v) :: rest =>
+    if k == nm then (k, dims, arr) :: rest
+    else (k, d, v) :: LocalArrMem.set rest nm dims arr
+
+def LocalArrMem.readAt {V : Type} (m : LocalArrMem V) (nm : String) (idxs : List Nat) :
+    Option (KVal V) :=
+  match m.get? nm with
+  | some (dims, arr) =>
+    match computeFlatOffset dims idxs with
+    | some off => arr[off]?
+    | none => none
+  | none => none
+
+def LocalArrMem.writeAt {V : Type} (m : LocalArrMem V) (nm : String) (idxs : List Nat)
+    (v : KVal V) : Option (LocalArrMem V) :=
+  match m.get? nm with
+  | some (dims, arr) =>
+    match computeFlatOffset dims idxs with
+    | some off =>
+      if h : off < arr.size then some (m.set nm dims (arr.set off v h))
+      else none
+    | none => none
+  | none => none
+
+structure MLKIRState (V : Type) where
+  dims         : DimEnv
+  inputs       : TensorMem V
+  outputs      : TensorMem V
+  env          : List (String × KVal V)
+  arrs         : LocalArrMem V := []
+  tensorShapes : List (String × List String)
+  returned     : Bool := false
+
+def MLKIRState.setVar {V : Type} (st : MLKIRState V) (nm : String) (v : KVal V) : MLKIRState V :=
+  { st with env := (nm, v) :: st.env }
+
+def MLKIRState.updateVar {V : Type} (st : MLKIRState V) (nm : String) (v : KVal V) : MLKIRState V :=
+  let rec upd : List (String × KVal V) → List (String × KVal V)
+    | [] => [(nm, v)]
+    | (k, old) :: rest => if k == nm then (k, v) :: rest else (k, old) :: upd rest
+  { st with env := upd st.env }
+
+-- Authoritative executable ML KernelIR expression evaluator (lazy `select`, `&&`, `||`,
+-- branch-local `letExpr`, exact `floordiv`/`mod` faults, local arrays, global loads).
+mutual
+def evalMLKExpr {V : Type} (M : ArithModel V) (st : MLKIRState V) (e : KExpr) :
+    ExecResult (KVal V) :=
+  match e with
+  | .litF r => .ok (.vF (M.ofRat r))
+  | .litI k => .ok (.vI k)
+  | .litB b => .ok (.vB b)
+  | .var nm =>
+    match lookupAssoc st.env nm with
+    | some v => .ok v
+    | none =>
+      match st.inputs.readAt nm 0 with
+      | some v => .ok (.vF v)
+      | none => .ok (.vI (Int.ofNat (st.dims.lookup nm)))
+  | .arrayRef nm idxs =>
+    match evalMLKIdxList M st idxs with
+    | .fault k => .fault k
+    | .ok ixVals =>
+      match st.arrs.readAt nm ixVals with
+      | some v => .ok v
+      | none => .fault .boundsFault
+  | .unop op arg _ =>
+    match evalMLKExpr M st arg with
+    | .fault k => .fault k
+    | .ok av =>
+      if op == "!" then
+        match av with | .vB bv => .ok (.vB (!bv)) | _ => .fault .domainFault
+      else if op == "f32" then
+        match av with | .vI iv => .ok (.vF (M.ofInt iv)) | .vF fv => .ok (.vF fv) | _ => .fault .domainFault
+      else if op == "i32" then
+        match av with | .vF fv => .ok (.vI (M.toInt fv)) | .vI iv => .ok (.vI iv) | _ => .fault .domainFault
+      else if op == "f16" || op == "bf16" || op == "stop_grad" then
+        .ok av
+      else
+        match parseKUnOp op, av with
+        | some uop, .vF fv =>
+          match M.unop uop fv with | some r => .ok (.vF r) | none => .fault .domainFault
+        | some .neg, .vI iv => .ok (.vI (-iv))
+        | _, _ => .fault .domainFault
+  | .binop op l r _ =>
+    match evalMLKExpr M st l with
+    | .fault k => .fault k
+    | .ok lv =>
+      if op == "&&" then
+        match lv with
+        | .vB false => .ok (.vB false)
+        | .vB true =>
+          match evalMLKExpr M st r with
+          | .fault k => .fault k
+          | .ok (.vB b) => .ok (.vB b)
+          | .ok _ => .fault .domainFault
+        | _ => .fault .domainFault
+      else if op == "||" then
+        match lv with
+        | .vB true => .ok (.vB true)
+        | .vB false =>
+          match evalMLKExpr M st r with
+          | .fault k => .fault k
+          | .ok (.vB b) => .ok (.vB b)
+          | .ok _ => .fault .domainFault
+        | _ => .fault .domainFault
+      else
+        match evalMLKExpr M st r with
+        | .fault k => .fault k
+        | .ok rv =>
+          match parseKCmpOp op with
+          | some cop =>
+            match lv, rv with
+            | .vF a, .vF b => .ok (.vB (M.cmp cop a b))
+            | .vI a, .vI b => .ok (.vB (evalIntCmp cop a b))
+            | _, _ => .fault .domainFault
+          | none =>
+            match parseKBinOp op with
+            | some bop =>
+              match lv, rv with
+              | .vF a, .vF b =>
+                match M.binop bop a b with | some res => .ok (.vF res) | none => .fault .domainFault
+              | .vI a, .vI b =>
+                match bop with
+                | .add => .ok (.vI (a + b))
+                | .sub => .ok (.vI (a - b))
+                | .mul => .ok (.vI (a * b))
+                | .div => if b == 0 then .fault .domainFault else .ok (.vI (a / b))
+                | .floorDiv => if b == 0 then .fault .domainFault else .ok (.vI (Int.fdiv a b))
+                | .mod => if b == 0 then .fault .domainFault else .ok (.vI (Int.fmod a b))
+                | _ => .fault .domainFault
+              | _, _ => .fault .domainFault
+            | none => .fault .domainFault
+  | .fma a b c _ =>
+    match evalMLKExpr M st a, evalMLKExpr M st b, evalMLKExpr M st c with
+    | .ok (.vF va), .ok (.vF vb), .ok (.vF vc) =>
+      match M.binop .mul va vb with
+      | some vp => match M.binop .add vp vc with | some vr => .ok (.vF vr) | none => .fault .domainFault
+      | none => .fault .domainFault
+    | .fault k, _, _ => .fault k
+    | _, .fault k, _ => .fault k
+    | _, _, .fault k => .fault k
+    | _, _, _ => .fault .domainFault
+  | .select c t f =>
+    match evalMLKExpr M st c with
+    | .fault k => .fault k
+    | .ok (.vB b) => if b then evalMLKExpr M st t else evalMLKExpr M st f
+    | .ok _ => .fault .domainFault
+  | .letExpr _ binds res =>
+    match evalMLKLetBinds M st binds with
+    | .fault k => .fault k
+    | .ok stLoc => evalMLKExpr M stLoc res
+  | .loadGmem tn off _ _ _ =>
+    match evalMLKExpr M st off with
+    | .fault k => .fault k
+    | .ok (.vI idx) =>
+      if idx < 0 then .fault .boundsFault
+      else
+        match st.inputs.readAt tn idx.toNat with
+        | some v => .ok (.vF v)
+        | none => .fault .boundsFault
+    | .ok _ => .fault .domainFault
+  | .safeIdx op e bd =>
+    match evalMLKExpr M st e with
+    | .fault k => .fault k
+    | .ok (.vI ev) =>
+      match evalMLKExpr M st bd with
+      | .fault k => .fault k
+      | .ok (.vI bdv) => .ok (.vI (Int.ofNat (evalSafeIdx op ev bdv.toNat)))
+      | .ok _ => .fault .domainFault
+    | .ok _ => .fault .domainFault
+  | _ => .fault .domainFault
+termination_by sizeOf e
+
+def evalMLKIdxList {V : Type} (M : ArithModel V) (st : MLKIRState V) (es : List KExpr) :
+    ExecResult (List Nat) :=
+  match es with
+  | [] => .ok []
+  | ix :: rest =>
+    match evalMLKExpr M st ix with
+    | .fault k => .fault k
+    | .ok (.vI i) =>
+      if i < 0 then .fault .boundsFault
+      else
+        match evalMLKIdxList M st rest with
+        | .fault k => .fault k
+        | .ok vs => .ok (i.toNat :: vs)
+    | .ok _ => .fault .domainFault
+termination_by sizeOf es
+
+def evalMLKLetBinds {V : Type} (M : ArithModel V) (st : MLKIRState V)
+    (binds : List (String × DType × KExpr)) : ExecResult (MLKIRState V) :=
+  match binds with
+  | [] => .ok st
+  | (nm, _, rhs) :: rest =>
+    match evalMLKExpr M st rhs with
+    | .fault k => .fault k
+    | .ok v => evalMLKLetBinds M (st.setVar nm v) rest
+termination_by sizeOf binds
+end
+
+def writeMLKLhs {V : Type} (M : ArithModel V) (st : MLKIRState V) (lhs : KExpr) (v : KVal V) :
+    ExecResult (MLKIRState V) :=
+  match lhs with
+  | .var nm => .ok (st.updateVar nm v)
+  | .arrayRef nm idxs =>
+    match evalMLKIdxList M st idxs with
+    | .fault k => .fault k
+    | .ok ixVals =>
+      match st.arrs.writeAt nm ixVals v with
+      | some a' => .ok { st with arrs := a' }
+      | none => .fault .boundsFault
+  | _ => .fault .domainFault
+
+def applyMLKMonoidInit {V : Type} (M : ArithModel V) :
+    MLKIRState V → List MonoidKind → List KExpr → ExecResult (MLKIRState V)
+  | st, [], _ => .ok st
+  | st, .sum :: rest, v :: vs =>
+    match writeMLKLhs M st v (.vF M.zero) with
+    | .ok st' => applyMLKMonoidInit M st' rest vs
+    | .fault k => .fault k
+  | st, .max :: rest, v :: vs =>
+    match writeMLKLhs M st v (.vF (M.ofRat ⟨-1000000000000000000000000000000, 1⟩)) with
+    | .ok st' => applyMLKMonoidInit M st' rest vs
+    | .fault k => .fault k
+  | st, .min :: rest, v :: vs =>
+    match writeMLKLhs M st v (.vF (M.ofRat ⟨1000000000000000000000000000000, 1⟩)) with
+    | .ok st' => applyMLKMonoidInit M st' rest vs
+    | .fault k => .fault k
+  | st, .onlineLSE :: rest, vm :: vl :: vs =>
+    match writeMLKLhs M st vm (.vF (M.ofRat ⟨-1000000000000000000000000000000, 1⟩)) with
+    | .ok st1 =>
+      match writeMLKLhs M st1 vl (.vF M.zero) with
+      | .ok st2 => applyMLKMonoidInit M st2 rest vs
+      | .fault k => .fault k
+    | .fault k => .fault k
+  | _, _, _ => .fault .domainFault
+
+def applyMLKMonoidCombine {V : Type} (M : ArithModel V) :
+    MLKIRState V → List MonoidKind → List KExpr → List KExpr → ExecResult (MLKIRState V)
+  | st, [], _, _ => .ok st
+  | st, .sum :: rest, d :: ds, s :: ss =>
+    match evalMLKExpr M st d, evalMLKExpr M st s with
+    | .ok (.vF vd), .ok (.vF vs) =>
+      match M.binop .add vd vs with
+      | some vr =>
+        match writeMLKLhs M st d (.vF vr) with
+        | .ok st' => applyMLKMonoidCombine M st' rest ds ss
+        | .fault k => .fault k
+      | none => .fault .domainFault
+    | .fault k, _ => .fault k
+    | _, .fault k => .fault k
+    | _, _ => .fault .domainFault
+  | st, .max :: rest, d :: ds, s :: ss =>
+    match evalMLKExpr M st d, evalMLKExpr M st s with
+    | .ok (.vF vd), .ok (.vF vs) =>
+      match M.binop .max vd vs with
+      | some vr =>
+        match writeMLKLhs M st d (.vF vr) with
+        | .ok st' => applyMLKMonoidCombine M st' rest ds ss
+        | .fault k => .fault k
+      | none => .fault .domainFault
+    | .fault k, _ => .fault k
+    | _, .fault k => .fault k
+    | _, _ => .fault .domainFault
+  | st, .min :: rest, d :: ds, s :: ss =>
+    match evalMLKExpr M st d, evalMLKExpr M st s with
+    | .ok (.vF vd), .ok (.vF vs) =>
+      match M.binop .min vd vs with
+      | some vr =>
+        match writeMLKLhs M st d (.vF vr) with
+        | .ok st' => applyMLKMonoidCombine M st' rest ds ss
+        | .fault k => .fault k
+      | none => .fault .domainFault
+    | .fault k, _ => .fault k
+    | _, .fault k => .fault k
+    | _, _ => .fault .domainFault
+  | st, .onlineLSE :: rest, dm :: dl :: ds, sm :: sl :: ss =>
+    match evalMLKExpr M st dm, evalMLKExpr M st dl, evalMLKExpr M st sm, evalMLKExpr M st sl with
+    | .ok (.vF m1), .ok (.vF l1), .ok (.vF m2), .ok (.vF l2) =>
+      if M.cmp .eq l2 M.zero then applyMLKMonoidCombine M st rest ds ss
+      else if M.cmp .eq l1 M.zero then
+        match writeMLKLhs M st dm (.vF m2) with
+        | .ok st1 =>
+          match writeMLKLhs M st1 dl (.vF l2) with
+          | .ok st2 => applyMLKMonoidCombine M st2 rest ds ss
+          | .fault k => .fault k
+        | .fault k => .fault k
+      else
+        match M.binop .max m1 m2 with
+        | none => .fault .domainFault
+        | some mn =>
+          match M.binop .sub m1 mn, M.binop .sub m2 mn with
+          | some d1, some d2 =>
+            match M.unop .exp d1, M.unop .exp d2 with
+            | some e1, some e2 =>
+              match M.binop .mul l1 e1, M.binop .mul l2 e2 with
+              | some p1, some p2 =>
+                match M.binop .add p1 p2 with
+                | some l' =>
+                  match writeMLKLhs M st dm (.vF mn) with
+                  | .ok st1 =>
+                    match writeMLKLhs M st1 dl (.vF l') with
+                    | .ok st2 => applyMLKMonoidCombine M st2 rest ds ss
+                    | .fault k => .fault k
+                  | .fault k => .fault k
+                | none => .fault .domainFault
+              | _, _ => .fault .domainFault
+            | _, _ => .fault .domainFault
+          | _, _ => .fault .domainFault
+    | .fault k, _, _, _ => .fault k
+    | _, .fault k, _, _ => .fault k
+    | _, _, .fault k, _ => .fault k
+    | _, _, _, .fault k => .fault k
+    | _, _, _, _ => .fault .domainFault
+  | _, _, _, _ => .fault .domainFault
+
+-- Authoritative executable evaluator for sequential/CPU ML KernelIR statements.
+mutual
+def evalMLKStmt {V : Type} (M : ArithModel V) (st : MLKIRState V) (s : KStmt) :
+    ExecResult (MLKIRState V) :=
+  if st.returned then .ok st
+  else
+  match s with
+  | .declScalar nm dt initOpt =>
+    match initOpt with
+    | none =>
+      let dft : KVal V := match dt with | .i32 | .u64 => .vI 0 | .bool => .vB false | _ => .vF M.zero
+      .ok (st.setVar nm dft)
+    | some rhs =>
+      match evalMLKExpr M st rhs with
+      | .fault k => .fault k
+      | .ok v => .ok (st.setVar nm v)
+  | .declArray nm dt dims initOpt =>
+    let total := shapeProd dims
+    let initRes : ExecResult (KVal V) := match initOpt with
+      | none =>
+        .ok (match dt with | .i32 | .u64 => .vI 0 | .bool => .vB false | _ => .vF M.zero)
+      | some e => evalMLKExpr M st e
+    match initRes with
+    | .fault k => .fault k
+    | .ok iv => .ok { st with arrs := st.arrs.set nm dims (Array.replicate total iv) }
+  | .assign lhs rhs =>
+    match evalMLKExpr M st rhs with
+    | .fault k => .fault k
+    | .ok v => writeMLKLhs M st lhs v
+  | .earlyReturn cond _ =>
+    match evalMLKExpr M st cond with
+    | .fault k => .fault k
+    | .ok (.vB true) => .ok { st with returned := true }
+    | .ok (.vB false) => .ok st
+    | .ok _ => .fault .domainFault
+  | .ifStmt cond _ tBody eBody =>
+    match evalMLKExpr M st cond with
+    | .fault k => .fault k
+    | .ok (.vB cv) =>
+      match (if cv then evalMLKStmts M st tBody else evalMLKStmts M st eBody) with
+      | .fault k => .fault k
+      | .ok st2 => .ok { st2 with env := st.env }
+    | .ok _ => .fault .domainFault
+  | .loop iv startE endE stepE body _ _ _ _ _ =>
+    match evalMLKExpr M st startE with
+    | .fault k => .fault k
+    | .ok (.vI startI) =>
+      match evalMLKExpr M st endE with
+      | .fault k => .fault k
+      | .ok (.vI endI) =>
+        match evalMLKExpr M st stepE with
+        | .fault k => .fault k
+        | .ok (.vI stepI) =>
+          match loopTripCount startI endI stepI with
+          | none => .fault .domainFault
+          | some trips => evalMLKLoopIter M st iv body startI stepI trips
+        | .ok _ => .fault .domainFault
+      | .ok _ => .fault .domainFault
+    | .ok _ => .fault .domainFault
+  | .storeGmem tn off rhs _ isAtomic _ _ =>
+    match evalMLKExpr M st off with
+    | .fault k => .fault k
+    | .ok (.vI oi) =>
+      if oi < 0 then .fault .boundsFault
+      else
+        match evalMLKExpr M st rhs with
+        | .fault k => .fault k
+        | .ok (.vF v) =>
+          let offNat := oi.toNat
+          let newValOpt :=
+            if isAtomic then
+              match st.outputs.readAt tn offNat with
+              | some oldV => M.binop .add oldV v
+              | none => none
+            else some v
+          match newValOpt with
+          | none => .fault .domainFault
+          | some nv =>
+            match st.outputs.writeAt tn offNat nv with
+            | none => .fault .boundsFault
+            | some out' => .ok { st with outputs := out' }
+        | .ok _ => .fault .domainFault
+    | .ok _ => .fault .domainFault
+  | .monoidInit km svars => applyMLKMonoidInit M st km.components svars
+  | .monoidCombine km dvars svars _ => applyMLKMonoidCombine M st km.components dvars svars
+  | .avx2DotAccum acc ltn loff rtn roff kLen _ _ _ =>
+    match evalMLKExpr M st acc, evalMLKExpr M st loff, evalMLKExpr M st roff, evalMLKExpr M st kLen with
+    | .ok (.vF a0), .ok (.vI lo), .ok (.vI ro), .ok (.vI kl) =>
+      if lo < 0 || ro < 0 || kl < 0 then .fault .boundsFault
+      else
+        match st.inputs.get? ltn, st.inputs.get? rtn with
+        | some lArr, some rArr =>
+          let lBase := lo.toNat
+          let rBase := ro.toNat
+          let len := kl.toNat
+          if lBase + len ≤ lArr.size && rBase + len ≤ rArr.size then
+            let dotRes := (List.range len).foldlM (fun s k =>
+              match M.binop .mul (lArr.getD (lBase + k) M.zero) (rArr.getD (rBase + k) M.zero) with
+              | some p => M.binop .add s p
+              | none => none) M.zero
+            match dotRes with
+            | none => .fault .domainFault
+            | some dv =>
+              match M.binop .add a0 dv with
+              | some nv => writeMLKLhs M st acc (.vF nv)
+              | none => .fault .domainFault
+          else .fault .boundsFault
+        | _, _ => .fault .boundsFault
+    | .fault k, _, _, _ => .fault k
+    | _, .fault k, _, _ => .fault k
+    | _, _, .fault k, _ => .fault k
+    | _, _, _, .fault k => .fault k
+    | _, _, _, _ => .fault .domainFault
+  | .ctaBarrier => .ok st
+  | _ => .fault .domainFault
+termination_by (sizeOf s, 0)
+
+def evalMLKLoopIter {V : Type} (M : ArithModel V) (st : MLKIRState V)
+    (iv : String) (body : List KStmt) (cur step : Int) : Nat → ExecResult (MLKIRState V)
+  | 0 => .ok st
+  | rem + 1 =>
+    if st.returned then .ok st
+    else
+      let stIn := st.setVar iv (.vI cur)
+      match evalMLKStmts M stIn body with
+      | .fault k => .fault k
+      | .ok stAfter =>
+        evalMLKLoopIter M { stAfter with env := st.env } iv body (cur + step) step rem
+termination_by rem => (sizeOf body, rem + 1)
+
+def evalMLKStmts {V : Type} (M : ArithModel V) (st : MLKIRState V) :
+    List KStmt → ExecResult (MLKIRState V)
+  | [] => .ok st
+  | s :: rest =>
+    match evalMLKStmt M st s with
+    | .fault k => .fault k
+    | .ok st1 => evalMLKStmts M st1 rest
+termination_by ss => (sizeOf ss, 0)
+end
+
+/-- Top-level executable ML KernelIR semantics returning final output tensors. -/
+def evalMLKIR {V : Type} (M : ArithModel V) (kir : KProgram) (st : MLKIRState V) :
+    ExecResult (TensorMem V) :=
+  match evalMLKStmts M st kir.body with
+  | .fault k => .fault k
+  | .ok st' => .ok st'.outputs
+
+/-- **General Loop Trip-Count Equivalence**: `loopTripCount 0 (Int.ofNat n) 1 = some n`. -/
+theorem loopTripCount_unit (n : Nat) : loopTripCount 0 (Int.ofNat n) 1 = some n := by
+  unfold loopTripCount
+  cases n with
+  | zero => simp
+  | succ m =>
+    have h1 : ¬ ((1 : Int) ≤ 0) := by omega
+    have h2 : ¬ ((Int.ofNat (m + 1) : Int) ≤ 0) := by
+      change ¬ ((↑(m + 1) : Int) ≤ 0); omega
+    simp only [h1, h2, ↓reduceIte, Int.sub_zero, Int.ediv_one]
+    congr 1
+    change (((↑(m + 1) : Int) - 1 + 1).toNat) = m + 1
+    omega
+
+/-- **General Tiled-Loop Iteration Equivalence Theorem**:
+    Iterating a stateful step function `stepFn : σ → Nat → ExecResult σ` over `0 .. N` in
+    contiguous tiles of ANY size `B > 0` (outer `base = 0, B, 2B, ...`, inner `r = 0 .. min(base+B, N) - base`)
+    produces the EXACT SAME result as flat iteration `0 .. N` with stride 1! -/
+def runRangeM {σ : Type} (f : σ → Nat → ExecResult σ) (st : σ) (start : Nat) :
+    Nat → ExecResult σ
+  | 0 => .ok st
+  | k + 1 =>
+    match f st start with
+    | .fault e => .fault e
+    | .ok st' => runRangeM f st' (start + 1) k
+
+theorem runRangeM_add {σ : Type} (f : σ → Nat → ExecResult σ) :
+    ∀ (a b start : Nat) (st : σ),
+      runRangeM f st start (a + b) =
+      match runRangeM f st start a with
+      | .fault e => .fault e
+      | .ok st' => runRangeM f st' (start + a) b
+  | 0, b, start, st => by simp [runRangeM]
+  | a + 1, b, start, st => by
+    have hEq : a + 1 + b = (a + b) + 1 := by omega
+    rw [hEq]
+    dsimp only [runRangeM]
+    cases hf : f st start with
+    | fault e => rfl
+    | ok st' =>
+      dsimp only
+      have ih := runRangeM_add f a b (start + 1) st'
+      rw [ih]
+      have hIdx : start + 1 + a = start + (a + 1) := by omega
+      rw [hIdx]
+
+def runTiledRangeM {σ : Type} (f : σ → Nat → ExecResult σ) (B N : Nat) (st : σ)
+    (base : Nat) : Nat → ExecResult σ
+  | 0 => .ok st
+  | tiles + 1 =>
+    match runRangeM f st base (min (base + B) N - base) with
+    | .fault e => .fault e
+    | .ok st' => runTiledRangeM f B N st' (base + B) tiles
+
+theorem runTiledRangeM_eq_runRangeM {σ : Type} (f : σ → Nat → ExecResult σ) (B N : Nat)
+    (hB : B > 0) :
+    ∀ (tiles base : Nat) (st : σ),
+      base ≤ N → N ≤ base + tiles * B →
+      runTiledRangeM f B N st base tiles = runRangeM f st base (N - base)
+  | 0, base, st, hLe, hCov => by
+    have hEq : base = N := by omega
+    subst hEq; simp [runTiledRangeM, runRangeM]
+  | t + 1, base, st, hLe, hCov => by
+    unfold runTiledRangeM
+    by_cases hFull : base + B ≤ N
+    · have hLen : min (base + B) N - base = B := by omega
+      rw [hLen]
+      have hSplit : N - base = B + (N - (base + B)) := by omega
+      rw [hSplit, runRangeM_add]
+      cases h1 : runRangeM f st base B with
+      | fault e => rfl
+      | ok st' =>
+        dsimp only
+        exact runTiledRangeM_eq_runRangeM f B N hB t (base + B) st' hFull (by
+          have : (t + 1) * B = B + t * B := by rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
+          omega)
+    · have hLen : min (base + B) N - base = N - base := by omega
+      rw [hLen]
+      cases h1 : runRangeM f st base (N - base) with
+      | fault e => rfl
+      | ok st' =>
+        dsimp only
+        have hRemZero : ∀ (k bb : Nat) (s0 : σ), N ≤ bb → runTiledRangeM f B N s0 bb k = .ok s0 := by
+          intro k
+          induction k with
+          | zero => intro bb s0 _; rfl
+          | succ k' ihk =>
+            intro bb s0 hge
+            unfold runTiledRangeM
+            have h0 : min (bb + B) N - bb = 0 := by omega
+            rw [h0]; simp only [runRangeM]
+            exact ihk (bb + B) s0 (by omega)
+        exact hRemZero t (base + B) st' (by omega)
 
 end Bean.Verified

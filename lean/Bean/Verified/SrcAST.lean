@@ -72,11 +72,24 @@ def sliceArrayRange {V : Type} (arr : Array V) (base len : Nat) (dft : V) : Opti
   else
     none
 
+/-- Pure kernel-reducible decimal Nat parser (avoids opaque `String.toNat?` in `by decide`). -/
+def parseDimNatChars : List Char → Nat → Option Nat
+  | [], acc => some acc
+  | c :: cs, acc =>
+    if '0' ≤ c && c ≤ '9' then
+      parseDimNatChars cs (acc * 10 + (c.toNat - '0'.toNat))
+    else none
+
+def parseDimNat? (s : String) : Option Nat :=
+  match s.toList with
+  | [] => none
+  | cs => parseDimNatChars cs 0
+
 /-- Dimension environment mapping dimension symbol -> runtime `Nat` size. -/
 abbrev DimEnv := List (String × Nat)
 
 def DimEnv.lookup (d : DimEnv) (sym : String) : Nat :=
-  match sym.toNat? with
+  match parseDimNat? sym with
   | some n => n
   | none =>
     match d.find? (fun p => p.1 == sym) with
@@ -129,6 +142,7 @@ inductive AlgExpr where
   | gather   (tensor : String) (indices : List AlgExpr)
   | popOp    (op : PopOp) (tensor : String) (arg : Option AlgExpr)
   | oracle   (oracleName : String) (tensor : String) (rowIdx : Option AlgExpr)
+  | letExpr  (binds : List (String × DType × AlgExpr)) (res : AlgExpr)
   deriving Repr
 
 /-! Lawful boolean equality (`LawfulBEq`) for `AlgExpr` (zero `sorry`, instant compilation). -/
@@ -156,8 +170,11 @@ def AlgExpr.beq : AlgExpr → AlgExpr → Bool
   | .safeIdx o1 x1 d1, .safeIdx o2 x2 d2 => o1 == o2 && AlgExpr.beq x1 x2 && d1 == d2
   | .randIdx a1 b1 c1 d1, .randIdx a2 b2 c2 d2 => AlgExpr.beq a1 a2 && AlgExpr.beq b1 b2 && AlgExpr.beq c1 c2 && d1 == d2
   | .gather t1 xs1, .gather t2 xs2 => t1 == t2 && AlgExpr.beqList xs1 xs2
-  | .popOp o1 t1 a1, .popOp o2 t2 a2 => o1 == o2 && t1 == t2 && AlgExpr.beqOpt a1 a2
-  | .oracle o1 t1 r1, .oracle o2 t2 r2 => o1 == o2 && t1 == t2 && AlgExpr.beqOpt r1 r2
+  | .popOp o1 t1 none, .popOp o2 t2 none => o1 == o2 && t1 == t2
+  | .popOp o1 t1 (some a1), .popOp o2 t2 (some a2) => o1 == o2 && t1 == t2 && AlgExpr.beq a1 a2
+  | .oracle o1 t1 none, .oracle o2 t2 none => o1 == o2 && t1 == t2
+  | .oracle o1 t1 (some r1), .oracle o2 t2 (some r2) => o1 == o2 && t1 == t2 && AlgExpr.beq r1 r2
+  | .letExpr bs1 r1, .letExpr bs2 r2 => AlgExpr.beqBinds bs1 bs2 && AlgExpr.beq r1 r2
   | _, _ => false
 
 def AlgExpr.beqList : List AlgExpr → List AlgExpr → Bool
@@ -165,9 +182,10 @@ def AlgExpr.beqList : List AlgExpr → List AlgExpr → Bool
   | x :: xr, y :: yr => AlgExpr.beq x y && AlgExpr.beqList xr yr
   | _, _ => false
 
-def AlgExpr.beqOpt : Option AlgExpr → Option AlgExpr → Bool
-  | none, none => true
-  | some x, some y => AlgExpr.beq x y
+def AlgExpr.beqBinds : List (String × DType × AlgExpr) → List (String × DType × AlgExpr) → Bool
+  | [], [] => true
+  | (n1, d1, e1) :: r1, (n2, d2, e2) :: r2 =>
+    n1 == n2 && d1 == d2 && AlgExpr.beq e1 e2 && AlgExpr.beqBinds r1 r2
   | _, _ => false
 end
 
@@ -179,42 +197,70 @@ theorem AlgExpr.beq_refl_and_eq :
       (∀ a b : AlgExpr, sizeOf a ≤ n → AlgExpr.beq a b = true → a = b) ∧
       (∀ xs : List AlgExpr, sizeOf xs ≤ n → AlgExpr.beqList xs xs = true) ∧
       (∀ xs ys : List AlgExpr, sizeOf xs ≤ n → AlgExpr.beqList xs ys = true → xs = ys) ∧
-      (∀ oa : Option AlgExpr, sizeOf oa ≤ n → AlgExpr.beqOpt oa oa = true) ∧
-      (∀ oa ob : Option AlgExpr, sizeOf oa ≤ n → AlgExpr.beqOpt oa ob = true → oa = ob) := by
+      (∀ bs : List (String × DType × AlgExpr), sizeOf bs ≤ n → AlgExpr.beqBinds bs bs = true) ∧
+      (∀ bs cs : List (String × DType × AlgExpr), sizeOf bs ≤ n → AlgExpr.beqBinds bs cs = true → bs = cs) := by
   intro n
   induction n with
   | zero =>
     refine ⟨fun a h => by cases a <;> simp at h, fun a _ h => by cases a <;> simp at h,
             fun xs h => by cases xs <;> simp at h, fun xs _ h => by cases xs <;> simp at h,
-            fun oa h => by cases oa <;> simp at h, fun oa _ h => by cases oa <;> simp at h⟩
+            fun bs h => by cases bs <;> simp at h, fun bs _ h => by cases bs <;> simp at h⟩
   | succ k ih =>
-    obtain ⟨ihR, ihE, ihLR, ihLE, ihOR, ihOE⟩ := ih
+    obtain ⟨ihR, ihE, ihLR, ihLE, ihBR, ihBE⟩ := ih
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro a hsz
-      cases a <;> simp only [AlgExpr.beq, beq_self_eq_true, Bool.true_and, Bool.and_true] <;>
-        first | rfl | exact ihR _ (by simp at hsz; omega)
-              | exact ihLR _ (by simp at hsz; omega)
-              | exact ihOR _ (by simp at hsz; omega)
-              | (simp only [Bool.and_eq_true]; refine ⟨ihR _ (by simp at hsz; omega), ihR _ (by simp at hsz; omega)⟩)
-              | (simp only [Bool.and_eq_true]; refine ⟨⟨ihR _ (by simp at hsz; omega), ihR _ (by simp at hsz; omega)⟩, ihR _ (by simp at hsz; omega)⟩)
+      cases a with
+      | popOp o t oa =>
+        cases oa with
+        | none => simp [AlgExpr.beq]
+        | some x => simp only [AlgExpr.beq, beq_self_eq_true, Bool.true_and]; exact ihR x (by simp at hsz; omega)
+      | oracle o t oa =>
+        cases oa with
+        | none => simp [AlgExpr.beq]
+        | some x => simp only [AlgExpr.beq, beq_self_eq_true, Bool.true_and]; exact ihR x (by simp at hsz; omega)
+      | _ =>
+        simp only [AlgExpr.beq, beq_self_eq_true, Bool.true_and, Bool.and_true] <;>
+          first | rfl | exact ihR _ (by simp at hsz; omega)
+                | exact ihLR _ (by simp at hsz; omega)
+                | (simp only [Bool.and_eq_true]; refine ⟨ihBR _ (by simp at hsz; omega), ihR _ (by simp at hsz; omega)⟩)
+                | (simp only [Bool.and_eq_true]; refine ⟨ihR _ (by simp at hsz; omega), ihR _ (by simp at hsz; omega)⟩)
+                | (simp only [Bool.and_eq_true]; refine ⟨⟨ihR _ (by simp at hsz; omega), ihR _ (by simp at hsz; omega)⟩, ihR _ (by simp at hsz; omega)⟩)
     · intro a b hsz hbeq
-      cases a <;> cases b <;> simp only [AlgExpr.beq, Bool.and_eq_true, beq_iff_eq] at hbeq <;>
-        try exact absurd hbeq (by decide)
-      all_goals
-        first
-        | (subst hbeq; rfl)
-        | (rcases hbeq with ⟨h1, h2⟩; subst h1; congr 1; exact ihE _ _ (by simp at hsz; omega) h2)
-        | (rcases hbeq with ⟨h1, h2⟩; congr 1; exact ihE _ _ (by simp at hsz; omega) h1; exact ihE _ _ (by simp at hsz; omega) h2)
-        | (congr 1; exact ihE _ _ (by simp at hsz; omega) hbeq)
-        | (rcases hbeq with ⟨⟨h1, h2⟩, h3⟩; first
-            | (subst h1; congr 1; exact ihE _ _ (by simp at hsz; omega) h2; exact ihE _ _ (by simp at hsz; omega) h3)
-            | (subst h1 h2; congr 1; exact ihOE _ _ (by simp at hsz; omega) h3)
-            | (subst h1 h3; congr 1; exact ihE _ _ (by simp at hsz; omega) h2)
-            | (congr 1; exact ihE _ _ (by simp at hsz; omega) h1; exact ihE _ _ (by simp at hsz; omega) h2; exact ihE _ _ (by simp at hsz; omega) h3))
-        | (rcases hbeq with ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩; first
-            | (subst h1; congr 1; exact ihE _ _ (by simp at hsz; omega) h2; exact ihE _ _ (by simp at hsz; omega) h3; exact ihE _ _ (by simp at hsz; omega) h4)
-            | (subst h4; congr 1; exact ihE _ _ (by simp at hsz; omega) h1; exact ihE _ _ (by simp at hsz; omega) h2; exact ihE _ _ (by simp at hsz; omega) h3))
-        | (rcases hbeq with ⟨h1, h2⟩; subst h1; congr 1; exact ihLE _ _ (by simp at hsz; omega) h2)
+      cases a with
+      | popOp o1 t1 oa1 =>
+        cases b with
+        | popOp o2 t2 oa2 =>
+          cases oa1 <;> cases oa2 <;> simp only [AlgExpr.beq, Bool.and_eq_true, beq_iff_eq] at hbeq <;>
+            try exact absurd hbeq (by decide)
+          · rcases hbeq with ⟨rfl, rfl⟩; rfl
+          · rcases hbeq with ⟨⟨rfl, rfl⟩, hx⟩; congr 1; congr 1; exact ihE _ _ (by simp at hsz; omega) hx
+        | _ => cases oa1 <;> simp [AlgExpr.beq] at hbeq
+      | oracle o1 t1 oa1 =>
+        cases b with
+        | oracle o2 t2 oa2 =>
+          cases oa1 <;> cases oa2 <;> simp only [AlgExpr.beq, Bool.and_eq_true, beq_iff_eq] at hbeq <;>
+            try exact absurd hbeq (by decide)
+          · rcases hbeq with ⟨rfl, rfl⟩; rfl
+          · rcases hbeq with ⟨⟨rfl, rfl⟩, hx⟩; congr 1; congr 1; exact ihE _ _ (by simp at hsz; omega) hx
+        | _ => cases oa1 <;> simp [AlgExpr.beq] at hbeq
+      | _ =>
+        cases b <;> simp only [AlgExpr.beq, Bool.and_eq_true, beq_iff_eq] at hbeq <;>
+          try exact absurd hbeq (by decide)
+        all_goals
+          first
+          | (subst hbeq; rfl)
+          | (rcases hbeq with ⟨h1, h2⟩; subst h1; congr 1; exact ihE _ _ (by simp at hsz; omega) h2)
+          | (rcases hbeq with ⟨h1, h2⟩; congr 1; exact ihBE _ _ (by simp at hsz; omega) h1; exact ihE _ _ (by simp at hsz; omega) h2)
+          | (rcases hbeq with ⟨h1, h2⟩; congr 1; exact ihE _ _ (by simp at hsz; omega) h1; exact ihE _ _ (by simp at hsz; omega) h2)
+          | (congr 1; exact ihE _ _ (by simp at hsz; omega) hbeq)
+          | (rcases hbeq with ⟨⟨h1, h2⟩, h3⟩; first
+              | (subst h1; congr 1; exact ihE _ _ (by simp at hsz; omega) h2; exact ihE _ _ (by simp at hsz; omega) h3)
+              | (subst h1 h3; congr 1; exact ihE _ _ (by simp at hsz; omega) h2)
+              | (congr 1; exact ihE _ _ (by simp at hsz; omega) h1; exact ihE _ _ (by simp at hsz; omega) h2; exact ihE _ _ (by simp at hsz; omega) h3))
+          | (rcases hbeq with ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩; first
+              | (subst h1; congr 1; exact ihE _ _ (by simp at hsz; omega) h2; exact ihE _ _ (by simp at hsz; omega) h3; exact ihE _ _ (by simp at hsz; omega) h4)
+              | (subst h4; congr 1; exact ihE _ _ (by simp at hsz; omega) h1; exact ihE _ _ (by simp at hsz; omega) h2; exact ihE _ _ (by simp at hsz; omega) h3))
+          | (rcases hbeq with ⟨h1, h2⟩; subst h1; congr 1; exact ihLE _ _ (by simp at hsz; omega) h2)
     · intro xs hsz
       cases xs with
       | nil => simp [AlgExpr.beqList]
@@ -229,15 +275,31 @@ theorem AlgExpr.beq_refl_and_eq :
         congr 1
         · exact ihE _ _ (by simp at hsz; omega) h1
         · exact ihLE _ _ (by simp at hsz; omega) h2
-    · intro oa hsz
-      cases oa with
-      | none => simp [AlgExpr.beqOpt]
-      | some x => simp only [AlgExpr.beqOpt]; exact ihR x (by simp at hsz; omega)
-    · intro oa ob hsz hbeq
-      cases oa <;> cases ob <;> simp only [AlgExpr.beqOpt] at hbeq <;>
-        try exact absurd hbeq (by decide)
-      · rfl
-      · congr 1; exact ihE _ _ (by simp at hsz; omega) hbeq
+    · intro bs hsz
+      cases bs with
+      | nil => simp [AlgExpr.beqBinds]
+      | cons hd tl =>
+        rcases hd with ⟨nm, dt, ex⟩
+        simp only [AlgExpr.beqBinds, beq_self_eq_true, Bool.true_and, Bool.and_eq_true]
+        exact ⟨ihR ex (by simp at hsz; omega), ihBR tl (by simp at hsz; omega)⟩
+    · intro bs cs hsz hbeq
+      cases bs with
+      | nil =>
+        cases cs with
+        | nil => rfl
+        | cons _ _ => simp [AlgExpr.beqBinds] at hbeq
+      | cons b0 br =>
+        cases cs with
+        | nil => simp [AlgExpr.beqBinds] at hbeq
+        | cons c0 cr =>
+          rcases b0 with ⟨n1, d1, e1⟩
+          rcases c0 with ⟨n2, d2, e2⟩
+          simp only [AlgExpr.beqBinds, Bool.and_eq_true, beq_iff_eq] at hbeq
+          rcases hbeq with ⟨⟨⟨hn, hd⟩, he⟩, ht⟩
+          subst hn hd
+          congr 1
+          · congr 2; exact ihE _ _ (by simp at hsz; omega) he
+          · exact ihBE _ _ (by simp at hsz; omega) ht
 
 instance : LawfulBEq AlgExpr where
   eq_of_beq {a b} h := (AlgExpr.beq_refl_and_eq (sizeOf a)).2.1 a b (Nat.le_refl _) h
@@ -318,12 +380,12 @@ def evalAlgExprF {V : Type} (M : ArithModel V) (st : AlgExecState V) (e : AlgExp
     match evalAlgExprB M st c with
     | .fault k => .fault k
     | .ok (vc, b1) =>
-      match evalAlgExprF M { st with budget := b1 } t with
-      | .fault k => .fault k
-      | .ok (vt, b2) =>
-        match evalAlgExprF M { st with budget := b2 } f with
-        | .fault k => .fault k
-        | .ok (vf, b3) => .ok (if vc then vt else vf, b3)
+      if vc then evalAlgExprF M { st with budget := b1 } t
+      else evalAlgExprF M { st with budget := b1 } f
+  | .letExpr binds res =>
+    match evalAlgLetBinds M st binds with
+    | .fault k => .fault k
+    | .ok stLoc => evalAlgExprF M stLoc res
   | .castItoF a =>
     match evalAlgExprI M st a with
     | .fault k => .fault k
@@ -480,6 +542,10 @@ def evalAlgExprI {V : Type} (M : ArithModel V) (st : AlgExecState V) (e : AlgExp
       match st.readTensor tensor with
       | some arr => .ok (Int.ofNat (popRankOf M arr.toList ix), b1)
       | none     => .fault .boundsFault
+  | .letExpr binds res =>
+    match evalAlgLetBinds M st binds with
+    | .fault k => .fault k
+    | .ok stLoc => evalAlgExprI M stLoc res
   | _ => .fault .domainFault
 termination_by sizeOf e
 
@@ -502,27 +568,49 @@ def evalAlgExprB {V : Type} (M : ArithModel V) (st : AlgExecState V) (e : AlgExp
     match evalAlgExprB M st a with
     | .fault k => .fault k
     | .ok (va, b1) =>
-      match evalAlgExprB M { st with budget := b1 } b with
-      | .fault k => .fault k
-      | .ok (vb, b2) => .ok (va && vb, b2)
+      if va then evalAlgExprB M { st with budget := b1 } b
+      else .ok (false, b1)
   | .logicOr a b =>
     match evalAlgExprB M st a with
     | .fault k => .fault k
     | .ok (va, b1) =>
-      match evalAlgExprB M { st with budget := b1 } b with
-      | .fault k => .fault k
-      | .ok (vb, b2) => .ok (va || vb, b2)
+      if va then .ok (true, b1)
+      else evalAlgExprB M { st with budget := b1 } b
   | .logicNot a =>
     match evalAlgExprB M st a with
     | .fault k => .fault k
     | .ok (va, b1) => .ok (!va, b1)
+  | .letExpr binds res =>
+    match evalAlgLetBinds M st binds with
+    | .fault k => .fault k
+    | .ok stLoc => evalAlgExprB M stLoc res
   | _ => .fault .domainFault
 termination_by sizeOf e
+
+def evalAlgLetBinds {V : Type} (M : ArithModel V) (st : AlgExecState V)
+    (binds : List (String × DType × AlgExpr)) : ExecResult (AlgExecState V) :=
+  match binds with
+  | [] => .ok st
+  | (nm, dt, rhs) :: rest =>
+    match dt with
+    | .i32 =>
+      match evalAlgExprI M st rhs with
+      | .fault k => .fault k
+      | .ok (vi, b1) => evalAlgLetBinds M { st with envI := (nm, vi) :: st.envI, budget := b1 } rest
+    | .bool =>
+      match evalAlgExprB M st rhs with
+      | .fault k => .fault k
+      | .ok (vb, b1) => evalAlgLetBinds M { st with envB := (nm, vb) :: st.envB, budget := b1 } rest
+    | _ =>
+      match evalAlgExprF M st rhs with
+      | .fault k => .fault k
+      | .ok (vf, b1) => evalAlgLetBinds M { st with envF := (nm, vf) :: st.envF, budget := b1 } rest
+termination_by sizeOf binds
 
 def evalAlgExprIdx {V : Type} (M : ArithModel V) (st : AlgExecState V) (e : AlgExpr) :
     ExecResult (Nat × Budget) :=
   match e with
-  | .litI n => .ok (n.toNat, st.budget)
+  | .litI n => if n < 0 then .fault .boundsFault else .ok (n.toNat, st.budget)
   | .varIdx nm =>
     match lookupAssoc st.envIdx nm with
     | some v => .ok (v, st.budget)
@@ -833,6 +921,7 @@ inductive SrcMLExpr where
   | mask      (cond tVal fVal : SrcMLExpr)
   | safeIdx   (op : SafeIdxOp) (arg : SrcMLExpr) (boundDim : String)
   | absent
+  | letExpr   (binds : List (String × SrcMLExpr)) (res : SrcMLExpr)
   | contract  (lhsTensor : String) (lhsIdx : List SrcMLExpr)
               (rhsTensor : String) (rhsIdx : List SrcMLExpr) (kDim : String)
   | tuple     (elems : List SrcMLExpr)
@@ -859,6 +948,7 @@ inductive MLVal (V : Type) where
   | boolVal (b : Bool)
   | vecVal (vs : Array V)
   | tupleVal (vs : List (MLVal V))
+  | absentVal
   deriving Repr
 
 structure MLExecState (V : Type) where
@@ -887,6 +977,8 @@ def evalMLExpr {V : Type} (M : ArithModel V) (st : MLExecState V) (e : SrcMLExpr
     | .ok (.scalar v) =>
       match op with
       | .toI32 => .ok (.intVal (M.toInt v))
+      | .toF32 | .stopGrad => .ok (.scalar v)
+      | .not => .fault .domainFault
       | _ =>
         match M.unop op v with
         | some vr => .ok (.scalar vr)
@@ -937,19 +1029,31 @@ def evalMLExpr {V : Type} (M : ArithModel V) (st : MLExecState V) (e : SrcMLExpr
       .ok (.boolVal res)
     | _, _ => .fault .domainFault
   | .logic op a b =>
-    match evalMLExpr M st a, evalMLExpr M st b with
-    | .fault k, _ => .fault k
-    | _, .fault k => .fault k
-    | .ok (.boolVal ba), .ok (.boolVal bb) =>
-      .ok (.boolVal (match op with | .and => ba && bb | .or => ba || bb))
-    | _, _ => .fault .domainFault
+    match evalMLExpr M st a with
+    | .fault k => .fault k
+    | .ok (.boolVal ba) =>
+      match op with
+      | .and =>
+        if ba then
+          match evalMLExpr M st b with
+          | .fault k => .fault k
+          | .ok (.boolVal bb) => .ok (.boolVal bb)
+          | _ => .fault .domainFault
+        else .ok (.boolVal false)
+      | .or  =>
+        if ba then .ok (.boolVal true)
+        else
+          match evalMLExpr M st b with
+          | .fault k => .fault k
+          | .ok (.boolVal bb) => .ok (.boolVal bb)
+          | _ => .fault .domainFault
+    | _ => .fault .domainFault
   | .mask c t f =>
-    match evalMLExpr M st c, evalMLExpr M st t, evalMLExpr M st f with
-    | .fault k, _, _ => .fault k
-    | _, .fault k, _ => .fault k
-    | _, _, .fault k => .fault k
-    | .ok (.boolVal b), .ok vt, .ok vf => .ok (if b then vt else vf)
-    | _, _, _ => .fault .domainFault
+    match evalMLExpr M st c with
+    | .fault k => .fault k
+    | .ok (.boolVal b) =>
+      if b then evalMLExpr M st t else evalMLExpr M st f
+    | _ => .fault .domainFault
   | .safeIdx op arg bDim =>
     let bound := st.dims.lookup bDim
     match evalMLExpr M st arg with
@@ -958,7 +1062,11 @@ def evalMLExpr {V : Type} (M : ArithModel V) (st : MLExecState V) (e : SrcMLExpr
       let idx := match op with | .clampIdx => clampIdx i bound | .wrapIdx => wrapIdx i bound
       .ok (.intVal (Int.ofNat idx))
     | _ => .fault .domainFault
-  | .absent => .fault .domainFault
+  | .absent => .ok .absentVal
+  | .letExpr binds res =>
+    match evalMLLetBinds M st binds with
+    | .fault k => .fault k
+    | .ok stLoc => evalMLExpr M stLoc res
   | .load tensor idxs =>
     match lookupAssoc st.locals tensor with
     | some (.vecVal vs) =>
@@ -1069,6 +1177,15 @@ def evalMLOptIdxList {V : Type} (M : ArithModel V) (st : MLExecState V)
       else .fault .boundsFault
     | _ => .fault .boundsFault
 termination_by sizeOf es
+def evalMLLetBinds {V : Type} (M : ArithModel V) (st : MLExecState V)
+    (binds : List (String × SrcMLExpr)) : ExecResult (MLExecState V) :=
+  match binds with
+  | [] => .ok st
+  | (nm, rhs) :: rest =>
+    match evalMLExpr M st rhs with
+    | .fault k => .fault k
+    | .ok v    => evalMLLetBinds M { st with locals := (nm, v) :: st.locals } rest
+termination_by sizeOf binds
 end
 
 def evalMLMonoidStep {V : Type} (M : ArithModel V) (mk : MonoidKind)
@@ -1270,6 +1387,7 @@ def evalMLFoldIter {V : Type} (M : ArithModel V) (st : MLExecState V)
     | .ok stBody =>
       match evalMLExpr M stBody resExpr with
       | .fault k => .fault k
+      | .ok .absentVal => evalMLFoldIter M st var monoid body resExpr acc (i + 1) r
       | .ok item =>
         match evalMLMonoidStep M monoid acc item with
         | .fault k => .fault k

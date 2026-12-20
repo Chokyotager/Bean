@@ -811,7 +811,7 @@ def test_adversarial_long_lazy_decoding() -> None:
         check_cpu: bool = True,
         check_opt: bool = False,
         check_roundtrip_v2: bool = False,
-        check_strict_fail_closed: bool = False,
+        check_strict_letexpr: bool = False,
         rel_tol: float = 1e-6,
     ) -> None:
         genes: List[int] = []
@@ -855,13 +855,19 @@ def test_adversarial_long_lazy_decoding() -> None:
             assert res_rt.ok, f"[{label}:v2_rt] unexpected fault: {res_rt.domain_fault}"
             _assert_all_elems(f"{label}:v2_rt", res_rt.outputs["Y"], expected, rel_tol=rel_tol)
 
-        if check_strict_fail_closed:
+        if check_strict_letexpr:
             sc_c = derive_schedule_schema(tp_re, target="cpu")
             q_c = sc_c.default_vector()
             km_c = lower_typed_program(tp_re, "cpu", sc_c.unpack(q_c), q_c)
             cpp_c = emit_cpu(km_c, label)
             sres = verify_ml_strict(prog_reparsed, km_c, cpp_c, kernel_name=label)
-            assert not sres.ok, f"[{label}] strict_v1 MUST fail closed on unsupported LetExpr!"
+            assert sres.ok, f"[{label}] strict_v1 v0.3 MUST certify supported branch-local LetExpr: {sres.error}"
+            # Adversarial: mutating `/` -> `*` inside emitted C++17 lambda body MUST be rejected!
+            assert "((1.0f) / (u_v0))" in cpp_c
+            cpp_mut = cpp_c.replace("((1.0f) / (u_v0))", "((1.0f) * (u_v0))", 1)
+            assert cpp_mut != cpp_c
+            sres_mut = verify_ml_strict(prog_reparsed, km_c, cpp_mut, kernel_name=label)
+            assert not sres_mut.ok, f"[{label}] strict_v1 MUST reject mutated LetExpr lambda body!"
 
         if check_cpu:
             cpu_adv.enqueue(label, prog, prog_reparsed, dims, [case_inp], [res], require_cpu=True)
@@ -892,7 +898,7 @@ def test_adversarial_long_lazy_decoding() -> None:
         expected=[3.0, 256.0, -128.0, 1024.0],
         check_opt=True,
         check_roundtrip_v2=True,
-        check_strict_fail_closed=True,
+        check_strict_letexpr=True,
     )
 
     # 2. 1,000 consecutive unary negations (even => +X[i], NOT -X[i] from silent height truncation!)

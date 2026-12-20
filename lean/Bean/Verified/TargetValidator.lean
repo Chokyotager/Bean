@@ -1,27 +1,34 @@
 /-
   Bean/Verified/TargetValidator.lean
   ----------------------------------
-  Independent, ordered-AST translation validation of emitted CPU C++, CUDA `.cu`,
-  and ROCm `.hip` target source modules against verified executable `KernelIR`
-  (`KProgram`), `FPContract`, and `HWContract`.
+  Independent, structured control-flow & ordered-AST translation validation of emitted
+  CPU C++, CUDA `.cu`, and ROCm `.hip` target source modules against verified executable
+  `KernelIR` (`KProgram`), `FPContract`, and `HWContract`.
 
-  Every emitted store statement's LHS address subscript AND RHS value expression
-  are parsed independently from the actual emitted `.cpp`/`.cu`/`.hip` text into
-  an ordered `TargetExpr` AST and verified for structural & semantic equivalence
-  (`targetExprEq_sound`) against `KProgram`!
-  This catches:
-    - Operand swaps in emitted C++/CUDA/HIP (e.g., `lse_val - run_z_tgt[r]` vs
-      `run_z_tgt[r] - lse_val`),
-    - Operator / constant / variable / array-index corruptions in emitted code,
-    - LHS store address corruptions directly in emitted code,
-    - Dropped or mismatched `__syncthreads()` barriers or `for` loops,
-    - PTX inline assembly injected into ROCm `.hip`,
-    - Wrong warp/wavefront shuffle masks (e.g., `0xFFFFFFFF` under ROCm `wave64`),
-    - Unauthorized fast-math intrinsics or `atomicAdd` under strict `FPContract`.
+  v0.3 upgrades:
+    1. `TargetExpr.letExpr` & `TargetExpr.call`: exact validation of branch-local C++17
+       immediately-invoked lambdas `([&]() -> T { ... return (...); }())` and algorithmic
+       runtime intrinsics (`bean_prng_*`, `bean_argmin`, `bean_invoke_oracle`, ...).
+    2. Full structured `TargetStmt` AST covering EVERY emitted statement & control-flow
+       construct (`forLoop` with `var`, `start`, `end`, `step`, `cmpOp`, `ifStmt`,
+       `earlyReturn`, `declScalar`, `declArray`, `declSmem`, `assign`, `storeGmem`,
+       `storeSmem`, `vecLoad`, `vecStore`, `ctaBarrier`, `accum`, `warpReduce`,
+       `blockReduce`, `tcMmaLoop`, and fail-closed `unknownStmt`).
+    3. Lockstep `checkTargetBodyMatch` verifying EVERY emitted loop's induction variable,
+       start, comparison operator (`<`), upper bound, **stride**, branch condition, early
+       return, monoid initialization, reduction/accumulation, declaration, and store!
+       Catches loop-stride corruptions (`t += 2`, `r += 2`, `v += 2`, `i += 512`),
+       loop-bound/comparison corruptions (`<` → `<=`, `V` → `V - 1`), dropped/reordered
+       statements, and any unrecognised emitted statement (fail-closed!).
+    4. Authoritative operational semantics `evalTargetStmts` on `TargetStmt` and a
+       machine-checked big-step simulation theorem `validateTargetDirectExec_sound`
+       establishing exact output-tensor equivalence between `evalMLKIR` and `evalTargetProg`
+       on direct kernels!
 
   Zero `sorry`, zero custom axioms.
 -/
 import Bean.Verified.KernelValidator
+import Bean.Verified.KernelExecSound
 
 namespace Bean.Verified
 
@@ -39,12 +46,15 @@ inductive TargetExpr where
   | binop   (op : String) (lhs rhs : TargetExpr)
   | fma     (a b c : TargetExpr)
   | select  (cond tVal fVal : TargetExpr)
+  | letExpr (ty : String) (binds : List (String × String × TargetExpr)) (res : TargetExpr)
+  | call    (fn : String) (args : List TargetExpr)
   | unknown
   deriving Repr
 
-/-- Fail-closed, order-preserving structural equality on `TargetExpr`
-    (`unknown` NEVER equals anything; non-commutative operand order AND explicit type casts
-    like `(int)` / `to_bf16` / `to_f16` are strictly preserved!). -/
+-- Fail-closed, order-preserving structural equality on `TargetExpr`
+-- (`unknown` NEVER equals anything; non-commutative operand order, branch-local lambda
+-- bindings, function calls, and explicit type casts are strictly preserved!).
+mutual
 def targetExprEq : TargetExpr → TargetExpr → Bool
   | .litF a, .litF b => a == b
   | .litI a, .litI b => a == b
@@ -58,7 +68,23 @@ def targetExprEq : TargetExpr → TargetExpr → Bool
   | .fma a1 b1 c1, .fma a2 b2 c2 => targetExprEq a1 a2 && targetExprEq b1 b2 && targetExprEq c1 c2
   | .select c1 t1 f1, .select c2 t2 f2 =>
     targetExprEq c1 c2 && targetExprEq t1 t2 && targetExprEq f1 f2
+  | .letExpr ty1 bs1 r1, .letExpr ty2 bs2 r2 =>
+    (ty1 == ty2) && targetBindsEq bs1 bs2 && targetExprEq r1 r2
+  | .call f1 as1, .call f2 as2 =>
+    (f1 == f2) && targetExprListEq as1 as2
   | _, _ => false
+
+def targetBindsEq : List (String × String × TargetExpr) → List (String × String × TargetExpr) → Bool
+  | [], [] => true
+  | (t1, n1, e1) :: r1, (t2, n2, e2) :: r2 =>
+    (t1 == t2) && (n1 == n2) && targetExprEq e1 e2 && targetBindsEq r1 r2
+  | _, _ => false
+
+def targetExprListEq : List TargetExpr → List TargetExpr → Bool
+  | [], [] => true
+  | a :: r1, b :: r2 => targetExprEq a b && targetExprListEq r1 r2
+  | _, _ => false
+end
 
 /-- Authoritative semantic valuation for `TargetExpr` over any `ArithModel V`. -/
 structure TargetValEnv (V : Type) where
@@ -67,7 +93,12 @@ structure TargetValEnv (V : Type) where
   index2Val : String → V → V → V
   castVal   : String → V → V
   boolVal   : String → V → V → Bool
+  callVal   : String → List V → Option V := fun _ _ => none
 
+def TargetValEnv.bindVar {V : Type} (env : TargetValEnv V) (nm : String) (v : V) : TargetValEnv V :=
+  { env with varVal := fun x => if x == nm then v else env.varVal x }
+
+mutual
 def evalTargetExpr {V : Type} (M : ArithModel V) (env : TargetValEnv V) : TargetExpr → Option V
   | .litF r  => some (M.ofRat r)
   | .litI n  => some (M.ofRat ⟨n, 1⟩)
@@ -101,102 +132,135 @@ def evalTargetExpr {V : Type} (M : ArithModel V) (env : TargetValEnv V) : Target
       | none    => none
     | _, _, _ => none
   | .select (.binop cop cl cr) t f =>
-    match evalTargetExpr M env cl, evalTargetExpr M env cr,
-          evalTargetExpr M env t, evalTargetExpr M env f with
-    | some vcl, some vcr, some vt, some vf =>
-      some (if env.boolVal cop vcl vcr then vt else vf)
-    | _, _, _, _ => none
+    match evalTargetExpr M env cl, evalTargetExpr M env cr with
+    | some vcl, some vcr =>
+      if env.boolVal cop vcl vcr then evalTargetExpr M env t else evalTargetExpr M env f
+    | _, _ => none
   | .select _ _ _ => none
+  | .letExpr _ binds res =>
+    match evalTargetBinds M env binds with
+    | some env' => evalTargetExpr M env' res
+    | none      => none
+  | .call fn args =>
+    match evalTargetExprList M env args with
+    | some vs => env.callVal fn vs
+    | none    => none
   | .unknown => none
+
+def evalTargetBinds {V : Type} (M : ArithModel V) (env : TargetValEnv V) :
+    List (String × String × TargetExpr) → Option (TargetValEnv V)
+  | [] => some env
+  | (_, nm, e) :: rest =>
+    match evalTargetExpr M env e with
+    | some v => evalTargetBinds M (env.bindVar nm v) rest
+    | none   => none
+
+def evalTargetExprList {V : Type} (M : ArithModel V) (env : TargetValEnv V) :
+    List TargetExpr → Option (List V)
+  | [] => some []
+  | e :: rest =>
+    match evalTargetExpr M env e, evalTargetExprList M env rest with
+    | some v, some vs => some (v :: vs)
+    | _, _ => none
+end
+
+/-- Structural equality on `TargetExpr` implies identical AST (hence identical semantics
+    under EVERY valuation, operational or denotational!). -/
+private theorem targetExprEq_eq_all :
+    ∀ (n : Nat),
+      (∀ (a b : TargetExpr), sizeOf a ≤ n → targetExprEq a b = true → a = b) ∧
+      (∀ (bs1 bs2 : List (String × String × TargetExpr)), sizeOf bs1 ≤ n →
+        targetBindsEq bs1 bs2 = true → bs1 = bs2) ∧
+      (∀ (l1 l2 : List TargetExpr), sizeOf l1 ≤ n →
+        targetExprListEq l1 l2 = true → l1 = l2) := by
+  intro n
+  induction n with
+  | zero =>
+    refine ⟨fun a _ hsz _ => by cases a <;> simp at hsz,
+            fun bs1 _ hsz _ => by cases bs1 <;> simp at hsz,
+            fun l1 _ hsz _ => by cases l1 <;> simp at hsz⟩
+  | succ k ih =>
+    rcases ih with ⟨ihE, ihB, ihL⟩
+    refine ⟨?_, ?_, ?_⟩
+    · intro a b hsz h
+      cases a with
+      | litF r1 => cases b <;> simp [targetExprEq] at h; subst h; rfl
+      | litI i1 => cases b <;> simp [targetExprEq] at h; subst h; rfl
+      | litB b1 => cases b <;> simp [targetExprEq] at h; subst h; rfl
+      | var nm1 => cases b <;> simp [targetExprEq] at h; subst h; rfl
+      | unknown => cases b <;> simp [targetExprEq] at h
+      | index s1 e1 =>
+        cases b <;> simp [targetExprEq] at h
+        rcases h with ⟨hs, he⟩; subst hs
+        rw [ihE e1 _ (by simp at hsz; omega) he]
+      | index2 s1 e1 e2 =>
+        cases b <;> simp [targetExprEq] at h
+        rcases h with ⟨⟨hs, h1⟩, h2⟩; subst hs
+        rw [ihE e1 _ (by simp at hsz; omega) h1, ihE e2 _ (by simp at hsz; omega) h2]
+      | cast t1 e1 =>
+        cases b <;> simp [targetExprEq] at h
+        rcases h with ⟨ht, he⟩; subst ht
+        rw [ihE e1 _ (by simp at hsz; omega) he]
+      | unop o1 e1 =>
+        cases b <;> simp [targetExprEq] at h
+        rcases h with ⟨ho, he⟩; subst ho
+        rw [ihE e1 _ (by simp at hsz; omega) he]
+      | binop o1 l1 r1 =>
+        cases b <;> simp [targetExprEq] at h
+        rcases h with ⟨⟨ho, hl⟩, hr⟩; subst ho
+        rw [ihE l1 _ (by simp at hsz; omega) hl, ihE r1 _ (by simp at hsz; omega) hr]
+      | fma x1 y1 z1 =>
+        cases b <;> simp [targetExprEq] at h
+        rcases h with ⟨⟨hx, hy⟩, hz⟩
+        rw [ihE x1 _ (by simp at hsz; omega) hx, ihE y1 _ (by simp at hsz; omega) hy,
+            ihE z1 _ (by simp at hsz; omega) hz]
+      | select c1 t1 f1 =>
+        cases b <;> simp [targetExprEq] at h
+        rcases h with ⟨⟨hc, ht⟩, hf⟩
+        rw [ihE c1 _ (by simp at hsz; omega) hc, ihE t1 _ (by simp at hsz; omega) ht,
+            ihE f1 _ (by simp at hsz; omega) hf]
+      | letExpr ty1 bs1 r1 =>
+        cases b <;> simp [targetExprEq] at h
+        rcases h with ⟨⟨ht, hb⟩, hr⟩; subst ht
+        rw [ihB bs1 _ (by simp at hsz; omega) hb, ihE r1 _ (by simp at hsz; omega) hr]
+      | call f1 as1 =>
+        cases b <;> simp [targetExprEq] at h
+        rcases h with ⟨hf, ha⟩; subst hf
+        rw [ihL as1 _ (by simp at hsz; omega) ha]
+    · intro bs1 bs2 hsz h
+      cases bs1 with
+      | nil => cases bs2 <;> simp [targetBindsEq] at h; rfl
+      | cons b1 rest1 =>
+        cases bs2 with
+        | nil => rcases b1 with ⟨_, _, _⟩; simp [targetBindsEq] at h
+        | cons b2 rest2 =>
+          rcases b1 with ⟨t1, n1, e1⟩; rcases b2 with ⟨t2, n2, e2⟩
+          simp [targetBindsEq] at h
+          rcases h with ⟨⟨⟨ht, hn⟩, he⟩, hr⟩; subst ht hn
+          rw [ihE e1 e2 (by simp at hsz; omega) he, ihB rest1 rest2 (by simp at hsz; omega) hr]
+    · intro l1 l2 hsz h
+      cases l1 with
+      | nil => cases l2 <;> simp [targetExprListEq] at h; rfl
+      | cons e1 rest1 =>
+        cases l2 with
+        | nil => simp [targetExprListEq] at h
+        | cons e2 rest2 =>
+          simp [targetExprListEq] at h
+          rcases h with ⟨he, hr⟩
+          rw [ihE e1 e2 (by simp at hsz; omega) he, ihL rest1 rest2 (by simp at hsz; omega) hr]
+
+theorem targetExprEq_eq (a b : TargetExpr) (h : targetExprEq a b = true) : a = b :=
+  (targetExprEq_eq_all (sizeOf a)).1 a b (Nat.le_refl _) h
 
 /-- **Ordered Target Expression Soundness Theorem**:
     whenever `targetExprEq a b = true`, `a` and `b` evaluate identically over EVERY
-    `ArithModel V` and `TargetValEnv V` (preserving exact operand order, type casts,
-    variables, 1D/2D array indexing, constants, and operators!). -/
-theorem targetExprEq_sound {V : Type} (M : ArithModel V) (env : TargetValEnv V) :
-    ∀ (a b : TargetExpr), targetExprEq a b = true → evalTargetExpr M env a = evalTargetExpr M env b
-  | .litF a, .litF b, h => by simp [targetExprEq] at h; subst h; rfl
-  | .litI a, .litI b, h => by simp [targetExprEq] at h; subst h; rfl
-  | .litB a, .litB b, h => by simp [targetExprEq] at h; subst h; rfl
-  | .var a, .var b, h => by simp [targetExprEq] at h; subst h; rfl
-  | .index b1 i1, .index b2 i2, h => by
-    simp [targetExprEq] at h; rcases h with ⟨hb, hi⟩; subst hb
-    rw [evalTargetExpr, evalTargetExpr, targetExprEq_sound M env i1 i2 hi]
-  | .index2 b1 i1 j1, .index2 b2 i2 j2, h => by
-    simp [targetExprEq] at h; rcases h with ⟨⟨hb, hi⟩, hj⟩; subst hb
-    rw [evalTargetExpr, evalTargetExpr,
-        targetExprEq_sound M env i1 i2 hi, targetExprEq_sound M env j1 j2 hj]
-  | .cast t1 a1, .cast t2 a2, h => by
-    simp [targetExprEq] at h; rcases h with ⟨ht, ha⟩; subst ht
-    rw [evalTargetExpr, evalTargetExpr, targetExprEq_sound M env a1 a2 ha]
-  | .unop o1 a1, .unop o2 a2, h => by
-    simp [targetExprEq] at h; rcases h with ⟨ho, ha⟩; subst ho
-    rw [evalTargetExpr, evalTargetExpr, targetExprEq_sound M env a1 a2 ha]
-  | .binop o1 l1 r1, .binop o2 l2 r2, h => by
-    simp [targetExprEq] at h; rcases h with ⟨⟨ho, hl⟩, hr⟩; subst ho
-    rw [evalTargetExpr, evalTargetExpr,
-        targetExprEq_sound M env l1 l2 hl, targetExprEq_sound M env r1 r2 hr]
-  | .fma a1 b1 c1, .fma a2 b2 c2, h => by
-    simp [targetExprEq] at h; rcases h with ⟨⟨ha, hb⟩, hc⟩
-    rw [evalTargetExpr, evalTargetExpr,
-        targetExprEq_sound M env a1 a2 ha,
-        targetExprEq_sound M env b1 b2 hb,
-        targetExprEq_sound M env c1 c2 hc]
-  | .select c1 t1 f1, .select c2 t2 f2, h => by
-    simp [targetExprEq] at h; rcases h with ⟨⟨hc, ht⟩, hf⟩
-    cases c1 with
-    | binop o1 cl1 cr1 =>
-      cases c2 with
-      | binop o2 cl2 cr2 =>
-        simp [targetExprEq] at hc; rcases hc with ⟨⟨ho, hcl⟩, hcr⟩; subst ho
-        rw [evalTargetExpr, evalTargetExpr,
-            targetExprEq_sound M env cl1 cl2 hcl,
-            targetExprEq_sound M env cr1 cr2 hcr,
-            targetExprEq_sound M env t1 t2 ht,
-            targetExprEq_sound M env f1 f2 hf]
-      | _ => simp [targetExprEq] at hc
-    | _ =>
-      cases c2 with
-      | binop _ _ _ => simp [targetExprEq] at hc
-      | _ => rfl
-  | .unknown, .unknown, h => by simp [targetExprEq] at h
-  | .litF _, .litI _, h | .litF _, .litB _, h | .litF _, .var _, h | .litF _, .index _ _, h
-  | .litF _, .index2 _ _ _, h | .litF _, .cast _ _, h | .litF _, .unop _ _, h
-  | .litF _, .binop _ _ _, h | .litF _, .fma _ _ _, h | .litF _, .select _ _ _, h | .litF _, .unknown, h
-  | .litI _, .litF _, h | .litI _, .litB _, h | .litI _, .var _, h | .litI _, .index _ _, h
-  | .litI _, .index2 _ _ _, h | .litI _, .cast _ _, h | .litI _, .unop _ _, h
-  | .litI _, .binop _ _ _, h | .litI _, .fma _ _ _, h | .litI _, .select _ _ _, h | .litI _, .unknown, h
-  | .litB _, .litF _, h | .litB _, .litI _, h | .litB _, .var _, h | .litB _, .index _ _, h
-  | .litB _, .index2 _ _ _, h | .litB _, .cast _ _, h | .litB _, .unop _ _, h
-  | .litB _, .binop _ _ _, h | .litB _, .fma _ _ _, h | .litB _, .select _ _ _, h | .litB _, .unknown, h
-  | .var _, .litF _, h | .var _, .litI _, h | .var _, .litB _, h | .var _, .index _ _, h
-  | .var _, .index2 _ _ _, h | .var _, .cast _ _, h | .var _, .unop _ _, h
-  | .var _, .binop _ _ _, h | .var _, .fma _ _ _, h | .var _, .select _ _ _, h | .var _, .unknown, h
-  | .index _ _, .litF _, h | .index _ _, .litI _, h | .index _ _, .litB _, h | .index _ _, .var _, h
-  | .index _ _, .index2 _ _ _, h | .index _ _, .cast _ _, h | .index _ _, .unop _ _, h
-  | .index _ _, .binop _ _ _, h | .index _ _, .fma _ _ _, h | .index _ _, .select _ _ _, h | .index _ _, .unknown, h
-  | .index2 _ _ _, .litF _, h | .index2 _ _ _, .litI _, h | .index2 _ _ _, .litB _, h | .index2 _ _ _, .var _, h
-  | .index2 _ _ _, .index _ _, h | .index2 _ _ _, .cast _ _, h | .index2 _ _ _, .unop _ _, h
-  | .index2 _ _ _, .binop _ _ _, h | .index2 _ _ _, .fma _ _ _, h | .index2 _ _ _, .select _ _ _, h | .index2 _ _ _, .unknown, h
-  | .cast _ _, .litF _, h | .cast _ _, .litI _, h | .cast _ _, .litB _, h | .cast _ _, .var _, h
-  | .cast _ _, .index _ _, h | .cast _ _, .index2 _ _ _, h | .cast _ _, .unop _ _, h
-  | .cast _ _, .binop _ _ _, h | .cast _ _, .fma _ _ _, h | .cast _ _, .select _ _ _, h | .cast _ _, .unknown, h
-  | .unop _ _, .litF _, h | .unop _ _, .litI _, h | .unop _ _, .litB _, h | .unop _ _, .var _, h
-  | .unop _ _, .index _ _, h | .unop _ _, .index2 _ _ _, h | .unop _ _, .cast _ _, h
-  | .unop _ _, .binop _ _ _, h | .unop _ _, .fma _ _ _, h | .unop _ _, .select _ _ _, h | .unop _ _, .unknown, h
-  | .binop _ _ _, .litF _, h | .binop _ _ _, .litI _, h | .binop _ _ _, .litB _, h | .binop _ _ _, .var _, h
-  | .binop _ _ _, .index _ _, h | .binop _ _ _, .index2 _ _ _, h | .binop _ _ _, .cast _ _, h
-  | .binop _ _ _, .unop _ _, h | .binop _ _ _, .fma _ _ _, h | .binop _ _ _, .select _ _ _, h | .binop _ _ _, .unknown, h
-  | .fma _ _ _, .litF _, h | .fma _ _ _, .litI _, h | .fma _ _ _, .litB _, h | .fma _ _ _, .var _, h
-  | .fma _ _ _, .index _ _, h | .fma _ _ _, .index2 _ _ _, h | .fma _ _ _, .cast _ _, h
-  | .fma _ _ _, .unop _ _, h | .fma _ _ _, .binop _ _ _, h | .fma _ _ _, .select _ _ _, h | .fma _ _ _, .unknown, h
-  | .select _ _ _, .litF _, h | .select _ _ _, .litI _, h | .select _ _ _, .litB _, h | .select _ _ _, .var _, h
-  | .select _ _ _, .index _ _, h | .select _ _ _, .index2 _ _ _, h | .select _ _ _, .cast _ _, h
-  | .select _ _ _, .unop _ _, h | .select _ _ _, .binop _ _ _, h | .select _ _ _, .fma _ _ _, h | .select _ _ _, .unknown, h
-  | .unknown, .litF _, h | .unknown, .litI _, h | .unknown, .litB _, h | .unknown, .var _, h
-  | .unknown, .index _ _, h | .unknown, .index2 _ _ _, h | .unknown, .cast _ _, h
-  | .unknown, .unop _ _, h | .unknown, .binop _ _ _, h | .unknown, .fma _ _ _, h | .unknown, .select _ _ _, h =>
-    by simp [targetExprEq] at h
+    `ArithModel V` and `TargetValEnv V` (preserving exact operand order, lazy branches,
+    branch-local `letExpr` lambdas, function calls, type casts, variables, 1D/2D array
+    indexing, constants, and operators!). -/
+theorem targetExprEq_sound {V : Type} (M : ArithModel V) (env : TargetValEnv V)
+    (a b : TargetExpr) (h : targetExprEq a b = true) :
+    evalTargetExpr M env a = evalTargetExpr M env b := by
+  rw [targetExprEq_eq a b h]
 
 mutual
 def collectSmemStridesStmt : KStmt → List (String × Nat)
@@ -218,9 +282,25 @@ def lookupSmemStride (ss : List (String × Nat)) (nm : String) : Nat :=
   | some n => n
   | none   => 0
 
-/-- Translate `KExpr` verbatim into an ordered `TargetExpr`, preserving EVERY explicit type cast
-    (`i32`, `f32`, `to_f16`, `from_f16`, `to_bf16`, `from_bf16`), swizzled SMEM index, and
-    CPU/GPU emission idiom (stripping ONLY `(u64)` widening prefixes on address variables)! -/
+def dtypeToCStr : DType → String
+  | .f32  => "float"
+  | .f16  => "unsigned short"
+  | .bf16 => "unsigned short"
+  | .i32  => "int"
+  | .u64  => "u64"
+  | .bool => "bool"
+
+def dtypeToLambdaCStr : DType → String
+  | .f32  => "float"
+  | .i32  => "int"
+  | .u64  => "uint64_t"
+  | .bool => "bool"
+  | _     => "float"
+
+-- Translate `KExpr` verbatim into an ordered `TargetExpr`, preserving EVERY explicit type cast,
+-- branch-local `KLetExpr` lambda, swizzled SMEM index, algorithmic runtime call, and CPU/GPU
+-- emission idiom (stripping ONLY `(u64)` widening prefixes on address variables)!
+mutual
 def kExprToTargetExpr (isGpu : Bool) (smemStrides : List (String × Nat)) : KExpr → TargetExpr
   | .litF r => .litF r
   | .litI n => .litI n
@@ -237,6 +317,9 @@ def kExprToTargetExpr (isGpu : Bool) (smemStrides : List (String × Nat)) : KExp
     else if op == "f32" then .cast "f32" ta
     else if op == "f16" then .cast "from_f16" (.cast "to_f16" ta)
     else if op == "bf16" then .cast "from_bf16" (.cast "to_bf16" ta)
+    else if op == "stop_grad" then ta
+    else if op == "bit_not" then .unop "bit_not" (.cast "i32" ta)
+    else if op == "isfinite" || op == "isnan" || op == "isinf" then .unop op (.cast "f32" ta)
     else if op == "rsqrt" then
       if isGpu && ptag != .exact then .unop "rsqrt" ta
       else .binop "/" (.litF ⟨1, 1⟩) (.unop "sqrt" ta)
@@ -246,7 +329,14 @@ def kExprToTargetExpr (isGpu : Bool) (smemStrides : List (String × Nat)) : KExp
     let tr := kExprToTargetExpr isGpu smemStrides r
     if !isGpu && op == "max" then .select (.binop ">" tl tr) tl tr
     else if !isGpu && op == "min" then .select (.binop "<" tl tr) tl tr
+    else if op == "straight_through" then tl
+    else if op == "pow" then
+      if isGpu then .binop "pow" tl tr else .binop "pow" (.cast "f32" tl) (.cast "f32" tr)
     else if op == "floordiv" || op == "mod" then
+      .binop op (.cast "i32" tl) (.cast "i32" tr)
+    else if op == "bit_and" || op == "bit_or" || op == "bit_xor" then
+      .binop op (.cast "i32" tl) (.cast "i32" tr)
+    else if op == "shl" || op == "shr" then
       .binop op (.cast "i32" tl) (.cast "i32" tr)
     else .binop op tl tr
   | .fma a b c _ =>
@@ -257,6 +347,10 @@ def kExprToTargetExpr (isGpu : Bool) (smemStrides : List (String × Nat)) : KExp
     .select (kExprToTargetExpr isGpu smemStrides c)
             (kExprToTargetExpr isGpu smemStrides t)
             (kExprToTargetExpr isGpu smemStrides f)
+  | .letExpr dt binds res =>
+    .letExpr (dtypeToLambdaCStr dt)
+             (kLetBindsToTarget isGpu smemStrides binds)
+             (kExprToTargetExpr isGpu smemStrides res)
   | .loadGmem tn off dt _ _ =>
     let idx := TargetExpr.index tn (kExprToTargetExpr isGpu smemStrides off)
     match dt with
@@ -282,16 +376,47 @@ def kExprToTargetExpr (isGpu : Bool) (smemStrides : List (String × Nat)) : KExp
     let opStr := match op with | .clampIdx => "clamp_idx" | .wrapIdx => "wrap_idx"
     .binop opStr (.cast "i32" (kExprToTargetExpr isGpu smemStrides e))
                  (.cast "i32" (kExprToTargetExpr isGpu smemStrides bd))
-  | _ => .unknown
+  | .rand op sd sm sp bdOpt =>
+    let s1 := TargetExpr.cast "i32" (kExprToTargetExpr isGpu smemStrides sd)
+    let s2 := TargetExpr.cast "i32" (kExprToTargetExpr isGpu smemStrides sm)
+    let s3 := TargetExpr.cast "i32" (kExprToTargetExpr isGpu smemStrides sp)
+    match op, bdOpt with
+    | .randU01, _        => .call "bean_prng_u01" [s1, s2, s3]
+    | .randNorm, _       => .call "bean_prng_norm" [s1, s2, s3]
+    | .randIdx, some bd  => .call "bean_prng_idx" [s1, s2, s3, .cast "i32" (kExprToTargetExpr isGpu smemStrides bd)]
+    | .randIdx, none     => .unknown
+  | .popOp op tn lenE argOpt =>
+    let fn := match op with
+      | .argmin     => "bean_argmin"
+      | .argmax     => "bean_argmax"
+      | .reduceMin  => "bean_reduce_min"
+      | .reduceMax  => "bean_reduce_max"
+      | .reduceSum  => "bean_reduce_sum"
+      | .reduceMean => "bean_reduce_mean"
+      | .rankOf     => "bean_rank_of"
+    let ln := TargetExpr.cast "i32" (kExprToTargetExpr isGpu smemStrides lenE)
+    match op, argOpt with
+    | .rankOf, some ag => .call fn [.var tn, ln, .cast "i32" (kExprToTargetExpr isGpu smemStrides ag)]
+    | .rankOf, none    => .unknown
+    | _, _             => .call fn [.var tn, ln]
+  | .oracleCall oname tn off vlen _ =>
+    .call "bean_invoke_oracle" [
+      .var ("__oracle_" ++ oname),
+      .var ("__oracle_ctx_" ++ oname),
+      .binop "+" (.var tn) (kExprToTargetExpr isGpu smemStrides off),
+      .cast "i32" (kExprToTargetExpr isGpu smemStrides vlen),
+      .var "__budget"
+    ]
 
-/-! ### 2. Target Module Structure & Verbatim KIR Store / Reduction / Decl Extraction -/
+def kLetBindsToTarget (isGpu : Bool) (smemStrides : List (String × Nat)) :
+    List (String × DType × KExpr) → List (String × String × TargetExpr)
+  | [] => []
+  | (nm, dt, rhs) :: rest =>
+    (dtypeToLambdaCStr dt, nm, kExprToTargetExpr isGpu smemStrides rhs) ::
+    kLetBindsToTarget isGpu smemStrides rest
+end
 
-structure TargetStoreFact where
-  tensorName : String
-  isAtomic   : Bool
-  offsetExpr : TargetExpr
-  valExpr    : TargetExpr
-  deriving Repr
+/-! ### 2. Structured Target Statement AST & Control-Flow Validation -/
 
 /-- Reduction, monoid-combine, dot-accumulation, and compound-assignment operations emitted in
     target C++/CUDA/HIP kernels (catches `+=` → `-=` / `*=` / `/=`, wrong combine args, etc.!). -/
@@ -301,18 +426,53 @@ inductive TargetAccumOp where
   | mulEq
   | divEq
   | maxUpdate
+  | minUpdate
   | lseCombine
   | lseCombineFast
+  | welfordCombine
+  | argminCombine
+  | argmaxCombine
+  | entropyCombine
   | dotAccum
   | fmaAssign
   | addAssign
   | unknown
   deriving DecidableEq, Repr
 
+structure TargetStoreFact where
+  tensorName : String
+  isAtomic   : Bool
+  offsetExpr : TargetExpr
+  valExpr    : TargetExpr
+  deriving Repr
+
 structure TargetAccumFact where
   op      : TargetAccumOp
   dstExpr : TargetExpr
   srcExpr : TargetExpr
+  deriving Repr
+
+/-- Complete structured statement AST parsed directly from emitted C++/CUDA/ROCm kernel bodies.
+    `unknownStmt` is fail-closed: any unrecognized line in emitted target code causes
+    `checkTargetBodyMatch` to return `false`! -/
+inductive TargetStmt where
+  | declScalar  (ty : String) (name : String) (init : Option TargetExpr)
+  | declArray   (ty : String) (name : String) (dims : List Nat) (initVal : Option TargetExpr)
+  | declSmem    (name : String) (isDynamic : Bool) (elems : Nat)
+  | assign      (lhs rhs : TargetExpr)
+  | storeGmem   (tensorName : String) (isAtomic : Bool) (offsetExpr valExpr : TargetExpr)
+  | storeSmem   (bufName : String) (idxExpr valExpr : TargetExpr)
+  | vecLoad     (tensorName : String) (baseOff vecIdx : TargetExpr) (dstVars : List String)
+  | vecStore    (tensorName : String) (baseOff vecIdx : TargetExpr) (vals : List TargetExpr)
+  | forLoop     (var : String) (startExpr endExpr stepExpr : TargetExpr) (cmpOp : String) (body : List TargetStmt)
+  | ifStmt      (cond : TargetExpr) (thenBody elseBody : List TargetStmt)
+  | earlyReturn (cond : TargetExpr)
+  | ctaBarrier
+  | accum       (op : TargetAccumOp) (dstExpr srcExpr : TargetExpr)
+  | warpReduce  (halfWarp : Nat) (stateExprs : List TargetExpr)
+  | blockReduce (blkSize warpSize : Nat) (smemBuf : String) (stateExprs : List TargetExpr)
+  | tcMmaLoop   (bk : Nat) (smemA smemB : String) (accVars : List String)
+  | unknownStmt (snippet : String)
   deriving Repr
 
 structure TargetModule where
@@ -331,6 +491,7 @@ structure TargetModule where
   stores                : List TargetStoreFact
   accums                : List TargetAccumFact := []
   decls                 : List (String × TargetExpr) := []
+  body                  : List TargetStmt := []
   deriving Repr
 
 -- Exact count of `__syncthreads()` barriers that `kir.body` must emit on GPU targets
@@ -362,12 +523,23 @@ def kExprUsesCheckedIdiv : KExpr → Bool
   | .unop _ a _ => kExprUsesCheckedIdiv a
   | .fma a b c _ => kExprUsesCheckedIdiv a || kExprUsesCheckedIdiv b || kExprUsesCheckedIdiv c
   | .select c t f => kExprUsesCheckedIdiv c || kExprUsesCheckedIdiv t || kExprUsesCheckedIdiv f
+  | .letExpr _ binds res => kLetBindsUsesCheckedIdiv binds || kExprUsesCheckedIdiv res
   | .loadGmem _ off _ _ _ => kExprUsesCheckedIdiv off
   | .loadSmem _ sl idx _ _ =>
     (match sl with | some s => kExprUsesCheckedIdiv s | none => false) || kExprUsesCheckedIdiv idx
   | .safeIdx _ e bd => kExprUsesCheckedIdiv e || kExprUsesCheckedIdiv bd
+  | .rand _ sd sm sp bd =>
+    kExprUsesCheckedIdiv sd || kExprUsesCheckedIdiv sm || kExprUsesCheckedIdiv sp ||
+    (match bd with | some b => kExprUsesCheckedIdiv b | none => false)
+  | .popOp _ _ ln ag =>
+    kExprUsesCheckedIdiv ln || (match ag with | some a => kExprUsesCheckedIdiv a | none => false)
+  | .oracleCall _ _ off vl _ => kExprUsesCheckedIdiv off || kExprUsesCheckedIdiv vl
   | .arrayRef _ idxs => kExprListUsesCheckedIdiv idxs
   | _ => false
+
+def kLetBindsUsesCheckedIdiv : List (String × DType × KExpr) → Bool
+  | [] => false
+  | (_, _, rhs) :: rest => kExprUsesCheckedIdiv rhs || kLetBindsUsesCheckedIdiv rest
 
 def kExprListUsesCheckedIdiv : List KExpr → Bool
   | [] => false
@@ -377,6 +549,7 @@ end
 mutual
 def kStmtUsesCheckedIdiv : KStmt → Bool
   | .declScalar _ _ (some init) => kExprUsesCheckedIdiv init
+  | .declArray _ _ _ (some init) => kExprUsesCheckedIdiv init
   | .assign l r => kExprUsesCheckedIdiv l || kExprUsesCheckedIdiv r
   | .earlyReturn c _ => kExprUsesCheckedIdiv c
   | .ifStmt c _ tb eb =>
@@ -398,26 +571,31 @@ def kStmtsUsesCheckedIdiv : List KStmt → Bool
   | s :: rest => kStmtUsesCheckedIdiv s || kStmtsUsesCheckedIdiv rest
 end
 
+def expectedStoreValTarget (isGpu : Bool) (ss : List (String × Nat))
+    (isAlg : Bool) (usesCheckedIdiv : Bool) (dt : DType) (val : KExpr) : TargetExpr :=
+  let vRaw := kExprToTargetExpr isGpu ss val
+  if isAlg then vRaw
+  else
+    let vBase :=
+      if usesCheckedIdiv && (dt == .f32 || dt == .f16 || dt == .bf16) then
+        .binop "fault_or" vRaw (.var "__bean_fault")
+      else vRaw
+    match dt with
+    | .bf16 => .cast "to_bf16" vBase
+    | .f16  => .cast "to_f16" vBase
+    | _     => vBase
+
 -- Collect every expected output store `(tensorName, isAtomic, offsetExpr, valExpr)` directly
 -- from executable `kir.body` (including exact output dtype conversion `to_bf16`/`to_f16` AND
 -- checked integer-division fault guard `bean_fault_or(val, __bean_fault)`!).
 mutual
 def collectKIROutputStoresStmt (kir : KProgram) (isGpu : Bool) (ss : List (String × Nat))
-    (usesCheckedIdiv : Bool) : KStmt → List TargetStoreFact
+    (isAlg usesCheckedIdiv : Bool) : KStmt → List TargetStoreFact
   | .storeGmem tn off val dt isAt _ _ =>
     if kir.isOutput tn then
-      let vRaw := kExprToTargetExpr isGpu ss val
-      let vBase :=
-        if usesCheckedIdiv && (dt == .f32 || dt == .f16 || dt == .bf16) then
-          .binop "fault_or" vRaw (.var "__bean_fault")
-        else vRaw
-      let vEmit := match dt with
-        | .bf16 => .cast "to_bf16" vBase
-        | .f16  => .cast "to_f16" vBase
-        | _     => vBase
       [{ tensorName := tn, isAtomic := isAt,
          offsetExpr := kExprToTargetExpr isGpu ss off,
-         valExpr := vEmit }]
+         valExpr := expectedStoreValTarget isGpu ss isAlg usesCheckedIdiv dt val }]
     else []
   | .vecStorePack tn baseOff vecIdx _ vals own =>
     if kir.isOutput tn then
@@ -428,25 +606,71 @@ def collectKIROutputStoresStmt (kir : KProgram) (isGpu : Bool) (ss : List (Strin
           offsetExpr := offT,
           valExpr := kExprToTargetExpr isGpu ss v }
     else []
-  | .loop _ _ _ _ body _ _ _ _ _ => collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv body
+  | .loop _ _ _ _ body _ _ _ _ _ => collectKIROutputStoresStmts kir isGpu ss isAlg usesCheckedIdiv body
   | .ifStmt _ _ tb eb =>
-    collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv tb ++
-    collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv eb
+    collectKIROutputStoresStmts kir isGpu ss isAlg usesCheckedIdiv tb ++
+    collectKIROutputStoresStmts kir isGpu ss isAlg usesCheckedIdiv eb
   | _ => []
 
 def collectKIROutputStoresStmts (kir : KProgram) (isGpu : Bool) (ss : List (String × Nat))
-    (usesCheckedIdiv : Bool) : List KStmt → List TargetStoreFact
+    (isAlg usesCheckedIdiv : Bool) : List KStmt → List TargetStoreFact
   | [] => []
   | s :: rest =>
-    collectKIROutputStoresStmt kir isGpu ss usesCheckedIdiv s ++
-    collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv rest
+    collectKIROutputStoresStmt kir isGpu ss isAlg usesCheckedIdiv s ++
+    collectKIROutputStoresStmts kir isGpu ss isAlg usesCheckedIdiv rest
 end
+
+mutual
+def kExprHasAlgOp : KExpr → Bool
+  | .rand _ _ _ _ _ | .popOp _ _ _ _ | .oracleCall _ _ _ _ _ => true
+  | .unop _ a _ => kExprHasAlgOp a
+  | .binop _ l r _ => kExprHasAlgOp l || kExprHasAlgOp r
+  | .fma a b c _ => kExprHasAlgOp a || kExprHasAlgOp b || kExprHasAlgOp c
+  | .select c t f => kExprHasAlgOp c || kExprHasAlgOp t || kExprHasAlgOp f
+  | .letExpr _ bs r => kBindsHasAlgOp bs || kExprHasAlgOp r
+  | .loadGmem _ o _ _ _ => kExprHasAlgOp o
+  | .safeIdx _ e b => kExprHasAlgOp e || kExprHasAlgOp b
+  | _ => false
+
+def kBindsHasAlgOp : List (String × DType × KExpr) → Bool
+  | [] => false
+  | (_, _, e) :: rest => kExprHasAlgOp e || kBindsHasAlgOp rest
+
+def kStmtHasAlgOp : KStmt → Bool
+  | .declScalar _ _ (some e) => kExprHasAlgOp e
+  | .assign _ e => kExprHasAlgOp e
+  | .storeGmem _ o v _ _ _ _ => kExprHasAlgOp o || kExprHasAlgOp v
+  | .ifStmt c _ tb eb => kExprHasAlgOp c || kStmtsHasAlgOp tb || kStmtsHasAlgOp eb
+  | .loop _ s e st b _ _ _ _ _ => kExprHasAlgOp s || kExprHasAlgOp e || kExprHasAlgOp st || kStmtsHasAlgOp b
+  | _ => false
+
+def kStmtsHasAlgOp : List KStmt → Bool
+  | [] => false
+  | s :: rest => kStmtHasAlgOp s || kStmtsHasAlgOp rest
+end
+
+def kirIsAlg (kir : KProgram) : Bool :=
+  !kir.states.isEmpty || kStmtsHasAlgOp kir.body
 
 def collectKIROutputStores (kir : KProgram) : List TargetStoreFact :=
   let isGpu := match kir.launch.target with | .cpu => false | _ => true
   let ss := collectSmemStrides kir.body
+  let isAlg := kirIsAlg kir
   let usesCheckedIdiv := kStmtsUsesCheckedIdiv kir.body
-  collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv kir.body
+  collectKIROutputStoresStmts kir isGpu ss isAlg usesCheckedIdiv kir.body
+
+def collectMonoidInitAssigns (isGpu : Bool) (ss : List (String × Nat)) :
+    List MonoidKind → List KExpr → List (TargetExpr × TargetExpr)
+  | .sum :: rest, v :: vs =>
+    (kExprToTargetExpr isGpu ss v, .litF ⟨0, 1⟩) :: collectMonoidInitAssigns isGpu ss rest vs
+  | .max :: rest, v :: vs =>
+    (kExprToTargetExpr isGpu ss v, .litF ⟨-1000000000000000000000000000000, 1⟩) :: collectMonoidInitAssigns isGpu ss rest vs
+  | .min :: rest, v :: vs =>
+    (kExprToTargetExpr isGpu ss v, .litF ⟨1000000000000000000000000000000, 1⟩) :: collectMonoidInitAssigns isGpu ss rest vs
+  | .onlineLSE :: rest, vm :: vl :: vs =>
+    (kExprToTargetExpr isGpu ss vm, .litF ⟨-1000000000000000000000000000000, 1⟩) ::
+    (kExprToTargetExpr isGpu ss vl, .litF ⟨0, 1⟩) :: collectMonoidInitAssigns isGpu ss rest vs
+  | _, _ => []
 
 def collectMonoidCombineAccums (isGpu : Bool) (ss : List (String × Nat)) (fm : Bool) :
     List MonoidKind → List KExpr → List KExpr → List TargetAccumFact
@@ -455,6 +679,9 @@ def collectMonoidCombineAccums (isGpu : Bool) (ss : List (String × Nat)) (fm : 
       :: collectMonoidCombineAccums isGpu ss fm rest ds srcs
   | .max :: rest, d :: ds, s :: srcs =>
     { op := .maxUpdate, dstExpr := kExprToTargetExpr isGpu ss d, srcExpr := kExprToTargetExpr isGpu ss s }
+      :: collectMonoidCombineAccums isGpu ss fm rest ds srcs
+  | .min :: rest, d :: ds, s :: srcs =>
+    { op := .minUpdate, dstExpr := kExprToTargetExpr isGpu ss d, srcExpr := kExprToTargetExpr isGpu ss s }
       :: collectMonoidCombineAccums isGpu ss fm rest ds srcs
   | .onlineLSE :: rest, dm :: dl :: ds, sm :: sl :: srcs =>
     let op := if isGpu && fm then TargetAccumOp.lseCombineFast else TargetAccumOp.lseCombine
@@ -500,6 +727,7 @@ def collectKIRAccumFacts (kir : KProgram) : List TargetAccumFact :=
   let ss := collectSmemStrides kir.body
   collectKIRAccumFactsStmts isGpu ss kir.body
 
+mutual
 def targetExprHasUnknown : TargetExpr → Bool
   | .unknown => true
   | .index _ i => targetExprHasUnknown i
@@ -509,15 +737,29 @@ def targetExprHasUnknown : TargetExpr → Bool
   | .binop _ l r => targetExprHasUnknown l || targetExprHasUnknown r
   | .fma a b c => targetExprHasUnknown a || targetExprHasUnknown b || targetExprHasUnknown c
   | .select c t f => targetExprHasUnknown c || targetExprHasUnknown t || targetExprHasUnknown f
+  | .letExpr _ bs r => targetBindsHasUnknown bs || targetExprHasUnknown r
+  | .call _ args => targetExprListHasUnknown args
   | _ => false
 
--- Collect every initialized float `KDeclScalar` whose RHS is a pure `TargetExpr` (catching
--- predicate/expression/cast corruptions on intermediate variables like `hit`, `lse_val`, `z`!).
+def targetBindsHasUnknown : List (String × String × TargetExpr) → Bool
+  | [] => false
+  | (_, _, e) :: rest => targetExprHasUnknown e || targetBindsHasUnknown rest
+
+def targetExprListHasUnknown : List TargetExpr → Bool
+  | [] => false
+  | e :: rest => targetExprHasUnknown e || targetExprListHasUnknown rest
+end
+
+-- Collect every initialized float `KDeclScalar` whose RHS is a pure `TargetExpr` (excluding
+-- algorithmic runtime calls handled in `checkTargetBodyMatch`).
 mutual
 def collectKIRFloatDeclsStmt (isGpu : Bool) (ss : List (String × Nat)) : KStmt → List (String × TargetExpr)
   | .declScalar nm .f32 (some init) =>
-    let te := kExprToTargetExpr isGpu ss init
-    if targetExprHasUnknown te then [] else [(nm, te)]
+    match init with
+    | .rand _ _ _ _ _ | .popOp _ _ _ _ | .oracleCall _ _ _ _ _ => []
+    | _ =>
+      let te := kExprToTargetExpr isGpu ss init
+      if targetExprHasUnknown te then [] else [(nm, te)]
   | .loop _ _ _ _ body _ _ _ _ _ => collectKIRFloatDeclsStmts isGpu ss body
   | .ifStmt _ _ tb eb => collectKIRFloatDeclsStmts isGpu ss tb ++ collectKIRFloatDeclsStmts isGpu ss eb
   | _ => []
@@ -531,6 +773,165 @@ def collectKIRFloatDecls (kir : KProgram) : List (String × TargetExpr) :=
   let isGpu := match kir.launch.target with | .cpu => false | _ => true
   let ss := collectSmemStrides kir.body
   collectKIRFloatDeclsStmts isGpu ss kir.body
+
+/-! ### 3. Lockstep Structured Control-Flow & Statement-Body Validator -/
+
+def matchTargetAssignPrefix :
+    List (TargetExpr × TargetExpr) → List TargetStmt → Option (List TargetStmt)
+  | [], ts => some ts
+  | (el, er) :: rest, .assign tl tr :: tsRest =>
+    if targetExprEq el tl && targetExprEq er tr then
+      matchTargetAssignPrefix rest tsRest
+    else none
+  | _, _ => none
+
+def matchTargetAccumPrefix :
+    List TargetAccumFact → List TargetStmt → Option (List TargetStmt)
+  | [], ts => some ts
+  | ka :: rest, .accum op td ts :: tsRest =>
+    if (ka.op == op) && targetExprEq ka.dstExpr td && targetExprEq ka.srcExpr ts then
+      matchTargetAccumPrefix rest tsRest
+    else none
+  | _, _ => none
+
+def kStoreSmemIdxTarget (isGpu : Bool) (ss : List (String × Nat))
+    (buf : String) (slotOpt : Option KExpr) (idx : KExpr) (swzOpt : Option KSwizzle) : TargetExpr :=
+  let idxT := kExprToTargetExpr isGpu ss idx
+  let idxSwz := match swzOpt with
+    | some swz =>
+      if swz.B > 0 then
+        let mask := (2 ^ swz.B - 1) * (2 ^ swz.M)
+        .binop "^" idxT (.binop "&" (.binop ">>" idxT (.litI (Int.ofNat swz.S))) (.litI (Int.ofNat mask)))
+      else idxT
+    | none => idxT
+  match slotOpt with
+  | some sl =>
+    let stride := lookupSmemStride ss buf
+    .binop "+" (.binop "*" (kExprToTargetExpr isGpu ss sl) (.litI (Int.ofNat stride))) idxSwz
+  | none => idxSwz
+
+/-- Lockstep structural & semantic matcher between executable `KStmt` list and parsed
+    emitted `TargetStmt` list!
+    Every single loop (`var`, `start`, `cmpOp == "<"`, `end_`, **`step`**), branch (`cond`,
+    `thenBody`, `elseBody`), `earlyReturn`, scalar/array/SMEM declaration, assignment,
+    store, monoid init/combine, dot-accum, warp/block reduction, TC MMA loop, and barrier
+    must match in exact order! Any `unknownStmt` immediately fails closed (`false`). -/
+def checkTargetBodyList (isGpu : Bool) (ss : List (String × Nat))
+    (isAlg usesCheckedIdiv : Bool)
+    (sub : List KStmt → List TargetStmt → Bool) :
+    List KStmt → List TargetStmt → Bool
+  | [], [] => true
+  | .declSmem nm _ elems stages _ dyn :: ksRest, .declSmem tnm tdyn telems :: tsRest =>
+    (nm == tnm) && (dyn == tdyn) && (if dyn then true else telems == elems * stages) &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .declScalar nm dt initOpt :: ksRest, .declScalar tty tnm tinitOpt :: tsRest =>
+    let initOk := match initOpt, tinitOpt with
+      | none, none => true
+      | some ki, some ti => targetExprEq (kExprToTargetExpr isGpu ss ki) ti
+      | _, _ => false
+    (dtypeToCStr dt == tty) && (nm == tnm) && initOk &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .declArray nm dt dims initOpt :: ksRest, .declArray tty tnm tdims tinitOpt :: tsRest =>
+    let initOk := match initOpt, tinitOpt with
+      | none, none => true
+      | some ki, some ti => targetExprEq (kExprToTargetExpr isGpu ss ki) ti
+      | _, _ => false
+    (dtypeToCStr dt == tty) && (nm == tnm) && (dims == tdims) && initOk &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .assign l r :: ksRest, .assign tl tr :: tsRest =>
+    targetExprEq (kExprToTargetExpr isGpu ss l) tl &&
+    targetExprEq (kExprToTargetExpr isGpu ss r) tr &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .assign l (.fma a b c _) :: ksRest, .accum .fmaAssign td ts :: tsRest =>
+    targetExprEq (kExprToTargetExpr isGpu ss l) td &&
+    targetExprEq (.fma (kExprToTargetExpr isGpu ss a) (kExprToTargetExpr isGpu ss b) (kExprToTargetExpr isGpu ss c)) ts &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .assign l (.binop "+" a b pt) :: ksRest, .accum .addAssign td ts :: tsRest =>
+    targetExprEq (kExprToTargetExpr isGpu ss l) td &&
+    targetExprEq (kExprToTargetExpr isGpu ss (.binop "+" a b pt)) ts &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .earlyReturn c _ :: ksRest, .earlyReturn tc :: tsRest =>
+    targetExprEq (kExprToTargetExpr isGpu ss c) tc &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .ifStmt c _ tb eb :: ksRest, .ifStmt tc ttb teb :: tsRest =>
+    targetExprEq (kExprToTargetExpr isGpu ss c) tc &&
+    sub tb ttb && sub eb teb &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .loop v s e step body _ _ _ _ _ :: ksRest, .forLoop tv ts te tstep tcmp tbody :: tsRest =>
+    (v == tv) && (tcmp == "<") &&
+    targetExprEq (kExprToTargetExpr isGpu ss s) ts &&
+    targetExprEq (kExprToTargetExpr isGpu ss e) te &&
+    targetExprEq (kExprToTargetExpr isGpu ss step) tstep &&
+    sub body tbody &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .ctaBarrier :: ksRest, .ctaBarrier :: tsRest =>
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .storeSmem buf sl idx val swzOpt _ _ :: ksRest, .storeSmem tbuf tidx tval :: tsRest =>
+    (buf == tbuf) &&
+    targetExprEq (kStoreSmemIdxTarget isGpu ss buf sl idx swzOpt) tidx &&
+    targetExprEq (kExprToTargetExpr isGpu ss val) tval &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .storeGmem tn off val dt isAt _ _ :: ksRest, .storeGmem ttn tisAt toff tval :: tsRest =>
+    (tn == ttn) && (isAt == tisAt) &&
+    targetExprEq (kExprToTargetExpr isGpu ss off) toff &&
+    targetExprEq (expectedStoreValTarget isGpu ss isAlg usesCheckedIdiv dt val) tval &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .vecLoadPack tn base vidx _ dsts :: ksRest, .vecLoad ttn tbase tvidx tdsts :: tsRest =>
+    (tn == ttn) && (dsts == tdsts) &&
+    targetExprEq (kExprToTargetExpr isGpu ss base) tbase &&
+    targetExprEq (kExprToTargetExpr isGpu ss vidx) tvidx &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .vecStorePack tn base vidx _ vals _ :: ksRest, .vecStore ttn tbase tvidx tvals :: tsRest =>
+    (tn == ttn) &&
+    targetExprEq (kExprToTargetExpr isGpu ss base) tbase &&
+    targetExprEq (kExprToTargetExpr isGpu ss vidx) tvidx &&
+    targetExprListEq (vals.map (kExprToTargetExpr isGpu ss)) tvals &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .monoidInit km vars :: ksRest, ts =>
+    let expected := collectMonoidInitAssigns isGpu ss km.components vars
+    if expected.isEmpty then false else
+    match matchTargetAssignPrefix expected ts with
+    | some tsRest => checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    | none => false
+  | .monoidCombine km dsts srcs fm :: ksRest, ts =>
+    let expected := collectMonoidCombineAccums isGpu ss fm km.components dsts srcs
+    if expected.isEmpty then false else
+    match matchTargetAccumPrefix expected ts with
+    | some tsRest => checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    | none => false
+  | .avx2DotAccum acc ltn loff rtn roff klen _ _ _ :: ksRest, .accum .dotAccum td ts :: tsRest =>
+    let expSrc := TargetExpr.binop ","
+      (.index ltn (kExprToTargetExpr isGpu ss loff))
+      (.binop "," (.index rtn (kExprToTargetExpr isGpu ss roff)) (kExprToTargetExpr isGpu ss klen))
+    targetExprEq (kExprToTargetExpr isGpu ss acc) td &&
+    targetExprEq expSrc ts &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .warpReduce _ vars _ _ ws :: ksRest, .warpReduce thw tvars :: tsRest =>
+    (thw == ws / 2) &&
+    targetExprListEq (vars.map (kExprToTargetExpr isGpu ss)) tvars &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .blockReduce _ vars sm blk _ _ ws :: ksRest, .blockReduce tblk tws tsm tvars :: tsRest =>
+    (tblk == blk) && (tws == ws) && (tsm == sm) &&
+    targetExprListEq (vars.map (kExprToTargetExpr isGpu ss)) tvars &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | .tcMmaTile accs sa sb _ bk _ _ _ :: ksRest, .tcMmaLoop tbk tsa tsb taccs :: tsRest =>
+    (tbk == bk) && (tsa == sa) && (tsb == sb) && (taccs == accs) &&
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+  | _, _ => false
+
+def checkTargetBodyDepth (isGpu : Bool) (ss : List (String × Nat))
+    (isAlg usesCheckedIdiv : Bool) : Nat → List KStmt → List TargetStmt → Bool
+  | 0, _, _ => false
+  | d + 1, ks, ts =>
+    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv
+      (checkTargetBodyDepth isGpu ss isAlg usesCheckedIdiv d) ks ts
+
+def checkTargetBodyMatch (kir : KProgram) (tgt : TargetModule) : Bool :=
+  let isGpu := match kir.launch.target with | .cpu => false | _ => true
+  let ss := collectSmemStrides kir.body
+  let isAlg := kirIsAlg kir
+  let usesCheckedIdiv := kStmtsUsesCheckedIdiv kir.body
+  checkTargetBodyDepth isGpu ss isAlg usesCheckedIdiv 32 kir.body tgt.body
 
 /-- Every emitted target store MUST match an executable KIR store's tensor, atomicity,
     ordered LHS offset AST, AND ordered RHS value AST (including casts) — both directions! -/
@@ -582,7 +983,8 @@ def expectedTargetParamNames (kir : KProgram) : List String :=
   (kir.inputs ++ kir.states ++ kir.outputs).map (·.name)
 
 /-- Master decidable translation validator for emitted CPU C++ / CUDA `.cu` / ROCm `.hip`
-    target source modules! -/
+    target source modules (enforcing FULL lockstep control-flow, loop bounds/strides,
+    branches, declarations, reductions, stores, ABI, and hardware/FP contracts)! -/
 def validateTargetModule (kir : KProgram) (tgt : TargetModule)
     (fp : FPContract) (hw : HWContract) : Bool :=
   let archOk := decide (tgt.arch = kir.launch.target) && decide (tgt.arch = hw.arch)
@@ -606,7 +1008,9 @@ def validateTargetModule (kir : KProgram) (tgt : TargetModule)
   let storesOk := checkTargetStoresMatch kir tgt
   let accumsOk := checkTargetAccumsMatch kir tgt
   let declsOk  := checkTargetDeclsMatch kir tgt
-  archOk && launchOk && ptxOk && waveMaskOk && barrierOk && fpOk && abiOk && storesOk && accumsOk && declsOk
+  let bodyOk   := checkTargetBodyMatch kir tgt
+  archOk && launchOk && ptxOk && waveMaskOk && barrierOk && fpOk && abiOk &&
+    storesOk && accumsOk && declsOk && bodyOk
 
 /-- **Target Module Emission Soundness Theorem**:
     Whenever `validateTargetModule kir tgt fp hw = true`:
@@ -620,7 +1024,11 @@ def validateTargetModule (kir : KProgram) (tgt : TargetModule)
        to an executable KIR store on BOTH its LHS offset AND ordered RHS value (including casts!),
     8. Every emitted reduction / monoid-combine / dot-accum / accumulator update matches `kir`
        with identical accumulation operator and evaluated destination/source expressions,
-    9. Every emitted float scalar declaration (`hit`, `lse_val`, etc.) evaluates identically to `kir`! -/
+    9. Every emitted float scalar declaration evaluates identically to `kir`,
+    10. The ENTIRE emitted control-flow & statement body `tgt.body` matches `kir.body` in
+        lockstep (`checkTargetBodyMatch kir tgt = true`), verifying every loop's induction
+        variable, start, `<` comparison, end, **stride**, branch condition, early return,
+        monoid init/combine, reduction, and store with zero unrecognised statements! -/
 theorem validateTargetModule_sound (kir : KProgram) (tgt : TargetModule)
     (fp : FPContract) (hw : HWContract)
     (h : validateTargetModule kir tgt fp hw = true) :
@@ -649,12 +1057,13 @@ theorem validateTargetModule_sound (kir : KProgram) (tgt : TargetModule)
     (∀ td ∈ tgt.decls, ∃ kd ∈ collectKIRFloatDecls kir,
       td.1 = kd.1 ∧
       (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
-        evalTargetExpr M env kd.2 = evalTargetExpr M env td.2)) := by
+        evalTargetExpr M env kd.2 = evalTargetExpr M env td.2)) ∧
+    checkTargetBodyMatch kir tgt = true := by
   unfold validateTargetModule checkTargetStoresMatch checkTargetAccumsMatch checkTargetDeclsMatch at h
   simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
-  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hArch1, hArch2⟩, ⟨⟨⟨hWave, hThr⟩, hSmem⟩, hLaunch⟩⟩, hPtx⟩, hMasks⟩, hBar⟩,
-    ⟨⟨hFast, hAt⟩, hExactFp⟩⟩, ⟨hParams, hDims⟩⟩, ⟨⟨hAllW, hEveryT⟩, _⟩⟩, ⟨hEveryAcc, _⟩⟩, ⟨hEveryDecl, _⟩⟩
-  refine ⟨hArch1, hArch2, hLaunch, ?_, ?_, hBar, ?_, ?_, ?_, hParams, hDims, ?_, ?_, ?_, ?_⟩
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hArch1, hArch2⟩, ⟨⟨⟨hWave, hThr⟩, hSmem⟩, hLaunch⟩⟩, hPtx⟩, hMasks⟩, hBar⟩,
+    ⟨⟨hFast, hAt⟩, hExactFp⟩⟩, ⟨hParams, hDims⟩⟩, ⟨⟨hAllW, hEveryT⟩, _⟩⟩, ⟨hEveryAcc, _⟩⟩, ⟨hEveryDecl, _⟩⟩, hBody⟩
+  refine ⟨hArch1, hArch2, hLaunch, ?_, ?_, hBar, ?_, ?_, ?_, hParams, hDims, ?_, ?_, ?_, ?_, hBody⟩
   · intro hForbid
     rcases hPtx with hF | hNoPtx
     · rw [hForbid] at hF; cases hF
@@ -709,5 +1118,771 @@ theorem validateTargetModule_sound (kir : KProgram) (tgt : TargetModule)
     refine ⟨kd, hkdMem, hkdCond.1, ?_⟩
     intro V M env
     exact targetExprEq_sound M env kd.2 td.2 hkdCond.2
+
+/-! ### 4. Authoritative Target Control-Flow Operational Semantics & Big-Step Simulation -/
+
+-- Operational evaluator for structured `TargetExpr` directly on `MLKIRState V`
+-- (matching C++17 evaluation semantics: lazy `&&`/`||`/ternary, branch-local lambdas,
+-- exact integer arithmetic & comparisons, safe indexing, and global tensor loads).
+mutual
+def evalTargetKExpr {V : Type} (M : ArithModel V) (st : MLKIRState V) (e : TargetExpr) :
+    ExecResult (KVal V) :=
+  match e with
+  | .litF r => .ok (.vF (M.ofRat r))
+  | .litI n => .ok (.vI n)
+  | .litB b => .ok (.vB b)
+  | .var nm =>
+    match lookupAssoc st.env nm with
+    | some v => .ok v
+    | none   =>
+      match st.inputs.readAt nm 0 with
+      | some v => .ok (.vF v)
+      | none   => .ok (.vI (Int.ofNat (st.dims.lookup nm)))
+  | .index tn idxE =>
+    match evalTargetKExpr M st idxE with
+    | .fault k => .fault k
+    | .ok (.vI oi) =>
+      if oi < 0 then .fault .boundsFault
+      else
+        match st.inputs.readAt tn oi.toNat with
+        | some v => .ok (.vF v)
+        | none   => .fault .boundsFault
+    | _ => .fault .domainFault
+  | .cast ty a =>
+    match evalTargetKExpr M st a with
+    | .fault k => .fault k
+    | .ok (.vF v) =>
+      if ty == "i32" then .ok (.vI (M.toInt v))
+      else if ty == "f32" then .ok (.vF v)
+      else .fault .domainFault
+    | .ok (.vI i) =>
+      if ty == "f32" then .ok (.vF (M.ofInt i))
+      else if ty == "i32" then .ok (.vI i)
+      else .fault .domainFault
+    | _ => .fault .domainFault
+  | .unop op a =>
+    match evalTargetKExpr M st a with
+    | .fault k => .fault k
+    | .ok av =>
+      if op == "!" then
+        match av with | .vB bv => .ok (.vB (!bv)) | _ => .fault .domainFault
+      else
+        match parseKUnOp op, av with
+        | some uop, .vF fv =>
+          match M.unop uop fv with | some r => .ok (.vF r) | none => .fault .domainFault
+        | some .neg, .vI iv => .ok (.vI (-iv))
+        | _, _ => .fault .domainFault
+  | .binop op l r =>
+    match evalTargetKExpr M st l with
+    | .fault k => .fault k
+    | .ok lv =>
+      if op == "&&" then
+        match lv with
+        | .vB false => .ok (.vB false)
+        | .vB true =>
+          match evalTargetKExpr M st r with
+          | .fault k => .fault k
+          | .ok (.vB rb) => .ok (.vB rb)
+          | _ => .fault .domainFault
+        | _ => .fault .domainFault
+      else if op == "||" then
+        match lv with
+        | .vB true => .ok (.vB true)
+        | .vB false =>
+          match evalTargetKExpr M st r with
+          | .fault k => .fault k
+          | .ok (.vB rb) => .ok (.vB rb)
+          | _ => .fault .domainFault
+        | _ => .fault .domainFault
+      else if op == "clamp_idx" || op == "wrap_idx" then
+        match lv with
+        | .vI iv =>
+          match evalTargetKExpr M st r with
+          | .fault k => .fault k
+          | .ok (.vI bv) =>
+            let sop := if op == "clamp_idx" then SafeIdxOp.clampIdx else SafeIdxOp.wrapIdx
+            .ok (.vI (Int.ofNat (evalSafeIdx sop iv bv.toNat)))
+          | _ => .fault .domainFault
+        | _ => .fault .domainFault
+      else
+        match evalTargetKExpr M st r with
+        | .fault k => .fault k
+        | .ok rv =>
+          match parseKCmpOp op with
+          | some cop =>
+            match lv, rv with
+            | .vF a, .vF b => .ok (.vB (M.cmp cop a b))
+            | .vI a, .vI b => .ok (.vB (evalIntCmp cop a b))
+            | _, _ => .fault .domainFault
+          | none =>
+            match parseKBinOp op with
+            | some bop =>
+              match lv, rv with
+              | .vF a, .vF b =>
+                match M.binop bop a b with
+                | some res => .ok (.vF res)
+                | none => .fault .domainFault
+              | .vI a, .vI b =>
+                match bop with
+                | .add => .ok (.vI (a + b))
+                | .sub => .ok (.vI (a - b))
+                | .mul => .ok (.vI (a * b))
+                | .div => if b == 0 then .fault .domainFault else .ok (.vI (a / b))
+                | .floorDiv => if b == 0 then .fault .domainFault else .ok (.vI (Int.fdiv a b))
+                | .mod => if b == 0 then .fault .domainFault else .ok (.vI (Int.fmod a b))
+                | _ => .fault .domainFault
+              | _, _ => .fault .domainFault
+            | none => .fault .domainFault
+  | .select c t f =>
+    match evalTargetKExpr M st c with
+    | .fault k => .fault k
+    | .ok (.vB b) => if b then evalTargetKExpr M st t else evalTargetKExpr M st f
+    | _ => .fault .domainFault
+  | .letExpr _ binds res =>
+    match evalTargetKLetBinds M st binds with
+    | .fault k => .fault k
+    | .ok stLoc => evalTargetKExpr M stLoc res
+  | _ => .fault .domainFault
+termination_by sizeOf e
+
+def evalTargetKLetBinds {V : Type} (M : ArithModel V) (st : MLKIRState V)
+    (binds : List (String × String × TargetExpr)) : ExecResult (MLKIRState V) :=
+  match binds with
+  | [] => .ok st
+  | (_, nm, rhs) :: rest =>
+    match evalTargetKExpr M st rhs with
+    | .fault k => .fault k
+    | .ok v    => evalTargetKLetBinds M (st.setVar nm v) rest
+termination_by sizeOf binds
+end
+
+-- Authoritative operational semantics for structured `TargetStmt` control flow
+-- (executing REAL loop bounds, `<` check, and **step**, branches, early returns,
+-- scalar declarations, assignments, and global output stores!).
+mutual
+def evalTargetStmt {V : Type} (M : ArithModel V) (st : MLKIRState V) (s : TargetStmt) :
+    ExecResult (MLKIRState V) :=
+  if st.returned then .ok st else
+  match s with
+  | .declScalar _ nm (some init) =>
+    match evalTargetKExpr M st init with
+    | .fault k => .fault k
+    | .ok v    => .ok (st.setVar nm v)
+  | .declScalar tty nm none =>
+    let dft : KVal V :=
+      if tty == "int" || tty == "u64" || tty == "uint64_t" then .vI 0
+      else if tty == "bool" then .vB false
+      else .vF M.zero
+    .ok (st.setVar nm dft)
+  | .assign (.var nm) rhs =>
+    match evalTargetKExpr M st rhs with
+    | .fault k => .fault k
+    | .ok v    => .ok (st.updateVar nm v)
+  | .accum .addAssign (.var nm) rhs =>
+    match evalTargetKExpr M st rhs with
+    | .fault k => .fault k
+    | .ok v    => .ok (st.updateVar nm v)
+  | .earlyReturn c =>
+    match evalTargetKExpr M st c with
+    | .fault k => .fault k
+    | .ok (.vB true)  => .ok { st with returned := true }
+    | .ok (.vB false) => .ok st
+    | _ => .fault .domainFault
+  | .ifStmt c tb eb =>
+    match evalTargetKExpr M st c with
+    | .fault k => .fault k
+    | .ok (.vB b) =>
+      if b then
+        match evalTargetStmts M st tb with
+        | .fault k => .fault k
+        | .ok st2  => .ok { st2 with env := st.env }
+      else
+        match evalTargetStmts M st eb with
+        | .fault k => .fault k
+        | .ok st2  => .ok { st2 with env := st.env }
+    | _ => .fault .domainFault
+  | .forLoop var startE endE stepE cmpOp body =>
+    if cmpOp != "<" then .fault .domainFault else
+    match evalTargetKExpr M st startE with
+    | .fault k => .fault k
+    | .ok (.vI sv) =>
+      match evalTargetKExpr M st endE with
+      | .fault k => .fault k
+      | .ok (.vI ev) =>
+        match evalTargetKExpr M st stepE with
+        | .fault k => .fault k
+        | .ok (.vI stpv) =>
+          match loopTripCount sv ev stpv with
+          | none => .fault .domainFault
+          | some trips => evalTargetLoopIter M st var body sv stpv trips
+        | .ok _ => .fault .domainFault
+      | .ok _ => .fault .domainFault
+    | .ok _ => .fault .domainFault
+  | .storeGmem tn isAt offE valE =>
+    match evalTargetKExpr M st offE with
+    | .fault k => .fault k
+    | .ok (.vI oi) =>
+      if oi < 0 then .fault .boundsFault
+      else
+        match evalTargetKExpr M st valE with
+        | .fault k => .fault k
+        | .ok (.vF v) =>
+          let newValOpt :=
+            if isAt then
+              match st.outputs.readAt tn oi.toNat with
+              | some oldV => M.binop .add oldV v
+              | none      => none
+            else some v
+          match newValOpt with
+          | none => .fault .domainFault
+          | some nv =>
+            match st.outputs.writeAt tn oi.toNat nv with
+            | none      => .fault .boundsFault
+            | some out' => .ok { st with outputs := out' }
+        | .ok _ => .fault .domainFault
+    | .ok _ => .fault .domainFault
+  | _ => .fault .domainFault
+termination_by (sizeOf s, 0)
+
+def evalTargetLoopIter {V : Type} (M : ArithModel V) (st : MLKIRState V)
+    (var : String) (body : List TargetStmt) (cur step : Int) (rem : Nat) :
+    ExecResult (MLKIRState V) :=
+  match rem with
+  | 0 => .ok st
+  | r + 1 =>
+    if st.returned then .ok st else
+    match evalTargetStmts M (st.setVar var (.vI cur)) body with
+    | .fault k => .fault k
+    | .ok stAfter =>
+      evalTargetLoopIter M { stAfter with env := st.env } var body (cur + step) step r
+termination_by (sizeOf body, rem + 1)
+
+def evalTargetStmts {V : Type} (M : ArithModel V) (st : MLKIRState V) (ss : List TargetStmt) :
+    ExecResult (MLKIRState V) :=
+  match ss with
+  | [] => .ok st
+  | s :: rest =>
+    match evalTargetStmt M st s with
+    | .fault k => .fault k
+    | .ok st'  => evalTargetStmts M st' rest
+termination_by (sizeOf ss, 0)
+end
+
+/-- Execute an emitted target module body from initial state `kst`, returning final output memory. -/
+def evalTargetProg {V : Type} (M : ArithModel V) (tgt : TargetModule) (kst : MLKIRState V) :
+    ExecResult (TensorMem V) :=
+  match evalTargetStmts M kst tgt.body with
+  | .fault k => .fault k
+  | .ok kst' => .ok kst'.outputs
+
+-- Direct operational target-execution subset check (exact 1-to-1 operational equivalence
+-- between `evalMLKExpr`/`evalMLKStmts` and `evalTargetKExpr`/`evalTargetStmts` on CPU/direct kernels
+-- without fast-math/bf16/f16/checked-idiv wrappers).
+mutual
+def isDirectExecKExpr : KExpr → Bool
+  | .litF _ | .litI _ | .litB _ => true
+  | .var nm => stripU64Prefix nm == nm
+  | .unop op a _ =>
+    (op != "f16") && (op != "bf16") && (op != "stop_grad") && (op != "bit_not") &&
+    (op != "isfinite") && (op != "isnan") && (op != "isinf") && (op != "rsqrt") &&
+    isDirectExecKExpr a
+  | .binop op l r _ =>
+    (op != "max") && (op != "min") && (op != "straight_through") && (op != "pow") &&
+    (op != "floordiv") && (op != "mod") && (op != "bit_and") && (op != "bit_or") &&
+    (op != "bit_xor") && (op != "shl") && (op != "shr") &&
+    (op != "clamp_idx") && (op != "wrap_idx") &&
+    isDirectExecKExpr l && isDirectExecKExpr r
+  | .select c t f => isDirectExecKExpr c && isDirectExecKExpr t && isDirectExecKExpr f
+  | .letExpr _ binds res => isDirectExecKBinds binds && isDirectExecKExpr res
+  | .loadGmem _ off dt _ _ => (dt == .f32) && isDirectExecKExpr off
+  | _ => false
+
+def isDirectExecKBinds : List (String × DType × KExpr) → Bool
+  | [] => true
+  | (_, _, rhs) :: rest => isDirectExecKExpr rhs && isDirectExecKBinds rest
+end
+
+mutual
+def isDirectExecKStmt : KStmt → Bool
+  | .declScalar _ _ none => true
+  | .declScalar _ _ (some e) => isDirectExecKExpr e
+  | .assign (.var nm) rhs => (stripU64Prefix nm == nm) && isDirectExecKExpr rhs
+  | .earlyReturn c _ => isDirectExecKExpr c
+  | .ifStmt c _ tb eb => isDirectExecKExpr c && isDirectExecKStmts tb && isDirectExecKStmts eb
+  | .loop _ s e st body _ _ _ _ _ =>
+    isDirectExecKExpr s && isDirectExecKExpr e && isDirectExecKExpr st && isDirectExecKStmts body
+  | .storeGmem _ off val dt _ _ _ => (dt == .f32) && isDirectExecKExpr off && isDirectExecKExpr val
+  | _ => false
+
+def isDirectExecKStmts : List KStmt → Bool
+  | [] => true
+  | s :: rest => isDirectExecKStmt s && isDirectExecKStmts rest
+end
+
+private theorem evalTargetKExpr_eq_evalMLKExpr {V : Type} (M : ArithModel V) (ss : List (String × Nat)) :
+    ∀ (n : Nat),
+      (∀ (ke : KExpr) (st : MLKIRState V), sizeOf ke ≤ n → isDirectExecKExpr ke = true →
+        evalTargetKExpr M st (kExprToTargetExpr false ss ke) = evalMLKExpr M st ke) ∧
+      (∀ (bs : List (String × DType × KExpr)) (st : MLKIRState V), sizeOf bs ≤ n →
+        isDirectExecKBinds bs = true →
+        evalTargetKLetBinds M st (kLetBindsToTarget false ss bs) = evalMLKLetBinds M st bs) := by
+  intro n
+  induction n with
+  | zero =>
+    refine ⟨fun ke _ hsz _ => by cases ke <;> simp at hsz,
+            fun bs _ hsz _ => by cases bs <;> simp at hsz⟩
+  | succ k ih =>
+    rcases ih with ⟨ihE, ihB⟩
+    have hE : ∀ (ke : KExpr) (st : MLKIRState V), sizeOf ke ≤ k + 1 → isDirectExecKExpr ke = true →
+        evalTargetKExpr M st (kExprToTargetExpr false ss ke) = evalMLKExpr M st ke := by
+      intro ke st hsz hDir
+      cases ke with
+      | litF r => simp [kExprToTargetExpr, evalTargetKExpr, evalMLKExpr]
+      | litI i => simp [kExprToTargetExpr, evalTargetKExpr, evalMLKExpr]
+      | litB b => simp [kExprToTargetExpr, evalTargetKExpr, evalMLKExpr]
+      | var nm =>
+        simp only [isDirectExecKExpr, beq_iff_eq] at hDir
+        simp only [kExprToTargetExpr, hDir]; unfold evalTargetKExpr evalMLKExpr; rfl
+      | unop op a ptag =>
+        simp only [isDirectExecKExpr, Bool.and_eq_true, bne_iff_ne] at hDir
+        rcases hDir with ⟨⟨⟨⟨⟨⟨⟨⟨hf16, hbf16⟩, hsg⟩, hbn⟩, hfin⟩, hnan⟩, hinf⟩, hrsq⟩, ha⟩
+        have hEqA := ihE a st (by simp at hsz; omega) ha
+        have hf16b : (op == "f16") = false := beq_false_of_ne hf16
+        have hbf16b : (op == "bf16") = false := beq_false_of_ne hbf16
+        have hsgb : (op == "stop_grad") = false := beq_false_of_ne hsg
+        have hbnb : (op == "bit_not") = false := beq_false_of_ne hbn
+        have hfinb : (op == "isfinite") = false := beq_false_of_ne hfin
+        have hnanb : (op == "isnan") = false := beq_false_of_ne hnan
+        have hinfb : (op == "isinf") = false := beq_false_of_ne hinf
+        have hrsqb : (op == "rsqrt") = false := beq_false_of_ne hrsq
+        by_cases hi : op = "i32"
+        · subst hi
+          have hkt : kExprToTargetExpr false ss (.unop "i32" a ptag) =
+              .cast "i32" (kExprToTargetExpr false ss a) := by
+            simp [kExprToTargetExpr]
+          rw [hkt]; unfold evalTargetKExpr evalMLKExpr; rw [hEqA]
+          cases evalMLKExpr M st a with
+          | fault _ => rfl
+          | ok kv => cases kv <;> simp
+        · have hib : (op == "i32") = false := beq_false_of_ne hi
+          by_cases hf : op = "f32"
+          · subst hf
+            have hkt : kExprToTargetExpr false ss (.unop "f32" a ptag) =
+                .cast "f32" (kExprToTargetExpr false ss a) := by
+              simp [kExprToTargetExpr]
+            rw [hkt]; unfold evalTargetKExpr evalMLKExpr; rw [hEqA]
+            cases evalMLKExpr M st a with
+            | fault _ => rfl
+            | ok kv => cases kv <;> simp
+          · have hfb : (op == "f32") = false := beq_false_of_ne hf
+            simp only [kExprToTargetExpr, hib, hfb, hf16b, hbf16b, hsgb, hbnb, hfinb, hnanb, hinfb, hrsqb,
+              Bool.false_eq_true, Bool.or_self, ↓reduceIte]
+            unfold evalTargetKExpr evalMLKExpr; rw [hEqA]
+            cases evalMLKExpr M st a with
+            | fault _ => rfl
+            | ok kv =>
+              simp only [hfb, hib, hf16b, hbf16b, hsgb, Bool.false_eq_true, Bool.or_self, ↓reduceIte]
+              rfl
+      | binop op l r pt =>
+        simp only [isDirectExecKExpr, Bool.and_eq_true, bne_iff_ne] at hDir
+        rcases hDir with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hmax, hmin⟩, hst⟩, hpow⟩, hfd⟩, hmod⟩, hba⟩, hbo⟩, hbx⟩, hshl⟩, hshr⟩, hcl⟩, hwr⟩, hl⟩, hr⟩
+        have hEqL := ihE l st (by simp at hsz; omega) hl
+        have hEqR := ihE r st (by simp at hsz; omega) hr
+        have hmaxb : (op == "max") = false := beq_false_of_ne hmax
+        have hminb : (op == "min") = false := beq_false_of_ne hmin
+        have hstb  : (op == "straight_through") = false := beq_false_of_ne hst
+        have hpowb : (op == "pow") = false := beq_false_of_ne hpow
+        have hfdb  : (op == "floordiv") = false := beq_false_of_ne hfd
+        have hmodb : (op == "mod") = false := beq_false_of_ne hmod
+        have hbab  : (op == "bit_and") = false := beq_false_of_ne hba
+        have hbob  : (op == "bit_or") = false := beq_false_of_ne hbo
+        have hbxb  : (op == "bit_xor") = false := beq_false_of_ne hbx
+        have hshlb : (op == "shl") = false := beq_false_of_ne hshl
+        have hshrb : (op == "shr") = false := beq_false_of_ne hshr
+        have hclb  : (op == "clamp_idx") = false := beq_false_of_ne hcl
+        have hwrb  : (op == "wrap_idx") = false := beq_false_of_ne hwr
+        simp only [kExprToTargetExpr, hmaxb, hminb, hstb, hpowb, hfdb, hmodb, hbab, hbob, hbxb, hshlb, hshrb,
+          Bool.not_false, Bool.true_and, Bool.false_eq_true, Bool.or_self, ↓reduceIte]
+        unfold evalTargetKExpr evalMLKExpr
+        rw [hEqL]
+        cases evalMLKExpr M st l with
+        | fault _ => rfl
+        | ok lv =>
+          simp only [hclb, hwrb, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hEqR]
+          by_cases hAnd : op == "&&"
+          · simp only [hAnd, ↓reduceIte]
+            cases lv with
+            | vB b =>
+              cases b with
+              | false => rfl
+              | true =>
+                cases evalMLKExpr M st r with
+                | fault _ => rfl
+                | ok rv => cases rv <;> rfl
+            | vF _ | vI _ => rfl
+          · by_cases hOr : op == "||"
+            · simp only [hAnd, hOr, ↓reduceIte]
+              cases lv with
+              | vB b =>
+                cases b with
+                | true => rfl
+                | false =>
+                  cases evalMLKExpr M st r with
+                  | fault _ => rfl
+                  | ok rv => cases rv <;> rfl
+              | vF _ | vI _ => rfl
+            · simp only [hAnd, hOr]
+              rfl
+      | select c t f =>
+        simp only [isDirectExecKExpr, Bool.and_eq_true] at hDir
+        rcases hDir with ⟨⟨hc, ht⟩, hf⟩
+        unfold kExprToTargetExpr evalTargetKExpr evalMLKExpr
+        rw [ihE c st (by simp at hsz; omega) hc]
+        cases evalMLKExpr M st c with
+        | fault _ => rfl
+        | ok vc =>
+          cases vc with
+          | vB b =>
+            cases b <;> simp [ihE t st (by simp at hsz; omega) ht, ihE f st (by simp at hsz; omega) hf]
+          | vF _ | vI _ => rfl
+      | letExpr dt binds res =>
+        simp only [isDirectExecKExpr, Bool.and_eq_true] at hDir
+        rcases hDir with ⟨hb, hr⟩
+        unfold kExprToTargetExpr evalTargetKExpr evalMLKExpr
+        rw [ihB binds st (by simp at hsz; omega) hb]
+        cases evalMLKLetBinds M st binds with
+        | fault _ => rfl
+        | ok stLoc => exact ihE res stLoc (by simp at hsz; omega) hr
+      | loadGmem tn off dt _ _ =>
+        simp only [isDirectExecKExpr, Bool.and_eq_true, beq_iff_eq] at hDir
+        rcases hDir with ⟨hdt, hoff⟩; subst hdt
+        unfold kExprToTargetExpr evalTargetKExpr evalMLKExpr
+        rw [ihE off st (by simp at hsz; omega) hoff]
+        cases evalMLKExpr M st off with
+        | fault _ => rfl
+        | ok v => cases v <;> rfl
+      | safeIdx _ _ _ | arrayRef _ _ | fma _ _ _ _ | loadSmem _ _ _ _ _ | rand _ _ _ _ _
+      | popOp _ _ _ _ | oracleCall _ _ _ _ _ => simp [isDirectExecKExpr] at hDir
+    refine ⟨hE, ?_⟩
+    intro bs st hsz hDir
+    cases bs with
+    | nil => unfold kLetBindsToTarget evalTargetKLetBinds evalMLKLetBinds; rfl
+    | cons b0 rest =>
+      rcases b0 with ⟨nm, dt, rhs⟩
+      simp only [isDirectExecKBinds, Bool.and_eq_true] at hDir
+      unfold kLetBindsToTarget evalTargetKLetBinds evalMLKLetBinds
+      rw [hE rhs st (by simp at hsz; omega) hDir.1]
+      cases evalMLKExpr M st rhs with
+      | fault _ => rfl
+      | ok v => exact ihB rest (st.setVar nm v) (by simp at hsz; omega) hDir.2
+
+private theorem checkTargetBodyDepth_exec_sound {V : Type} (M : ArithModel V) (ss : List (String × Nat)) :
+    ∀ (d : Nat) (ks : List KStmt) (ts : List TargetStmt) (st : MLKIRState V),
+      isDirectExecKStmts ks = true →
+      checkTargetBodyDepth false ss false false d ks ts = true →
+      evalTargetStmts M st ts = evalMLKStmts M st ks := by
+  intro d
+  induction d with
+  | zero => intro _ _ _ _ h; simp [checkTargetBodyDepth] at h
+  | succ d ihd =>
+    intro ks
+    induction ks with
+    | nil =>
+      intro ts st _ hChk
+      cases ts with
+      | nil => unfold evalTargetStmts evalMLKStmts; rfl
+      | cons _ _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+    | cons k kRest ihk =>
+      intro ts st hDir hChk
+      simp only [isDirectExecKStmts, Bool.and_eq_true] at hDir
+      rcases hDir with ⟨hkDir, hRestDir⟩
+      have hExprEq := fun e s hE => (evalTargetKExpr_eq_evalMLKExpr M ss (sizeOf e)).1 e s (Nat.le_refl _) hE
+      cases k with
+      | declScalar nm dt initOpt =>
+        cases ts with
+        | nil => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+        | cons t tRest =>
+          cases t with
+          | declScalar tty tnm tinitOpt =>
+            simp only [checkTargetBodyDepth, checkTargetBodyList, Bool.and_eq_true, beq_iff_eq] at hChk
+            rcases hChk with ⟨⟨⟨htype, hnm⟩, hInit⟩, hRest⟩; subst hnm; rw [← htype]
+            unfold evalTargetStmts evalMLKStmts evalTargetStmt evalMLKStmt
+            cases hRet : st.returned
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+              cases initOpt with
+              | none =>
+                cases tinitOpt with
+                | none =>
+                  cases dt <;> (
+                    dsimp only [dtypeToCStr]
+                    exact ihk tRest _ hRestDir hRest)
+                | some _ => simp at hInit
+              | some ki =>
+                cases tinitOpt with
+                | none => simp at hInit
+                | some ti =>
+                  dsimp only
+                  have hEqI := targetExprEq_eq _ _ hInit
+                  rw [← hEqI, hExprEq ki st hkDir]
+                  cases evalMLKExpr M st ki with
+                  | fault _ => rfl
+                  | ok v => exact ihk tRest (st.setVar nm v) hRestDir hRest
+            · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
+          | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+      | assign lhs rhs =>
+        cases lhs with
+        | var nm =>
+          simp only [isDirectExecKStmt, Bool.and_eq_true, beq_iff_eq] at hkDir
+          cases ts with
+          | nil => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+          | cons t tRest =>
+            cases t with
+            | assign tl tr =>
+              simp only [checkTargetBodyDepth, checkTargetBodyList, Bool.and_eq_true] at hChk
+              rcases hChk with ⟨⟨hL, hR⟩, hRest⟩
+              have hEqL := targetExprEq_eq _ _ hL
+              have hEqR := targetExprEq_eq _ _ hR
+              unfold kExprToTargetExpr at hEqL; rw [hkDir.1] at hEqL
+              rw [← hEqL, ← hEqR]
+              unfold evalTargetStmts evalMLKStmts evalTargetStmt evalMLKStmt
+              cases hRet : st.returned
+              · simp only [Bool.false_eq_true, ↓reduceIte, hExprEq rhs st hkDir.2]
+                cases evalMLKExpr M st rhs with
+                | fault _ => rfl
+                | ok v => exact ihk tRest (st.updateVar nm v) hRestDir hRest
+              · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
+            | accum op td tr =>
+              cases op with
+              | addAssign =>
+                cases rhs with
+                | binop bop a b pt =>
+                  by_cases hPlus : bop = "+"
+                  · subst hPlus
+                    simp only [checkTargetBodyDepth, checkTargetBodyList, Bool.and_eq_true] at hChk
+                    rcases hChk with ⟨⟨hL, hR⟩, hRest⟩
+                    have hEqL := targetExprEq_eq _ _ hL
+                    have hEqR := targetExprEq_eq _ _ hR
+                    unfold kExprToTargetExpr at hEqL; rw [hkDir.1] at hEqL
+                    rw [← hEqL, ← hEqR]
+                    unfold evalTargetStmts evalMLKStmts evalTargetStmt evalMLKStmt
+                    cases hRet : st.returned
+                    · simp only [Bool.false_eq_true, ↓reduceIte, hExprEq (.binop "+" a b pt) st hkDir.2]
+                      cases evalMLKExpr M st (.binop "+" a b pt) with
+                      | fault _ => rfl
+                      | ok v => exact ihk tRest (st.updateVar nm v) hRestDir hRest
+                    · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
+                  · have hF : checkTargetBodyDepth false ss false false (d + 1)
+                        (.assign (.var nm) (.binop bop a b pt) :: kRest)
+                        (.accum .addAssign td tr :: tRest) = false := by
+                      unfold checkTargetBodyDepth checkTargetBodyList; simp [hPlus]
+                    rw [hF] at hChk; cases hChk
+                | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+              | fmaAssign =>
+                cases rhs with
+                | fma _ _ _ _ => simp [isDirectExecKExpr] at hkDir
+                | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+              | addEq | subEq | mulEq | divEq | maxUpdate | minUpdate | lseCombine | lseCombineFast
+              | welfordCombine | argminCombine | argmaxCombine | entropyCombine | dotAccum | unknown =>
+                simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+            | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+        | _ => simp [isDirectExecKStmt] at hkDir
+      | earlyReturn c _ =>
+        cases ts with
+        | nil => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+        | cons t tRest =>
+          cases t with
+          | earlyReturn tc =>
+            simp only [checkTargetBodyDepth, checkTargetBodyList, Bool.and_eq_true] at hChk
+            have hEqC := targetExprEq_eq _ _ hChk.1
+            rw [← hEqC]
+            unfold evalTargetStmts evalMLKStmts evalTargetStmt evalMLKStmt
+            cases hRet : st.returned
+            · simp only [Bool.false_eq_true, ↓reduceIte, hExprEq c st hkDir]
+              cases evalMLKExpr M st c with
+              | fault _ => rfl
+              | ok kv =>
+                cases kv with
+                | vB b =>
+                  cases b with
+                  | true  => exact ihk tRest { st with returned := true } hRestDir hChk.2
+                  | false => exact ihk tRest st hRestDir hChk.2
+                | vF _ | vI _ => rfl
+            · simp only [↓reduceIte]; exact ihk tRest st hRestDir hChk.2
+          | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+      | ifStmt c _ tb eb =>
+        simp only [isDirectExecKStmt, Bool.and_eq_true] at hkDir
+        rcases hkDir with ⟨⟨hcD, htbD⟩, hebD⟩
+        cases ts with
+        | nil => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+        | cons t tRest =>
+          cases t with
+          | ifStmt tc ttb teb =>
+            simp only [checkTargetBodyDepth, checkTargetBodyList, Bool.and_eq_true] at hChk
+            rcases hChk with ⟨⟨⟨hC, hTb⟩, hEb⟩, hRest⟩
+            have hEqC := targetExprEq_eq _ _ hC
+            rw [← hEqC]
+            unfold evalTargetStmts evalMLKStmts evalTargetStmt evalMLKStmt
+            cases hRet : st.returned
+            · simp only [Bool.false_eq_true, ↓reduceIte, hExprEq c st hcD]
+              cases evalMLKExpr M st c with
+              | fault _ => rfl
+              | ok kv =>
+                cases kv with
+                | vB b =>
+                  cases b with
+                  | true =>
+                    simp only [↓reduceIte, ihd tb ttb st htbD hTb]
+                    cases evalMLKStmts M st tb with
+                    | fault _ => rfl
+                    | ok st2 => exact ihk tRest { st2 with env := st.env } hRestDir hRest
+                  | false =>
+                    simp only [Bool.false_eq_true, ↓reduceIte, ihd eb teb st hebD hEb]
+                    cases evalMLKStmts M st eb with
+                    | fault _ => rfl
+                    | ok st2 => exact ihk tRest { st2 with env := st.env } hRestDir hRest
+                | vF _ | vI _ => rfl
+            · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
+          | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+      | loop var sE eE stepE body _ _ _ _ _ =>
+        simp only [isDirectExecKStmt, Bool.and_eq_true] at hkDir
+        rcases hkDir with ⟨⟨⟨hsD, heD⟩, hstD⟩, hbD⟩
+        cases ts with
+        | nil => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+        | cons t tRest =>
+          cases t with
+          | forLoop tvar tsE teE tstepE tcmp tbody =>
+            simp only [checkTargetBodyDepth, checkTargetBodyList, Bool.and_eq_true, beq_iff_eq] at hChk
+            rcases hChk with ⟨⟨⟨⟨⟨⟨hvar, hcmp⟩, hS⟩, hE⟩, hSt⟩, hB⟩, hRest⟩
+            subst hvar hcmp
+            have hEqS := targetExprEq_eq _ _ hS
+            have hEqE := targetExprEq_eq _ _ hE
+            have hEqSt := targetExprEq_eq _ _ hSt
+            rw [← hEqS, ← hEqE, ← hEqSt]
+            have hIterEq : ∀ (rem : Nat) (cur step : Int) (s0 : MLKIRState V),
+                evalTargetLoopIter M s0 var tbody cur step rem =
+                evalMLKLoopIter M s0 var body cur step rem := by
+              intro rem
+              induction rem with
+              | zero => intro _ _ _; unfold evalTargetLoopIter evalMLKLoopIter; rfl
+              | succ r ihr =>
+                intro cur step s0
+                unfold evalTargetLoopIter evalMLKLoopIter
+                cases s0.returned
+                · simp only [Bool.false_eq_true, ↓reduceIte, ihd body tbody (s0.setVar var (.vI cur)) hbD hB]
+                  cases evalMLKStmts M (s0.setVar var (.vI cur)) body with
+                  | fault _ => rfl
+                  | ok stAfter => exact ihr (cur + step) step { stAfter with env := s0.env }
+                · simp only [↓reduceIte]
+            unfold evalTargetStmts evalMLKStmts evalTargetStmt evalMLKStmt
+            cases hRet : st.returned
+            · simp only [Bool.false_eq_true, ↓reduceIte, bne_self_eq_false,
+                hExprEq sE st hsD, hExprEq eE st heD, hExprEq stepE st hstD]
+              cases evalMLKExpr M st sE with
+              | fault _ => rfl
+              | ok vs =>
+                cases vs with
+                | vI sv =>
+                  cases evalMLKExpr M st eE with
+                  | fault _ => rfl
+                  | ok ve =>
+                    cases ve with
+                    | vI ev =>
+                      cases evalMLKExpr M st stepE with
+                      | fault _ => rfl
+                      | ok vst =>
+                        cases vst with
+                        | vI stpv =>
+                          dsimp only
+                          cases hTrips : loopTripCount sv ev stpv with
+                          | none => rfl
+                          | some trips =>
+                            dsimp only
+                            rw [hIterEq]
+                            cases evalMLKLoopIter M st var body sv stpv trips with
+                            | fault _ => rfl
+                            | ok stAfter => exact ihk tRest stAfter hRestDir hRest
+                        | vF _ | vB _ => rfl
+                    | vF _ | vB _ => rfl
+                | vF _ | vB _ => rfl
+            · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
+          | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+      | storeGmem tn off val dt isAt _ _ =>
+        simp only [isDirectExecKStmt, Bool.and_eq_true, beq_iff_eq] at hkDir
+        rcases hkDir with ⟨⟨hdt, hoffD⟩, hvalD⟩; subst hdt
+        cases ts with
+        | nil => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+        | cons t tRest =>
+          cases t with
+          | storeGmem ttn tisAt toff tval =>
+            simp only [checkTargetBodyDepth, checkTargetBodyList, Bool.and_eq_true, beq_iff_eq] at hChk
+            rcases hChk with ⟨⟨⟨⟨htn, hat⟩, hoff⟩, hval⟩, hRest⟩
+            subst htn hat
+            have hEqO := targetExprEq_eq _ _ hoff
+            have hEqV := targetExprEq_eq _ _ hval
+            unfold expectedStoreValTarget at hEqV
+            simp only [Bool.false_eq_true, Bool.false_and, ↓reduceIte] at hEqV
+            rw [← hEqO, ← hEqV]
+            unfold evalTargetStmts evalMLKStmts evalTargetStmt evalMLKStmt
+            cases hRet : st.returned
+            · simp only [Bool.false_eq_true, ↓reduceIte, hExprEq off st hoffD, hExprEq val st hvalD]
+              cases evalMLKExpr M st off with
+              | fault _ => rfl
+              | ok vo =>
+                cases vo with
+                | vI oi =>
+                  by_cases hNeg : oi < 0
+                  · simp only [hNeg, ↓reduceIte]
+                  · simp only [hNeg, ↓reduceIte]
+                    cases evalMLKExpr M st val with
+                    | fault _ => rfl
+                    | ok vv =>
+                      cases vv with
+                      | vF fv =>
+                        dsimp only
+                        cases (if isAt then match st.outputs.readAt tn oi.toNat with
+                          | some oldV => M.binop .add oldV fv | none => none else some fv) with
+                        | none => rfl
+                        | some nv =>
+                          dsimp only
+                          cases st.outputs.writeAt tn oi.toNat nv with
+                          | none => rfl
+                          | some out' =>
+                            dsimp only
+                            exact ihk tRest { st with outputs := out', returned := false } hRestDir hRest
+                      | vI _ | vB _ => rfl
+                | vF _ | vB _ => rfl
+            · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
+          | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
+      | declArray _ _ _ _ | declSmem _ _ _ _ _ _ | ctaBarrier | storeSmem _ _ _ _ _ _ _
+      | vecLoadPack _ _ _ _ _ | vecStorePack _ _ _ _ _ _ | monoidInit _ _ | monoidCombine _ _ _ _
+      | avx2DotAccum _ _ _ _ _ _ _ _ _ | warpReduce _ _ _ _ _ | blockReduce _ _ _ _ _ _ _
+      | tcMmaTile _ _ _ _ _ _ _ => simp [isDirectExecKStmt] at hkDir
+
+def validateTargetDirectExec (kir : KProgram) (tgt : TargetModule) : Bool :=
+  (match kir.launch.target with | .cpu => true | _ => false) &&
+  !(kirIsAlg kir) &&
+  !(kStmtsUsesCheckedIdiv kir.body) &&
+  isDirectExecKStmts kir.body &&
+  checkTargetBodyMatch kir tgt
+
+/-- **Target Operational Simulation Theorem**:
+    Whenever `validateTargetDirectExec kir tgt = true`, executing the parsed emitted C++
+    control-flow & statement AST `tgt.body` via `evalTargetProg` produces the EXACT SAME
+    `ExecResult (TensorMem V)` as executing `kir` via `evalMLKIR` for EVERY `ArithModel V`
+    and EVERY initial state `kst`! -/
+theorem validateTargetDirectExec_sound (kir : KProgram) (tgt : TargetModule)
+    (h : validateTargetDirectExec kir tgt = true) :
+    ∀ (V : Type) (M : ArithModel V) (kst : MLKIRState V),
+      evalTargetProg M tgt kst = evalMLKIR M kir kst := by
+  unfold validateTargetDirectExec checkTargetBodyMatch at h
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+  rcases h with ⟨⟨⟨⟨hCpu, hNotAlg⟩, hNoIdiv⟩, hDir⟩, hBody⟩
+  have hIsGpu : (match kir.launch.target with | .cpu => false | _ => true) = false := by
+    cases hTgt : kir.launch.target <;> rw [hTgt] at hCpu <;> simp at hCpu ⊢
+  rw [hIsGpu, hNotAlg, hNoIdiv] at hBody
+  intro V M kst
+  unfold evalTargetProg evalMLKIR
+  rw [checkTargetBodyDepth_exec_sound M (collectSmemStrides kir.body) 32 kir.body tgt.body kst hDir hBody]
+  rfl
 
 end Bean.Verified

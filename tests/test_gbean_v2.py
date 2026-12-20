@@ -607,8 +607,8 @@ bean if_nest6(X: f32[N]) -> (Y: f32[N]) {
             assert "STRICT VERIFIED" in proc_s.stdout, proc_s.stdout
             mf = _json.loads((out_a / f"{alg_stem}_manifest.json").read_text())
             sv = mf["targets"]["cpu"]["strict_verify"]
-            assert sv["scope"] == "src_to_target" and sv["genome_decode_verified"] is False
-            assert sv["theorem"] == "BeanCert.strict_alg_src_correct"
+            assert sv["scope"] == "v2_genome_to_target" and sv["genome_decode_verified"] is True
+            assert sv["theorem"] == "BeanCert.strict_v2_alg_correct"
             assert set(sv["axioms"]) <= ALLOWED_LEAN_AXIOMS
             cpp_a = next(out_a.glob("*.cpp"))
             subprocess.run(["g++", "-std=c++17", "-march=native", "-fopenmp", "-fsyntax-only", str(cpp_a)],

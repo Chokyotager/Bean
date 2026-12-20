@@ -18,8 +18,11 @@
 
   Zero `sorry`, zero custom axioms.
 -/
+import Bean.Verified.AlgOptValidator
 import Bean.Verified.AlgValidator
+import Bean.Verified.GBeanV2
 import Bean.Verified.IntervalSkip
+import Bean.Verified.KernelExecSound
 import Bean.Verified.OptSound
 import Bean.Verified.TargetValidator
 
@@ -96,7 +99,8 @@ theorem end_to_end_alg_sound
       ts.tensorName = ks.tensorName ∧ ts.isAtomic = ks.isAtomic ∧
       (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
         evalTargetExpr M env ks.offsetExpr = evalTargetExpr M env ts.offsetExpr ∧
-        evalTargetExpr M env ks.valExpr = evalTargetExpr M env ts.valExpr)) := by
+        evalTargetExpr M env ks.valExpr = evalTargetExpr M env ts.valExpr)) ∧
+    checkTargetBodyMatch kir tgt = true := by
   unfold validateEndToEndAlg at h
   simp only [Bool.and_eq_true] at h
   rcases h with ⟨⟨⟨⟨hDec, hWords⟩, hVM⟩, hKIR⟩, hTgt⟩
@@ -107,7 +111,7 @@ theorem end_to_end_alg_sound
     hKIRSound.2.2.2.2.2.2.2.1, hKIRSound.2.2.2.2.2.2.2.2,
     hTgtSound.2.2.2.1, hTgtSound.2.2.2.2.1, hTgtSound.2.2.2.2.2.1,
     hTgtSound.2.2.2.2.2.2.2.2.2.1, hTgtSound.2.2.2.2.2.2.2.2.2.2.1,
-    hTgtSound.2.2.2.2.2.2.2.2.2.2.2.2.1⟩
+    hTgtSound.2.2.2.2.2.2.2.2.2.2.2.2.1, hTgtSound.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
   · intro bs hbs
     rw [hbs] at hDec
     exact hDec
@@ -154,7 +158,8 @@ theorem end_to_end_alg_src_sound
       ts.tensorName = ks.tensorName ∧ ts.isAtomic = ks.isAtomic ∧
       (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
         evalTargetExpr M env ks.offsetExpr = evalTargetExpr M env ts.offsetExpr ∧
-        evalTargetExpr M env ks.valExpr = evalTargetExpr M env ts.valExpr)) := by
+        evalTargetExpr M env ks.valExpr = evalTargetExpr M env ts.valExpr)) ∧
+    checkTargetBodyMatch kir tgt = true := by
   unfold validateEndToEndAlgSrc at h
   simp only [Bool.and_eq_true] at h
   rcases h with ⟨hKIR, hTgt⟩
@@ -164,7 +169,7 @@ theorem end_to_end_alg_src_sound
     hK.2.2.2.2.1, hK.2.2.2.2.2.1, hK.2.2.2.2.2.2.1, hK.2.2.2.2.2.2.2.1, hK.2.2.2.2.2.2.2.2,
     hT.2.2.2.1, hT.2.2.2.2.1, hT.2.2.2.2.2.1,
     hT.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.1,
-    hT.2.2.2.2.2.2.2.2.2.2.2.2.1⟩
+    hT.2.2.2.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
   intro V M st st' hOk
   exact evalAlgStmts_preserves_inputs M src.body st st' hOk
 
@@ -235,7 +240,8 @@ theorem end_to_end_ml_sound
     (∀ td ∈ tgt.decls, ∃ kd ∈ collectKIRFloatDecls kir,
       td.1 = kd.1 ∧
       (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
-        evalTargetExpr M env kd.2 = evalTargetExpr M env td.2)) := by
+        evalTargetExpr M env kd.2 = evalTargetExpr M env td.2)) ∧
+    checkTargetBodyMatch kir tgt = true := by
   unfold validateEndToEndML at h
   simp only [Bool.and_eq_true] at h
   rcases h with ⟨hML, hTgt⟩
@@ -247,7 +253,8 @@ theorem end_to_end_ml_sound
     hT.1, hT.2.1, hT.2.2.2.1, hT.2.2.2.2.1, hT.2.2.2.2.2.1,
     hT.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.1,
     hT.2.2.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.2.2.1,
-    hT.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+    hT.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+    hT.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
   intro hEx
   have hFpT := hT.2.2.2.2.2.2.2.2.1 hEx
   exact ⟨hM.2.2.2.2.2.2.2.2.2.2.2 hEx, hFpT.1, hFpT.2⟩
@@ -306,7 +313,8 @@ theorem end_to_end_ml_opt_sound
       ta.op = ka.op ∧
       (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
         evalTargetExpr M env ka.dstExpr = evalTargetExpr M env ta.dstExpr ∧
-        evalTargetExpr M env ka.srcExpr = evalTargetExpr M env ta.srcExpr)) := by
+        evalTargetExpr M env ka.srcExpr = evalTargetExpr M env ta.srcExpr)) ∧
+    checkTargetBodyMatch kir tgt = true := by
   unfold validateEndToEndMLWithOpt at h
   simp only [Bool.and_eq_true] at h
   rcases h with ⟨hOpt, hE2E⟩
@@ -315,7 +323,8 @@ theorem end_to_end_ml_opt_sound
   refine ⟨hO.1.trans hE.1, hO.2.1.trans hE.2.1, ?_, ?_, ?_,
     hE.2.2.2.2.2.2.1, hE.2.2.2.2.2.2.2.1, hE.2.2.2.2.2.2.2.2.1, hE.2.2.2.2.2.2.2.2.2.1,
     hE.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
-    hE.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1⟩
+    hE.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+    hE.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
   · intro ks hks
     rcases hE.2.2.2.1 ks hks with ⟨ps, hpsMem, h1, h2, hAddr1, hVal1⟩
     rcases hO.2.2.1 ps hpsMem with ⟨os, hosMem, h3, h4, hAddr2, hVal2⟩
@@ -398,5 +407,242 @@ theorem end_to_end_ml_skip_sound
   have hML := end_to_end_ml_sound src kir tgt fp hw h.2
   exact ⟨hSkip, hML.1, hML.2.1, hML.2.2.2.2.2.2.1, hML.2.2.2.2.2.2.2.1,
     hML.2.2.2.2.2.2.2.2.1, hML.2.2.2.2.2.2.2.2.2.1⟩
+
+/-! ### 6. Big-Step Operational Source-to-Target Simulation (`end_to_end_ml_exec_sound` / `end_to_end_alg_exec_sound`) -/
+
+def validateEndToEndMLDirectExec
+    (src : SrcMLProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract) : Bool :=
+  validateEndToEndML src kir tgt fp hw &&
+  validateMLDirectKIR src kir &&
+  validateTargetDirectExec kir tgt
+
+/-- **End-to-End Big-Step Operational Source-to-Target Simulation (ML)**:
+    Composes `validateMLDirectKIR_exec_sound` (`evalMLProg → evalMLKIR`) with
+    `validateTargetDirectExec_sound` (`evalTargetProg = evalMLKIR`) and `end_to_end_ml_sound`!
+    For EVERY `ArithModel V` and related initial states `st, kst`, executing the parsed
+    emitted C++ target AST `tgt.body` yields the EXACT SAME output tensor memory `outMem`
+    as executing the source ML AST `src`! -/
+theorem end_to_end_ml_exec_sound
+    (src : SrcMLProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract)
+    (h : validateEndToEndMLDirectExec src kir tgt fp hw = true) :
+    (∀ (V : Type) (M : ArithModel V) (st : MLExecState V) (kst : MLKIRState V) (outMem : TensorMem V),
+      MLKIRStateRel M kir st kst →
+      evalMLProg M src st = .ok outMem →
+      evalTargetProg M tgt kst = .ok outMem) ∧
+    src.inputs = kir.inputs ∧
+    src.outputs = kir.outputs ∧
+    Bean.checkDeadlockFree (deriveSyncFromKIR kir) = true ∧
+    fp.permitsAll (derivePrecisionFromKIR kir) = true ∧
+    checkSmemSwizzleKIR kir hw = true ∧
+    checkBoundsOwnershipKIR kir hw = true ∧
+    checkTargetBodyMatch kir tgt = true := by
+  unfold validateEndToEndMLDirectExec at h
+  simp only [Bool.and_eq_true] at h
+  rcases h with ⟨⟨hE2E, hDirKIR⟩, hDirTgt⟩
+  have hML := end_to_end_ml_sound src kir tgt fp hw hE2E
+  have hSimKIR := validateMLDirectKIR_exec_sound src kir hDirKIR
+  have hSimTgt := validateTargetDirectExec_sound kir tgt hDirTgt
+  refine ⟨?_, hML.1, hML.2.1, hML.2.2.2.2.2.2.1, hML.2.2.2.2.2.2.2.1,
+    hML.2.2.2.2.2.2.2.2.1, hML.2.2.2.2.2.2.2.2.2.1,
+    hML.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+  intro V M st kst outMem hRel hEval
+  rw [hSimTgt V M kst]
+  exact hSimKIR V M st kst outMem hRel hEval
+
+def validateEndToEndAlgDirectExec
+    (src : SrcAlgProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract) : Bool :=
+  validateEndToEndAlgSrc src kir tgt fp hw &&
+  validateAlgDirectKIR src kir
+
+/-- **End-to-End Big-Step Operational Source-to-KIR Simulation + Target Control-Flow Verification (Algorithmic)**:
+    Establishes identical final mutable states, outputs, and unified step/oracle budgets
+    between `evalAlgStmts` and `evalAlgKStmts`, together with full target body lockstep verification! -/
+theorem end_to_end_alg_exec_sound
+    (src : SrcAlgProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract)
+    (h : validateEndToEndAlgDirectExec src kir tgt fp hw = true) :
+    (∀ (V : Type) (M : ArithModel V) (st st' : AlgExecState V) (kst : AlgKIRState V),
+      AlgIdEnvRel M kir (algInitLiveNames src) st kst →
+      evalAlgStmts M st src.body = .ok st' →
+      ∃ kst', evalAlgKStmts M kst kir.body = .ok kst' ∧
+        kst'.states = st'.states ∧ kst'.outputs = st'.outputs ∧ kst'.budget = st'.budget) ∧
+    src.inputs = kir.inputs ∧
+    src.states = kir.states ∧
+    src.outputs = kir.outputs ∧
+    Bean.checkDeadlockFree (deriveSyncFromKIR kir) = true ∧
+    fp.permitsAll (derivePrecisionFromKIR kir) = true ∧
+    checkSmemSwizzleKIR kir hw = true ∧
+    checkBoundsOwnershipKIR kir hw = true ∧
+    checkTargetBodyMatch kir tgt = true := by
+  unfold validateEndToEndAlgDirectExec at h
+  simp only [Bool.and_eq_true] at h
+  rcases h with ⟨hE2E, hDirKIR⟩
+  have hAlg := end_to_end_alg_src_sound src kir tgt fp hw hE2E
+  have hSim := validateAlgDirectKIR_exec_sound src kir hDirKIR
+  exact ⟨hSim, hAlg.2.1, hAlg.2.2.1, hAlg.2.2.2.1, hAlg.2.2.2.2.2.1,
+    hAlg.2.2.2.2.2.2.1, hAlg.2.2.2.2.2.2.2.1, hAlg.2.2.2.2.2.2.2.2.1,
+    hAlg.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+
+/-! ### 7. End-to-End Optimization-Preserving Algorithmic Pipeline (`origSrc → optSrc → KProgram → TargetModule`) -/
+
+def validateEndToEndAlgWithOpt
+    (origSrc optSrc : SrcAlgProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract) : Bool :=
+  validateAlgOptEquiv origSrc optSrc &&
+  validateEndToEndAlgSrc optSrc kir tgt fp hw
+
+theorem end_to_end_alg_opt_sound
+    (origSrc optSrc : SrcAlgProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract)
+    (h : validateEndToEndAlgWithOpt origSrc optSrc kir tgt fp hw = true) :
+    origSrc.inputs = kir.inputs ∧
+    origSrc.outputs = kir.outputs ∧
+    origSrc.states = kir.states ∧
+    (∀ (V : Type) (M : ArithModel V), AlgOptArithLaw M →
+      ∀ (st st' : AlgExecState V),
+        AlgScopeMatches (initAlgScope origSrc) st →
+        evalAlgStmts M st origSrc.body = .ok st' →
+        ∃ stOpt',
+          evalAlgStmts M st optSrc.body = .ok stOpt' ∧
+          stOpt'.states = st'.states ∧
+          stOpt'.outputs = st'.outputs ∧
+          BudgetLe stOpt'.budget st'.budget) ∧
+    Bean.checkDeadlockFree (deriveSyncFromKIR kir) = true ∧
+    fp.permitsAll (derivePrecisionFromKIR kir) = true ∧
+    checkSmemSwizzleKIR kir hw = true ∧
+    checkBoundsOwnershipKIR kir hw = true ∧
+    checkTargetBodyMatch kir tgt = true := by
+  unfold validateEndToEndAlgWithOpt at h
+  simp only [Bool.and_eq_true] at h
+  rcases h with ⟨hOpt, hE2E⟩
+  have hO := validateAlgOptEquiv_sound origSrc optSrc hOpt
+  have hA := end_to_end_alg_src_sound optSrc kir tgt fp hw hE2E
+  exact ⟨hO.1.trans hA.2.1, hO.2.1.trans hA.2.2.2.1, hO.2.2.1.trans hA.2.2.1,
+    hO.2.2.2.2, hA.2.2.2.2.2.1, hA.2.2.2.2.2.2.1, hA.2.2.2.2.2.2.2.1,
+    hA.2.2.2.2.2.2.2.2.1, hA.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+
+/-! ### 8. End-to-End Raw `.gbean` v2 Genome-to-Target Pipelines -/
+
+def validateEndToEndV2ML
+    (g : V2Genome)
+    (decodedSrc : SrcMLProg)
+    (optSrcOpt : Option SrcMLProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract) : Bool :=
+  validateV2MLDecodeExact g decodedSrc &&
+  match optSrcOpt with
+  | none        => validateEndToEndML decodedSrc kir tgt fp hw
+  | some optSrc => validateEndToEndMLWithOpt decodedSrc optSrc kir tgt fp hw
+
+/-- **End-to-End Raw `.gbean` v2 ML Genome-to-Target Correctness Theorem**:
+    Certifies raw 6-byte v2 genome decoding (with genome-local ISA dictionary, tombstones,
+    bank widths, constant pools, and branch-local `LetExpr` scopes) composed with optional
+    ML optimization, `KernelIR` lowering, and full emitted target control-flow verification! -/
+theorem end_to_end_v2_ml_sound
+    (g : V2Genome)
+    (decodedSrc : SrcMLProg)
+    (optSrcOpt : Option SrcMLProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract)
+    (h : validateEndToEndV2ML g decodedSrc optSrcOpt kir tgt fp hw = true) :
+    decodeV2ToML g = some decodedSrc ∧
+    decodedSrc.inputs = kir.inputs ∧
+    decodedSrc.outputs = kir.outputs ∧
+    Bean.checkDeadlockFree (deriveSyncFromKIR kir) = true ∧
+    fp.permitsAll (derivePrecisionFromKIR kir) = true ∧
+    checkSmemSwizzleKIR kir hw = true ∧
+    checkBoundsOwnershipKIR kir hw = true ∧
+    checkTargetBodyMatch kir tgt = true := by
+  unfold validateEndToEndV2ML at h
+  simp only [Bool.and_eq_true] at h
+  rcases h with ⟨hDec, hPipe⟩
+  have hD := validateV2MLDecode_sound g decodedSrc hDec
+  cases optSrcOpt with
+  | none =>
+    have hML := end_to_end_ml_sound decodedSrc kir tgt fp hw hPipe
+    exact ⟨hD, hML.1, hML.2.1, hML.2.2.2.2.2.2.1, hML.2.2.2.2.2.2.2.1,
+      hML.2.2.2.2.2.2.2.2.1, hML.2.2.2.2.2.2.2.2.2.1,
+      hML.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+  | some optSrc =>
+    have hML := end_to_end_ml_opt_sound decodedSrc optSrc kir tgt fp hw hPipe
+    exact ⟨hD, hML.1, hML.2.1, hML.2.2.2.2.2.1, hML.2.2.2.2.2.2.1,
+      hML.2.2.2.2.2.2.2.1, hML.2.2.2.2.2.2.2.2.1,
+      hML.2.2.2.2.2.2.2.2.2.2.2⟩
+
+def validateEndToEndV2Alg
+    (g : V2Genome)
+    (decodedSrc : SrcAlgProg)
+    (optSrcOpt : Option SrcAlgProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract) : Bool :=
+  validateV2AlgDecodeExact g decodedSrc &&
+  match optSrcOpt with
+  | none        => validateEndToEndAlgSrc decodedSrc kir tgt fp hw
+  | some optSrc => validateEndToEndAlgWithOpt decodedSrc optSrc kir tgt fp hw
+
+/-- **End-to-End Raw `.gbean` v2 Algorithmic Genome-to-Target Correctness Theorem**:
+    Certifies raw 6-byte v2 genome decoding into `SrcAlgProg` composed with optional
+    whole-program algorithmic optimization, `KernelIR` lowering, and full target body
+    control-flow verification! -/
+theorem end_to_end_v2_alg_sound
+    (g : V2Genome)
+    (decodedSrc : SrcAlgProg)
+    (optSrcOpt : Option SrcAlgProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (fp : FPContract)
+    (hw : HWContract)
+    (h : validateEndToEndV2Alg g decodedSrc optSrcOpt kir tgt fp hw = true) :
+    decodeV2ToAlg g = some decodedSrc ∧
+    decodedSrc.inputs = kir.inputs ∧
+    decodedSrc.outputs = kir.outputs ∧
+    decodedSrc.states = kir.states ∧
+    Bean.checkDeadlockFree (deriveSyncFromKIR kir) = true ∧
+    fp.permitsAll (derivePrecisionFromKIR kir) = true ∧
+    checkSmemSwizzleKIR kir hw = true ∧
+    checkBoundsOwnershipKIR kir hw = true ∧
+    checkTargetBodyMatch kir tgt = true := by
+  unfold validateEndToEndV2Alg at h
+  simp only [Bool.and_eq_true] at h
+  rcases h with ⟨hDec, hPipe⟩
+  have hD := validateV2AlgDecode_sound g decodedSrc hDec
+  cases optSrcOpt with
+  | none =>
+    have hA := end_to_end_alg_src_sound decodedSrc kir tgt fp hw hPipe
+    exact ⟨hD, hA.2.1, hA.2.2.2.1, hA.2.2.1, hA.2.2.2.2.2.1,
+      hA.2.2.2.2.2.2.1, hA.2.2.2.2.2.2.2.1, hA.2.2.2.2.2.2.2.2.1,
+      hA.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+  | some optSrc =>
+    have hA := end_to_end_alg_opt_sound decodedSrc optSrc kir tgt fp hw hPipe
+    exact ⟨hD, hA.1, hA.2.1, hA.2.2.1, hA.2.2.2.2.1,
+      hA.2.2.2.2.2.1, hA.2.2.2.2.2.2.1, hA.2.2.2.2.2.2.2.1,
+      hA.2.2.2.2.2.2.2.2⟩
 
 end Bean.Verified

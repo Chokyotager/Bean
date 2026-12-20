@@ -127,8 +127,10 @@ def cmd_schema(args: argparse.Namespace) -> int:
 def cmd_compile(args: argparse.Namespace) -> int:
     raw_genes = None
     gbean_version = None
+    gbean_file = None
     if args.bean_file.endswith(".gbean"):
         gf = parse_gbean_file(args.bean_file)
+        gbean_file = gf
         prog, g_scheds = gf.program, gf.schedules
         raw_genes = list(gf.genes)
         gbean_version = gf.version
@@ -279,15 +281,16 @@ def cmd_compile(args: argparse.Namespace) -> int:
             fp_c = getattr(args, "fp_contract", "auto")
             hw_c = getattr(args, "hw_contract", "auto")
             is_alg = bool(prog.states or prog.oracles or getattr(tp, "has_algorithmic", False))
+            v2_gf = gbean_file if (gbean_file is not None and gbean_version == 2) else None
             if is_alg:
-                if getattr(args, "opt", False):
-                    print(
-                        "[beanc] STRICT VERIFICATION (strict_v1) FAILED: `--opt --verify-strict` "
-                        "for algorithmic programs requires a certified optimization witness (fail-closed).",
-                        file=sys.stderr,
-                    )
-                    return 1
                 if raw_genes is not None and gbean_version == 1:
+                    if getattr(args, "opt", False):
+                        print(
+                            "[beanc] STRICT VERIFICATION (strict_v1) FAILED: `--opt --verify-strict` "
+                            "is not certified for legacy v1 bytecode genomes (fail-closed).",
+                            file=sys.stderr,
+                        )
+                        return 1
                     bc = decode_algorithmic_bytecode(
                         prog.inputs, prog.outputs, prog.states, prog.oracles, raw_genes
                     )
@@ -300,12 +303,10 @@ def cmd_compile(args: argparse.Namespace) -> int:
                         hw_contract=hw_c,
                     )
                 else:
-                    # Hand-authored `.bean` and universal-ISA v2 `.gbean` algorithmic programs
-                    # certify `SrcAlgProg -> KernelIR -> TargetModule` via `end_to_end_alg_src_sound`
-                    # (note: legacy 4-byte `decode_algorithmic_bytecode` only applies to v1 genomes;
-                    # v2 `.gbean` decoding is outside the Lean certificate scope, matching ML v2).
                     sres = verify_alg_src_strict(
                         prog, km, emitted_src,
+                        orig_prog=(orig_prog if getattr(args, "opt", False) else None),
+                        v2_genome=v2_gf,
                         kernel_name=fn_sym,
                         fp_contract=fp_c,
                         hw_contract=hw_c,
@@ -314,6 +315,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                 sres = verify_ml_strict(
                     prog, km, emitted_src,
                     orig_prog=(orig_prog if getattr(args, "opt", False) else None),
+                    v2_genome=v2_gf,
                     kernel_name=fn_sym,
                     fp_contract=fp_c,
                     hw_contract=hw_c,
@@ -324,13 +326,12 @@ def cmd_compile(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            genome_decode_verified = bool(is_alg and raw_genes is not None and gbean_version == 1)
-            cert_scope = "v1_genome_to_target" if genome_decode_verified else "src_to_target"
             manifest["targets"][et]["strict_verify"] = {
                 "version": sres.version,
                 "mode": sres.mode,
-                "scope": cert_scope,
-                "genome_decode_verified": genome_decode_verified,
+                "scope": sres.scope,
+                "genome_decode_verified": sres.genome_decode_verified,
+                "exec_simulation_verified": sres.exec_simulation_verified,
                 "theorem": sres.theorem_name,
                 "axioms": sres.axioms,
                 "fp_contract": sres.fp_contract,
@@ -338,7 +339,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
             }
             print(
                 f"[beanc] STRICT VERIFIED ({sres.version}): {prog.name} [{et}] "
-                f"scope={cert_scope} thm={sres.theorem_name} axioms={sres.axioms}"
+                f"scope={sres.scope} thm={sres.theorem_name} axioms={sres.axioms}"
             )
 
         if "lean" in targets:

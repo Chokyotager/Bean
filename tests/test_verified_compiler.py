@@ -59,7 +59,10 @@ from bean_verify_strict import (
     ALLOWED_LEAN_AXIOMS,
     STRICT_VERIFIER_VERSION,
     verify_alg_bytecode_strict,
+    verify_alg_direct_exec_strict,
+    verify_alg_src_strict,
     verify_alg_strict,
+    verify_ml_direct_exec_strict,
     verify_ml_strict,
 )
 
@@ -151,13 +154,30 @@ def test_suite_1_lean_axiom_audit():
     theorems = [
         "Bean.Verified.end_to_end_alg_sound",
         "Bean.Verified.end_to_end_alg_src_sound",
+        "Bean.Verified.end_to_end_alg_opt_sound",
+        "Bean.Verified.end_to_end_alg_exec_sound",
+        "Bean.Verified.end_to_end_v2_alg_sound",
         "Bean.Verified.end_to_end_ml_sound",
         "Bean.Verified.end_to_end_ml_opt_sound",
+        "Bean.Verified.end_to_end_ml_exec_sound",
+        "Bean.Verified.end_to_end_ml_skip_sound",
+        "Bean.Verified.end_to_end_v2_ml_sound",
         "Bean.Verified.validateAlgBytecode_sound",
         "Bean.Verified.validateAlgKIR_sound",
+        "Bean.Verified.validateAlgDirectKIR_exec_sound",
+        "Bean.Verified.validateAlgOptEquiv_sound",
         "Bean.Verified.validateMLKIR_sound",
+        "Bean.Verified.validateMLDirectKIR_exec_sound",
         "Bean.Verified.validateMLOptEquiv_sound",
         "Bean.Verified.validateTargetModule_sound",
+        "Bean.Verified.validateTargetDirectExec_sound",
+        "Bean.Verified.validateV2MLDecode_sound",
+        "Bean.Verified.validateV2AlgDecode_sound",
+        "Bean.Verified.v2Dict_add_preserves_existing",
+        "Bean.Verified.v2Dict_tombstone_no_reuse",
+        "Bean.Verified.v2Dict_inactive_nop",
+        "Bean.Verified.checkIntervalSkipCert_sound",
+        "Bean.Verified.checkDispatchImpliesSpec_sound",
         "Bean.Verified.targetExprEq_sound",
         "Bean.Verified.addrExprEq_sound",
         "Bean.Verified.checkKIRSafety_sound",
@@ -668,13 +688,450 @@ def test_suite_5_opt_in_cli_and_compat():
     print("  PASS: CLI `--verify-strict`, `--opt --verify-strict`, fail-closed gates, & CompilationCampaign backwards-compatible")
 
 
+# ---------------------------------------------------------------------------
+# Suite 6: v0.3 Loop-Stride & Structured Target Control-Flow Adversarial Mutations
+# ---------------------------------------------------------------------------
+
+def test_suite_6_v03_loop_stride_and_control_flow_mutations():
+    print("[Suite 6] v0.3 Loop-Stride & Target Control-Flow Adversarial Mutations (M24-M25)...")
+    import ctypes as ct
+
+    def _walk_k(stmts):
+        for s in stmts:
+            yield s
+            for fld in ("body", "then_body", "else_body"):
+                yield from _walk_k(getattr(s, fld, ()))
+
+    # M24a: Emitted CPU C++ loop-stride counterexample on flce_fwd (`t0 += 16` -> `t0 += 32`,
+    #       AND inner `r += 1` -> `r += 2`, AND `v0 += 64` -> `v0 += 128`) with Src & KIR untouched!
+    prog_fc, _, km_fc, code_fc = _compile_ml("flce_fwd", "cpu")
+    assert verify_ml_strict(prog_fc, km_fc, code_fc, kernel_name="flce_fwd").ok
+    for tag, old_s, new_s in [
+        ("M24a-tile", "t0 += 16", "t0 += 32"),
+        ("M24a-row", "r += 1", "r += 2"),
+        ("M24a-vchunk", "v0 += 64", "v0 += 128"),
+    ]:
+        assert old_s in code_fc, f"Expected {old_s!r} in flce_fwd CPU C++"
+        bad_code = code_fc.replace(old_s, new_s, 1)
+        res = verify_ml_strict(prog_fc, km_fc, bad_code, kernel_name="flce_fwd")
+        assert not res.ok, f"{tag} FAILED: Loop stride corruption `{old_s}` -> `{new_s}` in C++ MUST be rejected!"
+    print("  [M24a PASS] Emitted CPU C++ loop-stride counterexamples (`t0 += 32`, `r += 2`, `v0 += 128`) REJECTED")
+
+    # M24b: Executable KernelIR loop-stride counterexamples across CPU & CUDA & ROCm!
+    #   (1) flce_fwd CPU tile stride 16 -> 32 (demonstrably wrong output on BT=20!)
+    km_s_fc = copy.deepcopy(km_fc)
+    t0_loop = next(s for s in _walk_k(km_s_fc.body) if isinstance(s, kir_mod.KLoop) and s.var == "t0")
+    t0_loop.step = kir_mod.KLit(32, "i32")
+    bad_cpp_fc = emit_cpu(km_s_fc, "flce_fwd")
+    assert not verify_ml_strict(prog_fc, km_s_fc, bad_cpp_fc, kernel_name="flce_fwd").ok, (
+        "M24b-1 FAILED: KIR `t0` stride 16 -> 32 MUST be rejected!"
+    )
+    #   (2) rope_fwd CPU unit stride 1 -> 2 (in both KIR and emitted C++)
+    prog_rp, _, km_rp, code_rp = _compile_ml("rope_fwd", "cpu")
+    assert verify_ml_strict(prog_rp, km_rp, code_rp, kernel_name="rope_fwd").ok
+    km_s_rp = copy.deepcopy(km_rp)
+    d_loop = next(s for s in _walk_k(km_s_rp.body) if isinstance(s, kir_mod.KLoop) and s.var == "d")
+    d_loop.step = kir_mod.KLit(2, "i32")
+    assert not verify_ml_strict(prog_rp, km_s_rp, emit_cpu(km_s_rp, "rope_fwd"), kernel_name="rope_fwd").ok
+    assert "d += 1" in code_rp
+    assert not verify_ml_strict(prog_rp, km_rp, code_rp.replace("d += 1", "d += 2", 1), kernel_name="rope_fwd").ok
+    #   (3) rmsnorm_swiglu CUDA & ROCm CTA-stride 256 -> 512 (both KIR & emitted target)
+    for tgt_gpu, hw_c in (("cuda", "auto"), ("rocm", "rocm_cdna")):
+        p_g, _, km_g, code_g = _compile_ml("rmsnorm_swiglu", tgt_gpu)
+        assert verify_ml_strict(p_g, km_g, code_g, kernel_name="rmsnorm_swiglu", hw_contract=hw_c).ok
+        assert "d += 256" in code_g
+        assert not verify_ml_strict(
+            p_g, km_g, code_g.replace("d += 256", "d += 512", 1), kernel_name="rmsnorm_swiglu", hw_contract=hw_c
+        ).ok, f"M24b-3 FAILED: {tgt_gpu} `d += 512` stride corruption MUST be rejected!"
+        km_g_bad = copy.deepcopy(km_g)
+        d_lp = next(s for s in _walk_k(km_g_bad.body) if isinstance(s, kir_mod.KLoop) and s.var == "d")
+        d_lp.step = kir_mod.KLit(512, "i32")
+        assert not verify_ml_strict(
+            p_g, km_g_bad, EMITTERS[tgt_gpu](km_g_bad, "rmsnorm_swiglu"),
+            kernel_name="rmsnorm_swiglu", hw_contract=hw_c,
+        ).ok, f"M24b-3-KIR FAILED: {tgt_gpu} KIR `d.step = 512` MUST be rejected!"
+    #   (4) flash_attn_fwd CUDA warp-ID stride 4 -> 8 (both KIR & emitted `.cu`)
+    p_fa, _, km_fa, code_fa = _compile_ml("flash_attn_fwd", "cuda")
+    assert verify_ml_strict(p_fa, km_fa, code_fa, kernel_name="flash_attn_fwd").ok
+    assert "j += 4" in code_fa
+    assert not verify_ml_strict(p_fa, km_fa, code_fa.replace("j += 4", "j += 8", 1), kernel_name="flash_attn_fwd").ok
+    km_fa_bad = copy.deepcopy(km_fa)
+    j_lp = next(s for s in _walk_k(km_fa_bad.body) if isinstance(s, kir_mod.KLoop) and s.var == "j")
+    j_lp.step = kir_mod.KLit(8, "i32")
+    assert not verify_ml_strict(p_fa, km_fa_bad, emit_cuda(km_fa_bad, "flash_attn_fwd"), kernel_name="flash_attn_fwd").ok
+    #   (5) meta_anneal_opt CPU algorithmic stride 1 -> 2 (both KIR & emitted C++)
+    p_ma = parse_bean_file(EXAMPLES / "meta_anneal_opt.bean")
+    tp_ma = typecheck_program(p_ma)
+    sc_ma = derive_schedule_schema(tp_ma, target="cpu")
+    q_ma = sc_ma.default_vector()
+    km_ma = lower_typed_program(tp_ma, "cpu", sc_ma.unpack(q_ma), q_ma)
+    code_ma = emit_cpu(km_ma, "meta_anneal_opt")
+    assert verify_alg_src_strict(p_ma, km_ma, code_ma, kernel_name="meta_anneal_opt").ok
+    assert "d += 1" in code_ma
+    assert not verify_alg_src_strict(
+        p_ma, km_ma, code_ma.replace("d += 1", "d += 2", 1), kernel_name="meta_anneal_opt"
+    ).ok
+    km_ma_bad = copy.deepcopy(km_ma)
+    d_alg = next(s for s in _walk_k(km_ma_bad.body) if isinstance(s, kir_mod.KLoop) and s.var == "d")
+    d_alg.step = kir_mod.KLit(2, "i32")
+    assert not verify_alg_src_strict(p_ma, km_ma_bad, emit_cpu(km_ma_bad, "meta_anneal_opt"), kernel_name="meta_anneal_opt").ok
+    print("  [M24b PASS] Loop-stride counterexamples across KIR & emitted CPU/CUDA/ROCm/Alg ALL REJECTED")
+
+    # M25a-M25d: Emitted target control-flow mutations (`<` -> `<=`, end bound `V` -> `V-1`,
+    #            mutated earlyReturn guard, injected stray unknown statement!)
+    assert "v0 < V;" in code_fc
+    assert not verify_ml_strict(prog_fc, km_fc, code_fc.replace("v0 < V;", "v0 <= V;", 1), kernel_name="flce_fwd").ok
+    assert not verify_ml_strict(prog_fc, km_fc, code_fc.replace("v0 < V;", "v0 < (V - 1);", 1), kernel_name="flce_fwd").ok
+    p_rcu, _, km_rcu, code_rcu = _compile_ml("rope_fwd", "cuda")
+    assert "if (((_flat_bid) >= (_total_blks))) return;" in code_rcu
+    assert not verify_ml_strict(
+        p_rcu, km_rcu,
+        code_rcu.replace("if (((_flat_bid) >= (_total_blks))) return;", "if (((_flat_bid) > (_total_blks))) return;", 1),
+        kernel_name="rope_fwd",
+    ).ok
+    code_fc_stray = code_fc.replace("loss[(u64)(t)] =", "volatile int __evil = 1;\n      loss[(u64)(t)] =", 1)
+    assert code_fc_stray != code_fc
+    assert not verify_ml_strict(prog_fc, km_fc, code_fc_stray, kernel_name="flce_fwd").ok
+    # Execute the mutated `rope_fwd` CPU stride-2 binary to confirm it IS demonstrably wrong numerically!
+    with tempfile.TemporaryDirectory(prefix="bean_stride_exec_") as td:
+        so_p = Path(td) / "bad_rope.so"
+        bad_rp_cpp = code_rp.replace("d += 1", "d += 2", 1)
+        subprocess.run(
+            ["g++", "-std=c++17", "-O2", "-march=native", "-fopenmp", "-fPIC", "-shared",
+             "-x", "c++", "-", "-o", str(so_p)],
+            input=bad_rp_cpp, text=True, check=True,
+        )
+        fn = getattr(ct.CDLL(str(so_p)), "rope_fwd")
+        fp = ct.POINTER(ct.c_float)
+        fn.argtypes = [fp, fp, fp, fp, ct.c_int, ct.c_int, ct.c_int]
+        fn.restype = None
+        q_in = (ct.c_float * 8)(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
+        cos_in = (ct.c_float * 4)(1.0, 1.0, 1.0, 1.0)
+        sin_in = (ct.c_float * 4)(0.0, 0.0, 0.0, 0.0)
+        out_arr = (ct.c_float * 8)(-999.0, -999.0, -999.0, -999.0, -999.0, -999.0, -999.0, -999.0)
+        fn(q_in, cos_in, sin_in, out_arr, 1, 1, 4)
+        # Stride-2 skips dh=1,3 leaving sentinel -999.0!
+        assert out_arr[1] == -999.0 and out_arr[3] == -999.0, f"Expected stride-2 bug, got {list(out_arr)}"
+    print("  [M25 PASS] Emitted target `<`->`<=`, bound `V-1`, earlyReturn guard, stray stmt, & executed stride-2 bug ALL CAUGHT")
+
+
+# ---------------------------------------------------------------------------
+# Suite 7: v0.3 Raw .gbean v2 Decoding, LetExpr, Algorithmic --opt, & Big-Step Exec Simulation
+# ---------------------------------------------------------------------------
+
+def test_suite_7_v03_gbean_v2_letexpr_alg_opt_and_exec_sim():
+    print("[Suite 7] v0.3 Raw .gbean v2 Decoding, Branch-Local LetExpr, Alg --opt, & Operational Simulation...")
+    import ctypes as ct
+    from bean_ast import parse_bean_source
+    from bean_gbean import GBeanFile, format_gbean_file, parse_gbean_file, parse_gbean_source
+    from bean_gbean_v2 import CMP_OPS, ISADictionary
+    from bean_interp import interpret_bean
+    from bean_opt import optimize_program
+
+    # 7A. Raw `.gbean` v2 decoding proofs (`scope == "v2_genome_to_target"`, `genome_decode_verified == True`)
+    for stem, tgt in [
+        ("rope_fwd", "cpu"),
+        ("rope_fwd", "cuda"),
+        ("flce_fwd_v2", "cpu"),
+        ("flce_fwd_v2", "cuda"),
+        ("flash_attn_fwd", "cpu"),
+        ("gqa_flash_attn", "cpu"),
+        ("bf16_linear_gelu", "cpu"),
+    ]:
+        gf = parse_gbean_file(EXAMPLES / f"{stem}.gbean")
+        tp = typecheck_program(gf.program)
+        sc = derive_schedule_schema(tp, target=tgt)
+        q = sc.default_vector()
+        km = lower_typed_program(tp, tgt, sc.unpack(q), q)
+        code = EMITTERS[tgt](km, gf.name)
+        res = verify_ml_strict(gf.program, km, code, v2_genome=gf, kernel_name=gf.name)
+        assert res.ok and res.scope == "v2_genome_to_target" and res.genome_decode_verified, (
+            f"7A ML v2 failed on {stem} [{tgt}]: {res.error}"
+        )
+        assert set(res.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+
+    for alg_stem in ("meta_anneal_opt", "meta_pop_opt"):
+        gf_a = parse_gbean_file(EXAMPLES / f"{alg_stem}.gbean")
+        tp_a = typecheck_program(gf_a.program)
+        sc_a = derive_schedule_schema(tp_a, target="cpu")
+        q_a = sc_a.default_vector()
+        km_a = lower_typed_program(tp_a, "cpu", sc_a.unpack(q_a), q_a)
+        code_a = emit_cpu(km_a, gf_a.name)
+        res_a = verify_alg_src_strict(gf_a.program, km_a, code_a, v2_genome=gf_a, kernel_name=gf_a.name)
+        assert res_a.ok and res_a.scope == "v2_genome_to_target" and res_a.genome_decode_verified, (
+            f"7A Alg v2 failed on {alg_stem}: {res_a.error}"
+        )
+        assert set(res_a.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+    print("  [7A PASS] Raw .gbean v2 decoding proved end-to-end (v2_genome_to_target) for ML (CPU/CUDA) & Alg examples")
+
+    # 7B. Adversarial raw `.gbean` v2 corruption tests (M26a-M26e)
+    gf_rp = parse_gbean_file(EXAMPLES / "rope_fwd.gbean")
+    tp_rp = typecheck_program(gf_rp.program)
+    sc_rp = derive_schedule_schema(tp_rp, target="cpu")
+    q_rp = sc_rp.default_vector()
+    km_rp = lower_typed_program(tp_rp, "cpu", sc_rp.unpack(q_rp), q_rp)
+    code_rp = emit_cpu(km_rp, gf_rp.name)
+
+    # M26a: Flip 1 raw gene byte while decoded AST & KIR & target are untouched!
+    gf_bad_byte = copy.deepcopy(gf_rp)
+    gb = bytearray(gf_bad_byte.genes)
+    gb[0] ^= 0x01
+    gf_bad_byte.genes = bytes(gb)
+    assert not verify_ml_strict(gf_rp.program, km_rp, code_rp, v2_genome=gf_bad_byte, kernel_name=gf_rp.name).ok
+    # M26b: Mutate ISA dictionary op_name (sub_f -> add_f) while decoded AST untouched!
+    gf_bad_dict = copy.deepcopy(gf_rp)
+    sub_lid = gf_bad_dict.isa_dict.find_local_id("sub_f")
+    assert sub_lid is not None
+    gf_bad_dict.isa_dict.entries[sub_lid].op_name = "add_f"
+    assert not verify_ml_strict(gf_rp.program, km_rp, code_rp, v2_genome=gf_bad_dict, kernel_name=gf_rp.name).ok
+    # M26c: Violate dictionary tombstone invariant (active entry ID also in tombstones)!
+    gf_bad_tomb = copy.deepcopy(gf_rp)
+    gf_bad_tomb.isa_dict.tombstones.add(sub_lid)
+    assert not verify_ml_strict(gf_rp.program, km_rp, code_rp, v2_genome=gf_bad_tomb, kernel_name=gf_rp.name).ok
+    # M26d: Mutate const_pool entry in flce_fwd_v2.gbean!
+    gf_fc2 = parse_gbean_file(EXAMPLES / "flce_fwd_v2.gbean")
+    tp_fc2 = typecheck_program(gf_fc2.program)
+    sc_fc2 = derive_schedule_schema(tp_fc2, target="cpu")
+    q_fc2 = sc_fc2.default_vector()
+    km_fc2 = lower_typed_program(tp_fc2, "cpu", sc_fc2.unpack(q_fc2), q_fc2)
+    code_fc2 = emit_cpu(km_fc2, gf_fc2.name)
+    gf_bad_cp = copy.deepcopy(gf_fc2)
+    gf_bad_cp.const_pool = [99.0 if i == 0 else v for i, v in enumerate(gf_bad_cp.const_pool)]
+    assert not verify_ml_strict(gf_fc2.program, km_fc2, code_fc2, v2_genome=gf_bad_cp, kernel_name=gf_fc2.name).ok
+    # M26e: Unsupported v2 monoid (`TopK(2)`) fails closed!
+    p_tk = parse_bean_source(
+        "bean tk_fail(X: f32[N, D]) -> (Y: f32[N]) { par r in 0..N { let (vs, ids) = tile_fold c in 0..D using TopK(2) { X[r, c] } Y[r] := vs[0] } }"
+    )
+    tp_tk = typecheck_program(p_tk)
+    sc_tk = derive_schedule_schema(tp_tk, target="cpu")
+    q_tk = sc_tk.default_vector()
+    km_tk = lower_typed_program(tp_tk, "cpu", sc_tk.unpack(q_tk), q_tk)
+    assert not verify_ml_strict(p_tk, km_tk, emit_cpu(km_tk, "tk_fail"), kernel_name="tk_fail").ok
+    print("  [M26 PASS] Raw .gbean v2 adversarial corruptions (gene byte, isa_dict, tombstone, const_pool, TopK) ALL REJECTED")
+
+    # 7C. Branch-local `LetExpr` (19-instruction lazy-overflow guarded-division v2 genome) on CPU & CUDA + M27!
+    ops = ["enter_par", "end_block", "load_tensor", "store_out", "const_f", "cmp_f", "lazy_expr", "div_f", "add_f", "mask_f"]
+    d_lz = ISADictionary.minimal_for_ops(ops)
+    lid = {op: d_lz.find_local_id(op) for op in ops}
+    words_lz = [
+        [lid["enter_par"], 0, 0, 0, 0, 0],
+        [lid["load_tensor"], 0, 10, 0, 0, 0],
+        [lid["const_f"], 0, 11, 0, 0, 0],
+        [lid["cmp_f"], CMP_OPS.index("!="), 2, 10, 11, 0],
+        [lid["lazy_expr"], 0, 0, 0, 0, 0],
+        [lid["const_f"], 0, 12, 1, 0, 0],
+        [lid["div_f"], 0, 13, 12, 10, 0],
+    ] + [[lid["add_f"], 0, 13, 13, 13, 0]] * 9 + [
+        [lid["const_f"], 0, 14, 2, 0, 0],
+        [lid["lazy_expr"], 1, 0, 0, 0, 0],
+        [lid["mask_f"], 0, 10, 2, 13, 14],
+        [lid["store_out"], 0, 10, 0, 0, 0],
+        [lid["end_block"], 0, 0, 0, 0, 0],
+    ]
+    base_sig = parse_bean_source("bean lazy_div(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := X[i] } }")
+    gf_lz = parse_gbean_source(format_gbean_file(GBeanFile(
+        name="lazy_div", inputs=base_sig.inputs, outputs=base_sig.outputs,
+        genes=bytes(b for w in words_lz for b in w), version=2,
+        isa_dict=d_lz, const_pool=[0.0, 1.0, 3.0], int_const_pool=[0, 1],
+    )))
+    tp_lz = typecheck_program(gf_lz.program)
+    ref_lz = interpret_bean(tp_lz, {"X": [0.0, 2.0, -4.0, 0.5]}, {"N": 4})["Y"]
+    assert ref_lz == [3.0, 256.0, -128.0, 1024.0], f"Unexpected lazy_div ref: {ref_lz}"
+    for tgt_lz in ("cpu", "cuda"):
+        sc_lz = derive_schedule_schema(tp_lz, target=tgt_lz)
+        q_lz = sc_lz.default_vector()
+        km_lz = lower_typed_program(tp_lz, tgt_lz, sc_lz.unpack(q_lz), q_lz)
+        code_lz = EMITTERS[tgt_lz](km_lz, "lazy_div")
+        r_lz = verify_ml_strict(gf_lz.program, km_lz, code_lz, v2_genome=gf_lz, kernel_name="lazy_div")
+        assert r_lz.ok and r_lz.scope == "v2_genome_to_target" and r_lz.genome_decode_verified, (
+            f"7C LetExpr v2 failed on {tgt_lz}: {r_lz.error}"
+        )
+        if tgt_lz == "cpu":
+            # M27a: Mutate `/` -> `*` inside emitted C++17 lambda body!
+            assert "((1.0f) / (u_v0))" in code_lz
+            code_lz_bad = code_lz.replace("((1.0f) / (u_v0))", "((1.0f) * (u_v0))", 1)
+            assert code_lz_bad != code_lz
+            assert not verify_ml_strict(gf_lz.program, km_lz, code_lz_bad, v2_genome=gf_lz, kernel_name="lazy_div").ok
+            # M27b: Hoist LetExpr binding out of mask (destroying lazy short-circuit!) in KIR!
+            km_hoist = copy.deepcopy(km_lz)
+            loop_h = km_hoist.body[0]
+            let_decl = next(st for st in loop_h.body if isinstance(st, kir_mod.KDeclScalar) and isinstance(st.init, kir_mod.KSelect))
+            klet = let_decl.init.true_val
+            assert isinstance(klet, kir_mod.KLetExpr)
+            # Hoist klet.stmts before let_decl and replace true_val with klet.result
+            idx_ld = loop_h.body.index(let_decl)
+            hoisted_stmts = list(klet.stmts)
+            let_decl.init.true_val = klet.result
+            loop_h.body = loop_h.body[:idx_ld] + hoisted_stmts + loop_h.body[idx_ld:]
+            assert not verify_ml_strict(
+                gf_lz.program, km_hoist, emit_cpu(km_hoist, "lazy_div"), v2_genome=gf_lz, kernel_name="lazy_div"
+            ).ok, "M27b FAILED: Hoisting LetExpr out of mask MUST be rejected!"
+    print("  [M27 PASS] 19-instr LetExpr v2 genome proved on CPU & CUDA; lambda mutation & unsafe hoisting REJECTED")
+
+    # 7D. Algorithmic `--opt --verify-strict` positive proofs & adversarial mutations (M28a-M28d)
+    alg_opt_src = """
+bean alg_opt_demo(X: f32[N]) state (S: f32[N]) -> (Y: f32[N]) {
+  for i in 0..N {
+    let x_val = X[i]
+    let dead_pure = x_val
+    if (0.0 > 1.0) {
+      S[i] := 999.0
+    }
+    let v = (1.0 + 2.0) + x_val
+    S[i] := v
+    Y[i] := S[i]
+  }
+}
+"""
+    p_ao = parse_bean_source(alg_opt_src)
+    opt_ao = optimize_program(p_ao).optimized_program
+    tp_ao = typecheck_program(opt_ao)
+    sc_ao = derive_schedule_schema(tp_ao, target="cpu")
+    q_ao = sc_ao.default_vector()
+    km_ao = lower_typed_program(tp_ao, "cpu", sc_ao.unpack(q_ao), q_ao)
+    code_ao = emit_cpu(km_ao, "alg_opt_demo")
+    r_ao = verify_alg_src_strict(opt_ao, km_ao, code_ao, orig_prog=p_ao, kernel_name="alg_opt_demo")
+    assert r_ao.ok and r_ao.mode == "alg_opt", f"7D alg_opt_demo failed: {r_ao.error}"
+    assert set(r_ao.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+    # Also verify CLI `--opt --verify-strict` on hand-authored meta_anneal_opt.bean & meta_pop_opt.bean
+    with tempfile.TemporaryDirectory(prefix="bean_alg_opt_cli_") as td:
+        for alg_file in ("meta_anneal_opt.bean", "meta_pop_opt.bean"):
+            out_d = Path(td) / alg_file
+            proc = subprocess.run(
+                [sys.executable, str(SRC / "beanc.py"), "compile", str(EXAMPLES / alg_file),
+                 "--targets", "cpu", "--out-dir", str(out_d), "--opt", "--verify-strict"],
+                capture_output=True, text=True, check=True,
+            )
+            assert "strict_alg_opt_correct" in proc.stdout, proc.stdout
+        # M28d: Unmodelled inter-statement constant propagation in meta_anneal_opt.gbean --opt MUST fail closed!
+        proc_fc = subprocess.run(
+            [sys.executable, str(SRC / "beanc.py"), "compile", str(EXAMPLES / "meta_anneal_opt.gbean"),
+             "--targets", "cpu", "--out-dir", str(Path(td) / "gbean_opt"), "--opt", "--verify-strict"],
+            capture_output=True, text=True,
+        )
+        assert proc_fc.returncode != 0, "M28d FAILED: Unmodelled inter-statement const-prop MUST fail closed!"
+    # M28a: Reversed comparison between origSrc and optSrc in algorithmic `--opt`!
+    ma_txt = (EXAMPLES / "meta_anneal_opt.bean").read_text()
+    assert "f_tr < cur_f" in ma_txt
+    p_ma_orig = parse_bean_file(EXAMPLES / "meta_anneal_opt.bean")
+    p_ma_bad = parse_bean_source(ma_txt.replace("f_tr < cur_f", "f_tr > cur_f", 1))
+    tp_mb = typecheck_program(p_ma_bad)
+    sc_mb = derive_schedule_schema(tp_mb, target="cpu")
+    q_mb = sc_mb.default_vector()
+    km_mb = lower_typed_program(tp_mb, "cpu", sc_mb.unpack(q_mb), q_mb)
+    assert not verify_alg_src_strict(
+        p_ma_bad, km_mb, emit_cpu(km_mb, "meta_anneal_opt"), orig_prog=p_ma_orig, kernel_name="meta_anneal_opt"
+    ).ok, "M28a FAILED: Reversed comparison in alg optSrc MUST be rejected!"
+    # M28b: Eliminating a potentially faulting `let dead = 1.0 / X[i]` MUST be rejected!
+    p_flt_orig = parse_bean_source(
+        "bean f_orig(X: f32[N]) state (S: f32[N]) -> (Y: f32[N]) { for i in 0..N { let dead = 1.0 / X[i]\n S[i] := X[i]\n Y[i] := S[i] } }"
+    )
+    p_flt_opt = parse_bean_source(
+        "bean f_orig(X: f32[N]) state (S: f32[N]) -> (Y: f32[N]) { for i in 0..N { S[i] := X[i]\n Y[i] := S[i] } }"
+    )
+    tp_fo = typecheck_program(p_flt_opt)
+    sc_fo = derive_schedule_schema(tp_fo, target="cpu")
+    q_fo = sc_fo.default_vector()
+    km_fo = lower_typed_program(tp_fo, "cpu", sc_fo.unpack(q_fo), q_fo)
+    assert not verify_alg_src_strict(
+        p_flt_opt, km_fo, emit_cpu(km_fo, "f_orig"), orig_prog=p_flt_orig, kernel_name="f_orig"
+    ).ok, "M28b FAILED: Dropping potentially faulting `1.0 / X[i]` in alg optSrc MUST be rejected!"
+    # M28c: Unsafe `&&` commutation across a faulting guard MUST be rejected!
+    p_sc_orig = parse_bean_source(
+        "bean sc_o(X: f32[N]) state (S: f32[N]) -> (Y: f32[N]) { for i in 0..N { let ok = (X[i] != 0.0) && ((1.0 / X[i]) > 1.0)\n if (ok) { S[i] := 1.0 } else { S[i] := 0.0 }\n Y[i] := S[i] } }"
+    )
+    p_sc_bad = parse_bean_source(
+        "bean sc_o(X: f32[N]) state (S: f32[N]) -> (Y: f32[N]) { for i in 0..N { let ok = ((1.0 / X[i]) > 1.0) && (X[i] != 0.0)\n if (ok) { S[i] := 1.0 } else { S[i] := 0.0 }\n Y[i] := S[i] } }"
+    )
+    tp_sb = typecheck_program(p_sc_bad)
+    sc_sb = derive_schedule_schema(tp_sb, target="cpu")
+    q_sb = sc_sb.default_vector()
+    km_sb = lower_typed_program(tp_sb, "cpu", sc_sb.unpack(q_sb), q_sb)
+    assert not verify_alg_src_strict(
+        p_sc_bad, km_sb, emit_cpu(km_sb, "sc_o"), orig_prog=p_sc_orig, kernel_name="sc_o"
+    ).ok, "M28c FAILED: Unsafe short-circuit `&&` commutation across faulting division MUST be rejected!"
+    print("  [M28 PASS] Algorithmic --opt --verify-strict proved (meta_anneal_opt, meta_pop_opt, DCE/const-fold); M28a-c REJECTED")
+
+    # 7E. Big-step operational simulation (`verify_ml_direct_exec_strict` & `verify_alg_direct_exec_strict`)
+    #     + differential execution check against compiled CPU `.so`!
+    p_de = parse_bean_source("""bean letexpr_direct(X: f32[N]) -> (Y: f32[N]) {
+  par i in 0..N {
+    Y[i] := mask(X[i] != 0.0, {
+      let a = 1.0 / X[i]
+      let b = a + a
+      b * b
+    }, 3.0)
+  }
+}""")
+    tp_de = typecheck_program(p_de)
+    sc_de = derive_schedule_schema(tp_de, target="cpu")
+    q_de = sc_de.default_vector()
+    km_de = lower_typed_program(tp_de, "cpu", sc_de.unpack(q_de), q_de)
+    code_de = emit_cpu(km_de, "letexpr_direct")
+    r_de = verify_ml_direct_exec_strict(p_de, km_de, code_de, kernel_name="letexpr_direct")
+    assert r_de.ok and r_de.scope == "src_to_target_exec" and r_de.exec_simulation_verified, (
+        f"7E ML direct_exec failed: {r_de.error}"
+    )
+    assert set(r_de.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+    # Stride corruption in direct-exec C++ MUST fail!
+    assert not verify_ml_direct_exec_strict(
+        p_de, km_de, code_de.replace("i += 1", "i += 2", 1), kernel_name="letexpr_direct"
+    ).ok
+    # Differential native CPU execution vs FP64 interpreter
+    ref_de = interpret_bean(tp_de, {"X": [0.0, 2.0, -4.0, 0.5]}, {"N": 4})["Y"]
+    with tempfile.TemporaryDirectory(prefix="bean_exec_sim_") as td:
+        so_de = Path(td) / "letexpr_direct.so"
+        subprocess.run(
+            ["g++", "-std=c++17", "-O2", "-march=native", "-fopenmp", "-fPIC", "-shared",
+             "-x", "c++", "-", "-o", str(so_de)],
+            input=code_de, text=True, check=True,
+        )
+        fn_de = getattr(ct.CDLL(str(so_de)), "letexpr_direct")
+        fp = ct.POINTER(ct.c_float)
+        fn_de.argtypes = [fp, fp, ct.c_int]
+        fn_de.restype = None
+        xin = (ct.c_float * 4)(0.0, 2.0, -4.0, 0.5)
+        yout = (ct.c_float * 4)(-99.0, -99.0, -99.0, -99.0)
+        fn_de(xin, yout, 4)
+        for a, b in zip(ref_de, list(yout)):
+            assert abs(a - b) < 1e-5, f"7E differential mismatch: ref={ref_de}, cpu={list(yout)}"
+
+    p_ade = parse_bean_source("""bean simple_alg(X: f32[N], threshold: f32) state (S: f32[N]) -> (Y: f32[N]) {
+  for i in 0..N {
+    let v = X[i] + 1.0
+    if (v > threshold) {
+      S[i] := v * 2.0
+    } else {
+      S[i] := v - 1.0
+    }
+    Y[i] := S[i] + X[i]
+  }
+}""")
+    tp_ade = typecheck_program(p_ade)
+    sc_ade = derive_schedule_schema(tp_ade, target="cpu")
+    q_ade = sc_ade.default_vector()
+    km_ade = lower_typed_program(tp_ade, "cpu", sc_ade.unpack(q_ade), q_ade)
+    code_ade = emit_cpu(km_ade, "simple_alg")
+    r_ade = verify_alg_direct_exec_strict(p_ade, km_ade, code_ade, kernel_name="simple_alg")
+    assert r_ade.ok and r_ade.scope == "src_to_target_exec" and r_ade.exec_simulation_verified, (
+        f"7E Alg direct_exec failed: {r_ade.error}"
+    )
+    assert set(r_ade.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+    # Fail-closed check: tiled/reduction kernel (`flce_fwd`) MUST fail closed under direct_exec!
+    p_fl, _, km_fl, code_fl = _compile_ml("flce_fwd", "cpu")
+    assert not verify_ml_direct_exec_strict(p_fl, km_fl, code_fl, kernel_name="flce_fwd").ok
+    print("  [7E PASS] Big-step operational simulation (ML LetExpr + Alg for/if/state) proved & differentially checked; unsupported paths fail closed")
+
+
 def main() -> int:
     test_suite_1_lean_axiom_audit()
     test_suite_2_positive_flagship_ml()
     test_suite_3_positive_algorithmic_gbean()
     test_suite_4_adversarial_mutations()
     test_suite_5_opt_in_cli_and_compat()
-    print("\nALL 5 FORMAL VERIFICATION & ADVERSARIAL MUTATION SUITES PASSED (0 sorry, standard axioms only)!")
+    test_suite_6_v03_loop_stride_and_control_flow_mutations()
+    test_suite_7_v03_gbean_v2_letexpr_alg_opt_and_exec_sim()
+    print("\nALL 7 FORMAL VERIFICATION & ADVERSARIAL MUTATION SUITES PASSED (0 sorry, standard axioms only)!")
     return 0
 
 

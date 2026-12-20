@@ -1060,10 +1060,7 @@ private theorem eval_expectedSlotIdxs {V : Type} (M : ArithModel V) (st : AlgExe
         unfold evalAlgIdxList
         rfl
       · simp only [h1, Bool.false_eq_true, ↓reduceIte]
-        unfold evalAlgIdxList evalAlgExprIdx
-        dsimp only
-        unfold evalAlgIdxList
-        rfl
+        simp [evalAlgIdxList, evalAlgExprIdx]
 
 /-- Simulation step lemma for ALL 12 non-control-flow opcodes:
     if `checkSimpleMatch layout rm ins s = some rm'`, then `evalVMSimple` and `evalAlgStmt`
@@ -1157,7 +1154,9 @@ theorem checkSimpleMatch_sound {V : Type} (M : ArithModel V) (layout : VMLayout)
               subst heA heB hrm
               dsimp only
               simp only [evalAlgExprB, heB1 ins.a ha, heB1 ins.b hb]
-              exact ⟨hDims, hIn, hSt, hOut, hOr, rfl, hSh, regAgrees_bindB M ({ st with budget := b1 } : AlgExecState V) vmSt.regs rm ins.dst nm _ b1 hAg1 hdst hFree⟩
+              cases vmSt.regs.getB ins.a <;>
+                simp only [Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte] <;>
+                exact ⟨hDims, hIn, hSt, hOut, hOr, rfl, hSh, regAgrees_bindB M ({ st with budget := b1 } : AlgExecState V) vmSt.regs rm ins.dst nm _ b1 hAg1 hdst hFree⟩
             · simp only [hs0, Bool.false_eq_true, ↓reduceIte] at hChk ⊢
               by_cases hs1 : (ins.subop == 1) = true
               · simp only [hs1, ↓reduceIte] at hChk ⊢
@@ -1169,7 +1168,9 @@ theorem checkSimpleMatch_sound {V : Type} (M : ArithModel V) (layout : VMLayout)
                 subst heA heB hrm
                 dsimp only
                 simp only [evalAlgExprB, heB1 ins.a ha, heB1 ins.b hb]
-                exact ⟨hDims, hIn, hSt, hOut, hOr, rfl, hSh, regAgrees_bindB M ({ st with budget := b1 } : AlgExecState V) vmSt.regs rm ins.dst nm _ b1 hAg1 hdst hFree⟩
+                cases vmSt.regs.getB ins.a <;>
+                  simp only [Bool.false_or, Bool.true_or, Bool.false_eq_true, ↓reduceIte] <;>
+                  exact ⟨hDims, hIn, hSt, hOut, hOr, rfl, hSh, regAgrees_bindB M ({ st with budget := b1 } : AlgExecState V) vmSt.regs rm ins.dst nm _ b1 hAg1 hdst hFree⟩
               · simp only [hs1, Bool.false_eq_true, ↓reduceIte] at hChk ⊢
                 by_cases hs2 : (ins.subop == 2) = true
                 · simp only [hs2, ↓reduceIte] at hChk ⊢
@@ -1191,7 +1192,9 @@ theorem checkSimpleMatch_sound {V : Type} (M : ArithModel V) (layout : VMLayout)
                   subst heC heT heF hrm
                   dsimp only
                   simp only [evalAlgExprF, heB1 ins.a ha, heF1 ins.b hb, heF1 ins.c.toNat hc]
-                  exact ⟨hDims, hIn, hSt, hOut, hOr, rfl, hSh, regAgrees_bindF M ({ st with budget := b1 } : AlgExecState V) vmSt.regs rm ins.dst nm _ b1 hAg1 hdst hFree⟩
+                  cases vmSt.regs.getB ins.a <;>
+                    simp only [Bool.false_eq_true, ↓reduceIte] <;>
+                    exact ⟨hDims, hIn, hSt, hOut, hOr, rfl, hSh, regAgrees_bindF M ({ st with budget := b1 } : AlgExecState V) vmSt.regs rm ins.dst nm _ b1 hAg1 hdst hFree⟩
           · simp only [h3, Bool.false_eq_true, ↓reduceIte] at hChk ⊢
             by_cases h4 : (ins.op == OP_RAND_F) = true
             · simp only [h4, ↓reduceIte] at hChk ⊢

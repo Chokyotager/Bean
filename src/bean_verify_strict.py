@@ -68,13 +68,16 @@ LEAN_DIR = Path(__file__).resolve().parent.parent / "lean"
 class StrictVerifyResult:
     ok: bool
     version: str = STRICT_VERIFIER_VERSION
-    mode: str = "ml"  # "ml" | "alg" | "alg_bytecode"
+    mode: str = "ml"  # "ml" | "ml_opt" | "ml_v2" | "ml_exec" | "alg" | "alg_src" | "alg_opt" | "alg_v2" | "alg_exec" | "alg_bytecode"
     theorem_name: str = ""
     axioms: List[str] = field(default_factory=list)
     fp_contract: str = ""
     hw_contract: str = ""
     error: str = ""
     lean_source: str = ""
+    scope: str = "src_to_target"  # "src_to_target" | "v1_genome_to_target" | "v2_genome_to_target" | "src_to_target_exec"
+    genome_decode_verified: bool = False
+    exec_simulation_verified: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -349,7 +352,12 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str], tensor_shapes: Dict[str, L
             f"{_ml_expr_to_lean(e.true_val, dim_syms, tensor_shapes)} {_ml_expr_to_lean(e.false_val, dim_syms, tensor_shapes)})"
         )
     if isinstance(e, ast.LetExpr):
-        raise ValueError("Unsupported branch-local LetExpr in strict_v1 ML verification (fail-closed)")
+        binds_s: List[str] = []
+        for s in e.stmts:
+            if not isinstance(s, ast.LetStmt) or len(s.targets) != 1:
+                raise ValueError(f"Unsupported stmt inside ML LetExpr in strict_v1: {type(s).__name__}")
+            binds_s.append(f"({_lean_str(s.targets[0])}, {_ml_expr_to_lean(s.rhs, dim_syms, tensor_shapes)})")
+        return f"(SrcMLExpr.letExpr {_lean_list(binds_s)} {_ml_expr_to_lean(e.result, dim_syms, tensor_shapes)})"
     if isinstance(e, ast.ContractExpr):
         l = e.lhs
         r = e.rhs
@@ -379,7 +387,7 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str], tensor_shapes: Dict[str, L
     if isinstance(e, ast.TupleExpr):
         return f"(SrcMLExpr.tuple {_lean_list([_ml_expr_to_lean(x, dim_syms, tensor_shapes) for x in e.elems])})"
     if isinstance(e, ast.GatherExpr):
-        idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in e.indices])
+        idxs = _lean_list([f"(some {_ml_expr_to_lean(ix, dim_syms, tensor_shapes)})" for ix in e.indices])
         return f"(SrcMLExpr.load {_lean_str(e.tensor)} {idxs})"
     raise ValueError(f"Unsupported ML expr in strict_v1: {type(e).__name__}")
 
@@ -560,7 +568,34 @@ def _alg_expr_to_lean(
         f = _alg_expr_to_lean(e.false_val, int_vars, bool_vars, idx_vars, dim_syms, tensor_shapes, prefer_512)
         return f"(AlgExpr.maskF {c} {t} {f})"
     if isinstance(e, ast.LetExpr):
-        raise ValueError("Unsupported branch-local LetExpr in strict_v1 algorithmic verification (fail-closed)")
+        iv_l, bv_l, ixv_l = set(int_vars), set(bool_vars), dict(idx_vars)
+        binds_s: List[str] = []
+        for s in e.stmts:
+            if not isinstance(s, ast.LetStmt) or len(s.targets) != 1:
+                raise ValueError(f"Unsupported stmt inside Alg LetExpr in strict_v1: {type(s).__name__}")
+            nm = s.targets[0]
+            kind = _alg_infer_expr_kind(s.rhs, iv_l, bv_l, ixv_l, dim_syms)
+            rhs_s = _alg_expr_to_lean(
+                s.rhs, iv_l, bv_l, ixv_l, dim_syms, tensor_shapes, prefer_512,
+                expect_int=(kind == "int"), expect_idx=(kind == "idx"),
+            )
+            if kind == "bool":
+                bv_l.add(nm)
+                dt_s = "DType.bool"
+            elif kind == "int":
+                iv_l.add(nm)
+                dt_s = "DType.i32"
+            elif kind == "idx":
+                ixv_l[nm] = "P"
+                dt_s = "DType.i32"
+            else:
+                dt_s = "DType.f32"
+            binds_s.append(f"({_lean_str(nm)}, {dt_s}, {rhs_s})")
+        res_s = _alg_expr_to_lean(
+            e.result, iv_l, bv_l, ixv_l, dim_syms, tensor_shapes, prefer_512,
+            expect_int=expect_int, expect_idx=expect_idx,
+        )
+        return f"(AlgExpr.letExpr {_lean_list(binds_s)} {res_s})"
     if isinstance(e, ast.SafeIdxExpr):
         sm = "SafeIdxOp.clampIdx" if e.op == "clamp_idx" else "SafeIdxOp.wrapIdx"
         arg = _alg_expr_to_lean(e.expr, int_vars, bool_vars, idx_vars, dim_syms, tensor_shapes, prefer_512, expect_int=True)
@@ -846,7 +881,17 @@ def _kexpr_to_lean(e: kir_mod.KExpr, prefer_512: bool = False) -> str:
             f"{_kexpr_to_lean(e.true_val, prefer_512)} {_kexpr_to_lean(e.false_val, prefer_512)})"
         )
     if isinstance(e, kir_mod.KLetExpr):
-        raise ValueError("Unsupported branch-local KLetExpr in strict_v1 KIR verification (fail-closed)")
+        binds_s: List[str] = []
+        for s in e.stmts:
+            if not isinstance(s, kir_mod.KDeclScalar) or s.init is None:
+                raise ValueError(f"Unsupported stmt inside KLetExpr in strict_v1: {type(s).__name__}")
+            binds_s.append(
+                f"({_lean_str(s.name)}, {_dtype_to_lean(s.dtype)}, {_kexpr_to_lean(s.init, prefer_512)})"
+            )
+        return (
+            f"(KExpr.letExpr {_dtype_to_lean(e.dtype)} {_lean_list(binds_s)} "
+            f"{_kexpr_to_lean(e.result, prefer_512)})"
+        )
     if isinstance(e, kir_mod.KLoadGmem):
         return (
             f"(KExpr.loadGmem {_lean_str(e.tensor)} {_kexpr_to_lean(e.offset_u64, prefer_512)} "
@@ -1028,8 +1073,48 @@ def serialize_kprogram(km: kir_mod.KernelModule, hw_target: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
+# 4b. Serialize Raw `.gbean` v2 Genome (`GBeanFile`) -> Lean `V2Genome`
+# ---------------------------------------------------------------------------
+
+def serialize_v2_genome(gf: Any) -> str:
+    """Serialize a `.gbean` v2 `GBeanFile` verbatim into Lean `Bean.Verified.V2Genome`."""
+    from bean_gbean_v2 import (
+        CANONICAL_V2_BANKS, DEFAULT_V2_F_CONSTS, DEFAULT_V2_I_CONSTS, ISADictionary,
+    )
+    if getattr(gf, "version", 1) != 2:
+        raise ValueError(f"serialize_v2_genome requires version 2 GBeanFile, got v{getattr(gf, 'version', None)}")
+    ins = _lean_list([_param_to_lean(p) for p in gf.inputs])
+    outs = _lean_list([_param_to_lean(p) for p in gf.outputs])
+    sts = _lean_list([_param_to_lean(p) for p in getattr(gf, "states", [])])
+    orcs = _lean_list([
+        f"({_lean_str(o.name)}, {_lean_str(str(o.arg_dim))})"
+        for o in getattr(gf, "oracles", [])
+    ])
+    isa_d = gf.isa_dict if gf.isa_dict is not None else ISADictionary.full_universal()
+    entries_s = _lean_list([
+        f"{{ localId := {int(e.local_id)}, opName := {_lean_str(e.op_name)}, active := {'true' if e.active else 'false'} }}"
+        for e in isa_d.entries.values()
+    ])
+    tombs_s = _lean_list([str(int(t)) for t in sorted(getattr(isa_d, "tombstones", set()))])
+    dict_s = f"{{ entries := {entries_s}, tombstones := {tombs_s} }}"
+    cp = gf.const_pool if gf.const_pool is not None else list(DEFAULT_V2_F_CONSTS)
+    icp = gf.int_const_pool if gf.int_const_pool is not None else list(DEFAULT_V2_I_CONSTS)
+    cp_s = _lean_list([_float_to_ratlit(float(v)) for v in cp])
+    icp_s = _lean_list([_lean_int(int(v)) for v in icp])
+    genes_s = _lean_list([str(int(b) & 0xFF) for b in gf.genes])
+    banks = getattr(gf, "reg_banks", None) or CANONICAL_V2_BANKS
+    banks_s = f"{{ maxF := {int(banks[0])}, maxB := {int(banks[1])}, maxOpt := {int(banks[2])} }}"
+    return (
+        f"{{ name := {_lean_str(gf.name)}, inputs := {ins}, outputs := {outs}, "
+        f"states := {sts}, oracles := {orcs}, isaDict := {dict_s}, "
+        f"constPool := {cp_s}, intConstPool := {icp_s}, genes := {genes_s}, banks := {banks_s} }}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # 5. Independent Recursive-Descent Target Code Parser (CPU C++ / CUDA / ROCm)
-#    Parses emitted store LHS offsets and RHS values into ordered `TargetExpr` ASTs!
+#    Parses emitted expressions, control-flow, loops (bounds+strides), branches,
+#    reductions, declarations, and stores into structured Lean ASTs!
 # ---------------------------------------------------------------------------
 
 _C_OFFSET_CAST_TYPES = {"u64", "uint64_t", "size_t"}
@@ -1071,6 +1156,9 @@ _C_UNARY_FNS = {
     "ceilf": "ceil", "std::ceil": "ceil", "ceil": "ceil",
     "roundf": "round", "std::round": "round", "round": "round",
     "truncf": "trunc", "std::trunc": "trunc", "trunc": "trunc",
+    "std::isfinite": "isfinite", "isfinite": "isfinite",
+    "std::isnan": "isnan", "isnan": "isnan",
+    "std::isinf": "isinf", "isinf": "isinf",
 }
 
 _C_BINARY_FNS = {
@@ -1084,12 +1172,30 @@ _C_BINARY_FNS = {
     "bean_wrap_idx": "wrap_idx",
 }
 
+_C_ALG_CALL_MAP = {
+    "bean_prng_u01": "bean_prng_u01",
+    "bean_prng_norm": "bean_prng_norm",
+    "bean_prng_idx": "bean_prng_idx",
+    "bean_argmin": "bean_argmin",
+    "bean_argmax": "bean_argmax",
+    "bean_reduce_min": "bean_reduce_min",
+    "bean_min": "bean_reduce_min",
+    "bean_reduce_max": "bean_reduce_max",
+    "bean_max": "bean_reduce_max",
+    "bean_reduce_sum": "bean_reduce_sum",
+    "bean_sum": "bean_reduce_sum",
+    "bean_reduce_mean": "bean_reduce_mean",
+    "bean_mean": "bean_reduce_mean",
+    "bean_rank_of": "bean_rank_of",
+    "bean_invoke_oracle": "bean_invoke_oracle",
+}
+
 _C_TOKEN_RE = re.compile(
     r"""\s*(?:
         (?P<num>(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[fFuUlL]*)
       | (?P<id>(?:std::)?[A-Za-z_][A-Za-z0-9_]*(?:\.[xyz])?)
-      | (?P<op2><<|>>|<=|>=|==|!=|&&|\|\|)
-      | (?P<op1>[+\-*/%&|^!<>=()\[\],?:])
+      | (?P<op2>->|<<|>>|<=|>=|==|!=|&&|\|\|)
+      | (?P<op1>[+\-*/%&|^!~<>=()\[\]{},?:;])
       | (?P<bad>.)
     )""",
     re.VERBOSE,
@@ -1120,7 +1226,8 @@ def _lex_c_expr(expr: str) -> List[Tuple[str, str]]:
 
 class _TargetExprParser:
     """Fail-closed recursive-descent C++/CUDA/HIP expression parser -> Lean `TargetExpr`.
-    Preserves ALL semantic type conversions (`(int)`, `(float)`, `bean_f32_to_bf16`, etc.);
+    Preserves ALL semantic type conversions (`(int)`, `(float)`, `bean_f32_to_bf16`, etc.),
+    C++17 branch-local `KLetExpr` lambdas, bitwise ops, and algorithmic runtime calls;
     strips ONLY `(u64)`/`(size_t)`/`(uint64_t)` widening casts inside offset contexts!"""
 
     def __init__(self, toks: List[Tuple[str, str]], prefer_512: bool = False, in_offset: bool = False):
@@ -1165,6 +1272,31 @@ class _TargetExprParser:
         while self.peek() is not None and self.peek()[0] == "OP" and self.peek()[1] in ops:
             op = self.eat("OP")[1]
             rhs = sub_fn()
+            # Canonical C++ INT32_MIN idiom `(-2147483647 - 1)` -> `litI (-2147483648)`
+            if op == "-" and lhs == "(TargetExpr.litI (-2147483647 : Int))" and rhs == "(TargetExpr.litI 1)":
+                lhs = "(TargetExpr.litI (-2147483648 : Int))"
+                continue
+            # CUDA `isfinite`/`isnan`/`isinf` idiom: `(isfinite((float)(a)) != 0)` -> `unop "isfinite" ...`
+            if op == "!=" and rhs == "(TargetExpr.litI 0)" and lhs.startswith(
+                ('(TargetExpr.unop "isfinite" ', '(TargetExpr.unop "isnan" ', '(TargetExpr.unop "isinf" ')
+            ):
+                continue
+            # Bitwise shift with `& 31` mask idiom emitted by `_emit_kexpr` for `shl`/`shr`:
+            if op == ">>" and lhs.startswith('(TargetExpr.cast "i32" ') and rhs.startswith('(TargetExpr.binop "&" (TargetExpr.cast "i32" ') and rhs.endswith(" (TargetExpr.litI 31))"):
+                inner_r = rhs[len('(TargetExpr.binop "&" '):-len(" (TargetExpr.litI 31))")]
+                lhs = f'(TargetExpr.binop "shr" {lhs} {inner_r})'
+                continue
+            if op == "<<" and lhs.startswith('(TargetExpr.cast "u32" (TargetExpr.cast "i32" ') and rhs.startswith('(TargetExpr.binop "&" (TargetExpr.cast "i32" ') and rhs.endswith(" (TargetExpr.litI 31))"):
+                inner_l = lhs[len('(TargetExpr.cast "u32" '):-1]
+                inner_r = rhs[len('(TargetExpr.binop "&" '):-len(" (TargetExpr.litI 31))")]
+                lhs = f'(TargetExpr.binop "shl" {inner_l} {inner_r})'
+                continue
+            # Bitwise `&`/`|`/`^` on `(int)(...)` operands -> `bit_and`/`bit_or`/`bit_xor`
+            # (leaving raw SMEM swizzle `^`, `&`, `>>` untouched!).
+            if op in ("&", "|", "^") and lhs.startswith('(TargetExpr.cast "i32" ') and rhs.startswith('(TargetExpr.cast "i32" '):
+                bmap = {"&": "bit_and", "|": "bit_or", "^": "bit_xor"}
+                lhs = f"(TargetExpr.binop {_lean_str(bmap[op])} {lhs} {rhs})"
+                continue
             lhs = f"(TargetExpr.binop {_lean_str(op)} {lhs} {rhs})"
         return lhs
 
@@ -1202,6 +1334,19 @@ class _TargetExprParser:
         t = self.peek()
         if t is None:
             raise ValueError("Unexpected EOF in unary")
+        # Two-word C-style cast `(unsigned int)x` (used in `_emit_kexpr` `shl`)
+        if (
+            t == ("OP", "(")
+            and self.peek(1) == ("ID", "unsigned")
+            and self.peek(2) == ("ID", "int")
+            and self.peek(3) == ("OP", ")")
+        ):
+            self.eat("OP", "(")
+            self.eat("ID", "unsigned")
+            self.eat("ID", "int")
+            self.eat("OP", ")")
+            arg = self._parse_unary()
+            return f'(TargetExpr.cast "u32" {arg})'
         # C-style type cast `(T)x`: ONLY strip `(u64)`/`(size_t)`/`(uint64_t)` inside offset contexts;
         # ALWAYS preserve `(int)`, `(float)`, `(double)`, and any value-context cast as `TargetExpr.cast`!
         if (
@@ -1217,6 +1362,9 @@ class _TargetExprParser:
             arg = self._parse_unary()
             if self.in_offset and ty in _C_OFFSET_CAST_TYPES:
                 return arg
+            # Unwrap outer `(int)` around `shl` (`((int)(((unsigned int)(int)(l)) << ...))`)
+            if ty == "int" and arg.startswith('(TargetExpr.binop "shl" '):
+                return arg
             return f"(TargetExpr.cast {_lean_str(_C_SEMANTIC_CAST_MAP[ty])} {arg})"
         if t == ("OP", "-"):
             self.eat("OP", "-")
@@ -1230,6 +1378,10 @@ class _TargetExprParser:
             self.eat("OP", "!")
             arg = self._parse_unary()
             return f"(TargetExpr.unop {_lean_str('!')} {arg})"
+        if t == ("OP", "~"):
+            self.eat("OP", "~")
+            arg = self._parse_unary()
+            return f"(TargetExpr.unop {_lean_str('bit_not')} {arg})"
         if t == ("OP", "+"):
             self.eat("OP", "+")
             return self._parse_unary()
@@ -1242,13 +1394,53 @@ class _TargetExprParser:
             return f"(TargetExpr.litF {_float_to_ratlit(float(s), prefer_512=self.prefer_512)})"
         return f"(TargetExpr.litI {_lean_int(int(s))})"
 
+    def _parse_c_lambda_type(self) -> str:
+        t = self.eat("ID")[1]
+        if t == "unsigned" and self.peek() == ("ID", "short"):
+            self.eat("ID", "short")
+            return "unsigned short"
+        if t not in ("float", "int", "uint64_t", "u64", "bool"):
+            raise ValueError(f"Unsupported C++ lambda type: {t!r}")
+        return t
+
+    def _parse_cpp17_let_lambda(self) -> str:
+        """Parse `([&]() -> <T> { <T1> n1 = e1; ... return (<res>); }())` -> `TargetExpr.letExpr`."""
+        self.eat("OP", "[")
+        self.eat("OP", "&")
+        self.eat("OP", "]")
+        self.eat("OP", "(")
+        self.eat("OP", ")")
+        self.eat("OP", "->")
+        ret_ty = self._parse_c_lambda_type()
+        self.eat("OP", "{")
+        binds: List[str] = []
+        while self.peek() is not None and self.peek() != ("ID", "return"):
+            bty = self._parse_c_lambda_type()
+            bnm = self.eat("ID")[1]
+            self.eat("OP", "=")
+            be = self._parse_ternary()
+            self.eat("OP", ";")
+            binds.append(f"({_lean_str(bty)}, {_lean_str(bnm)}, {be})")
+        self.eat("ID", "return")
+        res_e = self._parse_ternary()
+        self.eat("OP", ";")
+        self.eat("OP", "}")
+        self.eat("OP", "(")
+        self.eat("OP", ")")
+        return f"(TargetExpr.letExpr {_lean_str(ret_ty)} {_lean_list(binds)} {res_e})"
+
     def _parse_postfix(self) -> str:
         t = self.peek()
         if t is None:
             raise ValueError("Unexpected EOF in primary")
+        if t == ("OP", "[") and self.peek(1) == ("OP", "&"):
+            return self._parse_cpp17_let_lambda()
         if t == ("OP", "("):
             self.eat("OP", "(")
-            inner = self._parse_ternary()
+            if self.peek() == ("OP", "[") and self.peek(1) == ("OP", "&"):
+                inner = self._parse_cpp17_let_lambda()
+            else:
+                inner = self._parse_ternary()
             self.eat("OP", ")")
             return inner
         if t[0] == "NUM":
@@ -1264,10 +1456,21 @@ class _TargetExprParser:
                 self.eat("OP", "(")
                 args: List[str] = []
                 if self.peek() != ("OP", ")"):
-                    args.append(self._parse_ternary())
-                    while self.peek() == ("OP", ","):
-                        self.eat("OP", ",")
-                        args.append(self._parse_ternary())
+                    arg_idx = 0
+                    while True:
+                        # For `bean_invoke_oracle(..., tn + off, ...)`, arg 2 is a pointer-offset expr!
+                        prev_off = self.in_offset
+                        if ident == "bean_invoke_oracle" and arg_idx == 2:
+                            self.in_offset = True
+                        try:
+                            args.append(self._parse_ternary())
+                        finally:
+                            self.in_offset = prev_off
+                        arg_idx += 1
+                        if self.peek() == ("OP", ","):
+                            self.eat("OP", ",")
+                        else:
+                            break
                 self.eat("OP", ")")
                 if ident in _C_CAST_FNS and len(args) == 1:
                     return f"(TargetExpr.cast {_lean_str(_C_CAST_FNS[ident])} {args[0]})"
@@ -1287,6 +1490,18 @@ class _TargetExprParser:
                     return f"(TargetExpr.binop {_lean_str('fault_or')} {args[0]} {args[1]})"
                 if ident in ("fmaf", "std::fmaf", "std::fma") and len(args) == 3:
                     return f"(TargetExpr.fma {args[0]} {args[1]} {args[2]})"
+                if ident in _C_ALG_CALL_MAP:
+                    canon_fn = _C_ALG_CALL_MAP[ident]
+                    # Strip outer `(uint32_t)` wrapper emitted around `(int)(...)` on PRNG seed/stream/step args
+                    if canon_fn in ("bean_prng_u01", "bean_prng_norm", "bean_prng_idx"):
+                        norm_args: List[str] = []
+                        for i_a, a_s in enumerate(args):
+                            if i_a < 3 and a_s.startswith('(TargetExpr.cast "u32" (TargetExpr.cast "i32" ') and a_s.endswith(")"):
+                                norm_args.append(a_s[len('(TargetExpr.cast "u32" '):-1])
+                            else:
+                                norm_args.append(a_s)
+                        args = norm_args
+                    return f"(TargetExpr.call {_lean_str(canon_fn)} {_lean_list(args)})"
                 raise ValueError(f"Unsupported C++ function call in target expr: {ident!r}")
             # Array subscript `arr[i0]` or 2D `arr[i0][i1]` (subscripts enter offset context for `(u64)`)
             if self.peek() == ("OP", "["):
@@ -1317,6 +1532,763 @@ def parse_target_expr_to_lean(expr: str, prefer_512: bool = False, in_offset: bo
         return _TargetExprParser(toks, prefer_512=prefer_512, in_offset=in_offset).parse()
     except Exception:
         return "TargetExpr.unknown"
+
+
+# ---------------------------------------------------------------------------
+# 5b. Fail-Closed Structured Target Statement Parser -> Lean `List TargetStmt`
+#     Captures EVERY loop's `(var, start, cmpOp, end, step, body)`, every branch,
+#     early return, declaration, reduction, barrier, and store!
+# ---------------------------------------------------------------------------
+
+def _split_top_level_semicolons(line: str) -> List[str]:
+    """Split a line on `;` outside `()`, `[]`, `{}` (preserving C++17 `KLetExpr` lambdas!)."""
+    parts: List[str] = []
+    cur: List[str] = []
+    dp = db = dc = 0
+    for ch in line:
+        if ch == "(":
+            dp += 1
+        elif ch == ")":
+            dp = max(0, dp - 1)
+        elif ch == "[":
+            db += 1
+        elif ch == "]":
+            db = max(0, db - 1)
+        elif ch == "{":
+            dc += 1
+        elif ch == "}":
+            dc = max(0, dc - 1)
+        if ch == ";" and dp == 0 and db == 0 and dc == 0:
+            s = "".join(cur).strip()
+            if s:
+                parts.append(s)
+            cur = []
+        else:
+            cur.append(ch)
+    rem = "".join(cur).strip()
+    if rem:
+        parts.append(rem)
+    return parts
+
+
+def _brace_delta(s: str) -> int:
+    return s.count("{") - s.count("}")
+
+
+def _extract_balanced_parens(s: str, open_idx: int) -> Tuple[str, int]:
+    """Return `(inside_parens, close_idx)` starting at `s[open_idx] == '('`."""
+    depth = 0
+    for i in range(open_idx, len(s)):
+        if s[i] == "(":
+            depth += 1
+        elif s[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return s[open_idx + 1 : i], i
+    raise ValueError(f"Unbalanced parentheses in {s!r}")
+
+
+def _extract_balanced_brackets(s: str, open_idx: int) -> Tuple[str, int]:
+    """Return `(inside_brackets, close_idx)` starting at `s[open_idx] == '['`."""
+    depth = 0
+    for i in range(open_idx, len(s)):
+        if s[i] == "[":
+            depth += 1
+        elif s[i] == "]":
+            depth -= 1
+            if depth == 0:
+                return s[open_idx + 1 : i], i
+    raise ValueError(f"Unbalanced brackets in {s!r}")
+
+
+def _parse_for_header(header: str, prefer_512: bool = False) -> Optional[Tuple[str, str, str, str, str]]:
+    """Parse `int v = start; v <cmp> end; update` -> `(var, startLean, endLean, stepLean, cmpOp)`.
+    Returns `None` on any malformed/unexpected header (fail-closed)."""
+    parts = _split_top_level_semicolons(header)
+    if len(parts) != 3:
+        return None
+    init_s, cond_s, step_s = parts[0].strip(), parts[1].strip(), parts[2].strip()
+    m_init = re.match(r"^int\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", init_s)
+    if not m_init:
+        return None
+    var = m_init.group(1)
+    start_lean = parse_target_expr_to_lean(m_init.group(2).strip(), prefer_512=prefer_512)
+    m_cond = re.match(r"^" + re.escape(var) + r"\s*(<=|>=|==|!=|<|>)\s*(.+)$", cond_s)
+    if not m_cond:
+        return None
+    cmp_op = m_cond.group(1)
+    end_lean = parse_target_expr_to_lean(m_cond.group(2).strip(), prefer_512=prefer_512)
+    # Parse loop step verbatim!
+    step_lean: Optional[str] = None
+    m_pe = re.match(r"^" + re.escape(var) + r"\s*\+=\s*(.+)$", step_s)
+    if m_pe:
+        step_lean = parse_target_expr_to_lean(m_pe.group(1).strip(), prefer_512=prefer_512)
+    elif step_s in (f"++{var}", f"{var}++"):
+        step_lean = "(TargetExpr.litI 1)"
+    else:
+        m_eq = re.match(r"^" + re.escape(var) + r"\s*=\s*" + re.escape(var) + r"\s*\+\s*(.+)$", step_s)
+        if m_eq:
+            step_lean = parse_target_expr_to_lean(m_eq.group(1).strip(), prefer_512=prefer_512)
+    if step_lean is None or step_lean == "TargetExpr.unknown":
+        return None
+    return var, start_lean, end_lean, step_lean, cmp_op
+
+
+def _collect_braced_block(lines: List[str], start_idx: int) -> Tuple[List[str], int]:
+    """Given `lines[start_idx]` ending with `{`, collect lines up to matching `}` (exclusive).
+    Handles `} else {` on a closing line cleanly! Returns `(inner_lines, closing_line_idx)`."""
+    depth = 1
+    i = start_idx + 1
+    inner: List[str] = []
+    while i < len(lines) and depth > 0:
+        ln = lines[i].strip()
+        if depth == 1 and ln.startswith("}"):
+            return inner, i
+        d = _brace_delta(ln)
+        if depth + d <= 0:
+            return inner, i
+        inner.append(lines[i])
+        depth += d
+        i += 1
+    raise ValueError(f"Unclosed brace block starting at line {start_idx}: {lines[start_idx]!r}")
+
+
+def _extract_warp_reduce_vars(inner_lines: List[str]) -> List[str]:
+    """Extract reduced state variable TargetExprs from a `KWarpReduce` butterfly loop body."""
+    state_exprs: List[str] = []
+    for raw in inner_lines:
+        ln = raw.strip()
+        if not ln:
+            continue
+        m_sh = re.match(r"^(.+?)\s*\+=\s*__shfl_xor(?:_sync)?\s*\(", ln)
+        if m_sh:
+            state_exprs.append(parse_target_expr_to_lean(m_sh.group(1).strip()))
+            continue
+        m_mm = re.match(r"^(.+?)\s*=\s*(?:fmaxf|fminf)\s*\(\s*(.+?)\s*,\s*__shfl_xor(?:_sync)?\s*\(", ln)
+        if m_mm:
+            state_exprs.append(parse_target_expr_to_lean(m_mm.group(1).strip()))
+            continue
+        m_lse = re.match(r"^bean_lse_combine(?:_fast)?\s*\((.*)\)\s*;$", ln)
+        if m_lse:
+            args = _split_top_level_args(m_lse.group(1))
+            if len(args) >= 2:
+                state_exprs.append(parse_target_expr_to_lean(args[0]))
+                state_exprs.append(parse_target_expr_to_lean(args[1]))
+            continue
+        m_w = re.match(r"^bean_(?:welford|entropy)_combine\s*\((.*)\)\s*;$", ln)
+        if m_w:
+            args = _split_top_level_args(m_w.group(1))
+            for a in args[:3]:
+                state_exprs.append(parse_target_expr_to_lean(a))
+            continue
+        m_am = re.match(r"^bean_(?:argmin|argmax)_combine\s*\((.*)\)\s*;$", ln)
+        if m_am:
+            args = _split_top_level_args(m_am.group(1))
+            for a in args[:2]:
+                state_exprs.append(parse_target_expr_to_lean(a))
+            continue
+    return state_exprs
+
+
+def _extract_tc_mma_info(inner_lines: List[str]) -> Optional[Tuple[str, str, List[str]]]:
+    """Extract `(smemA, smemB, [d0, d1, d2, d3])` from a `KTcMmaTile` loop body."""
+    sa = sb = ""
+    accs: List[str] = []
+    for raw in inner_lines:
+        ln = raw.strip()
+        m_va0 = re.search(r"float\s+__va0\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", ln)
+        if m_va0 and not sa:
+            sa = m_va0.group(1)
+        m_vb0 = re.search(r"float\s+__vb0\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", ln)
+        if m_vb0 and not sb:
+            sb = m_vb0.group(1)
+        for m_f in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*fmaf\s*\(\s*__va[01]\s*,\s*__vb[01]\s*,", ln):
+            if m_f.group(1) not in accs:
+                accs.append(m_f.group(1))
+    if sa and sb and len(accs) == 4:
+        return sa, sb, accs
+    return None
+
+
+def _is_canonical_boilerplate_line(ln: str) -> bool:
+    if not ln or ln.startswith("//") or ln.startswith("#pragma"):
+        return True
+    if ln in (
+        "bool __bean_fault = false;",
+        "extern __shared__ float __bean_dyn_smem[];",
+        "if (__budget->start_ns == 0) __budget->start_ns = bean_now_ns();",
+        "if (!bean_tick_step(__budget)) return;",
+    ):
+        return True
+    if ln.startswith("__builtin_prefetch(") and ln.endswith(");"):
+        return True
+    if re.match(r"^if\s*\(\s*!std::isfinite\([A-Za-z_][A-Za-z0-9_]*\)\s*\)\s*\{\s*__budget->fault_code\s*=\s*3;\s*return;\s*\}$", ln):
+        return True
+    return False
+
+
+class _TargetStmtParser:
+    """Fail-closed structured statement parser for emitted CPU C++ / CUDA `.cu` / ROCm `.hip`
+    kernel bodies -> Lean `List TargetStmt`."""
+
+    def __init__(
+        self,
+        gmem_names: Set[str],
+        launch_wave_size: int,
+        prefer_512: bool = False,
+    ):
+        self.gmem_names = set(gmem_names)
+        self.smem_names: Set[str] = set()
+        self.launch_wave_size = launch_wave_size
+        self.prefer_512 = prefer_512
+
+    def parse_block(self, lines: List[str]) -> List[str]:
+        out: List[str] = []
+        i = 0
+        n = len(lines)
+        while i < n:
+            ln = lines[i].strip()
+            if _is_canonical_boilerplate_line(ln):
+                i += 1
+                continue
+
+            # 1. Dynamic SMEM declaration: `float* nm = __bean_dyn_smem + off;`
+            m_dsm = re.match(r"^float\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*__bean_dyn_smem\s*\+\s*(\d+)\s*;$", ln)
+            if m_dsm:
+                nm = m_dsm.group(1)
+                self.smem_names.add(nm)
+                out.append(f"(TargetStmt.declSmem {_lean_str(nm)} true 0)")
+                i += 1
+                continue
+
+            # 2. Static SMEM declaration: `__shared__ <T> nm[N];`
+            m_ssm = re.match(r"^__shared__\s+(?:unsigned\s+short|float|int|u64|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]\s*;$", ln)
+            if m_ssm:
+                nm, elems = m_ssm.group(1), int(m_ssm.group(2))
+                self.smem_names.add(nm)
+                out.append(f"(TargetStmt.declSmem {_lean_str(nm)} false {elems})")
+                i += 1
+                continue
+
+            # 3. CTA barrier: `__syncthreads();`
+            if ln == "__syncthreads();":
+                out.append("TargetStmt.ctaBarrier")
+                i += 1
+                continue
+
+            # 4. Vector load pack: `float4 __vl_<d0> = reinterpret_cast<const float4*>(tn + base)[vidx];`
+            m_vl = re.match(
+                r"^(float4|float2)\s+(__vl_[A-Za-z0-9_]+)\s*=\s*reinterpret_cast<const\s+(?:float4|float2)\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[(.+?)\]\s*;$",
+                ln,
+            )
+            if m_vl:
+                vw = 4 if m_vl.group(1) == "float4" else 2
+                tmp_nm, tn = m_vl.group(2), m_vl.group(3)
+                base_l = parse_target_expr_to_lean(m_vl.group(4).strip(), in_offset=True)
+                vidx_l = parse_target_expr_to_lean(m_vl.group(5).strip(), in_offset=False)
+                dsts: List[str] = []
+                j = i + 1
+                comps = ("x", "y", "z", "w")[:vw]
+                for cc in comps:
+                    if j < n:
+                        m_c = re.match(
+                            r"^float\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*" + re.escape(tmp_nm) + r"\." + cc + r"\s*;$",
+                            lines[j].strip(),
+                        )
+                        if m_c:
+                            dsts.append(m_c.group(1))
+                            j += 1
+                            continue
+                    break
+                if len(dsts) == vw:
+                    out.append(
+                        f"(TargetStmt.vecLoad {_lean_str(tn)} {base_l} {vidx_l} "
+                        f"{_lean_list([_lean_str(d) for d in dsts])})"
+                    )
+                    i = j
+                    continue
+                out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                i += 1
+                continue
+
+            # 5. Vector store pack: `reinterpret_cast<float4*>(tn + base)[vidx] = make_float4(...);`
+            m_vs = re.match(
+                r"^reinterpret_cast<(float4|float2)\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[(.+?)\]\s*=\s*make_(?:float4|float2)\s*\((.*)\)\s*;$",
+                ln,
+            )
+            if m_vs:
+                tn = m_vs.group(2)
+                base_l = parse_target_expr_to_lean(m_vs.group(3).strip(), in_offset=True)
+                vidx_l = parse_target_expr_to_lean(m_vs.group(4).strip(), in_offset=False)
+                vals_l = [parse_target_expr_to_lean(a, in_offset=False) for a in _split_top_level_args(m_vs.group(5))]
+                out.append(f"(TargetStmt.vecStore {_lean_str(tn)} {base_l} {vidx_l} {_lean_list(vals_l)})")
+                i += 1
+                continue
+
+            # 6. `KBlockReduce` (`smem_tree` mode): `<sm>[0 + tid] = <sv_0>; ... __syncthreads(); for (int __s = ...)`
+            m_stree = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*0\s*\+\s*tid\s*\]\s*=\s*(.+?)\s*;$", ln)
+            if m_stree and m_stree.group(1) in self.smem_names:
+                sm = m_stree.group(1)
+                j = i
+                svs_raw: List[str] = []
+                while j < n:
+                    m_si = re.match(
+                        r"^" + re.escape(sm) + r"\s*\[\s*\d+\s*\+\s*tid\s*\]\s*=\s*(.+?)\s*;$",
+                        lines[j].strip(),
+                    )
+                    if not m_si:
+                        break
+                    rhs_sv = m_si.group(1).strip()
+                    m_iaf = re.match(r"^__int_as_float\s*\((.+)\)$", rhs_sv)
+                    if m_iaf:
+                        rhs_sv = m_iaf.group(1).strip()
+                    svs_raw.append(rhs_sv)
+                    j += 1
+                if j + 1 < n and lines[j].strip() == "__syncthreads();":
+                    m_sfor = re.match(r"^for\s*\(\s*int\s+__s\s*=\s*(\d+)\s*;\s*__s\s*>\s*0\s*;\s*__s\s*>>=\s*1\s*\)\s*\{$", lines[j + 1].strip())
+                    if m_sfor:
+                        blk = int(m_sfor.group(1)) * 2
+                        _, close_idx = _collect_braced_block(lines, j + 1)
+                        k = close_idx + 1
+                        # Consume broadcast lines `<sv_i> = <sm>[i*blk];`
+                        for _ in svs_raw:
+                            if k < n and re.match(r"^.+?=\s*(?:__float_as_int\s*\(\s*)?" + re.escape(sm) + r"\s*\[\s*\d+\s*\]\s*\)?\s*;$", lines[k].strip()):
+                                k += 1
+                        svs_l = [parse_target_expr_to_lean(v) for v in svs_raw]
+                        out.append(
+                            f"(TargetStmt.blockReduce {blk} {self.launch_wave_size} {_lean_str(sm)} {_lean_list(svs_l)})"
+                        )
+                        i = k
+                        continue
+
+            # 7. `KTcMmaTile` loop: `for (int __ks = 0; __ks < <bk>; __ks += 16) { ... }`
+            m_tc = re.match(r"^for\s*\(\s*int\s+__ks\s*=\s*0\s*;\s*__ks\s*<\s*(\d+)\s*;\s*__ks\s*\+=\s*16\s*\)\s*\{$", ln)
+            if m_tc:
+                bk = int(m_tc.group(1))
+                inner, close_idx = _collect_braced_block(lines, i)
+                tc_info = _extract_tc_mma_info(inner)
+                if tc_info is not None:
+                    sa, sb, accs = tc_info
+                    out.append(
+                        f"(TargetStmt.tcMmaLoop {bk} {_lean_str(sa)} {_lean_str(sb)} "
+                        f"{_lean_list([_lean_str(a) for a in accs])})"
+                    )
+                else:
+                    out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                i = close_idx + 1
+                continue
+
+            # 8. `KWarpReduce` or `KBlockReduce` (`warp_shfl` mode):
+            #    `for (int __off = <hw>; __off > 0; __off >>= 1) { ... }`
+            m_wr = re.match(r"^for\s*\(\s*int\s+__off\s*=\s*(\d+)\s*;\s*__off\s*>\s*0\s*;\s*__off\s*>>=\s*1\s*\)\s*\{$", ln)
+            if m_wr:
+                hw = int(m_wr.group(1))
+                ws = hw * 2
+                inner, close_idx = _collect_braced_block(lines, i)
+                svs_l = _extract_warp_reduce_vars(inner)
+                nxt_i = close_idx + 1
+                while nxt_i < n and _is_canonical_boilerplate_line(lines[nxt_i].strip()):
+                    nxt_i += 1
+                # Check if followed by `if ((tid & <ws-1>) == 0) { ... }` (=> `KBlockReduce` warp_shfl!)
+                if nxt_i < n and re.match(r"^if\s*\(\s*\(\s*tid\s*&\s*" + str(ws - 1) + r"\s*\)\s*==\s*0\s*\)\s*\{$", lines[nxt_i].strip()):
+                    lead_inner, lead_close = _collect_braced_block(lines, nxt_i)
+                    sm = ""
+                    for ll in lead_inner:
+                        m_sm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[", ll.strip())
+                        if m_sm:
+                            sm = m_sm.group(1)
+                            break
+                    k = lead_close + 1
+                    if k < n and lines[k].strip() == "__syncthreads();":
+                        k += 1
+                    warps = 0
+                    if k < n and re.match(r"^if\s*\(\s*tid\s*==\s*0\s*\)\s*\{$", lines[k].strip()):
+                        t0_inner, t0_close = _collect_braced_block(lines, k)
+                        for tl in t0_inner:
+                            m_w = re.search(r"for\s*\(\s*int\s+__w\s*=\s*0\s*;\s*__w\s*<\s*(\d+)\s*;", tl)
+                            if m_w:
+                                warps = int(m_w.group(1))
+                                break
+                        k = t0_close + 1
+                    if k < n and lines[k].strip() == "__syncthreads();":
+                        k += 1
+                    # Consume broadcast lines
+                    for _ in svs_l:
+                        if k < n and sm and re.match(r"^.+?=\s*(?:__float_as_int\s*\(\s*)?" + re.escape(sm) + r"\s*\[\s*\d+\s*\]\s*\)?\s*;$", lines[k].strip()):
+                            k += 1
+                    blk = warps * ws
+                    out.append(f"(TargetStmt.blockReduce {blk} {ws} {_lean_str(sm)} {_lean_list(svs_l)})")
+                    i = k
+                    continue
+                out.append(f"(TargetStmt.warpReduce {hw} {_lean_list(svs_l)})")
+                i = close_idx + 1
+                continue
+
+            # 9. General `for (...) { ... }` loop (captures exact `var`, `start`, `end`, **`step`**, `cmpOp`!)
+            if ln.startswith("for ") or ln.startswith("for("):
+                open_p = ln.find("(")
+                try:
+                    hdr, close_p = _extract_balanced_parens(ln, open_p)
+                except ValueError:
+                    out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                    i += 1
+                    continue
+                after = ln[close_p + 1 :].strip()
+                parsed_hdr = _parse_for_header(hdr, prefer_512=self.prefer_512)
+                if parsed_hdr is not None and after == "{":
+                    var, s_l, e_l, step_l, cmp_op = parsed_hdr
+                    inner, close_idx = _collect_braced_block(lines, i)
+                    body_stmts = self.parse_block(inner)
+                    out.append(
+                        f"(TargetStmt.forLoop {_lean_str(var)} {s_l} {e_l} {step_l} "
+                        f"{_lean_str(cmp_op)} {_lean_list(body_stmts)})"
+                    )
+                    i = close_idx + 1
+                    continue
+                out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                i += 1
+                continue
+
+            # 10. `if (...) return;` (early return) OR `if (...) { ... } [else { ... }]`
+            if ln.startswith("if ") or ln.startswith("if("):
+                open_p = ln.find("(")
+                try:
+                    cond_s, close_p = _extract_balanced_parens(ln, open_p)
+                except ValueError:
+                    out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                    i += 1
+                    continue
+                after = ln[close_p + 1 :].strip()
+                cond_l = parse_target_expr_to_lean(cond_s, prefer_512=self.prefer_512)
+                if after == "return;":
+                    out.append(f"(TargetStmt.earlyReturn {cond_l})")
+                    i += 1
+                    continue
+                if after == "{":
+                    tb_lines, close_idx = _collect_braced_block(lines, i)
+                    tb_stmts = self.parse_block(tb_lines)
+                    eb_stmts: List[str] = []
+                    close_ln = lines[close_idx].strip()
+                    if re.match(r"^\}\s*else\s*\{$", close_ln):
+                        eb_lines, close_idx = _collect_braced_block(lines, close_idx)
+                        eb_stmts = self.parse_block(eb_lines)
+                    out.append(
+                        f"(TargetStmt.ifStmt {cond_l} {_lean_list(tb_stmts)} {_lean_list(eb_stmts)})"
+                    )
+                    i = close_idx + 1
+                    continue
+                out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                i += 1
+                continue
+
+            # 11. Algorithmic CPU guarded store block:
+            #     `{ float __sv = (<val>); if (...!std::isfinite(__sv)) { __budget->fault_code = 3; return; }`
+            #     `  tn[off] = __sv; }`   (or `+= __sv; }`)
+            m_gsv = re.match(
+                r"^\{\s*float\s+__sv\s*=\s*\((.+)\);\s*if\s*\((?:__bean_fault\s*\|\|\s*)?!std::isfinite\(__sv\)\)\s*\{\s*__budget->fault_code\s*=\s*3;\s*return;\s*\}$",
+                ln,
+            )
+            if m_gsv and i + 1 < n:
+                nxt_ln = lines[i + 1].strip()
+                m_gout = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[", nxt_ln)
+                if m_gout and m_gout.group(1) in self.gmem_names:
+                    tn = m_gout.group(1)
+                    off_s, rb = _extract_balanced_brackets(nxt_ln, m_gout.end() - 1)
+                    rest_g = nxt_ln[rb + 1 :].strip()
+                    if rest_g in ("= __sv; }", "+= __sv; }"):
+                        is_at = rest_g.startswith("+=")
+                        off_l = parse_target_expr_to_lean(off_s, in_offset=True)
+                        val_l = parse_target_expr_to_lean(m_gsv.group(1).strip(), prefer_512=False, in_offset=False)
+                        out.append(
+                            f"(TargetStmt.storeGmem {_lean_str(tn)} {'true' if is_at else 'false'} {off_l} {val_l})"
+                        )
+                        i += 2
+                        continue
+
+            # 11b. Single-line algorithmic checked-idiv non-f32 guarded store:
+            #     `{ auto __sv = (<val>); if (__bean_fault) { __budget->fault_code = 3; return; } tn[off] = __sv; }`
+            m_gsv2 = re.match(
+                r"^\{\s*auto\s+__sv\s*=\s*\((.+)\);\s*if\s*\(__bean_fault\)\s*\{\s*__budget->fault_code\s*=\s*3;\s*return;\s*\}\s*(.+?)\s*\}$",
+                ln,
+            )
+            if m_gsv2:
+                st_tail = m_gsv2.group(2).strip()
+                m_gout2 = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[", st_tail)
+                if m_gout2 and m_gout2.group(1) in self.gmem_names:
+                    tn = m_gout2.group(1)
+                    off_s, rb = _extract_balanced_brackets(st_tail, m_gout2.end() - 1)
+                    rest_g = st_tail[rb + 1 :].strip()
+                    if rest_g == "= __sv;":
+                        off_l = parse_target_expr_to_lean(off_s, in_offset=True)
+                        val_l = parse_target_expr_to_lean(m_gsv2.group(1).strip(), prefer_512=False, in_offset=False)
+                        out.append(f"(TargetStmt.storeGmem {_lean_str(tn)} false {off_l} {val_l})")
+                        i += 1
+                        continue
+
+            # 12. Bare `{ ... }` block (GPU `KIf(true, ...)`):
+            if ln == "{":
+                inner, close_idx = _collect_braced_block(lines, i)
+                body_stmts = self.parse_block(inner)
+                out.append(f"(TargetStmt.ifStmt (TargetExpr.litB true) {_lean_list(body_stmts)} [])")
+                i = close_idx + 1
+                continue
+
+            # 13. Local array declaration: `<T> nm[d0];` or `<T> nm[d0][d1];` (+ optional canonical init loops!)
+            m_arr = re.match(
+                r"^(unsigned\s+short|float|int|u64|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\](?:\s*\[\s*(\d+)\s*\])?\s*;$",
+                ln,
+            )
+            if m_arr:
+                tty = re.sub(r"\s+", " ", m_arr.group(1))
+                nm = m_arr.group(2)
+                dims = [int(m_arr.group(3))] + ([int(m_arr.group(4))] if m_arr.group(4) else [])
+                init_opt = "none"
+                j = i + 1
+                while j < n and lines[j].strip().startswith("#pragma"):
+                    j += 1
+                if len(dims) == 1 and j < n:
+                    m_i1 = re.match(
+                        r"^for\s*\(\s*int\s+__i\s*=\s*0\s*;\s*__i\s*<\s*" + str(dims[0])
+                        + r"\s*;\s*\+\+__i\s*\)\s*" + re.escape(nm) + r"\s*\[\s*__i\s*\]\s*=\s*(.+?)\s*;$",
+                        lines[j].strip(),
+                    )
+                    if m_i1:
+                        init_opt = f"(some {parse_target_expr_to_lean(m_i1.group(1).strip(), prefer_512=self.prefer_512)})"
+                        j += 1
+                    else:
+                        j = i + 1
+                elif len(dims) == 2 and j < n:
+                    m_i2a = re.match(
+                        r"^for\s*\(\s*int\s+__i\s*=\s*0\s*;\s*__i\s*<\s*" + str(dims[0]) + r"\s*;\s*\+\+__i\s*\)$",
+                        lines[j].strip(),
+                    )
+                    if m_i2a:
+                        k = j + 1
+                        while k < n and lines[k].strip().startswith("#pragma"):
+                            k += 1
+                        if k < n:
+                            m_i2b = re.match(
+                                r"^for\s*\(\s*int\s+__j\s*=\s*0\s*;\s*__j\s*<\s*" + str(dims[1])
+                                + r"\s*;\s*\+\+__j\s*\)\s*" + re.escape(nm) + r"\s*\[\s*__i\s*\]\s*\[\s*__j\s*\]\s*=\s*(.+?)\s*;$",
+                                lines[k].strip(),
+                            )
+                            if m_i2b:
+                                init_opt = f"(some {parse_target_expr_to_lean(m_i2b.group(1).strip(), prefer_512=self.prefer_512)})"
+                                j = k + 1
+                            else:
+                                j = i + 1
+                        else:
+                            j = i + 1
+                    else:
+                        j = i + 1
+                else:
+                    j = i + 1
+                out.append(
+                    f"(TargetStmt.declArray {_lean_str(tty)} {_lean_str(nm)} "
+                    f"{_lean_list([str(d) for d in dims])} {init_opt})"
+                )
+                i = j
+                continue
+
+            # 14. Single-line (possibly multi-statement, e.g. `m = -1e30f; l = 0.0f;`) simple statements!
+            sub_stmts = _split_top_level_semicolons(ln)
+            if not sub_stmts or not ln.endswith(";"):
+                out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                i += 1
+                continue
+            for sub in sub_stmts:
+                out.append(self._parse_simple_stmt(sub))
+            i += 1
+        return out
+
+    def _parse_simple_stmt(self, s: str) -> str:
+        s = s.strip()
+        # (a) Scalar declaration with or without initializer: `<T> nm = expr` or `<T> nm`
+        m_decl = re.match(
+            r"^(?:const\s+)?(unsigned\s+short|float|int|u64|bool)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(.+))?$",
+            s,
+        )
+        if m_decl:
+            tty = re.sub(r"\s+", " ", m_decl.group(1))
+            nm = m_decl.group(2)
+            rhs = m_decl.group(3)
+            if rhs is None:
+                return f"(TargetStmt.declScalar {_lean_str(tty)} {_lean_str(nm)} none)"
+            rhs_s = rhs.strip()
+            is_bare_num = bool(re.match(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[fF]?$", rhs_s))
+            is_align_guard = (tty == "bool" and nm.startswith("al_"))
+            rhs_l = parse_target_expr_to_lean(
+                rhs_s, prefer_512=(self.prefer_512 and tty == "float" and is_bare_num),
+                in_offset=is_align_guard,
+            )
+            return f"(TargetStmt.declScalar {_lean_str(tty)} {_lean_str(nm)} (some {rhs_l}))"
+
+        # (b) atomicAdd(&tn[off], rhs)
+        m_at = re.match(r"^atomicAdd\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", s)
+        if m_at and m_at.group(1) in self.gmem_names:
+            tn = m_at.group(1)
+            inner = s[s.find("(") + 1 : s.rfind(")")]
+            args = _split_top_level_args(inner)
+            if len(args) == 2:
+                lb = args[0].find("[")
+                rb = args[0].rfind("]")
+                off_s = args[0][lb + 1 : rb] if (lb != -1 and rb > lb) else ""
+                return (
+                    f"(TargetStmt.storeGmem {_lean_str(tn)} true "
+                    f"{parse_target_expr_to_lean(off_s, in_offset=True)} "
+                    f"{parse_target_expr_to_lean(args[1], in_offset=False)})"
+                )
+            return f"(TargetStmt.unknownStmt {_lean_str(s[:80])})"
+
+        # (c) OnlineLSE combine: `bean_lse_combine[_fast](dm, dl, sm, sl)`
+        m_lse = re.match(r"^(bean_lse_combine(?:_fast)?)\s*\((.*)\)$", s)
+        if m_lse:
+            fn = m_lse.group(1)
+            args = _split_top_level_args(m_lse.group(2))
+            if len(args) == 4:
+                op_c = "TargetAccumOp.lseCombineFast" if fn.endswith("_fast") else "TargetAccumOp.lseCombine"
+                dst_l = (
+                    f"(TargetExpr.binop {_lean_str(',')} "
+                    f"{parse_target_expr_to_lean(args[0])} {parse_target_expr_to_lean(args[1])})"
+                )
+                src_l = (
+                    f"(TargetExpr.binop {_lean_str(',')} "
+                    f"{parse_target_expr_to_lean(args[2])} {parse_target_expr_to_lean(args[3])})"
+                )
+                return f"(TargetStmt.accum {op_c} {dst_l} {src_l})"
+            return f"(TargetStmt.unknownStmt {_lean_str(s[:80])})"
+
+        # (d) Compound assignments: `<lhs> (+=|-=|*=|/=) <rhs>`
+        #     Careful not to match `=` inside `==`/`!=`/`<=`/`>=`!
+        m_cmp = re.match(r"^([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])*)\s*(\+=|-=|\*=|/=)\s*(.+)$", s)
+        if m_cmp:
+            lhs_s, op_s, rhs_s = m_cmp.group(1).strip(), m_cmp.group(2), m_cmp.group(3).strip()
+            # Global atomic store: `out[off] += val`
+            m_g = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[", lhs_s)
+            if m_g and m_g.group(1) in self.gmem_names and op_s == "+=":
+                tn = m_g.group(1)
+                off_s, _ = _extract_balanced_brackets(lhs_s, m_g.end() - 1)
+                return (
+                    f"(TargetStmt.storeGmem {_lean_str(tn)} true "
+                    f"{parse_target_expr_to_lean(off_s, in_offset=True)} "
+                    f"{parse_target_expr_to_lean(rhs_s, in_offset=False)})"
+                )
+            # CPU SIMD dot accumulation: `acc += bean_dot_{simd,bf16,f16}(a + lo, b + ro, klen[, sw])`
+            m_dot = re.match(r"^bean_dot_(?:simd|bf16|f16)\s*\((.*)\)$", rhs_s)
+            if m_dot and op_s == "+=":
+                dargs = _split_top_level_args(m_dot.group(1))
+                if len(dargs) >= 3:
+                    a_l = _parse_ptr_plus_off(dargs[0])
+                    b_l = _parse_ptr_plus_off(dargs[1])
+                    k_l = parse_target_expr_to_lean(dargs[2], in_offset=False)
+                    src_l = f"(TargetExpr.binop {_lean_str(',')} {a_l} (TargetExpr.binop {_lean_str(',')} {b_l} {k_l}))"
+                    return f"(TargetStmt.accum TargetAccumOp.dotAccum {parse_target_expr_to_lean(lhs_s)} {src_l})"
+                return f"(TargetStmt.unknownStmt {_lean_str(s[:80])})"
+            op_map = {
+                "+=": "TargetAccumOp.addEq",
+                "-=": "TargetAccumOp.subEq",
+                "*=": "TargetAccumOp.mulEq",
+                "/=": "TargetAccumOp.divEq",
+            }
+            return (
+                f"(TargetStmt.accum {op_map[op_s]} "
+                f"{parse_target_expr_to_lean(lhs_s)} {parse_target_expr_to_lean(rhs_s)})"
+            )
+
+        # (e) Assignment / GMEM store / SMEM store / Max / Min / FMA:
+        #     Find the top-level `=` (not `==`, `!=`, `<=`, `>=`) outside `()`, `[]`, `{}`.
+        dp = db = dc = 0
+        eq_pos = -1
+        for idx_c, ch in enumerate(s):
+            if ch == "(":
+                dp += 1
+            elif ch == ")":
+                dp = max(0, dp - 1)
+            elif ch == "[":
+                db += 1
+            elif ch == "]":
+                db = max(0, db - 1)
+            elif ch == "{":
+                dc += 1
+            elif ch == "}":
+                dc = max(0, dc - 1)
+            elif ch == "=" and dp == 0 and db == 0 and dc == 0:
+                prev_c = s[idx_c - 1] if idx_c > 0 else ""
+                next_c = s[idx_c + 1] if idx_c + 1 < len(s) else ""
+                if prev_c not in ("=", "!", "<", ">") and next_c != "=":
+                    eq_pos = idx_c
+                    break
+        if eq_pos > 0:
+            lhs_s = s[:eq_pos].strip()
+            rhs_s = s[eq_pos + 1 :].strip()
+            # Subscripted LHS: GMEM store vs SMEM store vs local array assign
+            m_sub = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[", lhs_s)
+            if m_sub:
+                tn = m_sub.group(1)
+                try:
+                    off_s, rb = _extract_balanced_brackets(lhs_s, m_sub.end() - 1)
+                except ValueError:
+                    return f"(TargetStmt.unknownStmt {_lean_str(s[:80])})"
+                if rb == len(lhs_s) - 1:
+                    if tn in self.gmem_names:
+                        return (
+                            f"(TargetStmt.storeGmem {_lean_str(tn)} false "
+                            f"{parse_target_expr_to_lean(off_s, in_offset=True)} "
+                            f"{parse_target_expr_to_lean(rhs_s, prefer_512=False, in_offset=False)})"
+                        )
+                    if tn in self.smem_names:
+                        return (
+                            f"(TargetStmt.storeSmem {_lean_str(tn)} "
+                            f"{parse_target_expr_to_lean(off_s, in_offset=True)} "
+                            f"{parse_target_expr_to_lean(rhs_s, prefer_512=False, in_offset=False)})"
+                        )
+            # Max monoid update: `dst = (fmaxf|std::fmax)(dst, src)`
+            m_max = re.match(r"^(?:fmaxf|std::fmax)\s*\((.*)\)$", rhs_s)
+            if m_max:
+                margs = _split_top_level_args(m_max.group(1))
+                if len(margs) == 2 and margs[0].strip() == lhs_s:
+                    return (
+                        f"(TargetStmt.accum TargetAccumOp.maxUpdate "
+                        f"{parse_target_expr_to_lean(lhs_s)} {parse_target_expr_to_lean(margs[1].strip())})"
+                    )
+            # Min monoid update: `dst = (fminf|std::fmin)(dst, src)`
+            m_min = re.match(r"^(?:fminf|std::fmin)\s*\((.*)\)$", rhs_s)
+            if m_min:
+                margs = _split_top_level_args(m_min.group(1))
+                if len(margs) == 2 and margs[0].strip() == lhs_s:
+                    return (
+                        f"(TargetStmt.accum TargetAccumOp.minUpdate "
+                        f"{parse_target_expr_to_lean(lhs_s)} {parse_target_expr_to_lean(margs[1].strip())})"
+                    )
+            # FMA assign: `dst = (fmaf|std::fmaf|std::fma)(a, b, c)`
+            if re.match(r"^(?:fmaf|std::fmaf|std::fma)\s*\(.*\)$", rhs_s):
+                return (
+                    f"(TargetStmt.accum TargetAccumOp.fmaAssign "
+                    f"{parse_target_expr_to_lean(lhs_s)} {parse_target_expr_to_lean(rhs_s)})"
+                )
+            # General local scalar / array assignment
+            return (
+                f"(TargetStmt.assign "
+                f"{parse_target_expr_to_lean(lhs_s, in_offset=False)} "
+                f"{parse_target_expr_to_lean(rhs_s, prefer_512=self.prefer_512, in_offset=False)})"
+            )
+
+        return f"(TargetStmt.unknownStmt {_lean_str(s[:80])})"
+
+
+def parse_target_body_to_lean(
+    body: str,
+    gmem_names: Set[str],
+    launch_wave_size: int,
+    prefer_512: bool = False,
+) -> List[str]:
+    """Parse an entire C++/CUDA/ROCm kernel body string into a list of Lean `TargetStmt` terms."""
+    parser = _TargetStmtParser(
+        gmem_names=gmem_names,
+        launch_wave_size=launch_wave_size,
+        prefer_512=prefer_512,
+    )
+    return parser.parse_block(body.splitlines())
 
 
 def _extract_kernel_fn_block(code: str, kernel_name: str) -> Tuple[str, str, int]:
@@ -1602,7 +2574,7 @@ def scan_target_module(
                 ))
             continue
 
-        # (g) Max monoid update: `<dst> = (fmaxf|std::fmax)(<dst>, <src>);`
+        # (g) Max / Min monoid updates: `<dst> = (fmaxf|std::fmax|fminf|std::fmin)(<dst>, <src>);`
         m_max = re.match(r"^(.+?)\s*=\s*(?:fmaxf|std::fmax)\s*\((.*)\)\s*;$", line)
         if m_max:
             dst_s = m_max.group(1).strip()
@@ -1610,6 +2582,17 @@ def scan_target_module(
             if len(margs) == 2 and margs[0].strip() == dst_s:
                 accums.append((
                     "TargetAccumOp.maxUpdate",
+                    parse_target_expr_to_lean(dst_s),
+                    parse_target_expr_to_lean(margs[1].strip()),
+                ))
+                continue
+        m_min = re.match(r"^(.+?)\s*=\s*(?:fminf|std::fmin)\s*\((.*)\)\s*;$", line)
+        if m_min:
+            dst_s = m_min.group(1).strip()
+            margs = _split_top_level_args(m_min.group(2))
+            if len(margs) == 2 and margs[0].strip() == dst_s:
+                accums.append((
+                    "TargetAccumOp.minUpdate",
                     parse_target_expr_to_lean(dst_s),
                     parse_target_expr_to_lean(margs[1].strip()),
                 ))
@@ -1640,6 +2623,12 @@ def scan_target_module(
                     ))
 
     eff_threads = lb_threads if lb_threads > 0 else launch_threads
+    body_stmts = parse_target_body_to_lean(
+        body,
+        gmem_names=set(param_names),
+        launch_wave_size=launch_wave_size,
+        prefer_512=prefer_512,
+    )
     return {
         "arch": _target_arch_to_lean(target),
         "kernelName": kernel_name,
@@ -1656,6 +2645,7 @@ def scan_target_module(
         "stores": stores,
         "accums": accums,
         "decls": decls,
+        "body": body_stmts,
     }
 
 
@@ -1675,6 +2665,7 @@ def serialize_target_module(scan: Dict[str, Any]) -> str:
         f"({_lean_str(nm)}, {expr_l})"
         for nm, expr_l in scan.get("decls", [])
     ])
+    body_s = _lean_list(scan.get("body", []))
     return (
         f"{{ arch := {scan['arch']}, "
         f"kernelName := {_lean_str(scan['kernelName'])}, "
@@ -1688,7 +2679,7 @@ def serialize_target_module(scan: Dict[str, Any]) -> str:
         f"ctaBarrierCount := {scan['ctaBarrierCount']}, "
         f"usesAtomicAdd := {'true' if scan['usesAtomicAdd'] else 'false'}, "
         f"usesFastMathIntrinsic := {'true' if scan['usesFastMathIntrinsic'] else 'false'}, "
-        f"stores := {stores_s}, accums := {accums_s}, decls := {decls_s} }}"
+        f"stores := {stores_s}, accums := {accums_s}, decls := {decls_s}, body := {body_s} }}"
     )
 
 
@@ -1746,15 +2737,19 @@ def verify_ml_strict(
     target_code: str,
     *,
     orig_prog: Optional[ast.BeanProgram] = None,
+    v2_genome: Optional[Any] = None,
     kernel_name: Optional[str] = None,
     fp_contract: str = "auto",
     hw_contract: str = "auto",
     timeout_s: int = 90,
 ) -> StrictVerifyResult:
     """End-to-end Lean 4 formal translation validation for an ML tensor kernel.
-    When `orig_prog` is supplied (e.g. under `--opt --verify-strict`), certifies full
-    semantic preservation from `orig_prog` -> optimized `prog` -> `km` -> emitted target
-    via `end_to_end_ml_opt_sound`!"""
+    - When `v2_genome` (`.gbean` v2 `GBeanFile`) is supplied: certifies raw 6-byte v2 genome
+      decoding (ISA dictionary + tombstones + const pools + banks + `LetExpr`) -> optional
+      optimization -> executable `KernelIR` -> emitted target control-flow via `end_to_end_v2_ml_sound`.
+    - When `orig_prog` is supplied without `v2_genome`: certifies `orig_prog` -> optimized `prog`
+      -> `km` -> emitted target via `end_to_end_ml_opt_sound`.
+    - Otherwise: certifies `prog` -> `km` -> emitted target via `end_to_end_ml_sound`."""
     fn_name = kernel_name or km.name
     fp_lean, fp_label = _fp_contract_to_lean(fp_contract, km)
     hw_lean, hw_label = _hw_contract_to_lean(hw_contract, km.launch.target, km.launch.warp_size)
@@ -1766,6 +2761,7 @@ def verify_ml_strict(
     try:
         src_lean = serialize_src_ml_prog(prog)
         orig_lean = serialize_src_ml_prog(orig_prog) if orig_prog is not None else None
+        v2_lean = serialize_v2_genome(v2_genome) if v2_genome is not None else None
         kir_lean = serialize_kprogram(km, hw_target=hw_target_str)
         scan = scan_target_module(
             target_code,
@@ -1782,6 +2778,61 @@ def verify_ml_strict(
         return StrictVerifyResult(
             ok=False, mode="ml", fp_contract=fp_label, hw_contract=hw_label,
             error=f"Serialization/scanning error: {exc}",
+        )
+
+    if v2_lean is not None:
+        thm = "BeanCert.strict_v2_ml_correct"
+        decoded_lean = orig_lean if orig_lean is not None else src_lean
+        opt_opt_lean = f"(some certOptSrc)" if orig_lean is not None else "none"
+        opt_def_line = f"\ndef certOptSrc : SrcMLProg :=\n  {src_lean}\n" if orig_lean is not None else ""
+        lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 8000000
+set_option maxRecDepth 8192
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certV2Genome : V2Genome :=
+  {v2_lean}
+
+def certDecodedSrc : SrcMLProg :=
+  {decoded_lean}
+{opt_def_line}
+def certKIR : KProgram :=
+  {kir_lean}
+
+def certTgt : TargetModule :=
+  {tgt_lean}
+
+def certFP : FPContract := {fp_lean}
+def certHW : HWContract := {hw_lean}
+
+theorem strict_v2_ml_valid :
+    validateEndToEndV2ML certV2Genome certDecodedSrc {opt_opt_lean} certKIR certTgt certFP certHW = true := by
+  decide
+
+def strict_v2_ml_correct :=
+  end_to_end_v2_ml_sound certV2Genome certDecodedSrc {opt_opt_lean} certKIR certTgt certFP certHW strict_v2_ml_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+        ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+        return StrictVerifyResult(
+            ok=ok,
+            version=STRICT_VERIFIER_VERSION,
+            mode="ml_v2_opt" if orig_lean is not None else "ml_v2",
+            theorem_name=thm,
+            axioms=axioms,
+            fp_contract=fp_label,
+            hw_contract=hw_label,
+            error=err,
+            lean_source=lean_src,
+            scope="v2_genome_to_target",
+            genome_decode_verified=ok,
         )
 
     if orig_lean is not None:
@@ -1864,6 +2915,92 @@ end BeanCert
         hw_contract=hw_label,
         error=err,
         lean_source=lean_src,
+        scope="src_to_target",
+        genome_decode_verified=False,
+    )
+
+
+def verify_ml_direct_exec_strict(
+    prog: ast.BeanProgram,
+    km: kir_mod.KernelModule,
+    target_code: str,
+    *,
+    kernel_name: Optional[str] = None,
+    fp_contract: str = "auto",
+    hw_contract: str = "auto",
+    timeout_s: int = 90,
+) -> StrictVerifyResult:
+    """Big-step operational source-to-target simulation certificate (`end_to_end_ml_exec_sound`):
+    proves `evalMLProg M src st = .ok outMem -> evalTargetProg M tgt kst = .ok outMem`
+    for EVERY `ArithModel V` and related initial state! Fails closed outside the verified direct-exec subset."""
+    fn_name = kernel_name or km.name
+    fp_lean, fp_label = _fp_contract_to_lean(fp_contract, km)
+    hw_lean, hw_label = _hw_contract_to_lean(hw_contract, km.launch.target, km.launch.warp_size)
+    try:
+        src_lean = serialize_src_ml_prog(prog)
+        kir_lean = serialize_kprogram(km, hw_target=km.launch.target)
+        scan = scan_target_module(
+            target_code,
+            kernel_name=fn_name,
+            target=km.launch.target,
+            output_names=[p.name for p in km.program.outputs],
+            dim_names_hint=km.dim_args,
+            launch_wave_size=km.launch.warp_size,
+            launch_threads=km.launch.threads_per_cta,
+            launch_smem_bytes=km.launch.dynamic_smem_bytes,
+        )
+        tgt_lean = serialize_target_module(scan)
+    except Exception as exc:
+        return StrictVerifyResult(
+            ok=False, mode="ml_exec", fp_contract=fp_label, hw_contract=hw_label,
+            error=f"Serialization/scanning error: {exc}",
+        )
+
+    thm = "BeanCert.strict_ml_exec_correct"
+    lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 4000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certSrc : SrcMLProg :=
+  {src_lean}
+
+def certKIR : KProgram :=
+  {kir_lean}
+
+def certTgt : TargetModule :=
+  {tgt_lean}
+
+def certFP : FPContract := {fp_lean}
+def certHW : HWContract := {hw_lean}
+
+theorem strict_ml_exec_valid :
+    validateEndToEndMLDirectExec certSrc certKIR certTgt certFP certHW = true := by
+  decide
+
+def strict_ml_exec_correct :=
+  end_to_end_ml_exec_sound certSrc certKIR certTgt certFP certHW strict_ml_exec_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="ml_exec",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract=fp_label,
+        hw_contract=hw_label,
+        error=err,
+        lean_source=lean_src,
+        scope="src_to_target_exec",
+        exec_simulation_verified=ok,
     )
 
 
@@ -1990,19 +3127,26 @@ def verify_alg_src_strict(
     km: kir_mod.KernelModule,
     target_code: str,
     *,
+    orig_prog: Optional[ast.BeanProgram] = None,
+    v2_genome: Optional[Any] = None,
     kernel_name: Optional[str] = None,
     fp_contract: str = "auto",
     hw_contract: str = "cpu",
     timeout_s: int = 90,
 ) -> StrictVerifyResult:
-    """End-to-end Lean 4 formal translation validation for a hand-authored algorithmic `.bean`
-    program (`SrcAlgProg` -> executable `KProgram` -> emitted `TargetModule`) via
-    `Bean.Verified.end_to_end_alg_src_sound`!"""
+    """End-to-end Lean 4 formal translation validation for an algorithmic Bean program:
+    - When `v2_genome` (`.gbean` v2 `GBeanFile`) is supplied: certifies raw 6-byte v2 decoding
+      + optional optimization + `KernelIR` + target control-flow via `end_to_end_v2_alg_sound`.
+    - When `orig_prog` is supplied without `v2_genome`: certifies `orig_prog` -> optimized `prog`
+      -> `KProgram` -> `TargetModule` via `end_to_end_alg_opt_sound`.
+    - Otherwise: certifies `SrcAlgProg` -> `KProgram` -> `TargetModule` via `end_to_end_alg_src_sound`."""
     fn_name = kernel_name or km.name
     fp_lean, fp_label = _fp_contract_to_lean(fp_contract, km)
     hw_lean, hw_label = _hw_contract_to_lean(hw_contract, km.launch.target, km.launch.warp_size)
     try:
         src_lean = serialize_src_alg_prog(prog, prefer_512=False, layout=None)
+        orig_lean = serialize_src_alg_prog(orig_prog, prefer_512=False, layout=None) if orig_prog is not None else None
+        v2_lean = serialize_v2_genome(v2_genome) if v2_genome is not None else None
         kir_lean = serialize_kprogram(km, hw_target=km.launch.target, prefer_512=False)
         scan = scan_target_module(
             target_code,
@@ -2019,6 +3163,113 @@ def verify_alg_src_strict(
         return StrictVerifyResult(
             ok=False, mode="alg_src", fp_contract=fp_label, hw_contract=hw_label,
             error=f"Serialization/scanning error: {exc}",
+        )
+
+    if v2_lean is not None:
+        thm = "BeanCert.strict_v2_alg_correct"
+        decoded_lean = orig_lean if orig_lean is not None else src_lean
+        opt_opt_lean = "(some certOptSrc)" if orig_lean is not None else "none"
+        opt_def_line = f"\ndef certOptSrc : SrcAlgProg :=\n  {src_lean}\n" if orig_lean is not None else ""
+        lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 8000000
+set_option maxRecDepth 8192
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certV2Genome : V2Genome :=
+  {v2_lean}
+
+def certDecodedSrc : SrcAlgProg :=
+  {decoded_lean}
+{opt_def_line}
+def certKIR : KProgram :=
+  {kir_lean}
+
+def certTgt : TargetModule :=
+  {tgt_lean}
+
+def certFP : FPContract := {fp_lean}
+def certHW : HWContract := {hw_lean}
+
+theorem strict_v2_alg_valid :
+    validateEndToEndV2Alg certV2Genome certDecodedSrc {opt_opt_lean} certKIR certTgt certFP certHW = true := by
+  decide
+
+def strict_v2_alg_correct :=
+  end_to_end_v2_alg_sound certV2Genome certDecodedSrc {opt_opt_lean} certKIR certTgt certFP certHW strict_v2_alg_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+        ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+        return StrictVerifyResult(
+            ok=ok,
+            version=STRICT_VERIFIER_VERSION,
+            mode="alg_v2_opt" if orig_lean is not None else "alg_v2",
+            theorem_name=thm,
+            axioms=axioms,
+            fp_contract=fp_label,
+            hw_contract=hw_label,
+            error=err,
+            lean_source=lean_src,
+            scope="v2_genome_to_target",
+            genome_decode_verified=ok,
+        )
+
+    if orig_lean is not None:
+        thm = "BeanCert.strict_alg_opt_correct"
+        lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 6000000
+set_option maxRecDepth 8192
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certOrigSrc : SrcAlgProg :=
+  {orig_lean}
+
+def certSrc : SrcAlgProg :=
+  {src_lean}
+
+def certKIR : KProgram :=
+  {kir_lean}
+
+def certTgt : TargetModule :=
+  {tgt_lean}
+
+def certFP : FPContract := {fp_lean}
+def certHW : HWContract := {hw_lean}
+
+theorem strict_alg_opt_valid :
+    validateEndToEndAlgWithOpt certOrigSrc certSrc certKIR certTgt certFP certHW = true := by
+  decide
+
+def strict_alg_opt_correct :=
+  end_to_end_alg_opt_sound certOrigSrc certSrc certKIR certTgt certFP certHW strict_alg_opt_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+        ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+        return StrictVerifyResult(
+            ok=ok,
+            version=STRICT_VERIFIER_VERSION,
+            mode="alg_opt",
+            theorem_name=thm,
+            axioms=axioms,
+            fp_contract=fp_label,
+            hw_contract=hw_label,
+            error=err,
+            lean_source=lean_src,
+            scope="src_to_target",
+            genome_decode_verified=False,
         )
 
     thm = "BeanCert.strict_alg_src_correct"
@@ -2064,6 +3315,91 @@ end BeanCert
         hw_contract=hw_label,
         error=err,
         lean_source=lean_src,
+        scope="src_to_target",
+        genome_decode_verified=False,
+    )
+
+
+def verify_alg_direct_exec_strict(
+    prog: ast.BeanProgram,
+    km: kir_mod.KernelModule,
+    target_code: str,
+    *,
+    kernel_name: Optional[str] = None,
+    fp_contract: str = "auto",
+    hw_contract: str = "cpu",
+    timeout_s: int = 90,
+) -> StrictVerifyResult:
+    """Big-step operational source-to-KIR simulation + full target body verification
+    for algorithmic programs via `end_to_end_alg_exec_sound`."""
+    fn_name = kernel_name or km.name
+    fp_lean, fp_label = _fp_contract_to_lean(fp_contract, km)
+    hw_lean, hw_label = _hw_contract_to_lean(hw_contract, km.launch.target, km.launch.warp_size)
+    try:
+        src_lean = serialize_src_alg_prog(prog, prefer_512=False, layout=None)
+        kir_lean = serialize_kprogram(km, hw_target=km.launch.target, prefer_512=False)
+        scan = scan_target_module(
+            target_code,
+            kernel_name=fn_name,
+            target=km.launch.target,
+            output_names=[p.name for p in km.program.outputs],
+            dim_names_hint=km.dim_args,
+            launch_wave_size=km.launch.warp_size,
+            launch_threads=km.launch.threads_per_cta,
+            launch_smem_bytes=km.launch.dynamic_smem_bytes,
+        )
+        tgt_lean = serialize_target_module(scan)
+    except Exception as exc:
+        return StrictVerifyResult(
+            ok=False, mode="alg_exec", fp_contract=fp_label, hw_contract=hw_label,
+            error=f"Serialization/scanning error: {exc}",
+        )
+
+    thm = "BeanCert.strict_alg_exec_correct"
+    lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 4000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certSrc : SrcAlgProg :=
+  {src_lean}
+
+def certKIR : KProgram :=
+  {kir_lean}
+
+def certTgt : TargetModule :=
+  {tgt_lean}
+
+def certFP : FPContract := {fp_lean}
+def certHW : HWContract := {hw_lean}
+
+theorem strict_alg_exec_valid :
+    validateEndToEndAlgDirectExec certSrc certKIR certTgt certFP certHW = true := by
+  decide
+
+def strict_alg_exec_correct :=
+  end_to_end_alg_exec_sound certSrc certKIR certTgt certFP certHW strict_alg_exec_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="alg_exec",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract=fp_label,
+        hw_contract=hw_label,
+        error=err,
+        lean_source=lean_src,
+        scope="src_to_target_exec",
+        exec_simulation_verified=ok,
     )
 
 
@@ -2170,6 +3506,8 @@ end BeanCert
         hw_contract=hw_label,
         error=err,
         lean_source=lean_src,
+        scope="v1_genome_to_target" if genome_bytes is not None else "src_to_target",
+        genome_decode_verified=bool(ok and genome_bytes is not None),
     )
 
 
