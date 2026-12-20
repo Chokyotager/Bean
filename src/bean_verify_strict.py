@@ -1777,29 +1777,59 @@ class _TargetStmtParser:
                 continue
 
             # 4. Vector load pack: `float4 __vl_<d0> = reinterpret_cast<const float4*>(tn + base)[vidx];`
+            # 4. Vector load pack: `float4|float2|uint4|uint2|unsigned int __vl_... = reinterpret_cast<const ...*>(tn + base)[vidx];`
             m_vl = re.match(
-                r"^(float4|float2)\s+(__vl_[A-Za-z0-9_]+)\s*=\s*reinterpret_cast<const\s+(?:float4|float2)\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[(.+?)\]\s*;$",
+                r"^(float4|float2|uint4|uint2|unsigned int)\s+(__vl_[A-Za-z0-9_]+)\s*=\s*reinterpret_cast<const\s+(float4|float2|uint4|uint2|unsigned int)\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[(.+?)\]\s*;$",
                 ln,
             )
-            if m_vl:
-                vw = 4 if m_vl.group(1) == "float4" else 2
-                tmp_nm, tn = m_vl.group(2), m_vl.group(3)
-                base_l = parse_target_expr_to_lean(m_vl.group(4).strip(), in_offset=True)
-                vidx_l = parse_target_expr_to_lean(m_vl.group(5).strip(), in_offset=False)
+            if m_vl and m_vl.group(1) == m_vl.group(3):
+                vtype = m_vl.group(1)
+                tmp_nm, tn = m_vl.group(2), m_vl.group(4)
+                base_l = parse_target_expr_to_lean(m_vl.group(5).strip(), in_offset=True)
+                vidx_l = parse_target_expr_to_lean(m_vl.group(6).strip(), in_offset=False)
                 dsts: List[str] = []
                 j = i + 1
-                comps = ("x", "y", "z", "w")[:vw]
-                for cc in comps:
-                    if j < n:
-                        m_c = re.match(
-                            r"^float\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*" + re.escape(tmp_nm) + r"\." + cc + r"\s*;$",
-                            lines[j].strip(),
-                        )
-                        if m_c:
-                            dsts.append(m_c.group(1))
-                            j += 1
-                            continue
-                    break
+                if vtype in ("float4", "float2"):
+                    vw = 4 if vtype == "float4" else 2
+                    for cc in ("x", "y", "z", "w")[:vw]:
+                        if j < n:
+                            m_c = re.match(
+                                r"^float\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*" + re.escape(tmp_nm) + r"\." + cc + r"\s*;$",
+                                lines[j].strip(),
+                            )
+                            if m_c:
+                                dsts.append(m_c.group(1))
+                                j += 1
+                                continue
+                        break
+                else:
+                    vw = 8 if vtype == "uint4" else (4 if vtype == "uint2" else 2)
+                    word_exprs = (
+                        [f"{tmp_nm}.{cc}" for cc in ("x", "y", "z", "w")]
+                        if vtype == "uint4"
+                        else ([f"{tmp_nm}.x", f"{tmp_nm}.y"] if vtype == "uint2" else [tmp_nm])
+                    )
+                    ok_unpack = True
+                    for wexpr in word_exprs:
+                        if j + 1 < n:
+                            m_lo = re.match(
+                                r"^float\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*bean_(?:bf16|f16)_to_f32\(\(unsigned short\)\("
+                                + re.escape(wexpr) + r"\s*&\s*0xFFFFu\)\)\s*;$",
+                                lines[j].strip(),
+                            )
+                            m_hi = re.match(
+                                r"^float\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*bean_(?:bf16|f16)_to_f32\(\(unsigned short\)\("
+                                + re.escape(wexpr) + r"\s*>>\s*16\)\)\s*;$",
+                                lines[j + 1].strip(),
+                            )
+                            if m_lo and m_hi:
+                                dsts.extend([m_lo.group(1), m_hi.group(1)])
+                                j += 2
+                                continue
+                        ok_unpack = False
+                        break
+                    if not ok_unpack:
+                        dsts = []
                 if len(dsts) == vw:
                     out.append(
                         f"(TargetStmt.vecLoad {_lean_str(tn)} {base_l} {vidx_l} "
@@ -1811,9 +1841,9 @@ class _TargetStmtParser:
                 i += 1
                 continue
 
-            # 5. Vector store pack: `reinterpret_cast<float4*>(tn + base)[vidx] = make_float4(...);`
+            # 5. Vector store pack: `reinterpret_cast<float4|float2|uint4|uint2|unsigned int*>(tn + base)[vidx] = make_float4|make_float2|bean_pack_(bf16|f16)x(2|4|8)(...);`
             m_vs = re.match(
-                r"^reinterpret_cast<(float4|float2)\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[(.+?)\]\s*=\s*make_(?:float4|float2)\s*\((.*)\)\s*;$",
+                r"^reinterpret_cast<(float4|float2|uint4|uint2|unsigned int)\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[(.+?)\]\s*=\s*(?:make_(?:float4|float2)|bean_pack_(?:bf16|f16)x(?:2|4|8))\s*\((.*)\)\s*;$",
                 ln,
             )
             if m_vs:
@@ -2437,9 +2467,9 @@ def scan_target_module(
                 parse_target_expr_to_lean(rhs_str, in_offset=False),
             ))
             continue
-        # (b) Vectorized store: reinterpret_cast<float4*>(out + <base>)[<vi>] = make_float4(r0, r1, r2, r3);
+        # (b) Vectorized store: reinterpret_cast<float4*|uint4*>(out + <base>)[<vi>] = make_float4(...) | bean_pack_bf16x8(...);
         m_vs = re.search(
-            r"reinterpret_cast<[^>]+>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[([^\]]+)\]\s*=\s*make_(?:float4|float2)\s*\((.*)\)\s*;",
+            r"reinterpret_cast<[^>]+>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[([^\]]+)\]\s*=\s*(?:make_(?:float4|float2)|bean_pack_(?:bf16|f16)x(?:2|4|8))\s*\((.*)\)\s*;",
             line,
         )
         if m_vs and m_vs.group(1) in out_set:
@@ -2841,6 +2871,7 @@ end BeanCert
 open Bean.Verified
 
 set_option maxHeartbeats 4000000
+set_option maxRecDepth 8192
 set_option linter.defProp false
 
 namespace BeanCert
@@ -2877,6 +2908,7 @@ end BeanCert
 open Bean.Verified
 
 set_option maxHeartbeats 4000000
+set_option maxRecDepth 8192
 set_option linter.defProp false
 
 namespace BeanCert

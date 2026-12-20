@@ -753,10 +753,10 @@ def test_suite_6_v03_loop_stride_and_control_flow_mutations():
     #   (4) flash_attn_fwd CUDA warp-ID stride 4 -> 8 (both KIR & emitted `.cu`)
     p_fa, _, km_fa, code_fa = _compile_ml("flash_attn_fwd", "cuda")
     assert verify_ml_strict(p_fa, km_fa, code_fa, kernel_name="flash_attn_fwd").ok
-    assert "j += 4" in code_fa
-    assert not verify_ml_strict(p_fa, km_fa, code_fa.replace("j += 4", "j += 8", 1), kernel_name="flash_attn_fwd").ok
+    assert "_vj += 4" in code_fa
+    assert not verify_ml_strict(p_fa, km_fa, code_fa.replace("_vj += 4", "_vj += 8", 1), kernel_name="flash_attn_fwd").ok
     km_fa_bad = copy.deepcopy(km_fa)
-    j_lp = next(s for s in _walk_k(km_fa_bad.body) if isinstance(s, kir_mod.KLoop) and s.var == "j")
+    j_lp = next(s for s in _walk_k(km_fa_bad.body) if isinstance(s, kir_mod.KLoop) and s.var == "_vj")
     j_lp.step = kir_mod.KLit(8, "i32")
     assert not verify_ml_strict(p_fa, km_fa_bad, emit_cuda(km_fa_bad, "flash_attn_fwd"), kernel_name="flash_attn_fwd").ok
     #   (5) meta_anneal_opt CPU algorithmic stride 1 -> 2 (both KIR & emitted C++)

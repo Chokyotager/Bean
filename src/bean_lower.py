@@ -519,18 +519,65 @@ def _monoid_state_count(c: str) -> int:
     return 2 if c == "OnlineLSE" else 1
 
 
+def _tensor_dtype(tname: str, tp: TypedProgram) -> str:
+    if tname in tp.input_map:
+        return tp.input_map[tname].dtype
+    return tp.output_map[tname].dtype
+
+
+def _can_vec_width(tp: TypedProgram, accesses: List[Tuple[str, Tuple[str, ...]]], vec_w: int) -> bool:
+    if vec_w not in (2, 4, 8) or not accesses:
+        return False
+    dts = [_tensor_dtype(tname, tp) for tname, _ in accesses]
+    if any(dt not in ("f32", "bf16", "f16") for dt in dts):
+        return False
+    if vec_w == 8:
+        # 128-bit uint4 = 8 x 16-bit (bf16/f16 only; f32 maxes at 128-bit float4 = 4 lanes)
+        return all(dt in ("bf16", "f16") for dt in dts)
+    return True
+
+
+def _build_vec_align_cond(
+    tp: TypedProgram,
+    accesses: List[Tuple[str, Tuple[str, ...]]],
+    row_expr: KExpr,
+    col_bound: str,
+    vec_w: int,
+) -> KExpr:
+    """Build per-element-size alignment guard `((ptr + base * elem_bytes) & (vec_w * elem_bytes - 1)) == 0 && (col_bound & (vec_w - 1)) == 0`."""
+    by_eb: Dict[int, KExpr] = {}
+    for tname, keys in accesses:
+        dt = _tensor_dtype(tname, tp)
+        eb = 4 if dt == "f32" else 2
+        if len(keys) == 1:
+            base_off: KExpr = KLit(0, "u64")
+        else:
+            base_off = KBinOp("*", row_expr, KVar(f"(u64){col_bound}"))
+        ptr_expr = KBinOp("+", KVar(f"(u64){tname}"), KBinOp("*", base_off, KLit(eb, "u64")))
+        by_eb[eb] = ptr_expr if eb not in by_eb else KBinOp("|", by_eb[eb], ptr_expr)
+    cond: KExpr = KBinOp("==", KBinOp("&", KVar(col_bound), KLit(vec_w - 1, "i32")), KLit(0, "i32"))
+    for eb, ptr_or in sorted(by_eb.items()):
+        align_mask = vec_w * eb - 1
+        al_i = KBinOp("==", KBinOp("&", ptr_or, KLit(align_mask, "u64")), KLit(0, "u64"))
+        cond = KBinOp("&&", al_i, cond)
+    return cond
+
+
 def _collect_contiguous_accesses(e: Expr, row_var: str, col_var: str, tp: TypedProgram) -> Optional[List[Tuple[str, Tuple[str, ...]]]]:
-    """Return list of contiguous f32 tensor accesses indexed by `col_var` in last dim, or None if non-vectorizable."""
+    """Return list of contiguous f32/bf16/f16 tensor accesses indexed by `col_var` in last dim, or None if non-vectorizable."""
     acc: List[Tuple[str, Tuple[str, ...]]] = []
 
     def visit(x: Expr) -> bool:
-        if isinstance(x, (NumLit, VarRef)):
+        if isinstance(x, NumLit):
             return True
+        if isinstance(x, VarRef):
+            # Disallow direct scalar use of `col_var` outside tensor indices (keeps Lean CanonMLExpr exact)
+            return x.name != col_var
         if isinstance(x, IndexExpr):
             if x.tensor not in tp.input_map:
                 return False
             param = tp.input_map[x.tensor]
-            if param.dtype != "f32":
+            if param.dtype not in ("f32", "bf16", "f16"):
                 return False
             keys = tuple(_idx_key(ix) for ix in x.indices)
             if len(keys) == 1 and keys[0] == col_var:
@@ -568,20 +615,24 @@ def _collect_stmts_contiguous_accesses(
                 if item not in in_acc:
                     in_acc.append(item)
         elif isinstance(st, StoreStmt):
-            if st.is_atomic:
-                return None
-            op = tp.output_map[st.target]
-            if op.dtype != "f32":
-                return None
-            keys = tuple(_idx_key(ix) for ix in st.indices)
-            if not ((len(keys) == 1 and keys[0] == col_var) or (len(keys) == 2 and keys[0] == row_var and keys[1] == col_var)):
-                return None
             res = _collect_contiguous_accesses(st.rhs, row_var, col_var, tp)
             if res is None:
                 return None
             for item in res:
                 if item not in in_acc:
                     in_acc.append(item)
+            if st.is_atomic:
+                # Atomic stores remain scalar per lane (`atomicAdd(&dW[vidx*w + l], ...)`) while inputs/non-atomic outputs vectorize!
+                keys = tuple(_idx_key(ix) for ix in st.indices)
+                if not ((len(keys) == 1 and keys[0] == col_var) or (len(keys) == 2 and keys[0] == row_var and keys[1] == col_var)):
+                    return None
+                continue
+            op = tp.output_map[st.target]
+            if op.dtype not in ("f32", "bf16", "f16"):
+                return None
+            keys = tuple(_idx_key(ix) for ix in st.indices)
+            if not ((len(keys) == 1 and keys[0] == col_var) or (len(keys) == 2 and keys[0] == row_var and keys[1] == col_var)):
+                return None
             if (st.target, keys) not in out_acc:
                 out_acc.append((st.target, keys))
         else:
@@ -1495,7 +1546,42 @@ def _lower_row_block(
     if target in ("cuda", "rocm"):
         ws = int(sched.get(f"{p0.node_id}.wave_size", 64)) if target == "rocm" else 32
         blk = int(sched[f"{p0.node_id}.block_size"])
-        if is_1d_outer:
+        rows_per_cta = int(sched.get(f"{p0.node_id}.rows_per_cta", 1))
+
+        # Determine if grid-stride row-blocked partial atomic accumulation (`rows_per_cta > 1`) applies
+        first_par_idx = next((i for i, st in enumerate(inner_body) if isinstance(st, ParStmt)), len(inner_body))
+        phase_a_stmts = inner_body[:first_par_idx]
+        phase_b_stmts = inner_body[first_par_idx:]
+        can_row_block = (
+            is_1d_outer
+            and rows_per_cta > 1
+            and uses_atomic
+            and ns.is_empty()
+            and len(phase_b_stmts) >= 1
+            and all(isinstance(st, ParStmt) for st in phase_b_stmts)
+            and any(
+                isinstance(ist, StoreStmt) and ist.is_atomic
+                for st in phase_b_stmts if isinstance(st, ParStmt)
+                for ist in st.body
+            )
+            and all(
+                row_var not in _free_vars_expr(ix)
+                for st in phase_b_stmts if isinstance(st, ParStmt)
+                for ist in st.body if isinstance(ist, StoreStmt) and ist.is_atomic
+                for ix in ist.indices
+            )
+        )
+
+        if can_row_block:
+            body.append(KDeclScalar("_r_base", "i32", KBinOp("*", KVar("blockIdx.x"), KLit(rows_per_cta, "i32"))))
+            body.append(KEarlyReturn(KBinOp(">=", KVar("_r_base"), KVar(row_bound)), uniformity="ctaUniform"))
+            body.append(KDeclScalar("_r_len", "i32", KSelect(
+                KBinOp("<", KBinOp("+", KVar("_r_base"), KLit(rows_per_cta, "i32")), KVar(row_bound)),
+                KLit(rows_per_cta, "i32"),
+                KBinOp("-", KVar(row_bound), KVar("_r_base")),
+            )))
+            grid_x_expr = f"({row_bound} + {rows_per_cta - 1}) / {rows_per_cta}"
+        elif is_1d_outer:
             body.append(KDeclScalar(row_var, "i32", KVar("blockIdx.x")))
             body.append(KEarlyReturn(KBinOp(">=", KVar(row_var), KVar(row_bound)), uniformity="ctaUniform"))
             grid_x_expr = row_bound
@@ -1524,281 +1610,526 @@ def _lower_row_block(
             body.append(KDeclSmem("sm_red", "f32", elems_per_stage=blk * max_monoid_slots, stages=1, dynamic=False))
             smem_bytes = blk * max_monoid_slots * 4
 
-        for st in inner_body:
-            if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
-                f = st.rhs
-                minfo = tp.monoids[f.node_id]
-                fast_math = sched.get(f"{f.node_id}.math_mode", "ieee") == "fast"
-                red_mode = sched.get(f"{f.node_id}.reduce_mode", "warp_shfl")
-                vec_w = int(sched.get(f"{f.node_id}.vec_width", 1))
-                unroll = int(sched.get(f"{f.node_id}.unroll", 1))
+        def _emit_fold_stmt(st: LetStmt, out_list: List[KStmt]) -> None:
+            f = st.rhs
+            assert isinstance(f, TileFoldExpr)
+            minfo = tp.monoids[f.node_id]
+            fast_math = sched.get(f"{f.node_id}.math_mode", "ieee") == "fast"
+            red_mode = sched.get(f"{f.node_id}.reduce_mode", "warp_shfl")
+            vec_w = int(sched.get(f"{f.node_id}.vec_width", 1))
+            unroll = int(sched.get(f"{f.node_id}.unroll", 1))
 
-                # Declare local monoid state variables
-                state_vars = [KVar(t) for t in st.targets]
-                for i_t, t in enumerate(st.targets):
-                    st_dt = "i32" if (i_t < len(minfo.state_types) and minfo.state_types[i_t] == "i32") else "f32"
-                    body.append(KDeclScalar(t, st_dt))
-                body.append(KMonoidInit(minfo, state_vars))
+            state_vars = [KVar(t) for t in st.targets]
+            for i_t, t in enumerate(st.targets):
+                st_dt = "i32" if (i_t < len(minfo.state_types) and minfo.state_types[i_t] == "i32") else "f32"
+                out_list.append(KDeclScalar(t, st_dt))
+            out_list.append(KMonoidInit(minfo, state_vars))
 
-                lse_fast = fast_math and ("OnlineLSE" in minfo.components)
-                # Build scalar fold iteration body (supporting explicit `absent` reduction guards)
-                absent_lets_p1: Dict[str, Expr] = {
-                    bst.targets[0]: bst.rhs
-                    for bst in f.body_stmts
-                    if isinstance(bst, LetStmt) and len(bst.targets) == 1 and _expr_has_absent(bst.rhs)
-                }
-                whole_act_p1, res_unwrapped_p1 = _unwrap_absent_mask(f.result, absent_lets_p1)
+            lse_fast = fast_math and ("OnlineLSE" in minfo.components)
+            absent_lets_p1: Dict[str, Expr] = {
+                bst.targets[0]: bst.rhs
+                for bst in f.body_stmts
+                if isinstance(bst, LetStmt) and len(bst.targets) == 1 and _expr_has_absent(bst.rhs)
+            }
+            whole_act_p1, res_unwrapped_p1 = _unwrap_absent_mask(f.result, absent_lets_p1)
 
-                def build_fold_iter(idx_expr: KExpr, vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None) -> List[KStmt]:
-                    sub: List[KStmt] = []
-                    vmap = {f.var: idx_expr}
-                    f_ns = ns.copy()
-                    for bst in f.body_stmts:
-                        assert isinstance(bst, LetStmt)
-                        if bst.targets[0] in absent_lets_p1:
-                            continue
-                        if _bind_nonscalar_let(bst.targets[0], bst.rhs, tp, f_ns):
-                            continue
-                        brhs = _resolve_nonscalar_expr(bst.rhs, tp, f_ns)
-                        sub.append(KDeclScalar(bst.targets[0], _infer_ml_scalar_dtype(brhs, tp),
-                                               _lower_expr(brhs, tp, vmap, {}, fast_math, vec_subst)))
-                    comp_exprs = _monoid_component_inputs(res_unwrapped_p1, minfo)
-                    # Check per-component absent guards
-                    comp_guards: List[Tuple[Optional[Expr], Expr]] = [
-                        _unwrap_absent_mask(ce, absent_lets_p1) for ce in comp_exprs
-                    ]
-                    if whole_act_p1 is None and all(cg is None for cg, _ in comp_guards):
-                        src_vars: List[KExpr] = []
-                        for comp, (_, ce_in) in zip(minfo.components, comp_guards):
-                            kv = _lower_expr(_resolve_nonscalar_expr(ce_in, tp, f_ns), tp, vmap, {}, fast_math, vec_subst)
-                            src_vars.extend(_monoid_comp_src_kexprs(comp, kv, idx_expr))
-                        sub.append(KMonoidCombine(minfo, state_vars, src_vars, fast_math=lse_fast))
-                    else:
-                        pos_s = 0
-                        for comp, (cg, ce_in) in zip(minfo.components, comp_guards):
-                            eff_c = whole_act_p1 if cg is None else (cg if whole_act_p1 is None else BinOp("&&", whole_act_p1, cg))
-                            c_ar = _monoid_comp_state_arity(comp)
-                            c_minfo = MonoidInfo(comp, (comp,), c_ar, 1)
-                            c_sv = state_vars[pos_s : pos_s + c_ar]
-                            pos_s += c_ar
-                            kv = _lower_expr(_resolve_nonscalar_expr(ce_in, tp, f_ns), tp, vmap, {}, fast_math, vec_subst)
-                            c_src = _monoid_comp_src_kexprs(comp, kv, idx_expr)
-                            comb_st = KMonoidCombine(c_minfo, c_sv, c_src, fast_math=lse_fast)
-                            if eff_c is not None:
-                                sub.append(KIf(_lower_expr(_resolve_nonscalar_expr(eff_c, tp, f_ns), tp, vmap, {}, fast_math, vec_subst), uniformity="laneVarying", then_body=[comb_st]))
-                            else:
-                                sub.append(comb_st)
-                    return sub
-
-                # Generic symbolic interval / disjoint-union tile-skipping for masked scalar folds
-                skip_plan = extract_fold_active_interval(f, minfo, tp, [op.var for op in outer_pars])
-                if skip_plan is not None:
-                    rg_k = (
-                        _lower_expr(skip_plan.runtime_full_guard, tp, {}, {}, False)
-                        if skip_plan.runtime_full_guard is not None else None
-                    )
-                    seg_stmts, seg_bounds = skip_plan.lower_union_bounds_kstmts(1, guard_k=rg_k, prefix=f"_fs_{f.node_id}")
-                    body.extend(seg_stmts)
-                    for seg_s, seg_e in seg_bounds:
-                        body.append(KLoop(
-                            var=f.var, start=KBinOp("+", seg_s, KVar("tid")), end=seg_e, step=KLit(blk, "i32"),
-                            body=build_fold_iter(KVar(f.var)), unroll=unroll,
-                            fold_monoid=minfo.name, fold_chunk_size=blk,
-                        ))
-                    body.append(KBlockReduce(
-                        monoid=minfo, state_vars=state_vars, smem_buf="sm_red",
-                        blk_size=blk, reduce_mode=red_mode, fast_math=lse_fast,
-                        warp_size=ws,
-                    ))
-                    continue
-
-                # Check if cleanly vectorizable along f.bound (contiguous 1D/2D f32 accesses)
-                vec_accesses = None
-                if is_1d_outer and vec_w in (2, 4) and not f.body_stmts and minfo.input_arity == 1:
-                    vec_accesses = _collect_contiguous_accesses(f.result, row_var, f.var, tp)
-
-                if vec_accesses is not None and len(vec_accesses) > 0:
-                    guard_name = f"al_{f.node_id}_{vec_w}"
-                    align_mask = vec_w * 4 - 1
-                    ptr_or: KExpr = KLit(0, "u64")
-                    for tname, keys in vec_accesses:
-                        base_off = _tensor_row_base_u64(tname, keys, row_var, f.bound)
-                        ptr_expr = KBinOp("+", KVar(f"(u64){tname}"), KBinOp("*", base_off, KLit(4, "u64")))
-                        ptr_or = ptr_expr if isinstance(ptr_or, KLit) else KBinOp("|", ptr_or, ptr_expr)
-                    al_cond = KBinOp(
-                        "&&",
-                        KBinOp("==", KBinOp("&", ptr_or, KLit(align_mask, "u64")), KLit(0, "u64")),
-                        KBinOp("==", KBinOp("&", KVar(f.bound), KLit(vec_w - 1, "i32")), KLit(0, "i32")),
-                    )
-                    body.append(KDeclScalar(guard_name, "bool", al_cond))
-
-                    vec_loop_body: List[KStmt] = []
-                    lane_maps: List[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = [{} for _ in range(vec_w)]
-                    for a_idx, (tname, keys) in enumerate(vec_accesses):
-                        base_off = _tensor_row_base_u64(tname, keys, row_var, f.bound)
-                        dst_names = [f"v_{f.node_id}_{a_idx}_{l}" for l in range(vec_w)]
-                        vec_loop_body.append(KVecLoadPack(
-                            tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vi_{f.node_id}"),
-                            vec_width=vec_w, dst_vars=dst_names, aligned_guard=guard_name,
-                        ))
-                        for l in range(vec_w):
-                            lane_maps[l][(tname, keys)] = KVar(dst_names[l])
-                    for l in range(vec_w):
-                        idx_l = KBinOp("+", KBinOp("*", KVar(f"vi_{f.node_id}"), KLit(vec_w, "i32")), KLit(l, "i32"))
-                        vec_loop_body.extend(build_fold_iter(idx_l, lane_maps[l]))
-
-                    vec_loop = KLoop(
-                        var=f"vi_{f.node_id}", start=KVar("tid"),
-                        end=KBinOp(">>", KVar(f.bound), KLit(2 if vec_w == 4 else 1, "i32")),
-                        step=KLit(blk, "i32"), body=vec_loop_body, unroll=unroll,
-                        fold_monoid=minfo.name, fold_chunk_size=blk * vec_w,
-                    )
-                    scalar_loop = KLoop(
-                        var=f.var, start=KVar("tid"), end=KVar(f.bound), step=KLit(blk, "i32"),
-                        body=build_fold_iter(KVar(f.var)), unroll=unroll,
-                        fold_monoid=minfo.name, fold_chunk_size=blk,
-                    )
-                    body.append(KIf(KVar(guard_name), uniformity="ctaUniform", then_body=[vec_loop], else_body=[scalar_loop]))
+            def build_fold_iter(
+                idx_expr: KExpr,
+                vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
+                lane_tag: str = "",
+            ) -> List[KStmt]:
+                sub: List[KStmt] = []
+                vmap: Dict[str, KExpr] = {f.var: idx_expr}
+                f_ns = ns.copy()
+                for bst in f.body_stmts:
+                    assert isinstance(bst, LetStmt)
+                    if bst.targets[0] in absent_lets_p1:
+                        continue
+                    if _bind_nonscalar_let(bst.targets[0], bst.rhs, tp, f_ns):
+                        continue
+                    brhs = _resolve_nonscalar_expr(bst.rhs, tp, f_ns)
+                    vname = f"{bst.targets[0]}{lane_tag}"
+                    sub.append(KDeclScalar(vname, _infer_ml_scalar_dtype(brhs, tp),
+                                           _lower_expr(brhs, tp, vmap, {}, fast_math, vec_subst)))
+                    if lane_tag:
+                        vmap[bst.targets[0]] = KVar(vname)
+                comp_exprs = _monoid_component_inputs(res_unwrapped_p1, minfo)
+                comp_guards: List[Tuple[Optional[Expr], Expr]] = [
+                    _unwrap_absent_mask(ce, absent_lets_p1) for ce in comp_exprs
+                ]
+                if whole_act_p1 is None and all(cg is None for cg, _ in comp_guards):
+                    src_vars: List[KExpr] = []
+                    for comp, (_, ce_in) in zip(minfo.components, comp_guards):
+                        kv = _lower_expr(_resolve_nonscalar_expr(ce_in, tp, f_ns), tp, vmap, {}, fast_math, vec_subst)
+                        src_vars.extend(_monoid_comp_src_kexprs(comp, kv, idx_expr))
+                    sub.append(KMonoidCombine(minfo, state_vars, src_vars, fast_math=lse_fast))
                 else:
-                    body.append(KLoop(
-                        var=f.var, start=KVar("tid"), end=KVar(f.bound), step=KLit(blk, "i32"),
+                    pos_s = 0
+                    for comp, (cg, ce_in) in zip(minfo.components, comp_guards):
+                        eff_c = whole_act_p1 if cg is None else (cg if whole_act_p1 is None else BinOp("&&", whole_act_p1, cg))
+                        c_ar = _monoid_comp_state_arity(comp)
+                        c_minfo = MonoidInfo(comp, (comp,), c_ar, 1)
+                        c_sv = state_vars[pos_s : pos_s + c_ar]
+                        pos_s += c_ar
+                        kv = _lower_expr(_resolve_nonscalar_expr(ce_in, tp, f_ns), tp, vmap, {}, fast_math, vec_subst)
+                        c_src = _monoid_comp_src_kexprs(comp, kv, idx_expr)
+                        comb_st = KMonoidCombine(c_minfo, c_sv, c_src, fast_math=lse_fast)
+                        if eff_c is not None:
+                            sub.append(KIf(_lower_expr(_resolve_nonscalar_expr(eff_c, tp, f_ns), tp, vmap, {}, fast_math, vec_subst), uniformity="laneVarying", then_body=[comb_st]))
+                        else:
+                            sub.append(comb_st)
+                return sub
+
+            skip_plan = extract_fold_active_interval(f, minfo, tp, [op.var for op in outer_pars])
+            if skip_plan is not None:
+                rg_k = (
+                    _lower_expr(skip_plan.runtime_full_guard, tp, {}, {}, False)
+                    if skip_plan.runtime_full_guard is not None else None
+                )
+                seg_stmts, seg_bounds = skip_plan.lower_union_bounds_kstmts(1, guard_k=rg_k, prefix=f"_fs_{f.node_id}")
+                out_list.extend(seg_stmts)
+                for seg_s, seg_e in seg_bounds:
+                    out_list.append(KLoop(
+                        var=f.var, start=KBinOp("+", seg_s, KVar("tid")), end=seg_e, step=KLit(blk, "i32"),
                         body=build_fold_iter(KVar(f.var)), unroll=unroll,
                         fold_monoid=minfo.name, fold_chunk_size=blk,
                     ))
-
-                body.append(KBlockReduce(
+                out_list.append(KBlockReduce(
                     monoid=minfo, state_vars=state_vars, smem_buf="sm_red",
                     blk_size=blk, reduce_mode=red_mode, fast_math=lse_fast,
                     warp_size=ws,
                 ))
+                return
 
-            elif isinstance(st, LetStmt):
-                if _bind_nonscalar_let(st.targets[0], st.rhs, tp, ns):
-                    continue
-                p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
-                rhs_res = _resolve_nonscalar_expr(st.rhs, tp, ns)
-                dt = _infer_ml_scalar_dtype(rhs_res, tp)
-                body.append(KDeclScalar(st.targets[0], dt, _lower_expr(rhs_res, tp, {}, {}, p0_fast)))
+            # Check if cleanly vectorizable along f.bound (contiguous f32/bf16/f16 accesses, including body_stmts!)
+            vec_accesses: Optional[List[Tuple[str, Tuple[str, ...]]]] = None
+            if (
+                is_1d_outer
+                and vec_w in (2, 4, 8)
+                and ns.is_empty()
+                and not absent_lets_p1
+                and whole_act_p1 is None
+                and all(comp not in ("ArgMin", "ArgMax") for comp in minfo.components)
+            ):
+                ok_v = True
+                acc_v: List[Tuple[str, Tuple[str, ...]]] = []
+                dummy_ns = _NonScalarEnv()
+                for bst in f.body_stmts:
+                    if not isinstance(bst, LetStmt) or len(bst.targets) != 1 or _bind_nonscalar_let(bst.targets[0], bst.rhs, tp, dummy_ns):
+                        ok_v = False
+                        break
+                    res_b = _collect_contiguous_accesses(bst.rhs, row_var, f.var, tp)
+                    if res_b is None:
+                        ok_v = False
+                        break
+                    for item in res_b:
+                        if item not in acc_v:
+                            acc_v.append(item)
+                if ok_v:
+                    for ce in _monoid_component_inputs(res_unwrapped_p1, minfo):
+                        res_c = _collect_contiguous_accesses(ce, row_var, f.var, tp)
+                        if res_c is None:
+                            ok_v = False
+                            break
+                        for item in res_c:
+                            if item not in acc_v:
+                                acc_v.append(item)
+                if ok_v and _can_vec_width(tp, acc_v, vec_w):
+                    vec_accesses = acc_v
 
-            elif isinstance(st, ParStmt):
-                # Inner 1D parallel loop (e.g. pointwise epilogue over D / M / Dh)
+            if vec_accesses is not None and len(vec_accesses) > 0:
+                guard_name = f"al_{f.node_id}_{vec_w}"
+                vec_shift = vec_w.bit_length() - 1
+                al_cond = _build_vec_align_cond(tp, vec_accesses, KVar(f"(u64){row_var}"), f.bound, vec_w)
+                out_list.append(KDeclScalar(guard_name, "bool", al_cond))
+
+                vec_loop_body: List[KStmt] = []
+                lane_maps: List[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = [{} for _ in range(vec_w)]
+                for a_idx, (tname, keys) in enumerate(vec_accesses):
+                    base_off = _tensor_row_base_u64(tname, keys, row_var, f.bound)
+                    dst_names = [f"v_{f.node_id}_{a_idx}_{l}" for l in range(vec_w)]
+                    vec_loop_body.append(KVecLoadPack(
+                        tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vi_{f.node_id}"),
+                        vec_width=vec_w, dst_vars=dst_names, aligned_guard=guard_name,
+                        dtype=_tensor_dtype(tname, tp),
+                    ))
+                    for l in range(vec_w):
+                        lane_maps[l][(tname, keys)] = KVar(dst_names[l])
+                for l in range(vec_w):
+                    idx_l = KBinOp("+", KBinOp("*", KVar(f"vi_{f.node_id}"), KLit(vec_w, "i32")), KLit(l, "i32"))
+                    vec_loop_body.extend(build_fold_iter(idx_l, lane_maps[l], lane_tag=f"_l{l}"))
+
+                vec_loop = KLoop(
+                    var=f"vi_{f.node_id}", start=KVar("tid"),
+                    end=KBinOp(">>", KVar(f.bound), KLit(vec_shift, "i32")),
+                    step=KLit(blk, "i32"), body=vec_loop_body, unroll=unroll,
+                    fold_monoid=minfo.name, fold_chunk_size=blk * vec_w,
+                )
+                scalar_loop = KLoop(
+                    var=f.var, start=KVar("tid"), end=KVar(f.bound), step=KLit(blk, "i32"),
+                    body=build_fold_iter(KVar(f.var)), unroll=unroll,
+                    fold_monoid=minfo.name, fold_chunk_size=blk,
+                )
+                out_list.append(KIf(KVar(guard_name), uniformity="ctaUniform", then_body=[vec_loop], else_body=[scalar_loop]))
+            else:
+                out_list.append(KLoop(
+                    var=f.var, start=KVar("tid"), end=KVar(f.bound), step=KLit(blk, "i32"),
+                    body=build_fold_iter(KVar(f.var)), unroll=unroll,
+                    fold_monoid=minfo.name, fold_chunk_size=blk,
+                ))
+
+            out_list.append(KBlockReduce(
+                monoid=minfo, state_vars=state_vars, smem_buf="sm_red",
+                blk_size=blk, reduce_mode=red_mode, fast_math=lse_fast,
+                warp_size=ws,
+            ))
+
+        if can_row_block:
+            # Discover Phase-A scalar variables referenced in Phase B
+            phase_b_free: Set[str] = set()
+            for pst in phase_b_stmts:
+                assert isinstance(pst, ParStmt)
+                for ist in pst.body:
+                    if isinstance(ist, LetStmt):
+                        phase_b_free |= _free_vars_expr(ist.rhs)
+                    elif isinstance(ist, StoreStmt):
+                        phase_b_free |= _free_vars_expr(ist.rhs)
+                        for ix in ist.indices:
+                            phase_b_free |= _free_vars_expr(ix)
+
+            saved_vars: List[Tuple[str, str]] = []
+            for st in phase_a_stmts:
+                if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+                    minfo = tp.monoids[st.rhs.node_id]
+                    for i_t, t in enumerate(st.targets):
+                        if t in phase_b_free:
+                            st_dt = "i32" if (i_t < len(minfo.state_types) and minfo.state_types[i_t] == "i32") else "f32"
+                            saved_vars.append((t, st_dt))
+                elif isinstance(st, LetStmt):
+                    if st.targets[0] in phase_b_free:
+                        saved_vars.append((st.targets[0], _infer_ml_scalar_dtype(st.rhs, tp)))
+
+            for v, dt in saved_vars:
+                body.append(KDeclSmem(f"_rb_{v}", dt, elems_per_stage=rows_per_cta, stages=1, dynamic=False))
+
+            # Phase A: compute row-level folds & scalar lets for `_rk = 0 .. _r_len`
+            if phase_a_stmts:
+                phase_a_body: List[KStmt] = [
+                    KDeclScalar(row_var, "i32", KBinOp("+", KVar("_r_base"), KVar("_rk"))),
+                ]
+                for st in phase_a_stmts:
+                    if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+                        _emit_fold_stmt(st, phase_a_body)
+                    elif isinstance(st, LetStmt):
+                        p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+                        dt = _infer_ml_scalar_dtype(st.rhs, tp)
+                        phase_a_body.append(KDeclScalar(st.targets[0], dt, _lower_expr(st.rhs, tp, {}, {}, p0_fast)))
+                    elif isinstance(st, StoreStmt):
+                        p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+                        op = tp.output_map[st.target]
+                        kidxs = [_lower_index_expr(ix, tp, {}, {}, p0_fast) for ix in st.indices]
+                        sval = (
+                            _lower_int_expr(st.rhs, tp, {}, {}, p0_fast)
+                            if op.dtype == "i32" and (_is_int_expr(st.rhs, tp) or _exact_i32_lit(st.rhs) is not None)
+                            else _lower_expr(st.rhs, tp, {}, {}, p0_fast)
+                        )
+                        phase_a_body.append(KIf(
+                            KBinOp("==", KVar("tid"), KLit(0, "i32")),
+                            uniformity="laneVarying",
+                            then_body=[KStoreGmem(
+                                tensor=st.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                val=sval, dtype=op.dtype, is_atomic=st.is_atomic,
+                                ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
+                            )],
+                        ))
+                if saved_vars:
+                    phase_a_body.append(KIf(
+                        KBinOp("==", KVar("tid"), KLit(0, "i32")),
+                        uniformity="laneVarying",
+                        then_body=[KStoreSmem(f"_rb_{v}", None, KVar("_rk"), KVar(v)) for v, _ in saved_vars],
+                    ))
+                phase_a_body.append(KCtaBarrier())
+                body.append(KLoop("_rk", KLit(0, "i32"), KVar("_r_len"), KLit(1, "i32"), phase_a_body))
+
+            # Phase B: column-outer, `_rk`-inner loop accumulating atomic outputs in registers!
+            for st in phase_b_stmts:
+                assert isinstance(st, ParStmt)
                 col_var = st.var
                 col_bound = st.bound
                 vec_w = int(sched.get(f"{st.node_id}.vec_width", 1))
                 unroll = int(sched.get(f"{st.node_id}.unroll", 1))
                 fast_math = sched.get(f"{st.node_id}.math_mode", "ieee") == "fast"
 
-                def build_inner_iter(idx_expr: KExpr, vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
-                                     collect_store: Optional[Dict[Tuple[str, Tuple[str, ...]], List[KExpr]]] = None,
-                                     lane_tag: str = "") -> List[KStmt]:
+                atomic_stores: List[Tuple[int, StoreStmt]] = [
+                    (i_s, ist) for i_s, ist in enumerate(st.body)
+                    if isinstance(ist, StoreStmt) and ist.is_atomic
+                ]
+                atomic_idx_map: Dict[int, int] = {i_s: ai for ai, (i_s, _) in enumerate(atomic_stores)}
+
+                def build_rb_iter(
+                    idx_expr: KExpr,
+                    acc_prefix: str,
+                    vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
+                    collect_store: Optional[Dict[Tuple[str, Tuple[str, ...]], List[KExpr]]] = None,
+                    lane_tag: str = "",
+                ) -> List[KStmt]:
                     sub: List[KStmt] = []
                     vmap: Dict[str, KExpr] = {col_var: idx_expr}
-                    in_ns = ns.copy()
-                    for ist in st.body:
+                    for i_s, ist in enumerate(st.body):
                         if isinstance(ist, LetStmt):
-                            if _bind_nonscalar_let(ist.targets[0], ist.rhs, tp, in_ns):
-                                continue
-                            irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
                             vname = f"{ist.targets[0]}{lane_tag}"
-                            dt = _infer_ml_scalar_dtype(irhs, tp)
-                            sub.append(KDeclScalar(vname, dt,
-                                                   _lower_expr(irhs, tp, vmap, {}, fast_math, vec_subst)))
+                            dt = _infer_ml_scalar_dtype(ist.rhs, tp)
+                            sub.append(KDeclScalar(vname, dt, _lower_expr(ist.rhs, tp, vmap, {}, fast_math, vec_subst)))
                             if lane_tag:
                                 vmap[ist.targets[0]] = KVar(vname)
                         elif isinstance(ist, StoreStmt):
-                            irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
                             op = tp.output_map[ist.target]
                             val = (
-                                _lower_int_expr(irhs, tp, vmap, {}, fast_math, vec_subst)
-                                if op.dtype == "i32" and (_is_int_expr(irhs, tp) or _exact_i32_lit(irhs) is not None)
-                                else _lower_expr(irhs, tp, vmap, {}, fast_math, vec_subst)
+                                _lower_int_expr(ist.rhs, tp, vmap, {}, fast_math, vec_subst)
+                                if op.dtype == "i32" and (_is_int_expr(ist.rhs, tp) or _exact_i32_lit(ist.rhs) is not None)
+                                else _lower_expr(ist.rhs, tp, vmap, {}, fast_math, vec_subst)
                             )
-                            keys = tuple(_idx_key(ix) for ix in ist.indices)
-                            if collect_store is not None and not ist.is_atomic and (ist.target, keys) in collect_store:
-                                collect_store[(ist.target, keys)].append(val)
+                            if ist.is_atomic:
+                                ai = atomic_idx_map[i_s]
+                                acc_nm = f"{acc_prefix}_{ai}{lane_tag}"
+                                sub.append(KAssign(KVar(acc_nm), KBinOp("+", KVar(acc_nm), val)))
                             else:
-                                kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, in_ns), tp, vmap, {}, fast_math, vec_subst) for ix in ist.indices]
-                                sub.append(KStoreGmem(
-                                    tensor=ist.target, offset_u64=_u64_offset(op.shape, kidxs),
-                                    val=val, dtype=op.dtype, is_atomic=ist.is_atomic,
-                                    ownership=OutputOwnership("row_1d_threads", blk, 1, 1, blk, ist.is_atomic),
-                                ))
+                                keys = tuple(_idx_key(ix) for ix in ist.indices)
+                                if collect_store is not None and (ist.target, keys) in collect_store:
+                                    collect_store[(ist.target, keys)].append(val)
+                                else:
+                                    kidxs = [_lower_index_expr(ix, tp, vmap, {}, fast_math, vec_subst) for ix in ist.indices]
+                                    sub.append(KStoreGmem(
+                                        tensor=ist.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                        val=val, dtype=op.dtype, is_atomic=False,
+                                        ownership=OutputOwnership("row_1d_threads", blk, 1, 1, blk, False),
+                                    ))
                     return sub
 
-                vec_info = _collect_stmts_contiguous_accesses(st.body, row_var, col_var, tp) if (is_1d_outer and vec_w in (2, 4) and ns.is_empty()) else None
-                if vec_info is not None and (vec_info[0] or vec_info[1]):
-                    in_acc, out_acc = vec_info
-                    guard_name = f"al_{st.node_id}_{vec_w}"
-                    align_mask = vec_w * 4 - 1
-                    ptr_or: KExpr = KLit(0, "u64")
-                    for tname, keys in in_acc + out_acc:
-                        base_off = _tensor_row_base_u64(tname, keys, row_var, col_bound)
-                        ptr_expr = KBinOp("+", KVar(f"(u64){tname}"), KBinOp("*", base_off, KLit(4, "u64")))
-                        ptr_or = ptr_expr if isinstance(ptr_or, KLit) else KBinOp("|", ptr_or, ptr_expr)
-                    al_cond = KBinOp(
-                        "&&",
-                        KBinOp("==", KBinOp("&", ptr_or, KLit(align_mask, "u64")), KLit(0, "u64")),
-                        KBinOp("==", KBinOp("&", KVar(col_bound), KLit(vec_w - 1, "i32")), KLit(0, "i32")),
+                def build_rb_scalar_loop() -> KLoop:
+                    sc_body: List[KStmt] = []
+                    for ai, _ in enumerate(atomic_stores):
+                        sc_body.append(KDeclScalar(f"_acc_{st.node_id}_{ai}", "f32", KLit(0.0, "f32")))
+                    rk_body: List[KStmt] = [
+                        KDeclScalar(row_var, "i32", KBinOp("+", KVar("_r_base"), KVar("_rk"))),
+                    ]
+                    for v, dt in saved_vars:
+                        rk_body.append(KDeclScalar(v, dt, KLoadSmem(f"_rb_{v}", None, KVar("_rk"))))
+                    rk_body.extend(build_rb_iter(KVar(col_var), f"_acc_{st.node_id}"))
+                    sc_body.append(KLoop("_rk", KLit(0, "i32"), KVar("_r_len"), KLit(1, "i32"), rk_body))
+                    for ai, (_, ast) in enumerate(atomic_stores):
+                        op = tp.output_map[ast.target]
+                        kidxs = [_lower_index_expr(ix, tp, {col_var: KVar(col_var)}, {}, fast_math) for ix in ast.indices]
+                        sc_body.append(KStoreGmem(
+                            tensor=ast.target, offset_u64=_u64_offset(op.shape, kidxs),
+                            val=KVar(f"_acc_{st.node_id}_{ai}"), dtype=op.dtype, is_atomic=True,
+                            ownership=OutputOwnership("row_1d_threads", blk, 1, 1, blk, True),
+                        ))
+                    return KLoop(
+                        var=col_var, start=KVar("tid"), end=KVar(col_bound), step=KLit(blk, "i32"),
+                        body=sc_body, unroll=unroll,
                     )
+
+                vec_info = _collect_stmts_contiguous_accesses(st.body, row_var, col_var, tp) if vec_w in (2, 4, 8) else None
+                if vec_info is not None and (vec_info[0] or vec_info[1]) and _can_vec_width(tp, vec_info[0] + vec_info[1], vec_w):
+                    in_acc, out_acc = vec_info
+                    in_acc_1d = [(t, k) for t, k in in_acc if len(k) == 1]
+                    in_acc_2d = [(t, k) for t, k in in_acc if len(k) == 2]
+                    guard_name = f"al_{st.node_id}_{vec_w}"
+                    vec_shift = vec_w.bit_length() - 1
+                    al_cond = _build_vec_align_cond(tp, in_acc + out_acc, KVar("(u64)_r_base"), col_bound, vec_w)
                     body.append(KDeclScalar(guard_name, "bool", al_cond))
 
                     vec_body: List[KStmt] = []
-                    lane_maps = [{} for _ in range(vec_w)]
-                    for a_idx, (tname, keys) in enumerate(in_acc):
-                        base_off = _tensor_row_base_u64(tname, keys, row_var, col_bound)
-                        dst_names = [f"vi_{st.node_id}_{a_idx}_{l}" for l in range(vec_w)]
+                    lane_maps_1d: List[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = [{} for _ in range(vec_w)]
+                    for a_idx, (tname, keys) in enumerate(in_acc_1d):
+                        dst_names = [f"v1d_{st.node_id}_{a_idx}_{l}" for l in range(vec_w)]
                         vec_body.append(KVecLoadPack(
-                            tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{st.node_id}"),
+                            tensor=tname, base_offset_u64=KLit(0, "u64"), vec_idx=KVar(f"vidx_{st.node_id}"),
                             vec_width=vec_w, dst_vars=dst_names, aligned_guard=guard_name,
+                            dtype=_tensor_dtype(tname, tp),
                         ))
                         for l in range(vec_w):
-                            lane_maps[l][(tname, keys)] = KVar(dst_names[l])
+                            lane_maps_1d[l][(tname, keys)] = KVar(dst_names[l])
+                    for ai, _ in enumerate(atomic_stores):
+                        for l in range(vec_w):
+                            vec_body.append(KDeclScalar(f"_acc_{st.node_id}_{ai}_l{l}", "f32", KLit(0.0, "f32")))
 
+                    rk_vec_body: List[KStmt] = [
+                        KDeclScalar(row_var, "i32", KBinOp("+", KVar("_r_base"), KVar("_rk"))),
+                    ]
+                    for v, dt in saved_vars:
+                        rk_vec_body.append(KDeclScalar(v, dt, KLoadSmem(f"_rb_{v}", None, KVar("_rk"))))
+                    lane_maps_2d: List[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = [dict(lane_maps_1d[l]) for l in range(vec_w)]
+                    for a_idx, (tname, keys) in enumerate(in_acc_2d):
+                        base_off = _tensor_row_base_u64(tname, keys, row_var, col_bound)
+                        dst_names = [f"v2d_{st.node_id}_{a_idx}_{l}" for l in range(vec_w)]
+                        rk_vec_body.append(KVecLoadPack(
+                            tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{st.node_id}"),
+                            vec_width=vec_w, dst_vars=dst_names, aligned_guard=guard_name,
+                            dtype=_tensor_dtype(tname, tp),
+                        ))
+                        for l in range(vec_w):
+                            lane_maps_2d[l][(tname, keys)] = KVar(dst_names[l])
                     out_collect: Dict[Tuple[str, Tuple[str, ...]], List[KExpr]] = {k: [] for k in out_acc}
                     for l in range(vec_w):
                         idx_l = KBinOp("+", KBinOp("*", KVar(f"vidx_{st.node_id}"), KLit(vec_w, "i32")), KLit(l, "i32"))
-                        vec_body.extend(build_inner_iter(idx_l, lane_maps[l], out_collect, lane_tag=f"_l{l}"))
+                        rk_vec_body.extend(build_rb_iter(idx_l, f"_acc_{st.node_id}", lane_maps_2d[l], out_collect, lane_tag=f"_l{l}"))
                     for (tname, keys), vals in out_collect.items():
                         base_off = _tensor_row_base_u64(tname, keys, row_var, col_bound)
-                        vec_body.append(KVecStorePack(
+                        rk_vec_body.append(KVecStorePack(
                             tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{st.node_id}"),
                             vec_width=vec_w, vals=vals, aligned_guard=guard_name,
                             ownership=OutputOwnership("row_1d_threads", blk, vec_w, 1, blk * vec_w, False),
+                            dtype=_tensor_dtype(tname, tp),
                         ))
+                    vec_body.append(KLoop("_rk", KLit(0, "i32"), KVar("_r_len"), KLit(1, "i32"), rk_vec_body))
+
+                    for ai, (_, ast) in enumerate(atomic_stores):
+                        op = tp.output_map[ast.target]
+                        for l in range(vec_w):
+                            idx_l = KBinOp("+", KBinOp("*", KVar(f"vidx_{st.node_id}"), KLit(vec_w, "i32")), KLit(l, "i32"))
+                            kidxs = [_lower_index_expr(ix, tp, {col_var: idx_l}, {}, fast_math) for ix in ast.indices]
+                            vec_body.append(KStoreGmem(
+                                tensor=ast.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                val=KVar(f"_acc_{st.node_id}_{ai}_l{l}"), dtype=op.dtype, is_atomic=True,
+                                ownership=OutputOwnership("row_1d_threads", blk, vec_w, 1, blk * vec_w, True),
+                            ))
 
                     vec_loop = KLoop(
                         var=f"vidx_{st.node_id}", start=KVar("tid"),
-                        end=KBinOp(">>", KVar(col_bound), KLit(2 if vec_w == 4 else 1, "i32")),
+                        end=KBinOp(">>", KVar(col_bound), KLit(vec_shift, "i32")),
                         step=KLit(blk, "i32"), body=vec_body, unroll=unroll,
                     )
-                    scalar_loop = KLoop(
-                        var=col_var, start=KVar("tid"), end=KVar(col_bound), step=KLit(blk, "i32"),
-                        body=build_inner_iter(KVar(col_var)), unroll=unroll,
-                    )
-                    body.append(KIf(KVar(guard_name), uniformity="ctaUniform", then_body=[vec_loop], else_body=[scalar_loop]))
+                    body.append(KIf(KVar(guard_name), uniformity="ctaUniform", then_body=[vec_loop], else_body=[build_rb_scalar_loop()]))
                 else:
-                    body.append(KLoop(
-                        var=col_var, start=KVar("tid"), end=KVar(col_bound), step=KLit(blk, "i32"),
-                        body=build_inner_iter(KVar(col_var)), unroll=unroll,
-                    ))
+                    body.append(build_rb_scalar_loop())
 
-            elif isinstance(st, StoreStmt):
-                p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
-                op = tp.output_map[st.target]
-                kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, {}, p0_fast) for ix in st.indices]
-                srhs = _resolve_nonscalar_expr(st.rhs, tp, ns)
-                sval = (
-                    _lower_int_expr(srhs, tp, {}, {}, p0_fast)
-                    if op.dtype == "i32" and (_is_int_expr(srhs, tp) or _exact_i32_lit(srhs) is not None)
-                    else _lower_expr(srhs, tp, {}, {}, p0_fast)
-                )
-                store_stmt = KStoreGmem(
-                    tensor=st.target, offset_u64=_u64_offset(op.shape, kidxs),
-                    val=sval,
-                    dtype=op.dtype, is_atomic=st.is_atomic,
-                    ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
-                )
-                body.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=[store_stmt]))
+        else:
+            for st in inner_body:
+                if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+                    _emit_fold_stmt(st, body)
+
+                elif isinstance(st, LetStmt):
+                    if _bind_nonscalar_let(st.targets[0], st.rhs, tp, ns):
+                        continue
+                    p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+                    rhs_res = _resolve_nonscalar_expr(st.rhs, tp, ns)
+                    dt = _infer_ml_scalar_dtype(rhs_res, tp)
+                    body.append(KDeclScalar(st.targets[0], dt, _lower_expr(rhs_res, tp, {}, {}, p0_fast)))
+
+                elif isinstance(st, ParStmt):
+                    # Inner 1D parallel loop (e.g. pointwise epilogue over D / M / Dh)
+                    col_var = st.var
+                    col_bound = st.bound
+                    vec_w = int(sched.get(f"{st.node_id}.vec_width", 1))
+                    unroll = int(sched.get(f"{st.node_id}.unroll", 1))
+                    fast_math = sched.get(f"{st.node_id}.math_mode", "ieee") == "fast"
+
+                    def build_inner_iter(idx_expr: KExpr, vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
+                                         collect_store: Optional[Dict[Tuple[str, Tuple[str, ...]], List[KExpr]]] = None,
+                                         lane_tag: str = "") -> List[KStmt]:
+                        sub: List[KStmt] = []
+                        vmap: Dict[str, KExpr] = {col_var: idx_expr}
+                        in_ns = ns.copy()
+                        for ist in st.body:
+                            if isinstance(ist, LetStmt):
+                                if _bind_nonscalar_let(ist.targets[0], ist.rhs, tp, in_ns):
+                                    continue
+                                irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
+                                vname = f"{ist.targets[0]}{lane_tag}"
+                                dt = _infer_ml_scalar_dtype(irhs, tp)
+                                sub.append(KDeclScalar(vname, dt,
+                                                       _lower_expr(irhs, tp, vmap, {}, fast_math, vec_subst)))
+                                if lane_tag:
+                                    vmap[ist.targets[0]] = KVar(vname)
+                            elif isinstance(ist, StoreStmt):
+                                irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
+                                op = tp.output_map[ist.target]
+                                val = (
+                                    _lower_int_expr(irhs, tp, vmap, {}, fast_math, vec_subst)
+                                    if op.dtype == "i32" and (_is_int_expr(irhs, tp) or _exact_i32_lit(irhs) is not None)
+                                    else _lower_expr(irhs, tp, vmap, {}, fast_math, vec_subst)
+                                )
+                                keys = tuple(_idx_key(ix) for ix in ist.indices)
+                                if collect_store is not None and not ist.is_atomic and (ist.target, keys) in collect_store:
+                                    collect_store[(ist.target, keys)].append(val)
+                                else:
+                                    kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, in_ns), tp, vmap, {}, fast_math, vec_subst) for ix in ist.indices]
+                                    sub.append(KStoreGmem(
+                                        tensor=ist.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                        val=val, dtype=op.dtype, is_atomic=ist.is_atomic,
+                                        ownership=OutputOwnership("row_1d_threads", blk, 1, 1, blk, ist.is_atomic),
+                                    ))
+                        return sub
+
+                    vec_info = _collect_stmts_contiguous_accesses(st.body, row_var, col_var, tp) if (is_1d_outer and vec_w in (2, 4, 8) and ns.is_empty()) else None
+                    if vec_info is not None and (vec_info[0] or vec_info[1]) and _can_vec_width(tp, vec_info[0] + vec_info[1], vec_w):
+                        in_acc, out_acc = vec_info
+                        guard_name = f"al_{st.node_id}_{vec_w}"
+                        vec_shift = vec_w.bit_length() - 1
+                        al_cond = _build_vec_align_cond(tp, in_acc + out_acc, KVar(f"(u64){row_var}"), col_bound, vec_w)
+                        body.append(KDeclScalar(guard_name, "bool", al_cond))
+
+                        vec_body: List[KStmt] = []
+                        lane_maps = [{} for _ in range(vec_w)]
+                        for a_idx, (tname, keys) in enumerate(in_acc):
+                            base_off = _tensor_row_base_u64(tname, keys, row_var, col_bound)
+                            dst_names = [f"vi_{st.node_id}_{a_idx}_{l}" for l in range(vec_w)]
+                            vec_body.append(KVecLoadPack(
+                                tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{st.node_id}"),
+                                vec_width=vec_w, dst_vars=dst_names, aligned_guard=guard_name,
+                                dtype=_tensor_dtype(tname, tp),
+                            ))
+                            for l in range(vec_w):
+                                lane_maps[l][(tname, keys)] = KVar(dst_names[l])
+
+                        out_collect: Dict[Tuple[str, Tuple[str, ...]], List[KExpr]] = {k: [] for k in out_acc}
+                        for l in range(vec_w):
+                            idx_l = KBinOp("+", KBinOp("*", KVar(f"vidx_{st.node_id}"), KLit(vec_w, "i32")), KLit(l, "i32"))
+                            vec_body.extend(build_inner_iter(idx_l, lane_maps[l], out_collect, lane_tag=f"_l{l}"))
+                        for (tname, keys), vals in out_collect.items():
+                            base_off = _tensor_row_base_u64(tname, keys, row_var, col_bound)
+                            vec_body.append(KVecStorePack(
+                                tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{st.node_id}"),
+                                vec_width=vec_w, vals=vals, aligned_guard=guard_name,
+                                ownership=OutputOwnership("row_1d_threads", blk, vec_w, 1, blk * vec_w, False),
+                                dtype=_tensor_dtype(tname, tp),
+                            ))
+
+                        vec_loop = KLoop(
+                            var=f"vidx_{st.node_id}", start=KVar("tid"),
+                            end=KBinOp(">>", KVar(col_bound), KLit(vec_shift, "i32")),
+                            step=KLit(blk, "i32"), body=vec_body, unroll=unroll,
+                        )
+                        scalar_loop = KLoop(
+                            var=col_var, start=KVar("tid"), end=KVar(col_bound), step=KLit(blk, "i32"),
+                            body=build_inner_iter(KVar(col_var)), unroll=unroll,
+                        )
+                        body.append(KIf(KVar(guard_name), uniformity="ctaUniform", then_body=[vec_loop], else_body=[scalar_loop]))
+                    else:
+                        body.append(KLoop(
+                            var=col_var, start=KVar("tid"), end=KVar(col_bound), step=KLit(blk, "i32"),
+                            body=build_inner_iter(KVar(col_var)), unroll=unroll,
+                        ))
+
+                elif isinstance(st, StoreStmt):
+                    p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+                    op = tp.output_map[st.target]
+                    kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, {}, p0_fast) for ix in st.indices]
+                    srhs = _resolve_nonscalar_expr(st.rhs, tp, ns)
+                    sval = (
+                        _lower_int_expr(srhs, tp, {}, {}, p0_fast)
+                        if op.dtype == "i32" and (_is_int_expr(srhs, tp) or _exact_i32_lit(srhs) is not None)
+                        else _lower_expr(srhs, tp, {}, {}, p0_fast)
+                    )
+                    store_stmt = KStoreGmem(
+                        tensor=st.target, offset_u64=_u64_offset(op.shape, kidxs),
+                        val=sval,
+                        dtype=op.dtype, is_atomic=st.is_atomic,
+                        ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
+                    )
+                    body.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=[store_stmt]))
 
         launch = LaunchMeta(
             target=target, grid_expr=(grid_x_expr, "1", "1"), block_dims=(blk, 1, 1),
@@ -2921,6 +3252,109 @@ def _lower_par2d(
         bm = int(sched[f"{p0.node_id}.tile_m"])
         bn = int(sched[f"{p1.node_id}.tile_n"])
         thr = bm * bn
+        vec_w_p3 = int(sched.get(f"{p1.node_id}.vec_width", 1))
+
+        # Vectorized 1D-per-row fast path for 0-contract elementwise 2D `par` (e.g. SwiGLU, GeGLU, activations)
+        p3_body_no_hoist = [st for st in p1.body if st not in hoisted_batch_lets]
+        vec_info_p3 = (
+            _collect_stmts_contiguous_accesses(p3_body_no_hoist, m_var, n_var, tp)
+            if (len(contracts) == 0 and len(bpars) == 0 and ns.is_empty() and not uses_atomic and vec_w_p3 in (2, 4, 8))
+            else None
+        )
+        if vec_info_p3 is not None and (vec_info_p3[0] or vec_info_p3[1]) and _can_vec_width(tp, vec_info_p3[0] + vec_info_p3[1], vec_w_p3):
+            in_acc_p3, out_acc_p3 = vec_info_p3
+            body.append(KDeclScalar(m_var, "i32", KVar("blockIdx.x")))
+            body.append(KEarlyReturn(KBinOp(">=", KVar(m_var), KVar(m_bound)), uniformity="ctaUniform"))
+            body.append(KDeclScalar("tid", "i32", KVar("threadIdx.x")))
+            for hbl in hoisted_batch_lets:
+                body.append(KDeclScalar(hbl.targets[0], _infer_ml_scalar_dtype(hbl.rhs, tp), _lower_expr(hbl.rhs, tp, {}, {}, fast_math)))
+
+            guard_name = f"al_{p1.node_id}_{vec_w_p3}"
+            vec_shift = vec_w_p3.bit_length() - 1
+            al_cond = _build_vec_align_cond(tp, in_acc_p3 + out_acc_p3, KVar(f"(u64){m_var}"), n_bound, vec_w_p3)
+            body.append(KDeclScalar(guard_name, "bool", al_cond))
+
+            def build_p3_iter(
+                idx_expr: KExpr,
+                vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
+                collect_store: Optional[Dict[Tuple[str, Tuple[str, ...]], List[KExpr]]] = None,
+                lane_tag: str = "",
+            ) -> List[KStmt]:
+                sub: List[KStmt] = []
+                vmap_i: Dict[str, KExpr] = {n_var: idx_expr}
+                for ist in p3_body_no_hoist:
+                    if isinstance(ist, LetStmt):
+                        vname = f"{ist.targets[0]}{lane_tag}"
+                        dt = _infer_ml_scalar_dtype(ist.rhs, tp)
+                        sub.append(KDeclScalar(vname, dt, _lower_expr(ist.rhs, tp, vmap_i, {}, fast_math, vec_subst)))
+                        if lane_tag:
+                            vmap_i[ist.targets[0]] = KVar(vname)
+                    elif isinstance(ist, StoreStmt):
+                        op = tp.output_map[ist.target]
+                        val = (
+                            _lower_int_expr(ist.rhs, tp, vmap_i, {}, fast_math, vec_subst)
+                            if op.dtype == "i32" and (_is_int_expr(ist.rhs, tp) or _exact_i32_lit(ist.rhs) is not None)
+                            else _lower_expr(ist.rhs, tp, vmap_i, {}, fast_math, vec_subst)
+                        )
+                        keys = tuple(_idx_key(ix) for ix in ist.indices)
+                        if collect_store is not None and not ist.is_atomic and (ist.target, keys) in collect_store:
+                            collect_store[(ist.target, keys)].append(val)
+                        else:
+                            kidxs = [_lower_index_expr(ix, tp, vmap_i, {}, fast_math, vec_subst) for ix in ist.indices]
+                            sub.append(KStoreGmem(
+                                tensor=ist.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                val=val, dtype=op.dtype, is_atomic=ist.is_atomic,
+                                ownership=OutputOwnership("row_1d_threads", thr, 1, 1, thr, ist.is_atomic),
+                            ))
+                return sub
+
+            vec_body_p3: List[KStmt] = []
+            lane_maps_p3: List[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = [{} for _ in range(vec_w_p3)]
+            for a_idx, (tname, keys) in enumerate(in_acc_p3):
+                base_off = _tensor_row_base_u64(tname, keys, m_var, n_bound)
+                dst_names = [f"vi_{p1.node_id}_{a_idx}_{l}" for l in range(vec_w_p3)]
+                vec_body_p3.append(KVecLoadPack(
+                    tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{p1.node_id}"),
+                    vec_width=vec_w_p3, dst_vars=dst_names, aligned_guard=guard_name,
+                    dtype=_tensor_dtype(tname, tp),
+                ))
+                for l in range(vec_w_p3):
+                    lane_maps_p3[l][(tname, keys)] = KVar(dst_names[l])
+
+            out_collect_p3: Dict[Tuple[str, Tuple[str, ...]], List[KExpr]] = {k: [] for k in out_acc_p3}
+            for l in range(vec_w_p3):
+                idx_l = KBinOp("+", KBinOp("*", KVar(f"vidx_{p1.node_id}"), KLit(vec_w_p3, "i32")), KLit(l, "i32"))
+                vec_body_p3.extend(build_p3_iter(idx_l, lane_maps_p3[l], out_collect_p3, lane_tag=f"_l{l}"))
+            for (tname, keys), vals in out_collect_p3.items():
+                base_off = _tensor_row_base_u64(tname, keys, m_var, n_bound)
+                vec_body_p3.append(KVecStorePack(
+                    tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{p1.node_id}"),
+                    vec_width=vec_w_p3, vals=vals, aligned_guard=guard_name,
+                    ownership=OutputOwnership("row_1d_threads", thr, vec_w_p3, 1, thr * vec_w_p3, False),
+                    dtype=_tensor_dtype(tname, tp),
+                ))
+
+            vec_loop_p3 = KLoop(
+                var=f"vidx_{p1.node_id}", start=KVar("tid"),
+                end=KBinOp(">>", KVar(n_bound), KLit(vec_shift, "i32")),
+                step=KLit(thr, "i32"), body=vec_body_p3,
+            )
+            scalar_loop_p3 = KLoop(
+                var=n_var, start=KVar("tid"), end=KVar(n_bound), step=KLit(thr, "i32"),
+                body=build_p3_iter(KVar(n_var)),
+            )
+            body.append(KIf(KVar(guard_name), uniformity="ctaUniform", then_body=[vec_loop_p3], else_body=[scalar_loop_p3]))
+            launch = LaunchMeta(
+                target=target, grid_expr=(m_bound, "1", "1"), block_dims=(thr, 1, 1),
+                dynamic_smem_bytes=0, threads_per_cta=thr, uses_atomic=uses_atomic,
+                atomic_outputs=atomic_outputs, warp_size=ws_p3,
+            )
+            return KernelModule(
+                name=prog.name, target=target, program=prog,
+                params=prog.all_params(), dim_args=tp.dims, launch=launch,
+                body=body, sched_dict=sched, q_vec=list(q_vec),
+                output_ast_exprs=_collect_output_ast_exprs(tp),
+            )
 
         grid_z_expr = _emit_batch_z_prelude()
         body.append(KDeclScalar("m_base", "i32", KBinOp("*", KVar("blockIdx.y"), KLit(bm, "i32"))))
@@ -3203,12 +3637,12 @@ def _split_vec_expr_at(
         if lv and not rv:
             sidx = len(scalar_slots)
             scalar_slots.append(e.rhs)
-            sc_k: KExpr = KLoadSmem(f"sm_sc_{sidx}", None, KVar("j")) if use_smem else KArrayRef(f"sc_{sidx}", [KVar("j")])
+            sc_k: KExpr = KLoadSmem(f"sm_sc_{sidx}", None, KVar("_tj")) if use_smem else KArrayRef(f"sc_{sidx}", [KVar("_tj")])
             return KBinOp(e.op, _split_vec_expr_at(e.lhs, tp, d_kexpr, c_subst, scalar_slots, use_smem, vec_env), sc_k)
         if rv and not lv:
             sidx = len(scalar_slots)
             scalar_slots.append(e.lhs)
-            sc_k = KLoadSmem(f"sm_sc_{sidx}", None, KVar("j")) if use_smem else KArrayRef(f"sc_{sidx}", [KVar("j")])
+            sc_k = KLoadSmem(f"sm_sc_{sidx}", None, KVar("_tj")) if use_smem else KArrayRef(f"sc_{sidx}", [KVar("_tj")])
             return KBinOp(e.op, sc_k, _split_vec_expr_at(e.rhs, tp, d_kexpr, c_subst, scalar_slots, use_smem, vec_env))
     raise BeanCompileError(f"Unsupported vector expression in vector tile_fold: {type(e).__name__}")
 
@@ -3329,7 +3763,7 @@ def _lower_vector_fold(
 
         # Chunk loop over c0 = 0 .. c_bound step bc
         sum_monoid = MonoidInfo("Sum", ("Sum",), state_arity=1, input_arity=1)
-        j_var = "_vj" if c_var == "j" else "j"
+        j_var = "_vj"
         score_j_body: List[KStmt] = [
             KDeclScalar(c_var, "i32", KBinOp("+", KVar("c0"), KVar(j_var))),
         ]
@@ -3385,15 +3819,15 @@ def _lower_vector_fold(
             lane0_body.append(KStoreSmem(f"sm_sc_{sidx}", None, KVar(j_var), _lower_expr(sexpr, tp, {}, cmap, fast_math)))
         score_j_body.append(KIf(KBinOp("==", KVar("lane"), KLit(0, "i32")), uniformity="laneVarying", then_body=lane0_body))
 
-        # Vector accumulate loop over j = 0 .. c_len
+        # Vector accumulate loop over _tj = 0 .. c_len
         acc_j_inner: List[KStmt] = [
-            KDeclScalar("c_idx", "i32", KBinOp("+", KVar("c0"), KVar("j"))),
+            KDeclScalar("c_idx", "i32", KBinOp("+", KVar("c0"), KVar("_tj"))),
             KDeclScalar("v_el", "f32", v_el_kexpr),
         ]
         if is_softmax:
             exp_tag = "fast_exp" if fast_math else "exact"
             acc_j_inner.extend([
-                KDeclScalar("sc_j", "f32", KLoadSmem("sm_score", None, KVar("j"))),
+                KDeclScalar("sc_j", "f32", KLoadSmem("sm_score", None, KVar("_tj"))),
                 KDeclScalar("mn", "f32", KSelect(
                     KBinOp(">", KVar("l_acc"), KLit(0.0, "f32")),
                     KBinOp("max", KVar("m_acc"), KVar("sc_j")),
@@ -3413,7 +3847,7 @@ def _lower_vector_fold(
             acc_j_inner.append(KAssign(KVar("o_acc"), KBinOp("+", KVar("o_acc"), KVar("v_el"))))
         if item_act_expr is not None:
             acc_j_body: List[KStmt] = [KIf(
-                KBinOp("!=", KLoadSmem("sm_act", None, KVar("j")), KLit(0, "i32")),
+                KBinOp("!=", KLoadSmem("sm_act", None, KVar("_tj")), KLit(0, "i32")),
                 uniformity="laneVarying",
                 then_body=acc_j_inner,
             )]
@@ -3440,7 +3874,7 @@ def _lower_vector_fold(
                 KLoop(j_var, KVar("wid"), KVar("c_len"), KLit(warps, "i32"), score_j_body),
                 KCtaBarrier(),
                 KIf(KBinOp("<", KVar("d_col"), KVar(vdim)), uniformity="laneVarying", then_body=[
-                    KLoop("j", KLit(0, "i32"), KVar("c_len"), KLit(1, "i32"), acc_j_body),
+                    KLoop("_tj", KLit(0, "i32"), KVar("c_len"), KLit(1, "i32"), acc_j_body),
                 ]),
                 KCtaBarrier(),
             ]
@@ -3533,8 +3967,8 @@ def _lower_vector_fold(
         for sidx in range(len(scalar_slots)):
             d0_body.append(KDeclArray(f"sc_{sidx}", "f32", [bc]))
 
-        # Score computation loop j = 0 .. c_len
-        j_cpu = "_vj" if c_var == "j" else "j"
+        # Score computation loop _vj = 0 .. c_len
+        j_cpu = "_vj"
         sj_body: List[KStmt] = [KDeclScalar(c_var, "i32", KBinOp("+", KVar("c0"), KVar(j_cpu)))]
         first_c_cpu = next(
             (i for i, bst in enumerate(fold.body_stmts) if isinstance(bst, LetStmt) and find_contracts_in_expr(bst.rhs)),
@@ -3578,11 +4012,11 @@ def _lower_vector_fold(
         for sidx, sexpr in enumerate(scalar_slots):
             sj_body.append(KAssign(KArrayRef(f"sc_{sidx}", [KVar(j_cpu)]), _lower_expr(sexpr, tp, {}, cmap, False)))
 
-        # Vector combine over j = 0 .. c_len
-        vj_inner: List[KStmt] = [KDeclScalar("c_idx", "i32", KBinOp("+", KVar("c0"), KVar("j")))]
+        # Vector combine over _tj = 0 .. c_len
+        vj_inner: List[KStmt] = [KDeclScalar("c_idx", "i32", KBinOp("+", KVar("c0"), KVar("_tj")))]
         if is_softmax:
             vj_inner.extend([
-                KDeclScalar("sc_j", "f32", KArrayRef("sc_score", [KVar("j")])),
+                KDeclScalar("sc_j", "f32", KArrayRef("sc_score", [KVar("_tj")])),
                 KDeclScalar("mn", "f32", KSelect(
                     KBinOp(">", KVar("l_acc"), KLit(0.0, "f32")),
                     KBinOp("max", KVar("m_acc"), KVar("sc_j")),
@@ -3609,7 +4043,7 @@ def _lower_vector_fold(
             ]))
         if item_act_expr is not None:
             vj_body: List[KStmt] = [KIf(
-                KBinOp("!=", KArrayRef("sc_act", [KVar("j")]), KLit(0, "i32")),
+                KBinOp("!=", KArrayRef("sc_act", [KVar("_tj")]), KLit(0, "i32")),
                 uniformity="laneVarying",
                 then_body=vj_inner,
             )]
@@ -3634,7 +4068,7 @@ def _lower_vector_fold(
                     KLit(bc, "i32"), KBinOp("-", c_end_cpu, KVar("c0")),
                 )),
                 KLoop(j_cpu, KLit(0, "i32"), KVar("c_len"), KLit(1, "i32"), sj_body),
-                KLoop("j", KLit(0, "i32"), KVar("c_len"), KLit(1, "i32"), vj_body),
+                KLoop("_tj", KLit(0, "i32"), KVar("c_len"), KLit(1, "i32"), vj_body),
             ]
             d0_body.append(KLoop(
                 "c0", c_start_cpu, c_end_cpu, KLit(bc, "i32"), c_loop_body,

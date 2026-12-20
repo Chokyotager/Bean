@@ -450,7 +450,7 @@ def checkSmemSwizzleKIR (kir : KProgram) (hw : HWContract) : Bool :=
   checkSmemStmts decls kir.body && kir.launch.dynamicSmemBytes ≤ hw.maxSmemBytes
 
 /-- 3D. Bounds, Read-Only Input Protection, Vector Width, Ownership, Loop Bounds & Wave-Mask Checker! -/
-def validVecWidth (w : Nat) : Bool := w == 1 || w == 2 || w == 4
+def validVecWidth (w : Nat) : Bool := w == 1 || w == 2 || w == 4 || w == 8
 
 def checkOwnershipValid (o : KOutputOwnership) : Bool :=
   o.lanes > 0 && o.elemsPerLane > 0 && o.tileM > 0 && o.tileN > 0
