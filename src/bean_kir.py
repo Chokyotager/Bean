@@ -294,6 +294,7 @@ class KVecLoadPack(KStmt):
     vec_width: int
     dst_vars: List[str]
     aligned_guard: str
+    dtype: str = "f32"
 
 
 @dataclass(eq=True)
@@ -306,6 +307,7 @@ class KVecStorePack(KStmt):
     vals: List[KExpr]
     aligned_guard: str
     ownership: Optional[OutputOwnership] = None
+    dtype: str = "f32"
 
 
 @dataclass(eq=True)

@@ -979,6 +979,24 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
             "  if (e >= 31) return (unsigned short)(s | 0x7C00u);",
             "  return (unsigned short)(s | ((unsigned int)e << 10) | q);",
             "}",
+            "__device__ __forceinline__ unsigned int bean_pack_bf16x2(float a, float b) {",
+            "  return (unsigned int)bean_f32_to_bf16(a) | (((unsigned int)bean_f32_to_bf16(b)) << 16);",
+            "}",
+            "__device__ __forceinline__ uint2 bean_pack_bf16x4(float a, float b, float c, float d) {",
+            "  return make_uint2(bean_pack_bf16x2(a, b), bean_pack_bf16x2(c, d));",
+            "}",
+            "__device__ __forceinline__ uint4 bean_pack_bf16x8(float a, float b, float c, float d, float e, float f, float g, float h) {",
+            "  return make_uint4(bean_pack_bf16x2(a, b), bean_pack_bf16x2(c, d), bean_pack_bf16x2(e, f), bean_pack_bf16x2(g, h));",
+            "}",
+            "__device__ __forceinline__ unsigned int bean_pack_f16x2(float a, float b) {",
+            "  return (unsigned int)bean_f32_to_f16(a) | (((unsigned int)bean_f32_to_f16(b)) << 16);",
+            "}",
+            "__device__ __forceinline__ uint2 bean_pack_f16x4(float a, float b, float c, float d) {",
+            "  return make_uint2(bean_pack_f16x2(a, b), bean_pack_f16x2(c, d));",
+            "}",
+            "__device__ __forceinline__ uint4 bean_pack_f16x8(float a, float b, float c, float d, float e, float f, float g, float h) {",
+            "  return make_uint4(bean_pack_f16x2(a, b), bean_pack_f16x2(c, d), bean_pack_f16x2(e, f), bean_pack_f16x2(g, h));",
+            "}",
             "",
         ]
     else:
@@ -1070,9 +1088,15 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
             "  return __uint_as_float(((unsigned int)h) << 16);",
             "}",
             "__device__ __forceinline__ unsigned short bean_f32_to_bf16(float x) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            "  unsigned short h;",
+            '  asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(h) : "f"(x));',
+            "  return h;",
+            "#else",
             "  unsigned int u = __float_as_uint(x);",
             "  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;",
             "  return (unsigned short)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);",
+            "#endif",
             "}",
             "__device__ __forceinline__ float bean_f16_to_f32(unsigned short h) {",
             "  float f;",
@@ -1085,10 +1109,34 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
             "  return h;",
             "}",
             "__device__ __forceinline__ unsigned int bean_pack_bf16x2(float a, float b) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            "  unsigned int r;",
+            '  asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));',
+            "  return r;",
+            "#else",
             "  return (unsigned int)bean_f32_to_bf16(a) | (((unsigned int)bean_f32_to_bf16(b)) << 16);",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ uint2 bean_pack_bf16x4(float a, float b, float c, float d) {",
+            "  return make_uint2(bean_pack_bf16x2(a, b), bean_pack_bf16x2(c, d));",
+            "}",
+            "__device__ __forceinline__ uint4 bean_pack_bf16x8(float a, float b, float c, float d, float e, float f, float g, float h) {",
+            "  return make_uint4(bean_pack_bf16x2(a, b), bean_pack_bf16x2(c, d), bean_pack_bf16x2(e, f), bean_pack_bf16x2(g, h));",
             "}",
             "__device__ __forceinline__ unsigned int bean_pack_f16x2(float a, float b) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            "  unsigned int r;",
+            '  asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));',
+            "  return r;",
+            "#else",
             "  return (unsigned int)bean_f32_to_f16(a) | (((unsigned int)bean_f32_to_f16(b)) << 16);",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ uint2 bean_pack_f16x4(float a, float b, float c, float d) {",
+            "  return make_uint2(bean_pack_f16x2(a, b), bean_pack_f16x2(c, d));",
+            "}",
+            "__device__ __forceinline__ uint4 bean_pack_f16x8(float a, float b, float c, float d, float e, float f, float g, float h) {",
+            "  return make_uint4(bean_pack_f16x2(a, b), bean_pack_f16x2(c, d), bean_pack_f16x2(e, f), bean_pack_f16x2(g, h));",
             "}",
             "",
         ]
@@ -1256,21 +1304,45 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                     lines.append(f"{pad}#endif")
                 lines.append(f"{pad}}}")
             elif isinstance(st, KVecLoadPack):
-                vt = "float4" if st.vec_width == 4 else "float2"
                 base = _emit_kexpr_u64(st.base_offset_u64, smem_offsets, True)
                 vidx = _emit_kexpr(st.vec_idx, smem_offsets, True)
                 tmp = f"__vl_{st.dst_vars[0]}"
-                lines.append(f"{pad}{vt} {tmp} = reinterpret_cast<const {vt}*>({st.tensor} + {base})[{vidx}];")
-                comps = ("x", "y", "z", "w")[:st.vec_width]
-                for dv, cc in zip(st.dst_vars, comps):
-                    lines.append(f"{pad}float {dv} = {tmp}.{cc};")
+                if st.dtype in ("bf16", "f16"):
+                    cvt = "bean_bf16_to_f32" if st.dtype == "bf16" else "bean_f16_to_f32"
+                    if st.vec_width == 8:
+                        lines.append(f"{pad}uint4 {tmp} = reinterpret_cast<const uint4*>({st.tensor} + {base})[{vidx}];")
+                        words = (f"{tmp}.x", f"{tmp}.y", f"{tmp}.z", f"{tmp}.w")
+                        for wi, wexpr in enumerate(words):
+                            lines.append(f"{pad}float {st.dst_vars[2 * wi]} = {cvt}((unsigned short)({wexpr} & 0xFFFFu));")
+                            lines.append(f"{pad}float {st.dst_vars[2 * wi + 1]} = {cvt}((unsigned short)({wexpr} >> 16));")
+                    elif st.vec_width == 4:
+                        lines.append(f"{pad}uint2 {tmp} = reinterpret_cast<const uint2*>({st.tensor} + {base})[{vidx}];")
+                        words = (f"{tmp}.x", f"{tmp}.y")
+                        for wi, wexpr in enumerate(words):
+                            lines.append(f"{pad}float {st.dst_vars[2 * wi]} = {cvt}((unsigned short)({wexpr} & 0xFFFFu));")
+                            lines.append(f"{pad}float {st.dst_vars[2 * wi + 1]} = {cvt}((unsigned short)({wexpr} >> 16));")
+                    else:
+                        lines.append(f"{pad}unsigned int {tmp} = reinterpret_cast<const unsigned int*>({st.tensor} + {base})[{vidx}];")
+                        lines.append(f"{pad}float {st.dst_vars[0]} = {cvt}((unsigned short)({tmp} & 0xFFFFu));")
+                        lines.append(f"{pad}float {st.dst_vars[1]} = {cvt}((unsigned short)({tmp} >> 16));")
+                else:
+                    vt = "float4" if st.vec_width == 4 else "float2"
+                    lines.append(f"{pad}{vt} {tmp} = reinterpret_cast<const {vt}*>({st.tensor} + {base})[{vidx}];")
+                    comps = ("x", "y", "z", "w")[:st.vec_width]
+                    for dv, cc in zip(st.dst_vars, comps):
+                        lines.append(f"{pad}float {dv} = {tmp}.{cc};")
             elif isinstance(st, KVecStorePack):
-                vt = "float4" if st.vec_width == 4 else "float2"
-                mk = "make_float4" if st.vec_width == 4 else "make_float2"
                 base = _emit_kexpr_u64(st.base_offset_u64, smem_offsets, True)
                 vidx = _emit_kexpr(st.vec_idx, smem_offsets, True)
                 vs = ", ".join(_emit_kexpr(v, smem_offsets, True) for v in st.vals)
-                lines.append(f"{pad}reinterpret_cast<{vt}*>({st.tensor} + {base})[{vidx}] = {mk}({vs});")
+                if st.dtype in ("bf16", "f16"):
+                    vt = "uint4" if st.vec_width == 8 else ("uint2" if st.vec_width == 4 else "unsigned int")
+                    mk = f"bean_pack_{st.dtype}x{st.vec_width}"
+                    lines.append(f"{pad}reinterpret_cast<{vt}*>({st.tensor} + {base})[{vidx}] = {mk}({vs});")
+                else:
+                    vt = "float4" if st.vec_width == 4 else "float2"
+                    mk = "make_float4" if st.vec_width == 4 else "make_float2"
+                    lines.append(f"{pad}reinterpret_cast<{vt}*>({st.tensor} + {base})[{vidx}] = {mk}({vs});")
             elif isinstance(st, KMonoidInit):
                 lines.extend(_emit_monoid_init_lines(st, pad, smem_offsets, True))
             elif isinstance(st, KMonoidCombine):

@@ -137,6 +137,9 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 knobs.append(KnobSpec(p_m.node_id, "tile_m", [8, 16, 32], default_idx=1, scope=target))
                 knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope=target))
                 knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
+                if len(contracts) == 0 and len(leaf_chain) == 2:
+                    has_low = any(p.dtype in ("bf16", "f16") for p in tp.program.all_params())
+                    knobs.append(KnobSpec(p1.node_id, "vec_width", [1, 2, 4, 8] if has_low else [1, 2, 4], default_idx=0, scope=target))
                 for ci_i, c in enumerate(contracts):
                     if all_low_prec and ci_i == 0:
                         knobs.append(KnobSpec(c.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=1, scope=target))
@@ -215,15 +218,19 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
         knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256, 512], default_idx=2, scope=target))
         knobs.append(KnobSpec(p0.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
+        if len(outer_pars) == 1:
+            knobs.append(KnobSpec(p0.node_id, "rows_per_cta", [1, 4, 8, 16], default_idx=0, scope=target))
+        has_low_p1 = any(p.dtype in ("bf16", "f16") for p in tp.program.all_params())
+        vec_dom_p1 = [1, 2, 4, 8] if has_low_p1 else [1, 2, 4]
         for st in inner_body:
             if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
                 f = st.rhs
                 knobs.append(KnobSpec(f.node_id, "reduce_mode", ["warp_shfl", "smem_tree"], default_idx=0, scope=target))
-                knobs.append(KnobSpec(f.node_id, "vec_width", [1, 2, 4], default_idx=2, scope=target))
+                knobs.append(KnobSpec(f.node_id, "vec_width", vec_dom_p1, default_idx=2, scope=target))
                 knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 knobs.append(KnobSpec(f.node_id, "unroll", [1, 2, 4], default_idx=1, scope=target))
             elif isinstance(st, ParStmt):
-                knobs.append(KnobSpec(st.node_id, "vec_width", [1, 2, 4], default_idx=2, scope=target))
+                knobs.append(KnobSpec(st.node_id, "vec_width", vec_dom_p1, default_idx=2, scope=target))
                 knobs.append(KnobSpec(st.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 knobs.append(KnobSpec(st.node_id, "unroll", [1, 2, 4], default_idx=1, scope=target))
     else:

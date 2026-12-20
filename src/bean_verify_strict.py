@@ -1465,9 +1465,9 @@ def scan_target_module(
                 parse_target_expr_to_lean(rhs_str, in_offset=False),
             ))
             continue
-        # (b) Vectorized store: reinterpret_cast<float4*>(out + <base>)[<vi>] = make_float4(r0, r1, r2, r3);
+        # (b) Vectorized store: reinterpret_cast<float4*|uint4*>(out + <base>)[<vi>] = make_float4(...) | bean_pack_bf16x8(...);
         m_vs = re.search(
-            r"reinterpret_cast<[^>]+>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[([^\]]+)\]\s*=\s*make_(?:float4|float2)\s*\((.*)\)\s*;",
+            r"reinterpret_cast<[^>]+>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[([^\]]+)\]\s*=\s*(?:make_(?:float4|float2)|bean_pack_(?:bf16|f16)x(?:2|4|8))\s*\((.*)\)\s*;",
             line,
         )
         if m_vs and m_vs.group(1) in out_set:
@@ -1790,6 +1790,7 @@ def verify_ml_strict(
 open Bean.Verified
 
 set_option maxHeartbeats 4000000
+set_option maxRecDepth 8192
 set_option linter.defProp false
 
 namespace BeanCert
@@ -1826,6 +1827,7 @@ end BeanCert
 open Bean.Verified
 
 set_option maxHeartbeats 4000000
+set_option maxRecDepth 8192
 set_option linter.defProp false
 
 namespace BeanCert

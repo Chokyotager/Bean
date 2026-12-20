@@ -1315,11 +1315,21 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
       | .unknown, _ | _, .unknown => .unknown
       | _, _ => .add al ar
   | .binop "+" l r _ =>
-    let al := evalKAddrExpr kir cEnv arrCEnv l
-    let ar := evalKAddrExpr kir cEnv arrCEnv r
-    match al, ar with
-    | .unknown, _ | _, .unknown => .unknown
-    | _, _ => .add al ar
+    let vecLane : Option AddrExpr := match l, r with
+      | .binop "*" (.var vv) (.litI w) _, .litI lane =>
+        match lookupAssoc cEnv vv with
+        | some (.vecIdx d w') =>
+          if w == Int.ofNat w' && lane >= 0 && lane < w then some (.coord d) else some .unknown
+        | _ => none
+      | _, _ => none
+    match vecLane with
+    | some a => a
+    | none =>
+      let al := evalKAddrExpr kir cEnv arrCEnv l
+      let ar := evalKAddrExpr kir cEnv arrCEnv r
+      match al, ar with
+      | .unknown, _ | _, .unknown => .unknown
+      | _, _ => .add al ar
   | .binop "-" l r _ =>
     let al := evalKAddrExpr kir cEnv arrCEnv l
     let ar := evalKAddrExpr kir cEnv arrCEnv r
@@ -1682,6 +1692,15 @@ def extractKIRValAssign (kir : KProgram) (env : List (String × CanonMLExpr))
           let vE := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv vEl
           bindVal (CanonMLExpr.foldState fi (.sumVec d) 0)
             ((.sumVec d, dimSym, [vE]) :: folds) contracts
+        else
+          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs) folds contracts
+      | none, .binop "+" a vEl _ =>
+        let inTileLoop := coordEnv.any (fun p => match p.2 with | .tileOff _ _ => true | _ => false)
+        let isZeroInit := match lookupAssoc env nm with
+          | some (.lit { num := 0, denom := 1 }) => true
+          | _ => false
+        if inTileLoop && kExprVarName a == some nm && isZeroInit then
+          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv vEl) folds contracts
         else
           bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs) folds contracts
       | _, _ =>
