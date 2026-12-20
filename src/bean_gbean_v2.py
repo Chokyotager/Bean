@@ -526,6 +526,71 @@ def _monoid_state_types_for(comps: Tuple[str, ...], vec_dim: Optional[str]) -> L
 
 CANONICAL_V2_BANKS: Tuple[int, int, int] = (MAX_F_SLOTS, MAX_B_SLOTS, MAX_OPT_SLOTS)
 V14_WIDE_V2_BANKS: Tuple[int, int, int] = (256, 64, 16)
+MAX_LAZY_EXPR_NODES = 4096
+
+
+def _v2_expr_node_count(ex: Expr, limit: int) -> int:
+    """Bounded AST node counter (short-circuits past `limit` in O(limit) time)."""
+    cnt = 1
+    if cnt > limit:
+        return cnt
+    if isinstance(ex, UnaryOp):
+        return cnt + _v2_expr_node_count(ex.arg, limit - cnt)
+    if isinstance(ex, BinOp):
+        cnt += _v2_expr_node_count(ex.lhs, limit - cnt)
+        if cnt > limit:
+            return cnt
+        return cnt + _v2_expr_node_count(ex.rhs, limit - cnt)
+    if isinstance(ex, MaskExpr):
+        for sub in (ex.cond, ex.true_val, ex.false_val):
+            cnt += _v2_expr_node_count(sub, limit - cnt)
+            if cnt > limit:
+                return cnt
+        return cnt
+    if isinstance(ex, ClampExpr):
+        for sub in (ex.expr, ex.lo, ex.hi):
+            cnt += _v2_expr_node_count(sub, limit - cnt)
+            if cnt > limit:
+                return cnt
+        return cnt
+    if isinstance(ex, IndexExpr):
+        for ix in ex.indices:
+            if ix is not None:
+                cnt += _v2_expr_node_count(ix, limit - cnt)
+                if cnt > limit:
+                    return cnt
+        return cnt
+    if isinstance(ex, GatherExpr):
+        for ix in ex.indices:
+            cnt += _v2_expr_node_count(ix, limit - cnt)
+            if cnt > limit:
+                return cnt
+        return cnt
+    if isinstance(ex, SafeIdxExpr):
+        return cnt + _v2_expr_node_count(ex.expr, limit - cnt)
+    if isinstance(ex, RandExpr):
+        for sub in (ex.seed, ex.stream, ex.step):
+            cnt += _v2_expr_node_count(sub, limit - cnt)
+            if cnt > limit:
+                return cnt
+        return cnt
+    if isinstance(ex, PopOpExpr) and ex.arg is not None:
+        return cnt + _v2_expr_node_count(ex.arg, limit - cnt)
+    if isinstance(ex, (ContractExpr, OuterExpr)):
+        cnt += _v2_expr_node_count(ex.lhs, limit - cnt)
+        if cnt > limit:
+            return cnt
+        return cnt + _v2_expr_node_count(ex.rhs, limit - cnt)
+    if isinstance(ex, (SortExpr, OracleCallExpr)):
+        sub = ex.expr if isinstance(ex, SortExpr) else ex.arg
+        return cnt + _v2_expr_node_count(sub, limit - cnt)
+    if isinstance(ex, TupleExpr):
+        for el in ex.elems:
+            cnt += _v2_expr_node_count(el, limit - cnt)
+            if cnt > limit:
+                return cnt
+        return cnt
+    return cnt
 
 
 def _normalize_v2_banks(reg_banks: Optional[Tuple[int, int, int]]) -> Tuple[int, int, int]:
@@ -841,70 +906,6 @@ def decode_gbean_v2(
     written_outputs: Set[str] = set()
     active_par_dims: List[str] = []
     lazy_depth = 0
-    MAX_LAZY_DEPTH = 16
-    MAX_LAZY_EXPR_NODES = 512
-
-    def _expr_node_count(ex: Expr, limit: int) -> int:
-        cnt = 1
-        if cnt > limit:
-            return cnt
-        if isinstance(ex, UnaryOp):
-            return cnt + _expr_node_count(ex.arg, limit - cnt)
-        if isinstance(ex, BinOp):
-            cnt += _expr_node_count(ex.lhs, limit - cnt)
-            if cnt > limit:
-                return cnt
-            return cnt + _expr_node_count(ex.rhs, limit - cnt)
-        if isinstance(ex, MaskExpr):
-            for sub in (ex.cond, ex.true_val, ex.false_val):
-                cnt += _expr_node_count(sub, limit - cnt)
-                if cnt > limit:
-                    return cnt
-            return cnt
-        if isinstance(ex, ClampExpr):
-            for sub in (ex.expr, ex.lo, ex.hi):
-                cnt += _expr_node_count(sub, limit - cnt)
-                if cnt > limit:
-                    return cnt
-            return cnt
-        if isinstance(ex, IndexExpr):
-            for ix in ex.indices:
-                if ix is not None:
-                    cnt += _expr_node_count(ix, limit - cnt)
-                    if cnt > limit:
-                        return cnt
-            return cnt
-        if isinstance(ex, GatherExpr):
-            for ix in ex.indices:
-                cnt += _expr_node_count(ix, limit - cnt)
-                if cnt > limit:
-                    return cnt
-            return cnt
-        if isinstance(ex, SafeIdxExpr):
-            return cnt + _expr_node_count(ex.expr, limit - cnt)
-        if isinstance(ex, RandExpr):
-            for sub in (ex.seed, ex.stream, ex.step):
-                cnt += _expr_node_count(sub, limit - cnt)
-                if cnt > limit:
-                    return cnt
-            return cnt
-        if isinstance(ex, PopOpExpr) and ex.arg is not None:
-            return cnt + _expr_node_count(ex.arg, limit - cnt)
-        if isinstance(ex, (ContractExpr, OuterExpr)):
-            cnt += _expr_node_count(ex.lhs, limit - cnt)
-            if cnt > limit:
-                return cnt
-            return cnt + _expr_node_count(ex.rhs, limit - cnt)
-        if isinstance(ex, (SortExpr, OracleCallExpr)):
-            sub = ex.expr if isinstance(ex, SortExpr) else ex.arg
-            return cnt + _expr_node_count(sub, limit - cnt)
-        if isinstance(ex, TupleExpr):
-            for el in ex.elems:
-                cnt += _expr_node_count(el, limit - cnt)
-                if cnt > limit:
-                    return cnt
-            return cnt
-        return cnt
 
     def in_fold() -> bool:
         return any(fr.kind in ("tile_fold", "scan_fold") for fr in stack)
@@ -913,7 +914,7 @@ def decode_gbean_v2(
         use_lazy = (
             lazy_depth > 0
             and bank not in ("mat", "view")
-            and _expr_node_count(rhs, MAX_LAZY_EXPR_NODES) <= MAX_LAZY_EXPR_NODES
+            and _v2_expr_node_count(rhs, MAX_LAZY_EXPR_NODES) <= MAX_LAZY_EXPR_NODES
         )
         if use_lazy:
             ref: Expr = rhs
@@ -1081,7 +1082,7 @@ def decode_gbean_v2(
         # ---- Lazy Expression Scope & Control Flow / Reduction Frames ----
         if op == "lazy_expr":
             if (subop % 2) == 0:
-                lazy_depth = min(MAX_LAZY_DEPTH, lazy_depth + 1)
+                lazy_depth += 1
             else:
                 lazy_depth = max(0, lazy_depth - 1)
             continue
@@ -1987,6 +1988,14 @@ def encode_bean_to_gbean_v2(
     def _needs_lazy(e: Expr) -> bool:
         return not isinstance(e, (VarRef, NumLit, AbsentExpr))
 
+    def _check_lazy_budget(e: Expr, ctx: str) -> None:
+        # Conservative bound: decoded lazy AST can add at most ~2x wrapper nodes (e.g. i32/f32 casts).
+        if _v2_expr_node_count(e, MAX_LAZY_EXPR_NODES // 2) > MAX_LAZY_EXPR_NODES // 2:
+            raise BeanCompileError(
+                f"v2 encoder: lazy expression in {ctx} exceeds decoder node limit "
+                f"(MAX_LAZY_EXPR_NODES={MAX_LAZY_EXPR_NODES}; refusing to eagerly evaluate guarded branch)"
+            )
+
     def _emit_const_i(iv: int) -> int:
         dst = alloc_i()
         if -32768 <= iv <= 32767:
@@ -2447,6 +2456,7 @@ def encode_bean_to_gbean_v2(
                 sl = encode_as_b(e.lhs, cur_env)
                 lazy_rhs = _needs_lazy(e.rhs)
                 if lazy_rhs:
+                    _check_lazy_budget(e.rhs, e.op)
                     emit_word("lazy_expr", 0)
                 sr = encode_as_b(e.rhs, cur_env)
                 if lazy_rhs:
@@ -2584,6 +2594,7 @@ def encode_bean_to_gbean_v2(
                     sc = sc_not
                 lazy_val = _needs_lazy(val_e)
                 if lazy_val:
+                    _check_lazy_budget(val_e, "mask(..., absent)")
                     emit_word("lazy_expr", 0)
                 bt, st_s, ext = encode_expr(val_e, cur_env)
                 dst = alloc_opt()
@@ -2612,6 +2623,7 @@ def encode_bean_to_gbean_v2(
             pref_t = "i" if (int_mask and not _is_int_ast(e.true_val, cur_env)) else None
             pref_f = "i" if (int_mask and not _is_int_ast(e.false_val, cur_env)) else None
             if lazy_br:
+                _check_lazy_budget(e, "mask")
                 emit_word("lazy_expr", 0)
             bt, st_s, ext = encode_expr(e.true_val, cur_env, prefer_bank=pref_t)
             bf, sf_s, exf = encode_expr(e.false_val, cur_env, prefer_bank=pref_f)

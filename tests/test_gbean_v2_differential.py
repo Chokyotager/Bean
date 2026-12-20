@@ -673,6 +673,62 @@ def test_explicit_counterexamples() -> None:
             [{"X": [2.0, 3.0]}, {"X": [-1.0, 2.0]}],
         ),
     ]
+    # Deeply nested masks (17, 20, 22 levels): guarded division in BOTH innermost true_val
+    # AND outermost false_val MUST stay lazy (no counter saturation -> no NaN/Inf on CPU!).
+    for depth_m in (17, 20, 22):
+        # Innermost true branch guarded by X[i] != 0.0; outermost false branch ALSO guarded by X[i] != 0.0
+        inner_e = "mask(X[i] != 0.0, 1.0 / X[i], 0.0)"
+        for k in range(depth_m - 2):
+            inner_e = f"mask(X[i] >= {-float(k + 1)}, {inner_e}, {float(k)})"
+        # Outermost mask: when X[i] == 0.0, condition `X[i] >= 0.0` is True -> false branch `1.0 / X[i]` MUST NOT run!
+        outer_e = f"mask(X[i] >= 0.0, {inner_e}, 1.0 / X[i])"
+        cases.append((
+            f"deep_nested_mask_{depth_m}",
+            f"bean c_dm_{depth_m}(X: f32[N]) -> (Y: f32[N]) {{\n  par i in 0..N {{ Y[i] := {outer_e} }}\n}}",
+            {"N": 4},
+            [{"X": [0.0, 2.0, -4.0, 0.5]}],
+        ))
+    # 40-level nested mask reusing pre-bound conditions (proves unbounded lazy_depth counter!)
+    inner_40 = "mask(nz, one / x, zero)"
+    for _ in range(38):
+        inner_40 = f"mask(ge0, {inner_40}, zero)"
+    outer_40 = f"mask(ge0, {inner_40}, one / x)"
+    cases.append((
+        "deep_nested_mask_40_shared_cond",
+        f"""bean c_dm_40(X: f32[N]) -> (Y: f32[N]) {{
+          par i in 0..N {{
+            let x = X[i]
+            let zero = 0.0
+            let one = 1.0
+            let ge0 = x >= zero
+            let nz = x != zero
+            Y[i] := {outer_40}
+          }}
+        }}""",
+        {"N": 4},
+        [{"X": [0.0, 2.0, -4.0, 0.5]}],
+    ))
+    # Right-associative 20-level nested short-circuit && / || chains (tests lazy_depth == 20 for && / ||!)
+    and_chain = "((1.0 / X[i]) > 0.25)"
+    or_chain = "((1.0 / X[i]) > 0.25)"
+    for _ in range(19):
+        and_chain = f"(gt0 && {and_chain})"
+        or_chain = f"(eq0 || {or_chain})"
+    cases.append((
+        "deep_nested_and_or_20",
+        f"""bean c_dao_20(X: f32[N]) -> (Y: f32[N]) {{
+          par i in 0..N {{
+            let gt0 = X[i] > 0.0
+            let eq0 = X[i] == 0.0
+            let a = {and_chain}
+            let b = {or_chain}
+            Y[i] := mask(a, 1.0, 0.0) + mask(b, 2.0, 0.0)
+          }}
+        }}""",
+        {"N": 4},
+        [{"X": [0.0, -2.0, 2.0, 8.0]}],
+    ))
+
     cpu_explicit = _CPUBatchVerifier(batch_size=64)
     for label, src, dims, inp_sets in cases:
         forbid = ("16777217.0f", "2147483647.0f", "2147483648.0f") if "i32" in label else ()
@@ -683,10 +739,14 @@ def test_explicit_counterexamples() -> None:
     cpu_explicit.flush()
 
     # Explicit fail-closed checks: unsupported constructs MUST raise BeanCompileError, never silently corrupt
+    deep_35 = "0.0"
+    for k in range(35):
+        deep_35 = f"mask(X[i] > {float(k)}, {deep_35}, 1.0 / X[i])"
     fail_closed_cases = [
         ("literal_for_bound", "bean fc1(X: f32[N]) -> (Y: f32[N]) { for k in 0..4 { par i in 0..N { Y[i] := X[i] } } }"),
         ("view_slice", "bean fc2(A: f32[N, D]) -> (Y: f32[D, N]) { let vw = permute(A, 1, 0)\n par d in 0..D { let v = vw[d, :]\n par r in 0..N { Y[d, r] := v[r] } } }"),
         ("depth6_nesting", "bean fc3(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { if (X[i] > 0.0) { if (X[i] > 1.0) { if (X[i] > 2.0) { if (X[i] > 3.0) { if (X[i] > 4.0) { Y[i] := 1.0 } } } } } } }"),
+        ("mask_bool_bank_exhaustion_35", f"bean fc4(X: f32[N]) -> (Y: f32[N]) {{ par i in 0..N {{ Y[i] := {deep_35} }} }}"),
     ]
     for label, src in fail_closed_cases:
         p_fc = parse_bean_source(src)
