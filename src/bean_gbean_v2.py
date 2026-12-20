@@ -526,71 +526,61 @@ def _monoid_state_types_for(comps: Tuple[str, ...], vec_dim: Optional[str]) -> L
 
 CANONICAL_V2_BANKS: Tuple[int, int, int] = (MAX_F_SLOTS, MAX_B_SLOTS, MAX_OPT_SLOTS)
 V14_WIDE_V2_BANKS: Tuple[int, int, int] = (256, 64, 16)
-MAX_LAZY_EXPR_NODES = 4096
+MAX_LAZY_EXPR_NODES = 512
+MAX_LAZY_EXPR_HEIGHT = 200
 
 
-def _v2_expr_node_count(ex: Expr, limit: int) -> int:
-    """Bounded AST node counter (short-circuits past `limit` in O(limit) time)."""
-    cnt = 1
-    if cnt > limit:
-        return cnt
-    if isinstance(ex, UnaryOp):
-        return cnt + _v2_expr_node_count(ex.arg, limit - cnt)
-    if isinstance(ex, BinOp):
-        cnt += _v2_expr_node_count(ex.lhs, limit - cnt)
-        if cnt > limit:
-            return cnt
-        return cnt + _v2_expr_node_count(ex.rhs, limit - cnt)
-    if isinstance(ex, MaskExpr):
-        for sub in (ex.cond, ex.true_val, ex.false_val):
-            cnt += _v2_expr_node_count(sub, limit - cnt)
-            if cnt > limit:
-                return cnt
-        return cnt
-    if isinstance(ex, ClampExpr):
-        for sub in (ex.expr, ex.lo, ex.hi):
-            cnt += _v2_expr_node_count(sub, limit - cnt)
-            if cnt > limit:
-                return cnt
-        return cnt
-    if isinstance(ex, IndexExpr):
-        for ix in ex.indices:
-            if ix is not None:
-                cnt += _v2_expr_node_count(ix, limit - cnt)
-                if cnt > limit:
-                    return cnt
-        return cnt
-    if isinstance(ex, GatherExpr):
-        for ix in ex.indices:
-            cnt += _v2_expr_node_count(ix, limit - cnt)
-            if cnt > limit:
-                return cnt
-        return cnt
-    if isinstance(ex, SafeIdxExpr):
-        return cnt + _v2_expr_node_count(ex.expr, limit - cnt)
-    if isinstance(ex, RandExpr):
-        for sub in (ex.seed, ex.stream, ex.step):
-            cnt += _v2_expr_node_count(sub, limit - cnt)
-            if cnt > limit:
-                return cnt
-        return cnt
-    if isinstance(ex, PopOpExpr) and ex.arg is not None:
-        return cnt + _v2_expr_node_count(ex.arg, limit - cnt)
-    if isinstance(ex, (ContractExpr, OuterExpr)):
-        cnt += _v2_expr_node_count(ex.lhs, limit - cnt)
-        if cnt > limit:
-            return cnt
-        return cnt + _v2_expr_node_count(ex.rhs, limit - cnt)
-    if isinstance(ex, (SortExpr, OracleCallExpr)):
-        sub = ex.expr if isinstance(ex, SortExpr) else ex.arg
-        return cnt + _v2_expr_node_count(sub, limit - cnt)
-    if isinstance(ex, TupleExpr):
-        for el in ex.elems:
-            cnt += _v2_expr_node_count(el, limit - cnt)
-            if cnt > limit:
-                return cnt
-        return cnt
-    return cnt
+def _v2_expr_within_limits(ex: Expr, max_nodes: int, max_height: int) -> bool:
+    """Iterative (recursion-free) AST node-count & height check for total decoding safety."""
+    nodes = 0
+    stack_e: List[Tuple[Expr, int]] = [(ex, 1)]
+    while stack_e:
+        cur, h = stack_e.pop()
+        if h > max_height:
+            return False
+        nodes += 1
+        if nodes > max_nodes:
+            return False
+        nh = h + 1
+        if isinstance(cur, UnaryOp):
+            stack_e.append((cur.arg, nh))
+        elif isinstance(cur, BinOp):
+            stack_e.append((cur.lhs, nh))
+            stack_e.append((cur.rhs, nh))
+        elif isinstance(cur, MaskExpr):
+            stack_e.append((cur.cond, nh))
+            stack_e.append((cur.true_val, nh))
+            stack_e.append((cur.false_val, nh))
+        elif isinstance(cur, ClampExpr):
+            stack_e.append((cur.expr, nh))
+            stack_e.append((cur.lo, nh))
+            stack_e.append((cur.hi, nh))
+        elif isinstance(cur, IndexExpr):
+            for ix in cur.indices:
+                if ix is not None:
+                    stack_e.append((ix, nh))
+        elif isinstance(cur, GatherExpr):
+            for ix in cur.indices:
+                stack_e.append((ix, nh))
+        elif isinstance(cur, SafeIdxExpr):
+            stack_e.append((cur.expr, nh))
+        elif isinstance(cur, RandExpr):
+            stack_e.append((cur.seed, nh))
+            stack_e.append((cur.stream, nh))
+            stack_e.append((cur.step, nh))
+        elif isinstance(cur, PopOpExpr) and cur.arg is not None:
+            stack_e.append((cur.arg, nh))
+        elif isinstance(cur, (ContractExpr, OuterExpr)):
+            stack_e.append((cur.lhs, nh))
+            stack_e.append((cur.rhs, nh))
+        elif isinstance(cur, SortExpr):
+            stack_e.append((cur.expr, nh))
+        elif isinstance(cur, OracleCallExpr):
+            stack_e.append((cur.arg, nh))
+        elif isinstance(cur, TupleExpr):
+            for el in cur.elems:
+                stack_e.append((el, nh))
+    return True
 
 
 def _normalize_v2_banks(reg_banks: Optional[Tuple[int, int, int]]) -> Tuple[int, int, int]:
@@ -914,7 +904,7 @@ def decode_gbean_v2(
         use_lazy = (
             lazy_depth > 0
             and bank not in ("mat", "view")
-            and _v2_expr_node_count(rhs, MAX_LAZY_EXPR_NODES) <= MAX_LAZY_EXPR_NODES
+            and _v2_expr_within_limits(rhs, MAX_LAZY_EXPR_NODES, MAX_LAZY_EXPR_HEIGHT)
         )
         if use_lazy:
             ref: Expr = rhs
@@ -1990,10 +1980,11 @@ def encode_bean_to_gbean_v2(
 
     def _check_lazy_budget(e: Expr, ctx: str) -> None:
         # Conservative bound: decoded lazy AST can add at most ~2x wrapper nodes (e.g. i32/f32 casts).
-        if _v2_expr_node_count(e, MAX_LAZY_EXPR_NODES // 2) > MAX_LAZY_EXPR_NODES // 2:
+        if not _v2_expr_within_limits(e, MAX_LAZY_EXPR_NODES // 2, MAX_LAZY_EXPR_HEIGHT // 2):
             raise BeanCompileError(
-                f"v2 encoder: lazy expression in {ctx} exceeds decoder node limit "
-                f"(MAX_LAZY_EXPR_NODES={MAX_LAZY_EXPR_NODES}; refusing to eagerly evaluate guarded branch)"
+                f"v2 encoder: lazy expression in {ctx} exceeds decoder safety limit "
+                f"(MAX_LAZY_EXPR_NODES={MAX_LAZY_EXPR_NODES}, MAX_LAZY_EXPR_HEIGHT={MAX_LAZY_EXPR_HEIGHT}; "
+                f"refusing to eagerly evaluate guarded branch)"
             )
 
     def _emit_const_i(iv: int) -> int:

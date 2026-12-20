@@ -765,6 +765,77 @@ def test_explicit_counterexamples() -> None:
     )
 
 
+def test_adversarial_long_lazy_decoding() -> None:
+    """Adversarial total-decoding tests verifying recursion-limit & exponential-DAG safety
+    under MAX_LAZY_EXPR_NODES=512 with unsaturated `lazy_depth`."""
+    from bean_gbean_v2 import ISADictionary, MAX_LAZY_EXPR_NODES, decode_gbean_v2
+
+    assert MAX_LAZY_EXPR_NODES == 512, f"Expected MAX_LAZY_EXPR_NODES=512, got {MAX_LAZY_EXPR_NODES}"
+    inputs = [Param("X", "f32", ["N"])]
+    outputs = [Param("Y", "f32", ["N"], is_output=True)]
+    idict = ISADictionary.minimal_for_ops([
+        "enter_par", "end_block", "lazy_expr", "load_tensor",
+        "neg_f", "add_f", "mask_f", "store_out",
+    ])
+    lid = {name: idict.find_local_id(name) for name in (
+        "enter_par", "end_block", "lazy_expr", "load_tensor",
+        "neg_f", "add_f", "mask_f", "store_out",
+    )}
+
+    def _run_adv(label: str, body_words: List[List[int]]) -> None:
+        genes: List[int] = []
+        words = (
+            [[lid["enter_par"], 0, 0, 0, 5, 0], [lid["load_tensor"], 0, 10, 0, 0, 0]]
+            + body_words
+            + [[lid["store_out"], 0, 10, 0, 0, 0], [lid["end_block"], 0, 0, 0, 0, 0]]
+        )
+        for w in words:
+            genes.extend(w)
+        prog = decode_gbean_v2(label, inputs, outputs, genes, isa_dict=idict)
+        tp = typecheck_program(prog)
+        txt = format_bean(prog)
+        assert len(txt) > 0
+        res = interpret_bean_safe(tp, {"X": [1.5, -2.0, 0.25]}, {"N": 3})
+        assert res.ok, f"[{label}] unexpected fault: {res.domain_fault}: {res.error}"
+
+    # 1. 1,000 consecutive unary ops inside lazy_expr(0)
+    _run_adv(
+        "adv_unary_1000",
+        [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
+        + [[lid["neg_f"], 0, 10, 10, 0, 0]] * 1000
+        + [[lid["lazy_expr"], 1, 0, 0, 0, 0]],
+    )
+    # 2. 2,500 consecutive unary ops inside lazy_expr(0) (> 2x Python recursion limit)
+    _run_adv(
+        "adv_unary_2500",
+        [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
+        + [[lid["neg_f"], 0, 10, 10, 0, 0]] * 2500
+        + [[lid["lazy_expr"], 1, 0, 0, 0, 0]],
+    )
+    # 3. 1,000 consecutive self-doubling binary ops (2^1000 exponential DAG blowup if uncapped!)
+    _run_adv(
+        "adv_binop_dag_1000",
+        [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
+        + [[lid["add_f"], 0, 10, 10, 10, 0]] * 1000
+        + [[lid["lazy_expr"], 1, 0, 0, 0, 0]],
+    )
+    # 4. 1,000 consecutive ternary mask_f self-tripling ops (3^1000 blowup if uncapped!)
+    _run_adv(
+        "adv_mask_dag_1000",
+        [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
+        + [[lid["mask_f"], 0, 10, 0, 10, 10]] * 1000
+        + [[lid["lazy_expr"], 1, 0, 0, 0, 0]],
+    )
+    # 5. 1,000 nested lazy_expr(0) + 1,000 unary ops + 1,000 lazy_expr(1) (unsaturated counter!)
+    _run_adv(
+        "adv_depth_1000",
+        [[lid["lazy_expr"], 0, 0, 0, 0, 0]] * 1000
+        + [[lid["neg_f"], 0, 10, 10, 0, 0]] * 1000
+        + [[lid["lazy_expr"], 1, 0, 0, 0, 0]] * 1000,
+    )
+    print("  PASS: 5/5 adversarial long-expression lazy decoding tests (up to 2,500 unary ops & 2^1000 DAGs) passed with 0 RecursionErrors.")
+
+
 # ---------------------------------------------------------------------------
 # Part 2: Type-Directed Random `.bean` Program Generator
 # ---------------------------------------------------------------------------
@@ -1622,6 +1693,7 @@ def gen_family_f_adversarial(rng: random.Random, idx: int) -> Tuple[BeanProgram,
 
 def run_differential_suite(n_per_family: int = 100, seed: int = 20261220, cpu_per_family: int = 20) -> None:
     test_explicit_counterexamples()
+    test_adversarial_long_lazy_decoding()
     rng = random.Random(seed)
     families = [
         ("A_scalar_mixed", gen_family_a_scalar_mixed),
