@@ -63,6 +63,11 @@ POP_OPS: Tuple[str, ...] = ("argmin", "argmax", "reduce_min", "reduce_max", "red
 SORT_OPS: Tuple[str, ...] = ("sort_asc", "sort_desc", "argsort_asc", "argsort_desc")
 VEC_BINOPS: Tuple[str, ...] = ("+", "-", "*", "/", "max", "min")
 VEC_UNOPS: Tuple[str, ...] = ("-", "exp", "log", "sqrt", "rsqrt", "tanh", "sigmoid", "softplus", "abs", "erf", "sin", "cos")
+VEC_EXT_BINOPS: Tuple[str, ...] = ("+", "-", "*", "/", "max", "min", "pow", "quant_i8", "straight_through")
+VEC_EXT_UNOPS: Tuple[str, ...] = (
+    "log1p", "expm1", "logsigmoid", "floor", "ceil", "round", "trunc",
+    "f32", "f16", "bf16", "stop_grad",
+)
 SAFE_IDX_OPS: Tuple[str, ...] = ("clamp_idx", "wrap_idx")
 
 SCALAR_MONOIDS: Tuple[str, ...] = ("Sum", "Max", "Min", "OnlineLSE", "Welford", "ArgMin", "ArgMax", "Entropy")
@@ -196,6 +201,11 @@ _ISA_SPECS_LIST: Tuple[ISAOpSpec, ...] = (
     ISAOpSpec("oracle_eval",      "rand_pop_oracle", 88, 0.6),
     # Explicit fold lift helper (for lossless encoding of `let lse_v = lift_lse(z)`)
     ISAOpSpec("lift_lse",         "monoid_fold",     89, 0.8),
+    # Full vector-scalar broadcasting (both operand orders), extended vector ops & vector clamp
+    ISAOpSpec("vec_scalar_op",    "vector_tensor",   90, 0.7),
+    ISAOpSpec("vec_binop_ext",    "vector_tensor",   91, 0.5),
+    ISAOpSpec("vec_unop_ext",     "vector_tensor",   92, 0.5),
+    ISAOpSpec("vec_clamp",        "vector_tensor",   93, 0.5),
 )
 
 UNIVERSAL_ISA_V2: Dict[str, ISAOpSpec] = {sp.name: sp for sp in _ISA_SPECS_LIST}
@@ -1390,6 +1400,61 @@ def decode_gbean_v2(
                 emit_let(BinOp("*", regs.get_f(a), regs.get_f(b)), "f", dst)
             continue
 
+        if op == "vec_scalar_op":
+            vdims = regs.available_vec_dims()
+            n_ops = len(VEC_EXT_BINOPS)
+            mode = subop % (2 * n_ops)
+            if vdims:
+                vd = vdims[c % len(vdims)]
+                v1 = regs.get_vec(vd, b)
+                assert v1 is not None
+                sc = regs.get_f(a)
+                if mode < n_ops:
+                    rhs_s = BinOp(VEC_EXT_BINOPS[mode], v1, sc)
+                else:
+                    rhs_s = BinOp(VEC_EXT_BINOPS[mode - n_ops], sc, v1)
+                emit_let(rhs_s, "vec", dst, dim=vd)
+            else:
+                bop = VEC_EXT_BINOPS[mode % n_ops]
+                emit_let(BinOp(bop, regs.get_f(a), regs.get_f(b)), "f", dst)
+            continue
+
+        if op == "vec_binop_ext":
+            vdims = regs.available_vec_dims()
+            bop = VEC_EXT_BINOPS[subop % len(VEC_EXT_BINOPS)]
+            if vdims:
+                vd = vdims[c % len(vdims)]
+                v1 = regs.get_vec(vd, a)
+                v2 = regs.get_vec(vd, b)
+                assert v1 is not None and v2 is not None
+                emit_let(BinOp(bop, v1, v2), "vec", dst, dim=vd)
+            else:
+                emit_let(BinOp(bop, regs.get_f(a), regs.get_f(b)), "f", dst)
+            continue
+
+        if op == "vec_unop_ext":
+            vdims = regs.available_vec_dims()
+            uop = VEC_EXT_UNOPS[subop % len(VEC_EXT_UNOPS)]
+            if vdims:
+                vd = vdims[c % len(vdims)]
+                v1 = regs.get_vec(vd, a)
+                assert v1 is not None
+                emit_let(UnaryOp(uop, v1), "vec", dst, dim=vd)
+            else:
+                emit_let(UnaryOp(uop, regs.get_f(a)), "f", dst)
+            continue
+
+        if op == "vec_clamp":
+            vdims = regs.available_vec_dims()
+            if vdims:
+                vd = vdims[subop % len(vdims)]
+                v1 = regs.get_vec(vd, a)
+                assert v1 is not None
+                emit_let(ClampExpr(v1, regs.get_f(b), regs.get_f(c)), "vec", dst, dim=vd)
+            else:
+                emit_let(ClampExpr(regs.get_f(a), regs.get_f(b), regs.get_f(c)), "f", dst)
+            continue
+
         if op == "vec_index":
             # subop bit 7 selects ivec vs vec
             if (subop & 0x80) and any(regs.ivec_slots.values()):
@@ -1661,6 +1726,8 @@ def encode_bean_to_gbean_v2(
     i_slots_by_expr: Dict[str, int] = {}
     vec_next: Dict[str, int] = {}   # keys mirror decoder's `regs.vec_slots.keys()` order
     ivec_next: Dict[str, int] = {}  # keys mirror decoder's `regs.ivec_slots.keys()` order
+    active_mat_slots: Set[int] = set()   # mirrors decoder's `regs.mat_slots.keys()`
+    active_view_slots: Set[int] = set()  # mirrors decoder's `regs.view_slots.keys()`
 
     # Seed base slots identically to `decode_gbean_v2`
     idx_f = 0
@@ -1805,11 +1872,20 @@ def encode_bean_to_gbean_v2(
         i_consts.append(int(val))
         return len(i_consts) - 1
 
+    def _is_int_lit_i32(e: Expr) -> bool:
+        return (
+            isinstance(e, NumLit)
+            and math.isfinite(e.value)
+            and e.value == int(e.value)
+            and -2147483648 <= int(e.value) <= 2147483647
+        )
+
     def _is_int_ast(e: Expr, cur_env: Dict[str, Tuple[str, int, Any]]) -> bool:
+        """True iff `e` is strictly integer-typed (`i32` or `idx:D`) — NOT a float expression."""
         if isinstance(e, VarRef):
             info = cur_env.get(e.name)
             return info is not None and info[0] in ("i", "idx")
-        if isinstance(e, (SafeIdxExpr,)):
+        if isinstance(e, SafeIdxExpr):
             return True
         if isinstance(e, UnaryOp) and e.op in ("i32", "bit_not"):
             return True
@@ -1822,6 +1898,10 @@ def encode_bean_to_gbean_v2(
             info = cur_env.get(e.tensor)
             if info is not None and info[0] == "ivec":
                 return True
+            if info is not None and info[0] == "view":
+                base_p = read_map.get(info[2][0])
+                if base_p is not None and base_p.dtype == "i32":
+                    return True
         if isinstance(e, GatherExpr):
             p = read_map.get(e.tensor)
             return p is not None and p.dtype == "i32"
@@ -1829,16 +1909,87 @@ def encode_bean_to_gbean_v2(
             return True
         if isinstance(e, RandExpr) and e.op == "rand_idx":
             return True
+        if isinstance(e, MaskExpr) and not isinstance(e.true_val, AbsentExpr) and not isinstance(e.false_val, AbsentExpr):
+            return _is_int_ast(e.true_val, cur_env) and _is_int_ast(e.false_val, cur_env)
         return False
+
+    def _is_exact_int_operand(e: Expr, cur_env: Dict[str, Tuple[str, int, Any]]) -> bool:
+        """True iff `e` can be encoded directly in the `i` bank without float rounding."""
+        if _is_int_ast(e, cur_env) or _is_int_lit_i32(e):
+            return True
+        if isinstance(e, BinOp) and e.op in ("+", "-", "*"):
+            return _is_exact_int_operand(e.lhs, cur_env) and _is_exact_int_operand(e.rhs, cur_env)
+        return False
+
+    def _collect_inner_fold_bounds(st_list: Sequence[Stmt]) -> Set[str]:
+        out_b: Set[str] = set()
+        for s in st_list:
+            if isinstance(s, LetStmt) and isinstance(s.rhs, (TileFoldExpr, ScanFoldExpr)):
+                out_b.add(s.rhs.bound)
+            elif isinstance(s, (ParStmt, ForStmt)):
+                out_b.update(_collect_inner_fold_bounds(s.body))
+            elif isinstance(s, IfStmt):
+                out_b.update(_collect_inner_fold_bounds(s.then_body))
+                out_b.update(_collect_inner_fold_bounds(s.else_body))
+        return out_b
+
+    # Reserve idx slot 0 whenever a dimension is used by an inner fold in the program
+    fold_reserved_dims: Set[str] = _collect_inner_fold_bounds(prog.body)
+
+    def encode_as_f(expr: Expr, cur_env: Dict[str, Tuple[str, int, Any]]) -> int:
+        bk, sl, ex = encode_expr(expr, cur_env, prefer_bank="f")
+        if bk == "f":
+            return sl
+        if bk in ("i", "idx"):
+            dst_f = alloc_f()
+            emit_word("cast_f32", 0, dst_f, _to_i_slot(bk, sl, ex), 0, 0)
+            return dst_f
+        raise BeanCompileError(f"v2 encoder: expected scalar float-convertible operand for {expr}, got bank {bk!r}")
+
+    def encode_as_i(
+        expr: Expr,
+        cur_env: Dict[str, Tuple[str, int, Any]],
+        *,
+        allow_float_trunc: bool = False,
+    ) -> int:
+        bk, sl, ex = encode_expr(expr, cur_env, prefer_bank="i")
+        if bk == "i":
+            return sl
+        if bk == "idx":
+            return _to_i_slot(bk, sl, ex)
+        if bk == "f" and allow_float_trunc:
+            dst_i = alloc_i()
+            emit_word("cast_i32", 0, dst_i, sl, 0, 0)
+            return dst_i
+        raise BeanCompileError(f"v2 encoder: expected integer operand for {expr}, got bank {bk!r}")
+
+    def encode_as_b(expr: Expr, cur_env: Dict[str, Tuple[str, int, Any]]) -> int:
+        bk, sl, _ = encode_expr(expr, cur_env, prefer_bank="b")
+        if bk == "b":
+            return sl
+        raise BeanCompileError(f"v2 encoder: expected bool operand for {expr}, got bank {bk!r}")
+
+    def encode_as_vec(expr: Expr, cur_env: Dict[str, Tuple[str, int, Any]]) -> Tuple[int, str]:
+        bk, sl, ex = encode_expr(expr, cur_env, prefer_bank="vec")
+        if bk == "vec" and isinstance(ex, str):
+            return (sl, ex)
+        raise BeanCompileError(f"v2 encoder: expected vec operand for {expr}, got bank {bk!r}")
+
+    def alloc_idx_for_dim(dim: str, *, allow_zero: bool = True) -> int:
+        lo = 0 if (allow_zero and dim not in fold_reserved_dims) else 1
+        return _alloc_slot("idx", lo, MAX_IDX_SLOTS, dim=dim)
 
     def encode_idx_expr(ix: Expr, dim_sym: str, cur_env: Dict[str, Tuple[str, int, Any]]) -> int:
         if dim_sym.isdigit():
             assert isinstance(ix, NumLit)
             return int(ix.value)
-        bank, slot, _ = encode_expr(ix, cur_env, prefer_bank="idx", expect_dim=dim_sym)
-        if bank != "idx":
-            raise BeanCompileError(f"Expected idx:{dim_sym} encoding for {ix}, got {bank}")
-        return slot
+        bank, slot, ex = encode_expr(ix, cur_env, prefer_bank="idx", expect_dim=dim_sym)
+        if bank == "idx":
+            ex_dim = ex[0] if isinstance(ex, tuple) else ex
+            if ex_dim != dim_sym:
+                raise BeanCompileError(f"Expected idx:{dim_sym} encoding for {ix}, got idx:{ex_dim}")
+            return slot
+        raise BeanCompileError(f"Expected idx:{dim_sym} encoding for {ix}, got {bank}")
 
     def _monoid_encode_params(monoid_str: str) -> Tuple[int, int, int, List[str]]:
         from bean_typecheck import parse_monoid_info
@@ -1894,7 +2045,7 @@ def encode_bean_to_gbean_v2(
             return ("opt", dst, "absent")
 
         if isinstance(e, NumLit):
-            if prefer_bank == "i" and e.value == int(e.value):
+            if prefer_bank == "i" and _is_int_lit_i32(e):
                 iv = int(e.value)
                 dst = alloc_i()
                 if -32768 <= iv <= 32767:
@@ -1921,33 +2072,50 @@ def encode_bean_to_gbean_v2(
 
         if isinstance(e, UnaryOp):
             if e.op == "!":
-                _, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="b")
+                sa = encode_as_b(e.arg, cur_env)
                 dst = alloc_b()
                 emit_word("logic_not", 0, dst, sa, 0, 0)
                 return ("b", dst, None)
             if e.op in ("isfinite", "isnan", "isinf"):
-                _, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="f")
+                sa = encode_as_f(e.arg, cur_env)
                 dst = alloc_b()
                 emit_word(f"{e.op}_f", 0, dst, sa, 0, 0)
                 return ("b", dst, None)
             if e.op == "bit_not":
-                _, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="i")
+                sa = encode_as_i(e.arg, cur_env)
                 dst = alloc_i()
                 emit_word("bit_not", 0, dst, sa, 0, 0)
                 return ("i", dst, None)
             if e.op == "f32":
-                is_i = _is_int_ast(e.arg, cur_env)
-                bk, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="i" if is_i else "f")
+                bk, sa, ex = encode_expr(e.arg, cur_env, prefer_bank="i" if _is_int_ast(e.arg, cur_env) else None)
+                if bk == "vec":
+                    vdims = sorted(d for d in vec_next.keys())
+                    dst = alloc_vec(ex)
+                    emit_word("vec_unop_ext", VEC_EXT_UNOPS.index("f32"), dst, sa, 0, vdims.index(ex))
+                    return ("vec", dst, ex)
                 dst = alloc_f()
-                emit_word("cast_f32", 0 if bk in ("i", "idx") else 1, dst, sa, 0, 0)
+                if bk in ("i", "idx"):
+                    emit_word("cast_f32", 0, dst, _to_i_slot(bk, sa, ex), 0, 0)
+                elif bk == "f":
+                    emit_word("cast_f32", 1, dst, sa, 0, 0)
+                else:
+                    raise BeanCompileError(f"v2 encoder: f32() unsupported bank {bk!r}")
                 return ("f", dst, None)
             if e.op == "i32":
-                _, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="f")
+                if _is_exact_int_operand(e.arg, cur_env):
+                    return ("i", encode_as_i(e.arg, cur_env), None)
+                sa = encode_as_f(e.arg, cur_env)
                 dst = alloc_i()
                 emit_word("cast_i32", 0, dst, sa, 0, 0)
                 return ("i", dst, None)
             if e.op == "lift_lse":
                 bk, sa, ex = encode_expr(e.arg, cur_env)
+                if bk in ("i", "idx"):
+                    sa_f = alloc_f()
+                    emit_word("cast_f32", 0, sa_f, _to_i_slot(bk, sa, ex), 0, 0)
+                    bk, sa = "f", sa_f
+                if bk not in ("f", "opt"):
+                    raise BeanCompileError(f"v2 encoder: lift_lse() unsupported bank {bk!r}")
                 dst = alloc_lse()
                 emit_word("lift_lse", 1 if bk == "opt" else 0, dst, sa, 0, 0)
                 return ("lse", dst, ex)
@@ -1955,35 +2123,62 @@ def encode_bean_to_gbean_v2(
             if bk == "vec":
                 vdims = sorted(d for d in vec_next.keys())
                 dst = alloc_vec(ex)
-                emit_word("vec_unop", VEC_UNOPS.index(e.op), dst, sa, 0, vdims.index(ex))
+                if e.op in VEC_UNOPS:
+                    emit_word("vec_unop", VEC_UNOPS.index(e.op), dst, sa, 0, vdims.index(ex))
+                elif e.op in VEC_EXT_UNOPS:
+                    emit_word("vec_unop_ext", VEC_EXT_UNOPS.index(e.op), dst, sa, 0, vdims.index(ex))
+                else:
+                    raise BeanCompileError(f"v2 encoder: unsupported vector unary op {e.op!r}")
                 return ("vec", dst, ex)
             if bk in ("i", "idx"):
                 sa_f = alloc_f()
-                emit_word("cast_f32", 0, sa_f, sa, 0, 0)
+                emit_word("cast_f32", 0, sa_f, _to_i_slot(bk, sa, ex), 0, 0)
                 sa = sa_f
+            elif bk != "f":
+                raise BeanCompileError(f"v2 encoder: unary op {e.op!r} unsupported bank {bk!r}")
             dst = alloc_f()
             emit_word(_UNARY_OP_TO_V2[e.op], 0, dst, sa, 0, 0)
             return ("f", dst, None)
 
         if isinstance(e, ClampExpr):
-            _, sx, _ = encode_expr(e.expr, cur_env, prefer_bank="f")
-            _, slo, _ = encode_expr(e.lo, cur_env, prefer_bank="f")
-            _, shi, _ = encode_expr(e.hi, cur_env, prefer_bank="f")
+            bk_x, sx, ex_x = encode_expr(e.expr, cur_env)
+            slo = encode_as_f(e.lo, cur_env)
+            shi = encode_as_f(e.hi, cur_env)
+            if bk_x == "vec":
+                vdims = sorted(d for d in vec_next.keys())
+                dst = alloc_vec(ex_x)
+                emit_word("vec_clamp", vdims.index(ex_x), dst, sx, slo, shi)
+                return ("vec", dst, ex_x)
+            if bk_x in ("i", "idx"):
+                sx_f = alloc_f()
+                emit_word("cast_f32", 0, sx_f, _to_i_slot(bk_x, sx, ex_x), 0, 0)
+                sx = sx_f
+            elif bk_x != "f":
+                raise BeanCompileError(f"v2 encoder: clamp() unsupported bank {bk_x!r}")
             dst = alloc_f()
             emit_word("clamp_f", 0, dst, sx, slo, shi)
+            if prefer_bank == "i":
+                dst_i = alloc_i()
+                emit_word("cast_i32", 0, dst_i, dst, 0, 0)
+                return ("i", dst_i, None)
             return ("f", dst, None)
 
         if isinstance(e, SafeIdxExpr):
-            is_i = _is_int_ast(e.expr, cur_env)
-            bk, sa, _ = encode_expr(e.expr, cur_env, prefer_bank="i" if is_i else "f")
-            sub = SAFE_IDX_OPS.index(e.op) | (0 if bk in ("i", "idx") else 2)
-            dst = alloc_idx(e.bound_dim)
+            if _is_exact_int_operand(e.expr, cur_env):
+                sa = encode_as_i(e.expr, cur_env)
+                sub = SAFE_IDX_OPS.index(e.op)
+            else:
+                sa = encode_as_f(e.expr, cur_env)
+                sub = SAFE_IDX_OPS.index(e.op) | 2
+            dst = alloc_idx_for_dim(e.bound_dim)
             emit_word("safe_idx", sub, dst, sa, dims.index(e.bound_dim), 0)
             return ("idx", dst, e.bound_dim)
 
         if isinstance(e, PermuteExpr):
             nd_tensors = [p for p in read_tensors if len(p.shape) >= 2]
             t_idx = next(i for i, p in enumerate(nd_tensors) if p.name == e.tensor)
+            if t_idx >= 256:
+                raise BeanCompileError(f"v2 encoder: permute_view tensor index {t_idx} exceeds 255")
             # Encode permutation as Lehmer code
             avail = list(range(len(e.perm)))
             code = 0
@@ -1993,20 +2188,24 @@ def encode_bean_to_gbean_v2(
                 avail.pop(pos_a)
                 code += pos_a * mult
                 mult *= (len(avail) + 1)
+            if code >= 256:
+                raise BeanCompileError(f"v2 encoder: permute({e.tensor}, {e.perm}) Lehmer code {code} exceeds 255")
             dst = alloc_view()
+            active_view_slots.add(dst)
             emit_word("permute_view", 0, dst, t_idx, code, 0)
             return ("view", dst, (e.tensor, list(e.perm)))
 
         if isinstance(e, OuterExpr):
-            _, su, d1 = encode_expr(e.lhs, cur_env, prefer_bank="vec")
-            _, sv, d2 = encode_expr(e.rhs, cur_env, prefer_bank="vec")
+            su, d1 = encode_as_vec(e.lhs, cur_env)
+            sv, d2 = encode_as_vec(e.rhs, cur_env)
             vdims = sorted(d for d in vec_next.keys())
             dst = alloc_mat()
+            active_mat_slots.add(dst)
             emit_word("outer_prod", vdims.index(d1), dst, su, sv, vdims.index(d2))
             return ("mat", dst, (d1, d2))
 
         if isinstance(e, SortExpr):
-            _, sv, vd = encode_expr(e.expr, cur_env, prefer_bank="vec")
+            sv, vd = encode_as_vec(e.expr, cur_env)
             vdims = sorted(d for d in vec_next.keys())
             if e.op.startswith("argsort"):
                 dst = alloc_ivec(vd)
@@ -2021,6 +2220,8 @@ def encode_bean_to_gbean_v2(
             if e.tensor in cur_env:
                 bk, sl, ex = cur_env[e.tensor]
                 if bk == "vec":
+                    if len(e.indices) == 1 and e.indices[0] is None:
+                        return ("vec", sl, ex)
                     ix_s = encode_idx_expr(e.indices[0], ex, cur_env)  # type: ignore[arg-type]
                     vdims = sorted(d for d in vec_next.keys())
                     dst = alloc_f()
@@ -2036,18 +2237,24 @@ def encode_bean_to_gbean_v2(
                     d1, d2 = ex
                     i0 = encode_idx_expr(e.indices[0], d1, cur_env)  # type: ignore[arg-type]
                     i1 = encode_idx_expr(e.indices[1], d2, cur_env)  # type: ignore[arg-type]
+                    mpos = sorted(active_mat_slots).index(sl)
                     dst = alloc_f()
-                    emit_word("mat_index", sl, dst, i0, i1, 0)
+                    emit_word("mat_index", mpos, dst, i0, i1, 0)
                     return ("f", dst, None)
                 if bk == "view":
+                    if e.indices and e.indices[-1] is None:
+                        raise BeanCompileError(
+                            f"v2 encoder: slice indexing `:` on permuted view {e.tensor!r} is not supported"
+                        )
                     base_tn, perm = ex
                     base_p = read_map[base_tn]
                     psh = [base_p.shape[ax] for ax in perm]
                     sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(e.indices, psh)]  # type: ignore[arg-type]
                     a_b, b_b, c_b = _pack_tensor_sels(psh, sels, ctx=f"view load {e.tensor}")
+                    vpos = sorted(active_view_slots).index(sl)
                     out_bk = "f" if base_p.dtype in FLOAT_DTYPES else "i"
                     dst = alloc_f() if out_bk == "f" else alloc_i()
-                    emit_word("load_tensor", 0x80 | sl, dst, a_b, b_b, c_b)
+                    emit_word("load_tensor", 0x80 | vpos, dst, a_b, b_b, c_b)
                     return (out_bk, dst, None)
 
             p = read_map[e.tensor]
@@ -2116,81 +2323,151 @@ def encode_bean_to_gbean_v2(
 
         if isinstance(e, BinOp):
             if e.op in ("&&", "||"):
-                _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="b")
-                _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="b")
+                sl = encode_as_b(e.lhs, cur_env)
+                sr = encode_as_b(e.rhs, cur_env)
                 dst = alloc_b()
                 emit_word("logic_and" if e.op == "&&" else "logic_or", 0, dst, sl, sr, 0)
                 return ("b", dst, None)
             if e.op in CMP_OPS:
-                is_int_cmp = _is_int_ast(e.lhs, cur_env) or _is_int_ast(e.rhs, cur_env)
-                if is_int_cmp:
-                    _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="i")
-                    _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="i")
+                # Use exact `cmp_i` ONLY when BOTH operands are exact integer expressions/i32 literals!
+                # Mixed int/float comparisons (e.g. `i < 1.5`, `i < X[i]`) MUST use `cmp_f` via float coercion!
+                l_int = _is_exact_int_operand(e.lhs, cur_env)
+                r_int = _is_exact_int_operand(e.rhs, cur_env)
+                if l_int and r_int and (_is_int_ast(e.lhs, cur_env) or _is_int_ast(e.rhs, cur_env)):
+                    sl = encode_as_i(e.lhs, cur_env)
+                    sr = encode_as_i(e.rhs, cur_env)
                     dst = alloc_b()
                     emit_word("cmp_i", CMP_OPS.index(e.op), dst, sl, sr, 0)
                     return ("b", dst, None)
-                _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="f")
-                _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="f")
+                sl = encode_as_f(e.lhs, cur_env)
+                sr = encode_as_f(e.rhs, cur_env)
                 dst = alloc_b()
                 emit_word("cmp_f", CMP_OPS.index(e.op), dst, sl, sr, 0)
                 return ("b", dst, None)
             if e.op == "mod":
-                _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="i")
+                sl = encode_as_i(e.lhs, cur_env, allow_float_trunc=True)
                 if isinstance(e.rhs, VarRef) and e.rhs.name in dim_set:
-                    dst = alloc_idx(e.rhs.name)
+                    dst = alloc_idx_for_dim(e.rhs.name)
                     emit_word("mod_i", 1, dst, sl, dims.index(e.rhs.name), 0)
                     return ("idx", dst, e.rhs.name)
-                _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="i")
+                sr = encode_as_i(e.rhs, cur_env, allow_float_trunc=True)
                 dst = alloc_i()
                 emit_word("mod_i", 0, dst, sl, sr, 0)
                 return ("i", dst, None)
             if e.op in ("floordiv", "bit_and", "bit_or", "bit_xor", "shl", "shr") or (
-                prefer_bank == "i" and e.op in ("+", "-", "*")
+                prefer_bank == "i"
+                and e.op in ("+", "-", "*")
+                and _is_exact_int_operand(e.lhs, cur_env)
+                and _is_exact_int_operand(e.rhs, cur_env)
             ):
-                _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="i")
-                _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="i")
+                allow_f = e.op == "floordiv"
+                # Detect `floordiv(idx:D, k>=1)` which has type `idx:D` in Bean's type system!
+                fdiv_idx_dim: Optional[str] = None
+                if e.op == "floordiv" and _is_int_lit_i32(e.rhs) and int(e.rhs.value) >= 1:
+                    bk_l, sl_l, ex_l = encode_expr(e.lhs, cur_env)
+                    if bk_l == "idx":
+                        fdiv_idx_dim = ex_l[0] if isinstance(ex_l, tuple) else ex_l
+                        sl = _to_i_slot(bk_l, sl_l, ex_l)
+                    elif bk_l == "i":
+                        sl = sl_l
+                    elif bk_l == "f":
+                        sl = alloc_i()
+                        emit_word("cast_i32", 0, sl, sl_l, 0, 0)
+                    else:
+                        raise BeanCompileError(f"v2 encoder: floordiv expected numeric lhs, got bank {bk_l!r}")
+                else:
+                    sl = encode_as_i(e.lhs, cur_env, allow_float_trunc=allow_f)
+                sr = encode_as_i(e.rhs, cur_env, allow_float_trunc=allow_f)
                 dst = alloc_i()
                 emit_word(_BINOP_I_TO_V2[e.op], 0, dst, sl, sr, 0)
+                if fdiv_idx_dim is not None:
+                    idx_d = alloc_idx_for_dim(fdiv_idx_dim)
+                    emit_word("safe_idx", 0, idx_d, dst, dims.index(fdiv_idx_dim), 0)
+                    return ("idx", idx_d, fdiv_idx_dim)
                 return ("i", dst, None)
-            # Check vector ops / scaling
+            # Check vector ops / vector-scalar broadcasting (preserving BOTH operand orders!)
             bl, sl, exl = encode_expr(e.lhs, cur_env)
             br, sr, exr = encode_expr(e.rhs, cur_env)
             if bl == "vec" and br == "vec":
                 vdims = sorted(d for d in vec_next.keys())
                 dst = alloc_vec(exl)
-                emit_word("vec_binop", VEC_BINOPS.index(e.op), dst, sl, sr, vdims.index(exl))
+                if e.op in VEC_BINOPS:
+                    emit_word("vec_binop", VEC_BINOPS.index(e.op), dst, sl, sr, vdims.index(exl))
+                elif e.op in VEC_EXT_BINOPS:
+                    emit_word("vec_binop_ext", VEC_EXT_BINOPS.index(e.op), dst, sl, sr, vdims.index(exl))
+                else:
+                    raise BeanCompileError(f"v2 encoder: unsupported vector binary op {e.op!r}")
                 return ("vec", dst, exl)
             if bl == "vec" and br != "vec":
                 if br in ("i", "idx"):
                     sr_f = alloc_f(); emit_word("cast_f32", 0, sr_f, _to_i_slot(br, sr, exr), 0, 0); sr = sr_f
+                elif br != "f":
+                    raise BeanCompileError(f"v2 encoder: invalid vec-scalar rhs bank {br!r} for {e.op!r}")
                 vdims = sorted(d for d in vec_next.keys())
                 dst = alloc_vec(exl)
-                emit_word("vec_scale", 0 if e.op == "*" else 1, dst, sr, sl, vdims.index(exl))
+                if e.op == "*":
+                    emit_word("vec_scale", 0, dst, sr, sl, vdims.index(exl))
+                elif e.op == "/":
+                    emit_word("vec_scale", 1, dst, sr, sl, vdims.index(exl))
+                elif e.op in VEC_EXT_BINOPS:
+                    emit_word("vec_scalar_op", VEC_EXT_BINOPS.index(e.op), dst, sr, sl, vdims.index(exl))
+                else:
+                    raise BeanCompileError(f"v2 encoder: unsupported vector-scalar op {e.op!r}")
                 return ("vec", dst, exl)
             if br == "vec" and bl != "vec":
                 if bl in ("i", "idx"):
                     sl_f = alloc_f(); emit_word("cast_f32", 0, sl_f, _to_i_slot(bl, sl, exl), 0, 0); sl = sl_f
+                elif bl != "f":
+                    raise BeanCompileError(f"v2 encoder: invalid scalar-vec lhs bank {bl!r} for {e.op!r}")
                 vdims = sorted(d for d in vec_next.keys())
                 dst = alloc_vec(exr)
-                emit_word("vec_scale", 0, dst, sl, sr, vdims.index(exr))
+                if e.op == "*":
+                    emit_word("vec_scale", 0, dst, sl, sr, vdims.index(exr))
+                elif e.op in VEC_EXT_BINOPS:
+                    emit_word(
+                        "vec_scalar_op",
+                        len(VEC_EXT_BINOPS) + VEC_EXT_BINOPS.index(e.op),
+                        dst, sl, sr, vdims.index(exr),
+                    )
+                else:
+                    raise BeanCompileError(f"v2 encoder: unsupported scalar-vector op {e.op!r}")
                 return ("vec", dst, exr)
             if bl in ("i", "idx"):
                 sl_f = alloc_f(); emit_word("cast_f32", 0, sl_f, _to_i_slot(bl, sl, exl), 0, 0); sl = sl_f
+            elif bl != "f":
+                raise BeanCompileError(f"v2 encoder: scalar binop {e.op!r} unsupported lhs bank {bl!r}")
             if br in ("i", "idx"):
                 sr_f = alloc_f(); emit_word("cast_f32", 0, sr_f, _to_i_slot(br, sr, exr), 0, 0); sr = sr_f
+            elif br != "f":
+                raise BeanCompileError(f"v2 encoder: scalar binop {e.op!r} unsupported rhs bank {br!r}")
             dst = alloc_f()
             emit_word(_BINOP_F_TO_V2[e.op], 0, dst, sl, sr, 0)
             return ("f", dst, None)
 
         if isinstance(e, MaskExpr):
-            _, sc, _ = encode_expr(e.cond, cur_env, prefer_bank="b")
-            if isinstance(e.false_val, AbsentExpr):
-                bt, st_s, ext = encode_expr(e.true_val, cur_env)
+            sc = encode_as_b(e.cond, cur_env)
+            if isinstance(e.false_val, AbsentExpr) or isinstance(e.true_val, AbsentExpr):
+                if isinstance(e.true_val, AbsentExpr) and isinstance(e.false_val, AbsentExpr):
+                    dst = alloc_opt()
+                    emit_word("absent_val", 0, dst, 0, 0, 0)
+                    return ("opt", dst, "absent")
+                val_e = e.true_val if isinstance(e.false_val, AbsentExpr) else e.false_val
+                if isinstance(e.true_val, AbsentExpr):
+                    sc_not = alloc_b()
+                    emit_word("logic_not", 0, sc_not, sc, 0, 0)
+                    sc = sc_not
+                bt, st_s, ext = encode_expr(val_e, cur_env)
                 dst = alloc_opt()
                 if bt == "vec":
                     vdims = sorted(d for d in vec_next.keys())
                     emit_word("mask_absent", 1, dst, sc, st_s, vdims.index(ext))
                     return ("opt", dst, f"vec:{ext}")
+                if bt in ("i", "idx"):
+                    st_f = alloc_f()
+                    emit_word("cast_f32", 0, st_f, _to_i_slot(bt, st_s, ext), 0, 0)
+                    st_s = st_f
+                elif bt != "f":
+                    raise BeanCompileError(f"v2 encoder: mask(..., absent) unsupported bank {bt!r}")
                 emit_word("mask_absent", 0, dst, sc, st_s, 0)
                 return ("opt", dst, "f32")
             bt, st_s, ext = encode_expr(e.true_val, cur_env)
@@ -2203,22 +2480,33 @@ def encode_bean_to_gbean_v2(
             if bt in ("i", "idx") and bf in ("i", "idx"):
                 dst = alloc_i()
                 emit_word("mask_i", 0, dst, sc, _to_i_slot(bt, st_s, ext), _to_i_slot(bf, sf_s, exf))
+                if bt == "idx" and bf == "idx":
+                    dt = ext[0] if isinstance(ext, tuple) else ext
+                    df = exf[0] if isinstance(exf, tuple) else exf
+                    if dt == df and isinstance(dt, str):
+                        idx_d = alloc_idx_for_dim(dt)
+                        emit_word("safe_idx", 0, idx_d, dst, dims.index(dt), 0)
+                        return ("idx", idx_d, dt)
                 return ("i", dst, None)
             if bt in ("i", "idx"):
                 t_f = alloc_f(); emit_word("cast_f32", 0, t_f, _to_i_slot(bt, st_s, ext), 0, 0); st_s = t_f
+            elif bt != "f":
+                raise BeanCompileError(f"v2 encoder: mask() unsupported true branch bank {bt!r}")
             if bf in ("i", "idx"):
                 f_f = alloc_f(); emit_word("cast_f32", 0, f_f, _to_i_slot(bf, sf_s, exf), 0, 0); sf_s = f_f
+            elif bf != "f":
+                raise BeanCompileError(f"v2 encoder: mask() unsupported false branch bank {bf!r}")
             dst = alloc_f()
             emit_word("mask_f", 0, dst, sc, st_s, sf_s)
             return ("f", dst, None)
 
         if isinstance(e, RandExpr):
-            _, s0, _ = encode_expr(e.seed, cur_env, prefer_bank="i")
-            _, s1, _ = encode_expr(e.stream, cur_env, prefer_bank="i")
-            _, s2, _ = encode_expr(e.step, cur_env, prefer_bank="i")
+            s0 = encode_as_i(e.seed, cur_env, allow_float_trunc=True)
+            s1 = encode_as_i(e.stream, cur_env, allow_float_trunc=True)
+            s2 = encode_as_i(e.step, cur_env, allow_float_trunc=True)
             if e.op == "rand_idx":
                 assert e.bound_dim is not None
-                dst = alloc_idx(e.bound_dim)
+                dst = alloc_idx_for_dim(e.bound_dim)
                 emit_word("rand_idx", dims.index(e.bound_dim), dst, s0, s1, s2)
                 return ("idx", dst, e.bound_dim)
             dst = alloc_f()
@@ -2227,10 +2515,12 @@ def encode_bean_to_gbean_v2(
 
         if isinstance(e, PopOpExpr):
             pt_idx = next(i for i, p in enumerate(pop1d_tensors) if p.name == e.tensor)
+            if pt_idx >= 256:
+                raise BeanCompileError(f"v2 encoder: pop_op tensor index {pt_idx} exceeds 255")
             pdim = pop1d_tensors[pt_idx].shape[0]
             op_idx = POP_OPS.index(e.op)
             if e.op in ("argmin", "argmax"):
-                dst = alloc_idx(pdim)
+                dst = alloc_idx_for_dim(pdim)
                 emit_word("pop_op", op_idx, dst, pt_idx, 0, 0)
                 return ("idx", dst, pdim)
             if e.op == "rank_of":
@@ -2245,7 +2535,7 @@ def encode_bean_to_gbean_v2(
 
         if isinstance(e, OracleCallExpr):
             o_idx = next(i for i, o in enumerate(prog.oracles) if o.name == e.oracle)
-            _, sv, _ = encode_expr(e.arg, cur_env, prefer_bank="vec")
+            sv, _ = encode_as_vec(e.arg, cur_env)
             dst = alloc_f()
             emit_word("oracle_eval", o_idx, dst, sv, 0, 0)
             return ("f", dst, None)
@@ -2328,46 +2618,58 @@ def encode_bean_to_gbean_v2(
                 if isinstance(st, ParStmt):
                     _check_block_entry("par")
                     d_idx = dims.index(st.bound)
-                    idx_s = 0 if st.bound not in _active_idx_dims(cur_env) else alloc_idx(st.bound)
+                    idx_s = alloc_idx_for_dim(st.bound)
                     i_sl = alloc_i()
                     emit_word("enter_par", 0, idx_s, d_idx, i_sl, 0)
                     inner_env = dict(cur_env)
                     inner_env[st.var] = ("idx", idx_s, (st.bound, i_sl))
-                    snap_v = (dict(vec_next), dict(ivec_next))
+                    snap_v = (dict(vec_next), dict(ivec_next), set(active_mat_slots), set(active_view_slots))
                     encode_stmts(st.body, inner_env, outer_live={st.var}, depth=depth + 1, inside_fold=inside_fold)
                     emit_word("end_block")
                     vec_next.clear(); vec_next.update(snap_v[0])
                     ivec_next.clear(); ivec_next.update(snap_v[1])
+                    active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
+                    active_view_slots.clear(); active_view_slots.update(snap_v[3])
                 elif isinstance(st, ForStmt):
                     _check_block_entry("for")
+                    if st.bound not in for_bounds:
+                        raise BeanCompileError(
+                            f"v2 encoder: for-loop bound {st.bound!r} is not a declared dimension or i32 scalar input"
+                        )
                     b_idx = for_bounds.index(st.bound)
                     i_sl = alloc_i()
                     if st.bound in dim_set:
-                        sl = 0 if st.bound not in _active_idx_dims(cur_env) else alloc_idx(st.bound)
+                        sl = alloc_idx_for_dim(st.bound)
                     else:
                         sl = i_sl
                     emit_word("enter_for", 0, sl, b_idx, i_sl, 0)
                     inner_env = dict(cur_env)
                     inner_env[st.var] = ("idx", sl, (st.bound, i_sl)) if st.bound in dim_set else ("i", i_sl, None)
-                    snap_v = (dict(vec_next), dict(ivec_next))
+                    snap_v = (dict(vec_next), dict(ivec_next), set(active_mat_slots), set(active_view_slots))
                     encode_stmts(st.body, inner_env, outer_live={st.var}, depth=depth + 1, inside_fold=inside_fold)
                     emit_word("end_block")
                     vec_next.clear(); vec_next.update(snap_v[0])
                     ivec_next.clear(); ivec_next.update(snap_v[1])
+                    active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
+                    active_view_slots.clear(); active_view_slots.update(snap_v[3])
                 elif isinstance(st, IfStmt):
                     _check_block_entry("if")
-                    _, sc, _ = encode_expr(st.cond, cur_env, prefer_bank="b")
+                    sc = encode_as_b(st.cond, cur_env)
                     emit_word("enter_if", 0, 0, sc, 0, 0)
-                    snap_v = (dict(vec_next), dict(ivec_next))
+                    snap_v = (dict(vec_next), dict(ivec_next), set(active_mat_slots), set(active_view_slots))
                     encode_stmts(st.then_body, dict(cur_env), outer_live=set(), depth=depth + 1, inside_fold=inside_fold)
                     if st.else_body:
                         emit_word("else_branch")
                         vec_next.clear(); vec_next.update(snap_v[0])
                         ivec_next.clear(); ivec_next.update(snap_v[1])
+                        active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
+                        active_view_slots.clear(); active_view_slots.update(snap_v[3])
                         encode_stmts(st.else_body, dict(cur_env), outer_live=set(), depth=depth + 1, inside_fold=inside_fold)
                     emit_word("end_block")
                     vec_next.clear(); vec_next.update(snap_v[0])
                     ivec_next.clear(); ivec_next.update(snap_v[1])
+                    active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
+                    active_view_slots.clear(); active_view_slots.update(snap_v[3])
                 elif isinstance(st, LetStmt) and isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
                     fl = st.rhs
                     is_scan = isinstance(fl, ScanFoldExpr)
@@ -2378,32 +2680,60 @@ def encode_bean_to_gbean_v2(
                     keep_after_fold = live_after[idx_st] | pinned_names
                     surviving_env = {k: v for k, v in cur_env.items() if k in keep_after_fold}
                     dst_base = _alloc_fold_dst_base(st_types, surviving_env)
+                    # Verify no live outer variable in `cur_env` is clobbered at `idx_slots[fl.bound][0]`
+                    for k_out, info_out in cur_env.items():
+                        if info_out[0] == "idx":
+                            d_out = info_out[2][0] if isinstance(info_out[2], tuple) else info_out[2]
+                            if d_out == fl.bound and info_out[1] == 0:
+                                raise BeanCompileError(
+                                    f"v2 encoder: fold variable {fl.var!r} over {fl.bound!r} collides with live outer "
+                                    f"idx slot 0 ({k_out!r})"
+                                )
                     emit_word(
                         "enter_scan_fold" if is_scan else "enter_tile_fold",
                         m_sub, dst_base, dims.index(fl.bound), m_b, m_c,
                     )
-                    snap_v = (dict(vec_next), dict(ivec_next))
+                    snap_v = (dict(vec_next), dict(ivec_next), set(active_mat_slots), set(active_view_slots))
                     fenv = dict(cur_env)
                     fenv[fl.var] = ("idx", 0, (fl.bound, MAX_I_SLOTS - 1))
                     fold_res_refs: Set[str] = {fl.var}
                     _collect_expr_var_refs(fl.result, fold_res_refs)
                     cur_env_ref[0] = fenv
                     if is_scan and fl.reset_cond is not None:
-                        _, rc_s, _ = encode_expr(fl.reset_cond, fenv, prefer_bank="b")
+                        rc_s = encode_as_b(fl.reset_cond, fenv)
                         emit_word("fold_yield", 7, 0, rc_s, 0, 0)
                         stmt_temps.clear()
                     encode_stmts(fl.body_stmts, fenv, outer_live=fold_res_refs, depth=depth + 1, inside_fold=True)
                     cur_env_ref[0] = fenv
                     stmt_temps.clear()
-                    # Encode fold result yield
+                    # Encode fold result yield (strict bank coercion!)
                     res = fl.result
-                    if isinstance(res, MaskExpr) and isinstance(res.false_val, AbsentExpr) and isinstance(res.true_val, TupleExpr):
-                        _, sc_b, _ = encode_expr(res.cond, fenv, prefer_bank="b")
-                        _, s0, _ = encode_expr(res.true_val.elems[0], fenv)
-                        _, s1, _ = encode_expr(res.true_val.elems[1], fenv)
+                    if (
+                        isinstance(res, MaskExpr)
+                        and (isinstance(res.false_val, AbsentExpr) or isinstance(res.true_val, AbsentExpr))
+                        and isinstance(res.true_val if isinstance(res.false_val, AbsentExpr) else res.false_val, TupleExpr)
+                    ):
+                        sc_b = encode_as_b(res.cond, fenv)
+                        tup_e = res.true_val if isinstance(res.false_val, AbsentExpr) else res.false_val
+                        assert isinstance(tup_e, TupleExpr)
+                        if isinstance(res.true_val, AbsentExpr):
+                            sc_not = alloc_b()
+                            emit_word("logic_not", 0, sc_not, sc_b, 0, 0)
+                            sc_b = sc_not
+                        el0 = tup_e.elems[0]
+                        s0 = encode_as_f(el0.arg if isinstance(el0, UnaryOp) and el0.op == "lift_lse" else el0, fenv)
+                        s1, _ = encode_as_vec(tup_e.elems[1], fenv)
                         emit_word("fold_yield", 3, 0, s0, s1, sc_b)
                     elif isinstance(res, TupleExpr):
-                        bs: List[Tuple[str, int, Any]] = [encode_expr(el, fenv) for el in res.elems]
+                        bs: List[Tuple[str, int, Any]] = []
+                        for el in res.elems:
+                            bk_e, s_e, ex_e = encode_expr(el, fenv)
+                            if bk_e in ("i", "idx"):
+                                sf = alloc_f()
+                                emit_word("cast_f32", 0, sf, _to_i_slot(bk_e, s_e, ex_e), 0, 0)
+                                bs.append(("f", sf, None))
+                            else:
+                                bs.append((bk_e, s_e, ex_e))
                         if len(bs) == 2 and bs[1][0] == "vec":
                             y_sub = 2 if bs[0][0] == "lse" else (1 if bs[0][0] == "opt" else 0)
                             emit_word("fold_yield", y_sub, 0, bs[0][1], bs[1][1], 0)
@@ -2412,18 +2742,40 @@ def encode_bean_to_gbean_v2(
                             for idx_e, (bk_e, _, _) in enumerate(bs):
                                 if bk_e == "lse":
                                     flags |= (1 << idx_e)
+                                elif bk_e != "f":
+                                    raise BeanCompileError(
+                                        f"v2 encoder: fold_yield tuple component {idx_e} bank {bk_e!r} "
+                                        f"is not supported in N-ary Product fold"
+                                    )
                             s0 = bs[0][1]
                             s1 = bs[1][1] if len(bs) > 1 else 0
                             s2 = bs[2][1] if len(bs) > 2 else 0
                             emit_word("fold_yield", flags, 0, s0, s1, s2)
                     else:
-                        bk_r, sr, _ = encode_expr(res, fenv)
-                        y_sub = 2 if bk_r == "lse" else (1 if bk_r == "opt" else 0)
+                        bk_r, sr, ex_r = encode_expr(res, fenv)
+                        if bk_r in ("i", "idx"):
+                            sf = alloc_f()
+                            emit_word("cast_f32", 0, sf, _to_i_slot(bk_r, sr, ex_r), 0, 0)
+                            bk_r, sr = "f", sf
+                        if bk_r == "opt":
+                            if ex_r == "absent":
+                                raise BeanCompileError(
+                                    "v2 encoder: bare `absent` fold yield is not supported (wrap in mask/lift_lse)"
+                                )
+                            y_sub = 6
+                        elif bk_r == "lse":
+                            y_sub = 2
+                        elif bk_r in ("f", "vec"):
+                            y_sub = 0
+                        else:
+                            raise BeanCompileError(f"v2 encoder: unsupported fold_yield bank {bk_r!r}")
                         emit_word("fold_yield", y_sub, 0, sr, 0, 0)
                     emit_word("end_block")
                     cur_env_ref[0] = cur_env
                     vec_next.clear(); vec_next.update(snap_v[0])
                     ivec_next.clear(); ivec_next.update(snap_v[1])
+                    active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
+                    active_view_slots.clear(); active_view_slots.update(snap_v[3])
                     for off_k, (tgt, ty) in enumerate(zip(st.targets, st_types)):
                         sl = dst_base + off_k
                         if ty == "f32":
@@ -2453,8 +2805,11 @@ def encode_bean_to_gbean_v2(
                         op_p = prog.outputs[o_idx]
                         sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, op_p.shape)]
                         a_b, b_b, c_b = _pack_tensor_sels(op_p.shape, sels, ctx=f"store_out {st.target}")
-                        bk_v = "f" if op_p.dtype in FLOAT_DTYPES else "i"
-                        _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
+                        sv = (
+                            encode_as_f(st.rhs, cur_env)
+                            if op_p.dtype in FLOAT_DTYPES
+                            else encode_as_i(st.rhs, cur_env, allow_float_trunc=True)
+                        )
                         emit_word("scatter_add_out" if st.is_atomic else "store_out", o_idx, sv, a_b, b_b, c_b)
                     else:
                         s_idx = next(i for i, p in enumerate(state_tensors) if p.name == st.target)
@@ -2463,8 +2818,11 @@ def encode_bean_to_gbean_v2(
                         st_p = state_tensors[s_idx]
                         sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, st_p.shape)]
                         a_b, b_b, c_b = _pack_tensor_sels(st_p.shape, sels, ctx=f"scatter_state {st.target}")
-                        bk_v = "f" if st_p.dtype in FLOAT_DTYPES else "i"
-                        _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
+                        sv = (
+                            encode_as_f(st.rhs, cur_env)
+                            if st_p.dtype in FLOAT_DTYPES
+                            else encode_as_i(st.rhs, cur_env, allow_float_trunc=True)
+                        )
                         emit_word("scatter_state", s_idx | (0x80 if st.is_atomic else 0), sv, a_b, b_b, c_b)
 
                 # Release all dead non-pinned variables after statement `idx_st`!
@@ -2540,6 +2898,10 @@ _V2_OP_PORTS["logic_not"] = ("b", ((3, "b"),))
 _V2_OP_PORTS["vec_unop"] = ("vec", ((3, "vec"),))
 _V2_OP_PORTS["vec_binop"] = ("vec", ((3, "vec"), (4, "vec")))
 _V2_OP_PORTS["vec_scale"] = ("vec", ((3, "f"), (4, "vec")))
+_V2_OP_PORTS["vec_scalar_op"] = ("vec", ((3, "f"), (4, "vec")))
+_V2_OP_PORTS["vec_binop_ext"] = ("vec", ((3, "vec"), (4, "vec")))
+_V2_OP_PORTS["vec_unop_ext"] = ("vec", ((3, "vec"),))
+_V2_OP_PORTS["vec_clamp"] = ("vec", ((3, "vec"), (4, "f"), (5, "f")))
 _V2_OP_PORTS["mask_vec"] = ("vec", ((3, "b"), (4, "vec"), (5, "vec")))
 _V2_OP_PORTS["load_slice"] = ("vec", ())
 _V2_OP_PORTS["store_out"] = (None, ((2, "f"),))

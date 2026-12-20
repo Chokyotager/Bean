@@ -47,6 +47,7 @@ test: runtime lean_core
 	python3 tests/test_verified_compiler.py
 	python3 tests/test_bean_extensions.py
 	python3 tests/test_gbean_v2.py
+	python3 tests/test_gbean_v2_differential.py
 
 clean:
 	rm -rf $(BUILD) out src/__pycache__ runtime/__pycache__
