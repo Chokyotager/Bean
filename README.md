@@ -1,4 +1,4 @@
-# Bean
+# Bean 🫘
 
 Bean is a semantics-driven kernel and bounded algorithmic language (`.bean`) with a **100% total evolvable byte-genome form (`.gbean`)** that lowers a typed mathematical AST into executable `KernelIR`, compiling simultaneously to **Lean 4**, **CUDA**, **ROCm/HIP**, **CPU (OpenMP + SIMD)**, and **standalone PyTorch**.
 

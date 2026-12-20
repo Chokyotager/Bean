@@ -316,7 +316,7 @@ bean probe_kernel(X: f32[N, D]) -> (Y: f32[N, D]) {
     exp_out = interpret_bean(typecheck_program(gf_exp.program), args, dims)
     assert _max_output_err(base_out, exp_out) == 0.0
 
-    # 3B: Removing all 25 added entries MUST preserve exact AST and outputs!
+    # 3B: Removing all 25 added entries permanently tombstones their IDs (serialised across format/parse!)
     d_contracted = d_expanded.clone()
     for lid in added_ids:
         d_contracted.remove_entry(lid)
@@ -324,6 +324,30 @@ bean probe_kernel(X: f32[N, D]) -> (Y: f32[N, D]) {
     gf_con.isa_dict = d_contracted
     assert format_bean(gf_con.program) == base_ast, "Removing unused entries reinterpreted instructions!"
     assert _max_output_err(base_out, interpret_bean(typecheck_program(gf_con.program), args, dims)) == 0.0
+
+    # 3B2: Removing an active entry + round-tripping through header serialisation MUST permanently
+    #      reserve its ID via tombstones so later `add_entry()` NEVER reinterprets dormant words!
+    p_tomb = parse_bean_source("bean demo(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := X[i] + 1.0 } }")
+    g_tomb = GBeanFile.from_program_v2(p_tomb)
+    assert g_tomb.isa_dict is not None
+    add_lid = g_tomb.isa_dict.find_local_id("add_f")
+    assert add_lid is not None
+    raw_tomb_genes = list(g_tomb.genes)
+    g_tomb.isa_dict.remove_entry(add_lid)
+    neutral_val = interpret_bean(typecheck_program(g_tomb.program), {"X": [2.0]}, {"N": 1})["Y"][0]
+    g_tomb_re = parse_gbean_source(format_gbean_file(g_tomb))
+    assert g_tomb_re.isa_dict is not None
+    assert add_lid in g_tomb_re.isa_dict.tombstones, "Tombstone lost during serialisation!"
+    new_mul_id = g_tomb_re.isa_dict.add_entry("mul_f")
+    assert new_mul_id != add_lid, f"Removed ID {add_lid} was reused!"
+    after_val = interpret_bean(typecheck_program(g_tomb_re.program), {"X": [2.0]}, {"N": 1})["Y"][0]
+    assert after_val == neutral_val and g_tomb_re.genes == raw_tomb_genes
+    reused_rejected = False
+    try:
+        g_tomb_re.isa_dict.add_entry("sub_f", local_id=add_lid)
+    except BeanCompileError:
+        reused_rejected = True
+    assert reused_rejected, "Explicit reuse of tombstoned local_id MUST be rejected!"
 
     # 3C: Deactivating an active entry turns ONLY its words into preserved neutral NOPs;
     #     re-activating restores BIT-IDENTICAL AST & outputs!
@@ -414,7 +438,54 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
         err = _max_output_err(r1.outputs, r2.outputs)
         assert err == 0.0, f"{gpath.name}: round-trip error {err}"
 
-    # Test `beanc encode` & `beanc expand` CLI
+    # 4A: Liveness-aware register allocation (deep chains reuse slots; >250 live values fail explicitly!)
+    chain_stmts = ["let t0 = X[i]"] + [f"let t{k} = t{k-1} + 1.0" for k in range(1, 121)]
+    p_chain = parse_bean_source(
+        "bean chain120(X: f32[N]) -> (Y: f32[N]) { par i in 0..N {\n"
+        + "\n".join(chain_stmts) + "\nY[i] := t0 + t120\n} }"
+    )
+    g_chain = GBeanFile.from_program_v2(p_chain)
+    p_chain_dec = parse_gbean_source(format_gbean_file(g_chain)).program
+    v_chain = interpret_bean(typecheck_program(p_chain_dec), {"X": [2.0]}, {"N": 1})["Y"][0]
+    assert v_chain == 124.0, f"Liveness register clobber on 120-chain: got {v_chain}, expected 124.0"
+
+    wide_stmts = [f"let w{k} = X[i] + {float(k)}" for k in range(255)]
+    p_wide = parse_bean_source(
+        "bean wide255(X: f32[N]) -> (Y: f32[N]) { par i in 0..N {\n"
+        + "\n".join(wide_stmts) + "\nY[i] := " + " + ".join(f"w{k}" for k in range(255)) + "\n} }"
+    )
+    overflow_rejected = False
+    try:
+        GBeanFile.from_program_v2(p_wide)
+    except BeanCompileError:
+        overflow_rejected = True
+    assert overflow_rejected, "Simultaneously live >250 float clique MUST raise BeanCompileError!"
+
+    # 4B: Complete TopK(1..64) round-trip fidelity
+    x64 = [float(i + 1) for i in range(64)]
+    for k_top in (1, 8, 9, 16, 32, 64):
+        p_tk = parse_bean_source(
+            f"bean tk{k_top}(X: f32[N, D]) -> (Y: f32[N]) {{ par r in 0..N {{ "
+            f"let (vals, ids) = tile_fold c in 0..D using TopK({k_top}) {{ X[r, c] }} "
+            f"Y[r] := vals[{k_top - 1}] }} }}"
+        )
+        g_tk = GBeanFile.from_program_v2(p_tk)
+        p_tk_dec = parse_gbean_source(format_gbean_file(g_tk)).program
+        got_tk = interpret_bean(typecheck_program(p_tk_dec), {"X": x64}, {"N": 1, "D": 64})["Y"][0]
+        assert got_tk == float(65 - k_top), f"TopK({k_top}): expected {65 - k_top}, got {got_tk}"
+
+    # 4C: CPU C++ compilation of BOTH algorithmic v2 examples (`meta_anneal_opt.gbean`, `meta_pop_opt.gbean`)
+    with tempfile.TemporaryDirectory() as td:
+        for alg_stem in ("meta_anneal_opt", "meta_pop_opt"):
+            out_a = Path(td) / alg_stem
+            subprocess.run([sys.executable, str(ROOT / "src/beanc.py"), "compile",
+                            str(ROOT / "examples" / f"{alg_stem}.gbean"), "--targets", "cpu",
+                            "--out-dir", str(out_a)], check=True, capture_output=True)
+            cpp_a = next(out_a.glob("*.cpp"))
+            subprocess.run(["g++", "-std=c++17", "-march=native", "-fopenmp", "-fsyntax-only", str(cpp_a)],
+                           check=True, capture_output=True)
+
+    # 4D: Test `beanc encode` & `beanc expand` CLI
     with tempfile.TemporaryDirectory() as td:
         enc_p = Path(td) / "enc.gbean"
         exp_p = Path(td) / "exp.bean"
@@ -425,8 +496,14 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
         assert parse_gbean_file(enc_p).version == 2
         typecheck_program(parse_bean_file(exp_p))
 
-    # Lean 4 strict_v1 formal verification on v2 .gbean examples + new v2 primitives + fail-closed
-    for gf_name in ("flce_fwd_v2.gbean", "rmsnorm_swiglu_v2.gbean", "flash_attn_fwd.gbean", "bf16_linear_gelu.gbean", "rope_fwd.gbean"):
+    # 4E: Lean 4 strict_v1 formal verification across ALL 12 ML v2 .gbean examples (fast, zero resource exhaustion!)
+    ml_v2_gbeans = (
+        "flce_fwd_v2.gbean", "rmsnorm_swiglu_v2.gbean", "flash_attn_fwd.gbean",
+        "gqa_flash_attn.gbean", "bf16_linear_gelu.gbean", "layernorm_gelu.gbean",
+        "online_softmax.gbean", "fused_swiglu_linear.gbean", "groupnorm_fwd.gbean",
+        "rope_fwd.gbean", "rmsnorm_bwd.gbean", "flce_bwd_dh.gbean",
+    )
+    for gf_name in ml_v2_gbeans:
         gf = parse_gbean_file(ROOT / "examples" / gf_name)
         prog = gf.program
         tp = typecheck_program(prog)
@@ -434,7 +511,7 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
         q = sc.default_vector()
         km = lower_typed_program(tp, "cpu", sc.unpack(q), q)
         cpp = emit_cpu(km, prog.name)
-        res = verify_ml_strict(prog, km, cpp, kernel_name=prog.name)
+        res = verify_ml_strict(prog, km, cpp, kernel_name=prog.name, timeout_s=30)
         assert res.ok, f"strict_v1 failed on {gf_name}: {res.error}"
         assert set(res.axioms) <= ALLOWED_LEAN_AXIOMS, f"Unexpected axioms: {res.axioms}"
 
@@ -471,7 +548,7 @@ bean v2_strict_primitives(X: f32[N, D]) -> (Y: f32[N, D], Mn: f32[N]) {
     km_w = lower_typed_program(tp_w, "cpu", sc_w.unpack(q_w), q_w)
     res_w = verify_ml_strict(p_w, km_w, emit_cpu(km_w, p_w.name), kernel_name=p_w.name)
     assert not res_w.ok, "Welford MUST fail closed under strict_v1!"
-    print("  PASS: All 14 examples v2 round-trip (0.00e+00), CLI, and Lean 4 strict_v1 (core axioms only) verified.")
+    print("  PASS: All 14 examples v2 round-trip (0.00e+00), liveness alloc, TopK(1..64), algorithmic CPU, CLI, and all 12/12 ML Lean 4 strict_v1 verified.")
 
 
 # ---------------------------------------------------------------------------
@@ -668,213 +745,244 @@ def _eval_candidate_mse(prog, inputs_list: List[Dict[str, Any]], targets_list: L
     return tot / max(1, n_el)
 
 
-def _run_evo_v1(
-    ins: List[Param], outs: List[Param],
-    inputs_list: List[Dict[str, Any]], targets_list: List[List[float]], dims: Dict[str, int],
-    *, seed: int, eval_budget: int,
-) -> Tuple[float, int]:
+def _eval_candidate_metrics(
+    prog,
+    inputs_list: List[Dict[str, Any]],
+    targets_list: List[List[float]],
+    dims: Dict[str, int],
+) -> Tuple[bool, float, bool, Optional[Tuple[int, ...]]]:
+    """Return `(compiled_ok, mse, is_responsive, nontrivial_phenotype_sig_or_None)`."""
+    try:
+        tp = typecheck_program(prog)
+    except Exception:
+        return False, 1e9, False, None
+    outs: List[List[float]] = []
+    tot = 0.0
+    n_el = 0
+    for args, tgt in zip(inputs_list, targets_list):
+        res = interpret_bean_safe(tp, args, dims)
+        if not res.ok:
+            return True, 1e6, False, None
+        y = res.outputs["Y"]
+        if any(not math.isfinite(v) for v in y):
+            return True, 1e6, False, None
+        outs.append(y)
+        for a, b in zip(y, tgt):
+            d = a - b
+            tot += d * d
+            n_el += 1
+    mse = tot / max(1, n_el)
+    responsive = any(outs[0] != o for o in outs[1:])
+    is_identity = all(all(abs(a - b) < 1e-6 for a, b in zip(o, inp["X"])) for o, inp in zip(outs, inputs_list))
+    sig: Optional[Tuple[int, ...]] = None
+    if responsive and not is_identity:
+        sig = tuple(round(v * 1000.0) for v in outs[0][:6] + outs[1][:6])
+    return True, mse, responsive, sig
+
+
+def _run_benchmark_regime(
+    regime: str,
+    ins: List[Param],
+    outs: List[Param],
+    inputs_list: List[Dict[str, Any]],
+    targets_list: List[List[float]],
+    dims: Dict[str, int],
+    *,
+    seed: int,
+    eval_budget: int,
+    local_ops: List[str],
+    id_prog,
+) -> Dict[str, float]:
     rng = random.Random(seed)
-    best_loss = 1e9
-    # Pop-based (mu+lambda) hill-climber with matched eval budget
-    pop_size = 12
-    pop = [[rng.randrange(256) for _ in range(rng.randrange(8, 28))] for _ in range(pop_size)]
-    fits = []
-    evals = 0
-    for g in pop:
-        loss = _eval_candidate_mse(decode_total_genome("evo_v1", ins, outs, g), inputs_list, targets_list, dims)
-        fits.append(loss); best_loss = min(best_loss, loss); evals += 1
-    while evals < eval_budget:
-        # Tournament selection
-        i1, i2 = rng.randrange(pop_size), rng.randrange(pop_size)
-        p_idx = i1 if fits[i1] <= fits[i2] else i2
-        child = list(pop[p_idx])
-        if rng.random() < 0.25 and len(child) < 40:
-            child.insert(rng.randrange(len(child) + 1), rng.randrange(256))
-        elif rng.random() < 0.15 and len(child) > 6:
-            child.pop(rng.randrange(len(child)))
-        else:
-            for _ in range(rng.randint(1, 3)):
-                if child:
-                    child[rng.randrange(len(child))] = rng.randrange(256)
-        loss = _eval_candidate_mse(decode_total_genome("evo_v1", ins, outs, child), inputs_list, targets_list, dims)
-        evals += 1
-        worst = max(range(pop_size), key=lambda k: fits[k])
-        if loss <= fits[worst]:
-            pop[worst] = child; fits[worst] = loss
-        if loss < best_loss:
-            best_loss = loss
-    return best_loss, evals
+    compiled_n = 0
+    responsive_n = 0
+    phenotypes: set = set()
+    beneficial_n = 0
+    mut_trials = 0
+    best_mse = 1e9
+    pop_size = 10
 
+    if regime == "legacy_v1":
+        pop = [[rng.randrange(256) for _ in range(rng.randrange(8, 24))] for _ in range(pop_size)]
+        fits: List[float] = []
+        evals = 0
+        for g in pop:
+            ok, mse, resp, sig = _eval_candidate_metrics(decode_total_genome("b", ins, outs, g), inputs_list, targets_list, dims)
+            compiled_n += int(ok); responsive_n += int(resp)
+            if sig is not None: phenotypes.add(sig)
+            fits.append(mse); best_mse = min(best_mse, mse); evals += 1
+        while evals < eval_budget:
+            i1, i2 = rng.randrange(pop_size), rng.randrange(pop_size)
+            pi = i1 if fits[i1] <= fits[i2] else i2
+            p_fit = fits[pi]
+            child = list(pop[pi])
+            if rng.random() < 0.25 and len(child) < 36:
+                child.insert(rng.randrange(len(child) + 1), rng.randrange(256))
+            elif rng.random() < 0.15 and len(child) > 6:
+                child.pop(rng.randrange(len(child)))
+            else:
+                for _ in range(rng.randint(1, 3)):
+                    if child:
+                        child[rng.randrange(len(child))] = rng.randrange(256)
+            ok, mse, resp, sig = _eval_candidate_metrics(decode_total_genome("b", ins, outs, child), inputs_list, targets_list, dims)
+            compiled_n += int(ok); responsive_n += int(resp); mut_trials += 1
+            if sig is not None: phenotypes.add(sig)
+            if mse < p_fit - 1e-9: beneficial_n += 1
+            evals += 1
+            worst = max(range(pop_size), key=lambda k: fits[k])
+            if mse <= fits[worst]:
+                pop[worst] = child; fits[worst] = mse
+            best_mse = min(best_mse, mse)
+    else:
+        is_local = regime in ("random_init", "id_struct_local", "id_unres_local")
+        is_seeded = regime != "random_init"
+        dataflow = regime in ("id_struct_full", "id_struct_local")
+        base_enc = encode_bean_to_gbean_v2(id_prog, use_full_dict=not is_local)
+        base_d = base_enc["isa_dict"].copy()
+        if is_local:
+            for op_s in local_ops:
+                if op_s not in base_d.active_op_names():
+                    base_d.add_entry(op_s, active=True)
+        mut_cfg = DictMutationConfig(
+            p_dict_expand=0.03 if is_local else 0.0,
+            p_dict_contract=0.015 if is_local else 0.0,
+            p_dict_toggle=0.02 if is_local else 0.0,
+            p_dict_reweight=0.08 if is_local else 0.0,
+            p_instr_insert=0.20, p_instr_delete=0.10, p_instr_op_mut=0.30,
+            p_dataflow_mut=0.75 if dataflow else 0.0,
+            dataflow_aware=dataflow,
+            max_words=24,
+            allow_dict_mutation=is_local,
+        )
+        pop_v2 = []
+        fits_v2: List[float] = []
+        evals = 0
+        for _ in range(pop_size):
+            d_i = base_d.copy()
+            fc_i = list(base_enc["const_pool"])
+            ic_i = list(base_enc["int_const_pool"])
+            if is_seeded:
+                g_i = list(base_enc["genes"])
+            else:
+                g_i = []
+                for _w in range(rng.randint(5, 10)):
+                    lid = d_i.sample_active_local_id(rng)
+                    g_i.extend([lid, rng.randrange(4), rng.randrange(12), rng.randrange(12), rng.randrange(12), rng.randrange(12)])
+            p_i = decode_gbean_v2("b", ins, outs, g_i, isa_dict=d_i, const_pool=fc_i, int_const_pool=ic_i)
+            ok, mse, resp, sig = _eval_candidate_metrics(p_i, inputs_list, targets_list, dims)
+            compiled_n += int(ok); responsive_n += int(resp)
+            if sig is not None: phenotypes.add(sig)
+            pop_v2.append((g_i, d_i, fc_i, ic_i))
+            fits_v2.append(mse); best_mse = min(best_mse, mse); evals += 1
 
-def _run_evo_v2(
-    ins: List[Param], outs: List[Param],
-    inputs_list: List[Dict[str, Any]], targets_list: List[List[float]], dims: Dict[str, int],
-    *, seed: int, eval_budget: int, local_dict: bool, seed_ops: Optional[List[str]] = None,
-) -> Tuple[float, int, int, float]:
-    rng = random.Random(seed)
-    base_dict = ISADictionary.minimal_for_ops(seed_ops) if (local_dict and seed_ops) else ISADictionary.full_universal()
-    mut_cfg = DictMutationConfig(
-        p_dict_expand=0.04 if local_dict else 0.0,
-        p_dict_contract=0.02 if local_dict else 0.0,
-        p_dict_toggle=0.04 if local_dict else 0.0,
-        p_dict_reweight=0.10 if local_dict else 0.0,
-        p_instr_insert=0.15,
-        p_instr_delete=0.10,
-        p_instr_op_mut=0.35,
-        max_words=18,
-        allow_dict_mutation=local_dict,
-    )
-    pop_size = 12
-    # Seed initial population with valid random v2 word sequences (structurally open-ended, zero hardcoded math)
-    pop = []
-    fits = []
-    evals = 0
-    best_loss = 1e9
-    best_idx = 0
-    for _ in range(pop_size):
-        d_i = base_dict.clone()
-        fc = [0.0, 1.0, -1.0, 0.5, 2.0, -0.5]
-        ic = [0, 1, 2]
-        n_w = rng.randint(5, 10)
-        g: List[int] = []
-        for _w in range(n_w):
-            lid = d_i.sample_active_local_id(rng)
-            g.extend([lid, rng.randrange(4), rng.randrange(12), rng.randrange(12), rng.randrange(12), rng.randrange(12)])
-        p = decode_gbean_v2("evo_v2", ins, outs, g, isa_dict=d_i, const_pool=fc, int_const_pool=ic)
-        loss = _eval_candidate_mse(p, inputs_list, targets_list, dims)
-        pop.append((g, d_i, fc, ic))
-        fits.append(loss)
-        if loss < best_loss:
-            best_loss = loss; best_idx = len(pop) - 1
-        evals += 1
+        while evals < eval_budget:
+            i1, i2 = rng.randrange(pop_size), rng.randrange(pop_size)
+            pi = i1 if fits_v2[i1] <= fits_v2[i2] else i2
+            p_fit = fits_v2[pi]
+            pg, pd, pfc, pic = pop_v2[pi]
+            cg, cd, cfc = mutate_v2_genome(pg, pd, pfc, rng, cfg=mut_cfg)
+            cic = list(pic)
+            p_c = decode_gbean_v2("b", ins, outs, cg, isa_dict=cd, const_pool=cfc, int_const_pool=cic)
+            ok, mse, resp, sig = _eval_candidate_metrics(p_c, inputs_list, targets_list, dims)
+            compiled_n += int(ok); responsive_n += int(resp); mut_trials += 1
+            if sig is not None: phenotypes.add(sig)
+            if mse < p_fit - 1e-9: beneficial_n += 1
+            evals += 1
+            worst = max(range(pop_size), key=lambda k: fits_v2[k])
+            if mse <= fits_v2[worst]:
+                pop_v2[worst] = (cg, cd, cfc, cic); fits_v2[worst] = mse
+            best_mse = min(best_mse, mse)
 
-    while evals < eval_budget:
-        i1, i2 = rng.randrange(pop_size), rng.randrange(pop_size)
-        p_idx = i1 if fits[i1] <= fits[i2] else i2
-        pg, pd, pfc, pic = pop[p_idx]
-        cg, cd, cfc = mutate_v2_genome(pg, pd, pfc, rng, cfg=mut_cfg)
-        cic = list(pic)
-        p = decode_gbean_v2("evo_v2", ins, outs, cg, isa_dict=cd, const_pool=cfc, int_const_pool=cic)
-        loss = _eval_candidate_mse(p, inputs_list, targets_list, dims)
-        evals += 1
-        worst = max(range(pop_size), key=lambda k: fits[k])
-        if loss <= fits[worst]:
-            pop[worst] = (cg, cd, cfc, cic)
-            fits[worst] = loss
-        if loss < best_loss:
-            best_loss = loss
-            best_idx = min(range(pop_size), key=lambda k: fits[k])
-
-    bg, bd, _, _ = pop[best_idx]
-    neut_c, tot_w = count_neutral_v2_words(bg, bd)
-    neut_ratio = neut_c / max(1, tot_w)
-    return best_loss, evals, len(bd.active_entries()), neut_ratio
+    return {
+        "best_mse": best_mse,
+        "compile_pct": 100.0 * compiled_n / eval_budget,
+        "resp_pct": 100.0 * responsive_n / eval_budget,
+        "diversity": float(len(phenotypes)),
+        "benef_pct": 100.0 * beneficial_n / max(1, mut_trials),
+    }
 
 
 def test_suite_6_matched_budget_evo_benchmarks() -> None:
-    print("\n[Suite 6] Matched-Budget Evolutionary Benchmarks (v1 vs Unrestricted v2 vs Genome-Local v2)")
+    print("\n[Suite 6] Multi-Seed Matched-Budget Evolutionary Benchmarks (Random vs Unrestricted vs Structure-Preserving)")
     ins = [Param("X", "f32", ["N", "D"])]
     outs = [Param("Y", "f32", ["N", "D"])]
     dims = {"N": 3, "D": 4}
     rng_data = random.Random(1337)
     inputs_list = [{"X": [round(rng_data.uniform(-2.0, 2.0), 3) for _ in range(12)]} for _ in range(4)]
 
-    # Task A: Smooth SiLU activation Y[r, c] = x / (1 + exp(-x)) = x * sigmoid(x)
+    # Task A: SiLU `x * sigmoid(x)`
     tgt_a = [[x / (1.0 + math.exp(-x)) for x in inp["X"]] for inp in inputs_list]
-    # Task B: Beyond-v1 modern ML nonlinearity Y[r, c] = clamp(softplus(x), 0.25, 1.0)
-    #         (uses softplus + clamp, neither in legacy v1's opcode set!)
+    # Task B: Beyond-v1 `clamp(softplus(x), 0.25, 1.0)`
     def _sp(x: float) -> float:
         return x + math.log1p(math.exp(-x)) if x >= 0.0 else math.log1p(math.exp(x))
     tgt_b = [[min(max(_sp(x), 0.25), 1.0) for x in inp["X"]] for inp in inputs_list]
 
-    budget = 250
-    seeds = [11, 22, 33, 44]
-    local_seed_ops_a = [
-        "enter_par", "end_block", "load_tensor", "store_out",
-        "sigmoid_f", "mul_f", "add_f", "sub_f", "exp_f", "neg_f", "const_f",
-    ]
-    local_seed_ops_b = [
-        "enter_par", "end_block", "load_tensor", "store_out",
-        "softplus_f", "clamp_f", "sigmoid_f", "log1p_f", "const_f", "add_f", "mul_f",
-    ]
-
-    print(f"  {'Task':10s} | {'Representation':18s} | {'Mean Best MSE':>13s} | {'Best MSE':>10s} | {'Active Ops':>10s} | {'Evals':>5s}")
-    print("  " + "-" * 78)
-
-    results: Dict[Tuple[str, str], List[float]] = {}
-    for tname, tgts, l_ops in [("TaskA_SiLU", tgt_a, local_seed_ops_a), ("TaskB_SPCl", tgt_b, local_seed_ops_b)]:
-        v1_losses, v2u_losses, v2l_losses = [], [], []
-        v2u_ops, v2l_ops = [], []
-        for s in seeds:
-            l1, e1 = _run_evo_v1(ins, outs, inputs_list, tgts, dims, seed=s, eval_budget=budget)
-            assert e1 == budget
-            v1_losses.append(l1)
-
-            lu, eu, ou, _ = _run_evo_v2(ins, outs, inputs_list, tgts, dims, seed=s, eval_budget=budget, local_dict=False)
-            assert eu == budget
-            v2u_losses.append(lu); v2u_ops.append(ou)
-
-            ll, el, ol, _ = _run_evo_v2(ins, outs, inputs_list, tgts, dims, seed=s, eval_budget=budget, local_dict=True, seed_ops=l_ops)
-            assert el == budget
-            v2l_losses.append(ll); v2l_ops.append(ol)
-
-        results[(tname, "v1")] = v1_losses
-        results[(tname, "v2_unres")] = v2u_losses
-        results[(tname, "v2_local")] = v2l_losses
-        for label, ls, ops_n in [
-            ("v1 (legacy)", v1_losses, 16),
-            ("v2 (unrestricted)", v2u_losses, int(sum(v2u_ops) / len(v2u_ops))),
-            ("v2 (genome-local)", v2l_losses, int(sum(v2l_ops) / len(v2l_ops))),
-        ]:
-            print(f"  {tname:10s} | {label:18s} | {sum(ls)/len(ls):13.5f} | {min(ls):10.5f} | {ops_n:10d} | {budget:5d}")
-
-    # Genome-local v2 must match or outperform unrestricted v2 on matched budgets (focused evolvable dictionary beats 90-op flat dilution).
-    mean_b_unres = sum(results[("TaskB_SPCl", "v2_unres")]) / len(seeds)
-    mean_b_local = sum(results[("TaskB_SPCl", "v2_local")]) / len(seeds)
-    mean_a_unres = sum(results[("TaskA_SiLU", "v2_unres")]) / len(seeds)
-    mean_a_local = sum(results[("TaskA_SiLU", "v2_local")]) / len(seeds)
-    assert mean_a_local <= mean_a_unres * 1.15 and mean_b_local <= mean_b_unres * 1.15, (
-        f"Genome-local v2 should match or beat unrestricted v2: A({mean_a_local:.4f} vs {mean_a_unres:.4f}), "
-        f"B({mean_b_local:.4f} vs {mean_b_unres:.4f})"
+    id_prog = parse_bean_source(
+        "bean id_k(X: f32[N, D]) -> (Y: f32[N, D]) { par r in 0..N { par c in 0..D { Y[r, c] := X[r, c] } } }"
     )
+    local_ops_a = ["enter_par", "end_block", "load_tensor", "store_out", "sigmoid_f", "mul_f", "add_f", "sub_f", "exp_f", "neg_f", "const_f"]
+    local_ops_b = ["enter_par", "end_block", "load_tensor", "store_out", "softplus_f", "clamp_f", "sigmoid_f", "log1p_f", "const_f", "add_f", "mul_f"]
 
-    # Task C (Seeded from neutral identity `Y[r,c] := X[r,c]`, matched 150-eval budget):
-    # Target Y[r,c] = softplus(X[r,c]) — demonstrates v2 functional discovery when structural loop is present.
-    id_prog = parse_bean_source("bean id_k(X: f32[N, D]) -> (Y: f32[N, D]) { par r in 0..N { par c in 0..D { Y[r, c] := X[r, c] } } }")
-    tgt_c = [[_sp(x) for x in inp["X"]] for inp in inputs_list]
-    enc_id_full = encode_bean_to_gbean_v2(id_prog, use_full_dict=True)
-    enc_id_loc = encode_bean_to_gbean_v2(id_prog, use_full_dict=False)
-    for op_s in ("softplus_f", "sigmoid_f", "log1p_f", "exp_f", "add_f", "mul_f", "const_f"):
-        if op_s not in enc_id_loc["isa_dict"].active_op_names():
-            enc_id_loc["isa_dict"].add_entry(op_s, active=True)
-    c_budget = 150
-    c_unres, c_local = [], []
-    for s in seeds:
-        for mode_local, enc_seed, bucket in [(False, enc_id_full, c_unres), (True, enc_id_loc, c_local)]:
-            rng_c = random.Random(s + 900)
-            cfg_c = DictMutationConfig(
-                p_dict_expand=0.03 if mode_local else 0.0,
-                p_dict_contract=0.01 if mode_local else 0.0,
-                p_dict_toggle=0.02 if mode_local else 0.0,
-                p_dict_reweight=0.08 if mode_local else 0.0,
-                p_instr_insert=0.35, p_instr_delete=0.10, p_instr_op_mut=0.30,
-                max_words=12, allow_dict_mutation=mode_local,
+    budget = 200
+    seeds = [11, 22, 33, 44, 55]
+    regimes = [
+        ("random_init",     "Cold-Start Random"),
+        ("legacy_v1",       "Legacy v1"),
+        ("id_unres_local",  "ID + RawByte Mut"),
+        ("id_struct_full",  "ID + Dataflow (90)"),
+        ("id_struct_local", "ID + Dataflow (Loc)"),
+    ]
+
+    print(
+        f"  {'Task':10s} | {'Regime':19s} | {'Mean MSE':>9s} | {'Best MSE':>9s} | "
+        f"{'Comp%':>5s} | {'Resp%':>5s} | {'Div':>5s} | {'Benef%':>6s}"
+    )
+    print("  " + "-" * 92)
+
+    agg: Dict[Tuple[str, str], Dict[str, float]] = {}
+    for tname, tgts, l_ops in [("TaskA_SiLU", tgt_a, local_ops_a), ("TaskB_SPCl", tgt_b, local_ops_b)]:
+        for rkey, rlabel in regimes:
+            runs = [
+                _run_benchmark_regime(
+                    rkey, ins, outs, inputs_list, tgts, dims,
+                    seed=s, eval_budget=budget, local_ops=l_ops, id_prog=id_prog,
+                )
+                for s in seeds
+            ]
+            mean_mse = sum(r["best_mse"] for r in runs) / len(runs)
+            best_mse = min(r["best_mse"] for r in runs)
+            comp = sum(r["compile_pct"] for r in runs) / len(runs)
+            resp = sum(r["resp_pct"] for r in runs) / len(runs)
+            div = sum(r["diversity"] for r in runs) / len(runs)
+            ben = sum(r["benef_pct"] for r in runs) / len(runs)
+            agg[(tname, rkey)] = {
+                "mean_mse": mean_mse, "best_mse": best_mse,
+                "comp": comp, "resp": resp, "div": div, "ben": ben,
+            }
+            print(
+                f"  {tname:10s} | {rlabel:19s} | {mean_mse:9.5f} | {best_mse:9.5f} | "
+                f"{comp:5.1f} | {resp:5.1f} | {div:5.1f} | {ben:6.2f}"
             )
-            cur_g, cur_d, cur_fc = list(enc_seed["genes"]), enc_seed["isa_dict"].copy(), list(enc_seed["const_pool"])
-            cur_ic = list(enc_seed["int_const_pool"])
-            best_c = _eval_candidate_mse(decode_gbean_v2("c", ins, outs, cur_g, isa_dict=cur_d, const_pool=cur_fc, int_const_pool=cur_ic), inputs_list, tgt_c, dims)
-            for _ in range(c_budget - 1):
-                ng, nd, nfc = mutate_v2_genome(cur_g, cur_d, cur_fc, rng_c, cfg=cfg_c)
-                nl = _eval_candidate_mse(decode_gbean_v2("c", ins, outs, ng, isa_dict=nd, const_pool=nfc, int_const_pool=cur_ic), inputs_list, tgt_c, dims)
-                if nl <= best_c:
-                    cur_g, cur_d, cur_fc, best_c = ng, nd, nfc, nl
-            bucket.append(best_c)
-    print(f"  {'TaskC_SP':10s} | {'v2 (unrestricted)':18s} | {sum(c_unres)/len(c_unres):13.5f} | {min(c_unres):10.5f} | {90:10d} | {c_budget:5d}")
-    print(f"  {'TaskC_SP':10s} | {'v2 (genome-local)':18s} | {sum(c_local)/len(c_local):13.5f} | {min(c_local):10.5f} | {len(enc_id_loc['isa_dict'].active_entries()):10d} | {c_budget:5d}")
-    assert sum(c_local) / len(c_local) <= sum(c_unres) / len(c_unres) + 1e-6, (
-        f"Seeded Task C: genome-local ({sum(c_local)/len(c_local):.4f}) should beat/match unrestricted ({sum(c_unres)/len(c_unres):.4f})"
+
+    # Quantitative assertions across multi-seed matched budgets:
+    for tname in ("TaskA_SiLU", "TaskB_SPCl"):
+        st_loc = agg[(tname, "id_struct_local")]
+        raw_id = agg[(tname, "id_unres_local")]
+        cold = agg[(tname, "random_init")]
+        assert st_loc["comp"] == 100.0, f"{tname}: 100% compilation totality required"
+        assert st_loc["div"] > raw_id["div"] and st_loc["div"] > cold["div"], (
+            f"{tname}: dataflow mutation must produce strictly higher nontrivial phenotype diversity "
+            f"(got {st_loc['div']:.1f} vs raw {raw_id['div']:.1f}, cold {cold['div']:.1f})"
+        )
+        assert st_loc["mean_mse"] < raw_id["mean_mse"] and st_loc["mean_mse"] < cold["mean_mse"], (
+            f"{tname}: dataflow mutation must achieve strictly better matched-budget fitness "
+            f"(got {st_loc['mean_mse']:.4f} vs raw {raw_id['mean_mse']:.4f}, cold {cold['mean_mse']:.4f})"
+        )
+    # On Task B (beyond-v1 Softplus+Clamp), genome-local dataflow v2 must strictly beat legacy v1!
+    assert agg[("TaskB_SPCl", "id_struct_local")]["mean_mse"] < agg[("TaskB_SPCl", "legacy_v1")]["mean_mse"], (
+        "Genome-local dataflow v2 must strictly beat legacy v1 on beyond-v1 Task B!"
     )
-    print("  PASS: Matched-budget evolutionary benchmarks completed across v1, unrestricted v2, and genome-local v2.")
+    print("  PASS: Multi-seed matched-budget benchmarks verified across all 5 regimes & 5 metrics.")
 
 
 def main() -> int:

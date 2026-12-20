@@ -907,8 +907,9 @@ structure SrcExtractState where
   folds     : List (MonoidKind × String × List CanonMLExpr) := []
   contracts : List (String × AddrExpr × String × AddrExpr × String) := []
 
-mutual
-def extractSrcMLStmt (src : SrcMLProg) : SrcExtractState → SrcMLStmt → SrcExtractState
+def extractSrcMLStmt (src : SrcMLProg)
+    (recStmts : SrcExtractState → List SrcMLStmt → SrcExtractState) :
+    SrcExtractState → SrcMLStmt → SrcExtractState
   | ⟨env, parCoords, addrEnv, foldIdx, stores, folds, contracts⟩, stmt =>
     match stmt with
     | .letVal nm rhs =>
@@ -923,7 +924,7 @@ def extractSrcMLStmt (src : SrcMLProg) : SrcExtractState → SrcMLStmt → SrcEx
       let bindings := (List.range targets.length).map fun i =>
         (targets.getD i "", CanonMLExpr.foldState foldIdx monoid i)
       let fParCoords := (fvar, fbound) :: parCoords
-      match extractSrcMLStmts src ⟨env, fParCoords, addrEnv, foldIdx, [], [], []⟩ fbody with
+      match recStmts ⟨env, fParCoords, addrEnv, foldIdx, [], [], []⟩ fbody with
       | ⟨envF, _, addrEnvF, _, _, _, bodyCs⟩ =>
         let resCs := collectSrcExprContracts src.inputs fParCoords addrEnvF fres
         let bodyInputs : List CanonMLExpr := match fres with
@@ -932,7 +933,7 @@ def extractSrcMLStmt (src : SrcMLProg) : SrcExtractState → SrcMLStmt → SrcEx
         ⟨bindings.reverse ++ env, parCoords, addrEnv, foldIdx + 1, stores,
           (monoid, fbound, bodyInputs) :: folds, resCs.reverse ++ bodyCs ++ contracts⟩
     | .parLoop pvar pbound body =>
-      match extractSrcMLStmts src ⟨env, (pvar, pbound) :: parCoords, addrEnv, foldIdx, stores, folds, contracts⟩ body with
+      match recStmts ⟨env, (pvar, pbound) :: parCoords, addrEnv, foldIdx, stores, folds, contracts⟩ body with
       | ⟨_, _, _, fB, stB, foB, cB⟩ =>
         ⟨env, parCoords, addrEnv, fB, stB, foB, cB⟩
     | .store tn isAt idxs rhs =>
@@ -943,16 +944,12 @@ def extractSrcMLStmt (src : SrcMLProg) : SrcExtractState → SrcMLStmt → SrcEx
         | none    => .unknown
       ⟨env, parCoords, addrEnv, foldIdx, (tn, isAt, addr, ce) :: stores, folds, cs.reverse ++ contracts⟩
 
-def extractSrcMLStmts (src : SrcMLProg) (st : SrcExtractState) : List SrcMLStmt → SrcExtractState
-  | [] => st
-  | s :: rest =>
-    match extractSrcMLStmt src st s with
-    | ⟨env, parCoords, addrEnv, foldIdx, stores, folds, contracts⟩ =>
-      extractSrcMLStmts src ⟨env, parCoords, addrEnv, foldIdx, stores, folds, contracts⟩ rest
-end
+def extractSrcMLStmts (src : SrcMLProg) : Nat → SrcExtractState → List SrcMLStmt → SrcExtractState
+  | 0, st, _ => st
+  | d + 1, st, stmts => stmts.foldl (extractSrcMLStmt src (extractSrcMLStmts src d)) st
 
 def extractSrcMLSummary (src : SrcMLProg) : ExtractedMLSummary :=
-  let st := extractSrcMLStmts src {} src.body
+  let st := extractSrcMLStmts src 32 {} src.body
   { stores := st.stores.reverse, folds := st.folds.reverse, contracts := st.contracts.reverse }
 
 /-- Pure kernel-reducible `(u64)` prefix stripper (zero `@[extern]` calls!). -/
@@ -1188,6 +1185,7 @@ def analyzeKLoopDomain (kir : KProgram) (cEnv : List (String × CoordInfo))
 def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
     (arrCEnv : List ((String × List AddrExpr) × CoordInfo)) : KExpr → AddrExpr
   | .litI n => .const n
+  | .unop "i32" (.litF r) _ => if r.denom == 1 then .const r.num else .unknown
   | .var nm =>
     let clean := stripU64Prefix nm
     if kir.dimArgs.contains clean then .dim clean
@@ -1370,6 +1368,8 @@ def extractKIRKExpr (kir : KProgram) (env : List (String × CanonMLExpr))
     match lookupArrEnv arrEnv nm (idxs.map (evalKLocalIdx cEnv)) with
     | some e => e
     | none   => .unknown
+  | .unop "i32" (.litF r) _ =>
+    if r.denom == 1 then .lit r else .unop .toI32 (.lit r)
   | .unop op a _ =>
     let ca := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv a
     match parseKUnOpFull op with
@@ -1586,10 +1586,11 @@ def extractKIRValAssign (kir : KProgram) (env : List (String × CanonMLExpr))
       | _, _ =>
         bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs) folds contracts
 
--- Direct strict-accumulator symbolic walk over executable `KProgram.body`
--- (ZERO metadata; explicit constructor destructuring prevents call-by-name thunk duplication in Lean kernel `whnf`!)
-mutual
-def extractKIRStmt (kir : KProgram) : KExtractState → KStmt → KExtractState
+-- Direct non-mutual Nat-depth + List.foldl symbolic walk over executable `KProgram.body`
+-- (ZERO metadata; avoids `mutual`/`brecOn` exponential kernel `whnf` blowup on long SSA blocks!)
+def extractKIRStmt (kir : KProgram)
+    (recStmts : KExtractState → List KStmt → KExtractState) :
+    KExtractState → KStmt → KExtractState
   | ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩, stmt =>
     match stmt with
     | .earlyReturn cond _ =>
@@ -1747,11 +1748,11 @@ def extractKIRStmt (kir : KProgram) : KExtractState → KStmt → KExtractState
           sts.reverse ++ stores, folds, contracts⟩
       else ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
     | .ifStmt _ _ tb eb =>
-      match extractKIRStmts kir ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩ tb with
+      match recStmts ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩ tb with
       | ⟨envT, arrT, smT, cT, arrCT, fT, ifT, adT, stT, foT, coT⟩ =>
         if eb.isEmpty then ⟨envT, arrT, smT, cT, arrCT, fT, ifT, adT, stT, foT, coT⟩
         else
-          match extractKIRStmts kir ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stT, foT, coT⟩ eb with
+          match recStmts ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stT, foT, coT⟩ eb with
           | ⟨_, _, _, _, _, _, _, _, stE, foE, coE⟩ =>
             ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stE, foE, coE⟩
     | .loop lvar startE endE stepE body _ _ fm _ dk =>
@@ -1768,25 +1769,21 @@ def extractKIRStmt (kir : KProgram) : KExtractState → KStmt → KExtractState
           | some _, _            => some dimSym
           | none, .tileCount _ _ => some dimSym
           | _, _                 => activeDotDim
-        match extractKIRStmts kir ⟨env, arrEnv, smemEnv, (lvar, ci) :: coordEnv, arrCoordEnv, nextBase, inFold', activeDot', stores, folds, contracts⟩ body with
+        match recStmts ⟨env, arrEnv, smemEnv, (lvar, ci) :: coordEnv, arrCoordEnv, nextBase, inFold', activeDot', stores, folds, contracts⟩ body with
         | ⟨envB, arrB, smB, _, arrCB, fB, _, _, stB, foB, coB⟩ =>
           ⟨envB, arrB, smB, coordEnv, arrCB, fB, inFold, activeDotDim, stB, foB, coB⟩
       | none =>
-        match extractKIRStmts kir ⟨env, arrEnv, smemEnv, (lvar, .localOff) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩ body with
+        match recStmts ⟨env, arrEnv, smemEnv, (lvar, .localOff) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩ body with
         | ⟨envB, arrB, smB, _, arrCB, fB, _, _, stB, foB, coB⟩ =>
           ⟨envB, arrB, smB, coordEnv, arrCB, fB, inFold, activeDotDim, stB, foB, coB⟩
     | _ => ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
 
-def extractKIRStmts (kir : KProgram) (st : KExtractState) : List KStmt → KExtractState
-  | [] => st
-  | s :: rest =>
-    match extractKIRStmt kir st s with
-    | ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩ =>
-      extractKIRStmts kir ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩ rest
-end
+def extractKIRStmts (kir : KProgram) : Nat → KExtractState → List KStmt → KExtractState
+  | 0, st, _ => st
+  | d + 1, st, stmts => stmts.foldl (extractKIRStmt kir (extractKIRStmts kir d)) st
 
 def extractKIRMLSummary (kir : KProgram) : ExtractedMLSummary :=
-  let st := extractKIRStmts kir {} kir.body
+  let st := extractKIRStmts kir 32 {} kir.body
   { stores := st.stores.reverse, folds := st.folds.reverse, contracts := st.contracts.reverse }
 
 /-- Check equivalence of two contraction records `(ltn, lRow, rtn, rRow, kDim)` modulo

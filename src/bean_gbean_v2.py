@@ -233,9 +233,10 @@ class ISADictEntry:
 
 @dataclass
 class ISADictionary:
-    """Evolvable genome-local ISA dictionary with stable local identifiers."""
+    """Evolvable genome-local ISA dictionary with stable local identifiers and permanent tombstones."""
 
     entries: Dict[int, ISADictEntry] = field(default_factory=dict)
+    tombstones: Set[int] = field(default_factory=set)
 
     @classmethod
     def full_universal(cls) -> ISADictionary:
@@ -263,10 +264,13 @@ class ISADictionary:
         return cls(entries)
 
     def copy(self) -> ISADictionary:
-        return ISADictionary({
-            lid: ISADictEntry(e.local_id, e.op_name, e.active, e.weight)
-            for lid, e in self.entries.items()
-        })
+        return ISADictionary(
+            entries={
+                lid: ISADictEntry(e.local_id, e.op_name, e.active, e.weight)
+                for lid, e in self.entries.items()
+            },
+            tombstones=set(self.tombstones),
+        )
 
     clone = copy
 
@@ -288,17 +292,19 @@ class ISADictionary:
 
     def next_unused_local_id(self) -> Optional[int]:
         for lid in range(256):
-            if lid not in self.entries:
+            if lid not in self.entries and lid not in self.tombstones:
                 return lid
         return None
 
     def add_entry(self, op_name: str, *, active: bool = True, weight: Optional[float] = None, local_id: Optional[int] = None) -> int:
-        """Add an entry at a fresh unused `local_id` (NEVER renumbering existing entries!)."""
+        """Add an entry at a fresh unused, non-tombstoned `local_id` (NEVER renumbering existing entries!)."""
         if op_name not in UNIVERSAL_ISA_V2:
             raise BeanCompileError(f"Unknown universal ISA v2 op {op_name!r}")
         lid = local_id if local_id is not None else self.next_unused_local_id()
         if lid is None:
-            raise BeanCompileError("ISADictionary full (all 256 local IDs occupied)")
+            raise BeanCompileError("ISADictionary full (all 256 local IDs occupied or tombstoned)")
+        if lid in self.tombstones:
+            raise BeanCompileError(f"local_id {lid} is permanently tombstoned and cannot be reused")
         if lid in self.entries:
             raise BeanCompileError(f"local_id {lid} is already occupied by {self.entries[lid].op_name!r}")
         w = UNIVERSAL_ISA_V2[op_name].default_weight if weight is None else float(weight)
@@ -306,8 +312,11 @@ class ISADictionary:
         return lid
 
     def remove_entry(self, local_id: int) -> Optional[ISADictEntry]:
-        """Remove `local_id` without shifting any other entry's `local_id`."""
-        return self.entries.pop(local_id, None)
+        """Remove `local_id` and permanently tombstone it so dormant words can never be reinterpreted."""
+        lid = int(local_id) & 0xFF
+        removed = self.entries.pop(lid, None)
+        self.tombstones.add(lid)
+        return removed
 
     def set_active(self, local_id: int, active: bool) -> None:
         if local_id not in self.entries:
@@ -347,28 +356,38 @@ class ISADictionary:
 
     def to_header_str(self) -> str:
         parts: List[str] = []
-        for lid in sorted(self.entries.keys()):
-            e = self.entries[lid]
-            act_s = "1" if e.active else "0"
-            w_s = f"{e.weight:.4g}"
-            parts.append(f"{lid}:{e.op_name}:{act_s}:{w_s}")
+        all_ids = sorted(set(self.entries.keys()) | set(self.tombstones))
+        for lid in all_ids:
+            if lid in self.entries:
+                e = self.entries[lid]
+                act_s = "1" if e.active else "0"
+                w_s = f"{e.weight:.4g}"
+                parts.append(f"{lid}:{e.op_name}:{act_s}:{w_s}")
+            else:
+                parts.append(f"{lid}:-:0:0")
         return " ".join(parts)
 
     @classmethod
     def from_header_str(cls, text: str) -> ISADictionary:
         entries: Dict[int, ISADictEntry] = {}
+        tombstones: Set[int] = set()
         for tok in text.split():
             parts = tok.split(":")
             if len(parts) < 2 or len(parts) > 4:
                 raise BeanCompileError(f"Malformed isa_dict entry {tok!r}")
             lid = int(parts[0])
             op_name = parts[1]
+            if lid < 0 or lid > 255:
+                raise BeanCompileError(f"local_id {lid} out of range 0..255")
+            if lid in entries or lid in tombstones:
+                raise BeanCompileError(f"Duplicate local_id {lid} in isa_dict")
+            if op_name == "-":
+                tombstones.add(lid)
+                continue
             active = (parts[2] != "0") if len(parts) >= 3 else True
             weight = float(parts[3]) if len(parts) >= 4 else UNIVERSAL_ISA_V2[op_name].default_weight
-            if lid in entries:
-                raise BeanCompileError(f"Duplicate local_id {lid} in isa_dict")
             entries[lid] = ISADictEntry(lid, op_name, active=active, weight=weight)
-        return cls(entries)
+        return cls(entries=entries, tombstones=tombstones)
 
 
 @dataclass
@@ -384,6 +403,8 @@ class DictMutationConfig:
     p_dict_contract: float = 0.02     # rare contraction: deactivate an entry (preserving neutral genes!)
     p_dict_toggle: float = 0.02       # toggle active bit of an existing entry
     p_dict_reweight: float = 0.05     # log-normal perturbation of proposal weights
+    p_dataflow_mut: float = 0.65      # probability of applying a type-compatible dataflow mutation vs raw byte mutation
+    dataflow_aware: bool = True       # set False for pure unrestricted random-byte mutation controls
     max_words: int = 128
     allow_dict_mutation: bool = True  # set False for fixed-dictionary / unrestricted v2 controls
 
@@ -392,15 +413,15 @@ class DictMutationConfig:
 # 3. Typed Fixed-Slot Register State & Total Deterministic v2 Decoder
 # ============================================================================
 
-MAX_F_SLOTS = 128
+MAX_F_SLOTS = 256
 MAX_I_SLOTS = 64
 IDX_I_MIRROR_BASE = 47  # i_slots[47..62] mirror idx_slots[0..15]; i_slots[63] holds active fold var
-MAX_B_SLOTS = 32
+MAX_B_SLOTS = 64
 MAX_IDX_SLOTS = 16
 MAX_VEC_SLOTS = 16
 MAX_MAT_SLOTS = 8
 MAX_VIEW_SLOTS = 8
-MAX_OPT_SLOTS = 8
+MAX_OPT_SLOTS = 16
 MAX_V2_NESTING = 5
 
 
@@ -454,7 +475,7 @@ def _resolve_monoid_spec(
         vd = dims[b_byte % len(dims)]
         return f"SumVec({vd})", ("SumVec",), vd, None
     if tag == MON_TOPK:
-        k_val = (b_byte % 8) + 1
+        k_val = (b_byte % 64) + 1
         return f"TopK({k_val})", (f"TopK({k_val})",), None, k_val
     if tag == MON_PRODUCT2:
         m0 = SCALAR_MONOIDS[b_byte % len(SCALAR_MONOIDS)]
@@ -1443,6 +1464,87 @@ def decode_gbean_v2(
 # 4. Lossless `.bean` -> `.gbean` v2 Encoder
 # ============================================================================
 
+def _collect_expr_var_refs(e: Expr, out: Set[str]) -> None:
+    if isinstance(e, VarRef):
+        out.add(e.name)
+    elif isinstance(e, (NumLit, AbsentExpr)):
+        return
+    elif isinstance(e, UnaryOp):
+        _collect_expr_var_refs(e.arg, out)
+    elif isinstance(e, BinOp):
+        _collect_expr_var_refs(e.lhs, out)
+        _collect_expr_var_refs(e.rhs, out)
+    elif isinstance(e, MaskExpr):
+        _collect_expr_var_refs(e.cond, out)
+        _collect_expr_var_refs(e.true_val, out)
+        _collect_expr_var_refs(e.false_val, out)
+    elif isinstance(e, ClampExpr):
+        _collect_expr_var_refs(e.expr, out)
+        _collect_expr_var_refs(e.lo, out)
+        _collect_expr_var_refs(e.hi, out)
+    elif isinstance(e, IndexExpr):
+        out.add(e.tensor)
+        for ix in e.indices:
+            if ix is not None:
+                _collect_expr_var_refs(ix, out)
+    elif isinstance(e, GatherExpr):
+        out.add(e.tensor)
+        for ix in e.indices:
+            _collect_expr_var_refs(ix, out)
+    elif isinstance(e, ContractExpr):
+        _collect_expr_var_refs(e.lhs, out)
+        _collect_expr_var_refs(e.rhs, out)
+    elif isinstance(e, TupleExpr):
+        for el in e.elems:
+            _collect_expr_var_refs(el, out)
+    elif isinstance(e, SafeIdxExpr):
+        _collect_expr_var_refs(e.expr, out)
+    elif isinstance(e, RandExpr):
+        _collect_expr_var_refs(e.seed, out)
+        _collect_expr_var_refs(e.stream, out)
+        _collect_expr_var_refs(e.step, out)
+    elif isinstance(e, PopOpExpr):
+        out.add(e.tensor)
+        if e.arg is not None:
+            _collect_expr_var_refs(e.arg, out)
+    elif isinstance(e, OracleCallExpr):
+        _collect_expr_var_refs(e.arg, out)
+    elif isinstance(e, OuterExpr):
+        _collect_expr_var_refs(e.lhs, out)
+        _collect_expr_var_refs(e.rhs, out)
+    elif isinstance(e, PermuteExpr):
+        out.add(e.tensor)
+    elif isinstance(e, SortExpr):
+        _collect_expr_var_refs(e.expr, out)
+    elif isinstance(e, (TileFoldExpr, ScanFoldExpr)):
+        inner: Set[str] = set()
+        if isinstance(e, ScanFoldExpr) and e.reset_cond is not None:
+            _collect_expr_var_refs(e.reset_cond, inner)
+        _collect_stmts_var_refs(e.body_stmts, inner)
+        _collect_expr_var_refs(e.result, inner)
+        inner.discard(e.var)
+        out.update(inner)
+
+
+def _collect_stmts_var_refs(stmts: Sequence[Stmt], out: Set[str]) -> None:
+    for st in stmts:
+        if isinstance(st, LetStmt):
+            _collect_expr_var_refs(st.rhs, out)
+        elif isinstance(st, StoreStmt):
+            for ix in st.indices:
+                _collect_expr_var_refs(ix, out)
+            _collect_expr_var_refs(st.rhs, out)
+        elif isinstance(st, (ParStmt, ForStmt)):
+            inner: Set[str] = set()
+            _collect_stmts_var_refs(st.body, inner)
+            inner.discard(st.var)
+            out.update(inner)
+        elif isinstance(st, IfStmt):
+            _collect_expr_var_refs(st.cond, out)
+            _collect_stmts_var_refs(st.then_body, out)
+            _collect_stmts_var_refs(st.else_body, out)
+
+
 def encode_bean_to_gbean_v2(
     prog: BeanProgram,
     *,
@@ -1482,19 +1584,12 @@ def encode_bean_to_gbean_v2(
         lid = get_op_id(op_name)
         words.extend([lid & 0xFF, subop & 0xFF, dst & 0xFF, a & 0xFF, b & 0xFF, c & 0xFF])
 
-    # Mirror decoder's exact initial slot allocation!
+    # Liveness-aware per-bank register allocator (reuses dead slots; raises explicit
+    # BeanCompileError if simultaneously live values exceed bank capacity — NEVER silently clobbers!)
     f_slots_by_expr: Dict[str, int] = {}
     i_slots_by_expr: Dict[str, int] = {}
-    f_next = [0]
-    i_next = [0]
-    b_next = [2]  # slots 0, 1 are true/false
-    idx_next: Dict[str, int] = {d: 0 for d in dims}
-    vec_next: Dict[str, int] = {}
-    ivec_next: Dict[str, int] = {}
-    lse_next = [0]
-    opt_next = [0]
-    mat_next = [0]
-    view_next = [0]
+    vec_next: Dict[str, int] = {}   # keys mirror decoder's `regs.vec_slots.keys()` order
+    ivec_next: Dict[str, int] = {}  # keys mirror decoder's `regs.ivec_slots.keys()` order
 
     # Seed base slots identically to `decode_gbean_v2`
     idx_f = 0
@@ -1507,7 +1602,6 @@ def encode_bean_to_gbean_v2(
     for d in dims:
         f_slots_by_expr[f"f32dim:{d}"] = idx_f
         idx_f += 1
-    f_next[0] = idx_f
 
     idx_i = 0
     for _ in i_consts[:4]:
@@ -1519,39 +1613,67 @@ def encode_bean_to_gbean_v2(
     for d in dims:
         i_slots_by_expr[f"var:{d}"] = idx_i
         idx_i += 1
-    i_next[0] = idx_i
 
     # Variable env: var_name -> (bank, slot, extra_dim_or_info)
     env: Dict[str, Tuple[str, int, Any]] = {}
+    pinned_names: Set[str] = set()
     for p in prog.inputs:
         if not p.shape:
+            pinned_names.add(p.name)
             if p.dtype in FLOAT_DTYPES:
                 env[p.name] = ("f", f_slots_by_expr[f"var:{p.name}"], None)
             else:
                 env[p.name] = ("i", i_slots_by_expr[f"var:{p.name}"], None)
     for d in dims:
+        pinned_names.add(d)
         env[d] = ("i", i_slots_by_expr[f"var:{d}"], None)
     for p in pop1d_tensors:
+        pinned_names.add(p.name)
         vd = p.shape[0]
         sl = vec_next.get(vd, 0)
-        vec_next[vd] = (sl + 1) % MAX_VEC_SLOTS
+        vec_next[vd] = sl + 1
         env[p.name] = ("vec", sl, vd)
 
     f_pinned = idx_f
     i_pinned = idx_i
 
+    cur_env_ref: List[Dict[str, Tuple[str, int, Any]]] = [env]
+    stmt_temps: Dict[Tuple[str, Optional[str]], Set[int]] = {}
+
+    def _busy_slots(bank: str, dim: Optional[str] = None, env_override: Optional[Dict[str, Tuple[str, int, Any]]] = None) -> Set[int]:
+        c_env = cur_env_ref[0] if env_override is None else env_override
+        busy: Set[int] = set(stmt_temps.get((bank, dim), set()))
+        for info in c_env.values():
+            bk, sl, ex = info
+            if bk == bank:
+                if dim is None:
+                    busy.add(sl)
+                else:
+                    ex_dim = ex[0] if isinstance(ex, tuple) else ex
+                    if ex_dim == dim:
+                        busy.add(sl)
+            elif bank == "i" and bk == "idx" and isinstance(ex, tuple) and len(ex) >= 2:
+                busy.add(int(ex[1]))
+        return busy
+
+    def _alloc_slot(bank: str, lo: int, hi: int, dim: Optional[str] = None) -> int:
+        busy = _busy_slots(bank, dim)
+        for s in range(lo, hi):
+            if s not in busy:
+                stmt_temps.setdefault((bank, dim), set()).add(s)
+                return s
+        label = f"{bank}:{dim}" if dim else bank
+        raise BeanCompileError(
+            f"v2 encoder register bank '{label}' exhausted: >{hi - lo} simultaneously live values "
+            f"(refusing to overwrite a live register)"
+        )
+
     def alloc_f() -> int:
-        span = max(1, MAX_F_SLOTS - f_pinned)
-        s = f_pinned + ((f_next[0] - f_pinned) % span)
-        f_next[0] += 1
-        return s
+        return _alloc_slot("f", f_pinned, MAX_F_SLOTS)
 
     def alloc_i() -> int:
         # Reserve [0..i_pinned-1] for scalar inputs/dims and [IDX_I_MIRROR_BASE..MAX_I_SLOTS-1] for idx mirrors & fold var
-        span = max(1, IDX_I_MIRROR_BASE - i_pinned)
-        s = i_pinned + ((i_next[0] - i_pinned) % span)
-        i_next[0] += 1
-        return s
+        return _alloc_slot("i", i_pinned, IDX_I_MIRROR_BASE)
 
     def _to_i_slot(bank: str, sl: int, extra: Any) -> int:
         if bank == "idx":
@@ -1561,34 +1683,32 @@ def encode_bean_to_gbean_v2(
         return sl
 
     def alloc_b() -> int:
-        s = b_next[0] % MAX_B_SLOTS
-        b_next[0] += 1
-        return s
+        return _alloc_slot("b", 2, MAX_B_SLOTS)
 
     def alloc_idx(dim: str) -> int:
-        s = idx_next.get(dim, 0) % MAX_IDX_SLOTS
-        idx_next[dim] = s + 1
-        return s
+        return _alloc_slot("idx", 0, MAX_IDX_SLOTS, dim=dim)
 
     def alloc_vec(dim: str) -> int:
-        s = vec_next.get(dim, 0) % MAX_VEC_SLOTS
-        vec_next[dim] = s + 1
-        return s
+        sl = _alloc_slot("vec", 0, MAX_VEC_SLOTS, dim=dim)
+        vec_next[dim] = max(vec_next.get(dim, 0), sl + 1)
+        return sl
 
     def alloc_ivec(dim: str) -> int:
-        s = ivec_next.get(dim, 0) % MAX_VEC_SLOTS
-        ivec_next[dim] = s + 1
-        return s
+        sl = _alloc_slot("ivec", 0, MAX_VEC_SLOTS, dim=dim)
+        ivec_next[dim] = max(ivec_next.get(dim, 0), sl + 1)
+        return sl
 
     def alloc_opt() -> int:
-        s = opt_next[0] % MAX_OPT_SLOTS
-        opt_next[0] += 1
-        return s
+        return _alloc_slot("opt", 0, MAX_OPT_SLOTS)
 
     def alloc_lse() -> int:
-        s = lse_next[0] % MAX_F_SLOTS
-        lse_next[0] += 1
-        return s
+        return _alloc_slot("lse", 0, MAX_F_SLOTS)
+
+    def alloc_mat() -> int:
+        return _alloc_slot("mat", 0, MAX_MAT_SLOTS)
+
+    def alloc_view() -> int:
+        return _alloc_slot("view", 0, MAX_VIEW_SLOTS)
 
     def ensure_f_const(val: float) -> int:
         for i_c, cv in enumerate(f_consts):
@@ -1792,8 +1912,7 @@ def encode_bean_to_gbean_v2(
                 avail.pop(pos_a)
                 code += pos_a * mult
                 mult *= (len(avail) + 1)
-            dst = view_next[0] % MAX_VIEW_SLOTS
-            view_next[0] += 1
+            dst = alloc_view()
             emit_word("permute_view", 0, dst, t_idx, code, 0)
             return ("view", dst, (e.tensor, list(e.perm)))
 
@@ -1801,8 +1920,7 @@ def encode_bean_to_gbean_v2(
             _, su, d1 = encode_expr(e.lhs, cur_env, prefer_bank="vec")
             _, sv, d2 = encode_expr(e.rhs, cur_env, prefer_bank="vec")
             vdims = sorted(d for d in vec_next.keys())
-            dst = mat_next[0] % MAX_MAT_SLOTS
-            mat_next[0] += 1
+            dst = alloc_mat()
             emit_word("outer_prod", vdims.index(d1), dst, su, sv, vdims.index(d2))
             return ("mat", dst, (d1, d2))
 
@@ -2051,163 +2169,191 @@ def encode_bean_to_gbean_v2(
                 out_d.add(info[2][0] if isinstance(info[2], tuple) else info[2])
         return out_d
 
-    def encode_stmts(stmts: List[Stmt], cur_env: Dict[str, Tuple[str, int, Any]]) -> None:
-        for st in stmts:
-            if isinstance(st, ParStmt):
-                d_idx = dims.index(st.bound)
-                idx_s = alloc_idx(st.bound)
-                if st.bound not in _active_idx_dims(cur_env):
-                    idx_s = 0
-                    idx_next[st.bound] = 1
-                i_sl = alloc_i()
-                emit_word("enter_par", 0, idx_s, d_idx, i_sl, 0)
-                inner_env = dict(cur_env)
-                inner_env[st.var] = ("idx", idx_s, (st.bound, i_sl))
-                snap = (f_next[0], i_next[0], b_next[0], dict(idx_next), dict(vec_next), dict(ivec_next), lse_next[0], opt_next[0])
-                encode_stmts(st.body, inner_env)
-                emit_word("end_block")
-                f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
-                idx_next.clear(); idx_next.update(snap[3])
-                vec_next.clear(); vec_next.update(snap[4])
-                ivec_next.clear(); ivec_next.update(snap[5])
-                lse_next[0], opt_next[0] = snap[6], snap[7]
-            elif isinstance(st, ForStmt):
-                b_idx = for_bounds.index(st.bound)
-                i_sl = alloc_i()
-                if st.bound in dim_set:
-                    sl = alloc_idx(st.bound)
-                    if st.bound not in _active_idx_dims(cur_env):
-                        sl = 0
-                        idx_next[st.bound] = 1
-                else:
-                    sl = i_sl
-                emit_word("enter_for", 0, sl, b_idx, i_sl, 0)
-                inner_env = dict(cur_env)
-                inner_env[st.var] = ("idx", sl, (st.bound, i_sl)) if st.bound in dim_set else ("i", i_sl, None)
-                snap = (f_next[0], i_next[0], b_next[0], dict(idx_next), dict(vec_next), dict(ivec_next), lse_next[0], opt_next[0])
-                encode_stmts(st.body, inner_env)
-                emit_word("end_block")
-                f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
-                idx_next.clear(); idx_next.update(snap[3])
-                vec_next.clear(); vec_next.update(snap[4])
-                ivec_next.clear(); ivec_next.update(snap[5])
-                lse_next[0], opt_next[0] = snap[6], snap[7]
-            elif isinstance(st, IfStmt):
-                _, sc, _ = encode_expr(st.cond, cur_env, prefer_bank="b")
-                emit_word("enter_if", 0, 0, sc, 0, 0)
-                snap = (f_next[0], i_next[0], b_next[0], dict(idx_next), dict(vec_next), dict(ivec_next), lse_next[0], opt_next[0])
-                encode_stmts(st.then_body, dict(cur_env))
-                if st.else_body:
-                    emit_word("else_branch")
-                    f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
-                    idx_next.clear(); idx_next.update(snap[3])
-                    vec_next.clear(); vec_next.update(snap[4])
-                    ivec_next.clear(); ivec_next.update(snap[5])
-                    lse_next[0], opt_next[0] = snap[6], snap[7]
-                    encode_stmts(st.else_body, dict(cur_env))
-                emit_word("end_block")
-                f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
-                idx_next.clear(); idx_next.update(snap[3])
-                vec_next.clear(); vec_next.update(snap[4])
-                ivec_next.clear(); ivec_next.update(snap[5])
-                lse_next[0], opt_next[0] = snap[6], snap[7]
-            elif isinstance(st, LetStmt) and isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
-                fl = st.rhs
-                is_scan = isinstance(fl, ScanFoldExpr)
-                m_sub, m_b, m_c, st_types = _monoid_encode_params(fl.monoid)
-                if is_scan:
-                    st_types = [f"ivec:{fl.bound}" if t == "i32" else f"vec:{fl.bound}" for t in st_types]
-                # Reserve outer dst base across needed banks without clobbering pinned inputs
-                has_i_out = any(t == "i32" for t in st_types)
-                base_lo = max(f_pinned, i_pinned)
-                base_hi = (IDX_I_MIRROR_BASE - len(st_types)) if has_i_out else (MAX_F_SLOTS - len(st_types))
-                cur_base = max(f_next[0], i_next[0]) if has_i_out else f_next[0]
-                if base_hi > base_lo:
-                    dst_base = base_lo + ((cur_base - base_lo) % (base_hi - base_lo))
-                else:
-                    dst_base = cur_base % 32
-                emit_word(
-                    "enter_scan_fold" if is_scan else "enter_tile_fold",
-                    m_sub, dst_base, dims.index(fl.bound), m_b, m_c,
-                )
-                snap = (f_next[0], i_next[0], b_next[0], dict(idx_next), dict(vec_next), dict(ivec_next), lse_next[0], opt_next[0])
-                fenv = dict(cur_env)
-                fenv[fl.var] = ("idx", 0, (fl.bound, MAX_I_SLOTS - 1))
-                idx_next[fl.bound] = max(idx_next.get(fl.bound, 0), 1)
-                if is_scan and fl.reset_cond is not None:
-                    _, rc_s, _ = encode_expr(fl.reset_cond, fenv, prefer_bank="b")
-                    emit_word("fold_yield", 7, 0, rc_s, 0, 0)
-                encode_stmts(fl.body_stmts, fenv)
-                # Encode fold result yield
-                res = fl.result
-                if isinstance(res, MaskExpr) and isinstance(res.false_val, AbsentExpr) and isinstance(res.true_val, TupleExpr):
-                    _, sc_b, _ = encode_expr(res.cond, fenv, prefer_bank="b")
-                    _, s0, _ = encode_expr(res.true_val.elems[0], fenv)
-                    _, s1, _ = encode_expr(res.true_val.elems[1], fenv)
-                    emit_word("fold_yield", 3, 0, s0, s1, sc_b)
-                elif isinstance(res, TupleExpr):
-                    bs: List[Tuple[str, int, Any]] = [encode_expr(el, fenv) for el in res.elems]
-                    if len(bs) == 2 and bs[1][0] == "vec":
-                        y_sub = 2 if bs[0][0] == "lse" else (1 if bs[0][0] == "opt" else 0)
-                        emit_word("fold_yield", y_sub, 0, bs[0][1], bs[1][1], 0)
+    def _alloc_fold_dst_base(st_types: List[str], live_outer_env: Dict[str, Tuple[str, int, Any]]) -> int:
+        """Find the lowest `dst_base` where every fold output slot `dst_base + off_k` is free
+        across its target bank in `live_outer_env`."""
+        bank_specs: List[Tuple[str, Optional[str], int, int]] = []
+        for ty in st_types:
+            if ty == "f32":
+                bank_specs.append(("f", None, f_pinned, MAX_F_SLOTS))
+            elif ty == "i32":
+                bank_specs.append(("i", None, i_pinned, IDX_I_MIRROR_BASE))
+            elif ty.startswith("vec:"):
+                bank_specs.append(("vec", ty[4:], 0, MAX_VEC_SLOTS))
+            elif ty.startswith("ivec:"):
+                bank_specs.append(("ivec", ty[5:], 0, MAX_VEC_SLOTS))
+        busy_by_key = {(bk, dm): _busy_slots(bk, dm, env_override=live_outer_env) for bk, dm, _, _ in bank_specs}
+        for cand in range(0, 256):
+            ok = True
+            for off_k, (bk, dm, lo_k, hi_k) in enumerate(bank_specs):
+                mod_sz = MAX_VEC_SLOTS if bk in ("vec", "ivec") else (MAX_I_SLOTS if bk == "i" else MAX_F_SLOTS)
+                sl = (cand + off_k) % mod_sz
+                if sl < lo_k or sl >= hi_k or sl in busy_by_key[(bk, dm)]:
+                    ok = False
+                    break
+            if ok:
+                return cand
+        raise BeanCompileError(f"v2 encoder: cannot allocate contiguous fold outputs for {st_types}")
+
+    def encode_stmts(stmts: List[Stmt], cur_env: Dict[str, Tuple[str, int, Any]], outer_live: Optional[Set[str]] = None) -> None:
+        # Backward liveness analysis: `live_after[k]` = vars needed after `stmts[k]` completes
+        n_st = len(stmts)
+        live_after: List[Set[str]] = [set() for _ in range(n_st)]
+        running_live: Set[str] = set(outer_live) if outer_live is not None else set()
+        for k in range(n_st - 1, -1, -1):
+            live_after[k] = set(running_live)
+            st_k = stmts[k]
+            if isinstance(st_k, LetStmt):
+                for t in st_k.targets:
+                    running_live.discard(t)
+                _collect_expr_var_refs(st_k.rhs, running_live)
+            else:
+                _collect_stmts_var_refs([st_k], running_live)
+
+        prev_env_ref = cur_env_ref[0]
+        cur_env_ref[0] = cur_env
+        try:
+            for idx_st, st in enumerate(stmts):
+                stmt_temps.clear()
+                if isinstance(st, ParStmt):
+                    d_idx = dims.index(st.bound)
+                    idx_s = 0 if st.bound not in _active_idx_dims(cur_env) else alloc_idx(st.bound)
+                    i_sl = alloc_i()
+                    emit_word("enter_par", 0, idx_s, d_idx, i_sl, 0)
+                    inner_env = dict(cur_env)
+                    inner_env[st.var] = ("idx", idx_s, (st.bound, i_sl))
+                    snap_v = (dict(vec_next), dict(ivec_next))
+                    encode_stmts(st.body, inner_env, outer_live={st.var})
+                    emit_word("end_block")
+                    vec_next.clear(); vec_next.update(snap_v[0])
+                    ivec_next.clear(); ivec_next.update(snap_v[1])
+                elif isinstance(st, ForStmt):
+                    b_idx = for_bounds.index(st.bound)
+                    i_sl = alloc_i()
+                    if st.bound in dim_set:
+                        sl = 0 if st.bound not in _active_idx_dims(cur_env) else alloc_idx(st.bound)
                     else:
-                        flags = 0
-                        for idx_e, (bk_e, _, _) in enumerate(bs):
-                            if bk_e == "lse":
-                                flags |= (1 << idx_e)
-                        s0 = bs[0][1]
-                        s1 = bs[1][1] if len(bs) > 1 else 0
-                        s2 = bs[2][1] if len(bs) > 2 else 0
-                        emit_word("fold_yield", flags, 0, s0, s1, s2)
-                else:
-                    bk_r, sr, _ = encode_expr(res, fenv)
-                    y_sub = 2 if bk_r == "lse" else (1 if bk_r == "opt" else 0)
-                    emit_word("fold_yield", y_sub, 0, sr, 0, 0)
-                emit_word("end_block")
-                f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
-                idx_next.clear(); idx_next.update(snap[3])
-                vec_next.clear(); vec_next.update(snap[4])
-                ivec_next.clear(); ivec_next.update(snap[5])
-                lse_next[0], opt_next[0] = snap[6], snap[7]
-                # Register fold output targets at dst_base + off_k
-                for off_k, (tgt, ty) in enumerate(zip(st.targets, st_types)):
-                    sl = dst_base + off_k
-                    if ty == "f32":
-                        cur_env[tgt] = ("f", sl % MAX_F_SLOTS, None)
-                        f_next[0] = max(f_next[0], sl + 1)
-                    elif ty == "i32":
-                        cur_env[tgt] = ("i", sl % MAX_I_SLOTS, None)
-                        i_next[0] = max(i_next[0], sl + 1)
-                    elif ty.startswith("vec:"):
-                        vd = ty[4:]
-                        cur_env[tgt] = ("vec", sl % MAX_VEC_SLOTS, vd)
-                        vec_next[vd] = max(vec_next.get(vd, 0), sl + 1)
-                    elif ty.startswith("ivec:"):
-                        vd = ty[5:]
-                        cur_env[tgt] = ("ivec", sl % MAX_VEC_SLOTS, vd)
-                        ivec_next[vd] = max(ivec_next.get(vd, 0), sl + 1)
-            elif isinstance(st, LetStmt):
-                info = encode_expr(st.rhs, cur_env)
-                cur_env[st.targets[0]] = info
-            elif isinstance(st, StoreStmt):
-                if st.target in {p.name for p in prog.outputs}:
-                    o_idx = next(i for i, p in enumerate(prog.outputs) if p.name == st.target)
-                    op_p = prog.outputs[o_idx]
-                    sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, op_p.shape)]
-                    while len(sels) < 3:
-                        sels.append(0)
-                    bk_v = "f" if op_p.dtype in FLOAT_DTYPES else "i"
-                    _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
-                    emit_word("scatter_add_out" if st.is_atomic else "store_out", o_idx, sv, sels[0], sels[1], sels[2])
-                else:
-                    s_idx = next(i for i, p in enumerate(state_tensors) if p.name == st.target)
-                    st_p = state_tensors[s_idx]
-                    sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, st_p.shape)]
-                    while len(sels) < 3:
-                        sels.append(0)
-                    bk_v = "f" if st_p.dtype in FLOAT_DTYPES else "i"
-                    _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
-                    emit_word("scatter_state", s_idx | (0x80 if st.is_atomic else 0), sv, sels[0], sels[1], sels[2])
+                        sl = i_sl
+                    emit_word("enter_for", 0, sl, b_idx, i_sl, 0)
+                    inner_env = dict(cur_env)
+                    inner_env[st.var] = ("idx", sl, (st.bound, i_sl)) if st.bound in dim_set else ("i", i_sl, None)
+                    snap_v = (dict(vec_next), dict(ivec_next))
+                    encode_stmts(st.body, inner_env, outer_live={st.var})
+                    emit_word("end_block")
+                    vec_next.clear(); vec_next.update(snap_v[0])
+                    ivec_next.clear(); ivec_next.update(snap_v[1])
+                elif isinstance(st, IfStmt):
+                    _, sc, _ = encode_expr(st.cond, cur_env, prefer_bank="b")
+                    emit_word("enter_if", 0, 0, sc, 0, 0)
+                    snap_v = (dict(vec_next), dict(ivec_next))
+                    encode_stmts(st.then_body, dict(cur_env), outer_live=set())
+                    if st.else_body:
+                        emit_word("else_branch")
+                        vec_next.clear(); vec_next.update(snap_v[0])
+                        ivec_next.clear(); ivec_next.update(snap_v[1])
+                        encode_stmts(st.else_body, dict(cur_env), outer_live=set())
+                    emit_word("end_block")
+                    vec_next.clear(); vec_next.update(snap_v[0])
+                    ivec_next.clear(); ivec_next.update(snap_v[1])
+                elif isinstance(st, LetStmt) and isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
+                    fl = st.rhs
+                    is_scan = isinstance(fl, ScanFoldExpr)
+                    m_sub, m_b, m_c, st_types = _monoid_encode_params(fl.monoid)
+                    if is_scan:
+                        st_types = [f"ivec:{fl.bound}" if t == "i32" else f"vec:{fl.bound}" for t in st_types]
+                    keep_after_fold = live_after[idx_st] | pinned_names
+                    surviving_env = {k: v for k, v in cur_env.items() if k in keep_after_fold}
+                    dst_base = _alloc_fold_dst_base(st_types, surviving_env)
+                    emit_word(
+                        "enter_scan_fold" if is_scan else "enter_tile_fold",
+                        m_sub, dst_base, dims.index(fl.bound), m_b, m_c,
+                    )
+                    snap_v = (dict(vec_next), dict(ivec_next))
+                    fenv = dict(cur_env)
+                    fenv[fl.var] = ("idx", 0, (fl.bound, MAX_I_SLOTS - 1))
+                    fold_res_refs: Set[str] = {fl.var}
+                    _collect_expr_var_refs(fl.result, fold_res_refs)
+                    cur_env_ref[0] = fenv
+                    if is_scan and fl.reset_cond is not None:
+                        _, rc_s, _ = encode_expr(fl.reset_cond, fenv, prefer_bank="b")
+                        emit_word("fold_yield", 7, 0, rc_s, 0, 0)
+                        stmt_temps.clear()
+                    encode_stmts(fl.body_stmts, fenv, outer_live=fold_res_refs)
+                    cur_env_ref[0] = fenv
+                    stmt_temps.clear()
+                    # Encode fold result yield
+                    res = fl.result
+                    if isinstance(res, MaskExpr) and isinstance(res.false_val, AbsentExpr) and isinstance(res.true_val, TupleExpr):
+                        _, sc_b, _ = encode_expr(res.cond, fenv, prefer_bank="b")
+                        _, s0, _ = encode_expr(res.true_val.elems[0], fenv)
+                        _, s1, _ = encode_expr(res.true_val.elems[1], fenv)
+                        emit_word("fold_yield", 3, 0, s0, s1, sc_b)
+                    elif isinstance(res, TupleExpr):
+                        bs: List[Tuple[str, int, Any]] = [encode_expr(el, fenv) for el in res.elems]
+                        if len(bs) == 2 and bs[1][0] == "vec":
+                            y_sub = 2 if bs[0][0] == "lse" else (1 if bs[0][0] == "opt" else 0)
+                            emit_word("fold_yield", y_sub, 0, bs[0][1], bs[1][1], 0)
+                        else:
+                            flags = 0
+                            for idx_e, (bk_e, _, _) in enumerate(bs):
+                                if bk_e == "lse":
+                                    flags |= (1 << idx_e)
+                            s0 = bs[0][1]
+                            s1 = bs[1][1] if len(bs) > 1 else 0
+                            s2 = bs[2][1] if len(bs) > 2 else 0
+                            emit_word("fold_yield", flags, 0, s0, s1, s2)
+                    else:
+                        bk_r, sr, _ = encode_expr(res, fenv)
+                        y_sub = 2 if bk_r == "lse" else (1 if bk_r == "opt" else 0)
+                        emit_word("fold_yield", y_sub, 0, sr, 0, 0)
+                    emit_word("end_block")
+                    cur_env_ref[0] = cur_env
+                    vec_next.clear(); vec_next.update(snap_v[0])
+                    ivec_next.clear(); ivec_next.update(snap_v[1])
+                    for off_k, (tgt, ty) in enumerate(zip(st.targets, st_types)):
+                        sl = dst_base + off_k
+                        if ty == "f32":
+                            cur_env[tgt] = ("f", sl % MAX_F_SLOTS, None)
+                        elif ty == "i32":
+                            cur_env[tgt] = ("i", sl % MAX_I_SLOTS, None)
+                        elif ty.startswith("vec:"):
+                            vd = ty[4:]
+                            cur_env[tgt] = ("vec", sl % MAX_VEC_SLOTS, vd)
+                            vec_next[vd] = max(vec_next.get(vd, 0), (sl % MAX_VEC_SLOTS) + 1)
+                        elif ty.startswith("ivec:"):
+                            vd = ty[5:]
+                            cur_env[tgt] = ("ivec", sl % MAX_VEC_SLOTS, vd)
+                            ivec_next[vd] = max(ivec_next.get(vd, 0), (sl % MAX_VEC_SLOTS) + 1)
+                elif isinstance(st, LetStmt):
+                    info = encode_expr(st.rhs, cur_env)
+                    cur_env[st.targets[0]] = info
+                elif isinstance(st, StoreStmt):
+                    if st.target in {p.name for p in prog.outputs}:
+                        o_idx = next(i for i, p in enumerate(prog.outputs) if p.name == st.target)
+                        op_p = prog.outputs[o_idx]
+                        sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, op_p.shape)]
+                        while len(sels) < 3:
+                            sels.append(0)
+                        bk_v = "f" if op_p.dtype in FLOAT_DTYPES else "i"
+                        _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
+                        emit_word("scatter_add_out" if st.is_atomic else "store_out", o_idx, sv, sels[0], sels[1], sels[2])
+                    else:
+                        s_idx = next(i for i, p in enumerate(state_tensors) if p.name == st.target)
+                        st_p = state_tensors[s_idx]
+                        sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, st_p.shape)]
+                        while len(sels) < 3:
+                            sels.append(0)
+                        bk_v = "f" if st_p.dtype in FLOAT_DTYPES else "i"
+                        _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
+                        emit_word("scatter_state", s_idx | (0x80 if st.is_atomic else 0), sv, sels[0], sels[1], sels[2])
+
+                # Release all dead non-pinned variables after statement `idx_st`!
+                keep_now = live_after[idx_st] | pinned_names
+                for dead_k in [k for k in cur_env if k not in keep_now]:
+                    del cur_env[dead_k]
+                stmt_temps.clear()
+        finally:
+            cur_env_ref[0] = prev_env_ref
 
     encode_stmts(prog.body, env)
     return {
@@ -2221,8 +2367,417 @@ def encode_bean_to_gbean_v2(
 
 
 # ============================================================================
-# 5. Evolutionary Mutation Operators for `.gbean` v2 (Genome-Local & Unrestricted)
+# 5. Generic Type-Compatible Dataflow Analysis & Evolutionary Mutation Operators
 # ============================================================================
+
+# Static typed port signatures for universal ISA v2 ops:
+# op_name -> (out_bank_or_None, tuple of (word_byte_pos, in_bank))
+# Byte layout of each 6-byte word: [0:local_id, 1:subop, 2:dst, 3:a, 4:b, 5:c]
+_V2_UNARY_F_OPS: Tuple[str, ...] = (
+    "neg_f", "abs_f", "exp_f", "log_f", "log1p_f", "expm1_f", "sqrt_f", "rsqrt_f",
+    "tanh_f", "sigmoid_f", "softplus_f", "logsigmoid_f", "erf_f", "sin_f", "cos_f",
+    "floor_f", "ceil_f", "round_f", "trunc_f", "cast_f16", "cast_bf16", "stop_grad",
+)
+_V2_BINARY_F_OPS: Tuple[str, ...] = (
+    "add_f", "sub_f", "mul_f", "div_f", "max_f", "min_f", "pow_f", "quant_i8", "straight_through",
+)
+_V2_BINARY_I_OPS: Tuple[str, ...] = (
+    "add_i", "sub_i", "mul_i", "floordiv_i", "mod_i", "bit_and", "bit_or", "bit_xor", "shl", "shr",
+)
+
+_V2_OP_PORTS: Dict[str, Tuple[Optional[str], Tuple[Tuple[int, str], ...]]] = {}
+for _op in _V2_UNARY_F_OPS:
+    _V2_OP_PORTS[_op] = ("f", ((3, "f"),))
+for _op in _V2_BINARY_F_OPS:
+    _V2_OP_PORTS[_op] = ("f", ((3, "f"), (4, "f")))
+_V2_OP_PORTS["clamp_f"] = ("f", ((3, "f"), (4, "f"), (5, "f")))
+_V2_OP_PORTS["mask_f"] = ("f", ((3, "b"), (4, "f"), (5, "f")))
+_V2_OP_PORTS["const_f"] = ("f", ())
+_V2_OP_PORTS["cast_f32"] = ("f", ((3, "i"),))
+_V2_OP_PORTS["load_tensor"] = ("f", ())
+_V2_OP_PORTS["gather_tensor"] = ("f", ())
+_V2_OP_PORTS["vec_index"] = ("f", ())
+_V2_OP_PORTS["mat_index"] = ("f", ())
+_V2_OP_PORTS["contract"] = ("f", ())
+_V2_OP_PORTS["rand_u01"] = ("f", ((3, "i"), (4, "i"), (5, "i")))
+_V2_OP_PORTS["rand_norm"] = ("f", ((3, "i"), (4, "i"), (5, "i")))
+_V2_OP_PORTS["oracle_eval"] = ("f", ((3, "vec"),))
+for _op in _V2_BINARY_I_OPS:
+    _V2_OP_PORTS[_op] = ("i", ((3, "i"), (4, "i")))
+_V2_OP_PORTS["bit_not"] = ("i", ((3, "i"),))
+_V2_OP_PORTS["cast_i32"] = ("i", ((3, "f"),))
+_V2_OP_PORTS["const_i"] = ("i", ())
+_V2_OP_PORTS["mask_i"] = ("i", ((3, "b"), (4, "i"), (5, "i")))
+_V2_OP_PORTS["cmp_f"] = ("b", ((3, "f"), (4, "f")))
+_V2_OP_PORTS["cmp_i"] = ("b", ((3, "i"), (4, "i")))
+_V2_OP_PORTS["isfinite_f"] = ("b", ((3, "f"),))
+_V2_OP_PORTS["isnan_f"] = ("b", ((3, "f"),))
+_V2_OP_PORTS["isinf_f"] = ("b", ((3, "f"),))
+_V2_OP_PORTS["logic_and"] = ("b", ((3, "b"), (4, "b")))
+_V2_OP_PORTS["logic_or"] = ("b", ((3, "b"), (4, "b")))
+_V2_OP_PORTS["logic_not"] = ("b", ((3, "b"),))
+_V2_OP_PORTS["vec_unop"] = ("vec", ((3, "vec"),))
+_V2_OP_PORTS["vec_binop"] = ("vec", ((3, "vec"), (4, "vec")))
+_V2_OP_PORTS["vec_scale"] = ("vec", ((3, "f"), (4, "vec")))
+_V2_OP_PORTS["mask_vec"] = ("vec", ((3, "b"), (4, "vec"), (5, "vec")))
+_V2_OP_PORTS["load_slice"] = ("vec", ())
+_V2_OP_PORTS["store_out"] = (None, ((2, "f"),))
+_V2_OP_PORTS["scatter_add_out"] = (None, ((2, "f"),))
+_V2_OP_PORTS["scatter_state"] = (None, ((2, "f"),))
+_V2_OP_PORTS["enter_if"] = (None, ((3, "b"),))
+_V2_OP_PORTS["fold_yield"] = (None, ((3, "f"),))
+_V2_OP_PORTS["lift_lse"] = ("lse", ((3, "f"),))
+
+_BANK_SLOT_LIMITS: Dict[str, Tuple[int, int]] = {
+    "f": (0, MAX_F_SLOTS),
+    "i": (0, IDX_I_MIRROR_BASE),
+    "b": (0, MAX_B_SLOTS),
+    "vec": (0, MAX_VEC_SLOTS),
+    "lse": (0, MAX_F_SLOTS),
+}
+
+
+def _weighted_choice_entry(entries: List[ISADictEntry], rng: random.Random) -> ISADictEntry:
+    ws = [max(1e-6, e.weight) for e in entries]
+    r = rng.random() * sum(ws)
+    acc = 0.0
+    for e, w in zip(entries, ws):
+        acc += w
+        if r <= acc:
+            return e
+    return entries[-1]
+
+
+def _analyze_v2_dataflow(
+    word_list: List[List[int]],
+    isa_dict: ISADictionary,
+) -> Dict[str, Any]:
+    """Static forward + backward dataflow pass over 6-byte v2 instruction words."""
+    op_names: List[Optional[str]] = []
+    frame_stack: List[Tuple[str, Dict[str, Dict[int, int]]]] = []
+    cur_prods: Dict[str, Dict[int, int]] = {
+        "f": {s: -1 for s in range(8)},
+        "i": {s: -1 for s in range(4)},
+        "b": {0: -1, 1: -1},
+        "vec": {},
+        "lse": {},
+    }
+    avail_at: List[Dict[str, Dict[int, int]]] = []
+    in_fold_at: List[bool] = []
+    depth_at: List[int] = []
+    fold_enters: List[int] = []
+
+    for idx, w in enumerate(word_list):
+        e = isa_dict.lookup_active(w[0])
+        op = e.op_name if e is not None else None
+        op_names.append(op)
+        avail_at.append({bk: dict(mp) for bk, mp in cur_prods.items()})
+        in_fold_at.append(any(fk in ("tile_fold", "scan_fold") for fk, _ in frame_stack))
+        depth_at.append(len(frame_stack))
+
+        if op is None:
+            continue
+        if op in ("enter_par", "enter_for", "enter_if", "enter_tile_fold", "enter_scan_fold"):
+            kind = op[len("enter_"):]
+            snap = {bk: dict(mp) for bk, mp in cur_prods.items()}
+            frame_stack.append((kind, snap))
+            if kind in ("tile_fold", "scan_fold"):
+                fold_enters.append(idx)
+                cur_prods["i"][MAX_I_SLOTS - 1] = idx
+            elif kind in ("par", "for"):
+                cur_prods["i"][w[4] % MAX_I_SLOTS] = idx
+        elif op == "else_branch":
+            if frame_stack and frame_stack[-1][0] == "if":
+                cur_prods = {bk: dict(mp) for bk, mp in frame_stack[-1][1].items()}
+        elif op == "end_block":
+            if frame_stack:
+                fk, snap = frame_stack.pop()
+                cur_prods = {bk: dict(mp) for bk, mp in snap.items()}
+                if fk in ("tile_fold", "scan_fold") and fold_enters:
+                    fe_idx = fold_enters.pop()
+                    dst_base = word_list[fe_idx][2]
+                    if fk == "tile_fold":
+                        cur_prods["f"][dst_base % MAX_F_SLOTS] = fe_idx
+                    else:
+                        cur_prods["vec"][dst_base % MAX_VEC_SLOTS] = fe_idx
+        else:
+            sig = _V2_OP_PORTS.get(op)
+            if sig is not None and sig[0] is not None:
+                out_bk = sig[0]
+                _, hi = _BANK_SLOT_LIMITS.get(out_bk, (0, MAX_F_SLOTS))
+                sl = w[2] % hi
+                if out_bk in cur_prods:
+                    cur_prods[out_bk][sl] = idx
+
+    live_words: Set[int] = set()
+    worklist: List[int] = []
+    for idx, op in enumerate(op_names):
+        if op in ("store_out", "scatter_add_out", "scatter_state", "fold_yield", "enter_if"):
+            live_words.add(idx)
+            worklist.append(idx)
+
+    while worklist:
+        ci = worklist.pop()
+        op = op_names[ci]
+        if op is None:
+            continue
+        sig = _V2_OP_PORTS.get(op)
+        if sig is None:
+            continue
+        w = word_list[ci]
+        for bpos, bk in sig[1]:
+            _, hi = _BANK_SLOT_LIMITS.get(bk, (0, MAX_F_SLOTS))
+            sl = w[bpos] % hi
+            prod_i = avail_at[ci].get(bk, {}).get(sl, -1)
+            if prod_i >= 0 and prod_i not in live_words:
+                live_words.add(prod_i)
+                worklist.append(prod_i)
+
+    live_edges: List[Tuple[int, int, str, int]] = []
+    for ci in sorted(live_words):
+        op = op_names[ci]
+        if op is None:
+            continue
+        sig = _V2_OP_PORTS.get(op)
+        if sig is None:
+            continue
+        w = word_list[ci]
+        for bpos, bk in sig[1]:
+            _, hi = _BANK_SLOT_LIMITS.get(bk, (0, MAX_F_SLOTS))
+            sl = w[bpos] % hi
+            live_edges.append((ci, bpos, bk, sl))
+
+    return {
+        "op_names": op_names,
+        "avail_at": avail_at,
+        "in_fold_at": in_fold_at,
+        "depth_at": depth_at,
+        "live_words": live_words,
+        "live_edges": live_edges,
+    }
+
+
+def _pick_free_slot(
+    bank: str,
+    used_slots: Set[int],
+    rng: random.Random,
+    *,
+    prefer_lo: int = 10,
+) -> int:
+    lo, hi = _BANK_SLOT_LIMITS.get(bank, (0, MAX_F_SLOTS))
+    start = min(max(lo, prefer_lo), hi - 1)
+    free = [s for s in range(start, hi) if s not in used_slots]
+    if free:
+        return free[0]
+    return rng.randrange(start, hi)
+
+
+def _apply_dataflow_mutation(
+    word_list: List[List[int]],
+    d: ISADictionary,
+    rng: random.Random,
+    max_words: int,
+) -> bool:
+    """Apply ONE generic, type-compatible, dataflow-aware structural mutation in place."""
+    if not word_list:
+        return False
+    info = _analyze_v2_dataflow(word_list, d)
+    op_names: List[Optional[str]] = info["op_names"]
+    avail_at: List[Dict[str, Dict[int, int]]] = info["avail_at"]
+    in_fold_at: List[bool] = info["in_fold_at"]
+    depth_at: List[int] = info["depth_at"]
+    live_words: Set[int] = info["live_words"]
+    live_edges: List[Tuple[int, int, str, int]] = info["live_edges"]
+
+    if not live_edges and not live_words:
+        return False
+
+    active = d.active_entries()
+    if not active:
+        return False
+
+    ops_menu: List[str] = []
+    if live_edges and len(word_list) < max_words:
+        ops_menu.extend(["live_edge_insert", "live_edge_insert", "live_edge_insert"])
+    live_compute = [
+        wi for wi in sorted(live_words)
+        if op_names[wi] in _V2_OP_PORTS and _V2_OP_PORTS[op_names[wi]][0] is not None and _V2_OP_PORTS[op_names[wi]][1]  # type: ignore[index]
+    ]
+    if live_compute:
+        ops_menu.extend(["op_substitute", "op_substitute"])
+    if live_edges:
+        ops_menu.append("operand_rewire")
+    if live_compute and len(word_list) + 2 <= max_words:
+        ops_menu.append("subexpr_dup")
+    has_fold = any(op_names[i] in ("enter_tile_fold", "enter_scan_fold") for i in range(len(word_list)))
+    can_insert_fold = (
+        d.find_local_id("enter_tile_fold") is not None
+        and d.find_local_id("fold_yield") is not None
+        and d.find_local_id("end_block") is not None
+        and len(word_list) + 4 <= max_words
+    )
+    if has_fold or (can_insert_fold and any(bk == "f" and not in_fold_at[ci] and depth_at[ci] >= 1 for ci, _, bk, _ in live_edges)):
+        ops_menu.append("structural_reduction")
+
+    if not ops_menu:
+        return False
+    choice = rng.choice(ops_menu)
+
+    if choice == "live_edge_insert":
+        non_const_edges = [
+            ed for ed in live_edges
+            if avail_at[ed[0]].get(ed[2], {}).get(ed[3], -1) >= 0
+        ]
+        ci, bpos, bk, old_sl = rng.choice(non_const_edges if non_const_edges else live_edges)
+        cands = [
+            e for e in active
+            if e.op_name in _V2_OP_PORTS
+            and _V2_OP_PORTS[e.op_name][0] == bk
+            and any(pb == bk for _, pb in _V2_OP_PORTS[e.op_name][1])
+        ]
+        if not cands:
+            return False
+        picked = _weighted_choice_entry(cands, rng)
+        in_ports = _V2_OP_PORTS[picked.op_name][1]
+        used_in_bank = set(avail_at[ci].get(bk, {}).keys()) | {old_sl}
+        new_sl = _pick_free_slot(bk, used_in_bank, rng, prefer_lo=12 if bk == "f" else 6)
+        new_w = [picked.local_id, 0, new_sl, 0, 0, 0]
+        matching_ports = [p for p, pb in in_ports if pb == bk]
+        wire_port = rng.choice(matching_ports)
+        for p_idx, p_bk in in_ports:
+            if p_idx == wire_port:
+                new_w[p_idx] = old_sl
+            else:
+                avail_slots = sorted(avail_at[ci].get(p_bk, {}).keys())
+                new_w[p_idx] = rng.choice(avail_slots) if avail_slots else rng.randrange(8)
+        word_list.insert(ci, new_w)
+        word_list[ci + 1][bpos] = new_sl
+        return True
+
+    if choice == "op_substitute":
+        wi = rng.choice(live_compute)
+        old_op = op_names[wi]
+        assert old_op is not None
+        out_bk, old_ports = _V2_OP_PORTS[old_op]
+        cands = [
+            e for e in active
+            if e.op_name != old_op
+            and e.op_name in _V2_OP_PORTS
+            and _V2_OP_PORTS[e.op_name][0] == out_bk
+            and len(_V2_OP_PORTS[e.op_name][1]) >= 1
+        ]
+        if not cands:
+            if old_op in ("cmp_f", "cmp_i"):
+                word_list[wi][1] = (word_list[wi][1] + rng.randint(1, len(CMP_OPS) - 1)) % len(CMP_OPS)
+                return True
+            return False
+        picked = _weighted_choice_entry(cands, rng)
+        new_ports = _V2_OP_PORTS[picked.op_name][1]
+        old_port_map = {p_idx: (word_list[wi][p_idx], p_bk) for p_idx, p_bk in old_ports}
+        word_list[wi][0] = picked.local_id
+        word_list[wi][1] = 0
+        for p_idx, p_bk in new_ports:
+            if p_idx in old_port_map and old_port_map[p_idx][1] == p_bk:
+                continue
+            avail_slots = sorted(avail_at[wi].get(p_bk, {}).keys())
+            word_list[wi][p_idx] = rng.choice(avail_slots) if avail_slots else rng.randrange(8)
+        return True
+
+    if choice == "operand_rewire":
+        rewirable = [
+            (ci, bpos, bk, sl) for (ci, bpos, bk, sl) in live_edges
+            if len(avail_at[ci].get(bk, {})) >= 2
+        ]
+        if not rewirable:
+            return False
+        ci, bpos, bk, old_sl = rng.choice(rewirable)
+        alt_slots = [s for s in sorted(avail_at[ci][bk].keys()) if s != old_sl]
+        if not alt_slots:
+            return False
+        word_list[ci][bpos] = rng.choice(alt_slots)
+        return True
+
+    if choice == "subexpr_dup":
+        pi = rng.choice(live_compute)
+        op_p = op_names[pi]
+        assert op_p is not None
+        out_bk, ports_p = _V2_OP_PORTS[op_p]
+        assert out_bk is not None
+        old_sl = word_list[pi][2]
+        consumers = [(ci, bpos) for (ci, bpos, bk, sl) in live_edges if ci > pi and bk == out_bk and sl == old_sl]
+        used_slots = set(avail_at[pi].get(out_bk, {}).keys()) | {old_sl}
+        dup_sl = _pick_free_slot(out_bk, used_slots, rng, prefer_lo=12 if out_bk == "f" else 6)
+        dup_w = list(word_list[pi])
+        dup_w[2] = dup_sl
+        alt_ops = [
+            e for e in active
+            if e.op_name != op_p and e.op_name in _V2_OP_PORTS
+            and _V2_OP_PORTS[e.op_name][0] == out_bk
+            and _V2_OP_PORTS[e.op_name][1] == ports_p
+        ]
+        if alt_ops:
+            dup_w[0] = _weighted_choice_entry(alt_ops, rng).local_id
+        word_list.insert(pi + 1, dup_w)
+        if consumers and len(word_list) < max_words:
+            ci, bpos = rng.choice(consumers)
+            ci_shifted = ci + 1
+            bin_cands = [
+                e for e in active
+                if e.op_name in _V2_OP_PORTS
+                and _V2_OP_PORTS[e.op_name][0] == out_bk
+                and len(_V2_OP_PORTS[e.op_name][1]) == 2
+                and all(pb == out_bk for _, pb in _V2_OP_PORTS[e.op_name][1])
+            ]
+            if bin_cands:
+                comb_e = _weighted_choice_entry(bin_cands, rng)
+                comb_sl = _pick_free_slot(out_bk, used_slots | {dup_sl}, rng, prefer_lo=12 if out_bk == "f" else 6)
+                word_list.insert(ci_shifted, [comb_e.local_id, 0, comb_sl, old_sl, dup_sl, 0])
+                word_list[ci_shifted + 1][bpos] = comb_sl
+            else:
+                word_list[ci_shifted][bpos] = dup_sl
+        return True
+
+    if choice == "structural_reduction":
+        fold_idxs = [i for i in range(len(word_list)) if op_names[i] in ("enter_tile_fold", "enter_scan_fold")]
+        if fold_idxs and (not can_insert_fold or rng.random() < 0.65):
+            fi = rng.choice(fold_idxs)
+            word_list[fi][1] = rng.choice([MON_SUM, MON_MAX, MON_MIN])
+            return True
+        if can_insert_fold:
+            cands_e = [ed for ed in live_edges if ed[2] == "f" and not in_fold_at[ed[0]] and depth_at[ed[0]] >= 1]
+            if not cands_e:
+                return False
+            ci, bpos, _, old_sl = rng.choice(cands_e)
+            lid_ef = d.find_local_id("enter_tile_fold")
+            lid_fy = d.find_local_id("fold_yield")
+            lid_eb = d.find_local_id("end_block")
+            assert lid_ef is not None and lid_fy is not None and lid_eb is not None
+            used_f = set(avail_at[ci].get("f", {}).keys()) | {old_sl}
+            fold_dst = _pick_free_slot("f", used_f, rng, prefer_lo=14)
+            mon_tag = rng.choice([MON_SUM, MON_MAX, MON_MIN])
+            body_words: List[List[int]] = [[lid_ef, mon_tag, fold_dst, rng.randrange(4), 0, 0]]
+            lid_lt = d.find_local_id("load_tensor")
+            yield_sl = old_sl
+            if lid_lt is not None:
+                body_sl = _pick_free_slot("f", used_f | {fold_dst}, rng, prefer_lo=14)
+                body_words.append([lid_lt, 0, body_sl, 0, 0, 0])
+                yield_sl = body_sl
+            body_words.append([lid_fy, 0, 0, yield_sl, 0, 0])
+            body_words.append([lid_eb, 0, 0, 0, 0, 0])
+            bin_f = [e for e in active if e.op_name in _V2_BINARY_F_OPS]
+            if bin_f and len(word_list) + len(body_words) + 1 <= max_words:
+                comb_e = _weighted_choice_entry(bin_f, rng)
+                comb_sl = _pick_free_slot("f", used_f | {fold_dst}, rng, prefer_lo=14)
+                body_words.append([comb_e.local_id, 0, comb_sl, old_sl, fold_dst, 0])
+                final_sl = comb_sl
+            else:
+                final_sl = fold_dst
+            word_list[ci:ci] = body_words
+            word_list[ci + len(body_words)][bpos] = final_sl
+            return True
+
+    return False
+
 
 def mutate_v2_genome(
     genes: Sequence[int],
@@ -2275,8 +2830,17 @@ def mutate_v2_genome(
         idx_c = rng.randrange(2, len(cp))  # preserve 0.0, 1.0 anchors
         cp[idx_c] = float(cp[idx_c] + rng.gauss(0.0, 0.25))
 
-    # 3. Instruction-level mutation sampled from the active genome-local dictionary
+    # 3. Generic dataflow-aware structural mutation (when enabled)
     n_words = len(g) // V2_WORD_BYTES
+    if mc.dataflow_aware and n_words > 0 and rng.random() < mc.p_dataflow_mut:
+        word_list = [g[k * V2_WORD_BYTES : (k + 1) * V2_WORD_BYTES] for k in range(n_words)]
+        if _apply_dataflow_mutation(word_list, d, rng, mc.max_words):
+            out_g: List[int] = []
+            for w in word_list:
+                out_g.extend(int(b) & 0xFF for b in w)
+            return out_g, d, cp
+
+    # 4. Unrestricted random-byte / word mutation sampled from the active genome-local dictionary
     r = rng.random()
     if n_words == 0 or (r < mc.p_instr_insert and n_words < mc.max_words):
         lid = d.sample_active_local_id(rng)

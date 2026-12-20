@@ -2924,12 +2924,14 @@ def _infer_alg_scalar_dtype(e: Expr, tp: TypedProgram, int_vars: Set[str], bool_
     if isinstance(e, UnaryOp):
         if e.op == "!":
             return "bool"
-        if e.op == "i32":
+        if e.op in ("i32", "bit_not"):
             return "i32"
         return "f32"
     if isinstance(e, BinOp):
         if e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
             return "bool"
+        if e.op in ("floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr"):
+            return "i32"
         return "f32"
     if isinstance(e, VarRef):
         if e.name in bool_vars:
@@ -2943,6 +2945,35 @@ def _infer_alg_scalar_dtype(e: Expr, tp: TypedProgram, int_vars: Set[str], bool_
             return "i32"
         return "f32"
     return "f32"
+
+
+def _resolve_alg_slice_aliases(e: Expr, slice_env: Dict[str, IndexExpr]) -> Expr:
+    """Resolve local named vector-slice aliases (`let v = pop[p, :]`) into their underlying slice."""
+    if not slice_env:
+        return e
+    if isinstance(e, OracleCallExpr) and isinstance(e.arg, VarRef) and e.arg.name in slice_env:
+        return OracleCallExpr(e.oracle, slice_env[e.arg.name])
+    if isinstance(e, IndexExpr) and e.tensor in slice_env and len(e.indices) == 1:
+        base = slice_env[e.tensor]
+        new_idxs = [e.indices[0] if ix is None else ix for ix in base.indices]
+        return IndexExpr(base.tensor, new_idxs)
+    if isinstance(e, UnaryOp):
+        return UnaryOp(e.op, _resolve_alg_slice_aliases(e.arg, slice_env))
+    if isinstance(e, BinOp):
+        return BinOp(e.op, _resolve_alg_slice_aliases(e.lhs, slice_env), _resolve_alg_slice_aliases(e.rhs, slice_env))
+    if isinstance(e, MaskExpr):
+        return MaskExpr(
+            _resolve_alg_slice_aliases(e.cond, slice_env),
+            _resolve_alg_slice_aliases(e.true_val, slice_env),
+            _resolve_alg_slice_aliases(e.false_val, slice_env),
+        )
+    if isinstance(e, ClampExpr):
+        return ClampExpr(
+            _resolve_alg_slice_aliases(e.expr, slice_env),
+            _resolve_alg_slice_aliases(e.lo, slice_env),
+            _resolve_alg_slice_aliases(e.hi, slice_env),
+        )
+    return e
 
 
 def _lower_algorithmic(
@@ -2961,29 +2992,35 @@ def _lower_algorithmic(
     bool_vars: Set[str] = set()
     atomic_outs: Set[str] = set()
 
-    def lower_stmts(stmts: List[Stmt], cur_ints: Set[str], cur_bools: Set[str]) -> List[KStmt]:
+    def lower_stmts(
+        stmts: List[Stmt],
+        cur_ints: Set[str],
+        cur_bools: Set[str],
+        cur_slices: Optional[Dict[str, IndexExpr]] = None,
+    ) -> List[KStmt]:
         out: List[KStmt] = []
         li = set(cur_ints)
         lb = set(cur_bools)
+        ls: Dict[str, IndexExpr] = dict(cur_slices or {})
         for st in stmts:
             if isinstance(st, ForStmt):
                 b_expr: KExpr = KLit(int(st.bound), "i32") if st.bound.isdigit() else KVar(st.bound)
                 out.append(KLoop(
                     var=st.var, start=KLit(0, "i32"), end=b_expr, step=KLit(1, "i32"),
-                    body=lower_stmts(st.body, li | {st.var}, lb),
+                    body=lower_stmts(st.body, li | {st.var}, lb, ls),
                 ))
             elif isinstance(st, ParStmt):
                 b_expr = KLit(int(st.bound), "i32") if st.bound.isdigit() else KVar(st.bound)
                 out.append(KLoop(
                     var=st.var, start=KLit(0, "i32"), end=b_expr, step=KLit(1, "i32"),
-                    body=lower_stmts(st.body, li | {st.var}, lb),
+                    body=lower_stmts(st.body, li | {st.var}, lb, ls),
                 ))
             elif isinstance(st, IfStmt):
                 out.append(KIf(
-                    cond=_lower_expr(st.cond, tp, {}, {}, False),
+                    cond=_lower_expr(_resolve_alg_slice_aliases(st.cond, ls), tp, {}, {}, False),
                     uniformity="ctaUniform",
-                    then_body=lower_stmts(st.then_body, li, lb),
-                    else_body=lower_stmts(st.else_body, li, lb),
+                    then_body=lower_stmts(st.then_body, li, lb, ls),
+                    else_body=lower_stmts(st.else_body, li, lb, ls),
                 ))
             elif isinstance(st, LetStmt):
                 if isinstance(st.rhs, TileFoldExpr):
@@ -2993,20 +3030,24 @@ def _lower_algorithmic(
                     for t in st.targets:
                         out.append(KDeclScalar(t, "f32"))
                     out.append(KMonoidInit(minfo, svars))
-                    fb = lower_stmts(f.body_stmts, li | {f.var}, lb)
+                    fb = lower_stmts(f.body_stmts, li | {f.var}, lb, ls)
                     comp_exprs = _monoid_component_inputs(f.result, minfo)
                     src_vars: List[KExpr] = []
                     for comp, ce in zip(minfo.components, comp_exprs):
-                        kv = _lower_expr(ce, tp, {}, {}, False)
+                        kv = _lower_expr(_resolve_alg_slice_aliases(ce, ls), tp, {}, {}, False)
                         src_vars.extend([kv, KLit(1.0, "f32")] if comp == "OnlineLSE" else [kv])
                     fb.append(KMonoidCombine(minfo, svars, src_vars, fast_math=False))
                     out.append(KLoop(
                         var=f.var, start=KLit(0, "i32"), end=KVar(f.bound), step=KLit(1, "i32"),
                         body=fb, fold_monoid=minfo.name, fold_chunk_size=1,
                     ))
+                elif isinstance(st.rhs, IndexExpr) and any(ix is None for ix in st.rhs.indices):
+                    # Named vector slice alias (e.g. `let v1 = pop[l0, :]`) consumed by oracle or indexing
+                    ls[st.targets[0]] = st.rhs
                 else:
-                    dt = _infer_alg_scalar_dtype(st.rhs, tp, li, lb)
-                    k_rhs = _lower_expr(st.rhs, tp, {}, {}, False)
+                    rhs_res = _resolve_alg_slice_aliases(st.rhs, ls)
+                    dt = _infer_alg_scalar_dtype(rhs_res, tp, li, lb)
+                    k_rhs = _lower_expr(rhs_res, tp, {}, {}, False)
                     out.append(KDeclScalar(st.targets[0], dt, k_rhs))
                     if dt == "i32":
                         li.add(st.targets[0])
@@ -3014,13 +3055,13 @@ def _lower_algorithmic(
                         lb.add(st.targets[0])
             elif isinstance(st, StoreStmt):
                 wp = write_map[st.target]
-                kidxs = [_lower_index_expr(ix, tp, {}, {}, False) for ix in st.indices]
+                kidxs = [_lower_index_expr(_resolve_alg_slice_aliases(ix, ls), tp, {}, {}, False) for ix in st.indices]
                 if st.is_atomic and st.target in tp.output_map:
                     atomic_outs.add(st.target)
                 out.append(KStoreGmem(
                     tensor=st.target,
                     offset_u64=_u64_offset(wp.shape, kidxs),
-                    val=_lower_expr(st.rhs, tp, {}, {}, False),
+                    val=_lower_expr(_resolve_alg_slice_aliases(st.rhs, ls), tp, {}, {}, False),
                     dtype=wp.dtype,
                     is_atomic=st.is_atomic,
                 ))
