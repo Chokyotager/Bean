@@ -2131,6 +2131,19 @@ def test_pytorch_lazy_mask_no_eager_div_zero() -> None:
     assert ym.tolist() == [1.0, 2.0]
     assert bm.grad.tolist() == [1.0, 1.0] and xm.grad.tolist() == [0.0, 0.0] and am.grad.tolist() == [0.0, 0.0]
 
+    # A skipped input can be finite elementwise and still overflow a float32 sum.
+    # Enabling gradients must not change the selected branch's forward result.
+    huge = torch.full((2,), 2e38, dtype=torch.float32, requires_grad=True)
+    with torch.no_grad():
+        expected = fn1_multi(xm, huge, bm)
+    actual = fn1_multi(xm, huge, bm)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual, bm)
+    dx, da, db = torch.autograd.grad(actual.sum(), (xm, huge, bm))
+    torch.testing.assert_close(dx, torch.zeros_like(xm))
+    torch.testing.assert_close(da, torch.zeros_like(huge))
+    torch.testing.assert_close(db, torch.ones_like(bm))
+
     _, fn1_fin = _compile_pt(
         "bean fin_guard(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(isfinite(X[i]), 1.0 / X[i], 3.0) } }",
         "fin_guard",
