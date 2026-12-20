@@ -464,9 +464,11 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
     assert v_chain == 124.0, f"Liveness register clobber on 120-chain: got {v_chain}, expected 124.0"
 
     wide_stmts = [f"let w{k} = X[i] + {float(k % 16)}" for k in range(130)]
+    wide_stmts.append("let acc0 = w0 + w1")
+    wide_stmts.extend(f"let acc{k} = acc{k-1} + w{k+1}" for k in range(1, 129))
     p_wide = parse_bean_source(
         "bean wide130(X: f32[N]) -> (Y: f32[N]) { par i in 0..N {\n"
-        + "\n".join(wide_stmts) + "\nY[i] := " + " + ".join(f"w{k}" for k in range(130)) + "\n} }"
+        + "\n".join(wide_stmts) + "\nY[i] := acc128\n} }"
     )
     overflow_rejected = False
     try:
@@ -507,6 +509,74 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
     except BeanCompileError as exc:
         icp_rejected = ("const" in str(exc).lower() or "pool" in str(exc).lower())
     assert icp_rejected, "257th integer constant MUST raise BeanCompileError instead of wrapping!"
+
+    # 4A-2: 4D repeated-dimension indexing (`X[b, h, i, j]` on `[B, H, N, N]`) MUST NOT alias axis 3 -> axis 2!
+    p_4d = parse_bean_source("""
+bean idx4d_rep(X: f32[B, H, N, N]) -> (Y: f32[B, H, N, N]) {
+  par b in 0..B {
+    par h in 0..H {
+      par i in 0..N {
+        par j in 0..N {
+          Y[b, h, i, j] := X[b, h, i, j] - X[b, h, j, i]
+        }
+      }
+    }
+  }
+}
+""")
+    g_4d = GBeanFile.from_program_v2(p_4d)
+    p_4d_dec = parse_gbean_source(format_gbean_file(g_4d)).program
+    x_4d = [float(k + 1) for k in range(2 * 2 * 3 * 3)]
+    dims_4d = {"B": 2, "H": 2, "N": 3}
+    ref_4d = interpret_bean(typecheck_program(p_4d), {"X": x_4d}, dims_4d)["Y"]
+    got_4d = interpret_bean(typecheck_program(p_4d_dec), {"X": x_4d}, dims_4d)["Y"]
+    assert ref_4d == got_4d and any(v != 0.0 for v in got_4d), f"4D repeated-dim indexing failed: {got_4d} != {ref_4d}"
+
+    # 4A-3: Nested control flow exceeding MAX_V2_NESTING (=5) or nested inside tile_fold MUST fail closed!
+    p_nest6 = parse_bean_source("""
+bean nest6(X: f32[A, B, C, D, E, F]) -> (Y: f32[A, B, C, D, E, F]) {
+  par a in 0..A { par b in 0..B { par c in 0..C { par d in 0..D { par e in 0..E { par f in 0..F {
+    Y[a, b, c, d, e, f] := X[a, b, c, d, e, f]
+  } } } } } }
+}
+""")
+    nest_rejected = False
+    try:
+        GBeanFile.from_program_v2(p_nest6)
+    except BeanCompileError as exc:
+        nest_rejected = "nesting" in str(exc).lower()
+    assert nest_rejected, "Nesting depth > MAX_V2_NESTING MUST raise BeanCompileError!"
+
+    p_if6 = parse_bean_source("""
+bean if_nest6(X: f32[N]) -> (Y: f32[N]) {
+  par i in 0..N {
+    if X[i] > 0.0 { if X[i] > 1.0 { if X[i] > 2.0 { if X[i] > 3.0 { if X[i] > 4.0 {
+      Y[i] := X[i] + 10.0
+    } else { Y[i] := X[i] } } else { Y[i] := X[i] } } else { Y[i] := X[i] } } else { Y[i] := X[i] } } else { Y[i] := X[i] }
+  }
+}
+""")
+    if6_rejected = False
+    try:
+        GBeanFile.from_program_v2(p_if6)
+    except BeanCompileError as exc:
+        if6_rejected = "nesting" in str(exc).lower()
+    assert if6_rejected, "Nested if exceeding MAX_V2_NESTING MUST raise BeanCompileError!"
+
+    # 4A-4: Explicit self-describing `banks f=256 b=64 opt=16` & v14 archive replay compatibility
+    g_wide256 = GBeanFile.from_program_v2(p_wide, reg_banks=(256, 64, 16))
+    txt_wide256 = format_gbean_file(g_wide256)
+    assert "banks f=256 b=64 opt=16" in txt_wide256
+    exp_wide = interpret_bean(typecheck_program(p_wide), {"X": [2.0]}, {"N": 1})["Y"][0]
+    got_wide = interpret_bean(typecheck_program(parse_gbean_source(txt_wide256).program), {"X": [2.0]}, {"N": 1})["Y"][0]
+    assert got_wide == exp_wide, f"Wide-bank self-describing round-trip mismatch: {got_wide} != {exp_wide}"
+    # Simulated pre-freeze unannotated v14 archive (without `banks` header) replayed via `default_v2_banks=(256, 64, 16)`
+    txt_v14_unannotated = "\n".join(l for l in txt_wide256.splitlines() if not l.startswith("banks ")) + "\n"
+    got_v14_replay = interpret_bean(
+        typecheck_program(parse_gbean_source(txt_v14_unannotated, default_v2_banks=(256, 64, 16)).program),
+        {"X": [2.0]}, {"N": 1},
+    )["Y"][0]
+    assert got_v14_replay == exp_wide, f"Explicit v14 archive replay mismatch: {got_v14_replay} != {exp_wide}"
 
     # 4B: Complete TopK(1..64) round-trip fidelity
     x64 = [float(i + 1) for i in range(64)]
@@ -561,7 +631,7 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
         res_mut_alg = verify_alg_src_strict(gf_alg.program, km_alg, emit_cpu(km_alg, "bean_meta_anneal_opt_cpu"), kernel_name="bean_meta_anneal_opt_cpu")
         assert not res_mut_alg.ok, "Corrupted slice-alias oracle tensor in meta_anneal_opt.gbean KIR MUST be rejected!"
 
-    # 4D: Test `beanc encode` & `beanc expand` CLI
+    # 4D: Test `beanc encode` & `beanc expand` CLI + combined strict README command (`lean,cuda,rocm,cpu`)
     with tempfile.TemporaryDirectory() as td:
         enc_p = Path(td) / "enc.gbean"
         exp_p = Path(td) / "exp.bean"
@@ -571,6 +641,15 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
                         str(enc_p), "-o", str(exp_p)], check=True, capture_output=True)
         assert parse_gbean_file(enc_p).version == 2
         typecheck_program(parse_bean_file(exp_p))
+        out_strict_all = Path(td) / "strict_all"
+        p_all = subprocess.run(
+            [sys.executable, str(ROOT / "src/beanc.py"), "compile",
+             str(ROOT / "examples/flce_fwd_v2.gbean"),
+             "--targets", "lean,cuda,rocm,cpu", "--check-lean", "--verify-strict",
+             "--out-dir", str(out_strict_all)],
+            check=True, capture_output=True, text=True,
+        )
+        assert p_all.stdout.count("STRICT VERIFIED (strict_v1)") == 3, p_all.stdout
 
     # 4E: Lean 4 strict_v1 formal verification across ALL 12 ML v2 .gbean examples (fast, zero resource exhaustion!)
     ml_v2_gbeans = (

@@ -512,6 +512,57 @@ def _monoid_state_types_for(comps: Tuple[str, ...], vec_dim: Optional[str]) -> L
     return out
 
 
+CANONICAL_V2_BANKS: Tuple[int, int, int] = (MAX_F_SLOTS, MAX_B_SLOTS, MAX_OPT_SLOTS)
+V14_WIDE_V2_BANKS: Tuple[int, int, int] = (256, 64, 16)
+
+
+def _normalize_v2_banks(reg_banks: Optional[Tuple[int, int, int]]) -> Tuple[int, int, int]:
+    if reg_banks is None:
+        return CANONICAL_V2_BANKS
+    mf, mb, mo = (int(reg_banks[0]), int(reg_banks[1]), int(reg_banks[2]))
+    if not (1 <= mf <= 256 and 1 <= mb <= 256 and 1 <= mo <= 256):
+        raise BeanCompileError(f"Invalid v2 register bank widths {reg_banks!r}: each width must be in 1..256")
+    return (mf, mb, mo)
+
+
+def _unpack_tensor_sels(rank: int, a: int, b: int, c: int) -> Tuple[int, ...]:
+    """Decode tensor index selectors from `(a, b, c)`:
+    - Ranks 1..3 use full bytes `(a, b, c)` (preserves 0..255 literal dims & bit-exact v2 compat).
+    - Ranks 4..6 pack 6×4-bit nibbles `(a&15, b&15, c&15, c>>4, b>>4, a>>4)` so 4D+ tensors
+      with repeated dims like `[B, H, N, N]` preserve distinct slots while remaining bit-exact
+      for all prior 4D genomes whose axis-3 slot was 0 (`c >> 4 == 0`)."""
+    if rank <= 3:
+        return (a, b, c)
+    return (a & 0x0F, b & 0x0F, c & 0x0F, (c >> 4) & 0x0F, (b >> 4) & 0x0F, (a >> 4) & 0x0F)
+
+
+def _pack_tensor_sels(shape: Sequence[str], sels: Sequence[int], *, ctx: str) -> Tuple[int, int, int]:
+    """Fail-closed encoder counterpart to `_unpack_tensor_sels`."""
+    rank = len(shape)
+    if rank > 6:
+        raise BeanCompileError(f"v2 encoder: {ctx} rank {rank} exceeds 6D index encoding limit")
+    if rank <= 3:
+        padded = list(sels[:rank])
+        for ax, s in enumerate(padded):
+            if not (0 <= s < 256):
+                raise BeanCompileError(f"v2 encoder: {ctx} axis {ax} index selector {s} out of 0..255")
+        while len(padded) < 3:
+            padded.append(0)
+        return (padded[0], padded[1], padded[2])
+    padded = list(sels[:rank])
+    for ax, s in enumerate(padded):
+        if not (0 <= s < 16):
+            raise BeanCompileError(
+                f"v2 encoder: {ctx} rank-{rank} axis {ax} selector {s} exceeds 4-bit nibble range 0..15"
+            )
+    while len(padded) < 6:
+        padded.append(0)
+    a_b = (padded[0] & 0x0F) | ((padded[5] & 0x0F) << 4)
+    b_b = (padded[1] & 0x0F) | ((padded[4] & 0x0F) << 4)
+    c_b = (padded[2] & 0x0F) | ((padded[3] & 0x0F) << 4)
+    return (a_b, b_b, c_b)
+
+
 @dataclass
 class _V2RegState:
     """Fixed-slot typed register banks (lexical-snapshot safe!)."""
@@ -529,6 +580,9 @@ class _V2RegState:
     f_base: List[Expr]
     i_base: List[Expr]
     b_base: List[Expr]
+    max_f_slots: int = MAX_F_SLOTS
+    max_b_slots: int = MAX_B_SLOTS
+    max_opt_slots: int = MAX_OPT_SLOTS
 
     def snapshot(self) -> _V2RegState:
         return _V2RegState(
@@ -545,10 +599,13 @@ class _V2RegState:
             f_base=self.f_base,
             i_base=self.i_base,
             b_base=self.b_base,
+            max_f_slots=self.max_f_slots,
+            max_b_slots=self.max_b_slots,
+            max_opt_slots=self.max_opt_slots,
         )
 
     def get_f(self, slot: int) -> Expr:
-        s = slot % MAX_F_SLOTS
+        s = slot % self.max_f_slots
         if s in self.f_slots:
             return self.f_slots[s]
         return self.f_base[slot % len(self.f_base)]
@@ -560,7 +617,7 @@ class _V2RegState:
         return self.i_base[slot % len(self.i_base)]
 
     def get_b(self, slot: int) -> Expr:
-        s = slot % MAX_B_SLOTS
+        s = slot % self.max_b_slots
         if s in self.b_slots:
             return self.b_slots[s]
         return self.b_base[slot % len(self.b_base)]
@@ -668,6 +725,7 @@ def decode_gbean_v2(
     int_const_pool: Optional[Sequence[int]] = None,
     states: Optional[List[Param]] = None,
     oracles: Optional[List[OracleDecl]] = None,
+    reg_banks: Optional[Tuple[int, int, int]] = None,
 ) -> BeanProgram:
     """100% TOTAL deterministic decoder for `.gbean` v2 universal genomes.
 
@@ -676,9 +734,13 @@ def decode_gbean_v2(
       - Direct `isa_dict.lookup_active(local_id)` lookup ensures adding/removing/toggling
         dictionary entries NEVER silently reinterprets any other instruction.
       - Inactive/unmapped `local_id` words are skipped as neutral `NOP`s (fixed 6B stride).
+      - Canonical `version 2` register bank widths are frozen at `(f=128, b=32, opt=8)`;
+        pass explicit `reg_banks=(256, 64, 16)` (or header `banks f=256 b=64 opt=16`) to
+        replay archived wide-bank v14 genomes.
     """
     if not outputs:
         raise BeanCompileError("Signature must declare at least one output tensor")
+    max_f, max_b, max_opt = _normalize_v2_banks(reg_banks)
     sts = list(states or [])
     ors = list(oracles or [])
     idict = isa_dict if isa_dict is not None else ISADictionary.full_universal()
@@ -732,9 +794,9 @@ def decode_gbean_v2(
     ]
 
     regs = _V2RegState(
-        f_slots={i: e for i, e in enumerate(f_base[:MAX_F_SLOTS])},
+        f_slots={i: e for i, e in enumerate(f_base[:max_f])},
         i_slots={i: e for i, e in enumerate(i_base[:MAX_I_SLOTS])},
-        b_slots={i: e for i, e in enumerate(b_base[:MAX_B_SLOTS])},
+        b_slots={i: e for i, e in enumerate(b_base[:max_b])},
         idx_slots={d: {} for d in dims},
         vec_slots={},
         ivec_slots={},
@@ -745,6 +807,9 @@ def decode_gbean_v2(
         f_base=f_base,
         i_base=i_base,
         b_base=b_base,
+        max_f_slots=max_f,
+        max_b_slots=max_b,
+        max_opt_slots=max_opt,
     )
     # Pre-seed 1D float readable tensors as `vec:D` slots (useful for oracles & vector ops)
     for p in pop1d_tensors:
@@ -772,11 +837,11 @@ def decode_gbean_v2(
         stack[-1].stmts.append(LetStmt([vn], rhs))
         ref = VarRef(vn)
         if bank == "f":
-            regs.f_slots[dst % MAX_F_SLOTS] = ref
+            regs.f_slots[dst % max_f] = ref
         elif bank == "i":
             regs.i_slots[dst % MAX_I_SLOTS] = ref
         elif bank == "b":
-            regs.b_slots[dst % MAX_B_SLOTS] = ref
+            regs.b_slots[dst % max_b] = ref
         elif bank == "idx" and dim is not None:
             regs.idx_slots.setdefault(dim, {})[dst % MAX_IDX_SLOTS] = ref
             regs.i_slots[IDX_I_MIRROR_BASE + (dst % MAX_IDX_SLOTS)] = ref
@@ -789,15 +854,17 @@ def decode_gbean_v2(
         elif bank == "view" and extra is not None:
             regs.view_slots[dst % MAX_VIEW_SLOTS] = (ref, extra[0], extra[1])
         elif bank == "opt" and extra is not None:
-            regs.opt_slots[dst % MAX_OPT_SLOTS] = (ref, extra)
+            regs.opt_slots[dst % max_opt] = (ref, extra)
         elif bank == "lse":
-            regs.lse_slots[dst % MAX_F_SLOTS] = ref
+            regs.lse_slots[dst % max_f] = ref
         return ref
 
-    def _build_tensor_indices(shape: List[str], sels: Tuple[int, int, int, int]) -> Optional[List[Expr]]:
+    def _build_tensor_indices(shape: List[str], sels: Sequence[int]) -> Optional[List[Expr]]:
+        if not sels:
+            return [] if not shape else None
         idxs: List[Expr] = []
         for ax, dsym in enumerate(shape):
-            sel = sels[ax] if ax < 4 else sels[ax % 4]
+            sel = sels[ax] if ax < len(sels) else sels[ax % len(sels)]
             ix = regs.get_idx(dsym, sel)
             if ix is None:
                 return None
@@ -891,7 +958,7 @@ def decode_gbean_v2(
                 ref = VarRef(tgt)
                 sl = fr.fold_dst_base + off_k
                 if ty == "f32":
-                    regs.f_slots[sl % MAX_F_SLOTS] = ref
+                    regs.f_slots[sl % max_f] = ref
                 elif ty == "i32":
                     regs.i_slots[sl % MAX_I_SLOTS] = ref
                 elif ty.startswith("vec:"):
@@ -1016,8 +1083,8 @@ def decode_gbean_v2(
                     continue
                 comps = fr.monoid_comps
                 # subop == 6: optional/absent-guarded result from opt_slots
-                if subop == 6 and (a % MAX_OPT_SLOTS) in regs.opt_slots:
-                    opt_e, opt_ty = regs.opt_slots[a % MAX_OPT_SLOTS]
+                if subop == 6 and (a % max_opt) in regs.opt_slots:
+                    opt_e, opt_ty = regs.opt_slots[a % max_opt]
                     if comps == ("OnlineSoftmax",) and opt_ty == f"softmax:{fr.monoid_vec_dim}":
                         fr.fold_result = opt_e
                         continue
@@ -1034,10 +1101,10 @@ def decode_gbean_v2(
                     assert fr.monoid_vec_dim is not None
                     ve = regs.get_vec(fr.monoid_vec_dim, b)
                     if ve is not None:
-                        if subop == 1 and (a % MAX_OPT_SLOTS) in regs.opt_slots and regs.opt_slots[a % MAX_OPT_SLOTS][1] == "f32":
-                            sc_e: Expr = UnaryOp("lift_lse", regs.opt_slots[a % MAX_OPT_SLOTS][0])
-                        elif subop == 2 and (a % MAX_F_SLOTS) in regs.lse_slots:
-                            sc_e = regs.lse_slots[a % MAX_F_SLOTS]
+                        if subop == 1 and (a % max_opt) in regs.opt_slots and regs.opt_slots[a % max_opt][1] == "f32":
+                            sc_e: Expr = UnaryOp("lift_lse", regs.opt_slots[a % max_opt][0])
+                        elif subop == 2 and (a % max_f) in regs.lse_slots:
+                            sc_e = regs.lse_slots[a % max_f]
                         else:
                             sc_e = UnaryOp("lift_lse", regs.get_f(a))
                         res_t: Expr = TupleExpr([sc_e, ve])
@@ -1051,15 +1118,15 @@ def decode_gbean_v2(
                         fr.fold_result = MaskExpr(regs.get_b(c), ve, AbsentExpr()) if subop == 3 else ve
                 elif len(comps) == 1:
                     if comps[0] == "OnlineLSE":
-                        if subop == 2 and (a % MAX_F_SLOTS) in regs.lse_slots:
-                            fr.fold_result = regs.lse_slots[a % MAX_F_SLOTS]
-                        elif subop == 1 and (a % MAX_OPT_SLOTS) in regs.opt_slots and regs.opt_slots[a % MAX_OPT_SLOTS][1] == "f32":
-                            fr.fold_result = UnaryOp("lift_lse", regs.opt_slots[a % MAX_OPT_SLOTS][0])
+                        if subop == 2 and (a % max_f) in regs.lse_slots:
+                            fr.fold_result = regs.lse_slots[a % max_f]
+                        elif subop == 1 and (a % max_opt) in regs.opt_slots and regs.opt_slots[a % max_opt][1] == "f32":
+                            fr.fold_result = UnaryOp("lift_lse", regs.opt_slots[a % max_opt][0])
                         else:
                             fr.fold_result = UnaryOp("lift_lse", regs.get_f(a))
                     else:
-                        if subop == 1 and (a % MAX_OPT_SLOTS) in regs.opt_slots and regs.opt_slots[a % MAX_OPT_SLOTS][1] == "f32":
-                            fr.fold_result = regs.opt_slots[a % MAX_OPT_SLOTS][0]
+                        if subop == 1 and (a % max_opt) in regs.opt_slots and regs.opt_slots[a % max_opt][1] == "f32":
+                            fr.fold_result = regs.opt_slots[a % max_opt][0]
                         else:
                             fr.fold_result = regs.get_f(a)
                 else:
@@ -1069,8 +1136,8 @@ def decode_gbean_v2(
                     for idx_c, comp in enumerate(comps):
                         s_i = sels[idx_c % 3]
                         if comp == "OnlineLSE":
-                            if (subop & (1 << idx_c)) and (s_i % MAX_F_SLOTS) in regs.lse_slots:
-                                elems.append(regs.lse_slots[s_i % MAX_F_SLOTS])
+                            if (subop & (1 << idx_c)) and (s_i % max_f) in regs.lse_slots:
+                                elems.append(regs.lse_slots[s_i % max_f])
                             else:
                                 elems.append(UnaryOp("lift_lse", regs.get_f(s_i)))
                         else:
@@ -1079,8 +1146,8 @@ def decode_gbean_v2(
             continue
 
         if op == "lift_lse":
-            if subop == 1 and (a % MAX_OPT_SLOTS) in regs.opt_slots and regs.opt_slots[a % MAX_OPT_SLOTS][1] == "f32":
-                emit_let(UnaryOp("lift_lse", regs.opt_slots[a % MAX_OPT_SLOTS][0]), "lse", dst)
+            if subop == 1 and (a % max_opt) in regs.opt_slots and regs.opt_slots[a % max_opt][1] == "f32":
+                emit_let(UnaryOp("lift_lse", regs.opt_slots[a % max_opt][0]), "lse", dst)
             else:
                 emit_let(UnaryOp("lift_lse", regs.get_f(a)), "lse", dst)
             continue
@@ -1201,7 +1268,7 @@ def decode_gbean_v2(
             continue
         if op == "absent_val":
             if in_fold():
-                regs.opt_slots[dst % MAX_OPT_SLOTS] = (AbsentExpr(), "absent")
+                regs.opt_slots[dst % max_opt] = (AbsentExpr(), "absent")
             continue
 
         # ---- Tensor Loads, Slices, Gather, Safe Indexing & Permute Views ----
@@ -1235,7 +1302,7 @@ def decode_gbean_v2(
                 vref, base_tn, perm = regs.view_slots[vkeys[(subop & 0x7F) % len(vkeys)]]
                 base_p = read_map[base_tn]
                 psh = [base_p.shape[ax] for ax in perm]
-                idxs = _build_tensor_indices(psh, (a, b, c, dst))
+                idxs = _build_tensor_indices(psh, _unpack_tensor_sels(len(psh), a, b, c))
                 if idxs is not None:
                     assert isinstance(vref, VarRef)
                     bank = "f" if base_p.dtype in FLOAT_DTYPES else "i"
@@ -1243,7 +1310,7 @@ def decode_gbean_v2(
                 continue
             if read_tensors:
                 p = read_tensors[(subop & 0x7F) % len(read_tensors)]
-                idxs = _build_tensor_indices(p.shape, (a, b, c, 0))
+                idxs = _build_tensor_indices(p.shape, _unpack_tensor_sels(len(p.shape), a, b, c))
                 if idxs is not None:
                     bank = "f" if p.dtype in FLOAT_DTYPES else "i"
                     emit_let(IndexExpr(p.name, idxs), bank, dst)
@@ -1253,7 +1320,7 @@ def decode_gbean_v2(
             fl_tensors = [p for p in read_tensors if p.dtype in FLOAT_DTYPES and len(p.shape) >= 1]
             if fl_tensors:
                 p = fl_tensors[subop % len(fl_tensors)]
-                pref = _build_tensor_indices(p.shape[:-1], (a, b, c, 0))
+                pref = _build_tensor_indices(p.shape[:-1], _unpack_tensor_sels(len(p.shape) - 1, a, b, c))
                 if pref is not None:
                     vdim = p.shape[-1]
                     emit_let(IndexExpr(p.name, list(pref) + [None]), "vec", dst, dim=vdim)
@@ -1262,7 +1329,7 @@ def decode_gbean_v2(
         if op == "gather_tensor":
             if read_tensors:
                 p = read_tensors[subop % len(read_tensors)]
-                idxs = _build_tensor_indices(p.shape, (a, b, c, 0))
+                idxs = _build_tensor_indices(p.shape, _unpack_tensor_sels(len(p.shape), a, b, c))
                 if idxs is not None:
                     bank = "f" if p.dtype in FLOAT_DTYPES else "i"
                     emit_let(GatherExpr(p.name, idxs), bank, dst)
@@ -1378,7 +1445,7 @@ def decode_gbean_v2(
         if op in ("store_out", "scatter_add_out"):
             if not in_fold():
                 out_p = outputs[subop % len(outputs)]
-                idxs = _build_tensor_indices(out_p.shape, (a, b, c, 0))
+                idxs = _build_tensor_indices(out_p.shape, _unpack_tensor_sels(len(out_p.shape), a, b, c))
                 if idxs is not None:
                     val_e = regs.get_f(dst) if out_p.dtype in FLOAT_DTYPES else regs.get_i(dst)
                     is_at = (op == "scatter_add_out")
@@ -1388,8 +1455,8 @@ def decode_gbean_v2(
 
         if op == "scatter_state":
             if not in_fold() and state_tensors:
-                st_p = state_tensors[subop % len(state_tensors)]
-                idxs = _build_tensor_indices(st_p.shape, (a, b, c, 0))
+                st_p = state_tensors[(subop & 0x7F) % len(state_tensors)]
+                idxs = _build_tensor_indices(st_p.shape, _unpack_tensor_sels(len(st_p.shape), a, b, c))
                 if idxs is not None:
                     val_e = regs.get_f(dst) if st_p.dtype in FLOAT_DTYPES else regs.get_i(dst)
                     is_at = bool(subop & 0x80)
@@ -1550,13 +1617,17 @@ def encode_bean_to_gbean_v2(
     *,
     schedules: Optional[Dict[str, List[int]]] = None,
     use_full_dict: bool = False,
+    reg_banks: Optional[Tuple[int, int, int]] = None,
 ) -> Dict[str, Any]:
     """Losslessly compile ANY valid `BeanProgram` AST into `.gbean` v2 components:
-    `(isa_dict, const_pool, int_const_pool, genes, schedules)`.
+    `(isa_dict, const_pool, int_const_pool, genes, schedules, reg_banks)`.
 
     Uses a compact genome-local `ISADictionary` containing only the opcodes actually needed
     by `prog` (unless `use_full_dict=True`), with exact constant pools and fixed-width 6B words.
+    Fails closed (`BeanCompileError`) if register bank capacity, constant pool capacity,
+    tensor rank/index packing, or control-flow nesting depth (`MAX_V2_NESTING`) is exceeded.
     """
+    max_f, max_b, max_opt = _normalize_v2_banks(reg_banks)
     all_params = prog.all_params()
     dims = prog.dim_symbols()
     dim_set = set(dims)
@@ -1669,7 +1740,7 @@ def encode_bean_to_gbean_v2(
         )
 
     def alloc_f() -> int:
-        return _alloc_slot("f", f_pinned, MAX_F_SLOTS)
+        return _alloc_slot("f", f_pinned, max_f)
 
     def alloc_i() -> int:
         # Reserve [0..i_pinned-1] for scalar inputs/dims and [IDX_I_MIRROR_BASE..MAX_I_SLOTS-1] for idx mirrors & fold var
@@ -1683,7 +1754,7 @@ def encode_bean_to_gbean_v2(
         return sl
 
     def alloc_b() -> int:
-        return _alloc_slot("b", 2, MAX_B_SLOTS)
+        return _alloc_slot("b", 2, max_b)
 
     def alloc_idx(dim: str) -> int:
         return _alloc_slot("idx", 0, MAX_IDX_SLOTS, dim=dim)
@@ -1699,10 +1770,10 @@ def encode_bean_to_gbean_v2(
         return sl
 
     def alloc_opt() -> int:
-        return _alloc_slot("opt", 0, MAX_OPT_SLOTS)
+        return _alloc_slot("opt", 0, max_opt)
 
     def alloc_lse() -> int:
-        return _alloc_slot("lse", 0, MAX_F_SLOTS)
+        return _alloc_slot("lse", 0, max_f)
 
     def alloc_mat() -> int:
         return _alloc_slot("mat", 0, MAX_MAT_SLOTS)
@@ -1973,56 +2044,65 @@ def encode_bean_to_gbean_v2(
                     base_p = read_map[base_tn]
                     psh = [base_p.shape[ax] for ax in perm]
                     sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(e.indices, psh)]  # type: ignore[arg-type]
-                    while len(sels) < 4:
-                        sels.append(0)
+                    a_b, b_b, c_b = _pack_tensor_sels(psh, sels, ctx=f"view load {e.tensor}")
                     out_bk = "f" if base_p.dtype in FLOAT_DTYPES else "i"
                     dst = alloc_f() if out_bk == "f" else alloc_i()
-                    emit_word("load_tensor", 0x80 | sl, dst, sels[0], sels[1], sels[2])
+                    emit_word("load_tensor", 0x80 | sl, dst, a_b, b_b, c_b)
                     return (out_bk, dst, None)
 
             p = read_map[e.tensor]
             if e.indices[-1] is None:
                 fl_tensors = [t for t in read_tensors if t.dtype in FLOAT_DTYPES and len(t.shape) >= 1]
                 t_idx = next(i for i, t in enumerate(fl_tensors) if t.name == e.tensor)
+                if t_idx >= 256:
+                    raise BeanCompileError(f"v2 encoder: load_slice tensor index {t_idx} exceeds 255")
                 sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(e.indices[:-1], p.shape[:-1])]  # type: ignore[arg-type]
-                while len(sels) < 3:
-                    sels.append(0)
+                a_b, b_b, c_b = _pack_tensor_sels(p.shape[:-1], sels, ctx=f"load_slice {e.tensor}")
                 vdim = p.shape[-1]
                 dst = alloc_vec(vdim)
-                emit_word("load_slice", t_idx, dst, sels[0], sels[1], sels[2])
+                emit_word("load_slice", t_idx, dst, a_b, b_b, c_b)
                 return ("vec", dst, vdim)
             t_idx = next(i for i, t in enumerate(read_tensors) if t.name == e.tensor)
+            if t_idx >= 128:
+                raise BeanCompileError(f"v2 encoder: load_tensor index {t_idx} exceeds 127")
             sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(e.indices, p.shape)]  # type: ignore[arg-type]
-            while len(sels) < 4:
-                sels.append(0)
+            a_b, b_b, c_b = _pack_tensor_sels(p.shape, sels, ctx=f"load_tensor {e.tensor}")
             out_bk = "f" if p.dtype in FLOAT_DTYPES else "i"
             dst = alloc_f() if out_bk == "f" else alloc_i()
-            # Note: for 4D tensor loads where axis 3 uses a non-zero slot, `load_tensor` uses (a, b, c, 0);
-            # wait: for 4D tensor loads (`Q[b, h, q, d]`), ensure axis-3 index lives at slot 0 if needed!
-            emit_word("load_tensor", t_idx, dst, sels[0], sels[1], sels[2])
+            emit_word("load_tensor", t_idx, dst, a_b, b_b, c_b)
             return (out_bk, dst, None)
 
         if isinstance(e, GatherExpr):
             p = read_map[e.tensor]
             t_idx = next(i for i, t in enumerate(read_tensors) if t.name == e.tensor)
+            if t_idx >= 256:
+                raise BeanCompileError(f"v2 encoder: gather_tensor index {t_idx} exceeds 255")
             sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(e.indices, p.shape)]
-            while len(sels) < 3:
-                sels.append(0)
+            a_b, b_b, c_b = _pack_tensor_sels(p.shape, sels, ctx=f"gather_tensor {e.tensor}")
             out_bk = "f" if p.dtype in FLOAT_DTYPES else "i"
             dst = alloc_f() if out_bk == "f" else alloc_i()
-            emit_word("gather_tensor", t_idx, dst, sels[0], sels[1], sels[2])
+            emit_word("gather_tensor", t_idx, dst, a_b, b_b, c_b)
             return (out_bk, dst, None)
 
         if isinstance(e, ContractExpr):
             assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
             lp = read_map[e.lhs.tensor]
             rp = read_map[e.rhs.tensor]
+            if len(lp.shape) - 1 > 3 or len(rp.shape) - 1 > 3:
+                raise BeanCompileError(
+                    f"v2 encoder: contract operands ({lp.name} rank {len(lp.shape)}, "
+                    f"{rp.name} rank {len(rp.shape)}) exceed 4D contract limit"
+                )
             p_idx = next(
                 i for i, (lt, rt, kd) in enumerate(contract_pairs)
                 if lt == lp.name and rt == rp.name and kd == lp.shape[-1]
             )
+            if p_idx >= 256:
+                raise BeanCompileError(f"v2 encoder: contract pair index {p_idx} exceeds 255")
             ls = [encode_idx_expr(ix, ds, cur_env) for ix, ds in zip(e.lhs.indices[:-1], lp.shape[:-1])]  # type: ignore[arg-type]
             rs = [encode_idx_expr(ix, ds, cur_env) for ix, ds in zip(e.rhs.indices[:-1], rp.shape[:-1])]  # type: ignore[arg-type]
+            if any(not (0 <= s < 16) for s in ls + rs):
+                raise BeanCompileError("v2 encoder: contract operand index selector exceeds 4-bit range 0..15")
             while len(ls) < 3:
                 ls.append(0)
             while len(rs) < 3:
@@ -2185,7 +2265,7 @@ def encode_bean_to_gbean_v2(
         bank_specs: List[Tuple[str, Optional[str], int, int]] = []
         for ty in st_types:
             if ty == "f32":
-                bank_specs.append(("f", None, f_pinned, MAX_F_SLOTS))
+                bank_specs.append(("f", None, f_pinned, max_f))
             elif ty == "i32":
                 bank_specs.append(("i", None, i_pinned, IDX_I_MIRROR_BASE))
             elif ty.startswith("vec:"):
@@ -2196,7 +2276,7 @@ def encode_bean_to_gbean_v2(
         for cand in range(0, 256):
             ok = True
             for off_k, (bk, dm, lo_k, hi_k) in enumerate(bank_specs):
-                mod_sz = MAX_VEC_SLOTS if bk in ("vec", "ivec") else (MAX_I_SLOTS if bk == "i" else MAX_F_SLOTS)
+                mod_sz = MAX_VEC_SLOTS if bk in ("vec", "ivec") else (MAX_I_SLOTS if bk == "i" else max_f)
                 sl = (cand + off_k) % mod_sz
                 if sl < lo_k or sl >= hi_k or sl in busy_by_key[(bk, dm)]:
                     ok = False
@@ -2205,7 +2285,14 @@ def encode_bean_to_gbean_v2(
                 return cand
         raise BeanCompileError(f"v2 encoder: cannot allocate contiguous fold outputs for {st_types}")
 
-    def encode_stmts(stmts: List[Stmt], cur_env: Dict[str, Tuple[str, int, Any]], outer_live: Optional[Set[str]] = None) -> None:
+    def encode_stmts(
+        stmts: List[Stmt],
+        cur_env: Dict[str, Tuple[str, int, Any]],
+        outer_live: Optional[Set[str]] = None,
+        *,
+        depth: int = 0,
+        inside_fold: bool = False,
+    ) -> None:
         # Backward liveness analysis: `live_after[k]` = vars needed after `stmts[k]` completes
         n_st = len(stmts)
         live_after: List[Set[str]] = [set() for _ in range(n_st)]
@@ -2220,12 +2307,26 @@ def encode_bean_to_gbean_v2(
             else:
                 _collect_stmts_var_refs([st_k], running_live)
 
+        def _check_block_entry(kind: str) -> None:
+            if inside_fold:
+                raise BeanCompileError(
+                    f"v2 encoder: nested `{kind}` inside `tile_fold`/`scan_fold` is not supported "
+                    f"by the v2 decoder (refusing to silently flatten semantics)"
+                )
+            if depth >= MAX_V2_NESTING:
+                raise BeanCompileError(
+                    f"v2 encoder: control-flow nesting depth {depth + 1} (`{kind}`) exceeds "
+                    f"v2 decoder limit MAX_V2_NESTING={MAX_V2_NESTING} "
+                    f"(refusing to silently drop nested block)"
+                )
+
         prev_env_ref = cur_env_ref[0]
         cur_env_ref[0] = cur_env
         try:
             for idx_st, st in enumerate(stmts):
                 stmt_temps.clear()
                 if isinstance(st, ParStmt):
+                    _check_block_entry("par")
                     d_idx = dims.index(st.bound)
                     idx_s = 0 if st.bound not in _active_idx_dims(cur_env) else alloc_idx(st.bound)
                     i_sl = alloc_i()
@@ -2233,11 +2334,12 @@ def encode_bean_to_gbean_v2(
                     inner_env = dict(cur_env)
                     inner_env[st.var] = ("idx", idx_s, (st.bound, i_sl))
                     snap_v = (dict(vec_next), dict(ivec_next))
-                    encode_stmts(st.body, inner_env, outer_live={st.var})
+                    encode_stmts(st.body, inner_env, outer_live={st.var}, depth=depth + 1, inside_fold=inside_fold)
                     emit_word("end_block")
                     vec_next.clear(); vec_next.update(snap_v[0])
                     ivec_next.clear(); ivec_next.update(snap_v[1])
                 elif isinstance(st, ForStmt):
+                    _check_block_entry("for")
                     b_idx = for_bounds.index(st.bound)
                     i_sl = alloc_i()
                     if st.bound in dim_set:
@@ -2248,26 +2350,28 @@ def encode_bean_to_gbean_v2(
                     inner_env = dict(cur_env)
                     inner_env[st.var] = ("idx", sl, (st.bound, i_sl)) if st.bound in dim_set else ("i", i_sl, None)
                     snap_v = (dict(vec_next), dict(ivec_next))
-                    encode_stmts(st.body, inner_env, outer_live={st.var})
+                    encode_stmts(st.body, inner_env, outer_live={st.var}, depth=depth + 1, inside_fold=inside_fold)
                     emit_word("end_block")
                     vec_next.clear(); vec_next.update(snap_v[0])
                     ivec_next.clear(); ivec_next.update(snap_v[1])
                 elif isinstance(st, IfStmt):
+                    _check_block_entry("if")
                     _, sc, _ = encode_expr(st.cond, cur_env, prefer_bank="b")
                     emit_word("enter_if", 0, 0, sc, 0, 0)
                     snap_v = (dict(vec_next), dict(ivec_next))
-                    encode_stmts(st.then_body, dict(cur_env), outer_live=set())
+                    encode_stmts(st.then_body, dict(cur_env), outer_live=set(), depth=depth + 1, inside_fold=inside_fold)
                     if st.else_body:
                         emit_word("else_branch")
                         vec_next.clear(); vec_next.update(snap_v[0])
                         ivec_next.clear(); ivec_next.update(snap_v[1])
-                        encode_stmts(st.else_body, dict(cur_env), outer_live=set())
+                        encode_stmts(st.else_body, dict(cur_env), outer_live=set(), depth=depth + 1, inside_fold=inside_fold)
                     emit_word("end_block")
                     vec_next.clear(); vec_next.update(snap_v[0])
                     ivec_next.clear(); ivec_next.update(snap_v[1])
                 elif isinstance(st, LetStmt) and isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
                     fl = st.rhs
                     is_scan = isinstance(fl, ScanFoldExpr)
+                    _check_block_entry("scan_fold" if is_scan else "tile_fold")
                     m_sub, m_b, m_c, st_types = _monoid_encode_params(fl.monoid)
                     if is_scan:
                         st_types = [f"ivec:{fl.bound}" if t == "i32" else f"vec:{fl.bound}" for t in st_types]
@@ -2288,7 +2392,7 @@ def encode_bean_to_gbean_v2(
                         _, rc_s, _ = encode_expr(fl.reset_cond, fenv, prefer_bank="b")
                         emit_word("fold_yield", 7, 0, rc_s, 0, 0)
                         stmt_temps.clear()
-                    encode_stmts(fl.body_stmts, fenv, outer_live=fold_res_refs)
+                    encode_stmts(fl.body_stmts, fenv, outer_live=fold_res_refs, depth=depth + 1, inside_fold=True)
                     cur_env_ref[0] = fenv
                     stmt_temps.clear()
                     # Encode fold result yield
@@ -2323,7 +2427,7 @@ def encode_bean_to_gbean_v2(
                     for off_k, (tgt, ty) in enumerate(zip(st.targets, st_types)):
                         sl = dst_base + off_k
                         if ty == "f32":
-                            cur_env[tgt] = ("f", sl % MAX_F_SLOTS, None)
+                            cur_env[tgt] = ("f", sl % max_f, None)
                         elif ty == "i32":
                             cur_env[tgt] = ("i", sl % MAX_I_SLOTS, None)
                         elif ty.startswith("vec:"):
@@ -2338,24 +2442,30 @@ def encode_bean_to_gbean_v2(
                     info = encode_expr(st.rhs, cur_env)
                     cur_env[st.targets[0]] = info
                 elif isinstance(st, StoreStmt):
+                    if inside_fold:
+                        raise BeanCompileError(
+                            "v2 encoder: store inside `tile_fold`/`scan_fold` is not supported by the v2 decoder"
+                        )
                     if st.target in {p.name for p in prog.outputs}:
                         o_idx = next(i for i, p in enumerate(prog.outputs) if p.name == st.target)
+                        if o_idx >= 256:
+                            raise BeanCompileError(f"v2 encoder: output tensor index {o_idx} exceeds 255")
                         op_p = prog.outputs[o_idx]
                         sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, op_p.shape)]
-                        while len(sels) < 3:
-                            sels.append(0)
+                        a_b, b_b, c_b = _pack_tensor_sels(op_p.shape, sels, ctx=f"store_out {st.target}")
                         bk_v = "f" if op_p.dtype in FLOAT_DTYPES else "i"
                         _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
-                        emit_word("scatter_add_out" if st.is_atomic else "store_out", o_idx, sv, sels[0], sels[1], sels[2])
+                        emit_word("scatter_add_out" if st.is_atomic else "store_out", o_idx, sv, a_b, b_b, c_b)
                     else:
                         s_idx = next(i for i, p in enumerate(state_tensors) if p.name == st.target)
+                        if s_idx >= 128:
+                            raise BeanCompileError(f"v2 encoder: state tensor index {s_idx} exceeds 127")
                         st_p = state_tensors[s_idx]
                         sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, st_p.shape)]
-                        while len(sels) < 3:
-                            sels.append(0)
+                        a_b, b_b, c_b = _pack_tensor_sels(st_p.shape, sels, ctx=f"scatter_state {st.target}")
                         bk_v = "f" if st_p.dtype in FLOAT_DTYPES else "i"
                         _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
-                        emit_word("scatter_state", s_idx | (0x80 if st.is_atomic else 0), sv, sels[0], sels[1], sels[2])
+                        emit_word("scatter_state", s_idx | (0x80 if st.is_atomic else 0), sv, a_b, b_b, c_b)
 
                 # Release all dead non-pinned variables after statement `idx_st`!
                 keep_now = live_after[idx_st] | pinned_names
@@ -2373,6 +2483,7 @@ def encode_bean_to_gbean_v2(
         "int_const_pool": i_consts,
         "genes": words,
         "schedules": dict(schedules or {}),
+        "reg_banks": None if (max_f, max_b, max_opt) == CANONICAL_V2_BANKS else (max_f, max_b, max_opt),
     }
 
 

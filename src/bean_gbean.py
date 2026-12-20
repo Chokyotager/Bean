@@ -40,9 +40,9 @@ NUM_SSA_OPS = 16
 
 
 from bean_gbean_v2 import (
-    DEFAULT_V2_F_CONSTS, DEFAULT_V2_I_CONSTS, DictMutationConfig, ISADictEntry,
-    ISADictionary, UNIVERSAL_ISA_V2, V2_WORD_BYTES, count_neutral_v2_words,
-    decode_gbean_v2, encode_bean_to_gbean_v2, mutate_v2_genome,
+    CANONICAL_V2_BANKS, DEFAULT_V2_F_CONSTS, DEFAULT_V2_I_CONSTS, DictMutationConfig,
+    ISADictEntry, ISADictionary, UNIVERSAL_ISA_V2, V14_WIDE_V2_BANKS, V2_WORD_BYTES,
+    count_neutral_v2_words, decode_gbean_v2, encode_bean_to_gbean_v2, mutate_v2_genome,
 )
 
 
@@ -59,6 +59,7 @@ class GBeanFile:
     isa_dict: Optional[ISADictionary] = None
     const_pool: Optional[List[float]] = None
     int_const_pool: Optional[List[int]] = None
+    reg_banks: Optional[Tuple[int, int, int]] = None
 
     @property
     def program(self) -> BeanProgram:
@@ -69,6 +70,7 @@ class GBeanFile:
                 const_pool=self.const_pool,
                 int_const_pool=self.int_const_pool,
                 states=self.states, oracles=self.oracles,
+                reg_banks=self.reg_banks,
             )
         return decode_total_genome(
             self.name, self.inputs, self.outputs, self.genes,
@@ -82,8 +84,11 @@ class GBeanFile:
         *,
         schedules: Optional[Dict[str, List[int]]] = None,
         use_full_dict: bool = False,
+        reg_banks: Optional[Tuple[int, int, int]] = None,
     ) -> GBeanFile:
-        enc = encode_bean_to_gbean_v2(prog, schedules=schedules, use_full_dict=use_full_dict)
+        enc = encode_bean_to_gbean_v2(
+            prog, schedules=schedules, use_full_dict=use_full_dict, reg_banks=reg_banks
+        )
         return cls(
             name=prog.name,
             inputs=list(prog.inputs),
@@ -96,6 +101,7 @@ class GBeanFile:
             isa_dict=enc["isa_dict"],
             const_pool=list(enc["const_pool"]),
             int_const_pool=list(enc["int_const_pool"]),
+            reg_banks=enc.get("reg_banks"),
         )
 
     def optimize(self, config: Optional[object] = None):
@@ -551,12 +557,32 @@ def _parse_sig_line(sig_line: str) -> Tuple[str, List[Param], List[Param], List[
     return p.name, p.inputs, p.outputs, p.states, p.oracles
 
 
-def parse_gbean_source(src: str) -> GBeanFile:
+def _parse_banks_directive(rest: str) -> Tuple[int, int, int]:
+    vals = {"f": CANONICAL_V2_BANKS[0], "b": CANONICAL_V2_BANKS[1], "opt": CANONICAL_V2_BANKS[2]}
+    for tok in rest.split():
+        if "=" not in tok:
+            raise BeanCompileError(f"Invalid `banks` token {tok!r}: expected f=<N>, b=<N>, or opt=<N>")
+        k, v = tok.split("=", 1)
+        if k not in vals:
+            raise BeanCompileError(f"Unknown `banks` field {k!r}: expected one of f, b, opt")
+        iv = int(v)
+        if not (1 <= iv <= 256):
+            raise BeanCompileError(f"Invalid `banks` width {k}={iv}: must be in 1..256")
+        vals[k] = iv
+    return (vals["f"], vals["b"], vals["opt"])
+
+
+def parse_gbean_source(
+    src: str,
+    *,
+    default_v2_banks: Optional[Tuple[int, int, int]] = None,
+) -> GBeanFile:
     version = 1
     sig_line = ""
     isa_dict_parts: List[str] = []
     const_pool: Optional[List[float]] = None
     int_const_pool: Optional[List[int]] = None
+    reg_banks: Optional[Tuple[int, int, int]] = None
     genes: List[int] = []
     schedules: Dict[str, List[int]] = {}
     for raw in src.splitlines():
@@ -573,6 +599,8 @@ def parse_gbean_source(src: str) -> GBeanFile:
             rest = line[len("isa_dict"):].strip()
             if rest:
                 isa_dict_parts.append(rest)
+        elif line.startswith("banks "):
+            reg_banks = _parse_banks_directive(line[len("banks"):].strip())
         elif line.startswith("consts"):
             rest = line[len("consts"):].strip()
             if const_pool is None:
@@ -597,18 +625,23 @@ def parse_gbean_source(src: str) -> GBeanFile:
         raise BeanCompileError("Missing `sig name(...) -> (...)` header in .gbean file")
     name, ins, outs, sts, ors = _parse_sig_line(sig_line)
     idict = ISADictionary.from_header_str(" ".join(isa_dict_parts)) if isa_dict_parts else None
-    if version == 1 and (idict is not None or const_pool is not None or int_const_pool is not None):
-        raise BeanCompileError("v2 directives (`isa_dict`/`consts`/`iconsts`) require `version 2` header")
+    if version == 1 and (idict is not None or const_pool is not None or int_const_pool is not None or reg_banks is not None):
+        raise BeanCompileError("v2 directives (`isa_dict`/`banks`/`consts`/`iconsts`) require `version 2` header")
+    effective_banks = reg_banks if reg_banks is not None else (default_v2_banks if version == 2 else None)
     return GBeanFile(
         name=name, inputs=ins, outputs=outs, genes=genes, schedules=schedules,
         states=sts, oracles=ors, version=version, isa_dict=idict,
-        const_pool=const_pool, int_const_pool=int_const_pool,
+        const_pool=const_pool, int_const_pool=int_const_pool, reg_banks=effective_banks,
     )
 
 
-def parse_gbean_file(path: str) -> GBeanFile:
+def parse_gbean_file(
+    path: str,
+    *,
+    default_v2_banks: Optional[Tuple[int, int, int]] = None,
+) -> GBeanFile:
     with open(path, "r", encoding="utf-8") as f:
-        return parse_gbean_source(f.read())
+        return parse_gbean_source(f.read(), default_v2_banks=default_v2_banks)
 
 
 def _fmt_oracle(o: OracleDecl) -> str:
@@ -628,6 +661,9 @@ def format_gbean_file(gf: GBeanFile) -> str:
         lines.append("version 2")
     lines.append(f"sig {gf.name}({ins}){extra} -> ({outs})")
     if gf.version == 2:
+        if gf.reg_banks is not None and tuple(gf.reg_banks) != CANONICAL_V2_BANKS:
+            mf, mb, mo = gf.reg_banks
+            lines.append(f"banks f={mf} b={mb} opt={mo}")
         if gf.isa_dict is not None:
             lines.append("isa_dict " + gf.isa_dict.to_header_str())
         if gf.const_pool is not None:

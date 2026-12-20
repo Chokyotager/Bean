@@ -1717,10 +1717,12 @@ def extractKIRStmt (kir : KProgram)
         | none =>
           match evalKAddrExpr kir coordEnv arrCoordEnv init with
           | .unknown =>
-            if !kExprHasGmemLoad init then
+            let ev := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init
+            match ev with
+            | .unknown =>
               ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
-            else
-              ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
+            | _ =>
+              ⟨(nm, ev) :: env,
                 arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
           | ae =>
             ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
