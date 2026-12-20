@@ -311,6 +311,16 @@ def _eval_binop_const(op: str, l: float, r: float) -> Optional[float]:
         if r == 0.0:
             return None
         res = l / r
+    elif op == "floordiv":
+        ri = int(r)
+        if ri == 0:
+            return None
+        res = float(int(l) // ri)
+    elif op == "mod":
+        ri = int(r)
+        if ri == 0:
+            return None
+        res = float(int(l) % ri)
     elif op == "max":
         res = l if l >= r else r
     elif op == "min":
@@ -372,13 +382,13 @@ def is_total_pure(e: Expr, preserve_faults: bool = True) -> bool:
             return False
         if not preserve_faults:
             return True
-        if e.op == "/":
+        if e.op in ("/", "floordiv", "mod"):
             rv = _eval_const_num(e.rhs)
-            if rv is None or rv == 0.0:
+            if rv is None or (rv == 0.0 if e.op == "/" else int(rv) == 0):
                 return False
             lv = _eval_const_num(e.lhs)
             if lv is not None:
-                return _eval_binop_const("/", lv, rv) is not None
+                return _eval_binop_const(e.op, lv, rv) is not None
             return True
         if e.op in ("+", "-", "*"):
             lv = _eval_const_num(e.lhs)
@@ -895,6 +905,14 @@ def _fold_and_simplify_expr(
                     if fv is not None:
                         stats.constants_folded += 1
                         return NumLit(fv)
+            elif op in ("floordiv", "mod"):
+                lv = _eval_const_num(lhs)
+                rv = _eval_const_num(rhs)
+                if lv is not None and rv is not None:
+                    fv = _eval_binop_const(op, lv, rv)
+                    if fv is not None:
+                        stats.constants_folded += 1
+                        return UnaryOp("i32", NumLit(fv))
             elif op in ("==", "!=", "<", "<=", ">", ">="):
                 lv = _eval_const_num(lhs)
                 rv = _eval_const_num(rhs)
@@ -1035,7 +1053,7 @@ def _is_non_f32_expr(e: Expr, non_f32_vars: Set[str]) -> bool:
         return True
     if isinstance(e, UnaryOp) and e.op in ("i32", "!", "lift_lse"):
         return True
-    if isinstance(e, BinOp) and e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
+    if isinstance(e, BinOp) and e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "floordiv", "mod"):
         return True
     return False
 

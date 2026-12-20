@@ -95,6 +95,8 @@ int main(int argc, char **argv) {
             CpuArg e; e.kind = "in_i32"; e.path = argv[++i]; entries.push_back(e);
         } else if (a == "--in-scalar-f32" && i + 1 < argc) {
             CpuArg e; e.kind = "in_scalar_f32"; e.fval = std::strtof(argv[++i], nullptr); entries.push_back(e);
+        } else if (a == "--in-scalar-i32" && i + 1 < argc) {
+            CpuArg e; e.kind = "in_scalar_i32"; e.ival = std::atoi(argv[++i]); entries.push_back(e);
         } else if ((a == "--out-f32" || a == "--out-f32-atomic" || a == "--out-f16" || a == "--out-bf16") && i + 1 < argc) {
             std::string s = argv[++i];
             size_t col = s.find(':');
@@ -131,6 +133,8 @@ int main(int argc, char **argv) {
             args.push_back(e.in_buf.data());
         } else if (e.kind == "in_scalar_f32") {
             args.push_back(&e.fval);
+        } else if (e.kind == "in_scalar_i32") {
+            args.push_back(&e.ival);
         } else if (e.kind == "out_f32" || e.kind == "out_f16" || e.kind == "out_bf16") {
             bool is_16 = (e.kind == "out_f16" || e.kind == "out_bf16");
             e.payload_u32 = is_16 ? ((e.count + 1) / 2) : e.count;

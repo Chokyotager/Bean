@@ -1,5 +1,6 @@
 import Bean.Verified.Val
 import Bean.Verified.FPRefinement
+import Bean.Verified.IntervalSkip
 import Bean.Verified.SrcAST
 import Bean.Verified.Bytecode
 import Bean.Verified.AlgValidator

@@ -19,6 +19,7 @@
   Zero `sorry`, zero custom axioms.
 -/
 import Bean.Verified.AlgValidator
+import Bean.Verified.IntervalSkip
 import Bean.Verified.OptSound
 import Bean.Verified.TargetValidator
 
@@ -344,5 +345,60 @@ theorem end_to_end_ml_opt_sound
           h1Swap.2.2.1.trans h2Dir.2.2.2, h1Swap.2.2.2.trans h2Dir.2.2.1⟩⟩
       · exact ⟨hk1.trans hk2, Or.inl ⟨h1Swap.1.trans h2Swap.2.1, h1Swap.2.1.trans h2Swap.1,
           h1Swap.2.2.1.trans h2Swap.2.2.2, h1Swap.2.2.2.trans h2Swap.2.2.1⟩⟩
+
+/-! ### 5. End-to-End Interval-Skip Certificate Verification -/
+
+def validateIntervalSkipCerts (certs : List IntervalSkipCert) : Bool :=
+  certs.all checkIntervalSkipCert
+
+theorem validateIntervalSkipCerts_sound (certs : List IntervalSkipCert)
+    (h : validateIntervalSkipCerts certs = true) :
+    ∀ c ∈ certs, ∀ (env : String → Int) (x : Int) (ov : Bool),
+      0 ≤ x → x < env c.boundSym → evalSymPred env x ov c.pred = true →
+      c.tileSize > 0 ∧
+      checkMonoidNeutrals c.monoid c.neutrals = true ∧
+      evalSymBound env c.kirLo ≤ x ∧
+      x < evalSymBound env c.kirHi := by
+  intro c hc env x ov hLo hHi hPred
+  unfold validateIntervalSkipCerts at h
+  rw [List.all_eq_true] at h
+  exact checkIntervalSkipCert_sound c env x ov hLo hHi (h c hc) hPred
+
+def validateEndToEndMLWithSkip
+    (src : SrcMLProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (skipCerts : List IntervalSkipCert)
+    (fp : FPContract)
+    (hw : HWContract) : Bool :=
+  validateIntervalSkipCerts skipCerts &&
+  validateEndToEndML src kir tgt fp hw
+
+theorem end_to_end_ml_skip_sound
+    (src : SrcMLProg)
+    (kir : KProgram)
+    (tgt : TargetModule)
+    (skipCerts : List IntervalSkipCert)
+    (fp : FPContract)
+    (hw : HWContract)
+    (h : validateEndToEndMLWithSkip src kir tgt skipCerts fp hw = true) :
+    (∀ c ∈ skipCerts, ∀ (env : String → Int) (x : Int) (ov : Bool),
+      0 ≤ x → x < env c.boundSym → evalSymPred env x ov c.pred = true →
+      c.tileSize > 0 ∧
+      checkMonoidNeutrals c.monoid c.neutrals = true ∧
+      evalSymBound env c.kirLo ≤ x ∧
+      x < evalSymBound env c.kirHi) ∧
+    src.inputs = kir.inputs ∧
+    src.outputs = kir.outputs ∧
+    Bean.checkDeadlockFree (deriveSyncFromKIR kir) = true ∧
+    fp.permitsAll (derivePrecisionFromKIR kir) = true ∧
+    checkSmemSwizzleKIR kir hw = true ∧
+    checkBoundsOwnershipKIR kir hw = true := by
+  unfold validateEndToEndMLWithSkip at h
+  simp only [Bool.and_eq_true] at h
+  have hSkip := validateIntervalSkipCerts_sound skipCerts h.1
+  have hML := end_to_end_ml_sound src kir tgt fp hw h.2
+  exact ⟨hSkip, hML.1, hML.2.1, hML.2.2.2.2.2.2.1, hML.2.2.2.2.2.2.2.1,
+    hML.2.2.2.2.2.2.2.2.1, hML.2.2.2.2.2.2.2.2.2.1⟩
 
 end Bean.Verified

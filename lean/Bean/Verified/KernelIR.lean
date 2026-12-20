@@ -686,13 +686,15 @@ def parseKUnOp : String → Option UnOp
   | _       => none
 
 def parseKBinOp : String → Option BinOp
-  | "+"   => some .add
-  | "-"   => some .sub
-  | "*"   => some .mul
-  | "/"   => some .div
-  | "max" => some .max
-  | "min" => some .min
-  | _     => none
+  | "+"        => some .add
+  | "-"        => some .sub
+  | "*"        => some .mul
+  | "/"        => some .div
+  | "floordiv" => some .floorDiv
+  | "mod"      => some .mod
+  | "max"      => some .max
+  | "min"      => some .min
+  | _          => none
 
 def parseKCmpOp : String → Option CmpOp
   | "<"  => some .lt
@@ -768,6 +770,8 @@ def evalAlgKExpr {V : Type} (M : ArithModel V) (st : AlgKIRState V) :
                 | .add => .ok (.vI (a + b), b2)
                 | .sub => .ok (.vI (a - b), b2)
                 | .mul => .ok (.vI (a * b), b2)
+                | .floorDiv => if b == 0 then .fault .domainFault else .ok (.vI (Int.fdiv a b), b2)
+                | .mod => if b == 0 then .fault .domainFault else .ok (.vI (Int.fmod a b), b2)
                 | _    => .fault .domainFault
               | _, _ => .fault .domainFault
             | none => .fault .domainFault

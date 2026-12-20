@@ -36,6 +36,12 @@ from bean_opt import (
     OptConfig, OptimizationStats, OptimizedGBean, OptimizedProgram,
     canonical_program_hash, canonicalize_program, optimize_gbean, optimize_program,
 )
+from bean_interval import FoldSkipPlan, collect_program_skip_plans, extract_fold_active_interval
+from bean_bundle import (
+    BundleArtifacts, ParetoArchive, ParetoVariant, SpecializedProgram, WorkloadRule,
+    build_default_pareto_archive, build_pareto_variant, export_cuh_bundle,
+    export_pytorch_bundle, export_so_bundle, specialize_program,
+)
 
 
 # ============================================================================

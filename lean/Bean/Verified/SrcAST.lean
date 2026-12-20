@@ -848,7 +848,8 @@ def evalMLExpr {V : Type} (M : ArithModel V) (st : MLExecState V) (e : SrcMLExpr
       | .sub => .ok (.intVal (ia - ib))
       | .mul => .ok (.intVal (ia * ib))
       | .div => if ib == 0 then .fault .domainFault else .ok (.intVal (ia / ib))
-      | .mod => if ib == 0 then .fault .domainFault else .ok (.intVal (ia % ib))
+      | .floorDiv => if ib == 0 then .fault .domainFault else .ok (.intVal (Int.fdiv ia ib))
+      | .mod => if ib == 0 then .fault .domainFault else .ok (.intVal (Int.fmod ia ib))
       | _    => .fault .domainFault
     | _, _ => .fault .domainFault
   | .cmp op a b =>

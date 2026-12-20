@@ -24,6 +24,7 @@ from bean_ast import (
     TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
 from bean_typecheck import TypedProgram
+from bean_interval import extract_fold_active_interval
 
 _TORCH_DTYPE = {
     "f32": "torch.float32",
@@ -366,6 +367,17 @@ class _ParallelPyTorchEmitter:
             return (e.name, (), "f32")
         if isinstance(e, IndexExpr):
             return self._emit_index_expr(e, active)
+        if isinstance(e, SafeIdxExpr):
+            ec, ea, _ = self._emit_expr(e.expr, active)
+            if e.op == "clamp_idx":
+                if ea:
+                    return (f"torch.clamp(({ec}).to(torch.int64), 0, max(0, {e.bound_dim} - 1))", ea, "i32")
+                return (f"max(0, min(int({ec}), {e.bound_dim} - 1))", (), "i32")
+            if e.op == "wrap_idx":
+                if ea:
+                    return (f"torch.remainder(({ec}).to(torch.int64), {e.bound_dim})", ea, "i32")
+                return (f"(int({ec}) % {e.bound_dim})", (), "i32")
+            raise BeanCompileError(f"PyTorch emitter unsupported SafeIdxExpr {e.op!r}")
         if isinstance(e, ContractExpr):
             return self._emit_contract(e, active)
         if isinstance(e, UnaryOp):
@@ -414,9 +426,26 @@ class _ParallelPyTorchEmitter:
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
                 return (f"{fn}({lt}, {rt})", out_ax, "f32")
+            if e.op == "floordiv":
+                if out_ax:
+                    lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                    rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                    return (f"torch.div(({lt}).to(torch.int64), ({rt}).to(torch.int64), rounding_mode='floor')", out_ax, "i32")
+                return (f"(int({la_al}) // int({ra_al}))", (), "i32")
+            if e.op == "mod":
+                if out_ax:
+                    lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                    rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                    return (f"torch.remainder(({lt}).to(torch.int64), ({rt}).to(torch.int64))", out_ax, "i32")
+                return (f"(int({la_al}) % int({ra_al}))", (), "i32")
             if e.op in ("&&", "||"):
+                if not out_ax:
+                    op_py = "and" if e.op == "&&" else "or"
+                    return (f"(({la_al}) {op_py} ({ra_al}))", (), "bool")
                 op_s = "&" if e.op == "&&" else "|"
-                return (f"({la_al} {op_s} {ra_al})", out_ax, "bool")
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"({lt} {op_s} {rt})", out_ax, "bool")
             if e.op in ("==", "!=", "<", "<=", ">", ">="):
                 return (f"({la_al} {e.op} {ra_al})", out_ax, "bool")
             return (f"({la_al} {e.op} {ra_al})", out_ax, "f32")
@@ -756,19 +785,44 @@ class _ParallelPyTorchEmitter:
             combine_lines.append(f"                {to} = {to} * {a1_u} + {co_al} * {a2_u}")
             combine_lines.append(f"                {tm} = {mn}")
 
-        # Emit both branches cleanly
+        # Emit both branches cleanly (with scalar-bounded symbolic interval skipping when provably valid)
+        skip_plan = extract_fold_active_interval(f, minfo, self.tp, outer_axes)
+        use_py_skip = (
+            skip_plan is not None
+            and skip_plan.runtime_full_guard is None
+            and skip_plan.interval.lo.free_vars().isdisjoint(outer_axes)
+            and skip_plan.interval.hi.free_vars().isdisjoint(outer_axes)
+        )
         self.lines.append(f"    if {cs_var} is None or {cs_var} >= {f.bound}:")
         self.lines.extend(u_lines)
         self.lines.extend(u_post_lines)
         self.lines.append("    else:")
-        self.lines.append(f"        for {c0_v} in range(0, {f.bound}, {cs_var}):")
-        self.lines.append(f"            {c1_v} = min({c0_v} + {cs_var}, {f.bound})")
-        self.lines.append(f"            {clen_v} = {c1_v} - {c0_v}")
-        self.lines.extend(c_lines)
-        self.lines.append(f"            if {c0_v} == 0:")
-        self.lines.extend(init_lines)
-        self.lines.append("            else:")
-        self.lines.extend(combine_lines)
+        if use_py_skip:
+            assert skip_plan is not None
+            lo_v = self._fresh("_skip_lo")
+            hi_v = self._fresh("_skip_hi")
+            self.lines.append(f"        {lo_v} = max(0, int({skip_plan.interval.lo.to_pyexpr()}))")
+            self.lines.append(f"        {hi_v} = max(0, min({f.bound}, int({skip_plan.interval.hi.to_pyexpr()})))")
+            if skip_plan.needs_nonempty_guard:
+                self.lines.append(f"        if {lo_v} >= {hi_v}:")
+                self.lines.append(f"            {lo_v}, {hi_v} = 0, {f.bound}")
+            self.lines.append(f"        for {c0_v} in range({lo_v}, {hi_v}, {cs_var}):")
+            self.lines.append(f"            {c1_v} = min({c0_v} + {cs_var}, {hi_v})")
+            self.lines.append(f"            {clen_v} = {c1_v} - {c0_v}")
+            self.lines.extend(c_lines)
+            self.lines.append(f"            if {c0_v} == {lo_v}:")
+            self.lines.extend(init_lines)
+            self.lines.append("            else:")
+            self.lines.extend(combine_lines)
+        else:
+            self.lines.append(f"        for {c0_v} in range(0, {f.bound}, {cs_var}):")
+            self.lines.append(f"            {c1_v} = min({c0_v} + {cs_var}, {f.bound})")
+            self.lines.append(f"            {clen_v} = {c1_v} - {c0_v}")
+            self.lines.extend(c_lines)
+            self.lines.append(f"            if {c0_v} == 0:")
+            self.lines.extend(init_lines)
+            self.lines.append("            else:")
+            self.lines.extend(combine_lines)
 
         self.var_axes = dict(saved_axes)
         self.var_kind = dict(saved_kind)
@@ -1021,6 +1075,10 @@ def _emit_alg_expr(e: Expr, tp: TypedProgram) -> str:
             return f"max({l}, {r})"
         if e.op == "min":
             return f"min({l}, {r})"
+        if e.op == "floordiv":
+            return f"(int({l}) // int({r}))"
+        if e.op == "mod":
+            return f"(int({l}) % int({r}))"
         if e.op == "&&":
             return f"(({l}) and ({r}))"
         if e.op == "||":

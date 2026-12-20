@@ -259,6 +259,7 @@ def _monoid_str_to_lean(m: str) -> str:
 def _binop_to_lean(op: str) -> str:
     m = {
         "+": "BinOp.add", "-": "BinOp.sub", "*": "BinOp.mul", "/": "BinOp.div",
+        "floordiv": "BinOp.floorDiv", "mod": "BinOp.mod",
         "max": "BinOp.max", "min": "BinOp.min",
     }
     if op not in m:
@@ -1780,6 +1781,62 @@ end BeanCert
         axioms=axioms,
         fp_contract=fp_label,
         hw_contract=hw_label,
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def verify_interval_skip_strict(
+    skip_certs_lean: Sequence[str],
+    *,
+    timeout_s: int = 60,
+) -> StrictVerifyResult:
+    """Machine-check one or more Lean 4 `IntervalSkipCert`s via `Bean.Verified.validateIntervalSkipCerts`.
+
+    Fails closed (returns `ok=False`) on empty/invalid certs, unsound neutral values (e.g.
+    `1.0` for `Sum`, `0.0` for `OnlineSoftmax`/`Max`), or active-tile truncation (e.g. `hi = q`
+    for `kv <= q`). Checks `#print axioms` against core Lean 4 axioms only (zero `sorry`).
+    """
+    if not skip_certs_lean:
+        return StrictVerifyResult(
+            ok=False,
+            version=STRICT_VERIFIER_VERSION,
+            mode="interval_skip",
+            error="Interval skip verification requires at least one IntervalSkipCert (fail-closed)",
+        )
+    certs_list = _lean_list(list(skip_certs_lean))
+    thm = "BeanCert.strict_interval_skip_correct"
+    lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 4000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certSkipList : List IntervalSkipCert :=
+  {certs_list}
+
+theorem strict_interval_skip_valid :
+    validateIntervalSkipCerts certSkipList = true := by
+  decide
+
+def strict_interval_skip_correct :=
+  validateIntervalSkipCerts_sound certSkipList strict_interval_skip_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="interval_skip",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="exact_monoid_identity",
+        hw_contract="target_independent",
         error=err,
         lean_source=lean_src,
     )

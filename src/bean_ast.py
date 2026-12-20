@@ -231,7 +231,7 @@ TOKEN_SPEC = [
     ("FLOAT",   r"\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+"),
     ("INT",     r"\d+"),
     ("IDENT",   r"[A-Za-z_][A-Za-z0-9_]*"),
-    ("SYM",     r"[()\[\]{},:+\-*/^=<>!]"),
+    ("SYM",     r"[()\[\]{},:+\-*/%^=<>!]"),
 ]
 TOKEN_RE = re.compile("|".join(f"(?P<{k}>{v})" for k, v in TOKEN_SPEC))
 
@@ -501,9 +501,9 @@ class BeanParser:
 
     def parse_mul(self) -> Expr:
         e = self.parse_unary()
-        while self.peek().text in ("*", "/"):
+        while self.peek().text in ("*", "/", "%"):
             op = self.eat().text
-            e = BinOp(op, e, self.parse_unary())
+            e = BinOp("mod" if op == "%" else op, e, self.parse_unary())
         return e
 
     def parse_unary(self) -> Expr:
@@ -550,10 +550,11 @@ class BeanParser:
                     if len(args) != 3:
                         raise BeanCompileError("mask() takes exactly 3 arguments")
                     return MaskExpr(args[0], args[1], args[2])
-                if name in ("max", "min"):
+                if name in ("max", "min", "floordiv", "idiv", "mod"):
                     if len(args) != 2:
                         raise BeanCompileError(f"{name}() takes exactly 2 arguments")
-                    return BinOp(name, args[0], args[1])
+                    op_name = "floordiv" if name == "idiv" else name
+                    return BinOp(op_name, args[0], args[1])
                 if name in ("rand_u01", "rand_norm"):
                     if len(args) != 3:
                         raise BeanCompileError(f"{name}(seed, stream, step) takes 3 arguments")

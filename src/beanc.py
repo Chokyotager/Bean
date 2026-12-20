@@ -345,6 +345,52 @@ def cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bundle(args: argparse.Namespace) -> int:
+    from bean_bundle import (
+        build_default_pareto_archive, export_cuh_bundle, export_pytorch_bundle, export_so_bundle,
+    )
+    prog, _ = _load_program(args.bean_file)
+    orig_genes = tuple(parse_gbean_file(args.bean_file).genes) if str(args.bean_file).endswith(".gbean") else None
+    dtypes = [d.strip() for d in args.dtypes.split(",") if d.strip()]
+    mode_specs: List[Dict[str, int]] = []
+    if args.modes:
+        for grp in args.modes.split(";"):
+            grp = grp.strip()
+            if not grp:
+                continue
+            md: Dict[str, int] = {}
+            for kv in grp.split(","):
+                k, v = kv.split("=", 1)
+                md[k.strip()] = int(v.strip())
+            mode_specs.append(md)
+
+    archive = build_default_pareto_archive(
+        prog, target=args.target, dtypes=dtypes, mode_specs=mode_specs or None, original_genome=orig_genes,
+    )
+    if args.verify_strict:
+        rep = archive.verify_all_strict(fp_contract=args.fp_contract, hw_contract=args.hw_contract)
+        if not rep["all_strict_verified"]:
+            print(f"[beanc] STRICT BUNDLE VERIFICATION FAILED: {json.dumps(rep, indent=2)}", file=sys.stderr)
+            return 1
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.target == "cpu":
+        art = export_so_bundle(archive, out_dir, require_strict=args.verify_strict, required_dtypes=dtypes)
+        print(f"[beanc] wrote CPU .so bundle:      {art.binary_path} ({len(art.variant_ids)} variants)")
+        print(f"[beanc] wrote PyTorch wrapper:     {art.pytorch_path}")
+        print(f"[beanc] wrote bundle manifest:     {art.manifest_path}")
+    else:
+        cuh = export_cuh_bundle(
+            archive, out_dir / f"{prog.name}_bundle.cuh",
+            require_strict=args.verify_strict, required_dtypes=dtypes,
+        )
+        py_w = export_pytorch_bundle(archive, out_dir, cuh_path=cuh)
+        print(f"[beanc] wrote {args.target.upper()} .cuh bundle:    {cuh} ({len(archive.variants)} variants)")
+        print(f"[beanc] wrote PyTorch wrapper:     {py_w}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="beanc", description="Bean Semantics-Driven Lean4+CUDA+ROCm+CPU+PyTorch Compiler")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -385,6 +431,17 @@ def main() -> int:
     sp_co.add_argument("--fp-contract", choices=["auto", "exact", "ieee", "mixed", "fast"], default="auto")
     sp_co.add_argument("--hw-contract", choices=["auto", "cpu", "cuda", "rocm_cdna", "rocm_rdna"], default="auto")
     sp_co.set_defaults(func=cmd_compile)
+
+    sp_bu = sub.add_parser("bundle", help="Export specialized multi-schedule Pareto archive (.so / .cuh + PyTorch)")
+    sp_bu.add_argument("bean_file")
+    sp_bu.add_argument("--target", choices=["cpu", "cuda", "rocm"], default="cpu")
+    sp_bu.add_argument("--dtypes", default="f32,f16,bf16", help="Comma-separated float dtypes (e.g. f32,f16,bf16)")
+    sp_bu.add_argument("--modes", default="", help="Semicolon-separated mode specs (e.g. 'causal=0;causal=1')")
+    sp_bu.add_argument("--out-dir", default="out_bundle")
+    sp_bu.add_argument("--verify-strict", action="store_true", help="Require strict_v1 Lean verification on every variant")
+    sp_bu.add_argument("--fp-contract", choices=["auto", "exact", "ieee", "mixed", "fast"], default="auto")
+    sp_bu.add_argument("--hw-contract", choices=["auto", "cpu", "cuda", "rocm_cdna", "rocm_rdna"], default="auto")
+    sp_bu.set_defaults(func=cmd_bundle)
 
     args = ap.parse_args()
     return args.func(args)

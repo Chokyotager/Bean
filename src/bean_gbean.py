@@ -578,7 +578,7 @@ def _op_prec(op: str) -> int:
 
 def _needs_parens_lhs(parent_op: str, child: Expr) -> bool:
     if isinstance(child, BinOp):
-        if child.op in ("max", "min"):
+        if child.op in ("max", "min", "floordiv", "mod"):
             return False
         pp, cp = _op_prec(parent_op), _op_prec(child.op)
         return cp < pp or (pp == 1 and cp == 1)
@@ -587,7 +587,7 @@ def _needs_parens_lhs(parent_op: str, child: Expr) -> bool:
 
 def _needs_parens_rhs(parent_op: str, child: Expr) -> bool:
     if isinstance(child, BinOp):
-        if child.op in ("max", "min"):
+        if child.op in ("max", "min", "floordiv", "mod"):
             return False
         return _op_prec(child.op) <= _op_prec(parent_op)
     return False
@@ -605,7 +605,7 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
         if e.op in ("-", "!"):
             inner = _fmt_expr(e.arg)
             if isinstance(e.arg, (BinOp, UnaryOp)) and not (
-                isinstance(e.arg, BinOp) and e.arg.op in ("max", "min")
+                isinstance(e.arg, BinOp) and e.arg.op in ("max", "min", "floordiv", "mod")
             ) and not (isinstance(e.arg, UnaryOp) and e.arg.op not in ("-", "!")):
                 return f"{e.op}({inner})"
             return f"{e.op}{inner}"
@@ -626,7 +626,7 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
     if isinstance(e, OracleCallExpr):
         return f"{e.oracle}({_fmt_expr(e.arg)})"
     if isinstance(e, BinOp):
-        if e.op in ("max", "min"):
+        if e.op in ("max", "min", "floordiv", "mod"):
             return f"{e.op}({_fmt_expr(e.lhs)}, {_fmt_expr(e.rhs)})"
         l = _fmt_expr(e.lhs)
         r = _fmt_expr(e.rhs)

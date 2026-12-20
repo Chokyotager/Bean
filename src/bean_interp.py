@@ -279,7 +279,18 @@ def generate_inputs(
     domains = input_domains or {}
     for p in tp.program.inputs:
         if not p.shape:
-            inputs[p.name] = 1e-5 if "eps" in p.name else 0.75
+            if p.dtype == "i32":
+                if p.name in domains:
+                    lo, hi = domains[p.name].resolve_bounds(dims)
+                    inputs[p.name] = int(rng.randrange(lo, hi))
+                elif "causal" in p.name or "flag" in p.name or "mode" in p.name:
+                    inputs[p.name] = int(rng.randrange(0, 2))
+                elif "group" in p.name or "div" in p.name:
+                    inputs[p.name] = 2
+                else:
+                    inputs[p.name] = 1
+            else:
+                inputs[p.name] = 1e-5 if "eps" in p.name else 0.75
             continue
         sz = tensor_size(p.shape, dims)
         if p.dtype == "i32":
@@ -723,6 +734,16 @@ def _interpret_core(
                 if rf == 0.0:
                     raise BeanNumericalDomainError("div_by_zero", f"division by zero ({l} / 0.0)")
                 return _check_finite(float(l) / rf, "binop(/)")
+            if e.op == "floordiv":
+                ri = int(r)
+                if ri == 0:
+                    raise BeanNumericalDomainError("div_by_zero", f"integer floor division by zero ({l} floordiv 0)")
+                return int(int(l) // ri)
+            if e.op == "mod":
+                ri = int(r)
+                if ri == 0:
+                    raise BeanNumericalDomainError("div_by_zero", f"integer modulo by zero ({l} mod 0)")
+                return int(int(l) % ri)
             if e.op == "max":
                 lf, rf = float(l), float(r)
                 _check_finite(lf, "max lhs")
@@ -752,12 +773,12 @@ def _interpret_core(
         if isinstance(e, ContractExpr):
             ci = tp.contracts[e.node_id]
             k_len = dims[ci.k_dim]
-            r_lhs = int(eval_expr(ci.lhs_row_expr, env))
-            r_rhs = int(eval_expr(ci.rhs_row_expr, env))
+            lhs_pref = [int(eval_expr(ix, env)) for ix in ci.lhs_prefix_exprs]
+            rhs_pref = [int(eval_expr(ix, env)) for ix in ci.rhs_prefix_exprs]
             lhs_p = read_params[ci.lhs_tensor]
             rhs_p = read_params[ci.rhs_tensor]
-            off_a = _flat_index(lhs_p.shape, dims, [r_lhs, 0]) if k_len > 0 else 0
-            off_b = _flat_index(rhs_p.shape, dims, [r_rhs, 0]) if k_len > 0 else 0
+            off_a = _flat_index(lhs_p.shape, dims, lhs_pref + [0]) if k_len > 0 else 0
+            off_b = _flat_index(rhs_p.shape, dims, rhs_pref + [0]) if k_len > 0 else 0
             arr_a = read_bufs[ci.lhs_tensor]
             arr_b = read_bufs[ci.rhs_tensor]
             acc = 0.0

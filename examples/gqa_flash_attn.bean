@@ -1,0 +1,32 @@
+// Batched Grouped-Query FlashAttention Forward (4D Contractions + GQA Floor-Div + i32 Mode ABI)
+// Exercises:
+//   - Higher-rank 4D tensor contractions Q[b, h, q, :] x K[b, kv_h, kv, :]^T
+//   - Dimension-safe integer floor division + per-head indexed broadcasting
+//   - End-to-end i32 scalar ABI (`causal`, `gqa_groups`)
+//   - Automatic symbolic interval tile skipping (both runtime-guarded & compile-time specialized)
+bean gqa_flash_attn(
+    Q: f32[B, H, N, D],
+    K: f32[B, H_kv, M, D],
+    V: f32[B, H_kv, M, D],
+    head_scale: f32[H],
+    causal: i32,
+    gqa_groups: i32
+) -> (O: f32[B, H, N, D], LSE: f32[B, H, N]) {
+  par b in 0..B {
+    par h in 0..H {
+      par q in 0..N {
+        let kv_h = clamp_idx(floordiv(h, gqa_groups), H_kv)
+        let hs = head_scale[h]
+        let (m, l, O_vec) = tile_fold kv in 0..M using OnlineSoftmax(D) {
+          let s = contract(Q[b, h, q, :], K[b, kv_h, kv, :]^T) * hs
+          let s_m = mask(causal == 0 || kv <= q, s, -1e30)
+          (lift_lse(s_m), V[b, kv_h, kv, :])
+        }
+        LSE[b, h, q] := m + log(l)
+        par d in 0..D {
+          O[b, h, q, d] := O_vec[d] / l
+        }
+      }
+    }
+  }
+}

@@ -17,8 +17,8 @@ from bean_ast import (
 )
 from bean_typecheck import TypedProgram
 from bean_lower import (
-    find_contracts_in_expr, find_contracts_in_stmt, lower_typed_program,
-    unwrap_outer_pars,
+    _unwrap_leaf_pars, find_contracts_in_expr, find_contracts_in_stmt,
+    lower_typed_program, unwrap_outer_pars,
 )
 from bean_analyze import kernel_ir_fingerprint
 
@@ -117,14 +117,11 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
     p0 = prog.body[0]
     knobs: List[KnobSpec] = []
 
-    # Pattern 3: Exact 2D nested par m { par n { ... } } (no nested par / tile_fold)
-    if len(p0.body) == 1 and isinstance(p0.body[0], ParStmt):
-        p1 = p0.body[0]
-        p1_has_nested = any(
-            isinstance(st, ParStmt) or (isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr))
-            for st in p1.body
-        )
-        if not p1_has_nested:
+    # Pattern 3: Exact 2D nested par m { par n { ... } } OR N-D (>= 3) leaf par chain with contractions
+    leaf_chain = _unwrap_leaf_pars(p0)
+    if leaf_chain is not None and len(leaf_chain) >= 2:
+        p_m, p1 = leaf_chain[-2], leaf_chain[-1]
+        if len(leaf_chain) == 2 or find_contracts_in_stmt(p1):
             contracts = find_contracts_in_stmt(p1)
             all_low_prec = (
                 len(contracts) > 0
@@ -133,7 +130,7 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             if target in ("cuda", "rocm"):
                 if target == "rocm":
                     knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
-                knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope=target))
+                knobs.append(KnobSpec(p_m.node_id, "tile_m", [8, 16, 32], default_idx=1, scope=target))
                 knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope=target))
                 knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 for ci_i, c in enumerate(contracts):
@@ -144,7 +141,7 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                     knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope=target))
             else:
                 knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
-                knobs.append(KnobSpec(p0.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cpu"))
+                knobs.append(KnobSpec(p_m.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cpu"))
                 knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope="cpu"))
                 knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
                 for c in contracts:

@@ -288,7 +288,10 @@ def _verify_core(
                     ]
                 for p in prog.inputs:
                     if not p.shape:
-                        rcmd.extend(["--in-scalar-f32", repr(float(inputs[p.name]))])
+                        if p.dtype == "i32":
+                            rcmd.extend(["--in-scalar-i32", str(int(inputs[p.name]))])
+                        else:
+                            rcmd.extend(["--in-scalar-f32", repr(float(inputs[p.name]))])
                     elif p.dtype == "i32":
                         rcmd.extend(["--in-i32", str(in_files[p.name])])
                     elif p.dtype == "f16":
@@ -462,6 +465,7 @@ def benchmark_program(
     target: str,
     iters: int = 11,
     sched: str = "",
+    scalar_inputs: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run L2/LLC-flushed timing on large shapes using the generic runner (`cuda`, `rocm`, or `cpu`)."""
     if target not in ("cuda", "rocm", "cpu"):
@@ -529,9 +533,13 @@ def benchmark_program(
                 "--cpp", tmeta["path"], "--sym", tmeta["symbol"],
                 "--iters", str(iters), "--atomic", "1" if tmeta["uses_atomic"] else "0",
             ]
+        sc_in = scalar_inputs or {}
         for p in prog.inputs:
             if not p.shape:
-                rcmd.extend(["--in-scalar-f32", "1e-5"])
+                if p.dtype == "i32":
+                    rcmd.extend(["--in-scalar-i32", str(int(sc_in.get(p.name, 1)))])
+                else:
+                    rcmd.extend(["--in-scalar-f32", repr(float(sc_in.get(p.name, 1e-5)))])
             elif p.dtype == "i32":
                 rcmd.extend(["--in-i32", str(in_files[p.name])])
             elif p.dtype == "f16":

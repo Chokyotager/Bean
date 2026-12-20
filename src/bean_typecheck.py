@@ -24,7 +24,8 @@ SUPPORTED_UNARY_OPS = {
     "f32", "f16", "bf16", "i32", "lift_lse",
 }
 SUPPORTED_BIN_OPS = {
-    "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "max", "min",
+    "+", "-", "*", "/", "floordiv", "mod",
+    "==", "!=", "<", "<=", ">", ">=", "&&", "||", "max", "min",
 }
 
 
@@ -89,11 +90,27 @@ def parse_monoid_info(monoid: str) -> MonoidInfo:
 class ContractInfo:
     node_id: str
     lhs_tensor: str
-    lhs_row_expr: Expr
+    lhs_prefix_exprs: List[Expr]
     rhs_tensor: str
-    rhs_row_expr: Expr
+    rhs_prefix_exprs: List[Expr]
     k_dim: str
     rhs_transposed: bool
+
+    @property
+    def lhs_row_expr(self) -> Expr:
+        return self.lhs_prefix_exprs[-1]
+
+    @property
+    def rhs_row_expr(self) -> Expr:
+        return self.rhs_prefix_exprs[-1]
+
+    @property
+    def lhs_rank(self) -> int:
+        return len(self.lhs_prefix_exprs) + 1
+
+    @property
+    def rhs_rank(self) -> int:
+        return len(self.rhs_prefix_exprs) + 1
 
 
 @dataclass
@@ -343,6 +360,22 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(f"Binary op {e.op!r} requires numeric operands, got ({lt}, {rt})")
             if e.op in ("==", "!=", "<", "<=", ">", ">="):
                 return "bool"
+            if e.op == "floordiv":
+                # Dimension-safe integer floor division:
+                # 0 <= idx:D < D and positive integer literal k >= 1 ==> 0 <= floordiv(idx:D, k) < D
+                if (
+                    lt.startswith("idx:")
+                    and isinstance(e.rhs, NumLit)
+                    and e.rhs.value == int(e.rhs.value)
+                    and int(e.rhs.value) >= 1
+                ):
+                    return lt
+                return "i32"
+            if e.op == "mod":
+                # Dimension-safe Euclidean modulo: for any runtime dim D > 0, 0 <= mod(x, D) < D
+                if isinstance(e.rhs, VarRef) and e.rhs.name in dim_set:
+                    return f"idx:{e.rhs.name}"
+                return "i32"
             return "f32"
         if isinstance(e, MaskExpr):
             ct = check_expr(e.cond, env, allow_fold=False)
@@ -355,7 +388,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             return tt
         if isinstance(e, ContractExpr):
             if not isinstance(e.lhs, IndexExpr) or not isinstance(e.rhs, IndexExpr):
-                raise BeanCompileError("contract() arguments must be indexed 2D tensor slices A[i, :], B[j, :]^T")
+                raise BeanCompileError("contract() arguments must be indexed tensor slices A[..., :], B[..., :]^T")
             for side, idx_e in (("lhs", e.lhs), ("rhs", e.rhs)):
                 if idx_e.tensor in out_map:
                     raise BeanCompileError(f"Capability violation: cannot read output {idx_e.tensor!r} in contract()")
@@ -364,29 +397,37 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 tp = in_map[idx_e.tensor]
                 if tp.dtype not in FLOAT_DTYPES:
                     raise BeanCompileError(f"contract() {side} tensor {idx_e.tensor!r} must be float, got {tp.dtype}")
-                if len(tp.shape) != 2 or len(idx_e.indices) != 2:
-                    raise BeanCompileError(f"contract() {side} tensor {idx_e.tensor!r} must be 2D [M, K]")
-                if idx_e.indices[0] is None or idx_e.indices[1] is not None:
-                    raise BeanCompileError(f"contract() {side} must slice inner dim: {idx_e.tensor}[row, :]")
-                check_dim_index(idx_e.indices[0], tp.shape[0], idx_e.tensor, 0, env)
+                if len(tp.shape) < 2 or len(idx_e.indices) != len(tp.shape):
+                    raise BeanCompileError(
+                        f"contract() {side} tensor {idx_e.tensor!r} must have rank >= 2 and {len(tp.shape)} indices, "
+                        f"got {len(idx_e.indices)}"
+                    )
+                if idx_e.indices[-1] is not None or any(ix is None for ix in idx_e.indices[:-1]):
+                    raise BeanCompileError(
+                        f"contract() {side} must slice only the trailing contraction dim: {idx_e.tensor}[..., :]"
+                    )
+                for axis, (ix, expected_dim) in enumerate(zip(idx_e.indices[:-1], tp.shape[:-1])):
+                    assert ix is not None
+                    check_dim_index(ix, expected_dim, idx_e.tensor, axis, env)
             if in_map[e.lhs.tensor].dtype != in_map[e.rhs.tensor].dtype:
                 raise BeanCompileError(
                     f"contract() operand dtype mismatch: {e.lhs.tensor}:{in_map[e.lhs.tensor].dtype} vs "
                     f"{e.rhs.tensor}:{in_map[e.rhs.tensor].dtype}"
                 )
-            lhs_k = in_map[e.lhs.tensor].shape[1]
-            rhs_k = in_map[e.rhs.tensor].shape[1]
+            lhs_k = in_map[e.lhs.tensor].shape[-1]
+            rhs_k = in_map[e.rhs.tensor].shape[-1]
             if lhs_k != rhs_k:
                 raise BeanCompileError(
                     f"contract() inner dimension mismatch: {e.lhs.tensor} has K={lhs_k}, {e.rhs.tensor} has K={rhs_k}"
                 )
-            assert e.lhs.indices[0] is not None and e.rhs.indices[0] is not None
+            lhs_pref = [ix for ix in e.lhs.indices[:-1] if ix is not None]
+            rhs_pref = [ix for ix in e.rhs.indices[:-1] if ix is not None]
             contracts[e.node_id] = ContractInfo(
                 node_id=e.node_id,
                 lhs_tensor=e.lhs.tensor,
-                lhs_row_expr=e.lhs.indices[0],
+                lhs_prefix_exprs=lhs_pref,
                 rhs_tensor=e.rhs.tensor,
-                rhs_row_expr=e.rhs.indices[0],
+                rhs_prefix_exprs=rhs_pref,
                 k_dim=lhs_k,
                 rhs_transposed=e.rhs.transposed,
             )

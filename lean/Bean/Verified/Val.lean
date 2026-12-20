@@ -26,7 +26,7 @@ inductive UnOp where
   deriving DecidableEq, Repr
 
 inductive BinOp where
-  | add | sub | mul | div | mod | max | min
+  | add | sub | mul | div | floorDiv | mod | max | min
   | bitAnd | bitOr | bitXor | shl | shr
   | scale
   deriving DecidableEq, Repr
@@ -275,6 +275,7 @@ def FloatModel : ArithModel Float where
     | .sub    => floatChecked (x - y)
     | .mul    => floatChecked (x * y)
     | .div    => if y == 0.0 then none else floatChecked (x / y)
+    | .floorDiv => if y == 0.0 then none else floatChecked (Float.floor (x / y))
     | .mod    => if y == 0.0 then none else floatChecked (x - y * Float.floor (x / y))
     | .max    => floatChecked (if x >= y then x else y)
     | .min    => floatChecked (if x <= y then x else y)
