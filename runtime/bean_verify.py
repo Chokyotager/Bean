@@ -79,7 +79,12 @@ def _verify_core(
     out_dir: Optional[Path] = None,
     require_independent_spec: bool = False,
     input_domains: Optional[Dict[str, IntDomain]] = None,
+    verify_mode: str = "standard",
+    fp_contract: str = "auto",
+    hw_contract: str = "auto",
 ) -> Dict[str, Any]:
+    if verify_mode not in ("standard", "strict_v1"):
+        raise ValueError(f"Unsupported verify_mode {verify_mode!r}; expected 'standard' or 'strict_v1'")
     if require_independent_spec and not isinstance(oracle_tp, TypedProgram):
         raise TypeError("verify_against_spec requires an explicit immutable TypedProgram as frozen_spec_tp")
     if not dim_cases:
@@ -183,6 +188,8 @@ def _verify_core(
             cmd.extend(["--sched", sched])
         if check_lean:
             cmd.append("--check-lean")
+        if verify_mode == "strict_v1":
+            cmd.extend(["--verify-strict", "--fp-contract", fp_contract, "--hw-contract", hw_contract])
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             return {
@@ -349,6 +356,9 @@ def verify_compiler_lowering(
     check_lean: bool = True,
     out_dir: Optional[Path] = None,
     input_domains: Optional[Dict[str, IntDomain]] = None,
+    verify_mode: str = "standard",
+    fp_contract: str = "auto",
+    hw_contract: str = "auto",
 ) -> Dict[str, Any]:
     """Verify that the Bean compiler faithfully lowers `bean_path` to Lean 4, CUDA, and CPU.
 
@@ -367,6 +377,9 @@ def verify_compiler_lowering(
         out_dir=out_dir,
         require_independent_spec=False,
         input_domains=input_domains,
+        verify_mode=verify_mode,
+        fp_contract=fp_contract,
+        hw_contract=hw_contract,
     )
 
 
@@ -380,6 +393,9 @@ def verify_against_spec(
     check_lean: bool = True,
     out_dir: Optional[Path] = None,
     input_domains: Optional[Dict[str, IntDomain]] = None,
+    verify_mode: str = "standard",
+    fp_contract: str = "auto",
+    hw_contract: str = "auto",
 ) -> Dict[str, Any]:
     """Verify ANY candidate `.bean`/`.gbean` against an explicit, immutable `frozen_spec_tp`.
 
@@ -398,6 +414,9 @@ def verify_against_spec(
         out_dir=out_dir,
         require_independent_spec=True,
         input_domains=input_domains,
+        verify_mode=verify_mode,
+        fp_contract=fp_contract,
+        hw_contract=hw_contract,
     )
 
 

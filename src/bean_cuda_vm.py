@@ -162,6 +162,7 @@ class CudaAlgVM:
         device_tasks: Sequence[Tuple[int, int, int, int, str, float, Sequence[float], Sequence[float], Sequence[float], Sequence[float]]],
         budget: ResourceBudget = ResourceBudget(),
         return_out_x: bool = True,
+        optimize_bytecode_ir: bool = False,
     ) -> CudaVMBatchOutput:
         """Execute B genomes x T frozen device-side tasks in ONE GPU kernel launch.
 
@@ -182,6 +183,9 @@ class CudaAlgVM:
         prog_lens: List[int] = []
         for g in genomes:
             cb = decode_algorithmic_bytecode(sig_inputs, sig_outputs, sig_states, sig_oracles, list(g))
+            if optimize_bytecode_ir:
+                from bean_opt import optimize_bytecode
+                cb = optimize_bytecode(cb, g).optimized_bytecode
             prog_offsets.append(len(all_words) // VM_INSTR_WORDS)
             prog_lens.append(len(cb.instrs))
             all_words.extend(pack_vm_instrs_u32(cb))

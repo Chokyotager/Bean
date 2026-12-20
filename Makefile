@@ -12,7 +12,7 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 lean_core:
-	cd lean && lake build
+	cd lean && lake build && lake build Bean.Verified
 
 runtime: $(BUILD)/bean_run_cuda $(BUILD)/bean_run_cpu $(BUILD)/libbean_alg_vm.so
 
@@ -43,6 +43,8 @@ compile: lean_core
 
 test: runtime lean_core
 	python3 tests/test_bean_suite.py
+	python3 tests/test_bean_opt.py
+	python3 tests/test_verified_compiler.py
 
 clean:
 	rm -rf $(BUILD) out src/__pycache__ runtime/__pycache__

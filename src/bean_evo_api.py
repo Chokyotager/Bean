@@ -32,6 +32,10 @@ from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
 from bean_hw import GpuHardwareInfo, detect_gpu_hardware, validate_wave_size_compat
 from bean_kir import KernelModule
+from bean_opt import (
+    OptConfig, OptimizationStats, OptimizedGBean, OptimizedProgram,
+    canonical_program_hash, canonicalize_program, optimize_gbean, optimize_program,
+)
 
 
 # ============================================================================
@@ -515,6 +519,12 @@ class CompilationCampaign:
         return self._spec_hash
 
     @property
+    def canonical_spec_hash(self) -> str:
+        """Semantic canonical hash of the frozen spec (invariant to dead code / renaming / folding)."""
+        prog, _ = self._reconstruct_verified_spec()
+        return canonical_program_hash(prog)
+
+    @property
     def target(self) -> str:
         return self._target
 
@@ -569,6 +579,9 @@ class CompilationCampaign:
         targets: Optional[Tuple[str, ...]] = None,
         check_lean: bool = True,
         ast_only: bool = False,
+        verify_mode: str = "standard",
+        fp_contract: str = "auto",
+        hw_contract: str = "auto",
     ) -> CandidateEvalResult:
         """Independently verify and score ANY candidate against this campaign's frozen spec.
 
@@ -735,6 +748,9 @@ class CompilationCampaign:
                 sched=sched_str,
                 check_lean=check_lean,
                 input_domains=domains,
+                verify_mode=verify_mode,
+                fp_contract=fp_contract,
+                hw_contract=hw_contract,
             )
 
         hw_err = float(rep.get("max_abs_err", ast_max_err))

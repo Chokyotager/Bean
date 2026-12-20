@@ -55,6 +55,17 @@ class GBeanFile:
             states=self.states, oracles=self.oracles,
         )
 
+    def optimize(self, config: Optional[object] = None):
+        """Return an `OptimizedGBean` (DCE, constant folding, unreachable branch elim, canonicalisation)
+        while preserving `self.genes` and `self.schedules` bit-for-bit."""
+        from bean_opt import OptConfig, optimize_gbean
+        cfg = config if isinstance(config, OptConfig) else None
+        return optimize_gbean(self, config=cfg)
+
+    def canonical_hash(self, config: Optional[object] = None) -> str:
+        """Semantic canonical hash of the decoded program without mutating this genome."""
+        return self.optimize(config=config).canonical_hash
+
 
 # ============================================================================
 # Total Typed Byte-Genome Decoder (Literally ANY Byte Sequence Compiles!)

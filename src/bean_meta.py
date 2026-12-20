@@ -1006,10 +1006,13 @@ class MetaOptimizationCampaign:
         mode: str = "native",  # 'native' | 'interpreter' | 'both'
         check_lean: bool = False,
         repro_tol: float = 1e-3,
+        verify_mode: str = "standard",
     ) -> MetaEvalReport:
         """Compile, execute, and independently score ANY candidate Bean algorithm under enforced budgets."""
         if mode not in ("native", "interpreter", "both"):
             raise BeanCompileError(f"Unsupported meta-evaluation mode {mode!r}")
+        if verify_mode not in ("standard", "strict_v1"):
+            raise BeanCompileError(f"Unsupported verify_mode {verify_mode!r}; expected 'standard' or 'strict_v1'")
         sig_tp = self._verify_integrity()
 
         try:
@@ -1031,9 +1034,31 @@ class MetaOptimizationCampaign:
         compiled: Optional[CompiledBeanAlgorithm] = None
         lean_ok = False
         try:
-            if mode in ("native", "both") or check_lean:
+            if mode in ("native", "both") or check_lean or verify_mode == "strict_v1":
                 compiled = CompiledBeanAlgorithm(prog, check_lean=check_lean)
                 lean_ok = compiled.lean_verified
+            if verify_mode == "strict_v1" and isinstance(candidate, GBeanFile):
+                from bean_alg_isa import decode_algorithmic_bytecode, pack_vm_instrs_u32
+                from bean_verify_strict import verify_alg_strict
+                from bean_lower import lower_typed_program
+                from bean_sched import derive_schedule_schema
+                from bean_emit import emit_cpu
+                bc = decode_algorithmic_bytecode(
+                    prog.inputs, prog.outputs, prog.states, prog.oracles, list(candidate.genes)
+                )
+                schema_s = derive_schedule_schema(cand_tp, target="cpu")
+                qv_s = schema_s.default_vector()
+                km_s = lower_typed_program(cand_tp, "cpu", schema_s.unpack(qv_s), qv_s)
+                code_s = emit_cpu(km_s, f"bean_{prog.name}_cpu")
+                sres = verify_alg_strict(
+                    prog, bc, km_s, code_s,
+                    genome_bytes=bytes(candidate.genes),
+                    packed_words=pack_vm_instrs_u32(bc),
+                    kernel_name=f"bean_{prog.name}_cpu",
+                )
+                if not sres.ok:
+                    raise BeanCompileError(f"Strict Lean 4 verification failed: {sres.error}")
+                lean_ok = True
         except BeanCompileError as err:
             return MetaEvalReport(
                 passed=False, status="COMPILE_FAIL", meta_loss=1e7, mean_objective=1e7,

@@ -18,6 +18,7 @@ from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
 from bean_emit import emit_cpu, emit_cuda, emit_lean, emit_rocm
 from bean_emit_pytorch import emit_pytorch
+from bean_opt import OptConfig, optimize_gbean, optimize_kernel_ir, optimize_program
 
 
 def _load_program(path: str) -> Tuple[BeanProgram, Dict[str, List[int]]]:
@@ -40,7 +41,10 @@ def cmd_expand(args: argparse.Namespace) -> int:
 
 
 def cmd_decompile(args: argparse.Namespace) -> int:
-    prog, _ = _load_program(args.bean_file)
+    prog, g_scheds = _load_program(args.bean_file)
+    if getattr(args, "opt", False):
+        opt_res = optimize_program(prog, original_schedules=g_scheds)
+        prog = opt_res.canonical_program if getattr(args, "canonical", False) else opt_res.optimized_program
     tp = typecheck_program(prog)
     if args.to == "pytorch":
         text = emit_pytorch(tp)
@@ -49,6 +53,46 @@ def cmd_decompile(args: argparse.Namespace) -> int:
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"[beanc] decompiled {args.bean_file} ({args.to}) -> {args.out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_optimize(args: argparse.Namespace) -> int:
+    if args.bean_file.endswith(".gbean"):
+        gf = parse_gbean_file(args.bean_file)
+        opt_g = optimize_gbean(gf)
+        opt_res = opt_g.program_result
+        chosen = opt_g.canonical_program if args.canonical else opt_g.optimized_program
+        genome_info = {
+            "original_genome_bytes": list(opt_g.original_genes),
+            "original_genome_len": len(opt_g.original_genes),
+            "original_genome_preserved": (list(gf.genes) == list(opt_g.original_genes)),
+        }
+    else:
+        prog = parse_bean_file(args.bean_file)
+        opt_res = optimize_program(prog)
+        chosen = opt_res.canonical_program if args.canonical else opt_res.optimized_program
+        genome_info = {"original_genome_preserved": True}
+
+    if args.json:
+        payload = {
+            "program": chosen.name,
+            "canonical_hash": opt_res.canonical_hash,
+            "stats": opt_res.stats.to_dict(),
+            **genome_info,
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        return 0
+
+    text = format_bean(chosen)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(
+            f"[beanc] optimized {args.bean_file} -> {args.out} "
+            f"(canonical_hash={opt_res.canonical_hash}, changes={opt_res.stats.total_changes}, "
+            f"genome_preserved={genome_info['original_genome_preserved']})"
+        )
     else:
         sys.stdout.write(text)
     return 0
@@ -67,7 +111,23 @@ def cmd_schema(args: argparse.Namespace) -> int:
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
-    prog, g_scheds = _load_program(args.bean_file)
+    raw_genes = None
+    if args.bean_file.endswith(".gbean"):
+        gf = parse_gbean_file(args.bean_file)
+        prog, g_scheds = gf.program, gf.schedules
+        raw_genes = list(gf.genes)
+    else:
+        prog, g_scheds = parse_bean_file(args.bean_file), {}
+
+    opt_info = None
+    if getattr(args, "opt", False):
+        opt_res = optimize_program(prog, original_genome=raw_genes, original_schedules=g_scheds)
+        prog = opt_res.optimized_program
+        opt_info = {
+            "canonical_hash": opt_res.canonical_hash,
+            "stats": opt_res.stats.to_dict(),
+            "original_genome_preserved": True,
+        }
     tp = typecheck_program(prog)
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     out_dir = Path(args.out_dir)
@@ -122,11 +182,14 @@ def cmd_compile(args: argparse.Namespace) -> int:
         q = schema.canonicalize(q)
         sched = schema.unpack(q)
         km = lower_typed_program(tp, et, sched, q)
+        if getattr(args, "opt", False):
+            km, _ = optimize_kernel_ir(km)
         fp = kernel_ir_fingerprint(km)
 
         if et == "cuda":
+            cu_code = emit_cuda(km, f"bean_{prog.name}_cuda")
             cu_path = out_dir / f"{prog.name}_cuda.cu"
-            cu_path.write_text(emit_cuda(km, f"bean_{prog.name}_cuda"), encoding="utf-8")
+            cu_path.write_text(cu_code, encoding="utf-8")
             manifest["targets"]["cuda"] = {
                 "path": str(cu_path),
                 "kernel": f"bean_{prog.name}_cuda",
@@ -142,8 +205,9 @@ def cmd_compile(args: argparse.Namespace) -> int:
             print(f"[beanc] wrote CUDA kernel: {cu_path}  (fp={fp}, {schema.summary(q)})")
 
         if et == "rocm":
+            hip_code = emit_rocm(km, f"bean_{prog.name}_rocm")
             hip_path = out_dir / f"{prog.name}_rocm.hip"
-            hip_path.write_text(emit_rocm(km, f"bean_{prog.name}_rocm"), encoding="utf-8")
+            hip_path.write_text(hip_code, encoding="utf-8")
             manifest["targets"]["rocm"] = {
                 "path": str(hip_path),
                 "kernel": f"bean_{prog.name}_rocm",
@@ -160,8 +224,9 @@ def cmd_compile(args: argparse.Namespace) -> int:
             print(f"[beanc] wrote ROCm kernel: {hip_path}  (fp={fp}, wave={km.launch.warp_size}, {schema.summary(q)})")
 
         if et == "cpu":
+            cpp_code = emit_cpu(km, f"bean_{prog.name}_cpu")
             cpp_path = out_dir / f"{prog.name}_cpu.cpp"
-            cpp_path.write_text(emit_cpu(km, f"bean_{prog.name}_cpu"), encoding="utf-8")
+            cpp_path.write_text(cpp_code, encoding="utf-8")
             manifest["targets"]["cpu"] = {
                 "path": str(cpp_path),
                 "symbol": f"bean_{prog.name}_cpu",
@@ -172,6 +237,52 @@ def cmd_compile(args: argparse.Namespace) -> int:
                 "atomic_outputs": list(km.launch.atomic_outputs),
             }
             print(f"[beanc] wrote CPU kernel:  {cpp_path}  (fp={fp}, {schema.summary(q)})")
+
+        if getattr(args, "verify_strict", False):
+            from bean_verify_strict import verify_ml_strict, verify_alg_strict
+            from bean_alg_isa import decode_algorithmic_bytecode, pack_vm_instrs_u32
+            emitted_src = cu_code if et == "cuda" else hip_code if et == "rocm" else cpp_code
+            fn_sym = f"bean_{prog.name}_{et}"
+            fp_c = getattr(args, "fp_contract", "auto")
+            hw_c = getattr(args, "hw_contract", "auto")
+            is_alg = bool(prog.states or prog.oracles or getattr(tp, "has_algorithmic", False))
+            if is_alg and raw_genes is not None:
+                bc = decode_algorithmic_bytecode(
+                    prog.inputs, prog.outputs, prog.states, prog.oracles, raw_genes
+                )
+                sres = verify_alg_strict(
+                    prog, bc, km, emitted_src,
+                    genome_bytes=bytes(raw_genes),
+                    packed_words=pack_vm_instrs_u32(bc),
+                    kernel_name=fn_sym,
+                    fp_contract=fp_c,
+                    hw_contract=hw_c,
+                )
+            else:
+                sres = verify_ml_strict(
+                    prog, km, emitted_src,
+                    kernel_name=fn_sym,
+                    fp_contract=fp_c,
+                    hw_contract=hw_c,
+                )
+            if not sres.ok:
+                print(
+                    f"[beanc] STRICT VERIFICATION ({sres.version}) FAILED for {prog.name} [{et}]:\n{sres.error}",
+                    file=sys.stderr,
+                )
+                return 1
+            manifest["targets"][et]["strict_verify"] = {
+                "version": sres.version,
+                "mode": sres.mode,
+                "theorem": sres.theorem_name,
+                "axioms": sres.axioms,
+                "fp_contract": sres.fp_contract,
+                "hw_contract": sres.hw_contract,
+            }
+            print(
+                f"[beanc] STRICT VERIFIED ({sres.version}): {prog.name} [{et}] "
+                f"thm={sres.theorem_name} axioms={sres.axioms}"
+            )
 
         if "lean" in targets:
             mod_name = f"BeanCert_{prog.name}_{et}"
@@ -194,6 +305,8 @@ def cmd_compile(args: argparse.Namespace) -> int:
                 for line in res.stdout.strip().splitlines():
                     print(f"        {line}")
 
+    if opt_info is not None:
+        manifest["optimization"] = opt_info
     manifest_path = out_dir / f"{prog.name}_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return 0
@@ -211,8 +324,17 @@ def main() -> int:
     sp_dc = sub.add_parser("decompile", help="Decompile .gbean or .bean into standalone readable PyTorch or .bean")
     sp_dc.add_argument("bean_file")
     sp_dc.add_argument("--to", choices=["pytorch", "bean"], default="pytorch")
+    sp_dc.add_argument("--opt", action="store_true", help="Apply semantics-preserving DCE/folding/canonicalisation")
+    sp_dc.add_argument("--canonical", action="store_true", help="With --opt, output alpha-canonicalised form")
     sp_dc.add_argument("-o", "--out", default="")
     sp_dc.set_defaults(func=cmd_decompile)
+
+    sp_opt = sub.add_parser("optimize", help="Optimize and canonicalise .bean/.gbean while preserving original genome")
+    sp_opt.add_argument("bean_file")
+    sp_opt.add_argument("--canonical", action="store_true", help="Output alpha-renamed canonical form")
+    sp_opt.add_argument("--json", action="store_true", help="Print optimization stats & canonical hash as JSON")
+    sp_opt.add_argument("-o", "--out", default="")
+    sp_opt.set_defaults(func=cmd_optimize)
 
     sp_sc = sub.add_parser("schema", help="Inspect active ScheduleSchema (auto-pruned)")
     sp_sc.add_argument("bean_file")
@@ -224,7 +346,11 @@ def main() -> int:
     sp_co.add_argument("--targets", default="lean,cuda,cpu")
     sp_co.add_argument("--sched", default="")
     sp_co.add_argument("--out-dir", default="out")
+    sp_co.add_argument("--opt", action="store_true", help="Apply semantics-preserving optimization before lowering")
     sp_co.add_argument("--check-lean", action="store_true")
+    sp_co.add_argument("--verify-strict", action="store_true", help="Opt-in end-to-end Lean 4 formal translation validation (strict_v1)")
+    sp_co.add_argument("--fp-contract", choices=["auto", "exact", "ieee", "mixed", "fast"], default="auto")
+    sp_co.add_argument("--hw-contract", choices=["auto", "cpu", "cuda", "rocm_cdna", "rocm_rdna"], default="auto")
     sp_co.set_defaults(func=cmd_compile)
 
     args = ap.parse_args()
