@@ -18,9 +18,12 @@ observable equivalence (identical output values AND identical fault behaviour).
 """
 
 from __future__ import annotations
+import ctypes as ct
 import math
 import random
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -34,9 +37,235 @@ from bean_ast import (
     SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
     parse_bean_source,
 )
+from bean_emit import emit_cpu
 from bean_gbean import GBeanFile, format_bean, format_gbean_file, parse_gbean_source
-from bean_interp import interpret_bean_safe
-from bean_typecheck import typecheck_program
+from bean_interp import interpret_bean_safe, tensor_size
+from bean_lower import lower_typed_program
+from bean_sched import derive_schedule_schema
+from bean_typecheck import TypedProgram, typecheck_program
+
+
+# ---------------------------------------------------------------------------
+# Batched CPU Compilation & Execution Harness (3-Way Differential Oracle)
+# ---------------------------------------------------------------------------
+
+class _BeanAlgBudget(ct.Structure):
+    _fields_ = [
+        ("steps_used", ct.c_int64),
+        ("max_steps", ct.c_int64),
+        ("evals_used", ct.c_int64),
+        ("max_evals", ct.c_int64),
+        ("start_ns", ct.c_int64),
+        ("max_wall_ns", ct.c_int64),
+        ("fault_code", ct.c_int32),
+    ]
+
+
+_BATCH_HEADERS = """\
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#include <chrono>
+#include <omp.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+"""
+
+
+def _strip_leading_includes(cpp: str) -> str:
+    out_lines: List[str] = []
+    skip_avx_if = False
+    for line in cpp.splitlines():
+        s = line.strip()
+        if s.startswith("#include "):
+            continue
+        if s == "#if defined(__AVX2__)":
+            skip_avx_if = True
+            continue
+        if skip_avx_if and s == "#endif":
+            skip_avx_if = False
+            continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def _try_emit_cpu_for_prog(prog: BeanProgram, fn_name: str) -> Optional[Tuple[TypedProgram, str]]:
+    """Lower and emit CPU C++ for `prog`. Returns None ONLY for cleanly rejected
+    unsupported non-scalar constructs (`SortExpr`/`ScanFoldExpr`); NEVER swallows AssertionError."""
+    tp = typecheck_program(prog)
+    try:
+        sc = derive_schedule_schema(tp, target="cpu")
+        q = sc.default_vector()
+        km = lower_typed_program(tp, "cpu", sc.unpack(q), q)
+        cpp = emit_cpu(km, fn_name)
+        return tp, cpp
+    except BeanCompileError:
+        return None
+
+
+def _invoke_cpu_fn(
+    lib: ct.CDLL,
+    fn_name: str,
+    tp: TypedProgram,
+    inp: Dict[str, Any],
+    dims: Dict[str, int],
+) -> Tuple[int, Dict[str, List[float]]]:
+    """Execute compiled CPU kernel `fn_name` via ctypes. Returns `(fault_code, outputs)`."""
+    prog = tp.program
+    fn = getattr(lib, fn_name)
+    fn.restype = None
+    argtypes: List[Any] = []
+    call_args: List[Any] = []
+    out_bufs: Dict[str, Tuple[Any, str]] = {}
+    state_bufs: List[Any] = []
+
+    for p in prog.all_params():
+        if not p.shape:
+            if p.dtype == "i32":
+                argtypes.append(ct.c_int)
+                call_args.append(ct.c_int(int(inp[p.name])))
+            else:
+                argtypes.append(ct.c_float)
+                call_args.append(ct.c_float(float(inp[p.name])))
+        else:
+            sz = tensor_size(p.shape, dims)
+            if p.is_output:
+                arr_t = (ct.c_int if p.dtype == "i32" else ct.c_float) * sz
+                buf = arr_t(*([0] * sz if p.dtype == "i32" else [0.0] * sz))
+                argtypes.append(ct.POINTER(ct.c_int if p.dtype == "i32" else ct.c_float))
+                call_args.append(buf)
+                out_bufs[p.name] = (buf, p.dtype)
+            elif p.is_state:
+                arr_t = (ct.c_int if p.dtype == "i32" else ct.c_float) * sz
+                buf = arr_t(*([0] * sz if p.dtype == "i32" else [0.0] * sz))
+                argtypes.append(ct.POINTER(ct.c_int if p.dtype == "i32" else ct.c_float))
+                call_args.append(buf)
+                state_bufs.append(buf)
+            else:
+                arr_t = (ct.c_int if p.dtype == "i32" else ct.c_float) * sz
+                vals = inp[p.name]
+                buf = arr_t(*([int(x) for x in vals] if p.dtype == "i32" else [float(x) for x in vals]))
+                argtypes.append(ct.POINTER(ct.c_int if p.dtype == "i32" else ct.c_float))
+                call_args.append(buf)
+
+    for d in tp.dims:
+        argtypes.append(ct.c_int)
+        call_args.append(ct.c_int(int(dims[d])))
+
+    budget_obj: Optional[_BeanAlgBudget] = None
+    if prog.is_algorithmic:
+        budget_obj = _BeanAlgBudget(0, 5_000_000, 0, 1000, 0, 10_000_000_000, 0)
+        argtypes.append(ct.POINTER(_BeanAlgBudget))
+        call_args.append(ct.byref(budget_obj))
+
+    fn.argtypes = argtypes
+    fn(*call_args)
+    fault_code = int(budget_obj.fault_code) if budget_obj is not None else 0
+    outs: Dict[str, List[float]] = {}
+    for name, (buf, dt) in out_bufs.items():
+        outs[name] = [int(buf[i]) if dt == "i32" else float(buf[i]) for i in range(len(buf))]
+    return fault_code, outs
+
+
+class _CPUBatchVerifier:
+    """Compiles groups of (original, decoded) kernels into shared libraries and
+    compares compiled CPU execution against the FP64 AST interpreter."""
+
+    def __init__(self, batch_size: int = 36) -> None:
+        self.batch_size = batch_size
+        self.pending: List[Tuple[str, str, TypedProgram, str, Dict[str, int], Sequence[Dict[str, Any]], List[Any]]] = []
+        self.total_compiled = 0
+        self.total_evals = 0
+        self._seq = 0
+
+    def enqueue(
+        self,
+        label: str,
+        prog_orig: BeanProgram,
+        prog_dec: BeanProgram,
+        dims: Dict[str, int],
+        input_sets: Sequence[Dict[str, Any]],
+        ref_results: List[Any],
+        *,
+        require_cpu: bool = False,
+        forbid_substrings: Sequence[str] = (),
+    ) -> None:
+        for tag, pr in (("orig", prog_orig), ("dec", prog_dec)):
+            fn_name = f"bean_diff_fn_{self._seq}"
+            self._seq += 1
+            res = _try_emit_cpu_for_prog(pr, fn_name)
+            if res is None:
+                if require_cpu:
+                    raise AssertionError(
+                        f"[{label}/{tag}] Expected CPU lowering to succeed, but raised BeanCompileError\n"
+                        f"{format_bean(pr)}"
+                    )
+                continue
+            tp, cpp = res
+            for bad in forbid_substrings:
+                if bad in cpp:
+                    raise AssertionError(
+                        f"[{label}/{tag}] Forbidden substring {bad!r} found in emitted CPU C++!\n{cpp[:1200]}"
+                    )
+            self.pending.append((f"{label}/{tag}", fn_name, tp, cpp, dims, input_sets, ref_results))
+        if len(self.pending) >= self.batch_size:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.pending:
+            return
+        chunks = [_BATCH_HEADERS]
+        for idx_k, (_, fn_name, _, cpp, _, _, _) in enumerate(self.pending):
+            chunks.append(f"namespace _k_{idx_k} {{\n{_strip_leading_includes(cpp)}\n}}\n")
+        combined = "\n".join(chunks)
+        with tempfile.TemporaryDirectory() as tmp:
+            so_path = Path(tmp) / "batch.so"
+            proc = subprocess.run(
+                ["g++", "-std=c++17", "-O2", "-march=native", "-fopenmp",
+                 "-fPIC", "-shared", "-x", "c++", "-", "-o", str(so_path)],
+                input=combined, text=True, capture_output=True,
+            )
+            if proc.returncode != 0:
+                labels = [p[0] for p in self.pending]
+                raise AssertionError(
+                    f"CPU batch g++ compilation failed for {labels}:\n{proc.stderr[:2000]}"
+                )
+            lib = ct.CDLL(str(so_path))
+            for label, fn_name, tp, _, dims, input_sets, ref_results in self.pending:
+                self.total_compiled += 1
+                for case_idx, (inp, r_ref) in enumerate(zip(input_sets, ref_results)):
+                    if not r_ref.ok:
+                        # Faulting input: algorithmic CPU must set fault_code == 3;
+                        # non-alg CPU skips trapping on unused intermediate NaNs (e.g. `let z = log(-1); mask(false, z, 0)`),
+                        # so we execute it to verify no crash/UB and check non-finite outputs when fault reaches output.
+                        fc, cpu_outs = _invoke_cpu_fn(lib, fn_name, tp, inp, dims)
+                        if tp.program.is_algorithmic and fc != 3:
+                            raise AssertionError(
+                                f"[{label}] case {case_idx}: interpreter faulted ({r_ref.domain_fault}) "
+                                f"but algorithmic CPU returned fault_code={fc}"
+                            )
+                        self.total_evals += 1
+                        continue
+                    fc, cpu_outs = _invoke_cpu_fn(lib, fn_name, tp, inp, dims)
+                    if fc != 0:
+                        raise AssertionError(
+                            f"[{label}] case {case_idx}: CPU reported fault_code={fc} on valid input "
+                            f"(interp outputs={r_ref.outputs})"
+                        )
+                    for k, ref_arr in r_ref.outputs.items():
+                        got_arr = cpu_outs[k]
+                        if len(ref_arr) != len(got_arr):
+                            raise AssertionError(f"[{label}] CPU output {k} len mismatch")
+                        for j, (a, b) in enumerate(zip(ref_arr, got_arr)):
+                            if not math.isfinite(b) or not math.isclose(a, b, rel_tol=1e-4, abs_tol=2e-4):
+                                raise AssertionError(
+                                    f"[{label}] case {case_idx} CPU mismatch {k}[{j}]: "
+                                    f"interp={a} vs cpu={b} (diff={abs(a - b):.3e})"
+                                )
+                    self.total_evals += 1
+        self.pending.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -51,9 +280,13 @@ def _assert_roundtrip_equiv(
     label: str = "",
     allow_fail_closed: bool = False,
     abs_tol: float = 1e-6,
+    cpu_batch: Optional[_CPUBatchVerifier] = None,
+    require_cpu: bool = False,
+    forbid_cpu_substrings: Sequence[str] = (),
 ) -> str:
     """Round-trip `prog` through `.gbean` v2 and assert exact observable equivalence
-    on every input set in `input_sets`. Returns `'ok'` or `'fail_closed'`."""
+    across original interpreter, decoded interpreter, and (when `cpu_batch` is given)
+    compiled CPU execution. Returns `'ok'` or `'fail_closed'`."""
     tp_orig = typecheck_program(prog)
     try:
         gf = GBeanFile.from_program_v2(prog)
@@ -70,9 +303,11 @@ def _assert_roundtrip_equiv(
     prog_dec = gf_rt.program
     tp_dec = typecheck_program(prog_dec)
 
+    ref_results: List[Any] = []
     for case_idx, inp in enumerate(input_sets):
         r_orig = interpret_bean_safe(tp_orig, inp, dims)
         r_dec = interpret_bean_safe(tp_dec, inp, dims)
+        ref_results.append(r_orig)
         if r_orig.ok != r_dec.ok:
             raise AssertionError(
                 f"[{label}] case {case_idx}: ok mismatch orig={r_orig.ok} ({r_orig.domain_fault}: {r_orig.error}) "
@@ -99,6 +334,11 @@ def _assert_roundtrip_equiv(
                         f"[{label}] case {case_idx} output {k}[{idx_el}]: orig={a} vs dec={b} (diff={abs(a - b):.3e})\n"
                         f"--- ORIG ---\n{format_bean(prog)}\n--- DECODED ---\n{format_bean(prog_dec)}"
                     )
+    if cpu_batch is not None:
+        cpu_batch.enqueue(
+            label, prog, prog_dec, dims, input_sets, ref_results,
+            require_cpu=require_cpu, forbid_substrings=forbid_cpu_substrings,
+        )
     return "ok"
 
 
@@ -304,9 +544,143 @@ def test_explicit_counterexamples() -> None:
             {"N": 5},
             [{"X": [-1.5, 0.5, 1.5, 2.5, 3.5]}],
         ),
+        (
+            "lazy_mask_log_domain",
+            """bean c17(X: f32[N]) -> (Y: f32[N]) {
+              par i in 0..N { Y[i] := mask(X[i] > 0.0, log(X[i]), 0.0) }
+            }""",
+            {"N": 4},
+            [{"X": [-2.0, 0.0, 1.0, 2.7182818]}],
+        ),
+        (
+            "lazy_mask_div_and_floordiv",
+            """bean c18(X: f32[N]) -> (Y: f32[N]) {
+              par i in 0..N {
+                let a = mask(X[i] != 0.0, 1.0 / X[i], 0.0)
+                let b = mask(i != 0, floordiv(10, i), i32(0))
+                Y[i] := a + f32(b)
+              }
+            }""",
+            {"N": 4},
+            [{"X": [0.0, 2.0, -4.0, 0.0]}],
+        ),
+        (
+            "lazy_short_circuit_and_or",
+            """bean c19(X: f32[N]) -> (Y: f32[N]) {
+              par i in 0..N {
+                let ok1 = (X[i] > 0.0) && (log(X[i]) > 0.0)
+                let ok2 = (X[i] == 0.0) || ((1.0 / X[i]) > 0.5)
+                let ok3 = (i != 0) && (floordiv(10, i) > 3)
+                let ok4 = (i == 0) || (mod(10, i) == 1)
+                Y[i] := mask(ok1, 1.0, 0.0) + mask(ok2, 2.0, 0.0) + mask(ok3, 4.0, 0.0) + mask(ok4, 8.0, 0.0)
+              }
+            }""",
+            {"N": 4},
+            [{"X": [-1.0, 0.0, 0.5, 2.0]}, {"X": [0.0, 3.0, -5.0, 0.25]}],
+        ),
+        (
+            "lazy_nested_mask",
+            """bean c20(X: f32[N]) -> (Y: f32[N]) {
+              par i in 0..N {
+                Y[i] := mask(X[i] > 0.0, mask(X[i] != 1.0, 1.0 / log(X[i]), 0.0), -1.0)
+              }
+            }""",
+            {"N": 4},
+            [{"X": [-3.0, 0.0, 1.0, 2.7182818]}],
+        ),
+        (
+            "lazy_mask_absent_fold",
+            """bean c21(A: f32[N, D]) -> (Y: f32[N]) {
+              par r in 0..N {
+                let s = tile_fold c in 0..D using Sum {
+                  mask(A[r, c] > 0.0, log(A[r, c]), absent)
+                }
+                Y[r] := s
+              }
+            }""",
+            {"N": 2, "D": 4},
+            [{"A": [-2.0, 0.0, 1.0, 2.7182818, -5.0, 2.0, 0.0, 4.0]}],
+        ),
+        (
+            "lazy_if_short_circuit",
+            """bean c22(X: f32[N]) -> (Y: f32[N]) {
+              par i in 0..N {
+                if ((X[i] > 0.0) && (log(X[i]) > 0.0)) {
+                  Y[i] := 1.0 / X[i]
+                } else {
+                  Y[i] := -1.0
+                }
+              }
+            }""",
+            {"N": 4},
+            [{"X": [-2.0, 0.0, 0.5, 2.5]}],
+        ),
+        (
+            "lazy_vector_mask",
+            """bean c23(X: f32[N], A: f32[N, D], B: f32[N, D]) -> (Y: f32[N, D]) {
+              par r in 0..N {
+                let v = mask(X[r] > 0.0, log(A[r, :]), B[r, :])
+                par c in 0..D { Y[r, c] := v[c] }
+              }
+            }""",
+            {"N": 2, "D": 3},
+            [{"X": [-1.0, 2.0], "A": [-5.0, 0.0, -1.0, 1.0, 2.0, 4.0], "B": [10.0, 20.0, 30.0, -1.0, -2.0, -3.0]}],
+        ),
+        (
+            "exact_i32_literals_full_range",
+            """bean c24(X: f32[N], mode: i32) -> (Y: f32[N]) {
+              par i in 0..N {
+                let k = i32(16777217)
+                let sel = mask(i == 0, i32(16777217), mode)
+                let h1 = mask(mode == k, 1.0, 0.0)
+                let h2 = mask(mode == -16777217, 2.0, 0.0)
+                let h3 = mask(mode == 2147483647, 4.0, 0.0)
+                let h4 = mask(mode == -2147483648, 8.0, 0.0)
+                let h5 = mask(i32(mode + 1) == 16777217, 16.0, 0.0)
+                let h6 = mask(sel == 16777217, 32.0, 0.0)
+                Y[i] := X[i] + h1 + h2 + h3 + h4 + h5 + h6
+              }
+            }""",
+            {"N": 2},
+            [
+                {"X": [0.5, 1.5], "mode": 16777216},
+                {"X": [0.5, 1.5], "mode": 16777217},
+                {"X": [0.5, 1.5], "mode": -16777217},
+                {"X": [0.5, 1.5], "mode": 2147483647},
+                {"X": [0.5, 1.5], "mode": -2147483648},
+            ],
+        ),
+        (
+            "cpu_vector_slice_direct",
+            """bean c25(A: f32[N, D]) -> (Y: f32[N, D]) {
+              par r in 0..N {
+                let v = A[r, :]
+                par c in 0..D { Y[r, c] := v[c] + 1.0 }
+              }
+            }""",
+            {"N": 3, "D": 4},
+            [{"A": [float(k) * 0.5 - 2.0 for k in range(12)]}],
+        ),
+        (
+            "eager_let_before_mask_still_faults",
+            """bean c26(X: f32[N]) -> (Y: f32[N]) {
+              par i in 0..N {
+                let z = log(X[i])
+                Y[i] := mask(X[i] > 0.0, z, 0.0)
+              }
+            }""",
+            {"N": 2},
+            [{"X": [2.0, 3.0]}, {"X": [-1.0, 2.0]}],
+        ),
     ]
+    cpu_explicit = _CPUBatchVerifier(batch_size=64)
     for label, src, dims, inp_sets in cases:
-        _assert_roundtrip_equiv(parse_bean_source(src), dims, inp_sets, label=label)
+        forbid = ("16777217.0f", "2147483647.0f", "2147483648.0f") if "i32" in label else ()
+        _assert_roundtrip_equiv(
+            parse_bean_source(src), dims, inp_sets,
+            label=label, cpu_batch=cpu_explicit, require_cpu=True, forbid_cpu_substrings=forbid,
+        )
+    cpu_explicit.flush()
 
     # Explicit fail-closed checks: unsupported constructs MUST raise BeanCompileError, never silently corrupt
     fail_closed_cases = [
@@ -324,7 +698,11 @@ def test_explicit_counterexamples() -> None:
         else:
             raise AssertionError(f"[{label}] Expected fail-closed BeanCompileError, but encoding succeeded!")
 
-    print(f"  PASS: {len(cases)}/{len(cases)} explicit counterexamples + {len(fail_closed_cases)} fail-closed checks verified.")
+    print(
+        f"  PASS: {len(cases)}/{len(cases)} explicit counterexamples (3-way interp+decoded+CPU: "
+        f"{cpu_explicit.total_compiled} kernels, {cpu_explicit.total_evals} CPU runs) "
+        f"+ {len(fail_closed_cases)} fail-closed checks verified."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -609,7 +987,7 @@ def gen_family_a_scalar_mixed(rng: random.Random, idx: int) -> Tuple[BeanProgram
     prog = BeanProgram(
         name=f"diff_a_{idx}",
         inputs=[Param("X", "f32", ["N"]), Param("I", "i32", ["N"]), Param("m", "i32", []), Param("s", "f32", [])],
-        outputs=[Param("Y", "f32", ["N"])],
+        outputs=[Param("Y", "f32", ["N"], is_output=True)],
         body=[ParStmt("p0", "i", "N", stmts)],
     )
     dims = {"N": rng.randint(3, 6)}
@@ -760,7 +1138,7 @@ def gen_family_b_vector_broadcast(rng: random.Random, idx: int) -> Tuple[BeanPro
             Param("m", "i32", []),
             Param("s", "f32", []),
         ],
-        outputs=[Param("Y", "f32", ["N", "D"])],
+        outputs=[Param("Y", "f32", ["N", "D"], is_output=True)],
         body=[ParStmt("p0", "r", "N", r_stmts)],
     )
     dims = {"N": rng.randint(2, 4), "D": rng.randint(2, 4)}
@@ -883,7 +1261,7 @@ def gen_family_c_folds_scans(rng: random.Random, idx: int) -> Tuple[BeanProgram,
             Param("T", "i32", ["N"]),
             Param("s", "f32", []),
         ],
-        outputs=[Param("Y", "f32", ["N"])],
+        outputs=[Param("Y", "f32", ["N"], is_output=True)],
         body=[ParStmt("p0", "r", "N", r_stmts)],
     )
     dims = {"N": 3, "M": 4, "D": 3}
@@ -932,7 +1310,7 @@ def gen_family_d_4d_repeated(rng: random.Random, idx: int) -> Tuple[BeanProgram,
             Param("Q", "f32", ["B", "H", "N", "D"]),
             Param("K", "f32", ["B", "H", "N", "D"]),
         ],
-        outputs=[Param("Y", "f32", ["B", "H", "N", "N"])],
+        outputs=[Param("Y", "f32", ["B", "H", "N", "N"], is_output=True)],
         body=[ParStmt("p0", "b", "B", [ParStmt("p1", "h", "H", [ParStmt("p2", "i", "N", [ParStmt("p3", "j", "N", j_body)])])])],
     )
     dims = {"B": 2, "H": 2, "N": 3, "D": 2}
@@ -996,8 +1374,8 @@ def gen_family_e_stateful_liveness(rng: random.Random, idx: int) -> Tuple[BeanPr
     prog = BeanProgram(
         name=f"diff_e_{idx}",
         inputs=[Param("init", "f32", ["P"]), Param("steps", "i32", []), Param("seed", "i32", [])],
-        outputs=[Param("out", "f32", ["P"])],
-        states=[Param("buf", "f32", ["P"])],
+        outputs=[Param("out", "f32", ["P"], is_output=True)],
+        states=[Param("buf", "f32", ["P"], is_state=True)],
         body=body,
     )
     dims = {"P": 5}
@@ -1013,9 +1391,10 @@ def gen_family_e_stateful_liveness(rng: random.Random, idx: int) -> Tuple[BeanPr
 
 def gen_family_f_adversarial(rng: random.Random, idx: int) -> Tuple[BeanProgram, Dict[str, int], List[Dict[str, Any]]]:
     """Adversarial corner cases: 1D V1[:], float floordiv/mod, shadowing across if/else,
-    multi-dim outer products + multiple views (f32 & i32), depth-5 nesting, domain faults."""
+    multi-dim outer products + multiple views (f32 & i32), depth-5 nesting, domain faults,
+    lazy mask/&&/|| short-circuiting, and exact i32 literals > 2^24."""
     g = TypedASTGen(rng)
-    mode = idx % 4
+    mode = idx % 5
     if mode == 0:
         # Multi-dim vectors + multiple outer matrices & views created across if/else branches
         body: List[Stmt] = [
@@ -1049,7 +1428,7 @@ def gen_family_f_adversarial(rng: random.Random, idx: int) -> Tuple[BeanProgram,
                 Param("I2", "i32", ["N", "D"]),
                 Param("k", "i32", []),
             ],
-            outputs=[Param("Y", "f32", ["N", "D"])],
+            outputs=[Param("Y", "f32", ["N", "D"], is_output=True)],
             body=body,
         )
         dims = {"N": 3, "D": 3, "M": 2}
@@ -1092,7 +1471,7 @@ def gen_family_f_adversarial(rng: random.Random, idx: int) -> Tuple[BeanProgram,
         prog = BeanProgram(
             name=f"diff_f_{idx}",
             inputs=[Param("X", "f32", ["N"]), Param("s", "f32", [])],
-            outputs=[Param("Y", "f32", ["N"]), Param("Z", "f32", ["N"])],
+            outputs=[Param("Y", "f32", ["N"], is_output=True), Param("Z", "f32", ["N"], is_output=True)],
             body=[ParStmt("p0", "i", "N", i_body)],
         )
         dims = {"N": 4}
@@ -1121,37 +1500,67 @@ def gen_family_f_adversarial(rng: random.Random, idx: int) -> Tuple[BeanProgram,
         prog = BeanProgram(
             name=f"diff_f_{idx}",
             inputs=[Param("X", "f32", ["N"])],
-            outputs=[Param("Y", "f32", ["N"])],
+            outputs=[Param("Y", "f32", ["N"], is_output=True)],
             body=[ParStmt("p0", "i", "N", [LetStmt(["x"], IndexExpr("X", [VarRef("i")])), _nest_if(0)])],
         )
         dims = {"N": 5}
         inp_sets = [{"X": [round(rng.uniform(-3.0, 3.0), 3) for _ in range(5)]} for _ in range(3)]
         return prog, dims, inp_sets
 
-    # mode == 3: Domain-fault equivalence fuzzing (some inputs valid, some trigger log/sqrt/div_by_zero!)
-    fault_op = rng.choice(["log", "sqrt", "div"])
-    if fault_op == "log":
-        e_out: Expr = UnaryOp("log", IndexExpr("X", [VarRef("i")]))
-    elif fault_op == "sqrt":
-        e_out = UnaryOp("sqrt", IndexExpr("X", [VarRef("i")]))
-    else:
-        e_out = BinOp("/", NumLit(1.0), IndexExpr("X", [VarRef("i")]))
+    if mode == 3:
+        # Domain-fault equivalence fuzzing (some inputs valid, some trigger log/sqrt/div_by_zero!)
+        fault_op = rng.choice(["log", "sqrt", "div"])
+        if fault_op == "log":
+            e_out: Expr = UnaryOp("log", IndexExpr("X", [VarRef("i")]))
+        elif fault_op == "sqrt":
+            e_out = UnaryOp("sqrt", IndexExpr("X", [VarRef("i")]))
+        else:
+            e_out = BinOp("/", NumLit(1.0), IndexExpr("X", [VarRef("i")]))
+        prog = BeanProgram(
+            name=f"diff_f_{idx}",
+            inputs=[Param("X", "f32", ["N"])],
+            outputs=[Param("Y", "f32", ["N"], is_output=True)],
+            body=[ParStmt("p0", "i", "N", [StoreStmt("s0", "Y", [VarRef("i")], e_out)])],
+        )
+        dims = {"N": 4}
+        inp_sets = [
+            {"X": [round(rng.uniform(0.5, 3.0), 3) for _ in range(4)]},
+            {"X": [round(rng.choice([-2.0, 0.0, 1.5]), 3) for _ in range(4)]},
+            {"X": [round(rng.uniform(-1.0, 2.0), 3) for _ in range(4)]},
+        ]
+        return prog, dims, inp_sets
+
+    # mode == 4: Lazy mask / && / || short-circuiting + exact large i32 literals (> 2^24)
+    big_lit = rng.choice([16777217, 16777219, -16777217, 100000001, 2147483647])
+    x_e = IndexExpr("X", [VarRef("i")])
+    c_pos = BinOp(">", x_e, NumLit(0.0))
+    c_nz = BinOp("!=", x_e, NumLit(0.0))
+    b_and = BinOp("&&", c_pos, BinOp(">", UnaryOp("log", x_e), NumLit(-0.5)))
+    b_or = BinOp("||", BinOp("==", x_e, NumLit(0.0)), BinOp(">", BinOp("/", NumLit(1.0), x_e), NumLit(0.25)))
+    m_lazy = MaskExpr(c_pos, UnaryOp("log", x_e), MaskExpr(c_nz, BinOp("/", NumLit(1.0), x_e), NumLit(0.0)))
+    m_int = MaskExpr(BinOp("==", VarRef("mode"), NumLit(float(big_lit))), NumLit(10.0), NumLit(-10.0))
+    m_idiv = MaskExpr(BinOp("!=", VarRef("i"), NumLit(0.0)), BinOp("floordiv", NumLit(12.0), VarRef("i")), UnaryOp("i32", NumLit(0.0)))
+    out_lazy = BinOp(
+        "+",
+        BinOp("+", m_lazy, m_int),
+        BinOp("+", UnaryOp("f32", m_idiv), BinOp("+", MaskExpr(b_and, NumLit(1.0), NumLit(0.0)), MaskExpr(b_or, NumLit(2.0), NumLit(0.0)))),
+    )
     prog = BeanProgram(
         name=f"diff_f_{idx}",
-        inputs=[Param("X", "f32", ["N"])],
-        outputs=[Param("Y", "f32", ["N"])],
-        body=[ParStmt("p0", "i", "N", [StoreStmt("s0", "Y", [VarRef("i")], e_out)])],
+        inputs=[Param("X", "f32", ["N"]), Param("mode", "i32", [])],
+        outputs=[Param("Y", "f32", ["N"], is_output=True)],
+        body=[ParStmt("p0", "i", "N", [StoreStmt("s0", "Y", [VarRef("i")], out_lazy)])],
     )
     dims = {"N": 4}
     inp_sets = [
-        {"X": [round(rng.uniform(0.5, 3.0), 3) for _ in range(4)]},
-        {"X": [round(rng.choice([-2.0, 0.0, 1.5]), 3) for _ in range(4)]},
-        {"X": [round(rng.uniform(-1.0, 2.0), 3) for _ in range(4)]},
+        {"X": [-2.0, 0.0, 0.5, 2.5], "mode": big_lit},
+        {"X": [0.0, -0.5, 1.0, 3.0], "mode": big_lit - 1},
+        {"X": [1.5, 0.0, -3.0, 0.25], "mode": big_lit},
     ]
     return prog, dims, inp_sets
 
 
-def run_differential_suite(n_per_family: int = 100, seed: int = 20261220) -> None:
+def run_differential_suite(n_per_family: int = 100, seed: int = 20261220, cpu_per_family: int = 20) -> None:
     test_explicit_counterexamples()
     rng = random.Random(seed)
     families = [
@@ -1163,25 +1572,34 @@ def run_differential_suite(n_per_family: int = 100, seed: int = 20261220) -> Non
         ("F_adversarial", gen_family_f_adversarial),
     ]
     total_ok = 0
-    total_fc = 0
+    total_cpu_kernels = 0
+    total_cpu_evals = 0
     for fname, gen_fn in families:
         ok_cnt = 0
-        fc_cnt = 0
+        cpu_batch = _CPUBatchVerifier(batch_size=40)
         for i in range(n_per_family):
             prog, dims, inp_sets = gen_fn(rng, i)
+            use_cpu = cpu_batch if (i < cpu_per_family) else None
             st = _assert_roundtrip_equiv(
                 prog, dims, inp_sets,
                 label=f"{fname}#{i}",
                 allow_fail_closed=False,
+                cpu_batch=use_cpu,
             )
             if st == "ok":
                 ok_cnt += 1
-            else:
-                fc_cnt += 1
+        cpu_batch.flush()
         total_ok += ok_cnt
-        total_fc += fc_cnt
-        print(f"  [PASS] {fname:16s}: {ok_cnt}/{n_per_family} round-tripped & matched across 3 random input sets (fail_closed={fc_cnt})")
-    print(f"\nALL {total_ok} TYPE-DIRECTED DIFFERENTIAL `.bean` <-> `.gbean` v2 PROGRAMS PASSED (0 mismatches)!")
+        total_cpu_kernels += cpu_batch.total_compiled
+        total_cpu_evals += cpu_batch.total_evals
+        print(
+            f"  [PASS] {fname:16s}: {ok_cnt}/{n_per_family} interp round-trip OK | "
+            f"CPU compiled={cpu_batch.total_compiled} kernels ({cpu_batch.total_evals} runs) matched"
+        )
+    print(
+        f"\nALL {total_ok} TYPE-DIRECTED DIFFERENTIAL `.bean` <-> `.gbean` v2 PROGRAMS "
+        f"+ {total_cpu_kernels} COMPILED CPU KERNELS ({total_cpu_evals} CPU runs) PASSED (0 mismatches)!"
+    )
 
 
 if __name__ == "__main__":

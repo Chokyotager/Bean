@@ -206,6 +206,8 @@ _ISA_SPECS_LIST: Tuple[ISAOpSpec, ...] = (
     ISAOpSpec("vec_binop_ext",    "vector_tensor",   91, 0.5),
     ISAOpSpec("vec_unop_ext",     "vector_tensor",   92, 0.5),
     ISAOpSpec("vec_clamp",        "vector_tensor",   93, 0.5),
+    # Lazy-expression scope delimiters for exact mask / && / || short-circuit semantics
+    ISAOpSpec("lazy_expr",        "control_flow",    94, 0.4),
 )
 
 UNIVERSAL_ISA_V2: Dict[str, ISAOpSpec] = {sp.name: sp for sp in _ISA_SPECS_LIST}
@@ -791,7 +793,7 @@ def decode_gbean_v2(
     if not f_base:
         f_base.append(NumLit(0.0))
 
-    i_base: List[Expr] = [UnaryOp("i32", NumLit(float(c))) for c in i_consts[:4]]
+    i_base: List[Expr] = [UnaryOp("i32", NumLit(int(c))) for c in i_consts[:4]]
     for p in inputs:
         if not p.shape and p.dtype == "i32":
             i_base.append(VarRef(p.name))
@@ -838,14 +840,87 @@ def decode_gbean_v2(
     stack: List[_V2Frame] = [_V2Frame(kind="root", stmts=[])]
     written_outputs: Set[str] = set()
     active_par_dims: List[str] = []
+    lazy_depth = 0
+    MAX_LAZY_DEPTH = 16
+    MAX_LAZY_EXPR_NODES = 512
+
+    def _expr_node_count(ex: Expr, limit: int) -> int:
+        cnt = 1
+        if cnt > limit:
+            return cnt
+        if isinstance(ex, UnaryOp):
+            return cnt + _expr_node_count(ex.arg, limit - cnt)
+        if isinstance(ex, BinOp):
+            cnt += _expr_node_count(ex.lhs, limit - cnt)
+            if cnt > limit:
+                return cnt
+            return cnt + _expr_node_count(ex.rhs, limit - cnt)
+        if isinstance(ex, MaskExpr):
+            for sub in (ex.cond, ex.true_val, ex.false_val):
+                cnt += _expr_node_count(sub, limit - cnt)
+                if cnt > limit:
+                    return cnt
+            return cnt
+        if isinstance(ex, ClampExpr):
+            for sub in (ex.expr, ex.lo, ex.hi):
+                cnt += _expr_node_count(sub, limit - cnt)
+                if cnt > limit:
+                    return cnt
+            return cnt
+        if isinstance(ex, IndexExpr):
+            for ix in ex.indices:
+                if ix is not None:
+                    cnt += _expr_node_count(ix, limit - cnt)
+                    if cnt > limit:
+                        return cnt
+            return cnt
+        if isinstance(ex, GatherExpr):
+            for ix in ex.indices:
+                cnt += _expr_node_count(ix, limit - cnt)
+                if cnt > limit:
+                    return cnt
+            return cnt
+        if isinstance(ex, SafeIdxExpr):
+            return cnt + _expr_node_count(ex.expr, limit - cnt)
+        if isinstance(ex, RandExpr):
+            for sub in (ex.seed, ex.stream, ex.step):
+                cnt += _expr_node_count(sub, limit - cnt)
+                if cnt > limit:
+                    return cnt
+            return cnt
+        if isinstance(ex, PopOpExpr) and ex.arg is not None:
+            return cnt + _expr_node_count(ex.arg, limit - cnt)
+        if isinstance(ex, (ContractExpr, OuterExpr)):
+            cnt += _expr_node_count(ex.lhs, limit - cnt)
+            if cnt > limit:
+                return cnt
+            return cnt + _expr_node_count(ex.rhs, limit - cnt)
+        if isinstance(ex, (SortExpr, OracleCallExpr)):
+            sub = ex.expr if isinstance(ex, SortExpr) else ex.arg
+            return cnt + _expr_node_count(sub, limit - cnt)
+        if isinstance(ex, TupleExpr):
+            for el in ex.elems:
+                cnt += _expr_node_count(el, limit - cnt)
+                if cnt > limit:
+                    return cnt
+            return cnt
+        return cnt
 
     def in_fold() -> bool:
         return any(fr.kind in ("tile_fold", "scan_fold") for fr in stack)
 
-    def emit_let(rhs: Expr, bank: str, dst: int, *, dim: Optional[str] = None, extra: Any = None) -> VarRef:
-        vn = fresh("v")
-        stack[-1].stmts.append(LetStmt([vn], rhs))
-        ref = VarRef(vn)
+    def emit_let(rhs: Expr, bank: str, dst: int, *, dim: Optional[str] = None, extra: Any = None) -> Expr:
+        use_lazy = (
+            lazy_depth > 0
+            and bank not in ("mat", "view")
+            and _expr_node_count(rhs, MAX_LAZY_EXPR_NODES) <= MAX_LAZY_EXPR_NODES
+        )
+        if use_lazy:
+            ref: Expr = rhs
+        else:
+            vn = fresh("v")
+            stack[-1].stmts.append(LetStmt([vn], rhs))
+            ref = VarRef(vn)
         if bank == "f":
             regs.f_slots[dst % max_f] = ref
         elif bank == "i":
@@ -1003,13 +1078,22 @@ def decode_gbean_v2(
             continue
         op = entry.op_name
 
-        # ---- Control Flow & Reduction Frames ----
+        # ---- Lazy Expression Scope & Control Flow / Reduction Frames ----
+        if op == "lazy_expr":
+            if (subop % 2) == 0:
+                lazy_depth = min(MAX_LAZY_DEPTH, lazy_depth + 1)
+            else:
+                lazy_depth = max(0, lazy_depth - 1)
+            continue
+
         if op == "end_block":
+            lazy_depth = 0
             if len(stack) > 1:
                 _close_top_frame()
             continue
 
         if op == "else_branch":
+            lazy_depth = 0
             if len(stack) > 1 and stack[-1].kind == "if" and not stack[-1].in_else:
                 fr = stack[-1]
                 fr.then_stmts = fr.stmts
@@ -1020,6 +1104,7 @@ def decode_gbean_v2(
             continue
 
         if op == "enter_par":
+            lazy_depth = 0
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and dims:
                 d = dims[a % len(dims)]
                 vn = fresh("p")
@@ -1031,6 +1116,7 @@ def decode_gbean_v2(
             continue
 
         if op == "enter_for":
+            lazy_depth = 0
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and for_bounds:
                 bd = for_bounds[a % len(for_bounds)]
                 vn = fresh("l")
@@ -1042,6 +1128,7 @@ def decode_gbean_v2(
             continue
 
         if op == "enter_if":
+            lazy_depth = 0
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING:
                 cond_e = regs.get_b(a)
                 saved = regs.snapshot()
@@ -1049,6 +1136,7 @@ def decode_gbean_v2(
             continue
 
         if op == "enter_tile_fold":
+            lazy_depth = 0
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and dims:
                 bd = dims[a % len(dims)]
                 m_name, m_comps, m_vdim, m_tk = _resolve_monoid_spec(subop, b, c, dims, for_scan=False)
@@ -1067,6 +1155,7 @@ def decode_gbean_v2(
             continue
 
         if op == "enter_scan_fold":
+            lazy_depth = 0
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and dims:
                 bd = dims[a % len(dims)]
                 m_name, m_comps, m_vdim, m_tk = _resolve_monoid_spec(subop & 0x07, b, c, dims, for_scan=True)
@@ -1231,7 +1320,7 @@ def decode_gbean_v2(
             emit_let(UnaryOp("bit_not", regs.get_i(a)), "i", dst); continue
         if op == "const_i":
             ival = int(i_consts[a % len(i_consts)]) if (subop == 0) else _decode_inline_int(subop, a, b, c)
-            emit_let(UnaryOp("i32", NumLit(float(ival))), "i", dst); continue
+            emit_let(UnaryOp("i32", NumLit(int(ival))), "i", dst); continue
 
         # ---- Comparisons, Finite Checks & Boolean Logic ----
         if op == "cmp_f":
@@ -1872,13 +1961,40 @@ def encode_bean_to_gbean_v2(
         i_consts.append(int(val))
         return len(i_consts) - 1
 
-    def _is_int_lit_i32(e: Expr) -> bool:
-        return (
+    def _exact_int_lit(e: Expr) -> Optional[int]:
+        if (
             isinstance(e, NumLit)
             and math.isfinite(e.value)
             and e.value == int(e.value)
             and -2147483648 <= int(e.value) <= 2147483647
-        )
+        ):
+            return int(e.value)
+        if (
+            isinstance(e, UnaryOp)
+            and e.op == "-"
+            and isinstance(e.arg, NumLit)
+            and math.isfinite(e.arg.value)
+            and e.arg.value == int(e.arg.value)
+        ):
+            nv = -int(e.arg.value)
+            if -2147483648 <= nv <= 2147483647:
+                return nv
+        return None
+
+    def _is_int_lit_i32(e: Expr) -> bool:
+        return _exact_int_lit(e) is not None
+
+    def _needs_lazy(e: Expr) -> bool:
+        return not isinstance(e, (VarRef, NumLit, AbsentExpr))
+
+    def _emit_const_i(iv: int) -> int:
+        dst = alloc_i()
+        if -32768 <= iv <= 32767:
+            emit_word("const_i", 1, dst, (iv >> 8) & 0xFF, iv & 0xFF, 0)
+        else:
+            ci = ensure_i_const(iv)
+            emit_word("const_i", 0, dst, ci, 0, 0)
+        return dst
 
     def _is_int_ast(e: Expr, cur_env: Dict[str, Tuple[str, int, Any]]) -> bool:
         """True iff `e` is strictly integer-typed (`i32` or `idx:D`) — NOT a float expression."""
@@ -1917,6 +2033,8 @@ def encode_bean_to_gbean_v2(
         """True iff `e` can be encoded directly in the `i` bank without float rounding."""
         if _is_int_ast(e, cur_env) or _is_int_lit_i32(e):
             return True
+        if isinstance(e, UnaryOp) and e.op == "-":
+            return _is_exact_int_operand(e.arg, cur_env)
         if isinstance(e, BinOp) and e.op in ("+", "-", "*"):
             return _is_exact_int_operand(e.lhs, cur_env) and _is_exact_int_operand(e.rhs, cur_env)
         return False
@@ -2046,14 +2164,7 @@ def encode_bean_to_gbean_v2(
 
         if isinstance(e, NumLit):
             if prefer_bank == "i" and _is_int_lit_i32(e):
-                iv = int(e.value)
-                dst = alloc_i()
-                if -32768 <= iv <= 32767:
-                    emit_word("const_i", 1, dst, (iv >> 8) & 0xFF, iv & 0xFF, 0)
-                else:
-                    ci = ensure_i_const(iv)
-                    emit_word("const_i", 0, dst, ci, 0, 0)
-                return ("i", dst, None)
+                return ("i", _emit_const_i(int(e.value)), None)
             ci = ensure_f_const(float(e.value))
             dst = alloc_f()
             emit_word("const_f", 0, dst, ci, 0, 0)
@@ -2086,6 +2197,16 @@ def encode_bean_to_gbean_v2(
                 dst = alloc_i()
                 emit_word("bit_not", 0, dst, sa, 0, 0)
                 return ("i", dst, None)
+            if e.op == "-" and prefer_bank == "i":
+                neg_iv = _exact_int_lit(e)
+                if neg_iv is not None:
+                    return ("i", _emit_const_i(neg_iv), None)
+                if _is_exact_int_operand(e.arg, cur_env):
+                    z_sl = _emit_const_i(0)
+                    a_sl = encode_as_i(e.arg, cur_env)
+                    dst = alloc_i()
+                    emit_word("sub_i", 0, dst, z_sl, a_sl, 0)
+                    return ("i", dst, None)
             if e.op == "f32":
                 bk, sa, ex = encode_expr(e.arg, cur_env, prefer_bank="i" if _is_int_ast(e.arg, cur_env) else None)
                 if bk == "vec":
@@ -2324,7 +2445,12 @@ def encode_bean_to_gbean_v2(
         if isinstance(e, BinOp):
             if e.op in ("&&", "||"):
                 sl = encode_as_b(e.lhs, cur_env)
+                lazy_rhs = _needs_lazy(e.rhs)
+                if lazy_rhs:
+                    emit_word("lazy_expr", 0)
                 sr = encode_as_b(e.rhs, cur_env)
+                if lazy_rhs:
+                    emit_word("lazy_expr", 1)
                 dst = alloc_b()
                 emit_word("logic_and" if e.op == "&&" else "logic_or", 0, dst, sl, sr, 0)
                 return ("b", dst, None)
@@ -2456,9 +2582,14 @@ def encode_bean_to_gbean_v2(
                     sc_not = alloc_b()
                     emit_word("logic_not", 0, sc_not, sc, 0, 0)
                     sc = sc_not
+                lazy_val = _needs_lazy(val_e)
+                if lazy_val:
+                    emit_word("lazy_expr", 0)
                 bt, st_s, ext = encode_expr(val_e, cur_env)
                 dst = alloc_opt()
                 if bt == "vec":
+                    if lazy_val:
+                        emit_word("lazy_expr", 1)
                     vdims = sorted(d for d in vec_next.keys())
                     emit_word("mask_absent", 1, dst, sc, st_s, vdims.index(ext))
                     return ("opt", dst, f"vec:{ext}")
@@ -2468,16 +2599,32 @@ def encode_bean_to_gbean_v2(
                     st_s = st_f
                 elif bt != "f":
                     raise BeanCompileError(f"v2 encoder: mask(..., absent) unsupported bank {bt!r}")
+                if lazy_val:
+                    emit_word("lazy_expr", 1)
                 emit_word("mask_absent", 0, dst, sc, st_s, 0)
                 return ("opt", dst, "f32")
-            bt, st_s, ext = encode_expr(e.true_val, cur_env)
-            bf, sf_s, exf = encode_expr(e.false_val, cur_env)
+            lazy_br = _needs_lazy(e.true_val) or _needs_lazy(e.false_val)
+            int_mask = (
+                _is_exact_int_operand(e.true_val, cur_env)
+                and _is_exact_int_operand(e.false_val, cur_env)
+                and (prefer_bank == "i" or _is_int_ast(e.true_val, cur_env) or _is_int_ast(e.false_val, cur_env))
+            )
+            pref_t = "i" if (int_mask and not _is_int_ast(e.true_val, cur_env)) else None
+            pref_f = "i" if (int_mask and not _is_int_ast(e.false_val, cur_env)) else None
+            if lazy_br:
+                emit_word("lazy_expr", 0)
+            bt, st_s, ext = encode_expr(e.true_val, cur_env, prefer_bank=pref_t)
+            bf, sf_s, exf = encode_expr(e.false_val, cur_env, prefer_bank=pref_f)
             if bt == "vec" and bf == "vec":
+                if lazy_br:
+                    emit_word("lazy_expr", 1)
                 vdims = sorted(d for d in vec_next.keys())
                 dst = alloc_vec(ext)
                 emit_word("mask_vec", vdims.index(ext), dst, sc, st_s, sf_s)
                 return ("vec", dst, ext)
             if bt in ("i", "idx") and bf in ("i", "idx"):
+                if lazy_br:
+                    emit_word("lazy_expr", 1)
                 dst = alloc_i()
                 emit_word("mask_i", 0, dst, sc, _to_i_slot(bt, st_s, ext), _to_i_slot(bf, sf_s, exf))
                 if bt == "idx" and bf == "idx":
@@ -2496,6 +2643,8 @@ def encode_bean_to_gbean_v2(
                 f_f = alloc_f(); emit_word("cast_f32", 0, f_f, _to_i_slot(bf, sf_s, exf), 0, 0); sf_s = f_f
             elif bf != "f":
                 raise BeanCompileError(f"v2 encoder: mask() unsupported false branch bank {bf!r}")
+            if lazy_br:
+                emit_word("lazy_expr", 1)
             dst = alloc_f()
             emit_word("mask_f", 0, dst, sc, st_s, sf_s)
             return ("f", dst, None)
@@ -2721,8 +2870,14 @@ def encode_bean_to_gbean_v2(
                             emit_word("logic_not", 0, sc_not, sc_b, 0, 0)
                             sc_b = sc_not
                         el0 = tup_e.elems[0]
-                        s0 = encode_as_f(el0.arg if isinstance(el0, UnaryOp) and el0.op == "lift_lse" else el0, fenv)
+                        el0_inner = el0.arg if isinstance(el0, UnaryOp) and el0.op == "lift_lse" else el0
+                        lazy_tup = _needs_lazy(el0_inner) or _needs_lazy(tup_e.elems[1])
+                        if lazy_tup:
+                            emit_word("lazy_expr", 0)
+                        s0 = encode_as_f(el0_inner, fenv)
                         s1, _ = encode_as_vec(tup_e.elems[1], fenv)
+                        if lazy_tup:
+                            emit_word("lazy_expr", 1)
                         emit_word("fold_yield", 3, 0, s0, s1, sc_b)
                     elif isinstance(res, TupleExpr):
                         bs: List[Tuple[str, int, Any]] = []

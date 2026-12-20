@@ -497,7 +497,10 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"{int(e.value)}ULL"
         if e.dtype == "bool":
             return "true" if e.value else "false"
-        return str(int(e.value))
+        iv = int(e.value)
+        if iv == -2147483648:
+            return "(-2147483647 - 1)"
+        return str(iv)
     if isinstance(e, KVar):
         return e.name
     if isinstance(e, KArrayRef):

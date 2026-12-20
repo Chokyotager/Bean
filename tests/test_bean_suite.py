@@ -1148,7 +1148,7 @@ def test_14_nested_meta_optimization_and_isolation() -> None:
     nested_camp = MetaOptimizationCampaign(
         pop_prog,
         TaskDistribution("bean_on_bean_sched", (nested_task,)),
-        ResourceBudget(max_steps=50_000, max_oracle_evals=100),
+        ResourceBudget(max_steps=50_000, max_oracle_evals=100, max_wall_ms=30_000.0),
     )
     rep_nested = nested_camp.evaluate_algorithm(pop_prog, mode="both", check_lean=True, repro_tol=1e-4)
     assert rep_nested.passed and rep_nested.lean_verified and rep_nested.meta_loss <= 3.0, f"Nested Bean-on-Bean failed: {rep_nested}"

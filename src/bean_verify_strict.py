@@ -27,6 +27,7 @@ compilation and evaluation paths remain 100% backwards compatible.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import struct
@@ -499,6 +500,28 @@ def _alg_expr_to_lean(
         if e.op == "f32":
             return f"(AlgExpr.castItoF {_alg_expr_to_lean(e.arg, int_vars, bool_vars, idx_vars, dim_syms, tensor_shapes, prefer_512, expect_int=True)})"
         if e.op == "i32":
+            if (
+                isinstance(e.arg, ast.NumLit)
+                and math.isfinite(e.arg.value)
+                and e.arg.value == int(e.arg.value)
+                and -2147483648 <= int(e.arg.value) <= 2147483647
+                and (
+                    (isinstance(e.arg.value, int) and not isinstance(e.arg.value, bool))
+                    or abs(int(e.arg.value)) > 16777216
+                )
+            ):
+                return f"(AlgExpr.litI {_lean_int(int(e.arg.value))})"
+            if (
+                isinstance(e.arg, ast.UnaryOp)
+                and e.arg.op == "-"
+                and isinstance(e.arg.arg, ast.NumLit)
+                and math.isfinite(e.arg.arg.value)
+                and e.arg.arg.value == int(e.arg.arg.value)
+                and -2147483648 <= -int(e.arg.arg.value) <= 2147483647
+            ):
+                return f"(AlgExpr.litI {_lean_int(-int(e.arg.arg.value))})"
+            if _alg_infer_expr_kind(e.arg, int_vars, bool_vars, idx_vars, dim_syms) in ("int", "idx"):
+                return _alg_expr_to_lean(e.arg, int_vars, bool_vars, idx_vars, dim_syms, tensor_shapes, prefer_512, expect_int=True)
             return f"(AlgExpr.castFtoI {_alg_expr_to_lean(e.arg, int_vars, bool_vars, idx_vars, dim_syms, tensor_shapes, prefer_512)})"
         return f"(AlgExpr.unopF {_unop_to_lean(e.op)} {_alg_expr_to_lean(e.arg, int_vars, bool_vars, idx_vars, dim_syms, tensor_shapes, prefer_512)})"
     if isinstance(e, ast.BinOp):

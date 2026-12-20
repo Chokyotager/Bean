@@ -110,12 +110,6 @@ python3 src/beanc.py bundle examples/gqa_flash_attn.bean --target cpu --dtypes f
 python3 src/beanc.py schema examples/fused_swiglu_linear.bean --target rocm
 ```
 
-## `.gbean` Compatibility Boundary
-
-- **Legacy v1 (unversioned `.gbean`)**: Permanently frozen and bit-exact compatible since `v0.1`.
-- **Universal v2 (`version 2`)**: Frozen at canonical register-bank widths (`f=128, i=64, b=32, idx=16, vec=16, mat=8, view=8, opt=8`), `MAX_V2_NESTING=5`, 256-entry float/integer constant pools, and rank 1–6 index packing (ranks 1–3 full bytes; ranks 4–6 4-bit nibbles). Future non-compatible extensions must either emit an explicit self-describing header directive (e.g., `banks f=256 b=64 opt=16`) or increment `version`.
-- **Pre-freeze experimental v2 archives**: Unannotated genomes produced by the transient experimental v14 commit (`9b69c1b`) that allocate float slots `>= 128` are outside default `version 2` replay; replay them explicitly by adding `banks f=256 b=64 opt=16` to the `.gbean` header or passing `default_v2_banks=(256, 64, 16)` to `parse_gbean_source` / `parse_gbean_file`.
-
 See [`VERIFICATION_REPORT.md`](VERIFICATION_REPORT.md) for the machine-checked Lean 4 `strict_v1` verification coverage (pinned to [`lean/lean-toolchain`](lean/lean-toolchain)), adversarial mutation tests, and trusted computing boundary.
 
 ## Licence

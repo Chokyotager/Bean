@@ -12,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 from bean_ast import (
-    BeanCompileError, ContractExpr, LetStmt, ParStmt, Stmt, StoreStmt,
+    BeanCompileError, ContractExpr, LetStmt, ParStmt, ScanFoldExpr, Stmt, StoreStmt,
     TileFoldExpr,
 )
 from bean_typecheck import TypedProgram
@@ -111,10 +111,14 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
     prog = tp.program
     if prog.is_algorithmic:
         return []
-    if len(prog.body) != 1 or not isinstance(prog.body[0], ParStmt):
+    if (
+        not prog.body
+        or not isinstance(prog.body[-1], ParStmt)
+        or not all(isinstance(s, LetStmt) and not isinstance(s.rhs, (TileFoldExpr, ScanFoldExpr)) for s in prog.body[:-1])
+    ):
         raise BeanCompileError("Top-level Bean body must be a single `par` region")
 
-    p0 = prog.body[0]
+    p0 = prog.body[-1]
     knobs: List[KnobSpec] = []
 
     # Pattern 3: Exact 2D nested par m { par n { ... } } OR N-D (>= 3) leaf par chain with contractions
