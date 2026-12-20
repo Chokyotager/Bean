@@ -2062,9 +2062,179 @@ def gen_family_f_adversarial(rng: random.Random, idx: int) -> Tuple[BeanProgram,
     return prog, dims, inp_sets
 
 
+def test_pytorch_lazy_mask_no_eager_div_zero() -> None:
+    """Verify `bean_emit_pytorch.py` never eagerly divides by zero or faults on masked-out lanes
+    (forward + anomaly-detected autograd backward, float `/`, integer `floordiv`/`mod`,
+    `log`/`sqrt`/`rsqrt`, short-circuit `&&`/`||`, scalar conds, 2D broadcast guards,
+    `LetExpr`, `IndexExpr` guards, and `tile_fold` `mask(..., absent)`)."""
+    try:
+        import torch
+    except ImportError:
+        print("  SKIP: PyTorch not installed; skipping PyTorch lazy-mask regression tests.")
+        return
+    from bean_emit_pytorch import emit_pytorch
+
+    def _compile_pt(src: str, name: str):
+        tp = typecheck_program(parse_bean_source(src))
+        code = emit_pytorch(tp, name)
+        ns: Dict[str, Any] = {}
+        exec(compile(code, name, "exec"), ns)
+        return tp, ns[name]
+
+    # 1. Masked float division by zero (forward + anomaly-detected backward, mixed & all-zero)
+    _, fn1 = _compile_pt(
+        "bean mdiv(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(X[i] != 0.0, 1.0 / X[i], 3.0) } }",
+        "mdiv",
+    )
+    x1 = torch.tensor([0.0, 2.0, -4.0, 0.5], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        y1 = fn1(x1)
+        y1.sum().backward()
+    assert torch.allclose(y1, torch.tensor([3.0, 0.5, -0.25, 2.0]))
+    assert torch.allclose(x1.grad, torch.tensor([0.0, -0.25, -0.0625, -4.0]))
+    assert torch.allclose(fn1(torch.tensor([0.0, 0.0])), torch.tensor([3.0, 3.0]))
+
+    # 2. Masked integer floordiv & mod by zero (mixed & all-zero, both f32-promoted and pure i32 mask)
+    _, fn2 = _compile_pt(
+        "bean midiv(M: i32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(M[i] != 0, floordiv(100, M[i]) + mod(100, M[i]), 7.0) } }",
+        "midiv",
+    )
+    assert fn2(torch.tensor([0, 4, -5, 7], dtype=torch.int32)).tolist() == [7.0, 25.0, -20.0, 16.0]
+    assert fn2(torch.tensor([0, 0], dtype=torch.int32)).tolist() == [7.0, 7.0]
+    _, fn2i = _compile_pt(
+        "bean midiv_i(M: i32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := f32(mask(M[i] != 0, floordiv(100, M[i]), i32(7))) } }",
+        "midiv_i",
+    )
+    assert fn2i(torch.tensor([0, 4, -5, 7], dtype=torch.int32)).tolist() == [7.0, 25.0, -20.0, 14.0]
+
+    # 3. Active-lane integer floordiv by zero MUST STILL raise ZeroDivisionError
+    _, fn3 = _compile_pt(
+        "bean bad_midiv(M: i32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := f32(mask(M[i] >= 0, floordiv(100, M[i]), i32(7))) } }",
+        "bad_midiv",
+    )
+    try:
+        fn3(torch.tensor([0, 4], dtype=torch.int32))
+        raise AssertionError("Active-lane floordiv by 0 must raise ZeroDivisionError")
+    except ZeroDivisionError:
+        pass
+
+    # 4. Scalar-cond mask with scalar 0 divisor (`mode == 0`)
+    _, fn4 = _compile_pt(
+        "bean sc_div(X: f32[N], mode: i32) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(mode != 0, X[i] / f32(mode) + f32(floordiv(i, mode)), 9.0) } }",
+        "sc_div",
+    )
+    assert fn4(torch.tensor([2.0, 4.0]), 0).tolist() == [9.0, 9.0]
+    assert fn4(torch.tensor([2.0, 4.0]), 2).tolist() == [1.0, 2.0]
+
+    # 5. Guarded LetExpr (branch-local bindings + anomaly-detected backward)
+    _, fn5 = _compile_pt(
+        """bean let_div(X: f32[N]) -> (Y: f32[N]) {
+             par i in 0..N {
+               Y[i] := mask(X[i] != 0.0, {
+                 let lv0 = 1.0 / X[i]
+                 let lv1 = lv0 + lv0
+                 let lv2 = lv1 + lv1
+                 lv2 + lv2
+               }, 3.0)
+             }
+           }""",
+        "let_div",
+    )
+    x5 = torch.tensor([0.0, 2.0, -4.0, 0.5], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        y5 = fn5(x5)
+        y5.sum().backward()
+    assert torch.allclose(y5, torch.tensor([3.0, 4.0, -2.0, 16.0]))
+    assert torch.allclose(x5.grad, torch.tensor([0.0, -2.0, -0.5, -32.0]))
+
+    # 6. Nested masks (`log` + `sqrt` + `rsqrt` + `1/X`) + anomaly-detected backward
+    _, fn6 = _compile_pt(
+        """bean nest_m(X: f32[N]) -> (Y: f32[N]) {
+             par i in 0..N {
+               Y[i] := mask(X[i] != 0.0, mask(X[i] > 0.0, log(X[i]) + sqrt(X[i]) + rsqrt(X[i]), 1.0 / X[i]), 3.0)
+             }
+           }""",
+        "nest_m",
+    )
+    x6 = torch.tensor([0.0, -2.0, 4.0], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        y6 = fn6(x6)
+        y6.sum().backward()
+    assert torch.allclose(y6, torch.tensor([3.0, -0.5, math.log(4.0) + 2.0 + 0.5]))
+    assert torch.isfinite(x6.grad).all() and x6.grad[0].item() == 0.0
+
+    # 7. Short-circuit `&&` and `||` with `floordiv` and `log`
+    _, fn7 = _compile_pt(
+        """bean sc_and_or(X: f32[N], M: i32[N]) -> (Y: f32[N]) {
+             par i in 0..N {
+               let a = (M[i] != 0) && (floordiv(100, M[i]) > 10)
+               let b = (X[i] <= 0.0) || (log(X[i]) > 0.0)
+               Y[i] := mask(a && b, 1.0, 0.0)
+             }
+           }""",
+        "sc_and_or",
+    )
+    assert fn7(torch.tensor([-1.0, 0.5, 2.0, 0.0]), torch.tensor([0, 4, 4, 20], dtype=torch.int32)).tolist() == [0.0, 0.0, 1.0, 0.0]
+
+    # 8. 2D cross-axis broadcast guards & shape preservation
+    _, fn8 = _compile_pt(
+        """bean bcast2d(X: f32[N, D], M: i32[N]) -> (Y: f32[N, D]) {
+             par r in 0..N { par c in 0..D { Y[r, c] := mask(M[r] != 0, X[r, c] / f32(M[r]) + f32(floordiv(100, M[r])), 5.0) } }
+           }""",
+        "bcast2d",
+    )
+    assert fn8(torch.tensor([[1.0, 2.0], [4.0, 8.0]]), torch.tensor([0, 4], dtype=torch.int32)).tolist() == [[5.0, 5.0], [26.0, 27.0]]
+    _, fn8b = _compile_pt(
+        """bean bcast2d_b(X: f32[N, D], M: i32[N]) -> (Y: f32[N, D]) {
+             par r in 0..N { par c in 0..D { Y[r, c] := mask(M[r] != 0, 3.0, 1.0 / X[r, c]) } }
+           }""",
+        "bcast2d_b",
+    )
+    y8b = fn8b(torch.tensor([[0.0, 0.0], [0.0, 0.0]]), torch.tensor([1, 2], dtype=torch.int32))
+    assert y8b.shape == (2, 2) and y8b.tolist() == [[3.0, 3.0], [3.0, 3.0]]
+
+    # 9. `(1.0 / X[i]) * 0.0` inside mask + `tile_fold` `mask(..., absent)` with guarded `1/X` + guarded `IndexExpr`
+    _, fn9 = _compile_pt(
+        "bean mul0(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(X[i] != 0.0, (1.0 / X[i]) * 0.0, 3.0) } }",
+        "mul0",
+    )
+    x9 = torch.tensor([0.0, 2.0], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        y9 = fn9(x9)
+        y9.sum().backward()
+    assert y9.tolist() == [3.0, 0.0] and x9.grad.tolist() == [0.0, 0.0]
+
+    _, fn10 = _compile_pt(
+        """bean fold_mdiv(X: f32[N, D]) -> (Y: f32[N]) {
+             par r in 0..N {
+               let s = tile_fold c in 0..D using Sum { mask(X[r, c] != 0.0, 1.0 / X[r, c], absent) }
+               Y[r] := s
+             }
+           }""",
+        "fold_mdiv",
+    )
+    x10 = torch.tensor([[0.0, 2.0, 4.0], [0.0, 0.0, 0.0]], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        y10 = fn10(x10)
+        y10.sum().backward()
+    assert torch.allclose(y10, torch.tensor([0.75, 0.0]))
+    assert torch.allclose(x10.grad, torch.tensor([[0.0, -0.25, -0.0625], [0.0, 0.0, 0.0]]))
+
+    _, fn11 = _compile_pt(
+        """bean idx_mdiv(A: f32[N], M: i32[N]) -> (Y: f32[N]) {
+             par i in 0..N { Y[i] := mask(M[i] != 0, A[clamp_idx(floordiv(10, M[i]), N)], 3.0) }
+           }""",
+        "idx_mdiv",
+    )
+    assert fn11(torch.tensor([10.0, 20.0, 30.0]), torch.tensor([0, 10, 5], dtype=torch.int32)).tolist() == [3.0, 20.0, 30.0]
+
+    print("  PASS: 11/11 PyTorch lazy-mask, short-circuit, active-fault & anomaly-detected autograd tests passed.")
+
+
 def run_differential_suite(n_per_family: int = 100, seed: int = 20261220, cpu_per_family: int = 20) -> None:
     test_explicit_counterexamples()
     test_adversarial_long_lazy_decoding()
+    test_pytorch_lazy_mask_no_eager_div_zero()
     rng = random.Random(seed)
     families = [
         ("A_scalar_mixed", gen_family_a_scalar_mixed),

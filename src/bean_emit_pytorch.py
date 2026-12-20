@@ -44,6 +44,37 @@ def _shape_tuple_str(shape: Sequence[str]) -> str:
     return "(" + ", ".join(_dim_expr(d) for d in shape) + ")"
 
 
+def _expr_may_fault(e: Expr) -> bool:
+    """Return True if `e` contains any division, modulo, domain-restricted unary op, or nested lazy guard."""
+    if isinstance(e, BinOp):
+        if e.op in ("/", "floordiv", "mod", "pow", "quant_i8"):
+            return True
+        return _expr_may_fault(e.lhs) or _expr_may_fault(e.rhs)
+    if isinstance(e, UnaryOp):
+        if e.op in ("log", "log1p", "sqrt", "rsqrt", "exp", "expm1"):
+            return True
+        return _expr_may_fault(e.arg)
+    if isinstance(e, MaskExpr):
+        return _expr_may_fault(e.cond) or _expr_may_fault(e.true_val) or _expr_may_fault(e.false_val)
+    if isinstance(e, ClampExpr):
+        return _expr_may_fault(e.expr) or _expr_may_fault(e.lo) or _expr_may_fault(e.hi)
+    if isinstance(e, LetExpr):
+        return any(_expr_may_fault(st.rhs) for st in e.stmts) or _expr_may_fault(e.result)
+    if isinstance(e, IndexExpr):
+        return any(ix is not None and _expr_may_fault(ix) for ix in e.indices)
+    if isinstance(e, GatherExpr):
+        return any(_expr_may_fault(ix) for ix in e.indices)
+    if isinstance(e, SafeIdxExpr):
+        return _expr_may_fault(e.expr)
+    if isinstance(e, TupleExpr):
+        return any(_expr_may_fault(el) for el in e.elems)
+    if isinstance(e, OuterExpr):
+        return _expr_may_fault(e.lhs) or _expr_may_fault(e.rhs)
+    if isinstance(e, SortExpr):
+        return _expr_may_fault(e.expr)
+    return False
+
+
 def _expr_has_contract(e: Expr) -> bool:
     if isinstance(e, ContractExpr):
         return True
@@ -102,6 +133,9 @@ class _ParallelPyTorchEmitter:
         self.has_chunkable_fold = _prog_has_contract_fold(self.prog.body)
         # Active chunk slice mapping: fold_var -> ("_c0", "_c1") when emitting inside a chunked fold
         self.chunk_slice: Dict[str, Tuple[str, str]] = {}
+        # Active lazy branch guard (boolean mask variable name and its axis tuple)
+        self._guard_var: Optional[str] = None
+        self._guard_axes: Tuple[str, ...] = ()
 
         # Pre-check which outputs need pre-allocation (static-slice, atomic, or multi-store)
         store_counts: Dict[str, int] = {p.name: 0 for p in self.prog.outputs}
@@ -191,6 +225,20 @@ class _ParallelPyTorchEmitter:
             if ax not in out:
                 out.append(ax)
         return tuple(out)
+
+    def _axis_shape_expr(self, axes: Tuple[str, ...]) -> Optional[str]:
+        if not axes:
+            return None
+        dims_s: List[str] = []
+        for ax in axes:
+            if ax in self.chunk_slice:
+                c0, c1 = self.chunk_slice[ax]
+                dims_s.append(f"({c1} - {c0})")
+            elif ax in self.var_dim:
+                dims_s.append(self.var_dim[ax])
+            else:
+                return None
+        return "(" + ", ".join(dims_s) + ("," if len(dims_s) == 1 else "") + ")"
 
     def _emit_index_expr(self, e: IndexExpr, active: Tuple[str, ...]) -> Tuple[str, Tuple[str, ...], str]:
         # Case 1: Indexing a local vector-valued variable (`vec:D` or `ivec:D`)
@@ -438,6 +486,17 @@ class _ParallelPyTorchEmitter:
                 "round": "torch.round", "trunc": "torch.trunc",
             }
             if e.op in fn_map:
+                _safe_unary_vals = {
+                    "log": 1.0, "sqrt": 1.0, "rsqrt": 1.0,
+                    "log1p": 0.0, "exp": 0.0, "expm1": 0.0,
+                }
+                if self._guard_var is not None and e.op in _safe_unary_vals:
+                    self.needs_tensor_helpers = True
+                    eff_ax = self._union_axes(self._guard_axes, aa, active)
+                    a_al = self._align(ac, aa, eff_ax)
+                    m_al = self._align(self._guard_var, self._guard_axes, eff_ax)
+                    sv = _safe_unary_vals[e.op]
+                    return (f"{fn_map[e.op]}(_bean_safe_arg({a_al}, {m_al}, {sv}))", eff_ax, "f32")
                 t = self._to_tensor(ac, aa, ak) if not aa else ac
                 return (f"{fn_map[e.op]}({t})", aa, "f32")
             raise BeanCompileError(f"PyTorch emitter unsupported unary op {e.op!r}")
@@ -475,6 +534,47 @@ class _ParallelPyTorchEmitter:
                 va_al = self._align(vc, va, outer_a + ("__slice__",))
                 sa_term = f"({sa_al}).unsqueeze(-1)" if outer_a else sa_al
                 return (f"({sa_term} * {va_al})", outer_a + ("__slice__",), "vec")
+            if e.op in ("&&", "||"):
+                if _expr_may_fault(e.rhs):
+                    self.needs_tensor_helpers = True
+                    outer_g, outer_ga = self._guard_var, self._guard_axes
+                    lc, la, lk = self._emit_expr(e.lhs, active)
+                    if not la and outer_g is None:
+                        rc, ra, rk = self._emit_expr(e.rhs, active)
+                        if not ra:
+                            op_py = "and" if e.op == "&&" else "or"
+                            return (f"(({lc}) {op_py} ({rc}))", (), "bool")
+                        sh_s = self._axis_shape_expr(ra) or "None"
+                        fn_s = "_bean_and" if e.op == "&&" else "_bean_or"
+                        m_var = self._fresh("_m")
+                        return (f"{fn_s}({lc}, lambda {m_var}: {rc}, _dev, None, {sh_s}, None)", ra, "bool")
+                    m_var = self._fresh("_m")
+                    rhs_ga = self._union_axes(outer_ga, la, active)
+                    self._guard_var, self._guard_axes = m_var, rhs_ga
+                    try:
+                        rc, ra, rk = self._emit_expr(e.rhs, active)
+                    finally:
+                        self._guard_var, self._guard_axes = outer_g, outer_ga
+                    out_ax = self._union_axes(la, ra, active)
+                    lc_c = self._align(lc, la, rhs_ga)
+                    om_c = self._align(outer_g, outer_ga, rhs_ga) if outer_g is not None else "None"
+                    rc_out = self._align(rc, ra, out_ax)
+                    sh_s = self._axis_shape_expr(out_ax) or "None"
+                    l_al_s = f"lambda _l: {self._align('_l', rhs_ga, out_ax)}" if (rhs_ga and rhs_ga != out_ax) else "None"
+                    fn_s = "_bean_and" if e.op == "&&" else "_bean_or"
+                    return (f"{fn_s}({lc_c}, lambda {m_var}: {rc_out}, _dev, {om_c}, {sh_s}, {l_al_s})", out_ax, "bool")
+                lc, la, lk = self._emit_expr(e.lhs, active)
+                rc, ra, rk = self._emit_expr(e.rhs, active)
+                out_ax = self._union_axes(la, ra, active)
+                la_al = self._align(lc, la, out_ax)
+                ra_al = self._align(rc, ra, out_ax)
+                if not out_ax:
+                    op_py = "and" if e.op == "&&" else "or"
+                    return (f"(({la_al}) {op_py} ({ra_al}))", (), "bool")
+                op_s = "&" if e.op == "&&" else "|"
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"({lt} {op_s} {rt})", out_ax, "bool")
             lc, la, lk = self._emit_expr(e.lhs, active)
             rc, ra, rk = self._emit_expr(e.rhs, active)
             out_ax = self._union_axes(la, ra, active)
@@ -486,10 +586,26 @@ class _ParallelPyTorchEmitter:
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
                 return (f"{fn}({lt}, {rt})", out_ax, "f32")
             if e.op == "pow":
+                if self._guard_var is not None:
+                    self.needs_tensor_helpers = True
+                    eff_ax = self._union_axes(self._guard_axes, out_ax, active)
+                    la_e = self._align(lc, la, eff_ax)
+                    ra_e = self._align(rc, ra, eff_ax)
+                    m_e = self._align(self._guard_var, self._guard_axes, eff_ax)
+                    return (f"torch.pow(_bean_safe_arg({la_e}, {m_e}, 1.0), _bean_safe_arg({ra_e}, {m_e}, 1.0))", eff_ax, "f32")
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
                 return (f"torch.pow({lt}, {rt})", out_ax, "f32")
             if e.op == "quant_i8":
+                if self._guard_var is not None:
+                    self.needs_tensor_helpers = True
+                    eff_ax = self._union_axes(self._guard_axes, out_ax, active)
+                    la_e = self._align(lc, la, eff_ax)
+                    ra_e = self._align(rc, ra, eff_ax)
+                    m_e = self._align(self._guard_var, self._guard_axes, eff_ax)
+                    rt_s = f"_bean_safe_arg({ra_e}, {m_e}, 1.0)"
+                    lt_s = self._to_tensor(la_e, eff_ax if la else (), lk)
+                    return (f"(torch.clamp(torch.round({lt_s} / {rt_s}), -127.0, 127.0) * {rt_s})", eff_ax, "f32")
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
                 return (f"(torch.clamp(torch.round({lt} / {rt}), -127.0, 127.0) * {rt})", out_ax, "f32")
@@ -509,6 +625,13 @@ class _ParallelPyTorchEmitter:
                     return (f"(int({la_al}) {bmap[e.op]} (int({ra_al}) & 31))", (), "i32")
                 return (f"(int({la_al}) {bmap[e.op]} int({ra_al}))", (), "i32")
             if e.op == "floordiv":
+                if self._guard_var is not None:
+                    self.needs_tensor_helpers = True
+                    eff_ax = self._union_axes(self._guard_axes, out_ax, active)
+                    la_e = self._align(lc, la, eff_ax)
+                    ra_e = self._align(rc, ra, eff_ax)
+                    m_e = self._align(self._guard_var, self._guard_axes, eff_ax)
+                    return (f"_bean_floordiv_t({la_e}, {ra_e}, {m_e})", eff_ax, "i32")
                 if out_ax:
                     self.needs_tensor_helpers = True
                     lt = self._to_tensor(la_al, out_ax if la else (), lk)
@@ -516,20 +639,26 @@ class _ParallelPyTorchEmitter:
                     return (f"_bean_floordiv_t(({lt}).to(torch.int64), ({rt}).to(torch.int64))", out_ax, "i32")
                 return (f"(int({la_al}) // int({ra_al}))", (), "i32")
             if e.op == "mod":
+                if self._guard_var is not None:
+                    self.needs_tensor_helpers = True
+                    eff_ax = self._union_axes(self._guard_axes, out_ax, active)
+                    la_e = self._align(lc, la, eff_ax)
+                    ra_e = self._align(rc, ra, eff_ax)
+                    m_e = self._align(self._guard_var, self._guard_axes, eff_ax)
+                    return (f"_bean_mod_t({la_e}, {ra_e}, {m_e})", eff_ax, "i32")
                 if out_ax:
                     self.needs_tensor_helpers = True
                     lt = self._to_tensor(la_al, out_ax if la else (), lk)
                     rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
                     return (f"_bean_mod_t(({lt}).to(torch.int64), ({rt}).to(torch.int64))", out_ax, "i32")
                 return (f"(int({la_al}) % int({ra_al}))", (), "i32")
-            if e.op in ("&&", "||"):
-                if not out_ax:
-                    op_py = "and" if e.op == "&&" else "or"
-                    return (f"(({la_al}) {op_py} ({ra_al}))", (), "bool")
-                op_s = "&" if e.op == "&&" else "|"
-                lt = self._to_tensor(la_al, out_ax if la else (), lk)
-                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
-                return (f"({lt} {op_s} {rt})", out_ax, "bool")
+            if e.op == "/" and self._guard_var is not None:
+                self.needs_tensor_helpers = True
+                eff_ax = self._union_axes(self._guard_axes, out_ax, active)
+                la_e = self._align(lc, la, eff_ax)
+                ra_e = self._align(rc, ra, eff_ax)
+                m_e = self._align(self._guard_var, self._guard_axes, eff_ax)
+                return (f"_bean_div_t({la_e}, {ra_e}, {m_e})", eff_ax, "f32")
             if e.op in ("==", "!=", "<", "<=", ">", ">="):
                 # Preserve exact integer comparison when comparing an integer expr with an exact int literal
                 if lk == "i32" and isinstance(e.rhs, NumLit) and e.rhs.value == int(e.rhs.value):
@@ -541,14 +670,80 @@ class _ParallelPyTorchEmitter:
         if isinstance(e, GatherExpr):
             return self._emit_expr(IndexExpr(e.tensor, list(e.indices)), active)
         if isinstance(e, MaskExpr):
+            outer_g, outer_ga = self._guard_var, self._guard_axes
             cc, ca, ck = self._emit_expr(e.cond, active)
-            tc, ta, tk = self._emit_expr(e.true_val, active)
-            fc, fa, fk = self._emit_expr(e.false_val, active)
+            may_fault = _expr_may_fault(e.true_val) or _expr_may_fault(e.false_val)
+            # Fast-path for pure (non-faulting) tensor masks (zero host-device sync overhead on hot attention/FLCE paths)
+            if not may_fault and ca:
+                tc, ta, tk = self._emit_expr(e.true_val, active)
+                fc, fa, fk = self._emit_expr(e.false_val, active)
+                out_ax = self._union_axes(self._union_axes(ca, ta, active), fa, active)
+                out_kind = (
+                    "vec" if (tk == "vec" or fk == "vec")
+                    else ("bool" if (tk == "bool" and fk == "bool")
+                          else ("i32" if (tk == "i32" and fk == "i32") else "f32"))
+                )
+                ca_al = self._to_tensor(self._align(cc, ca, out_ax), out_ax if ca else (), ck)
+                ta_al = self._to_tensor(self._align(tc, ta, out_ax), out_ax if ta else (), tk)
+                fa_al = self._to_tensor(self._align(fc, fa, out_ax), out_ax if fa else (), fk)
+                return (f"torch.where({ca_al}, {ta_al}, {fa_al})", out_ax, out_kind)
+            # Lazy scalar-cond path when unguarded: untaken branch is never evaluated!
+            if not ca and outer_g is None:
+                tc, ta, tk = self._emit_expr(e.true_val, active)
+                fc, fa, fk = self._emit_expr(e.false_val, active)
+                out_ax = self._union_axes(ta, fa, active)
+                out_kind = (
+                    "vec" if (tk == "vec" or fk == "vec")
+                    else ("bool" if (tk == "bool" and fk == "bool")
+                          else ("i32" if (tk == "i32" and fk == "i32") else "f32"))
+                )
+                if not out_ax:
+                    return (f"(({tc}) if ({cc}) else ({fc}))", (), out_kind)
+                self.needs_tensor_helpers = True
+                out_dt = "torch.int64" if out_kind == "i32" else ("torch.bool" if out_kind == "bool" else "torch.float32")
+                tc_out = self._align(tc, ta, out_ax)
+                fc_out = self._align(fc, fa, out_ax)
+                sh_s = self._axis_shape_expr(out_ax) or "None"
+                m_t, m_f = self._fresh("_m"), self._fresh("_m")
+                return (
+                    f"_bean_where({cc}, lambda {m_t}: {tc_out}, lambda {m_f}: {fc_out}, _dev, {out_dt}, None, {sh_s}, None)",
+                    out_ax,
+                    out_kind,
+                )
+            # General lazy tensor-masked path: untaken branches are skipped when all-True/all-False,
+            # and masked-out lanes never divide by zero, raise ZeroDivisionError, or poison autograd!
+            self.needs_tensor_helpers = True
+            cond_axes = self._union_axes(outer_ga, ca, active)
+            m_t = self._fresh("_m")
+            m_f = self._fresh("_m")
+            self._guard_var, self._guard_axes = m_t, cond_axes
+            try:
+                tc, ta, tk = self._emit_expr(e.true_val, active)
+            finally:
+                self._guard_var, self._guard_axes = outer_g, outer_ga
+            self._guard_var, self._guard_axes = m_f, cond_axes
+            try:
+                fc, fa, fk = self._emit_expr(e.false_val, active)
+            finally:
+                self._guard_var, self._guard_axes = outer_g, outer_ga
             out_ax = self._union_axes(self._union_axes(ca, ta, active), fa, active)
-            ca_al = self._to_tensor(self._align(cc, ca, out_ax), out_ax if ca else (), ck)
-            ta_al = self._to_tensor(self._align(tc, ta, out_ax), out_ax if ta else (), tk)
-            fa_al = self._to_tensor(self._align(fc, fa, out_ax), out_ax if fa else (), fk)
-            return (f"torch.where({ca_al}, {ta_al}, {fa_al})", out_ax, "f32")
+            out_kind = (
+                "vec" if (tk == "vec" or fk == "vec")
+                else ("bool" if (tk == "bool" and fk == "bool")
+                      else ("i32" if (tk == "i32" and fk == "i32") else "f32"))
+            )
+            out_dt = "torch.int64" if out_kind == "i32" else ("torch.bool" if out_kind == "bool" else "torch.float32")
+            cc_c = self._align(cc, ca, cond_axes)
+            om_c = self._align(outer_g, outer_ga, cond_axes) if outer_g is not None else "None"
+            tc_out = self._align(tc, ta, out_ax)
+            fc_out = self._align(fc, fa, out_ax)
+            sh_s = self._axis_shape_expr(out_ax) or "None"
+            c_al_s = f"lambda _c: {self._align('_c', cond_axes, out_ax)}" if (cond_axes and cond_axes != out_ax) else "None"
+            return (
+                f"_bean_where({cc_c}, lambda {m_t}: {tc_out}, lambda {m_f}: {fc_out}, _dev, {out_dt}, {om_c}, {sh_s}, {c_al_s})",
+                out_ax,
+                out_kind,
+            )
         if isinstance(e, LetExpr):
             saved_axes = dict(self.var_axes)
             saved_kind = dict(self.var_kind)
@@ -716,7 +911,8 @@ class _ParallelPyTorchEmitter:
             eff_c = _combine_opt_cond(whole_abs_c, c_part)
             if eff_c is not None:
                 cc, ca, ck = self._emit_expr(eff_c, fold_axes)
-                rc, ra, rk = self._emit_expr(inner_e, fold_axes)
+                val_e = MaskExpr(eff_c, inner_e, NumLit(0.0)) if _expr_may_fault(inner_e) else inner_e
+                rc, ra, rk = self._emit_expr(val_e, fold_axes)
                 u_ax = self._union_axes(ca, ra, fold_axes)
                 c_al = self._to_tensor(self._align(cc, ca, u_ax), u_ax if ca else (), ck)
                 r_al = self._to_tensor(self._align(rc, ra, u_ax), u_ax if ra else (), rk)
@@ -746,7 +942,8 @@ class _ParallelPyTorchEmitter:
             eff_c = _combine_opt_cond(whole_abs_c, c_part)
             if eff_c is not None:
                 cc, ca, ck = self._emit_expr(eff_c, fold_axes)
-                rc, ra, rk = self._emit_expr(inner_e, fold_axes)
+                val_e = MaskExpr(eff_c, inner_e, NumLit(0.0)) if _expr_may_fault(inner_e) else inner_e
+                rc, ra, rk = self._emit_expr(val_e, fold_axes)
                 u_ax = self._union_axes(ca, ra, fold_axes)
                 c_al = self._to_tensor(self._align(cc, ca, u_ax), u_ax if ca else (), ck)
                 r_al = self._to_tensor(self._align(rc, ra, u_ax), u_ax if ra else (), rk)
@@ -795,7 +992,8 @@ class _ParallelPyTorchEmitter:
         def emit_min_reduce(expr: Expr, tgt: str) -> None:
             c_part, inner_e = _unwrap_abs(expr, absent_lets)
             eff_c = _combine_opt_cond(whole_abs_c, c_part)
-            rc, ra, rk = self._emit_expr(inner_e, fold_axes)
+            val_e = MaskExpr(eff_c, inner_e, NumLit(0.0)) if (eff_c is not None and _expr_may_fault(inner_e)) else inner_e
+            rc, ra, rk = self._emit_expr(val_e, fold_axes)
             if eff_c is not None:
                 cc, ca, ck = self._emit_expr(eff_c, fold_axes)
                 u_ax = self._union_axes(ra, ca, fold_axes)
@@ -822,7 +1020,8 @@ class _ParallelPyTorchEmitter:
         def emit_welford_reduce(expr: Expr, tc: str, tm: str, tq: str) -> None:
             c_part, inner_e = _unwrap_abs(expr, absent_lets)
             eff_c = _combine_opt_cond(whole_abs_c, c_part)
-            rc, ra, rk = self._emit_expr(inner_e, fold_axes)
+            val_e = MaskExpr(eff_c, inner_e, NumLit(0.0)) if (eff_c is not None and _expr_may_fault(inner_e)) else inner_e
+            rc, ra, rk = self._emit_expr(val_e, fold_axes)
             if eff_c is not None:
                 cc, ca, ck = self._emit_expr(eff_c, fold_axes)
                 u_ax = self._union_axes(ra, ca, fold_axes)
@@ -918,7 +1117,8 @@ class _ParallelPyTorchEmitter:
             sc_c, sc_e = _unwrap_abs(res_unwrapped.elems[0], absent_lets)
             vc_c, vc_e = _unwrap_abs(res_unwrapped.elems[1], absent_lets)
             sm_act_c = _combine_opt_cond(whole_abs_c, _combine_opt_cond(sc_c, vc_c))
-            sc, sa, sk = self._emit_expr(sc_e, fold_axes)
+            sc_emit = MaskExpr(sm_act_c, sc_e, NumLit(0.0)) if (sm_act_c is not None and _expr_may_fault(sc_e)) else sc_e
+            sc, sa, sk = self._emit_expr(sc_emit, fold_axes)
             vc, va, _ = self._emit_expr(vc_e, fold_axes)
             tm, tl, to = targets[0], targets[1], targets[2]
             if sm_act_c is not None:
@@ -1457,15 +1657,133 @@ class _ParallelPyTorchEmitter:
                 "    t = _bean_to_tensor(v, dev, dtype)",
                 "    return t.expand(shape).clone() if shape else t",
                 "",
-                "def _bean_floordiv_t(a, b):",
-                "    if bool((b == 0).any().item()):",
-                "        raise ZeroDivisionError('integer floor division by zero')",
-                "    return torch.div(a, b, rounding_mode='floor')",
+                "def _bean_div_t(a, b, mask=None):",
+                "    if mask is None:",
+                "        return a / b",
+                "    if not isinstance(mask, torch.Tensor):",
+                "        return (a / b) if bool(mask) else (a * 0.0 if isinstance(a, torch.Tensor) else 0.0)",
+                "    m = mask.to(dtype=torch.bool)",
+                "    at = _bean_to_tensor(a, m.device, torch.float32)",
+                "    bt = _bean_to_tensor(b, m.device, torch.float32)",
+                "    b_safe = torch.where(m, bt, torch.ones((), device=m.device, dtype=torch.float32))",
+                "    return at / b_safe",
                 "",
-                "def _bean_mod_t(a, b):",
-                "    if bool((b == 0).any().item()):",
+                "def _bean_floordiv_t(a, b, mask=None):",
+                "    if mask is None:",
+                "        if isinstance(b, torch.Tensor):",
+                "            if bool((b == 0).any().item()):",
+                "                raise ZeroDivisionError('integer floor division by zero')",
+                "            return torch.div(a, b, rounding_mode='floor')",
+                "        if int(b) == 0:",
+                "            raise ZeroDivisionError('integer floor division by zero')",
+                "        return torch.div(a, int(b), rounding_mode='floor') if isinstance(a, torch.Tensor) else (int(a) // int(b))",
+                "    if not isinstance(mask, torch.Tensor):",
+                "        if not bool(mask):",
+                "            return torch.zeros_like(a, dtype=torch.int64) if isinstance(a, torch.Tensor) else 0",
+                "        return _bean_floordiv_t(a, b, None)",
+                "    m = mask.to(dtype=torch.bool)",
+                "    at = _bean_to_tensor(a, m.device, torch.int64)",
+                "    bt = _bean_to_tensor(b, m.device, torch.int64)",
+                "    if bool(((bt == 0) & m).any().item()):",
+                "        raise ZeroDivisionError('integer floor division by zero')",
+                "    b_safe = torch.where(m, bt, torch.ones((), device=m.device, dtype=torch.int64))",
+                "    return torch.div(at, b_safe, rounding_mode='floor')",
+                "",
+                "def _bean_mod_t(a, b, mask=None):",
+                "    if mask is None:",
+                "        if isinstance(b, torch.Tensor):",
+                "            if bool((b == 0).any().item()):",
+                "                raise ZeroDivisionError('integer modulo by zero')",
+                "            return torch.remainder(a, b)",
+                "        if int(b) == 0:",
+                "            raise ZeroDivisionError('integer modulo by zero')",
+                "        return torch.remainder(a, int(b)) if isinstance(a, torch.Tensor) else (int(a) % int(b))",
+                "    if not isinstance(mask, torch.Tensor):",
+                "        if not bool(mask):",
+                "            return torch.zeros_like(a, dtype=torch.int64) if isinstance(a, torch.Tensor) else 0",
+                "        return _bean_mod_t(a, b, None)",
+                "    m = mask.to(dtype=torch.bool)",
+                "    at = _bean_to_tensor(a, m.device, torch.int64)",
+                "    bt = _bean_to_tensor(b, m.device, torch.int64)",
+                "    if bool(((bt == 0) & m).any().item()):",
                 "        raise ZeroDivisionError('integer modulo by zero')",
-                "    return torch.remainder(a, b)",
+                "    b_safe = torch.where(m, bt, torch.ones((), device=m.device, dtype=torch.int64))",
+                "    return torch.remainder(at, b_safe)",
+                "",
+                "def _bean_safe_arg(x, mask, safe_val):",
+                "    if mask is None:",
+                "        return x",
+                "    if not isinstance(mask, torch.Tensor):",
+                "        return x if bool(mask) else safe_val",
+                "    m = mask.to(dtype=torch.bool)",
+                "    xt = _bean_to_tensor(x, m.device, torch.float32)",
+                "    return torch.where(m, xt, torch.tensor(safe_val, device=m.device, dtype=torch.float32))",
+                "",
+                "def _bean_where(cond, true_fn, false_fn, dev, dtype, outer_mask=None, shape=None, c_align_fn=None):",
+                "    if not isinstance(cond, torch.Tensor):",
+                "        val = true_fn(outer_mask) if bool(cond) else false_fn(outer_mask)",
+                "        t = _bean_to_tensor(val, dev, dtype)",
+                "        return t.expand(shape) if (shape is not None and t.shape != shape) else t",
+                "    c = cond.to(device=dev, dtype=torch.bool)",
+                "    if c.ndim == 0:",
+                "        val = true_fn(outer_mask) if bool(c.item()) else false_fn(outer_mask)",
+                "        t = _bean_to_tensor(val, dev, dtype)",
+                "        return t.expand(shape) if (shape is not None and t.shape != shape) else t",
+                "    if outer_mask is not None and isinstance(outer_mask, torch.Tensor):",
+                "        om = outer_mask.to(device=dev, dtype=torch.bool)",
+                "        mt, mf = om & c, om & (~c)",
+                "    else:",
+                "        mt, mf = c, ~c",
+                "    c_w = c_align_fn(c) if c_align_fn is not None else c",
+                "    has_t, has_f = bool(mt.any().item()), bool(mf.any().item())",
+                "    if has_t and not has_f:",
+                "        t = _bean_to_tensor(true_fn(mt), dev, dtype)",
+                "        if shape is not None:",
+                "            return t.expand(shape) if t.shape != shape else t",
+                "        return t.expand(torch.broadcast_shapes(c_w.shape, t.shape))",
+                "    if has_f and not has_t:",
+                "        t = _bean_to_tensor(false_fn(mf), dev, dtype)",
+                "        if shape is not None:",
+                "            return t.expand(shape) if t.shape != shape else t",
+                "        return t.expand(torch.broadcast_shapes(c_w.shape, t.shape))",
+                "    if not has_t and not has_f:",
+                "        return torch.zeros(shape if shape is not None else c_w.shape, device=dev, dtype=dtype)",
+                "    tv = _bean_to_tensor(true_fn(mt), dev, dtype)",
+                "    fv = _bean_to_tensor(false_fn(mf), dev, dtype)",
+                "    out = torch.where(c_w, tv, fv)",
+                "    return out.expand(shape) if (shape is not None and out.shape != shape) else out",
+                "",
+                "def _bean_and(lhs, rhs_fn, dev, outer_mask=None, shape=None, l_align_fn=None):",
+                "    if not isinstance(lhs, torch.Tensor):",
+                "        if not bool(lhs):",
+                "            return torch.zeros(shape, device=dev, dtype=torch.bool) if shape is not None else False",
+                "        val = rhs_fn(outer_mask)",
+                "        t = _bean_to_tensor(val, dev, torch.bool)",
+                "        return t.expand(shape) if (shape is not None and t.shape != shape) else t",
+                "    lt = lhs.to(device=dev, dtype=torch.bool)",
+                "    mt = (outer_mask.to(device=dev, dtype=torch.bool) & lt) if isinstance(outer_mask, torch.Tensor) else lt",
+                "    lt_w = l_align_fn(lt) if l_align_fn is not None else lt",
+                "    if not bool(mt.any().item()):",
+                "        return torch.zeros(shape if shape is not None else lt_w.shape, device=dev, dtype=torch.bool)",
+                "    rt = _bean_to_tensor(rhs_fn(mt), dev, torch.bool)",
+                "    out = lt_w & rt",
+                "    return out.expand(shape) if (shape is not None and out.shape != shape) else out",
+                "",
+                "def _bean_or(lhs, rhs_fn, dev, outer_mask=None, shape=None, l_align_fn=None):",
+                "    if not isinstance(lhs, torch.Tensor):",
+                "        if bool(lhs):",
+                "            return torch.ones(shape, device=dev, dtype=torch.bool) if shape is not None else True",
+                "        val = rhs_fn(outer_mask)",
+                "        t = _bean_to_tensor(val, dev, torch.bool)",
+                "        return t.expand(shape) if (shape is not None and t.shape != shape) else t",
+                "    lt = lhs.to(device=dev, dtype=torch.bool)",
+                "    mf = (outer_mask.to(device=dev, dtype=torch.bool) & (~lt)) if isinstance(outer_mask, torch.Tensor) else (~lt)",
+                "    lt_w = l_align_fn(lt) if l_align_fn is not None else lt",
+                "    if not bool(mf.any().item()):",
+                "        return torch.ones(shape if shape is not None else lt_w.shape, device=dev, dtype=torch.bool)",
+                "    rt = _bean_to_tensor(rhs_fn(mf), dev, torch.bool)",
+                "    out = lt_w | rt",
+                "    return out.expand(shape) if (shape is not None and out.shape != shape) else out",
                 "",
             ])
         header.extend([
