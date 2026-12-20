@@ -15,7 +15,7 @@ import math
 from typing import Any, Dict, List, Optional, Set, Tuple
 from bean_ast import (
     AbsentExpr, BeanCompileError, BinOp, ClampExpr, ContractExpr, Expr, ForStmt, GatherExpr, IfStmt,
-    IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr, ParStmt, PermuteExpr, PopOpExpr,
+    IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr, ParStmt, PermuteExpr, PopOpExpr,
     RandExpr, SafeIdxExpr, ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp,
     VarRef,
 )
@@ -23,7 +23,7 @@ from bean_typecheck import ContractInfo, MonoidInfo, TypedProgram
 from bean_interval import FoldSkipPlan, extract_fold_active_interval
 from bean_kir import (
     KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
-    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
+    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf, KLetExpr,
     KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
     KOracleCall, KPopOp, KRand, KSafeIdx, KSelect, KStmt, KStoreGmem,
     KStoreSmem, KTcMmaTile, KUnOp, KVar, KVecLoadPack, KVecStorePack,
@@ -48,6 +48,10 @@ def find_contracts_in_expr(e: Expr) -> List[ContractExpr]:
         out.extend(find_contracts_in_expr(e.cond))
         out.extend(find_contracts_in_expr(e.true_val))
         out.extend(find_contracts_in_expr(e.false_val))
+    elif isinstance(e, LetExpr):
+        for st in e.stmts:
+            out.extend(find_contracts_in_expr(st.rhs))
+        out.extend(find_contracts_in_expr(e.result))
     elif isinstance(e, TupleExpr):
         for el in e.elems:
             out.extend(find_contracts_in_expr(el))
@@ -154,6 +158,12 @@ def _is_int_expr(e: Expr, tp: TypedProgram, int_vars: Optional[Set[str]] = None)
         tl = _exact_i32_lit(e.true_val) is not None
         fl = _exact_i32_lit(e.false_val) is not None
         return (ti and (fi or fl)) or (fi and tl)
+    if isinstance(e, LetExpr):
+        li = set(int_vars)
+        for st in e.stmts:
+            if len(st.targets) == 1 and _is_int_expr(st.rhs, tp, li):
+                li.add(st.targets[0])
+        return _is_int_expr(e.result, tp, li)
     return False
 
 
@@ -225,7 +235,48 @@ def _lower_int_expr(
         tv = _lower_int_expr(e.true_val, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
         fv = _lower_int_expr(e.false_val, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
         return KSelect(c, tv, fv)
+    if isinstance(e, LetExpr):
+        return _lower_let_expr(e, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs, force_int=True)
     return _lower_expr(e, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+
+
+def _lower_let_expr(
+    e: LetExpr,
+    tp: TypedProgram,
+    var_subst: Dict[str, KExpr],
+    contract_subst: Dict[str, KExpr],
+    fast_math: bool,
+    vec_load_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]],
+    ivs: Set[str],
+    *,
+    force_int: bool = False,
+) -> KLetExpr:
+    """Lower branch-local `LetExpr` to a lazy `KLetExpr` preserving exact branch locality."""
+    li = set(ivs)
+    lb: Set[str] = set()
+    lsubst = dict(var_subst)
+    kstmts: List[KStmt] = []
+    for st in e.stmts:
+        nm = st.targets[0]
+        dt = _infer_ml_scalar_dtype(st.rhs, tp, li, lb)
+        if dt == "i32":
+            krhs = _lower_int_expr(st.rhs, tp, lsubst, contract_subst, fast_math, vec_load_subst, li)
+            li.add(nm)
+        else:
+            krhs = _lower_expr(st.rhs, tp, lsubst, contract_subst, fast_math, vec_load_subst, li)
+            if dt == "bool":
+                lb.add(nm)
+        kstmts.append(KDeclScalar(nm, dt, krhs))
+        lsubst[nm] = KVar(nm)
+    if force_int:
+        kres = _lower_int_expr(e.result, tp, lsubst, contract_subst, fast_math, vec_load_subst, li)
+        return KLetExpr(kstmts, kres, "i32")
+    res_dt = _infer_ml_scalar_dtype(e.result, tp, li, lb)
+    if res_dt == "i32":
+        kres = _lower_int_expr(e.result, tp, lsubst, contract_subst, fast_math, vec_load_subst, li)
+    else:
+        kres = _lower_expr(e.result, tp, lsubst, contract_subst, fast_math, vec_load_subst, li)
+    return KLetExpr(kstmts, kres, res_dt)
 
 
 def _lower_index_expr(
@@ -391,6 +442,8 @@ def _lower_expr(
         tv = _lower_expr(e.true_val, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
         fv = _lower_expr(e.false_val, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
         return KSelect(c, tv, fv)
+    if isinstance(e, LetExpr):
+        return _lower_let_expr(e, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs, force_int=False)
     raise BeanCompileError(f"Unsupported expression in lowering: {type(e).__name__}")
 
 
@@ -556,6 +609,14 @@ def _collect_output_ast_exprs(tp: TypedProgram) -> List[Tuple[str, Any]]:
             return BinOp(e.op, subst_ast(e.lhs, env), subst_ast(e.rhs, env))
         if isinstance(e, MaskExpr):
             return MaskExpr(subst_ast(e.cond, env), subst_ast(e.true_val, env), subst_ast(e.false_val, env))
+        if isinstance(e, LetExpr):
+            lenv = dict(env)
+            new_sts: List[LetStmt] = []
+            for st in e.stmts:
+                new_sts.append(LetStmt(list(st.targets), subst_ast(st.rhs, lenv)))
+                for t in st.targets:
+                    lenv.pop(t, None)
+            return LetExpr(new_sts, subst_ast(e.result, lenv))
         if isinstance(e, TupleExpr):
             return TupleExpr([subst_ast(x, env) for x in e.elems])
         return e
@@ -600,9 +661,15 @@ def _collect_atomic_outputs(st: Stmt) -> List[str]:
     return sorted(out)
 
 
-def _infer_ml_scalar_dtype(e: Expr, tp: TypedProgram, int_vars: Optional[Set[str]] = None) -> str:
+def _infer_ml_scalar_dtype(
+    e: Expr,
+    tp: TypedProgram,
+    int_vars: Optional[Set[str]] = None,
+    bool_vars: Optional[Set[str]] = None,
+) -> str:
     """Infer C/CUDA scalar dtype (`i32` | `bool` | `f32`) for a `LetStmt` RHS in ML kernels."""
     ivs = int_vars if int_vars is not None else _collect_prog_int_vars(tp)
+    bvs = bool_vars if bool_vars is not None else set()
     if isinstance(e, SafeIdxExpr):
         return "i32"
     if isinstance(e, RandExpr):
@@ -627,7 +694,19 @@ def _infer_ml_scalar_dtype(e: Expr, tp: TypedProgram, int_vars: Optional[Set[str
         if _is_int_expr(e, tp, ivs):
             return "i32"
         return "f32"
+    if isinstance(e, LetExpr):
+        li = set(ivs)
+        lb = set(bvs)
+        for st in e.stmts:
+            dt = _infer_ml_scalar_dtype(st.rhs, tp, li, lb)
+            if dt == "i32":
+                li.add(st.targets[0])
+            elif dt == "bool":
+                lb.add(st.targets[0])
+        return _infer_ml_scalar_dtype(e.result, tp, li, lb)
     if isinstance(e, VarRef):
+        if e.name in bvs:
+            return "bool"
         if e.name in ivs:
             return "i32"
         p = tp.input_map.get(e.name)
@@ -709,6 +788,30 @@ _RESERVED_LOWER_NAMES: Set[str] = {
 }
 
 
+def _collect_bound_var_names_expr(e: Expr, out: Set[str]) -> None:
+    if isinstance(e, LetExpr):
+        for st in e.stmts:
+            out.update(st.targets)
+            _collect_bound_var_names_expr(st.rhs, out)
+        _collect_bound_var_names_expr(e.result, out)
+    elif isinstance(e, UnaryOp):
+        _collect_bound_var_names_expr(e.arg, out)
+    elif isinstance(e, BinOp):
+        _collect_bound_var_names_expr(e.lhs, out)
+        _collect_bound_var_names_expr(e.rhs, out)
+    elif isinstance(e, MaskExpr):
+        _collect_bound_var_names_expr(e.cond, out)
+        _collect_bound_var_names_expr(e.true_val, out)
+        _collect_bound_var_names_expr(e.false_val, out)
+    elif isinstance(e, ClampExpr):
+        _collect_bound_var_names_expr(e.expr, out)
+        _collect_bound_var_names_expr(e.lo, out)
+        _collect_bound_var_names_expr(e.hi, out)
+    elif isinstance(e, TupleExpr):
+        for el in e.elems:
+            _collect_bound_var_names_expr(el, out)
+
+
 def _collect_bound_var_names(stmts: Sequence[Stmt], out: Set[str]) -> None:
     for st in stmts:
         if isinstance(st, LetStmt):
@@ -716,10 +819,18 @@ def _collect_bound_var_names(stmts: Sequence[Stmt], out: Set[str]) -> None:
             if isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
                 out.add(st.rhs.var)
                 _collect_bound_var_names(st.rhs.body_stmts, out)
+                _collect_bound_var_names_expr(st.rhs.result, out)
+            else:
+                _collect_bound_var_names_expr(st.rhs, out)
+        elif isinstance(st, StoreStmt):
+            for ix in st.indices:
+                _collect_bound_var_names_expr(ix, out)
+            _collect_bound_var_names_expr(st.rhs, out)
         elif isinstance(st, (ParStmt, ForStmt)):
             out.add(st.var)
             _collect_bound_var_names(st.body, out)
         elif isinstance(st, IfStmt):
+            _collect_bound_var_names_expr(st.cond, out)
             _collect_bound_var_names(st.then_body, out)
             _collect_bound_var_names(st.else_body, out)
 
@@ -735,6 +846,9 @@ def _rename_expr_vars(e: Expr, rmap: Dict[str, str]) -> Expr:
         return BinOp(e.op, _rename_expr_vars(e.lhs, rmap), _rename_expr_vars(e.rhs, rmap))
     if isinstance(e, MaskExpr):
         return MaskExpr(_rename_expr_vars(e.cond, rmap), _rename_expr_vars(e.true_val, rmap), _rename_expr_vars(e.false_val, rmap))
+    if isinstance(e, LetExpr):
+        new_sts = [LetStmt([rmap.get(t, t) for t in st.targets], _rename_expr_vars(st.rhs, rmap)) for st in e.stmts]
+        return LetExpr(new_sts, _rename_expr_vars(e.result, rmap))
     if isinstance(e, ClampExpr):
         return ClampExpr(_rename_expr_vars(e.expr, rmap), _rename_expr_vars(e.lo, rmap), _rename_expr_vars(e.hi, rmap))
     if isinstance(e, IndexExpr):
@@ -806,24 +920,100 @@ def _rename_stmts_vars(stmts: Sequence[Stmt], rmap: Dict[str, str]) -> List[Stmt
     return out
 
 
+def _expr_has_shadow(e: Expr, seen: Set[str]) -> bool:
+    if isinstance(e, LetExpr):
+        lseen = set(seen)
+        for st in e.stmts:
+            if _expr_has_shadow(st.rhs, lseen):
+                return True
+            for t in st.targets:
+                if t in lseen:
+                    return True
+                lseen.add(t)
+        return _expr_has_shadow(e.result, lseen)
+    if isinstance(e, UnaryOp):
+        return _expr_has_shadow(e.arg, seen)
+    if isinstance(e, BinOp):
+        return _expr_has_shadow(e.lhs, seen) or _expr_has_shadow(e.rhs, seen)
+    if isinstance(e, MaskExpr):
+        return _expr_has_shadow(e.cond, seen) or _expr_has_shadow(e.true_val, seen) or _expr_has_shadow(e.false_val, seen)
+    if isinstance(e, ClampExpr):
+        return _expr_has_shadow(e.expr, seen) or _expr_has_shadow(e.lo, seen) or _expr_has_shadow(e.hi, seen)
+    if isinstance(e, TupleExpr):
+        return any(_expr_has_shadow(el, seen) for el in e.elems)
+    return False
+
+
 def _has_any_shadow(stmts: Sequence[Stmt], outer_visible: Optional[Set[str]] = None) -> bool:
     seen: Set[str] = set(outer_visible or ())
     for st in stmts:
         if isinstance(st, LetStmt):
+            if _expr_has_shadow(st.rhs, seen):
+                return True
             for t in st.targets:
                 if t in seen:
                     return True
                 seen.add(t)
             if isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
-                if _has_any_shadow(st.rhs.body_stmts, seen | {st.rhs.var}):
+                if _has_any_shadow(st.rhs.body_stmts, seen | {st.rhs.var}) or _expr_has_shadow(st.rhs.result, seen | {st.rhs.var}):
                     return True
+        elif isinstance(st, StoreStmt):
+            if any(_expr_has_shadow(ix, seen) for ix in st.indices) or _expr_has_shadow(st.rhs, seen):
+                return True
         elif isinstance(st, (ParStmt, ForStmt)):
             if st.var in seen or _has_any_shadow(st.body, seen | {st.var}):
                 return True
         elif isinstance(st, IfStmt):
-            if _has_any_shadow(st.then_body, seen) or _has_any_shadow(st.else_body, seen):
+            if _expr_has_shadow(st.cond, seen) or _has_any_shadow(st.then_body, seen) or _has_any_shadow(st.else_body, seen):
                 return True
     return False
+
+
+def _uniquify_expr_shadows(e: Expr, cur_map: Dict[str, str], taken: Set[str], vis: Set[str]) -> Expr:
+    if isinstance(e, LetExpr):
+        lmap = dict(cur_map)
+        lvis = set(vis)
+        new_sts: List[LetStmt] = []
+        for st in e.stmts:
+            new_rhs = _uniquify_expr_shadows(st.rhs, lmap, taken, lvis)
+            new_tgts: List[str] = []
+            for t in st.targets:
+                if t in lvis:
+                    cand = f"{t}_s1"
+                    k = 2
+                    while cand in taken:
+                        cand = f"{t}_s{k}"
+                        k += 1
+                    taken.add(cand)
+                    lmap[t] = cand
+                    lvis.add(cand)
+                    new_tgts.append(cand)
+                else:
+                    lvis.add(t)
+                    new_tgts.append(t)
+            new_sts.append(LetStmt(new_tgts, new_rhs))
+        return LetExpr(new_sts, _uniquify_expr_shadows(e.result, lmap, taken, lvis))
+    if isinstance(e, VarRef):
+        return VarRef(cur_map.get(e.name, e.name))
+    if isinstance(e, UnaryOp):
+        return UnaryOp(e.op, _uniquify_expr_shadows(e.arg, cur_map, taken, vis))
+    if isinstance(e, BinOp):
+        return BinOp(e.op, _uniquify_expr_shadows(e.lhs, cur_map, taken, vis), _uniquify_expr_shadows(e.rhs, cur_map, taken, vis))
+    if isinstance(e, MaskExpr):
+        return MaskExpr(
+            _uniquify_expr_shadows(e.cond, cur_map, taken, vis),
+            _uniquify_expr_shadows(e.true_val, cur_map, taken, vis),
+            _uniquify_expr_shadows(e.false_val, cur_map, taken, vis),
+        )
+    if isinstance(e, ClampExpr):
+        return ClampExpr(
+            _uniquify_expr_shadows(e.expr, cur_map, taken, vis),
+            _uniquify_expr_shadows(e.lo, cur_map, taken, vis),
+            _uniquify_expr_shadows(e.hi, cur_map, taken, vis),
+        )
+    if isinstance(e, TupleExpr):
+        return TupleExpr([_uniquify_expr_shadows(el, cur_map, taken, vis) for el in e.elems])
+    return _rename_expr_vars(e, cur_map)
 
 
 def _uniquify_scope_shadows(
@@ -839,7 +1029,7 @@ def _uniquify_scope_shadows(
     out: List[Stmt] = []
     for st in stmts:
         if isinstance(st, LetStmt):
-            new_rhs = _rename_expr_vars(st.rhs, cur_map)
+            new_rhs = _uniquify_expr_shadows(st.rhs, cur_map, taken, vis)
             new_tgts: List[str] = []
             for t in st.targets:
                 if t in vis:
@@ -859,8 +1049,8 @@ def _uniquify_scope_shadows(
         elif isinstance(st, StoreStmt):
             out.append(StoreStmt(
                 st.node_id, st.target,
-                [_rename_expr_vars(ix, cur_map) for ix in st.indices],
-                _rename_expr_vars(st.rhs, cur_map),
+                [_uniquify_expr_shadows(ix, cur_map, taken, vis) for ix in st.indices],
+                _uniquify_expr_shadows(st.rhs, cur_map, taken, vis),
                 is_atomic=st.is_atomic,
             ))
         elif isinstance(st, ParStmt):
@@ -872,7 +1062,7 @@ def _uniquify_scope_shadows(
         elif isinstance(st, IfStmt):
             out.append(IfStmt(
                 st.node_id,
-                _rename_expr_vars(st.cond, cur_map),
+                _uniquify_expr_shadows(st.cond, cur_map, taken, vis),
                 _uniquify_scope_shadows(st.then_body, cur_map, taken, vis),
                 _uniquify_scope_shadows(st.else_body, cur_map, taken, vis),
             ))
@@ -980,6 +1170,15 @@ def _nonscalar_kind(e: Expr, tp: TypedProgram, ns: _NonScalarEnv) -> Optional[st
         if _nonscalar_kind(e.true_val, tp, ns) == "vec" or _nonscalar_kind(e.false_val, tp, ns) == "vec":
             return "vec"
         return None
+    if isinstance(e, LetExpr):
+        lns = ns.copy()
+        for st in e.stmts:
+            k = _nonscalar_kind(st.rhs, tp, lns)
+            if k == "vec":
+                lns.vecs[st.targets[0]] = st.rhs
+            elif k == "unsupported":
+                return "unsupported"
+        return _nonscalar_kind(e.result, tp, lns)
     return None
 
 
@@ -1059,12 +1258,38 @@ def _eval_vec_at(ve: Expr, ix: Expr, tp: TypedProgram, ns: _NonScalarEnv, depth:
             f_el = _eval_vec_at(ve.false_val, ix, tp, ns, depth + 1) if fv_is_v else _resolve_nonscalar_expr(ve.false_val, tp, ns, depth + 1)
             return MaskExpr(c_el, t_el, f_el)
         return _resolve_nonscalar_expr(ve, tp, ns, depth + 1)
+    if isinstance(ve, LetExpr):
+        lns = ns.copy()
+        scalar_sts: List[LetStmt] = []
+        for st in ve.stmts:
+            if _nonscalar_kind(st.rhs, tp, lns) == "vec":
+                lns.vecs[st.targets[0]] = st.rhs
+            else:
+                scalar_sts.append(LetStmt(list(st.targets), _resolve_nonscalar_expr(st.rhs, tp, lns, depth + 1)))
+        res_el = _eval_vec_at(ve.result, ix, tp, lns, depth + 1)
+        return LetExpr(scalar_sts, res_el) if scalar_sts else res_el
     return _resolve_nonscalar_expr(ve, tp, ns, depth + 1)
+
+
+def _expr_contains_let_expr(e: Expr) -> bool:
+    if isinstance(e, LetExpr):
+        return True
+    if isinstance(e, UnaryOp):
+        return _expr_contains_let_expr(e.arg)
+    if isinstance(e, BinOp):
+        return _expr_contains_let_expr(e.lhs) or _expr_contains_let_expr(e.rhs)
+    if isinstance(e, MaskExpr):
+        return _expr_contains_let_expr(e.cond) or _expr_contains_let_expr(e.true_val) or _expr_contains_let_expr(e.false_val)
+    if isinstance(e, ClampExpr):
+        return _expr_contains_let_expr(e.expr) or _expr_contains_let_expr(e.lo) or _expr_contains_let_expr(e.hi)
+    if isinstance(e, TupleExpr):
+        return any(_expr_contains_let_expr(el) for el in e.elems)
+    return False
 
 
 def _resolve_nonscalar_expr(e: Expr, tp: TypedProgram, ns: _NonScalarEnv, depth: int = 0) -> Expr:
     """Resolve all `vec`/`mat`/`view` indexing and raw oracle slice aliases inside scalar `e`."""
-    if ns.is_empty():
+    if ns.is_empty() and not _expr_contains_let_expr(e):
         return e
     if depth > 64:
         raise BeanCompileError("Non-scalar expression resolution depth exceeded limit (64)")
@@ -1113,6 +1338,15 @@ def _resolve_nonscalar_expr(e: Expr, tp: TypedProgram, ns: _NonScalarEnv, depth:
             _resolve_nonscalar_expr(e.true_val, tp, ns, depth + 1),
             _resolve_nonscalar_expr(e.false_val, tp, ns, depth + 1),
         )
+    if isinstance(e, LetExpr):
+        lns = ns.copy()
+        new_sts: List[LetStmt] = []
+        for st in e.stmts:
+            if _bind_nonscalar_let(st.targets[0], st.rhs, tp, lns):
+                continue
+            new_sts.append(LetStmt(list(st.targets), _resolve_nonscalar_expr(st.rhs, tp, lns, depth + 1)))
+        res_r = _resolve_nonscalar_expr(e.result, tp, lns, depth + 1)
+        return LetExpr(new_sts, res_r) if new_sts else res_r
     if isinstance(e, ClampExpr):
         return ClampExpr(
             _resolve_nonscalar_expr(e.expr, tp, ns, depth + 1),
@@ -1801,6 +2035,12 @@ def _free_vars_expr(e: Expr) -> Set[str]:
         out.update(_free_vars_expr(e.cond))
         out.update(_free_vars_expr(e.true_val))
         out.update(_free_vars_expr(e.false_val))
+    elif isinstance(e, LetExpr):
+        bound_l: Set[str] = set()
+        for st in e.stmts:
+            out.update(_free_vars_expr(st.rhs) - bound_l)
+            bound_l.update(st.targets)
+        out.update(_free_vars_expr(e.result) - bound_l)
     elif isinstance(e, ClampExpr):
         out.update(_free_vars_expr(e.expr))
         out.update(_free_vars_expr(e.lo))
@@ -1889,6 +2129,10 @@ def _collect_row_invariant_1d_loads(stmts: List[Stmt], result: Expr, row_var: st
             visit_e(e.lhs); visit_e(e.rhs)
         elif isinstance(e, MaskExpr):
             visit_e(e.cond); visit_e(e.true_val); visit_e(e.false_val)
+        elif isinstance(e, LetExpr):
+            for st in e.stmts:
+                visit_e(st.rhs)
+            visit_e(e.result)
         elif isinstance(e, TupleExpr):
             for el in e.elems:
                 visit_e(el)
@@ -3487,6 +3731,16 @@ def _infer_alg_scalar_dtype(e: Expr, tp: TypedProgram, int_vars: Set[str], bool_
         if _is_int_expr(e, tp, int_vars):
             return "i32"
         return "f32"
+    if isinstance(e, LetExpr):
+        li = set(int_vars)
+        lb = set(bool_vars)
+        for st in e.stmts:
+            dt = _infer_alg_scalar_dtype(st.rhs, tp, li, lb)
+            if dt == "i32":
+                li.add(st.targets[0])
+            elif dt == "bool":
+                lb.add(st.targets[0])
+        return _infer_alg_scalar_dtype(e.result, tp, li, lb)
     if isinstance(e, VarRef):
         if e.name in bool_vars:
             return "bool"
@@ -3521,6 +3775,14 @@ def _resolve_alg_slice_aliases(e: Expr, slice_env: Dict[str, IndexExpr]) -> Expr
             _resolve_alg_slice_aliases(e.true_val, slice_env),
             _resolve_alg_slice_aliases(e.false_val, slice_env),
         )
+    if isinstance(e, LetExpr):
+        lenv = dict(slice_env)
+        new_sts: List[LetStmt] = []
+        for st in e.stmts:
+            new_sts.append(LetStmt(list(st.targets), _resolve_alg_slice_aliases(st.rhs, lenv)))
+            for t in st.targets:
+                lenv.pop(t, None)
+        return LetExpr(new_sts, _resolve_alg_slice_aliases(e.result, lenv))
     if isinstance(e, ClampExpr):
         return ClampExpr(
             _resolve_alg_slice_aliases(e.expr, slice_env),

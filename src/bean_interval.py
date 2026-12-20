@@ -22,7 +22,7 @@ import math
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import (
-    AbsentExpr, BinOp, ContractExpr, Expr, GatherExpr, IndexExpr, LetStmt, MaskExpr,
+    AbsentExpr, BinOp, ContractExpr, Expr, GatherExpr, IndexExpr, LetExpr, LetStmt, MaskExpr,
     NumLit, OracleCallExpr, PopOpExpr, RandExpr, SafeIdxExpr, TileFoldExpr,
     TupleExpr, UnaryOp, VarRef,
 )
@@ -469,6 +469,13 @@ def _expr_contains_var(e: Expr, var: str) -> bool:
             or _expr_contains_var(e.true_val, var)
             or _expr_contains_var(e.false_val, var)
         )
+    if isinstance(e, LetExpr):
+        for st in e.stmts:
+            if _expr_contains_var(st.rhs, var):
+                return True
+            if var in st.targets:
+                return False
+        return _expr_contains_var(e.result, var)
     if isinstance(e, ContractExpr):
         return _expr_contains_var(e.lhs, var) or _expr_contains_var(e.rhs, var)
     if isinstance(e, TupleExpr):
@@ -811,6 +818,14 @@ def _subst_fold_lets(e: Expr, let_map: Dict[str, Expr]) -> Expr:
             _subst_fold_lets(e.true_val, let_map),
             _subst_fold_lets(e.false_val, let_map),
         )
+    if isinstance(e, LetExpr):
+        lm = dict(let_map)
+        new_stmts: List[LetStmt] = []
+        for st in e.stmts:
+            new_stmts.append(LetStmt(list(st.targets), _subst_fold_lets(st.rhs, lm)))
+            for tgt in st.targets:
+                lm.pop(tgt, None)
+        return LetExpr(new_stmts, _subst_fold_lets(e.result, lm))
     if isinstance(e, TupleExpr):
         return TupleExpr([_subst_fold_lets(el, let_map) for el in e.elems])
     return e

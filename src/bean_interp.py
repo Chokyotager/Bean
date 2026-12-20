@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from bean_ast import (
     AbsentExpr, BeanCompileError, BinOp, ClampExpr, ContractExpr, Expr, ForStmt, GatherExpr,
-    IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr, ParStmt,
+    IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr, ParStmt,
     PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr, SortExpr, Stmt,
     StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
@@ -270,6 +270,10 @@ def _infer_i32_compare_dim(tp: TypedProgram, tensor_name: str) -> Optional[str]:
             walk_expr(e.cond, loop_dims)
             walk_expr(e.true_val, loop_dims)
             walk_expr(e.false_val, loop_dims)
+        elif isinstance(e, LetExpr):
+            for bs in e.stmts:
+                walk_stmt(bs, loop_dims)
+            walk_expr(e.result, loop_dims)
         elif isinstance(e, TupleExpr):
             for el in e.elems:
                 walk_expr(el, loop_dims)
@@ -1028,6 +1032,12 @@ def _interpret_core(
         if isinstance(e, MaskExpr):
             c = bool(eval_expr(e.cond, env))
             return eval_expr(e.true_val if c else e.false_val, env)
+        if isinstance(e, LetExpr):
+            lenv = dict(env)
+            for st in e.stmts:
+                check_step_budget()
+                lenv[st.targets[0]] = eval_expr(st.rhs, lenv)
+            return eval_expr(e.result, lenv)
         if isinstance(e, ContractExpr):
             ci = tp.contracts[e.node_id]
             k_len = dims[ci.k_dim]

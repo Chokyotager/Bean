@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from bean_ast import (
     AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
-    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
+    GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
     ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
@@ -32,7 +32,7 @@ from bean_typecheck import TypedProgram, typecheck_program
 from bean_gbean import GBeanFile
 from bean_kir import (
     KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
-    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
+    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf, KLetExpr,
     KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
     KOracleCall, KPopOp, KRand, KSafeIdx, KSelect, KStmt, KStoreGmem,
     KStoreSmem, KTcMmaTile, KUnOp, KVar, KVecLoadPack, KVecStorePack,
@@ -427,6 +427,8 @@ def is_total_pure(e: Expr, preserve_faults: bool = True) -> bool:
         if cb is False:
             return is_total_pure(e.false_val, preserve_faults)
         return is_total_pure(e.true_val, preserve_faults) and is_total_pure(e.false_val, preserve_faults)
+    if isinstance(e, LetExpr):
+        return all(is_total_pure(st.rhs, preserve_faults) for st in e.stmts) and is_total_pure(e.result, preserve_faults)
     if isinstance(e, ContractExpr):
         return is_total_pure(e.lhs, preserve_faults) and is_total_pure(e.rhs, preserve_faults)
     if isinstance(e, TupleExpr):
@@ -478,6 +480,16 @@ def _collect_free_vars_expr(e: Expr, out: Set[str]) -> None:
         _collect_free_vars_expr(e.cond, out)
         _collect_free_vars_expr(e.true_val, out)
         _collect_free_vars_expr(e.false_val, out)
+    elif isinstance(e, LetExpr):
+        bound_l: Set[str] = set()
+        for st in e.stmts:
+            sub: Set[str] = set()
+            _collect_free_vars_expr(st.rhs, sub)
+            out.update(sub - bound_l)
+            bound_l.update(st.targets)
+        res_sub: Set[str] = set()
+        _collect_free_vars_expr(e.result, res_sub)
+        out.update(res_sub - bound_l)
     elif isinstance(e, ContractExpr):
         _collect_free_vars_expr(e.lhs, out)
         _collect_free_vars_expr(e.rhs, out)
@@ -601,6 +613,10 @@ def _rename_expr(e: Expr, env: Dict[str, str]) -> Expr:
         return BinOp(e.op, _rename_expr(e.lhs, env), _rename_expr(e.rhs, env))
     if isinstance(e, MaskExpr):
         return MaskExpr(_rename_expr(e.cond, env), _rename_expr(e.true_val, env), _rename_expr(e.false_val, env))
+    if isinstance(e, LetExpr):
+        inner = dict(env)
+        nb, inner2 = _rename_stmts_scoped(e.stmts, inner)
+        return LetExpr([s for s in nb if isinstance(s, LetStmt)], _rename_expr(e.result, inner2))
     if isinstance(e, ContractExpr):
         return ContractExpr(e.node_id, _rename_expr(e.lhs, env), _rename_expr(e.rhs, env))
     if isinstance(e, TupleExpr):
@@ -742,6 +758,9 @@ def _expr_sort_key(e: Expr) -> str:
         return f"5:{e.op}({_expr_sort_key(e.lhs)},{_expr_sort_key(e.rhs)})"
     if isinstance(e, MaskExpr):
         return f"6:mask({_expr_sort_key(e.cond)},{_expr_sort_key(e.true_val)},{_expr_sort_key(e.false_val)})"
+    if isinstance(e, LetExpr):
+        sts_k = ";".join(f"{st.targets[0]}={_expr_sort_key(st.rhs)}" for st in e.stmts)
+        return f"6L:let({sts_k};{_expr_sort_key(e.result)})"
     if isinstance(e, ContractExpr):
         return f"7:contract({_expr_sort_key(e.lhs)},{_expr_sort_key(e.rhs)})"
     if isinstance(e, TupleExpr):
@@ -1105,6 +1124,26 @@ def _fold_and_simplify_expr(
             stats.unreachable_branches_eliminated += 1
             return tv
         return MaskExpr(cond, tv, fv)
+
+    if isinstance(e, LetExpr):
+        # Fold strictly inside the branch-local scope without hoisting any binding out!
+        l_cf = dict(const_f)
+        l_cb = dict(const_b)
+        l_vv = set(vec_vars)
+        l_nf = set(non_f32_vars)
+        l_ce = dict(copy_env)
+        new_sts: List[LetStmt] = []
+        for st in e.stmts:
+            nm = st.targets[0]
+            nrhs = _fold_and_simplify_expr(st.rhs, l_cf, l_cb, l_vv, vec_tensors, cfg, stats, l_nf, l_ce)
+            new_sts.append(LetStmt([nm], nrhs))
+            l_cf.pop(nm, None); l_cb.pop(nm, None); l_ce.pop(nm, None)
+            if _is_non_f32_expr(nrhs, l_nf):
+                l_nf.add(nm)
+            else:
+                l_nf.discard(nm)
+        nres = _fold_and_simplify_expr(e.result, l_cf, l_cb, l_vv, vec_tensors, cfg, stats, l_nf, l_ce)
+        return LetExpr(new_sts, nres)
 
     return e
 
@@ -1497,6 +1536,13 @@ def _count_var_uses_expr(e: Expr, target: str) -> int:
             + _count_var_uses_expr(e.true_val, target)
             + _count_var_uses_expr(e.false_val, target)
         )
+    if isinstance(e, LetExpr):
+        cnt = 0
+        for st in e.stmts:
+            cnt += _count_var_uses_expr(st.rhs, target)
+            if target in st.targets:
+                return cnt
+        return cnt + _count_var_uses_expr(e.result, target)
     if isinstance(e, ContractExpr):
         return _count_var_uses_expr(e.lhs, target) + _count_var_uses_expr(e.rhs, target)
     if isinstance(e, TupleExpr):
@@ -1548,6 +1594,17 @@ def _subst_var_expr(e: Expr, target: str, repl: Expr) -> Expr:
         return BinOp(e.op, _subst_var_expr(e.lhs, target, repl), _subst_var_expr(e.rhs, target, repl))
     if isinstance(e, MaskExpr):
         return MaskExpr(_subst_var_expr(e.cond, target, repl), _subst_var_expr(e.true_val, target, repl), _subst_var_expr(e.false_val, target, repl))
+    if isinstance(e, LetExpr):
+        new_sts: List[LetStmt] = []
+        shadowed_t = False
+        for st in e.stmts:
+            if shadowed_t:
+                new_sts.append(st)
+            else:
+                new_sts.append(LetStmt(list(st.targets), _subst_var_expr(st.rhs, target, repl)))
+                if target in st.targets:
+                    shadowed_t = True
+        return LetExpr(new_sts, e.result if shadowed_t else _subst_var_expr(e.result, target, repl))
     if isinstance(e, ContractExpr):
         return ContractExpr(e.node_id, _subst_var_expr(e.lhs, target, repl), _subst_var_expr(e.rhs, target, repl))
     if isinstance(e, TupleExpr):
@@ -1708,6 +1765,10 @@ def alpha_canonicalize_program(prog: BeanProgram) -> BeanProgram:
             return BinOp(e.op, canon_expr(e.lhs, env), canon_expr(e.rhs, env))
         if isinstance(e, MaskExpr):
             return MaskExpr(canon_expr(e.cond, env), canon_expr(e.true_val, env), canon_expr(e.false_val, env))
+        if isinstance(e, LetExpr):
+            inner = dict(env)
+            nb, inner2 = canon_stmts(e.stmts, inner)
+            return LetExpr([s for s in nb if isinstance(s, LetStmt)], canon_expr(e.result, inner2))
         if isinstance(e, ContractExpr):
             cid = f"c{c_cnt[0]}"; c_cnt[0] += 1
             return ContractExpr(cid, canon_expr(e.lhs, env), canon_expr(e.rhs, env))
@@ -2474,6 +2535,11 @@ def _kir_expr_is_pure(e: KExpr, preserve_faults: bool = True) -> bool:
         return _kir_expr_is_pure(e.a, preserve_faults) and _kir_expr_is_pure(e.b, preserve_faults) and _kir_expr_is_pure(e.c, preserve_faults)
     if isinstance(e, KSelect):
         return _kir_expr_is_pure(e.cond, preserve_faults) and _kir_expr_is_pure(e.true_val, preserve_faults) and _kir_expr_is_pure(e.false_val, preserve_faults)
+    if isinstance(e, KLetExpr):
+        return (
+            all(isinstance(st, KDeclScalar) and st.init is not None and _kir_expr_is_pure(st.init, preserve_faults) for st in e.stmts)
+            and _kir_expr_is_pure(e.result, preserve_faults)
+        )
     if isinstance(e, (KLoadGmem, KLoadSmem, KRand, KSafeIdx, KPopOp)):
         return True
     if isinstance(e, KOracleCall):
@@ -2531,6 +2597,13 @@ def _kir_fold_expr(e: KExpr, cfg: OptConfig, stats: OptimizationStats) -> KExpr:
             stats.unreachable_kir_branches_eliminated += 1
             return _kir_fold_expr(e.true_val if c.value else e.false_val, cfg, stats)
         return KSelect(c, _kir_fold_expr(e.true_val, cfg, stats), _kir_fold_expr(e.false_val, cfg, stats))
+    if isinstance(e, KLetExpr):
+        new_ksts = [
+            KDeclScalar(st.name, st.dtype, _kir_fold_expr(st.init, cfg, stats))
+            if isinstance(st, KDeclScalar) and st.init is not None else st
+            for st in e.stmts
+        ]
+        return KLetExpr(new_ksts, _kir_fold_expr(e.result, cfg, stats), e.dtype)
     if isinstance(e, KLoadGmem):
         return KLoadGmem(e.tensor, _kir_fold_expr(e.offset_u64, cfg, stats), e.dtype, e.vec_width, e.lane_idx, e.aligned_guard, e.bound_limit)
     if isinstance(e, KLoadSmem):
@@ -2561,6 +2634,18 @@ def _kir_collect_vars_expr(e: KExpr, out: Set[str]) -> None:
         _kir_collect_vars_expr(e.cond, out)
         _kir_collect_vars_expr(e.true_val, out)
         _kir_collect_vars_expr(e.false_val, out)
+    elif isinstance(e, KLetExpr):
+        bound_k: Set[str] = set()
+        for st in e.stmts:
+            if isinstance(st, KDeclScalar):
+                if st.init is not None:
+                    sub_k: Set[str] = set()
+                    _kir_collect_vars_expr(st.init, sub_k)
+                    out.update(sub_k - bound_k)
+                bound_k.add(st.name)
+        res_k: Set[str] = set()
+        _kir_collect_vars_expr(e.result, res_k)
+        out.update(res_k - bound_k)
     elif isinstance(e, KLoadGmem):
         _kir_collect_vars_expr(e.offset_u64, out)
     elif isinstance(e, KLoadSmem):

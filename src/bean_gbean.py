@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 from bean_ast import (
     AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
-    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
+    GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
     ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
     parse_bean_source,
@@ -772,7 +772,16 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
             r = f"({r})"
         return f"{l} {e.op} {r}"
     if isinstance(e, MaskExpr):
-        return f"mask({_fmt_expr(e.cond)}, {_fmt_expr(e.true_val)}, {_fmt_expr(e.false_val)})"
+        return f"mask({_fmt_expr(e.cond, ind)}, {_fmt_expr(e.true_val, ind)}, {_fmt_expr(e.false_val, ind)})"
+    if isinstance(e, LetExpr):
+        pad = " " * ind
+        inner_pad = " " * (ind + 2)
+        out = ["{"]
+        for st in e.stmts:
+            out.append(_fmt_stmt_bean(st, ind + 2))
+        out.append(f"{inner_pad}{_fmt_expr(e.result, ind + 2)}")
+        out.append(f"{pad}}}")
+        return "\n".join(out)
     if isinstance(e, ContractExpr):
         return f"contract({_fmt_expr(e.lhs)}, {_fmt_expr(e.rhs)})"
     if isinstance(e, TupleExpr):

@@ -11,7 +11,7 @@ import hashlib
 from typing import Dict, List, Optional, Set, Tuple
 from bean_kir import (
     KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
-    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
+    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf, KLetExpr,
     KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
     KOracleCall, KPopOp, KRand, KSafeIdx, KSelect, KStmt, KStoreGmem,
     KStoreSmem, KTcMmaTile, KUnOp, KVar, KVecLoadPack, KVecStorePack,
@@ -76,6 +76,11 @@ def _walk_expr_precision(e: KExpr, out: List[Tuple[str, str]], seen: Set[Tuple[s
         _walk_expr_precision(e.cond, out, seen)
         _walk_expr_precision(e.true_val, out, seen)
         _walk_expr_precision(e.false_val, out, seen)
+    elif isinstance(e, KLetExpr):
+        for st in e.stmts:
+            if isinstance(st, KDeclScalar) and st.init is not None:
+                _walk_expr_precision(st.init, out, seen)
+        _walk_expr_precision(e.result, out, seen)
     elif isinstance(e, KArrayRef):
         for ix in e.indices:
             _walk_expr_precision(ix, out, seen)
@@ -138,6 +143,11 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
             scan_alg_expr(e.a); scan_alg_expr(e.b); scan_alg_expr(e.c)
         elif isinstance(e, KSelect):
             scan_alg_expr(e.cond); scan_alg_expr(e.true_val); scan_alg_expr(e.false_val)
+        elif isinstance(e, KLetExpr):
+            for st in e.stmts:
+                if isinstance(st, KDeclScalar) and st.init is not None:
+                    scan_alg_expr(st.init)
+            scan_alg_expr(e.result)
         elif isinstance(e, KLoadGmem):
             scan_alg_expr(e.offset_u64)
         elif isinstance(e, KArrayRef):

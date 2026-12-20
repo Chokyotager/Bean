@@ -91,6 +91,14 @@ class KSelect(KExpr):
 
 
 @dataclass(eq=True)
+class KLetExpr(KExpr):
+    """Branch-local sequential bindings evaluated strictly lazily when entered."""
+    stmts: List[KStmt]
+    result: KExpr
+    dtype: str = "f32"
+
+
+@dataclass(eq=True)
 class KLoadGmem(KExpr):
     tensor: str
     offset_u64: KExpr           # Always computed in u64!

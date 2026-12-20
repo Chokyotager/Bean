@@ -80,6 +80,14 @@ class MaskExpr(Expr):
 
 
 @dataclass(eq=True)
+class LetExpr(Expr):
+    """Semantics-preserving branch-local sequential let bindings returning `result`.
+    Evaluated strictly lazily only when the enclosing expression/branch is entered."""
+    stmts: List[LetStmt]
+    result: Expr
+
+
+@dataclass(eq=True)
 class ClampExpr(Expr):
     expr: Expr
     lo: Expr
@@ -498,7 +506,10 @@ class BeanParser:
         # nested expanded `.bean` expressions never hit Python's recursion limit.
         e = self.parse_unary()
         while True:
-            tok_txt = self.peek().text
+            tok = self.peek()
+            tok_txt = tok.text
+            if tok_txt == "-" and tok.newline_before:
+                break
             prec = self._BINOP_PREC.get(tok_txt, 0)
             if prec < min_prec:
                 break
@@ -578,6 +589,17 @@ class BeanParser:
         if t.kind in ("FLOAT", "INT"):
             self.eat()
             return NumLit(float(t.text))
+        if t.text == "{":
+            self.eat("{")
+            let_stmts: List[LetStmt] = []
+            while self.peek().text == "let":
+                st = self.parse_stmt()
+                if not isinstance(st, LetStmt):
+                    raise BeanCompileError("Only let-bindings are permitted inside a branch-local block expression")
+                let_stmts.append(st)
+            res = self.parse_expr()
+            self.eat("}")
+            return LetExpr(let_stmts, res)
         if t.text == "(":
             self.eat("(")
             first = self.parse_expr()

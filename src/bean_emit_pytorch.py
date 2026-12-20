@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import (
     AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
-    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr,
+    GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr,
     Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr, SortExpr,
     Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
@@ -53,6 +53,8 @@ def _expr_has_contract(e: Expr) -> bool:
         return _expr_has_contract(e.lhs) or _expr_has_contract(e.rhs)
     if isinstance(e, MaskExpr):
         return _expr_has_contract(e.cond) or _expr_has_contract(e.true_val) or _expr_has_contract(e.false_val)
+    if isinstance(e, LetExpr):
+        return any(_expr_has_contract(st.rhs) for st in e.stmts) or _expr_has_contract(e.result)
     if isinstance(e, TupleExpr):
         return any(_expr_has_contract(el) for el in e.elems)
     if isinstance(e, TileFoldExpr):
@@ -547,6 +549,25 @@ class _ParallelPyTorchEmitter:
             ta_al = self._to_tensor(self._align(tc, ta, out_ax), out_ax if ta else (), tk)
             fa_al = self._to_tensor(self._align(fc, fa, out_ax), out_ax if fa else (), fk)
             return (f"torch.where({ca_al}, {ta_al}, {fa_al})", out_ax, "f32")
+        if isinstance(e, LetExpr):
+            saved_axes = dict(self.var_axes)
+            saved_kind = dict(self.var_kind)
+            parts: List[str] = []
+            try:
+                for st in e.stmts:
+                    nm = st.targets[0]
+                    sc, sa, sk = self._emit_expr(st.rhs, active)
+                    parts.append(f"({nm} := {sc})")
+                    self.var_axes[nm] = sa
+                    self.var_kind[nm] = sk
+                rc, ra, rk = self._emit_expr(e.result, active)
+            finally:
+                self.var_axes = saved_axes
+                self.var_kind = saved_kind
+            if not parts:
+                return (rc, ra, rk)
+            seq = ", ".join(parts + [rc])
+            return (f"(lambda: ({seq})[-1])()", ra, rk)
         raise BeanCompileError(f"PyTorch emitter unsupported expression {type(e).__name__}")
 
     def _unpack_product_for_contraction(
@@ -1549,6 +1570,13 @@ def _emit_alg_expr(e: Expr, tp: TypedProgram) -> str:
         tv = _emit_alg_expr(e.true_val, tp)
         fv = _emit_alg_expr(e.false_val, tp)
         return f"(({tv}) if ({c}) else ({fv}))"
+    if isinstance(e, LetExpr):
+        parts = [f"({st.targets[0]} := {_emit_alg_expr(st.rhs, tp)})" for st in e.stmts]
+        rc = _emit_alg_expr(e.result, tp)
+        if not parts:
+            return rc
+        seq = ", ".join(parts + [rc])
+        return f"(lambda: ({seq})[-1])()"
     raise BeanCompileError(f"PyTorch alg emitter unsupported expr {type(e).__name__}")
 
 

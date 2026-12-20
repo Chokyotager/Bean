@@ -33,11 +33,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import random
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import (
     AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
-    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OracleDecl,
+    GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OracleDecl,
     OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr,
     SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
@@ -580,6 +580,10 @@ def _v2_expr_within_limits(ex: Expr, max_nodes: int, max_height: int) -> bool:
         elif isinstance(cur, TupleExpr):
             for el in cur.elems:
                 stack_e.append((el, nh))
+        elif isinstance(cur, LetExpr):
+            for st in cur.stmts:
+                stack_e.append((st.rhs, nh))
+            stack_e.append((cur.result, nh))
     return True
 
 
@@ -747,13 +751,18 @@ def _inline_frame_lets(expr: Expr, frame_stmts: List[Stmt]) -> Expr:
         if isinstance(e, MaskExpr):
             return MaskExpr(_sub(e.cond, depth + 1), _sub(e.true_val, depth + 1), _sub(e.false_val, depth + 1))
         if isinstance(e, ClampExpr):
-            return ClampExpr(_sub(e.val, depth + 1), _sub(e.lo, depth + 1), _sub(e.hi, depth + 1))
+            return ClampExpr(_sub(e.expr, depth + 1), _sub(e.lo, depth + 1), _sub(e.hi, depth + 1))
         if isinstance(e, IndexExpr):
-            return IndexExpr(e.tensor, [None if ix is None else _sub(ix, depth + 1) for ix in e.indices])
+            return IndexExpr(e.tensor, [None if ix is None else _sub(ix, depth + 1) for ix in e.indices], e.transposed)
         if isinstance(e, GatherExpr):
             return GatherExpr(e.tensor, [_sub(ix, depth + 1) for ix in e.indices])
         if isinstance(e, SafeIdxExpr):
-            return SafeIdxExpr(e.op, _sub(e.idx, depth + 1), e.bound)
+            return SafeIdxExpr(e.op, _sub(e.expr, depth + 1), e.bound_dim)
+        if isinstance(e, LetExpr):
+            return LetExpr(
+                [LetStmt(list(s.targets), _sub(s.rhs, depth + 1)) for s in e.stmts],
+                _sub(e.result, depth + 1),
+            )
         return e
 
     return _sub(expr)
@@ -885,7 +894,7 @@ def decode_gbean_v2(
         slot = len(regs.vec_slots[vd]) % MAX_VEC_SLOTS
         regs.vec_slots[vd][slot] = VarRef(p.name)
 
-    counters = {"v": 0, "p": 0, "l": 0, "i": 0, "f": 0, "sf": 0, "c": 0, "s": 0}
+    counters = {"v": 0, "lv": 0, "p": 0, "l": 0, "i": 0, "f": 0, "sf": 0, "c": 0, "s": 0}
 
     def fresh(prefix: str) -> str:
         n = counters[prefix]
@@ -896,21 +905,293 @@ def decode_gbean_v2(
     written_outputs: Set[str] = set()
     active_par_dims: List[str] = []
     lazy_depth = 0
+    # Branch-local SSA bindings created when a lazy expression exceeds inline size/height limits:
+    #   lv_name -> (LetStmt([lv_name], rhs), direct_lv_deps, def_depth, creation_order)
+    lazy_defs: Dict[str, Tuple[LetStmt, FrozenSet[str], int, int]] = {}
+    materialized_lvs: Set[str] = set()
 
     def in_fold() -> bool:
         return any(fr.kind in ("tile_fold", "scan_fold") for fr in stack)
 
+    def _collect_free_lvs(ex: Expr) -> Set[str]:
+        if not lazy_defs:
+            return set()
+        found: Set[str] = set()
+        work: List[Tuple[Expr, FrozenSet[str]]] = [(ex, frozenset())]
+        while work:
+            cur, bnd = work.pop()
+            if isinstance(cur, VarRef):
+                if cur.name in lazy_defs and cur.name not in bnd:
+                    found.add(cur.name)
+            elif isinstance(cur, (NumLit, AbsentExpr, PermuteExpr)):
+                pass
+            elif isinstance(cur, UnaryOp):
+                work.append((cur.arg, bnd))
+            elif isinstance(cur, BinOp):
+                work.append((cur.lhs, bnd))
+                work.append((cur.rhs, bnd))
+            elif isinstance(cur, MaskExpr):
+                work.append((cur.cond, bnd))
+                work.append((cur.true_val, bnd))
+                work.append((cur.false_val, bnd))
+            elif isinstance(cur, ClampExpr):
+                work.append((cur.expr, bnd))
+                work.append((cur.lo, bnd))
+                work.append((cur.hi, bnd))
+            elif isinstance(cur, IndexExpr):
+                if cur.tensor in lazy_defs and cur.tensor not in bnd:
+                    found.add(cur.tensor)
+                for ix in cur.indices:
+                    if ix is not None:
+                        work.append((ix, bnd))
+            elif isinstance(cur, GatherExpr):
+                if cur.tensor in lazy_defs and cur.tensor not in bnd:
+                    found.add(cur.tensor)
+                for ix in cur.indices:
+                    work.append((ix, bnd))
+            elif isinstance(cur, SafeIdxExpr):
+                work.append((cur.expr, bnd))
+            elif isinstance(cur, RandExpr):
+                work.append((cur.seed, bnd))
+                work.append((cur.stream, bnd))
+                work.append((cur.step, bnd))
+            elif isinstance(cur, PopOpExpr):
+                if cur.tensor in lazy_defs and cur.tensor not in bnd:
+                    found.add(cur.tensor)
+                if cur.arg is not None:
+                    work.append((cur.arg, bnd))
+            elif isinstance(cur, (ContractExpr, OuterExpr)):
+                work.append((cur.lhs, bnd))
+                work.append((cur.rhs, bnd))
+            elif isinstance(cur, SortExpr):
+                work.append((cur.expr, bnd))
+            elif isinstance(cur, OracleCallExpr):
+                work.append((cur.arg, bnd))
+            elif isinstance(cur, TupleExpr):
+                for el in cur.elems:
+                    work.append((el, bnd))
+            elif isinstance(cur, LetExpr):
+                cur_bnd = set(bnd)
+                for st in cur.stmts:
+                    work.append((st.rhs, frozenset(cur_bnd)))
+                    cur_bnd.update(st.targets)
+                work.append((cur.result, frozenset(cur_bnd)))
+        return found
+
+    def _add_lazy_def(rhs_expr: Expr, def_depth: int) -> str:
+        lvn = fresh("lv")
+        deps = frozenset(_collect_free_lvs(rhs_expr))
+        lazy_defs[lvn] = (LetStmt([lvn], rhs_expr), deps, def_depth, len(lazy_defs))
+        return lvn
+
+    def _spill_direct_children(rhs: Expr, def_depth: int) -> Expr:
+        """Bind non-trivial direct children into `lazy_defs` (deduplicating shared objects
+        by `id(child)`) so the rebuilt expression stays O(1) in size & height."""
+        seen: Dict[int, str] = {}
+
+        def sp(ch: Expr) -> Expr:
+            if isinstance(ch, (NumLit, VarRef, AbsentExpr)):
+                return ch
+            cid = id(ch)
+            if cid in seen:
+                return VarRef(seen[cid])
+            lvn = _add_lazy_def(ch, def_depth)
+            seen[cid] = lvn
+            return VarRef(lvn)
+
+        if isinstance(rhs, UnaryOp):
+            return UnaryOp(rhs.op, sp(rhs.arg))
+        if isinstance(rhs, BinOp):
+            # NEVER hoist the short-circuited RHS of `&&` / `||` out of its guard!
+            if rhs.op in ("&&", "||"):
+                return BinOp(rhs.op, sp(rhs.lhs), rhs.rhs)
+            return BinOp(rhs.op, sp(rhs.lhs), sp(rhs.rhs))
+        if isinstance(rhs, MaskExpr):
+            # NEVER hoist lazy `true_val` / `false_val` branches out of `MaskExpr`!
+            return MaskExpr(sp(rhs.cond), rhs.true_val, rhs.false_val)
+        if isinstance(rhs, ClampExpr):
+            return ClampExpr(sp(rhs.expr), sp(rhs.lo), sp(rhs.hi))
+        if isinstance(rhs, IndexExpr):
+            return IndexExpr(rhs.tensor, [None if ix is None else sp(ix) for ix in rhs.indices], rhs.transposed)
+        if isinstance(rhs, GatherExpr):
+            return GatherExpr(rhs.tensor, [sp(ix) for ix in rhs.indices])
+        if isinstance(rhs, SafeIdxExpr):
+            return SafeIdxExpr(rhs.op, sp(rhs.expr), rhs.bound_dim)
+        if isinstance(rhs, RandExpr):
+            return RandExpr(rhs.op, sp(rhs.seed), sp(rhs.stream), sp(rhs.step), rhs.bound_dim)
+        if isinstance(rhs, PopOpExpr):
+            return PopOpExpr(rhs.op, rhs.tensor, None if rhs.arg is None else sp(rhs.arg))
+        if isinstance(rhs, ContractExpr):
+            lhs_e = rhs.lhs
+            rhs_e = rhs.rhs
+            if isinstance(lhs_e, IndexExpr):
+                lhs_e = IndexExpr(lhs_e.tensor, [None if ix is None else sp(ix) for ix in lhs_e.indices], lhs_e.transposed)
+            if isinstance(rhs_e, IndexExpr):
+                rhs_e = IndexExpr(rhs_e.tensor, [None if ix is None else sp(ix) for ix in rhs_e.indices], rhs_e.transposed)
+            return ContractExpr(rhs.node_id, lhs_e, rhs_e)
+        if isinstance(rhs, SortExpr):
+            return SortExpr(rhs.op, sp(rhs.expr))
+        if isinstance(rhs, OracleCallExpr):
+            return OracleCallExpr(rhs.oracle, sp(rhs.arg))
+        if isinstance(rhs, TupleExpr):
+            return TupleExpr([sp(el) for el in rhs.elems])
+        return rhs
+
+    def _rename_lv_expr(ex: Expr, rmap: Dict[str, str]) -> Expr:
+        if not rmap:
+            return ex
+        if isinstance(ex, VarRef):
+            return VarRef(rmap.get(ex.name, ex.name))
+        if isinstance(ex, (NumLit, AbsentExpr, PermuteExpr)):
+            return ex
+        if isinstance(ex, UnaryOp):
+            return UnaryOp(ex.op, _rename_lv_expr(ex.arg, rmap))
+        if isinstance(ex, BinOp):
+            return BinOp(ex.op, _rename_lv_expr(ex.lhs, rmap), _rename_lv_expr(ex.rhs, rmap))
+        if isinstance(ex, MaskExpr):
+            return MaskExpr(
+                _rename_lv_expr(ex.cond, rmap),
+                _rename_lv_expr(ex.true_val, rmap),
+                _rename_lv_expr(ex.false_val, rmap),
+            )
+        if isinstance(ex, ClampExpr):
+            return ClampExpr(
+                _rename_lv_expr(ex.expr, rmap),
+                _rename_lv_expr(ex.lo, rmap),
+                _rename_lv_expr(ex.hi, rmap),
+            )
+        if isinstance(ex, IndexExpr):
+            tn = rmap.get(ex.tensor, ex.tensor)
+            return IndexExpr(tn, [None if ix is None else _rename_lv_expr(ix, rmap) for ix in ex.indices], ex.transposed)
+        if isinstance(ex, GatherExpr):
+            tn = rmap.get(ex.tensor, ex.tensor)
+            return GatherExpr(tn, [_rename_lv_expr(ix, rmap) for ix in ex.indices])
+        if isinstance(ex, SafeIdxExpr):
+            return SafeIdxExpr(ex.op, _rename_lv_expr(ex.expr, rmap), ex.bound_dim)
+        if isinstance(ex, RandExpr):
+            return RandExpr(
+                ex.op,
+                _rename_lv_expr(ex.seed, rmap),
+                _rename_lv_expr(ex.stream, rmap),
+                _rename_lv_expr(ex.step, rmap),
+                ex.bound_dim,
+            )
+        if isinstance(ex, PopOpExpr):
+            tn = rmap.get(ex.tensor, ex.tensor)
+            return PopOpExpr(ex.op, tn, None if ex.arg is None else _rename_lv_expr(ex.arg, rmap))
+        if isinstance(ex, ContractExpr):
+            return ContractExpr(ex.node_id, _rename_lv_expr(ex.lhs, rmap), _rename_lv_expr(ex.rhs, rmap))
+        if isinstance(ex, OuterExpr):
+            return OuterExpr(_rename_lv_expr(ex.lhs, rmap), _rename_lv_expr(ex.rhs, rmap))
+        if isinstance(ex, SortExpr):
+            return SortExpr(ex.op, _rename_lv_expr(ex.expr, rmap))
+        if isinstance(ex, OracleCallExpr):
+            return OracleCallExpr(ex.oracle, _rename_lv_expr(ex.arg, rmap))
+        if isinstance(ex, TupleExpr):
+            return TupleExpr([_rename_lv_expr(el, rmap) for el in ex.elems])
+        if isinstance(ex, LetExpr):
+            inner_rmap = dict(rmap)
+            new_sts: List[LetStmt] = []
+            for st in ex.stmts:
+                new_sts.append(LetStmt(list(st.targets), _rename_lv_expr(st.rhs, inner_rmap)))
+                for tgt in st.targets:
+                    inner_rmap.pop(tgt, None)
+            return LetExpr(new_sts, _rename_lv_expr(ex.result, inner_rmap))
+        return ex
+
+    def _materialize_lazy(
+        ex: Expr,
+        min_depth: int,
+        *,
+        extra_depth: Optional[int] = None,
+        excl_lvs: FrozenSet[str] = frozenset(),
+    ) -> Expr:
+        """Bind all branch-local SSA `lv_*` definitions reachable from `ex` whose depth
+        qualifies into a semantics-preserving `LetExpr` (zero eager hoisting)."""
+        if not lazy_defs:
+            return ex
+        direct = _collect_free_lvs(ex)
+        if not direct:
+            return ex
+
+        def _qualifies(nm: str) -> bool:
+            _, _, dd, _ = lazy_defs[nm]
+            if dd >= min_depth:
+                return True
+            if extra_depth is not None and dd == extra_depth and nm not in excl_lvs:
+                return True
+            return False
+
+        needed: Set[str] = set()
+        queue: List[str] = [nm for nm in direct if _qualifies(nm)]
+        while queue:
+            nm = queue.pop()
+            if nm in needed:
+                continue
+            needed.add(nm)
+            _, deps, _, _ = lazy_defs[nm]
+            for dep in deps:
+                if dep not in needed and _qualifies(dep):
+                    queue.append(dep)
+        if not needed:
+            return ex
+
+        ordered = sorted(needed, key=lambda nm: lazy_defs[nm][3])
+        # Guarantee globally unique SSA names if any `lv` is materialised in >1 branch
+        rmap: Dict[str, str] = {}
+        for nm in ordered:
+            if nm in materialized_lvs:
+                rmap[nm] = fresh("lv")
+            else:
+                materialized_lvs.add(nm)
+        if rmap:
+            stmts_out: List[LetStmt] = []
+            for nm in ordered:
+                st = lazy_defs[nm][0]
+                new_nm = rmap.get(nm, nm)
+                stmts_out.append(LetStmt([new_nm], _rename_lv_expr(st.rhs, rmap)))
+            res_out = _rename_lv_expr(ex, rmap)
+        else:
+            stmts_out = [lazy_defs[nm][0] for nm in ordered]
+            res_out = ex
+
+        # Flatten directly nested `LetExpr(outer_stmts, LetExpr(inner_stmts, inner_res))`
+        if isinstance(res_out, LetExpr):
+            return LetExpr(stmts_out + list(res_out.stmts), res_out.result)
+        return LetExpr(stmts_out, res_out)
+
+    def _materialize_branch(branch_expr: Expr, excl_exprs: Sequence[Expr] = ()) -> Expr:
+        """Materialise branch-local bindings for a lazy branch (`mask`, `&&`, `||`)."""
+        if not lazy_defs:
+            return branch_expr
+        min_d = lazy_depth + 1
+        if lazy_depth >= 1:
+            excl_set: Set[str] = set()
+            for ee in excl_exprs:
+                excl_set.update(_collect_free_lvs(ee))
+            return _materialize_lazy(
+                branch_expr, min_d, extra_depth=lazy_depth, excl_lvs=frozenset(excl_set)
+            )
+        return _materialize_lazy(branch_expr, min_d)
+
     def emit_let(rhs: Expr, bank: str, dst: int, *, dim: Optional[str] = None, extra: Any = None) -> Expr:
         if lazy_depth > 0:
             # Strict lazy-scope invariant: NEVER hoist an instruction inside `lazy_depth > 0`
-            # to an eager `LetStmt`! If `rhs` exceeds decoder node/height limits (or targets
-            # `mat`/`view`), treat it as a neutral no-op so guarded operations never run eagerly.
-            if bank in ("mat", "view") or not _v2_expr_within_limits(rhs, MAX_LAZY_EXPR_NODES, MAX_LAZY_EXPR_HEIGHT):
+            # to an eager `LetStmt`, and NEVER silently drop overflowing expressions!
+            # `mat`/`view` cannot live inside `LetExpr`; every other overflowing expression
+            # spills into semantics-preserving branch-local SSA `lazy_defs` bindings.
+            if bank in ("mat", "view"):
                 return NumLit(0.0)
-            ref: Expr = rhs
+            if _v2_expr_within_limits(rhs, MAX_LAZY_EXPR_NODES, MAX_LAZY_EXPR_HEIGHT):
+                ref: Expr = rhs
+            else:
+                rhs_small = _spill_direct_children(rhs, lazy_depth)
+                lvn = _add_lazy_def(rhs_small, lazy_depth)
+                ref = VarRef(lvn)
         else:
+            rhs_mat = _materialize_lazy(rhs, min_depth=1)
             vn = fresh("v")
-            stack[-1].stmts.append(LetStmt([vn], rhs))
+            stack[-1].stmts.append(LetStmt([vn], rhs_mat))
             ref = VarRef(vn)
         if bank == "f":
             regs.f_slots[dst % max_f] = ref
@@ -983,7 +1264,7 @@ def decode_gbean_v2(
                 elems.append(UnaryOp("lift_lse", regs.get_f(0)))
             else:
                 elems.append(regs.get_f(0))
-        return elems[0] if len(elems) == 1 else TupleExpr(elems)
+        return _materialize_lazy(elems[0] if len(elems) == 1 else TupleExpr(elems), min_depth=1)
 
     def _close_top_frame() -> None:
         nonlocal regs
@@ -1121,7 +1402,7 @@ def decode_gbean_v2(
         if op == "enter_if":
             lazy_depth = 0
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING:
-                cond_e = regs.get_b(a)
+                cond_e = _materialize_lazy(regs.get_b(a), min_depth=1)
                 saved = regs.snapshot()
                 stack.append(_V2Frame(kind="if", stmts=[], saved_regs=saved, node_id=fresh("i"), cond=cond_e))
             continue
@@ -1155,7 +1436,7 @@ def decode_gbean_v2(
                 saved = regs.snapshot()
                 regs.idx_slots.setdefault(bd, {})[0] = VarRef(vn)
                 regs.i_slots[MAX_I_SLOTS - 1] = VarRef(vn)
-                rst_c = regs.get_b(c) if has_reset else None
+                rst_c = _materialize_lazy(regs.get_b(c), min_depth=1) if has_reset else None
                 stack.append(_V2Frame(
                     kind="scan_fold", stmts=[], saved_regs=saved, node_id=vn,
                     var_name=vn, bound=bd, monoid_name=m_name, monoid_comps=m_comps,
@@ -1169,23 +1450,23 @@ def decode_gbean_v2(
                 fr = stack[-1]
                 # subop == 7: scan_fold reset_cond (inlined to avoid referencing body let-vars)
                 if subop == 7 and fr.kind == "scan_fold":
-                    fr.fold_reset_cond = _inline_frame_lets(regs.get_b(a), fr.stmts)
+                    fr.fold_reset_cond = _materialize_lazy(_inline_frame_lets(regs.get_b(a), fr.stmts), min_depth=1)
                     continue
                 comps = fr.monoid_comps
                 # subop == 6: optional/absent-guarded result from opt_slots
                 if subop == 6 and (a % max_opt) in regs.opt_slots:
                     opt_e, opt_ty = regs.opt_slots[a % max_opt]
                     if comps == ("OnlineSoftmax",) and opt_ty == f"softmax:{fr.monoid_vec_dim}":
-                        fr.fold_result = opt_e
+                        fr.fold_result = _materialize_lazy(opt_e, min_depth=1)
                         continue
                     if comps == ("SumVec",) and opt_ty == f"vec:{fr.monoid_vec_dim}":
-                        fr.fold_result = opt_e
+                        fr.fold_result = _materialize_lazy(opt_e, min_depth=1)
                         continue
                     if len(comps) == 1 and comps[0] == "OnlineLSE" and opt_ty == "f32":
-                        fr.fold_result = UnaryOp("lift_lse", opt_e)
+                        fr.fold_result = _materialize_lazy(UnaryOp("lift_lse", opt_e), min_depth=1)
                         continue
                     if len(comps) == 1 and comps[0] not in ("OnlineSoftmax", "SumVec", "OnlineLSE") and opt_ty == "f32":
-                        fr.fold_result = opt_e
+                        fr.fold_result = _materialize_lazy(opt_e, min_depth=1)
                         continue
                 if comps == ("OnlineSoftmax",):
                     assert fr.monoid_vec_dim is not None
@@ -1199,26 +1480,36 @@ def decode_gbean_v2(
                             sc_e = UnaryOp("lift_lse", regs.get_f(a))
                         res_t: Expr = TupleExpr([sc_e, ve])
                         if subop == 3:
-                            res_t = MaskExpr(regs.get_b(c), res_t, AbsentExpr())
+                            cond_y = _materialize_lazy(regs.get_b(c), min_depth=1)
+                            res_t = MaskExpr(cond_y, _materialize_lazy(res_t, min_depth=1), AbsentExpr())
+                        else:
+                            res_t = _materialize_lazy(res_t, min_depth=1)
                         fr.fold_result = res_t
                 elif comps == ("SumVec",):
                     assert fr.monoid_vec_dim is not None
                     ve = regs.get_vec(fr.monoid_vec_dim, a)
                     if ve is not None:
-                        fr.fold_result = MaskExpr(regs.get_b(c), ve, AbsentExpr()) if subop == 3 else ve
+                        if subop == 3:
+                            fr.fold_result = MaskExpr(
+                                _materialize_lazy(regs.get_b(c), min_depth=1),
+                                _materialize_lazy(ve, min_depth=1),
+                                AbsentExpr(),
+                            )
+                        else:
+                            fr.fold_result = _materialize_lazy(ve, min_depth=1)
                 elif len(comps) == 1:
                     if comps[0] == "OnlineLSE":
                         if subop == 2 and (a % max_f) in regs.lse_slots:
-                            fr.fold_result = regs.lse_slots[a % max_f]
+                            fr.fold_result = _materialize_lazy(regs.lse_slots[a % max_f], min_depth=1)
                         elif subop == 1 and (a % max_opt) in regs.opt_slots and regs.opt_slots[a % max_opt][1] == "f32":
-                            fr.fold_result = UnaryOp("lift_lse", regs.opt_slots[a % max_opt][0])
+                            fr.fold_result = _materialize_lazy(UnaryOp("lift_lse", regs.opt_slots[a % max_opt][0]), min_depth=1)
                         else:
-                            fr.fold_result = UnaryOp("lift_lse", regs.get_f(a))
+                            fr.fold_result = _materialize_lazy(UnaryOp("lift_lse", regs.get_f(a)), min_depth=1)
                     else:
                         if subop == 1 and (a % max_opt) in regs.opt_slots and regs.opt_slots[a % max_opt][1] == "f32":
-                            fr.fold_result = regs.opt_slots[a % max_opt][0]
+                            fr.fold_result = _materialize_lazy(regs.opt_slots[a % max_opt][0], min_depth=1)
                         else:
-                            fr.fold_result = regs.get_f(a)
+                            fr.fold_result = _materialize_lazy(regs.get_f(a), min_depth=1)
                 else:
                     # N-ary Product monoid yield
                     sels = (a, b, c)
@@ -1227,11 +1518,11 @@ def decode_gbean_v2(
                         s_i = sels[idx_c % 3]
                         if comp == "OnlineLSE":
                             if (subop & (1 << idx_c)) and (s_i % max_f) in regs.lse_slots:
-                                elems.append(regs.lse_slots[s_i % max_f])
+                                elems.append(_materialize_lazy(regs.lse_slots[s_i % max_f], min_depth=1))
                             else:
-                                elems.append(UnaryOp("lift_lse", regs.get_f(s_i)))
+                                elems.append(_materialize_lazy(UnaryOp("lift_lse", regs.get_f(s_i)), min_depth=1))
                         else:
-                            elems.append(regs.get_f(s_i))
+                            elems.append(_materialize_lazy(regs.get_f(s_i), min_depth=1))
                     fr.fold_result = TupleExpr(elems)
             continue
 
@@ -1321,40 +1612,60 @@ def decode_gbean_v2(
         if op in ("isfinite_f", "isnan_f", "isinf_f"):
             emit_let(UnaryOp(op[:-2], regs.get_f(a)), "b", dst); continue
         if op == "logic_and":
-            emit_let(BinOp("&&", regs.get_b(a), regs.get_b(b)), "b", dst); continue
+            lhs_b = regs.get_b(a)
+            rhs_b = _materialize_branch(regs.get_b(b), excl_exprs=(lhs_b,))
+            emit_let(BinOp("&&", lhs_b, rhs_b), "b", dst); continue
         if op == "logic_or":
-            emit_let(BinOp("||", regs.get_b(a), regs.get_b(b)), "b", dst); continue
+            lhs_b = regs.get_b(a)
+            rhs_b = _materialize_branch(regs.get_b(b), excl_exprs=(lhs_b,))
+            emit_let(BinOp("||", lhs_b, rhs_b), "b", dst); continue
         if op == "logic_not":
             emit_let(UnaryOp("!", regs.get_b(a)), "b", dst); continue
 
         # ---- Select / Mask / Absent ----
         if op == "mask_f":
-            emit_let(MaskExpr(regs.get_b(a), regs.get_f(b), regs.get_f(c)), "f", dst); continue
+            c_e = regs.get_b(a)
+            t_raw, f_raw = regs.get_f(b), regs.get_f(c)
+            t_e = _materialize_branch(t_raw, excl_exprs=(c_e, f_raw))
+            f_e = _materialize_branch(f_raw, excl_exprs=(c_e, t_raw))
+            emit_let(MaskExpr(c_e, t_e, f_e), "f", dst); continue
         if op == "mask_i":
-            emit_let(MaskExpr(regs.get_b(a), UnaryOp("i32", regs.get_i(b)), UnaryOp("i32", regs.get_i(c))), "i", dst); continue
+            c_e = regs.get_b(a)
+            t_raw = UnaryOp("i32", regs.get_i(b))
+            f_raw = UnaryOp("i32", regs.get_i(c))
+            t_e = _materialize_branch(t_raw, excl_exprs=(c_e, f_raw))
+            f_e = _materialize_branch(f_raw, excl_exprs=(c_e, t_raw))
+            emit_let(MaskExpr(c_e, t_e, f_e), "i", dst); continue
         if op == "mask_vec":
             vdims = regs.available_vec_dims()
+            c_e = regs.get_b(a)
             if vdims:
                 vd = vdims[subop % len(vdims)]
                 v1 = regs.get_vec(vd, b)
                 v2 = regs.get_vec(vd, c)
                 assert v1 is not None and v2 is not None
-                emit_let(MaskExpr(regs.get_b(a), v1, v2), "vec", dst, dim=vd)
+                t_e = _materialize_branch(v1, excl_exprs=(c_e, v2))
+                f_e = _materialize_branch(v2, excl_exprs=(c_e, v1))
+                emit_let(MaskExpr(c_e, t_e, f_e), "vec", dst, dim=vd)
             else:
-                emit_let(MaskExpr(regs.get_b(a), regs.get_f(b), regs.get_f(c)), "f", dst)
+                t_raw, f_raw = regs.get_f(b), regs.get_f(c)
+                t_e = _materialize_branch(t_raw, excl_exprs=(c_e, f_raw))
+                f_e = _materialize_branch(f_raw, excl_exprs=(c_e, t_raw))
+                emit_let(MaskExpr(c_e, t_e, f_e), "f", dst)
             continue
         if op == "mask_absent":
+            c_e = regs.get_b(a)
             if in_fold():
                 # subop == 0: scalar f32 mask(..., absent); subop == 1: vec mask(..., absent)
                 if subop == 1 and regs.available_vec_dims():
                     vd = regs.available_vec_dims()[c % len(regs.available_vec_dims())]
                     ve = regs.get_vec(vd, b)
                     assert ve is not None
-                    emit_let(MaskExpr(regs.get_b(a), ve, AbsentExpr()), "opt", dst, extra=f"vec:{vd}")
+                    emit_let(MaskExpr(c_e, _materialize_branch(ve, excl_exprs=(c_e,)), AbsentExpr()), "opt", dst, extra=f"vec:{vd}")
                 else:
-                    emit_let(MaskExpr(regs.get_b(a), regs.get_f(b), AbsentExpr()), "opt", dst, extra="f32")
+                    emit_let(MaskExpr(c_e, _materialize_branch(regs.get_f(b), excl_exprs=(c_e,)), AbsentExpr()), "opt", dst, extra="f32")
             else:
-                emit_let(MaskExpr(regs.get_b(a), regs.get_f(b), NumLit(0.0)), "f", dst)
+                emit_let(MaskExpr(c_e, _materialize_branch(regs.get_f(b), excl_exprs=(c_e,)), NumLit(0.0)), "f", dst)
             continue
         if op == "absent_val":
             if in_fold():
@@ -1592,7 +1903,11 @@ def decode_gbean_v2(
                 out_p = outputs[subop % len(outputs)]
                 idxs = _build_tensor_indices(out_p.shape, _unpack_tensor_sels(len(out_p.shape), a, b, c))
                 if idxs is not None:
-                    val_e = regs.get_f(dst) if out_p.dtype in FLOAT_DTYPES else regs.get_i(dst)
+                    idxs = [_materialize_lazy(ix, min_depth=1) for ix in idxs]
+                    val_e = _materialize_lazy(
+                        regs.get_f(dst) if out_p.dtype in FLOAT_DTYPES else regs.get_i(dst),
+                        min_depth=1,
+                    )
                     is_at = (op == "scatter_add_out")
                     stack[-1].stmts.append(StoreStmt(fresh("s"), out_p.name, idxs, val_e, is_atomic=is_at))
                     written_outputs.add(out_p.name)
@@ -1603,7 +1918,11 @@ def decode_gbean_v2(
                 st_p = state_tensors[(subop & 0x7F) % len(state_tensors)]
                 idxs = _build_tensor_indices(st_p.shape, _unpack_tensor_sels(len(st_p.shape), a, b, c))
                 if idxs is not None:
-                    val_e = regs.get_f(dst) if st_p.dtype in FLOAT_DTYPES else regs.get_i(dst)
+                    idxs = [_materialize_lazy(ix, min_depth=1) for ix in idxs]
+                    val_e = _materialize_lazy(
+                        regs.get_f(dst) if st_p.dtype in FLOAT_DTYPES else regs.get_i(dst),
+                        min_depth=1,
+                    )
                     is_at = bool(subop & 0x80)
                     stack[-1].stmts.append(StoreStmt(fresh("s"), st_p.name, idxs, val_e, is_atomic=is_at))
             continue
@@ -1652,7 +1971,10 @@ def decode_gbean_v2(
         if out_p.name in written_outputs:
             continue
         is_alg_sig = bool(sts or ors)
-        val_e = regs.get_f(0) if out_p.dtype in FLOAT_DTYPES else regs.get_i(0)
+        val_e = _materialize_lazy(
+            regs.get_f(0) if out_p.dtype in FLOAT_DTYPES else regs.get_i(0),
+            min_depth=1,
+        )
         sym_axes: List[Tuple[str, str]] = []
         idxs: List[Expr] = []
         for dsym in out_p.shape:
@@ -1728,6 +2050,16 @@ def _collect_expr_var_refs(e: Expr, out: Set[str]) -> None:
         out.add(e.tensor)
     elif isinstance(e, SortExpr):
         _collect_expr_var_refs(e.expr, out)
+    elif isinstance(e, LetExpr):
+        bound_local: Set[str] = set()
+        for st in e.stmts:
+            sub_refs: Set[str] = set()
+            _collect_expr_var_refs(st.rhs, sub_refs)
+            out.update(sub_refs - bound_local)
+            bound_local.update(st.targets)
+        res_refs: Set[str] = set()
+        _collect_expr_var_refs(e.result, res_refs)
+        out.update(res_refs - bound_local)
     elif isinstance(e, (TileFoldExpr, ScanFoldExpr)):
         inner: Set[str] = set()
         if isinstance(e, ScanFoldExpr) and e.reset_cond is not None:
@@ -1978,15 +2310,6 @@ def encode_bean_to_gbean_v2(
     def _needs_lazy(e: Expr) -> bool:
         return not isinstance(e, (VarRef, NumLit, AbsentExpr))
 
-    def _check_lazy_budget(e: Expr, ctx: str) -> None:
-        # Conservative bound: decoded lazy AST can add at most ~2x wrapper nodes (e.g. i32/f32 casts).
-        if not _v2_expr_within_limits(e, MAX_LAZY_EXPR_NODES // 2, MAX_LAZY_EXPR_HEIGHT // 2):
-            raise BeanCompileError(
-                f"v2 encoder: lazy expression in {ctx} exceeds decoder safety limit "
-                f"(MAX_LAZY_EXPR_NODES={MAX_LAZY_EXPR_NODES}, MAX_LAZY_EXPR_HEIGHT={MAX_LAZY_EXPR_HEIGHT}; "
-                f"refusing to eagerly evaluate guarded branch)"
-            )
-
     def _emit_const_i(iv: int) -> int:
         dst = alloc_i()
         if -32768 <= iv <= 32767:
@@ -2027,6 +2350,12 @@ def encode_bean_to_gbean_v2(
             return True
         if isinstance(e, MaskExpr) and not isinstance(e.true_val, AbsentExpr) and not isinstance(e.false_val, AbsentExpr):
             return _is_int_ast(e.true_val, cur_env) and _is_int_ast(e.false_val, cur_env)
+        if isinstance(e, LetExpr):
+            # Track local bindings conservatively as int vs non-int
+            lenv_t = dict(cur_env)
+            for st in e.stmts:
+                lenv_t[st.targets[0]] = ("i", 0, None) if _is_int_ast(st.rhs, lenv_t) else ("f", 0, None)
+            return _is_int_ast(e.result, lenv_t)
         return False
 
     def _is_exact_int_operand(e: Expr, cur_env: Dict[str, Tuple[str, int, Any]]) -> bool:
@@ -2037,6 +2366,11 @@ def encode_bean_to_gbean_v2(
             return _is_exact_int_operand(e.arg, cur_env)
         if isinstance(e, BinOp) and e.op in ("+", "-", "*"):
             return _is_exact_int_operand(e.lhs, cur_env) and _is_exact_int_operand(e.rhs, cur_env)
+        if isinstance(e, LetExpr):
+            lenv_t = dict(cur_env)
+            for st in e.stmts:
+                lenv_t[st.targets[0]] = ("i", 0, None) if _is_exact_int_operand(st.rhs, lenv_t) else ("f", 0, None)
+            return _is_exact_int_operand(e.result, lenv_t)
         return False
 
     def _collect_inner_fold_bounds(st_list: Sequence[Stmt]) -> Set[str]:
@@ -2151,6 +2485,29 @@ def encode_bean_to_gbean_v2(
     }
 
     def encode_expr(
+        e: Expr,
+        cur_env: Dict[str, Tuple[str, int, Any]],
+        *,
+        prefer_bank: Optional[str] = None,
+        expect_dim: Optional[str] = None,
+    ) -> Tuple[str, int, Any]:
+        # Sethi-Ullman temporary-slot recycling: once a compound subexpression produces its
+        # result slot, every intermediate temp slot allocated solely for its children is dead
+        # and immediately released, so deep/wide trees (e.g. 511-node binary trees or 128-deep
+        # unary chains) encode in O(height) registers instead of O(nodes).
+        if isinstance(e, (UnaryOp, BinOp, MaskExpr, ClampExpr, SafeIdxExpr, RandExpr, GatherExpr, ContractExpr, SortExpr, OracleCallExpr, LetExpr)):
+            snap = {k: set(v) for k, v in stmt_temps.items()}
+            res = _encode_expr_impl(e, cur_env, prefer_bank=prefer_bank, expect_dim=expect_dim)
+            stmt_temps.clear()
+            for tk, tv in snap.items():
+                stmt_temps[tk] = tv
+            rbk, rsl, rex = res
+            rdim = (rex[0] if isinstance(rex, tuple) else rex) if rbk in ("idx", "vec", "ivec") else None
+            stmt_temps.setdefault((rbk, rdim), set()).add(rsl)
+            return res
+        return _encode_expr_impl(e, cur_env, prefer_bank=prefer_bank, expect_dim=expect_dim)
+
+    def _encode_expr_impl(
         e: Expr,
         cur_env: Dict[str, Tuple[str, int, Any]],
         *,
@@ -2447,7 +2804,6 @@ def encode_bean_to_gbean_v2(
                 sl = encode_as_b(e.lhs, cur_env)
                 lazy_rhs = _needs_lazy(e.rhs)
                 if lazy_rhs:
-                    _check_lazy_budget(e.rhs, e.op)
                     emit_word("lazy_expr", 0)
                 sr = encode_as_b(e.rhs, cur_env)
                 if lazy_rhs:
@@ -2585,7 +2941,6 @@ def encode_bean_to_gbean_v2(
                     sc = sc_not
                 lazy_val = _needs_lazy(val_e)
                 if lazy_val:
-                    _check_lazy_budget(val_e, "mask(..., absent)")
                     emit_word("lazy_expr", 0)
                 bt, st_s, ext = encode_expr(val_e, cur_env)
                 dst = alloc_opt()
@@ -2614,7 +2969,6 @@ def encode_bean_to_gbean_v2(
             pref_t = "i" if (int_mask and not _is_int_ast(e.true_val, cur_env)) else None
             pref_f = "i" if (int_mask and not _is_int_ast(e.false_val, cur_env)) else None
             if lazy_br:
-                _check_lazy_budget(e, "mask")
                 emit_word("lazy_expr", 0)
             bt, st_s, ext = encode_expr(e.true_val, cur_env, prefer_bank=pref_t)
             bf, sf_s, exf = encode_expr(e.false_val, cur_env, prefer_bank=pref_f)
@@ -2684,6 +3038,43 @@ def encode_bean_to_gbean_v2(
             dst = alloc_f()
             emit_word("pop_op", op_idx, dst, pt_idx, 0, 0)
             return ("f", dst, None)
+
+        if isinstance(e, LetExpr):
+            prev_env_ref = cur_env_ref[0]
+            saved_temps = {k: set(v) for k, v in stmt_temps.items()}
+            lenv = dict(cur_env)
+            cur_env_ref[0] = lenv
+            n_ls = len(e.stmts)
+            live_after_l: List[Set[str]] = [set() for _ in range(n_ls)]
+            running_l: Set[str] = set()
+            _collect_expr_var_refs(e.result, running_l)
+            for k in range(n_ls - 1, -1, -1):
+                live_after_l[k] = set(running_l)
+                st_k = e.stmts[k]
+                for t in st_k.targets:
+                    running_l.discard(t)
+                _collect_expr_var_refs(st_k.rhs, running_l)
+            try:
+                for k, st_k in enumerate(e.stmts):
+                    stmt_temps.clear()
+                    for tk, tv in saved_temps.items():
+                        stmt_temps[tk] = set(tv)
+                    info_k = encode_expr(st_k.rhs, lenv)
+                    lenv[st_k.targets[0]] = info_k
+                    for nm in list(lenv.keys()):
+                        if nm not in cur_env and nm not in live_after_l[k]:
+                            del lenv[nm]
+                stmt_temps.clear()
+                for tk, tv in saved_temps.items():
+                    stmt_temps[tk] = set(tv)
+                res_info = encode_expr(e.result, lenv, prefer_bank=prefer_bank, expect_dim=expect_dim)
+            finally:
+                cur_env_ref[0] = prev_env_ref
+            # Protect the returned register slot from being overwritten by sibling operands!
+            rbk, rsl, rex = res_info
+            rdim = (rex[0] if isinstance(rex, tuple) else rex) if rbk in ("idx", "vec", "ivec") else None
+            stmt_temps.setdefault((rbk, rdim), set()).add(rsl)
+            return res_info
 
         if isinstance(e, OracleCallExpr):
             o_idx = next(i for i, o in enumerate(prog.oracles) if o.name == e.oracle)

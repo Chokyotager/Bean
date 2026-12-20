@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 from bean_ast import (
     AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
-    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
+    GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
     ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
@@ -586,6 +586,15 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
         if isinstance(e, TupleExpr):
             ts = [check_expr(el, env, allow_fold=False) for el in e.elems]
             return "tuple:" + ",".join(ts)
+        if isinstance(e, LetExpr):
+            lenv = dict(env)
+            for st in e.stmts:
+                if not isinstance(st, LetStmt) or isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
+                    raise BeanCompileError("Only non-fold let-bindings are permitted inside branch-local block expressions")
+                if len(st.targets) != 1:
+                    raise BeanCompileError("Branch-local let-bindings must bind a single target")
+                lenv[st.targets[0]] = check_expr(st.rhs, lenv, allow_fold=False)
+            return check_expr(e.result, lenv, allow_fold=False)
         if isinstance(e, (TileFoldExpr, ScanFoldExpr)):
             is_scan = isinstance(e, ScanFoldExpr)
             if not allow_fold:

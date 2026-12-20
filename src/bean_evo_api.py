@@ -20,7 +20,7 @@ import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from bean_ast import (
     AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
-    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
+    GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
     ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
@@ -67,6 +67,8 @@ def expr_to_dict(e: Expr) -> Dict[str, Any]:
         return {"k": "BinOp", "op": e.op, "l": expr_to_dict(e.lhs), "r": expr_to_dict(e.rhs)}
     if isinstance(e, MaskExpr):
         return {"k": "MaskExpr", "c": expr_to_dict(e.cond), "t": expr_to_dict(e.true_val), "f": expr_to_dict(e.false_val)}
+    if isinstance(e, LetExpr):
+        return {"k": "LetExpr", "st": [stmt_to_dict(s) for s in e.stmts], "res": expr_to_dict(e.result)}
     if isinstance(e, ContractExpr):
         return {"k": "ContractExpr", "id": e.node_id, "l": expr_to_dict(e.lhs), "r": expr_to_dict(e.rhs)}
     if isinstance(e, TupleExpr):
@@ -123,6 +125,8 @@ def expr_from_dict(d: Dict[str, Any]) -> Expr:
         return BinOp(d["op"], expr_from_dict(d["l"]), expr_from_dict(d["r"]))
     if k == "MaskExpr":
         return MaskExpr(expr_from_dict(d["c"]), expr_from_dict(d["t"]), expr_from_dict(d["f"]))
+    if k == "LetExpr":
+        return LetExpr([stmt_from_dict(s) for s in d["st"]], expr_from_dict(d["res"]))
     if k == "ContractExpr":
         return ContractExpr(d["id"], expr_from_dict(d["l"]), expr_from_dict(d["r"]))
     if k == "TupleExpr":
@@ -259,6 +263,8 @@ def _map_expr_tree(prog: BeanProgram, fn: Callable[[Expr], Expr]) -> BeanProgram
             return fn(BinOp(e.op, me(e.lhs), me(e.rhs)))
         if isinstance(e, MaskExpr):
             return fn(MaskExpr(me(e.cond), me(e.true_val), me(e.false_val)))
+        if isinstance(e, LetExpr):
+            return fn(LetExpr([ms(s) for s in e.stmts], me(e.result)))
         if isinstance(e, TupleExpr):
             return fn(TupleExpr([me(x) for x in e.elems]))
         if isinstance(e, TileFoldExpr):

@@ -8,13 +8,13 @@ Lean 4 backend derives every single proof obligation directly from `analyze_kern
 from __future__ import annotations
 from typing import Dict, List, Optional, Tuple
 from bean_ast import (
-    AbsentExpr, BinOp, ContractExpr, Expr, GatherExpr, IndexExpr, MaskExpr, NumLit,
+    AbsentExpr, BinOp, ContractExpr, Expr, GatherExpr, IndexExpr, LetExpr, MaskExpr, NumLit,
     OracleCallExpr, PopOpExpr, RandExpr, SafeIdxExpr, TileFoldExpr, TupleExpr,
     UnaryOp, VarRef,
 )
 from bean_kir import (
     KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
-    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf,
+    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf, KLetExpr,
     KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
     KOracleCall, KPopOp, KRand, KSafeIdx, KSelect, KStmt, KStoreGmem,
     KStoreSmem, KTcMmaTile, KUnOp, KVar, KVecLoadPack, KVecStorePack,
@@ -56,6 +56,11 @@ def _ast_to_lean_expr(e: Expr, tp_contracts: Dict[str, str]) -> str:
             f'{_ast_to_lean_expr(e.true_val, tp_contracts)} '
             f'{_ast_to_lean_expr(e.false_val, tp_contracts)})'
         )
+    if isinstance(e, LetExpr):
+        cur = _ast_to_lean_expr(e.result, tp_contracts)
+        for st in reversed(e.stmts):
+            cur = f'(.pair {_ast_to_lean_expr(st.rhs, tp_contracts)} {cur})'
+        return cur
     if isinstance(e, ContractExpr):
         assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
         kdim = tp_contracts.get(e.node_id, "K")
@@ -433,6 +438,8 @@ def _kexpr_uses_checked_idiv(e: Optional[KExpr]) -> bool:
             or _kexpr_uses_checked_idiv(e.true_val)
             or _kexpr_uses_checked_idiv(e.false_val)
         )
+    if isinstance(e, KLetExpr):
+        return _kstmts_uses_checked_idiv(e.stmts) or _kexpr_uses_checked_idiv(e.result)
     if isinstance(e, KArrayRef):
         return any(_kexpr_uses_checked_idiv(ix) for ix in e.indices)
     if isinstance(e, KLoadGmem):
@@ -642,6 +649,21 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
         t = _emit_kexpr(e.true_val, smem_offsets, is_cuda)
         f = _emit_kexpr(e.false_val, smem_offsets, is_cuda)
         return f"(({c}) ? ({t}) : ({f}))"
+    if isinstance(e, KLetExpr):
+        _ct_map = {"f32": "float", "i32": "int", "u64": "uint64_t", "bool": "bool"}
+        ct = _ct_map.get(e.dtype, "float")
+        parts: List[str] = []
+        for st in e.stmts:
+            if isinstance(st, KDeclScalar):
+                st_ct = _ct_map.get(st.dtype, "float")
+                assert st.init is not None
+                val_s = _emit_kexpr(st.init, smem_offsets, is_cuda)
+                parts.append(f"{st_ct} {st.name} = {val_s};")
+            else:
+                raise ValueError(f"Unsupported stmt inside KLetExpr: {type(st).__name__}")
+        res_s = _emit_kexpr(e.result, smem_offsets, is_cuda)
+        body_s = " ".join(parts)
+        return f"([&]() -> {ct} {{ {body_s} return ({res_s}); }}())"
     if isinstance(e, KLoadGmem):
         off = _emit_kexpr_u64(e.offset_u64, smem_offsets, is_cuda)
         if e.dtype == "bf16":

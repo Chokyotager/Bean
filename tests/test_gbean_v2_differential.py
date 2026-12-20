@@ -766,29 +766,54 @@ def test_explicit_counterexamples() -> None:
 
 
 def test_adversarial_long_lazy_decoding() -> None:
-    """Adversarial total-decoding tests verifying:
+    """Adversarial total-decoding & branch-local binding tests verifying:
       1. Recursion-limit & exponential-DAG safety under MAX_LAZY_EXPR_NODES=512 with
          unsaturated `lazy_depth` — BOTH directly AND after expanding to `.bean` and re-parsing!
-      2. Strict lazy-overflow safety: overflowing a lazy expression (>512 nodes) NEVER hoists
-         guarded operations (e.g. `1.0 / X[i]`) to eager `let`s (no premature division / NaN on CPU!).
+      2. Semantics-preserving branch-local `LetExpr` bindings: overflowing a lazy expression
+         NEVER silently drops instructions AND NEVER hoists guarded operations (`1.0 / X[i]`,
+         `log(X[i])`, `floordiv(100, M[i])`) out of their guarding `mask`/`&&`/`||`.
+      3. Independent element-by-element arithmetic verification of EVERY output element across
+         direct interpreter, expanded/re-parsed `.bean`, re-encoded `.gbean` v2, `--opt`,
+         compiled CPU C++, and fail-closed `strict_v1` rejection.
     """
-    from bean_gbean_v2 import ISADictionary, MAX_LAZY_EXPR_NODES, decode_gbean_v2
+    import time
+    from bean_gbean_v2 import CMP_OPS, ISADictionary, MAX_LAZY_EXPR_NODES, decode_gbean_v2
+    from bean_opt import optimize_program
+    from bean_verify_strict import verify_ml_strict
 
     assert MAX_LAZY_EXPR_NODES == 512, f"Expected MAX_LAZY_EXPR_NODES=512, got {MAX_LAZY_EXPR_NODES}"
     inputs = [Param("X", "f32", ["N"])]
     outputs = [Param("Y", "f32", ["N"], is_output=True)]
-    idict = ISADictionary.minimal_for_ops([
-        "enter_par", "end_block", "lazy_expr", "load_tensor",
-        "const_f", "cmp_f", "div_f", "neg_f", "add_f", "mask_f", "store_out",
-    ])
-    lid = {name: idict.find_local_id(name) for name in (
-        "enter_par", "end_block", "lazy_expr", "load_tensor",
-        "const_f", "cmp_f", "div_f", "neg_f", "add_f", "mask_f", "store_out",
-    )}
+    op_names = [
+        "enter_par", "end_block", "lazy_expr", "load_tensor", "load_slice", "vec_index",
+        "const_f", "const_i", "cmp_f", "cmp_i", "div_f", "neg_f", "add_f", "log_f",
+        "floordiv_i", "add_i", "mask_f", "mask_i", "mask_vec", "vec_binop",
+        "logic_and", "logic_or", "cast_f32", "store_out",
+    ]
+    idict = ISADictionary.minimal_for_ops(op_names)
+    lid = {name: idict.find_local_id(name) for name in op_names}
     cpu_adv = _CPUBatchVerifier(batch_size=32)
 
-    def _run_adv(label: str, body_words: List[List[int]], *, inp: Optional[Dict[str, Any]] = None,
-                 const_pool: Optional[List[float]] = None, expect_y0: Optional[float] = None) -> None:
+    def _assert_all_elems(label: str, actual: List[float], expected: List[float], *, rel_tol: float = 1e-6, abs_tol: float = 1e-5) -> None:
+        assert len(actual) == len(expected), f"[{label}] length mismatch {len(actual)} vs {len(expected)}"
+        for idx, (a, b) in enumerate(zip(actual, expected)):
+            assert math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol), (
+                f"[{label}] elem[{idx}] mismatch: got {a!r}, expected {b!r} (all={actual!r})"
+            )
+
+    def _run_adv(
+        label: str,
+        body_words: List[List[int]],
+        *,
+        expected: List[float],
+        inp: Optional[Dict[str, Any]] = None,
+        const_pool: Optional[List[float]] = None,
+        check_cpu: bool = True,
+        check_opt: bool = False,
+        check_roundtrip_v2: bool = False,
+        check_strict_fail_closed: bool = False,
+        rel_tol: float = 1e-6,
+    ) -> None:
         genes: List[int] = []
         words = (
             [[lid["enter_par"], 0, 0, 0, 5, 0], [lid["load_tensor"], 0, 10, 0, 0, 0]]
@@ -797,6 +822,7 @@ def test_adversarial_long_lazy_decoding() -> None:
         )
         for w in words:
             genes.extend(w)
+        t0 = time.perf_counter()
         prog = decode_gbean_v2(label, inputs, outputs, genes, isa_dict=idict, const_pool=const_pool)
         tp = typecheck_program(prog)
         # Expanding to `.bean` and re-parsing + recompiling MUST NOT hit RecursionError!
@@ -804,80 +830,380 @@ def test_adversarial_long_lazy_decoding() -> None:
         assert len(txt) > 0
         prog_reparsed = parse_bean_source(txt)
         tp_re = typecheck_program(prog_reparsed)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 10.0, f"[{label}] decode+format+reparse took {elapsed:.2f}s (expected bounded O(N))"
+
         case_inp = inp if inp is not None else {"X": [1.5, -2.0, 0.25]}
         dims = {"N": len(case_inp["X"])}
         res = interpret_bean_safe(tp, case_inp, dims)
         res_re = interpret_bean_safe(tp_re, case_inp, dims)
         assert res.ok and res_re.ok, f"[{label}] unexpected fault: {res.domain_fault} / {res_re.domain_fault}"
         assert res.outputs == res_re.outputs, f"[{label}] direct vs reparsed mismatch"
-        if expect_y0 is not None:
-            assert math.isclose(res.outputs["Y"][0], expect_y0, abs_tol=1e-6), (
-                f"[{label}] expected Y[0]={expect_y0}, got {res.outputs['Y'][0]}"
-            )
-        cpu_adv.enqueue(label, prog, prog_reparsed, dims, [case_inp], [res], require_cpu=True)
+        _assert_all_elems(f"{label}:direct", res.outputs["Y"], expected, rel_tol=rel_tol)
+        _assert_all_elems(f"{label}:reparsed", res_re.outputs["Y"], expected, rel_tol=rel_tol)
 
-    # 1. 1,000 consecutive unary ops inside lazy_expr(0) -> expand -> reparse -> compile CPU!
+        if check_opt:
+            opt_prog = optimize_program(prog_reparsed).optimized_program
+            res_opt = interpret_bean_safe(typecheck_program(opt_prog), case_inp, dims)
+            assert res_opt.ok, f"[{label}:opt] unexpected fault: {res_opt.domain_fault}"
+            _assert_all_elems(f"{label}:opt", res_opt.outputs["Y"], expected, rel_tol=rel_tol)
+
+        if check_roundtrip_v2:
+            gf_rt = GBeanFile.from_program_v2(prog_reparsed)
+            prog_rt = parse_gbean_source(format_gbean_file(gf_rt)).program
+            res_rt = interpret_bean_safe(typecheck_program(prog_rt), case_inp, dims)
+            assert res_rt.ok, f"[{label}:v2_rt] unexpected fault: {res_rt.domain_fault}"
+            _assert_all_elems(f"{label}:v2_rt", res_rt.outputs["Y"], expected, rel_tol=rel_tol)
+
+        if check_strict_fail_closed:
+            sc_c = derive_schedule_schema(tp_re, target="cpu")
+            q_c = sc_c.default_vector()
+            km_c = lower_typed_program(tp_re, "cpu", sc_c.unpack(q_c), q_c)
+            cpp_c = emit_cpu(km_c, label)
+            sres = verify_ml_strict(prog_reparsed, km_c, cpp_c, kernel_name=label)
+            assert not sres.ok, f"[{label}] strict_v1 MUST fail closed on unsupported LetExpr!"
+
+        if check_cpu:
+            cpu_adv.enqueue(label, prog, prog_reparsed, dims, [case_inp], [res], require_cpu=True)
+
+    xs_std = [1.5, -2.0, 0.25]
+    xs_div = [0.0, 2.0, -4.0, 0.5]
+
+    # 1. Lazy-evaluation overflow guarded-division regression (19-instruction genome):
+    #    mask(X[i] != 0.0, 512.0 / X[i], 3.0) on [0.0, 2.0, -4.0, 0.5]
+    #    MUST produce [3.0, 256.0, -128.0, 1024.0] (NOT [3.0, 128.0, -64.0, 512.0] and NOT NaN!).
     _run_adv(
-        "adv_unary_1000",
+        "adv_lazy_overflow_guarded_div",
+        [
+            [lid["const_f"], 0, 11, 0, 0, 0],                   # f11 = 0.0
+            [lid["cmp_f"], CMP_OPS.index("!="), 2, 10, 11, 0],  # b2 = (X[i] != 0.0)
+            [lid["lazy_expr"], 0, 0, 0, 0, 0],                  # begin lazy
+            [lid["const_f"], 0, 12, 1, 0, 0],                   # f12 = 1.0
+            [lid["div_f"], 0, 13, 12, 10, 0],                   # f13 = 1.0 / X[i]
+        ]
+        + [[lid["add_f"], 0, 13, 13, 13, 0]] * 9                # 9x doubling => 512.0 / X[i]
+        + [
+            [lid["const_f"], 0, 14, 2, 0, 0],                   # f14 = 3.0
+            [lid["lazy_expr"], 1, 0, 0, 0, 0],                  # end lazy
+            [lid["mask_f"], 0, 10, 2, 13, 14],                  # f10 = mask(b2, f13, 3.0)
+        ],
+        inp={"X": xs_div},
+        const_pool=[0.0, 1.0, 3.0],
+        expected=[3.0, 256.0, -128.0, 1024.0],
+        check_opt=True,
+        check_roundtrip_v2=True,
+        check_strict_fail_closed=True,
+    )
+
+    # 2. 1,000 consecutive unary negations (even => +X[i], NOT -X[i] from silent height truncation!)
+    _run_adv(
+        "adv_unary_1000_even",
         [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
         + [[lid["neg_f"], 0, 10, 10, 0, 0]] * 1000
         + [[lid["lazy_expr"], 1, 0, 0, 0, 0]],
+        inp={"X": xs_std},
+        expected=[1.5, -2.0, 0.25],
     )
-    # 2. 2,500 consecutive unary ops inside lazy_expr(0) (> 2x Python recursion limit)
+
+    # 3. 1,001 consecutive unary negations (odd => -X[i])
     _run_adv(
-        "adv_unary_2500",
+        "adv_unary_1001_odd",
+        [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
+        + [[lid["neg_f"], 0, 10, 10, 0, 0]] * 1001
+        + [[lid["lazy_expr"], 1, 0, 0, 0, 0]],
+        inp={"X": xs_std},
+        expected=[-1.5, 2.0, -0.25],
+    )
+
+    # 4. 2,500 consecutive unary negations (> 2.5x Python recursion limit, even => +X[i])
+    _run_adv(
+        "adv_unary_2500_even",
         [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
         + [[lid["neg_f"], 0, 10, 10, 0, 0]] * 2500
         + [[lid["lazy_expr"], 1, 0, 0, 0, 0]],
+        inp={"X": xs_std},
+        expected=[1.5, -2.0, 0.25],
     )
-    # 3. 1,000 consecutive self-doubling binary ops (2^1000 exponential DAG blowup if uncapped!)
+
+    # 5. 20x self-doubled guarded division (2^20 / X[i] = 1,048,576 / X[i], exact in FP32 & FP64!)
     _run_adv(
-        "adv_binop_dag_1000",
+        "adv_binop_doubling_20_guarded",
+        [
+            [lid["const_f"], 0, 11, 0, 0, 0],
+            [lid["cmp_f"], CMP_OPS.index("!="), 2, 10, 11, 0],
+            [lid["lazy_expr"], 0, 0, 0, 0, 0],
+            [lid["const_f"], 0, 12, 1, 0, 0],
+            [lid["div_f"], 0, 13, 12, 10, 0],
+        ]
+        + [[lid["add_f"], 0, 13, 13, 13, 0]] * 20
+        + [
+            [lid["const_f"], 0, 14, 2, 0, 0],
+            [lid["lazy_expr"], 1, 0, 0, 0, 0],
+            [lid["mask_f"], 0, 10, 2, 13, 14],
+        ],
+        inp={"X": xs_div},
+        const_pool=[0.0, 1.0, 3.0],
+        expected=[3.0, float(2**20) / 2.0, float(2**20) / -4.0, float(2**20) / 0.5],
+        check_opt=True,
+    )
+
+    # 6. 1,000 consecutive self-doubling binary ops (2^1000 * X[i], exact in IEEE FP64; O(N) decode!)
+    _run_adv(
+        "adv_binop_dag_1000_exact_fp64",
         [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
         + [[lid["add_f"], 0, 10, 10, 10, 0]] * 1000
         + [[lid["lazy_expr"], 1, 0, 0, 0, 0]],
+        inp={"X": [0.0, 1.5, -2.0, 0.25]},
+        expected=[0.0, 1.5 * (2.0**1000), -2.0 * (2.0**1000), 0.25 * (2.0**1000)],
+        check_cpu=False,  # 2^1000 exceeds IEEE FP32 max (3.4e38) by design
+        rel_tol=1e-12,
     )
-    # 4. 1,000 consecutive ternary mask_f self-tripling ops (3^1000 blowup if uncapped!)
+
+    # 7. 1,000 consecutive finite additions on guarded 1/X[i] (1/X[i] + 250.0)
+    _run_adv(
+        "adv_add_1000_guarded_div",
+        [
+            [lid["const_f"], 0, 11, 0, 0, 0],
+            [lid["cmp_f"], CMP_OPS.index("!="), 2, 10, 11, 0],
+            [lid["lazy_expr"], 0, 0, 0, 0, 0],
+            [lid["const_f"], 0, 12, 3, 0, 0],    # 0.25
+            [lid["const_f"], 0, 14, 1, 0, 0],    # 1.0
+            [lid["div_f"], 0, 13, 14, 10, 0],
+        ]
+        + [[lid["add_f"], 0, 13, 13, 12, 0]] * 1000
+        + [
+            [lid["const_f"], 0, 15, 2, 0, 0],    # 3.0
+            [lid["lazy_expr"], 1, 0, 0, 0, 0],
+            [lid["mask_f"], 0, 10, 2, 13, 15],
+        ],
+        inp={"X": xs_div},
+        const_pool=[0.0, 1.0, 3.0, 0.25],
+        expected=[3.0, 250.5, 249.75, 252.0],
+        check_opt=True,
+    )
+
+    # 8. 1,000 consecutive ternary mask_f self-tripling ops (3^1000 blowup if uncapped!)
     _run_adv(
         "adv_mask_dag_1000",
         [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
         + [[lid["mask_f"], 0, 10, 0, 10, 10]] * 1000
         + [[lid["lazy_expr"], 1, 0, 0, 0, 0]],
+        inp={"X": xs_std},
+        expected=[1.5, -2.0, 0.25],
     )
-    # 5. 1,000 nested lazy_expr(0) + 1,000 unary ops + 1,000 lazy_expr(1) (unsaturated counter!)
+
+    # 9. 1,000 nested lazy_expr(0) + 1,001 unary negs + 1,000 lazy_expr(1) (unsaturated counter!)
     _run_adv(
-        "adv_depth_1000",
+        "adv_depth_1000_odd",
         [[lid["lazy_expr"], 0, 0, 0, 0, 0]] * 1000
-        + [[lid["neg_f"], 0, 10, 10, 0, 0]] * 1000
+        + [[lid["neg_f"], 0, 10, 10, 0, 0]] * 1001
         + [[lid["lazy_expr"], 1, 0, 0, 0, 0]] * 1000,
+        inp={"X": xs_std},
+        expected=[-1.5, 2.0, -0.25],
     )
-    # 6. Lazy-evaluation overflow guarded-division regression (19-instruction genome):
-    #    mask(X[i] != 0.0, <9x self-doubled 1.0/X[i] exceeding 512 nodes>, 3.0)
-    #    MUST return 3.0 on X[0]=0.0 across interpreter, reparsed `.bean`, AND compiled CPU (NO NaN!).
-    #    `const_pool`: [0.0, 1.0, 3.0]
+
+    # 10. Nested lazy branches with shared outer branch-local binding (512/X[i]) and inner (512*log(X[i]))
     _run_adv(
-        "adv_lazy_overflow_guarded_div",
+        "adv_nested_lazy_shared_outer",
         [
-            [lid["const_f"], 0, 11, 0, 0, 0],          # f11 = 0.0
-            [lid["cmp_f"], 5, 2, 10, 11, 0],           # b2 = (X[i] != 0.0) (CMP_OPS[5] == '!=')
-            [lid["lazy_expr"], 0, 0, 0, 0, 0],         # begin lazy
-            [lid["const_f"], 0, 12, 1, 0, 0],          # f12 = 1.0 (lazy)
-            [lid["div_f"], 0, 13, 12, 10, 0],          # f13 = 1.0 / X[i] (3 nodes, lazy!)
+            [lid["const_f"], 0, 11, 0, 0, 0],
+            [lid["cmp_f"], CMP_OPS.index("!="), 2, 10, 11, 0],
+            [lid["lazy_expr"], 0, 0, 0, 0, 0],
+            [lid["const_f"], 0, 12, 1, 0, 0],
+            [lid["div_f"], 0, 13, 12, 10, 0],
         ]
-        + [[lid["add_f"], 0, 13, 13, 13, 0]] * 9       # 9th add would be 1023 > 512 nodes!
+        + [[lid["add_f"], 0, 13, 13, 13, 0]] * 9
         + [
-            [lid["const_f"], 0, 14, 2, 0, 0],          # f14 = 3.0 (lazy)
-            [lid["lazy_expr"], 1, 0, 0, 0, 0],         # end lazy
-            [lid["mask_f"], 0, 10, 2, 13, 14],         # f10 = mask(b2, f13, 3.0)
+            [lid["cmp_f"], CMP_OPS.index(">"), 3, 10, 11, 0],
+            [lid["lazy_expr"], 0, 0, 0, 0, 0],
+            [lid["log_f"], 0, 14, 10, 0, 0],
+        ]
+        + [[lid["add_f"], 0, 14, 14, 14, 0]] * 9
+        + [
+            [lid["add_f"], 0, 15, 13, 14, 0],
+            [lid["lazy_expr"], 1, 0, 0, 0, 0],
+            [lid["mask_f"], 0, 16, 3, 15, 13],
+            [lid["const_f"], 0, 17, 2, 0, 0],
+            [lid["lazy_expr"], 1, 0, 0, 0, 0],
+            [lid["mask_f"], 0, 10, 2, 16, 17],
         ],
-        inp={"X": [0.0, 2.0, -4.0]},
+        inp={"X": [0.0, -2.0, 2.0, 1.0]},
         const_pool=[0.0, 1.0, 3.0],
-        expect_y0=3.0,
+        expected=[3.0, -256.0, 256.0 + 512.0 * math.log(2.0), 512.0],
+        check_opt=True,
     )
+
+    # 11. Malformed mutated genome omitting lazy_expr(1) before mask_f (still stays strictly lazy!)
+    _run_adv(
+        "adv_missing_lazy_close",
+        [
+            [lid["const_f"], 0, 11, 0, 0, 0],
+            [lid["cmp_f"], CMP_OPS.index("!="), 2, 10, 11, 0],
+            [lid["lazy_expr"], 0, 0, 0, 0, 0],
+            [lid["const_f"], 0, 12, 1, 0, 0],
+            [lid["div_f"], 0, 13, 12, 10, 0],
+        ]
+        + [[lid["add_f"], 0, 13, 13, 13, 0]] * 9
+        + [
+            [lid["const_f"], 0, 14, 2, 0, 0],
+            [lid["mask_f"], 0, 10, 2, 13, 14],
+            [lid["lazy_expr"], 1, 0, 0, 0, 0],
+        ],
+        inp={"X": xs_div},
+        const_pool=[0.0, 1.0, 3.0],
+        expected=[3.0, 256.0, -128.0, 1024.0],
+    )
+
+    # 12. Same spilled lazy register consumed by TWO separate mask_f instructions (SSA alpha-renaming!)
+    _run_adv(
+        "adv_shared_spill_two_masks",
+        [
+            [lid["const_f"], 0, 11, 0, 0, 0],
+            [lid["cmp_f"], CMP_OPS.index("!="), 2, 10, 11, 0],
+            [lid["cmp_f"], CMP_OPS.index(">"), 3, 10, 11, 0],
+            [lid["lazy_expr"], 0, 0, 0, 0, 0],
+            [lid["const_f"], 0, 12, 1, 0, 0],
+            [lid["div_f"], 0, 13, 12, 10, 0],
+        ]
+        + [[lid["add_f"], 0, 13, 13, 13, 0]] * 9
+        + [
+            [lid["const_f"], 0, 14, 2, 0, 0],   # 3.0
+            [lid["const_f"], 0, 15, 3, 0, 0],   # 5.0
+            [lid["lazy_expr"], 1, 0, 0, 0, 0],
+            [lid["mask_f"], 0, 16, 2, 13, 14],
+            [lid["mask_f"], 0, 17, 3, 13, 15],
+            [lid["add_f"], 0, 10, 16, 17, 0],
+        ],
+        inp={"X": [0.0, -2.0, 2.0]},
+        const_pool=[0.0, 1.0, 3.0, 5.0],
+        expected=[8.0, -251.0, 512.0],
+    )
+
+    # 13. Short-circuit `&&` with overflowing guarded `log(X[i])` on RHS
+    _run_adv(
+        "adv_short_circuit_and_overflow",
+        [
+            [lid["const_f"], 0, 11, 0, 0, 0],
+            [lid["cmp_f"], CMP_OPS.index(">"), 2, 10, 11, 0],
+            [lid["lazy_expr"], 0, 0, 0, 0, 0],
+            [lid["log_f"], 0, 12, 10, 0, 0],
+        ]
+        + [[lid["add_f"], 0, 12, 12, 12, 0]] * 9
+        + [
+            [lid["cmp_f"], CMP_OPS.index(">"), 3, 12, 11, 0],
+            [lid["lazy_expr"], 1, 0, 0, 0, 0],
+            [lid["logic_and"], 0, 4, 2, 3, 0],
+            [lid["const_f"], 0, 13, 1, 0, 0],
+            [lid["const_f"], 0, 14, 2, 0, 0],
+            [lid["mask_f"], 0, 10, 4, 13, 14],
+        ],
+        inp={"X": [-5.0, 0.0, 0.5, 2.0]},
+        const_pool=[0.0, 1.0, 3.0],
+        expected=[3.0, 3.0, 3.0, 1.0],
+    )
+
+    # 14. Guarded integer `floordiv` overflow inside `mask_i` (verifies `KLetExpr` + `__bean_fault`!)
+    ins_i = [Param("X", "f32", ["N"]), Param("M", "i32", ["N"])]
+    w_int = [
+        [lid["enter_par"], 0, 0, 0, 0, 0],
+        [lid["load_tensor"], 1, 10, 0, 0, 0],
+        [lid["const_i"], 0, 11, 0, 0, 0],
+        [lid["cmp_i"], CMP_OPS.index("!="), 2, 10, 11, 0],
+        [lid["lazy_expr"], 0, 0, 0, 0, 0],
+        [lid["const_i"], 1, 12, 0, 100, 0],
+        [lid["floordiv_i"], 0, 13, 12, 10, 0],
+    ] + [[lid["add_i"], 0, 13, 13, 13, 0]] * 9 + [
+        [lid["const_i"], 1, 14, 0, 7, 0],
+        [lid["lazy_expr"], 1, 0, 0, 0, 0],
+        [lid["mask_i"], 0, 15, 2, 13, 14],
+        [lid["cast_f32"], 0, 16, 15, 0, 0],
+        [lid["store_out"], 0, 16, 0, 0, 0],
+        [lid["end_block"], 0, 0, 0, 0, 0],
+    ]
+    p_int = decode_gbean_v2("adv_int_floordiv_overflow", ins_i, outputs, [b for w in w_int for b in w], isa_dict=idict)
+    p_int_re = parse_bean_source(format_bean(p_int))
+    int_inp = {"X": [0.0, 0.0, 0.0], "M": [0, 4, -5]}
+    int_res = interpret_bean_safe(typecheck_program(p_int), int_inp, {"N": 3})
+    int_res_re = interpret_bean_safe(typecheck_program(p_int_re), int_inp, {"N": 3})
+    assert int_res.ok and int_res_re.ok
+    _assert_all_elems("adv_int_floordiv_overflow", int_res.outputs["Y"], [7.0, 12800.0, -10240.0])
+    assert int_res.outputs == int_res_re.outputs
+    cpu_adv.enqueue("adv_int_floordiv_overflow", p_int, p_int_re, {"N": 3}, [int_inp], [int_res], require_cpu=True)
+
+    # 15. Vector `mask_vec` overflow (`mask(X[r,c] > 0, 1024 * X[r,:], X[r,:])[c]`)
+    ins_v = [Param("X", "f32", ["N", "D"])]
+    outs_v = [Param("Y", "f32", ["N", "D"], is_output=True)]
+    w_vec = [
+        [lid["enter_par"], 0, 0, 0, 0, 0],
+        [lid["load_slice"], 0, 0, 0, 0, 0],
+        [lid["const_f"], 0, 11, 0, 0, 0],
+        [lid["enter_par"], 0, 0, 1, 0, 0],
+        [lid["load_tensor"], 0, 10, 0, 0, 0],
+        [lid["cmp_f"], CMP_OPS.index(">"), 2, 10, 11, 0],
+        [lid["lazy_expr"], 0, 0, 0, 0, 0],
+        [lid["vec_binop"], 0, 1, 0, 0, 0],
+    ] + [[lid["vec_binop"], 0, 1, 1, 1, 0]] * 9 + [
+        [lid["lazy_expr"], 1, 0, 0, 0, 0],
+        [lid["mask_vec"], 0, 2, 2, 1, 0],
+        [lid["vec_index"], 0, 12, 2, 0, 0],
+        [lid["store_out"], 0, 12, 0, 0, 0],
+        [lid["end_block"], 0, 0, 0, 0, 0],
+        [lid["end_block"], 0, 0, 0, 0, 0],
+    ]
+    p_vec = decode_gbean_v2("adv_vec_mask_overflow", ins_v, outs_v, [b for w in w_vec for b in w], isa_dict=idict)
+    p_vec_re = parse_bean_source(format_bean(p_vec))
+    vec_inp = {"X": [-1.0, 2.0, 0.0, 0.5]}
+    vec_res = interpret_bean_safe(typecheck_program(p_vec), vec_inp, {"N": 2, "D": 2})
+    vec_res_re = interpret_bean_safe(typecheck_program(p_vec_re), vec_inp, {"N": 2, "D": 2})
+    assert vec_res.ok and vec_res_re.ok
+    _assert_all_elems("adv_vec_mask_overflow", vec_res.outputs["Y"], [-1.0, 2048.0, 0.0, 512.0])
+    assert vec_res.outputs == vec_res_re.outputs
+    cpu_adv.enqueue("adv_vec_mask_overflow", p_vec, p_vec_re, {"N": 2, "D": 2}, [vec_inp], [vec_res], require_cpu=True)
+
+    # 16. Total-decoding overflow-heavy random-byte fuzz (100 long genomes with lazy_expr + chaining)
+    rng_f = random.Random(20261220)
+    full_d = ISADictionary.full_universal()
+    f_lazy = full_d.find_local_id("lazy_expr")
+    f_add = full_d.find_local_id("add_f")
+    f_neg = full_d.find_local_id("neg_f")
+    f_mask = full_d.find_local_id("mask_f")
+    fuzz_ins = [Param("X", "f32", ["N", "D"]), Param("M", "i32", ["N"])]
+    fuzz_outs = [Param("Y", "f32", ["N", "D"], is_output=True)]
+    spill_hits = 0
+    for ti in range(100):
+        fg: List[int] = []
+        for _ in range(rng_f.randint(140, 220)):
+            u = rng_f.random()
+            if u < 0.08:
+                fg.extend([f_lazy, 0, 0, 0, 0, 0])
+            elif u < 0.12:
+                fg.extend([f_lazy, 1, 0, 0, 0, 0])
+            elif u < 0.35:
+                sl = rng_f.randrange(4)
+                fg.extend([f_add if rng_f.random() < 0.5 else f_neg, 0, sl, sl, sl, 0])
+            elif u < 0.42:
+                fg.extend([f_mask, 0, rng_f.randrange(4), rng_f.randrange(4), rng_f.randrange(4), rng_f.randrange(4)])
+            else:
+                fg.extend([rng_f.randrange(256) for _ in range(6)])
+        fp = decode_gbean_v2(f"fuzz_lazy_{ti}", fuzz_ins, fuzz_outs, fg, isa_dict=full_d)
+        ftp = typecheck_program(fp)
+        ftxt = format_bean(fp)
+        if "lv0" in ftxt:
+            spill_hits += 1
+        fp2 = parse_bean_source(ftxt)
+        ftp2 = typecheck_program(fp2)
+        fr1 = interpret_bean_safe(ftp, {"X": [0.0, 1.5, -2.0, 0.5], "M": [0, 1]}, {"N": 2, "D": 2})
+        fr2 = interpret_bean_safe(ftp2, {"X": [0.0, 1.5, -2.0, 0.5], "M": [0, 1]}, {"N": 2, "D": 2})
+        assert fr1.ok == fr2.ok and fr1.domain_fault == fr2.domain_fault, f"[fuzz_lazy_{ti}] fault mismatch"
+        if fr1.ok:
+            assert fr1.outputs == fr2.outputs, f"[fuzz_lazy_{ti}] output mismatch"
+    assert spill_hits >= 10, f"Expected >=10 fuzz genomes to exercise LetExpr spills, got {spill_hits}"
+
     cpu_adv.flush()
     print(
-        f"  PASS: 6/6 adversarial lazy-overflow & long-expression decoding/expand/reparse/CPU tests "
-        f"({cpu_adv.total_compiled} kernels, {cpu_adv.total_evals} CPU runs) passed with 0 errors."
+        f"  PASS: 15/15 adversarial branch-local lazy-binding tests + 100/100 overflow-heavy fuzz genomes "
+        f"({spill_hits} spilled to LetExpr; {cpu_adv.total_compiled} CPU kernels, {cpu_adv.total_evals} CPU runs) "
+        f"verified element-by-element with 0 errors."
     )
 
 

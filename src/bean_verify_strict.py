@@ -348,6 +348,8 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str], tensor_shapes: Dict[str, L
             f"(SrcMLExpr.mask {_ml_expr_to_lean(e.cond, dim_syms, tensor_shapes)} "
             f"{_ml_expr_to_lean(e.true_val, dim_syms, tensor_shapes)} {_ml_expr_to_lean(e.false_val, dim_syms, tensor_shapes)})"
         )
+    if isinstance(e, ast.LetExpr):
+        raise ValueError("Unsupported branch-local LetExpr in strict_v1 ML verification (fail-closed)")
     if isinstance(e, ast.ContractExpr):
         l = e.lhs
         r = e.rhs
@@ -557,6 +559,8 @@ def _alg_expr_to_lean(
         t = _alg_expr_to_lean(e.true_val, int_vars, bool_vars, idx_vars, dim_syms, tensor_shapes, prefer_512)
         f = _alg_expr_to_lean(e.false_val, int_vars, bool_vars, idx_vars, dim_syms, tensor_shapes, prefer_512)
         return f"(AlgExpr.maskF {c} {t} {f})"
+    if isinstance(e, ast.LetExpr):
+        raise ValueError("Unsupported branch-local LetExpr in strict_v1 algorithmic verification (fail-closed)")
     if isinstance(e, ast.SafeIdxExpr):
         sm = "SafeIdxOp.clampIdx" if e.op == "clamp_idx" else "SafeIdxOp.wrapIdx"
         arg = _alg_expr_to_lean(e.expr, int_vars, bool_vars, idx_vars, dim_syms, tensor_shapes, prefer_512, expect_int=True)
@@ -841,6 +845,8 @@ def _kexpr_to_lean(e: kir_mod.KExpr, prefer_512: bool = False) -> str:
             f"(KExpr.select {_kexpr_to_lean(e.cond, prefer_512)} "
             f"{_kexpr_to_lean(e.true_val, prefer_512)} {_kexpr_to_lean(e.false_val, prefer_512)})"
         )
+    if isinstance(e, kir_mod.KLetExpr):
+        raise ValueError("Unsupported branch-local KLetExpr in strict_v1 KIR verification (fail-closed)")
     if isinstance(e, kir_mod.KLoadGmem):
         return (
             f"(KExpr.loadGmem {_lean_str(e.tensor)} {_kexpr_to_lean(e.offset_u64, prefer_512)} "

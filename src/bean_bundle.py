@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from bean_ast import (
     BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, ForStmt,
-    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
+    GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     Param, ParStmt, PopOpExpr, RandExpr, SafeIdxExpr, Stmt, StoreStmt,
     TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
@@ -76,6 +76,9 @@ def _subst_consts_expr(e: Expr, env: Dict[str, float], shadowed: Set[str]) -> Ex
             _subst_consts_expr(e.true_val, env, shadowed),
             _subst_consts_expr(e.false_val, env, shadowed),
         )
+    if isinstance(e, LetExpr):
+        nb, sh2 = _subst_consts_stmts(e.stmts, env, shadowed)
+        return LetExpr([s for s in nb if isinstance(s, LetStmt)], _subst_consts_expr(e.result, env, sh2))
     if isinstance(e, ContractExpr):
         return ContractExpr(
             e.node_id,
