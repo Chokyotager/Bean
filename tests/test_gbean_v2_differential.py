@@ -766,8 +766,12 @@ def test_explicit_counterexamples() -> None:
 
 
 def test_adversarial_long_lazy_decoding() -> None:
-    """Adversarial total-decoding tests verifying recursion-limit & exponential-DAG safety
-    under MAX_LAZY_EXPR_NODES=512 with unsaturated `lazy_depth`."""
+    """Adversarial total-decoding tests verifying:
+      1. Recursion-limit & exponential-DAG safety under MAX_LAZY_EXPR_NODES=512 with
+         unsaturated `lazy_depth` — BOTH directly AND after expanding to `.bean` and re-parsing!
+      2. Strict lazy-overflow safety: overflowing a lazy expression (>512 nodes) NEVER hoists
+         guarded operations (e.g. `1.0 / X[i]`) to eager `let`s (no premature division / NaN on CPU!).
+    """
     from bean_gbean_v2 import ISADictionary, MAX_LAZY_EXPR_NODES, decode_gbean_v2
 
     assert MAX_LAZY_EXPR_NODES == 512, f"Expected MAX_LAZY_EXPR_NODES=512, got {MAX_LAZY_EXPR_NODES}"
@@ -775,14 +779,16 @@ def test_adversarial_long_lazy_decoding() -> None:
     outputs = [Param("Y", "f32", ["N"], is_output=True)]
     idict = ISADictionary.minimal_for_ops([
         "enter_par", "end_block", "lazy_expr", "load_tensor",
-        "neg_f", "add_f", "mask_f", "store_out",
+        "const_f", "cmp_f", "div_f", "neg_f", "add_f", "mask_f", "store_out",
     ])
     lid = {name: idict.find_local_id(name) for name in (
         "enter_par", "end_block", "lazy_expr", "load_tensor",
-        "neg_f", "add_f", "mask_f", "store_out",
+        "const_f", "cmp_f", "div_f", "neg_f", "add_f", "mask_f", "store_out",
     )}
+    cpu_adv = _CPUBatchVerifier(batch_size=32)
 
-    def _run_adv(label: str, body_words: List[List[int]]) -> None:
+    def _run_adv(label: str, body_words: List[List[int]], *, inp: Optional[Dict[str, Any]] = None,
+                 const_pool: Optional[List[float]] = None, expect_y0: Optional[float] = None) -> None:
         genes: List[int] = []
         words = (
             [[lid["enter_par"], 0, 0, 0, 5, 0], [lid["load_tensor"], 0, 10, 0, 0, 0]]
@@ -791,14 +797,26 @@ def test_adversarial_long_lazy_decoding() -> None:
         )
         for w in words:
             genes.extend(w)
-        prog = decode_gbean_v2(label, inputs, outputs, genes, isa_dict=idict)
+        prog = decode_gbean_v2(label, inputs, outputs, genes, isa_dict=idict, const_pool=const_pool)
         tp = typecheck_program(prog)
+        # Expanding to `.bean` and re-parsing + recompiling MUST NOT hit RecursionError!
         txt = format_bean(prog)
         assert len(txt) > 0
-        res = interpret_bean_safe(tp, {"X": [1.5, -2.0, 0.25]}, {"N": 3})
-        assert res.ok, f"[{label}] unexpected fault: {res.domain_fault}: {res.error}"
+        prog_reparsed = parse_bean_source(txt)
+        tp_re = typecheck_program(prog_reparsed)
+        case_inp = inp if inp is not None else {"X": [1.5, -2.0, 0.25]}
+        dims = {"N": len(case_inp["X"])}
+        res = interpret_bean_safe(tp, case_inp, dims)
+        res_re = interpret_bean_safe(tp_re, case_inp, dims)
+        assert res.ok and res_re.ok, f"[{label}] unexpected fault: {res.domain_fault} / {res_re.domain_fault}"
+        assert res.outputs == res_re.outputs, f"[{label}] direct vs reparsed mismatch"
+        if expect_y0 is not None:
+            assert math.isclose(res.outputs["Y"][0], expect_y0, abs_tol=1e-6), (
+                f"[{label}] expected Y[0]={expect_y0}, got {res.outputs['Y'][0]}"
+            )
+        cpu_adv.enqueue(label, prog, prog_reparsed, dims, [case_inp], [res], require_cpu=True)
 
-    # 1. 1,000 consecutive unary ops inside lazy_expr(0)
+    # 1. 1,000 consecutive unary ops inside lazy_expr(0) -> expand -> reparse -> compile CPU!
     _run_adv(
         "adv_unary_1000",
         [[lid["lazy_expr"], 0, 0, 0, 0, 0]]
@@ -833,7 +851,34 @@ def test_adversarial_long_lazy_decoding() -> None:
         + [[lid["neg_f"], 0, 10, 10, 0, 0]] * 1000
         + [[lid["lazy_expr"], 1, 0, 0, 0, 0]] * 1000,
     )
-    print("  PASS: 5/5 adversarial long-expression lazy decoding tests (up to 2,500 unary ops & 2^1000 DAGs) passed with 0 RecursionErrors.")
+    # 6. Lazy-evaluation overflow guarded-division regression (19-instruction genome):
+    #    mask(X[i] != 0.0, <9x self-doubled 1.0/X[i] exceeding 512 nodes>, 3.0)
+    #    MUST return 3.0 on X[0]=0.0 across interpreter, reparsed `.bean`, AND compiled CPU (NO NaN!).
+    #    `const_pool`: [0.0, 1.0, 3.0]
+    _run_adv(
+        "adv_lazy_overflow_guarded_div",
+        [
+            [lid["const_f"], 0, 11, 0, 0, 0],          # f11 = 0.0
+            [lid["cmp_f"], 5, 2, 10, 11, 0],           # b2 = (X[i] != 0.0) (CMP_OPS[5] == '!=')
+            [lid["lazy_expr"], 0, 0, 0, 0, 0],         # begin lazy
+            [lid["const_f"], 0, 12, 1, 0, 0],          # f12 = 1.0 (lazy)
+            [lid["div_f"], 0, 13, 12, 10, 0],          # f13 = 1.0 / X[i] (3 nodes, lazy!)
+        ]
+        + [[lid["add_f"], 0, 13, 13, 13, 0]] * 9       # 9th add would be 1023 > 512 nodes!
+        + [
+            [lid["const_f"], 0, 14, 2, 0, 0],          # f14 = 3.0 (lazy)
+            [lid["lazy_expr"], 1, 0, 0, 0, 0],         # end lazy
+            [lid["mask_f"], 0, 10, 2, 13, 14],         # f10 = mask(b2, f13, 3.0)
+        ],
+        inp={"X": [0.0, 2.0, -4.0]},
+        const_pool=[0.0, 1.0, 3.0],
+        expect_y0=3.0,
+    )
+    cpu_adv.flush()
+    print(
+        f"  PASS: 6/6 adversarial lazy-overflow & long-expression decoding/expand/reparse/CPU tests "
+        f"({cpu_adv.total_compiled} kernels, {cpu_adv.total_evals} CPU runs) passed with 0 errors."
+    )
 
 
 # ---------------------------------------------------------------------------

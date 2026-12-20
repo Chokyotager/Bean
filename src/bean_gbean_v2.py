@@ -527,7 +527,7 @@ def _monoid_state_types_for(comps: Tuple[str, ...], vec_dim: Optional[str]) -> L
 CANONICAL_V2_BANKS: Tuple[int, int, int] = (MAX_F_SLOTS, MAX_B_SLOTS, MAX_OPT_SLOTS)
 V14_WIDE_V2_BANKS: Tuple[int, int, int] = (256, 64, 16)
 MAX_LAZY_EXPR_NODES = 512
-MAX_LAZY_EXPR_HEIGHT = 200
+MAX_LAZY_EXPR_HEIGHT = 128
 
 
 def _v2_expr_within_limits(ex: Expr, max_nodes: int, max_height: int) -> bool:
@@ -901,12 +901,12 @@ def decode_gbean_v2(
         return any(fr.kind in ("tile_fold", "scan_fold") for fr in stack)
 
     def emit_let(rhs: Expr, bank: str, dst: int, *, dim: Optional[str] = None, extra: Any = None) -> Expr:
-        use_lazy = (
-            lazy_depth > 0
-            and bank not in ("mat", "view")
-            and _v2_expr_within_limits(rhs, MAX_LAZY_EXPR_NODES, MAX_LAZY_EXPR_HEIGHT)
-        )
-        if use_lazy:
+        if lazy_depth > 0:
+            # Strict lazy-scope invariant: NEVER hoist an instruction inside `lazy_depth > 0`
+            # to an eager `LetStmt`! If `rhs` exceeds decoder node/height limits (or targets
+            # `mat`/`view`), treat it as a neutral no-op so guarded operations never run eagerly.
+            if bank in ("mat", "view") or not _v2_expr_within_limits(rhs, MAX_LAZY_EXPR_NODES, MAX_LAZY_EXPR_HEIGHT):
+                return NumLit(0.0)
             ref: Expr = rhs
         else:
             vn = fresh("v")

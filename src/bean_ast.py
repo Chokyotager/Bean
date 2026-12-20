@@ -482,20 +482,30 @@ class BeanParser:
             return self.parse_tile_fold()
         if self.peek().text == "scan_fold":
             return self.parse_scan_fold()
-        return self.parse_or()
+        return self.parse_binop(1)
 
-    def parse_or(self) -> Expr:
-        e = self.parse_and()
-        while self.peek().text == "||":
-            op = self.eat().text
-            e = BinOp(op, e, self.parse_and())
-        return e
+    _BINOP_PREC: Dict[str, int] = {
+        "||": 1,
+        "&&": 2,
+        "==": 3, "!=": 3, "<": 3, "<=": 3, ">": 3, ">=": 3,
+        "+": 4, "-": 4,
+        "*": 5, "/": 5, "%": 5,
+    }
 
-    def parse_and(self) -> Expr:
-        e = self.parse_cmp()
-        while self.peek().text == "&&":
-            op = self.eat().text
-            e = BinOp(op, e, self.parse_cmp())
+    def parse_binop(self, min_prec: int) -> Expr:
+        # Iterative unary prefix parsing + precedence-climbing binary parsing:
+        # uses 1 stack frame across all precedence levels (instead of 6) so deeply
+        # nested expanded `.bean` expressions never hit Python's recursion limit.
+        e = self.parse_unary()
+        while True:
+            tok_txt = self.peek().text
+            prec = self._BINOP_PREC.get(tok_txt, 0)
+            if prec < min_prec:
+                break
+            self.eat()
+            op = "mod" if tok_txt == "%" else tok_txt
+            rhs = self.parse_binop(prec + 1)
+            e = BinOp(op, e, rhs)
         return e
 
     def parse_tile_fold(self) -> TileFoldExpr:
@@ -527,7 +537,7 @@ class BeanParser:
         reset_cond: Optional[Expr] = None
         if self.peek().text == "reset":
             self.eat("reset")
-            reset_cond = self.parse_or()
+            reset_cond = self.parse_binop(1)
         self.eat("using")
         monoid = self.parse_monoid_name()
         self.eat("{")
@@ -554,35 +564,14 @@ class BeanParser:
             return f"{name}({', '.join(args)})"
         return name
 
-    def parse_cmp(self) -> Expr:
-        e = self.parse_add()
-        while self.peek().text in ("==", "!=", "<", "<=", ">", ">="):
-            op = self.eat().text
-            e = BinOp(op, e, self.parse_add())
-        return e
-
-    def parse_add(self) -> Expr:
-        e = self.parse_mul()
-        while self.peek().text in ("+", "-"):
-            op = self.eat().text
-            e = BinOp(op, e, self.parse_mul())
-        return e
-
-    def parse_mul(self) -> Expr:
-        e = self.parse_unary()
-        while self.peek().text in ("*", "/", "%"):
-            op = self.eat().text
-            e = BinOp("mod" if op == "%" else op, e, self.parse_unary())
-        return e
-
     def parse_unary(self) -> Expr:
-        if self.peek().text == "-":
-            self.eat("-")
-            return UnaryOp("-", self.parse_unary())
-        if self.peek().text == "!":
-            self.eat("!")
-            return UnaryOp("!", self.parse_unary())
-        return self.parse_primary()
+        ops: List[str] = []
+        while self.peek().text in ("-", "!"):
+            ops.append(self.eat().text)
+        e = self.parse_primary()
+        for op in reversed(ops):
+            e = UnaryOp(op, e)
+        return e
 
     def parse_primary(self) -> Expr:
         t = self.peek()
