@@ -36,7 +36,11 @@ from bean_emit import emit_cpu, emit_cuda, emit_rocm
 from bean_emit_pytorch import emit_pytorch
 from bean_interval import FoldSkipPlan, collect_program_skip_plans
 from bean_gbean import format_bean
-from bean_verify_strict import verify_interval_skip_strict, verify_ml_strict
+from bean_verify_strict import (
+    verify_dispatch_implies_strict,
+    verify_interval_skip_strict,
+    verify_ml_strict,
+)
 
 
 DTYPE_CODE: Dict[str, int] = {"f32": 0, "f16": 1, "bf16": 2}
@@ -264,6 +268,21 @@ class WorkloadRule:
         if self.is_default and (self.mode_eq or self.dim_bounds):
             raise BeanCompileError("Default fallback WorkloadRule must not restrict mode_eq or dim_bounds")
 
+    def implies_mode_consts(self, mode_consts: Dict[str, Any]) -> Tuple[bool, str]:
+        """Return `(True, 'ok')` iff this dispatch rule logically implies EVERY compile-time mode constant."""
+        for k, val in sorted(mode_consts.items()):
+            if k not in self.mode_eq:
+                return False, (
+                    f"Dispatch rule {self.to_dict()} does not imply specialization assumption "
+                    f"{k} == {val!r} (missing {k!r} in rule.mode_eq)"
+                )
+            if int(self.mode_eq[k]) != int(val):
+                return False, (
+                    f"Dispatch rule requires {k} == {self.mode_eq[k]} which contradicts "
+                    f"specialization assumption {k} == {val!r}"
+                )
+        return True, "ok"
+
     @property
     def specificity(self) -> int:
         if self.is_default:
@@ -414,6 +433,9 @@ def build_pareto_variant(
         code = emit_rocm(km, sym)
 
     eff_rule = rule if rule is not None else WorkloadRule(dtype=dtype, mode_eq=mc, is_default=(not mc))
+    ok_imp, imp_err = eff_rule.implies_mode_consts(mc)
+    if not ok_imp:
+        raise BeanCompileError(f"Variant {vid!r}: {imp_err}")
     return ParetoVariant(
         variant_id=vid,
         target=target,
@@ -510,6 +532,15 @@ class ParetoArchive:
                 return False, f"Invalid rule on {v.variant_id!r}: {exc}"
             if v.rule.dtype != v.dtype:
                 return False, f"Variant {v.variant_id!r} dtype {v.dtype!r} != rule dtype {v.rule.dtype!r}"
+            if v.specialized.float_dtype != v.rule.dtype:
+                return False, (
+                    f"Variant {v.variant_id!r} specialized float dtype {v.specialized.float_dtype!r} "
+                    f"!= rule dtype {v.rule.dtype!r}"
+                )
+            for mc_src, mc_label in ((v.mode_consts, "mode_consts"), (v.specialized.mode_consts, "specialized.mode_consts")):
+                ok_imp, imp_err = v.rule.implies_mode_consts(mc_src)
+                if not ok_imp:
+                    return False, f"Variant {v.variant_id!r} ({mc_label}): {imp_err}"
             if v.kernel_module.dim_args != base_tp.dims:
                 return False, f"Variant {v.variant_id!r} dim_args {v.kernel_module.dim_args} != base {base_tp.dims}"
             if len(v.kernel_module.params) != len(self.base_program.all_params()):
@@ -551,10 +582,30 @@ class ParetoArchive:
         timeout_s: int = 90,
     ) -> Dict[str, Any]:
         """Run Lean 4 `strict_v1` verification across EVERY variant in the archive (fail-closed)."""
+        ok_tot, tot_err = self.verify_dispatch_totality()
+        if not ok_tot:
+            for v in self.variants:
+                v.strict_verified = False
+                v.strict_error = f"Dispatch soundness/totality failed: {tot_err}"
+            return {
+                "all_strict_verified": False,
+                "dispatch_error": tot_err,
+                "variants": {v.variant_id: {"strict_verified": False, "error": v.strict_error} for v in self.variants},
+            }
         all_ok = True
         reports: Dict[str, Dict[str, Any]] = {}
         for v in self.variants:
             sym = f"bean_{self.base_program.name}__{v.variant_id}"
+            eff_spec_modes = dict(v.specialized.mode_consts)
+            eff_spec_modes.update(v.mode_consts)
+            disp_res = verify_dispatch_implies_strict(
+                rule_dtype=v.rule.dtype,
+                spec_dtype=v.specialized.float_dtype,
+                is_default=v.rule.is_default,
+                rule_mode_eq=dict(v.rule.mode_eq),
+                spec_mode_consts=eff_spec_modes,
+                timeout_s=timeout_s,
+            )
             skip_ok = True
             skip_err = ""
             if v.specialized.skip_plans:
@@ -574,12 +625,13 @@ class ParetoArchive:
                 hw_contract=hw_contract,
                 timeout_s=timeout_s,
             )
-            v.strict_verified = bool(ml_res.ok and skip_ok)
-            v.strict_error = "" if v.strict_verified else (skip_err or ml_res.error)
+            v.strict_verified = bool(disp_res.ok and ml_res.ok and skip_ok)
+            v.strict_error = "" if v.strict_verified else (disp_res.error or skip_err or ml_res.error)
             if not v.strict_verified:
                 all_ok = False
             reports[v.variant_id] = {
                 "strict_verified": v.strict_verified,
+                "dispatch_ok": disp_res.ok,
                 "ml_ok": ml_res.ok,
                 "interval_skip_ok": skip_ok,
                 "axioms": ml_res.axioms,

@@ -357,8 +357,7 @@ theorem validateIntervalSkipCerts_sound (certs : List IntervalSkipCert)
       0 ≤ x → x < env c.boundSym → evalSymPred env x ov c.pred = true →
       c.tileSize > 0 ∧
       checkMonoidNeutrals c.monoid c.neutrals = true ∧
-      evalSymBound env c.kirLo ≤ x ∧
-      x < evalSymBound env c.kirHi := by
+      inUnion env x c.kirIntervals := by
   intro c hc env x ov hLo hHi hPred
   unfold validateIntervalSkipCerts at h
   rw [List.all_eq_true] at h
@@ -386,8 +385,7 @@ theorem end_to_end_ml_skip_sound
       0 ≤ x → x < env c.boundSym → evalSymPred env x ov c.pred = true →
       c.tileSize > 0 ∧
       checkMonoidNeutrals c.monoid c.neutrals = true ∧
-      evalSymBound env c.kirLo ≤ x ∧
-      x < evalSymBound env c.kirHi) ∧
+      inUnion env x c.kirIntervals) ∧
     src.inputs = kir.inputs ∧
     src.outputs = kir.outputs ∧
     Bean.checkDeadlockFree (deriveSyncFromKIR kir) = true ∧

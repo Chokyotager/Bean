@@ -2,36 +2,51 @@ import Bean.Monoid
 import Bean.Verified.Val
 
 /-!
-# Bean.Verified.IntervalSkip — Symbolic Interval Extraction & Reduction-Identity Tile Skipping
+# Bean.Verified.IntervalSkip — Symbolic Disjoint-Union Interval Extraction, Absent Monoid Identity & Dispatch Soundness
 
 Pure core Lean 4 (zero external dependencies, zero `sorry`, zero custom axioms).
 Formalizes and proves:
-  1. **Symbolic Affine Expressions, Bounds, Intervals & Predicates** (`SymAff`, `SymBound`,
-     `SymInterval`, `SymPred`) with exact integer denotations.
-  2. **Generic Predicate-to-Interval Extractor** (`extractPredInterval`) with machine-checked
-     soundness (`extractPredInterval_sound` & `interval_complement_inactive`), supporting
-     arbitrary conjunctions (`&&`), disjunctions (`||`), affine inequalities (`<=`, `<`, `>=`, `>`),
-     and conservative fallback for opaque predicates.
-  3. **Tile-Aligned Range Covering** (`tileStart`, `tileEnd`, `tile_range_covers_active`).
+  1. **Symbolic Affine Expressions, Bounds, Intervals, Unions & Predicates** (`SymAff`, `SymBound`,
+     `SymInterval`, `SymPred`, `inUnion`) with exact integer denotations.
+  2. **Explicit Absent Reduction Contributions (`Option α` / `NeutralKind.absent`)**:
+     - `optionMonoid M`: lifts any `Bean.OnlineMonoid α S` to `Option α` where `none` (`absent`)
+       is the **exact** algebraic monoid identity `M.empty` (eliminating finite-sentinel loopholes
+       such as treating `-1e30` as `-∞`!).
+     - `isMonoidNeutral`: accepts ONLY `.absent` for `Max`/`OnlineLSE`/`OnlineSoftmax`, and ONLY
+       `.absent` or exact `0` (`⟨0, d⟩`) for `Sum`/`SumVec`.
+  3. **Generic Predicate-to-Interval & Finite-Union Extractors**:
+     - `extractPredInterval` + `extractPredInterval_sound` (single interval)
+     - `extractPredUnion` + `extractPredUnion_sound` (finite union of active intervals for
+       attention sinks + sliding windows, banded sums, multi-segment masks)
   4. **Universal Monoid Reduction-Identity Preservation** over ANY `Bean.OnlineMonoid α S`:
-     - `foldM_all_id`: folding elements whose lifted value is `M.empty` produces `M.empty`.
-     - `foldRange_eq_active_interval`: folding `[0, n)` equals folding `[lo, hi)` whenever
-       every element outside `[lo, hi)` lifts to `M.empty`.
-     - `tiled_fold_skip_empty_tiles`: chunked tiled folding over the tightened tile-aligned
-       window `[tileStart lo tileSize, min hi n)` produces the EXACT same result as full
-       unskipped folding `foldRange M f 0 n` for every `tileSize > 0`.
-     - `pred_masked_fold_skip_sound`: end-to-end soundness combining predicate interval
-       extraction with tiled reduction-identity skipping.
-  5. **Decidable Skip-Certificate Validator** (`IntervalSkipCert`, `checkIntervalSkipCert`,
-     `checkIntervalSkipCert_sound`) used by `strict_v1` to verify tile-skipped loops and
-     fail closed on unsound neutral values or active-tile truncation.
+     - `foldRange_eq_active_interval` & `tiled_fold_skip_empty_tiles` (single interval)
+     - `foldIntervals_eq_foldRange_from`, `disjoint_union_fold_eq_full`, and
+       `tiled_disjoint_union_skip_sound` (arbitrary finite ordered disjoint union of intervals!)
+  5. **Decidable Fail-Closed Certificates** (`IntervalSkipCert`, `UnionSkipCert`,
+     `checkDispatchImpliesSpec`) with machine-checked soundness theorems.
 -/
 
 namespace Bean.Verified
 
-/-! ### 1. Symbolic Affine Expressions, Bounds & Predicates -/
+/-! ### 1. Explicit Absent Reduction Contribution Monoid Lifting -/
 
-/-- Symbolic affine integer expression over loop variables, dimensions, and `i32` scalars. -/
+/-- Lift ANY `Bean.OnlineMonoid α S` to `Option α` where `none` represents an explicit `absent`
+    contribution whose lifted value is **definitionally** `M.empty` (true monoid identity). -/
+def optionMonoid {α S : Type} (M : Bean.OnlineMonoid α S) : Bean.OnlineMonoid (Option α) S where
+  empty := M.empty
+  lift
+    | none   => M.empty
+    | some x => M.lift x
+  combine  := M.combine
+  assoc    := M.assoc
+  id_left  := M.id_left
+  id_right := M.id_right
+
+theorem optionMonoid_lift_none {α S : Type} (M : Bean.OnlineMonoid α S) :
+    (optionMonoid M).lift none = (optionMonoid M).empty := rfl
+
+/-! ### 2. Symbolic Affine Expressions, Bounds & Predicates -/
+
 inductive SymAff where
   | const (n : Int)
   | var   (name : String)
@@ -47,7 +62,6 @@ def evalSymAff (env : String → Int) : SymAff → Int
   | .sub a b  => evalSymAff env a - evalSymAff env b
   | .neg a    => -(evalSymAff env a)
 
-/-- Symbolic integer bound built from constants, affine expressions, `min`, and `max`. -/
 inductive SymBound where
   | const (n : Int)
   | aff   (e : SymAff)
@@ -61,7 +75,6 @@ def evalSymBound (env : String → Int) : SymBound → Int
   | .minB a b => min (evalSymBound env a) (evalSymBound env b)
   | .maxB a b => max (evalSymBound env a) (evalSymBound env b)
 
-/-- Half-open integer interval `[lo, hi)`. -/
 structure SymInterval where
   lo : SymBound
   hi : SymBound
@@ -70,7 +83,9 @@ structure SymInterval where
 def inInterval (env : String → Int) (x : Int) (iv : SymInterval) : Prop :=
   evalSymBound env iv.lo ≤ x ∧ x < evalSymBound env iv.hi
 
-/-- Symbolic predicate on a fold induction variable `x` (over `0 .. bound`). -/
+def inUnion (env : String → Int) (x : Int) (ivs : List SymInterval) : Prop :=
+  ∃ iv ∈ ivs, inInterval env x iv
+
 inductive SymPred where
   | trueP
   | falseP
@@ -96,10 +111,8 @@ def evalSymPred (env : String → Int) (x : Int) (opaqueVal : Bool) : SymPred �
   | .orP a b   => evalSymPred env x opaqueVal a || evalSymPred env x opaqueVal b
   | .opaqueP   => opaqueVal
 
-/-! ### 2. Generic Symbolic Predicate-to-Interval Extractor & Soundness -/
+/-! ### 3. Generic Single-Interval & Finite-Union Extractors + Soundness -/
 
-/-- Extract a sound half-open active interval `[lo, hi) ⊆ [0, boundSym)` covering EVERY
-    integer `x ∈ [0, boundSym)` for which `p` can evaluate to `true`. -/
 def extractPredInterval (boundSym : String) : SymPred → SymInterval
   | .trueP   => ⟨.const 0, .aff (.var boundSym)⟩
   | .falseP  => ⟨.const 0, .const 0⟩
@@ -118,18 +131,14 @@ def extractPredInterval (boundSym : String) : SymPred → SymInterval
     ⟨.minB ia.lo ib.lo, .maxB ia.hi ib.hi⟩
   | .opaqueP => ⟨.const 0, .aff (.var boundSym)⟩
 
-/-- **Predicate-to-Interval Soundness Theorem**:
-    Every `x ∈ [0, env boundSym)` satisfying `p` lies strictly inside `extractPredInterval boundSym p`. -/
 theorem extractPredInterval_sound (env : String → Int) (boundSym : String)
     (x : Int) (ov : Bool) (hLo : 0 ≤ x) (hHi : x < env boundSym) :
     ∀ p : SymPred, evalSymPred env x ov p = true →
       inInterval env x (extractPredInterval boundSym p) := by
   intro p hp
   induction p with
-  | trueP =>
-    exact ⟨hLo, hHi⟩
-  | falseP =>
-    simp [evalSymPred] at hp
+  | trueP => exact ⟨hLo, hHi⟩
+  | falseP => simp [evalSymPred] at hp
   | varLe e =>
     simp only [evalSymPred, decide_eq_true_eq] at hp
     simp only [extractPredInterval, inInterval, evalSymBound, evalSymAff]
@@ -164,11 +173,8 @@ theorem extractPredInterval_sound (env : String → Int) (boundSym : String)
       exact ⟨Int.le_trans (Int.min_le_left _ _) hla, Int.lt_of_lt_of_le hha (Int.le_max_left _ _)⟩
     · obtain ⟨hlb, hhb⟩ := ihb hb
       exact ⟨Int.le_trans (Int.min_le_right _ _) hlb, Int.lt_of_lt_of_le hhb (Int.le_max_right _ _)⟩
-  | opaqueP =>
-    exact ⟨hLo, hHi⟩
+  | opaqueP => exact ⟨hLo, hHi⟩
 
-/-- Contrapositive: every index `x ∈ [0, env boundSym)` OUTSIDE the extracted interval
-    provably makes `evalSymPred env x ov p = false` (inactive!). -/
 theorem interval_complement_inactive (env : String → Int) (boundSym : String)
     (x : Int) (ov : Bool) (hLo : 0 ≤ x) (hHi : x < env boundSym) (p : SymPred)
     (hOut : ¬ inInterval env x (extractPredInterval boundSym p)) :
@@ -177,19 +183,64 @@ theorem interval_complement_inactive (env : String → Int) (boundSym : String)
   | false => rfl
   | true => exact False.elim (hOut (extractPredInterval_sound env boundSym x ov hLo hHi p h))
 
-/-! ### 3. Tile-Aligned Range Covering -/
+/-- Extract a finite union of active half-open intervals covering `p` over `[0, boundSym)`.
+    Preserves disjoint pieces across `||` (e.g. attention sinks `[0, S) ∪ [q - W, q + 1)`). -/
+def extractPredUnion (boundSym : String) : SymPred → List SymInterval
+  | .falseP   => []
+  | .orP a b  => extractPredUnion boundSym a ++ extractPredUnion boundSym b
+  | .andP a b =>
+    let ua := extractPredUnion boundSym a
+    let ub := extractPredUnion boundSym b
+    ua.flatMap fun ia => ub.map fun ib => ⟨.maxB ia.lo ib.lo, .minB ia.hi ib.hi⟩
+  | p         => [extractPredInterval boundSym p]
 
-/-- Floor-align `lo` down to a multiple of `tileSize` so tiled loops remain tile-aligned. -/
+/-- **Finite-Union Predicate Extraction Soundness Theorem**:
+    Every `x ∈ [0, env boundSym)` satisfying `p` lies in at least one interval of
+    `extractPredUnion boundSym p`. -/
+theorem extractPredUnion_sound (env : String → Int) (boundSym : String)
+    (x : Int) (ov : Bool) (hLo : 0 ≤ x) (hHi : x < env boundSym) :
+    ∀ p : SymPred, evalSymPred env x ov p = true →
+      inUnion env x (extractPredUnion boundSym p) := by
+  intro p hp
+  induction p with
+  | falseP => simp [evalSymPred] at hp
+  | orP a b iha ihb =>
+    simp only [evalSymPred, Bool.or_eq_true] at hp
+    rcases hp with ha | hb
+    · rcases iha ha with ⟨iv, hiv, hin⟩
+      exact ⟨iv, List.mem_append_left _ hiv, hin⟩
+    · rcases ihb hb with ⟨iv, hiv, hin⟩
+      exact ⟨iv, List.mem_append_right _ hiv, hin⟩
+  | andP a b iha ihb =>
+    simp only [evalSymPred, Bool.and_eq_true] at hp
+    rcases iha hp.1 with ⟨ia, hia, hInA⟩
+    rcases ihb hp.2 with ⟨ib, hib, hInB⟩
+    refine ⟨⟨.maxB ia.lo ib.lo, .minB ia.hi ib.hi⟩, ?_, ?_⟩
+    · simp only [extractPredUnion, List.mem_flatMap, List.mem_map]
+      exact ⟨ia, hia, ib, hib, rfl⟩
+    · exact ⟨Int.max_le.mpr ⟨hInA.1, hInB.1⟩, Int.lt_min.mpr ⟨hInA.2, hInB.2⟩⟩
+  | trueP | varLe _ | varLt _ | varGe _ | varGt _ | varEq _ | opaqueP =>
+    exact ⟨extractPredInterval boundSym _, List.mem_cons_self ..,
+           extractPredInterval_sound env boundSym x ov hLo hHi _ hp⟩
+
+theorem union_complement_inactive (env : String → Int) (boundSym : String)
+    (x : Int) (ov : Bool) (hLo : 0 ≤ x) (hHi : x < env boundSym) (p : SymPred)
+    (hOut : ¬ inUnion env x (extractPredUnion boundSym p)) :
+    evalSymPred env x ov p = false := by
+  cases h : evalSymPred env x ov p with
+  | false => rfl
+  | true => exact False.elim (hOut (extractPredUnion_sound env boundSym x ov hLo hHi p h))
+
+/-! ### 4. Tile-Aligned Range Covering -/
+
 def tileStart (lo tileSize : Nat) : Nat :=
   (lo / tileSize) * tileSize
 
-/-- Clamp upper bound `hi` to the fold bound `n`. -/
 def tileEnd (hi n : Nat) : Nat :=
   min hi n
 
-theorem tileStart_le (lo tileSize : Nat) : tileStart lo tileSize ≤ lo := by
-  unfold tileStart
-  exact Nat.div_mul_le_self lo tileSize
+theorem tileStart_le (lo tileSize : Nat) : tileStart lo tileSize ≤ lo :=
+  Nat.div_mul_le_self lo tileSize
 
 theorem tileEnd_le_bound (hi n : Nat) : tileEnd hi n ≤ n :=
   Nat.min_le_right hi n
@@ -199,16 +250,13 @@ theorem tile_range_covers_active (lo hi n tileSize x : Nat)
     tileStart lo tileSize ≤ x ∧ x < tileEnd hi n := by
   constructor
   · exact Nat.le_trans (tileStart_le lo tileSize) hxLo
-  · unfold tileEnd
-    omega
+  · unfold tileEnd; omega
 
-/-! ### 4. Universal Monoid Reduction-Identity Preservation (`Bean.OnlineMonoid`) -/
+/-! ### 5. Universal Monoid Reduction-Identity Preservation (Single & Disjoint Finite Unions) -/
 
-/-- List of indices `[start, start + 1, ..., start + len - 1]`. -/
 def natRangeFrom (start len : Nat) : List Nat :=
   (List.range len).map (fun i => start + i)
 
-/-- Folding function `f : Nat → α` over `[start, start + len)` with any `Bean.OnlineMonoid`. -/
 def foldRange {α S : Type} (M : Bean.OnlineMonoid α S) (f : Nat → α) (start len : Nat) : S :=
   Bean.foldM M ((natRangeFrom start len).map f)
 
@@ -249,10 +297,6 @@ theorem foldRange_all_id {α S : Type} (M : Bean.OnlineMonoid α S) (f : Nat →
   rcases hx with ⟨idx, ⟨j, hj, rfl⟩, rfl⟩
   exact hId (start + j) (Nat.le_add_right start j) (Nat.add_lt_add_left hj start)
 
-/-- **Active-Interval Reduction-Identity Theorem**:
-    For ANY associative `Bean.OnlineMonoid α S` and ANY active interval `[lo, hi) ⊆ [0, n)`,
-    if every element outside `[lo, hi)` lifts to `M.empty`, then folding `[0, n)` produces the
-    EXACT same monoid state as folding ONLY `[lo, hi)`! -/
 theorem foldRange_eq_active_interval {α S : Type} (M : Bean.OnlineMonoid α S)
     (f : Nat → α) (lo hi n : Nat) (hLoHi : lo ≤ hi) (hHiN : hi ≤ n)
     (hInactive : ∀ i, i < n → (i < lo ∨ hi ≤ i) → M.lift (f i) = M.empty) :
@@ -274,11 +318,6 @@ theorem foldRange_eq_active_interval {α S : Type} (M : Bean.OnlineMonoid α S)
     exact hInactive i (by omega) (Or.inl (by omega))
   rw [hPrefix, M.id_left, Nat.zero_add]
 
-/-- **Master Tiled Empty-Tile Skipping Theorem**:
-    For ANY associative `Bean.OnlineMonoid α S`, ANY tile size `B > 0`, and ANY `[lo, hi) ⊆ [0, n)`
-    such that every element outside `[lo, hi)` lifts to `M.empty`:
-    chunked tiled folding over the tile-aligned active window `[tileStart lo B, tileEnd hi n)`
-    equals the EXACT unskipped full fold `foldRange M f 0 n`! -/
 theorem tiled_fold_skip_empty_tiles {α S : Type} (M : Bean.OnlineMonoid α S)
     (f : Nat → α) (lo hi n B : Nat) (hB : B > 0) (hLoHi : lo ≤ hi) (hHiN : hi ≤ n)
     (hInactive : ∀ i, i < n → (i < lo ∨ hi ≤ i) → M.lift (f i) = M.empty) :
@@ -296,64 +335,151 @@ theorem tiled_fold_skip_empty_tiles {α S : Type} (M : Bean.OnlineMonoid α S)
       · exact Or.inr hR)
   exact hActive.symm
 
-/-- **End-to-End Predicate-Masked Tile-Skipping Soundness Theorem**:
-    Combines `extractPredInterval_sound` with `tiled_fold_skip_empty_tiles`:
-    if a fold masks its body with `p` and uses `neutral` (where `M.lift neutral = M.empty`)
-    on the false branch, then restricting tiled execution to `[tileStart lo B, min hi n)`
-    extracted from `p` preserves the EXACT monoid result! -/
-theorem pred_masked_fold_skip_sound {α S : Type} (M : Bean.OnlineMonoid α S)
-    (env : String → Int) (boundSym : String) (n B : Nat) (hB : B > 0)
-    (hEnvBound : env boundSym = Int.ofNat n)
-    (p : SymPred) (ov : Bool) (activeFn : Nat → α) (neutral : α)
-    (hNeutral : M.lift neutral = M.empty) :
-    let iv := extractPredInterval boundSym p
-    let lo := (max 0 (evalSymBound env iv.lo)).toNat
-    let hi := min n (max 0 (evalSymBound env iv.hi)).toNat
-    let f : Nat → α := fun i => if evalSymPred env (Int.ofNat i) ov p then activeFn i else neutral
-    (lo ≤ hi) →
-    Bean.chunkFoldM M B hB ((natRangeFrom (tileStart lo B) (tileEnd hi n - tileStart lo B)).map f) =
-    foldRange M f 0 n := by
-  intro iv lo hi f hLoHi
-  apply tiled_fold_skip_empty_tiles M f lo hi n B hB hLoHi (Nat.min_le_left _ _)
-  intro i hiLt hOut
-  have hPredFalse : evalSymPred env (Int.ofNat i) ov p = false := by
-    apply interval_complement_inactive env boundSym (Int.ofNat i) ov (Int.natCast_nonneg i)
-    · rw [hEnvBound]; exact Int.ofNat_lt.mpr hiLt
-    · intro hIn
-      obtain ⟨hL, hR⟩ := hIn
-      rcases hOut with hLtLo | hGeHi
-      · dsimp only [lo, iv] at hLtLo
-        simp only [Int.ofNat_eq_natCast] at hL
+/-- Predicate asserting a list of half-open intervals `[(a_0, b_0), ..., (a_{k-1}, b_{k-1})]`
+    is ordered and pairwise disjoint within `[cursor, bound]`. -/
+def orderedDisjointFrom (cursor bound : Nat) : List (Nat × Nat) → Prop
+  | [] => cursor ≤ bound
+  | (a, b) :: rest => cursor ≤ a ∧ a ≤ b ∧ orderedDisjointFrom b bound rest
+
+def inNatIntervals (i : Nat) (ivs : List (Nat × Nat)) : Prop :=
+  ∃ p ∈ ivs, p.1 ≤ i ∧ i < p.2
+
+/-- Fold a monoid sequentially across a finite list of disjoint intervals. -/
+def foldIntervals {α S : Type} (M : Bean.OnlineMonoid α S) (f : Nat → α) : List (Nat × Nat) → S
+  | [] => M.empty
+  | (a, b) :: rest => M.combine (foldRange M f a (b - a)) (foldIntervals M f rest)
+
+/-- Chunked tiled fold across a finite list of disjoint intervals with chunk size `B > 0`. -/
+def chunkFoldIntervals {α S : Type} (M : Bean.OnlineMonoid α S) (f : Nat → α)
+    (B : Nat) (hB : B > 0) : List (Nat × Nat) → S
+  | [] => M.empty
+  | (a, b) :: rest =>
+    M.combine (Bean.chunkFoldM M B hB ((natRangeFrom a (b - a)).map f))
+              (chunkFoldIntervals M f B hB rest)
+
+theorem orderedDisjointFrom_le_bound (bound : Nat) :
+    ∀ (cursor : Nat) (ivs : List (Nat × Nat)), orderedDisjointFrom cursor bound ivs → cursor ≤ bound
+  | _, [], h => h
+  | _, (_, b) :: rest, ⟨h1, h2, hRest⟩ =>
+    Nat.le_trans h1 (Nat.le_trans h2 (orderedDisjointFrom_le_bound bound b rest hRest))
+
+theorem foldIntervals_eq_foldRange_from {α S : Type} (M : Bean.OnlineMonoid α S)
+    (f : Nat → α) (n : Nat) :
+    ∀ (cursor : Nat) (ivs : List (Nat × Nat)),
+      orderedDisjointFrom cursor n ivs →
+      (∀ i, cursor ≤ i → i < n → ¬ inNatIntervals i ivs → M.lift (f i) = M.empty) →
+      foldIntervals M f ivs = foldRange M f cursor (n - cursor)
+  | cursor, [], hOrd, hInact => by
+    simp only [foldIntervals]
+    symm
+    apply foldRange_all_id
+    intro i h1 h2
+    exact hInact i h1 (by omega) (fun ⟨_, hmem, _⟩ => by cases hmem)
+  | cursor, (a, b) :: rest, ⟨hCA, hAB, hRest⟩, hInact => by
+    have hBN : b ≤ n := orderedDisjointFrom_le_bound n b rest hRest
+    have hLen1 : n - cursor = (a - cursor) + (n - a) := by omega
+    have hLen2 : n - a = (b - a) + (n - b) := by omega
+    have hSplit1 := foldRange_split M f cursor (a - cursor) (n - a)
+    rw [← hLen1] at hSplit1
+    have hGap : foldRange M f cursor (a - cursor) = M.empty := by
+      apply foldRange_all_id
+      intro i h1 h2
+      apply hInact i h1 (by omega)
+      intro ⟨p, hmem, hp1, hp2⟩
+      rcases List.mem_cons.mp hmem with rfl | hInRest
+      · omega
+      · -- every interval in `rest` starts at `≥ b ≥ a > i`
+        have hStartGe : ∀ (c : Nat) (xs : List (Nat × Nat)),
+            orderedDisjointFrom c n xs → ∀ q ∈ xs, c ≤ q.1 := by
+          intro c xs hO
+          induction xs generalizing c with
+          | nil => intro q hq; cases hq
+          | cons hd tl ih =>
+            rcases hO with ⟨hc1, hc2, htl⟩
+            intro q hq
+            rcases List.mem_cons.mp hq with rfl | hqtl
+            · exact hc1
+            · exact Nat.le_trans hc1 (Nat.le_trans hc2 (ih hd.2 htl q hqtl))
+        have hBLeP := hStartGe b rest hRest p hInRest
         omega
-      · dsimp only [hi, iv] at hGeHi
-        simp only [Int.ofNat_eq_natCast] at hR
-        omega
-  simp only [f, hPredFalse, Bool.false_eq_true, ↓reduceIte, hNeutral]
+    have hCurAdd : cursor + (a - cursor) = a := by omega
+    rw [hGap, M.id_left, hCurAdd] at hSplit1
+    have hSplit2 := foldRange_split M f a (b - a) (n - b)
+    rw [← hLen2] at hSplit2
+    have hAAdd : a + (b - a) = b := by omega
+    rw [hAAdd] at hSplit2
+    rw [hSplit1, hSplit2]
+    simp only [foldIntervals]
+    congr 1
+    apply foldIntervals_eq_foldRange_from M f n b rest hRest
+    intro i hBI hIN hNotRest
+    apply hInact i (by omega) hIN
+    intro ⟨p, hmem, hp1, hp2⟩
+    rcases List.mem_cons.mp hmem with rfl | hInRest
+    · omega
+    · exact hNotRest ⟨p, hInRest, hp1, hp2⟩
 
-/-! ### 5. Decidable Neutral-Value & Tile-Skip Certificate Checker (for `strict_v1`) -/
+/-- **Master Disjoint-Union Reduction-Identity Theorem**:
+    For ANY associative `Bean.OnlineMonoid α S` and ANY finite list of ordered disjoint
+    intervals `ivs ⊆ [0, n)` (e.g. attention sinks + sliding windows), if every element outside
+    `ivs` lifts to `M.empty` (e.g. via explicit `absent`), then folding ONLY `ivs` produces the
+    EXACT same result as folding all of `[0, n)`! -/
+theorem disjoint_union_fold_eq_full {α S : Type} (M : Bean.OnlineMonoid α S)
+    (f : Nat → α) (n : Nat) (ivs : List (Nat × Nat))
+    (hOrd : orderedDisjointFrom 0 n ivs)
+    (hInact : ∀ i, i < n → ¬ inNatIntervals i ivs → M.lift (f i) = M.empty) :
+    foldIntervals M f ivs = foldRange M f 0 n := by
+  have h := foldIntervals_eq_foldRange_from M f n 0 ivs hOrd (fun i _ h2 h3 => hInact i h2 h3)
+  simpa using h
 
-/-- Decidable check that a rational literal is an exact/sentinel identity element for `MonoidKind`.
-    Strictly rejects non-identity neutral values (e.g. `1.0` for `Sum`, `0.0` for `Max`/`OnlineSoftmax`)! -/
-def isMonoidNeutralRat (mk : MonoidKind) (r : RatLit) : Bool :=
-  match mk with
-  | .sum | .sumVec _ =>
-    r.num == 0 && r.denom > 0
-  | .max | .onlineLSE | .onlineSoftmax _ =>
-    -- Negative infinity sentinel: ≤ -1e29 (matches Bean's `-1e30` mask sentinel)
-    r.denom > 0 && r.num ≤ -(100000000000000000000000000000 * Int.ofNat r.denom)
-  | .productLSESum =>
-    false  -- Product monoids require checking BOTH components separately!
+/-- **Master Tiled Disjoint-Union Skipping Theorem**:
+    Chunked tiled folding over a finite list of disjoint active intervals equals the full
+    unskipped fold `foldRange M f 0 n` for every `B > 0`! -/
+theorem tiled_disjoint_union_skip_sound {α S : Type} (M : Bean.OnlineMonoid α S)
+    (f : Nat → α) (n B : Nat) (hB : B > 0) (ivs : List (Nat × Nat))
+    (hOrd : orderedDisjointFrom 0 n ivs)
+    (hInact : ∀ i, i < n → ¬ inNatIntervals i ivs → M.lift (f i) = M.empty) :
+    chunkFoldIntervals M f B hB ivs = foldRange M f 0 n := by
+  have hEq : ∀ xs : List (Nat × Nat), chunkFoldIntervals M f B hB xs = foldIntervals M f xs := by
+    intro xs
+    induction xs with
+    | nil => rfl
+    | cons p rest ih =>
+      simp only [chunkFoldIntervals, foldIntervals, Bean.chunkFold_eq_fold, foldRange]
+      rw [ih]
+  rw [hEq ivs]
+  exact disjoint_union_fold_eq_full M f n ivs hOrd hInact
 
-/-- Decidable check for a list of false-branch neutral values matching a `MonoidKind`. -/
-def checkMonoidNeutrals (mk : MonoidKind) (neutrals : List RatLit) : Bool :=
+/-! ### 6. Decidable Exact Neutral-Value & Interval/Union Skip Certificates (Zero `-1e30` Loophole!) -/
+
+/-- Neutral-branch representation: either explicit `absent` (true monoid identity `M.empty`)
+    or a concrete numeric literal (sound ONLY when `0` for `Sum`/`SumVec`). -/
+inductive NeutralKind where
+  | absent
+  | lit (r : RatLit)
+  deriving DecidableEq, Repr
+
+/-- Strictly sound monoid-identity check:
+    - Explicit `absent` is the exact algebraic identity `M.empty` for EVERY monoid component!
+    - Concrete numeric `0` is valid ONLY for `Sum` and `SumVec`!
+    - Finite numeric sentinels like `-1e30` are **REJECTED** for `Max`, `OnlineLSE`, and `OnlineSoftmax`! -/
+def isMonoidNeutral (mk : MonoidKind) (nk : NeutralKind) : Bool :=
+  match mk, nk with
+  | .productLSESum, _ => false
+  | _, .absent => true
+  | .sum, .lit r | .sumVec _, .lit r => r.num == 0 && r.denom > 0
+  | .max, .lit _ | .min, .lit _ | .onlineLSE, .lit _ | .onlineSoftmax _, .lit _ => false
+
+def checkMonoidNeutrals (mk : MonoidKind) (neutrals : List NeutralKind) : Bool :=
   match mk, neutrals with
-  | .sum, [r]             => isMonoidNeutralRat .sum r
-  | .sumVec _, [r]        => isMonoidNeutralRat (.sumVec "") r
-  | .max, [r]             => isMonoidNeutralRat .max r
-  | .onlineLSE, [r]       => isMonoidNeutralRat .onlineLSE r
-  | .onlineSoftmax _, [r] => isMonoidNeutralRat (.onlineSoftmax "") r
-  | .productLSESum, [rLse, rSum] =>
-    isMonoidNeutralRat .onlineLSE rLse && isMonoidNeutralRat .sum rSum
+  | .sum, [n]             => isMonoidNeutral .sum n
+  | .sumVec _, [n]        => isMonoidNeutral (.sumVec "") n
+  | .max, [n]             => isMonoidNeutral .max n
+  | .min, [n]             => isMonoidNeutral .min n
+  | .onlineLSE, [n]       => isMonoidNeutral .onlineLSE n
+  | .onlineSoftmax _, [n] => isMonoidNeutral (.onlineSoftmax "") n
+  | .productLSESum, [nLse, nSum] =>
+    isMonoidNeutral .onlineLSE nLse && isMonoidNeutral .sum nSum
   | _, _ => false
 
 def SymBound.size : SymBound → Nat
@@ -362,8 +488,6 @@ def SymBound.size : SymBound → Nat
   | .minB a b => 1 + a.size + b.size
   | .maxB a b => 1 + a.size + b.size
 
-/-- Structurally recursive decidable `≤` check on `SymBound` (returns `true` ONLY when `a ≤ b`
-    holds unconditionally under EVERY environment `env : String → Int`). -/
 def symBoundLeAux : Nat → SymBound → SymBound → Bool
   | 0, _, _ => false
   | n + 1, a, b =>
@@ -476,46 +600,69 @@ theorem symBoundLe_sound (env : String → Int) (a b : SymBound)
     (h : symBoundLe a b = true) : evalSymBound env a ≤ evalSymBound env b :=
   symBoundLeAux_sound env (a.size + b.size + 2) a b h
 
-/-- Certificate attesting that a tile-skipped `tile_fold` loop covers the entire active interval
-    of its mask predicate and uses exact monoid-identity neutral values outside that interval. -/
+/-- Single-interval or finite-union tile-skipping certificate (strictly enforcing true monoid identities). -/
 structure IntervalSkipCert where
-  boundSym : String
-  monoid   : MonoidKind
-  pred     : SymPred
-  neutrals : List RatLit
-  kirLo    : SymBound
-  kirHi    : SymBound
-  tileSize : Nat
+  boundSym     : String
+  monoid       : MonoidKind
+  pred         : SymPred
+  neutrals     : List NeutralKind
+  kirIntervals : List SymInterval
+  tileSize     : Nat
   deriving DecidableEq, Repr
 
-/-- Decidable strict validator for tile-skipping certificates: fails closed unless:
-    1. `tileSize > 0`,
-    2. every monoid component's false-branch neutral value is a valid identity,
-    3. `[kirLo, kirHi)` is a provable superset of `extractPredInterval boundSym pred`! -/
+def intervalCoveredBy (siv : SymInterval) (kivs : List SymInterval) : Bool :=
+  kivs.any fun kiv => symBoundLe kiv.lo siv.lo && symBoundLe siv.hi kiv.hi
+
 def checkIntervalSkipCert (cert : IntervalSkipCert) : Bool :=
-  let iv := extractPredInterval cert.boundSym cert.pred
+  let srcUnion := extractPredUnion cert.boundSym cert.pred
   (cert.tileSize > 0) &&
   checkMonoidNeutrals cert.monoid cert.neutrals &&
-  symBoundLe cert.kirLo iv.lo &&
-  symBoundLe iv.hi cert.kirHi
+  srcUnion.all (fun siv => intervalCoveredBy siv cert.kirIntervals)
 
-/-- **Interval-Skip Certificate Soundness Theorem**:
+/-- **Finite-Union Interval-Skip Certificate Soundness Theorem**:
     Whenever `checkIntervalSkipCert cert = true`, EVERY active index `x ∈ [0, env boundSym)`
-    satisfying `cert.pred` is guaranteed to fall inside the executed loop window `[kirLo, kirHi)`! -/
+    satisfying `cert.pred` is guaranteed to lie inside at least one executed KIR interval
+    in `cert.kirIntervals`, and every skipped element is a formally valid monoid identity! -/
 theorem checkIntervalSkipCert_sound (cert : IntervalSkipCert) (env : String → Int)
     (x : Int) (ov : Bool) (hLo : 0 ≤ x) (hHi : x < env cert.boundSym)
     (hCert : checkIntervalSkipCert cert = true)
     (hPred : evalSymPred env x ov cert.pred = true) :
     cert.tileSize > 0 ∧
     checkMonoidNeutrals cert.monoid cert.neutrals = true ∧
-    evalSymBound env cert.kirLo ≤ x ∧
-    x < evalSymBound env cert.kirHi := by
+    inUnion env x cert.kirIntervals := by
   unfold checkIntervalSkipCert at hCert
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hCert
-  obtain ⟨⟨⟨hTile, hNeut⟩, hLeLo⟩, hLeHi⟩ := hCert
-  have hIn := extractPredInterval_sound env cert.boundSym x ov hLo hHi cert.pred hPred
-  have hLoLe := symBoundLe_sound env cert.kirLo (extractPredInterval cert.boundSym cert.pred).lo hLeLo
-  have hHiLe := symBoundLe_sound env (extractPredInterval cert.boundSym cert.pred).hi cert.kirHi hLeHi
-  exact ⟨hTile, hNeut, Int.le_trans hLoLe hIn.1, Int.lt_of_lt_of_le hIn.2 hHiLe⟩
+  obtain ⟨⟨hTile, hNeut⟩, hAllCov⟩ := hCert
+  have hInSrc := extractPredUnion_sound env cert.boundSym x ov hLo hHi cert.pred hPred
+  rcases hInSrc with ⟨siv, hsivMem, hInSiv⟩
+  rw [List.all_eq_true] at hAllCov
+  have hCov := hAllCov siv hsivMem
+  unfold intervalCoveredBy at hCov
+  rw [List.any_eq_true] at hCov
+  rcases hCov with ⟨kiv, hkivMem, hkivBounds⟩
+  simp only [Bool.and_eq_true] at hkivBounds
+  have hLoLe := symBoundLe_sound env kiv.lo siv.lo hkivBounds.1
+  have hHiLe := symBoundLe_sound env siv.hi kiv.hi hkivBounds.2
+  exact ⟨hTile, hNeut, kiv, hkivMem, Int.le_trans hLoLe hInSiv.1, Int.lt_of_lt_of_le hInSiv.2 hHiLe⟩
+
+/-! ### 7. Dispatch-Implies-Specialisation Soundness -/
+
+def checkDispatchImpliesSpec (ruleModes specModes : List (String × Int)) : Bool :=
+  specModes.all fun p => ruleModes.any fun r => (r.1 == p.1) && (r.2 == p.2)
+
+theorem checkDispatchImpliesSpec_sound (ruleModes specModes : List (String × Int))
+    (env : String → Int)
+    (hCheck : checkDispatchImpliesSpec ruleModes specModes = true)
+    (hRule : ∀ r ∈ ruleModes, env r.1 = r.2) :
+    ∀ p ∈ specModes, env p.1 = p.2 := by
+  intro p hp
+  unfold checkDispatchImpliesSpec at hCheck
+  rw [List.all_eq_true] at hCheck
+  have hex := hCheck p hp
+  rw [List.any_eq_true] at hex
+  rcases hex with ⟨r, hrMem, hrEq⟩
+  simp only [Bool.and_eq_true, beq_iff_eq] at hrEq
+  rw [← hrEq.1, ← hrEq.2]
+  exact hRule r hrMem
 
 end Bean.Verified

@@ -241,9 +241,11 @@ def _monoid_str_to_lean(m: str) -> str:
         return "MonoidKind.sum"
     if ms == "Max":
         return "MonoidKind.max"
+    if ms == "Min":
+        return "MonoidKind.min"
     if ms == "OnlineLSE":
         return "MonoidKind.onlineLSE"
-    if ms.startswith("Product"):
+    if ms.replace(" ", "") == "Product(OnlineLSE,Sum)":
         return "MonoidKind.productLSESum"
     if ms.startswith("OnlineSoftmax"):
         m_dim = re.search(r"\(([^)]+)\)", ms)
@@ -253,14 +255,17 @@ def _monoid_str_to_lean(m: str) -> str:
         m_dim = re.search(r"\(([^)]+)\)", ms)
         d = m_dim.group(1).strip() if m_dim else "D"
         return f"(MonoidKind.sumVec {_lean_str(d)})"
-    return "MonoidKind.sum"
+    raise ValueError(f"Unsupported MonoidKind in strict_v1 (fail closed): {m!r}")
 
 
 def _binop_to_lean(op: str) -> str:
     m = {
         "+": "BinOp.add", "-": "BinOp.sub", "*": "BinOp.mul", "/": "BinOp.div",
         "floordiv": "BinOp.floorDiv", "mod": "BinOp.mod",
-        "max": "BinOp.max", "min": "BinOp.min",
+        "max": "BinOp.max", "min": "BinOp.min", "pow": "BinOp.pow",
+        "quant_i8": "BinOp.quantI8", "straight_through": "BinOp.straightThrough",
+        "bit_and": "BinOp.bitAnd", "bit_or": "BinOp.bitOr", "bit_xor": "BinOp.bitXor",
+        "shl": "BinOp.shl", "shr": "BinOp.shr",
     }
     if op not in m:
         raise ValueError(f"Unsupported BinOp in strict_v1: {op!r}")
@@ -270,11 +275,14 @@ def _binop_to_lean(op: str) -> str:
 def _unop_to_lean(op: str) -> str:
     m = {
         "-": "UnOp.neg", "neg": "UnOp.neg",
-        "exp": "UnOp.exp", "log": "UnOp.log", "sqrt": "UnOp.sqrt",
-        "rsqrt": "UnOp.rsqrt", "abs": "UnOp.abs", "tanh": "UnOp.tanh",
+        "exp": "UnOp.exp", "log": "UnOp.log", "log1p": "UnOp.log1p", "expm1": "UnOp.expm1",
+        "sqrt": "UnOp.sqrt", "rsqrt": "UnOp.rsqrt", "abs": "UnOp.abs", "tanh": "UnOp.tanh",
+        "sigmoid": "UnOp.sigmoid", "softplus": "UnOp.softplus", "logsigmoid": "UnOp.logsigmoid",
         "erf": "UnOp.erf", "sin": "UnOp.sin", "cos": "UnOp.cos",
-        "f32": "UnOp.toF32", "f16": "UnOp.toF16", "bf16": "UnOp.toBF16",
-        "lift_lse": "UnOp.liftLSE",
+        "floor": "UnOp.floor", "ceil": "UnOp.ceil", "round": "UnOp.round", "trunc": "UnOp.trunc",
+        "stop_grad": "UnOp.stopGrad",
+        "f32": "UnOp.toF32", "f16": "UnOp.toF16", "bf16": "UnOp.toBF16", "i32": "UnOp.toI32",
+        "!": "UnOp.not", "lift_lse": "UnOp.liftLSE",
     }
     if op not in m:
         raise ValueError(f"Unsupported UnOp in strict_v1: {op!r}")
@@ -319,6 +327,11 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str], tensor_shapes: Dict[str, L
         return f"(SrcMLExpr.load {_lean_str(e.tensor)} {idxs})"
     if isinstance(e, ast.UnaryOp):
         return f"(SrcMLExpr.unop {_unop_to_lean(e.op)} {_ml_expr_to_lean(e.arg, dim_syms, tensor_shapes)})"
+    if isinstance(e, ast.ClampExpr):
+        lx = _ml_expr_to_lean(e.expr, dim_syms, tensor_shapes)
+        llo = _ml_expr_to_lean(e.lo, dim_syms, tensor_shapes)
+        lhi = _ml_expr_to_lean(e.hi, dim_syms, tensor_shapes)
+        return f"(SrcMLExpr.binop BinOp.min (SrcMLExpr.binop BinOp.max {lx} {llo}) {lhi})"
     if isinstance(e, ast.BinOp):
         l = _ml_expr_to_lean(e.lhs, dim_syms, tensor_shapes)
         r = _ml_expr_to_lean(e.rhs, dim_syms, tensor_shapes)
@@ -352,6 +365,14 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str], tensor_shapes: Dict[str, L
             f"(SrcMLExpr.contract {_lean_str(l.tensor)} {l_idxs} "
             f"{_lean_str(r.tensor)} {r_idxs} {_lean_str(k_dim)})"
         )
+    if isinstance(e, ast.SafeIdxExpr):
+        op_lean = "SafeIdxOp.clampIdx" if e.op == "clamp_idx" else "SafeIdxOp.wrapIdx"
+        return (
+            f"(SrcMLExpr.safeIdx {op_lean} "
+            f"{_ml_expr_to_lean(e.expr, dim_syms, tensor_shapes)} {_lean_str(str(e.bound_dim))})"
+        )
+    if isinstance(e, ast.AbsentExpr):
+        return "SrcMLExpr.absent"
     if isinstance(e, ast.TupleExpr):
         return f"(SrcMLExpr.tuple {_lean_list([_ml_expr_to_lean(x, dim_syms, tensor_shapes) for x in e.elems])})"
     if isinstance(e, ast.GatherExpr):
@@ -994,19 +1015,30 @@ _C_CAST_FNS = {
 
 _C_UNARY_FNS = {
     "expf": "exp", "__expf": "exp", "std::exp": "exp", "exp": "exp",
+    "expm1f": "expm1", "std::expm1": "expm1", "expm1": "expm1",
     "logf": "log", "__logf": "log", "std::log": "log", "log": "log",
+    "log1pf": "log1p", "std::log1p": "log1p", "log1p": "log1p",
     "sqrtf": "sqrt", "std::sqrt": "sqrt", "sqrt": "sqrt",
     "rsqrtf": "rsqrt", "__frsqrt_rn": "rsqrt", "__bean_rsqrt": "rsqrt",
     "fabsf": "abs", "std::fabs": "abs", "std::abs": "abs",
     "tanhf": "tanh", "std::tanh": "tanh", "tanh": "tanh",
+    "bean_sigmoid": "sigmoid",
+    "bean_softplus": "softplus",
+    "bean_logsigmoid": "logsigmoid",
     "erff": "erf", "std::erf": "erf", "erf": "erf",
     "sinf": "sin", "std::sin": "sin", "sin": "sin",
     "cosf": "cos", "std::cos": "cos", "cos": "cos",
+    "floorf": "floor", "std::floor": "floor", "floor": "floor",
+    "ceilf": "ceil", "std::ceil": "ceil", "ceil": "ceil",
+    "roundf": "round", "std::round": "round", "round": "round",
+    "truncf": "trunc", "std::trunc": "trunc", "trunc": "trunc",
 }
 
 _C_BINARY_FNS = {
     "fmaxf": "max", "std::max": "max", "std::fmax": "max",
     "fminf": "min", "std::min": "min", "std::fmin": "min",
+    "powf": "pow", "std::pow": "pow", "pow": "pow",
+    "bean_quant_i8": "quant_i8",
     "__bean_clamp_idx": "clamp_idx",
     "bean_clamp_idx": "clamp_idx",
     "__bean_wrap_idx": "wrap_idx",
@@ -1204,6 +1236,16 @@ class _TargetExprParser:
                     return f"(TargetExpr.unop {_lean_str(_C_UNARY_FNS[ident])} {args[0]})"
                 if ident in _C_BINARY_FNS and len(args) == 2:
                     return f"(TargetExpr.binop {_lean_str(_C_BINARY_FNS[ident])} {args[0]} {args[1]})"
+                if ident in ("bean_floordiv", "__bean_floordiv") and len(args) == 3:
+                    if args[2] != '(TargetExpr.var "__bean_fault")':
+                        raise ValueError(f"bean_floordiv must pass __bean_fault flag, got {args[2]!r}")
+                    return f"(TargetExpr.binop {_lean_str('floordiv')} {args[0]} {args[1]})"
+                if ident in ("bean_mod", "__bean_mod") and len(args) == 3:
+                    if args[2] != '(TargetExpr.var "__bean_fault")':
+                        raise ValueError(f"bean_mod must pass __bean_fault flag, got {args[2]!r}")
+                    return f"(TargetExpr.binop {_lean_str('mod')} {args[0]} {args[1]})"
+                if ident in ("bean_fault_or", "__bean_fault_or") and len(args) == 2:
+                    return f"(TargetExpr.binop {_lean_str('fault_or')} {args[0]} {args[1]})"
                 if ident in ("fmaf", "std::fmaf", "std::fma") and len(args) == 3:
                     return f"(TargetExpr.fma {args[0]} {args[1]} {args[2]})"
                 raise ValueError(f"Unsupported C++ function call in target expr: {ident!r}")
@@ -1836,6 +1878,68 @@ end BeanCert
         theorem_name=thm,
         axioms=axioms,
         fp_contract="exact_monoid_identity",
+        hw_contract="target_independent",
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def verify_dispatch_implies_strict(
+    rule_dtype: str,
+    spec_dtype: str,
+    is_default: bool,
+    rule_mode_eq: Dict[str, int],
+    spec_mode_consts: Dict[str, int],
+    *,
+    timeout_s: int = 45,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 that a Pareto dispatch rule implies EVERY compile-time
+    specialization assumption (`dtype` and `mode_consts`) via `checkDispatchImpliesSpec_sound`."""
+    rule_pairs = _lean_list(
+        [f"({_lean_str(k)}, {_lean_int(int(v))})" for k, v in sorted(rule_mode_eq.items())]
+    )
+    spec_pairs = _lean_list(
+        [f"({_lean_str(k)}, {_lean_int(int(v))})" for k, v in sorted(spec_mode_consts.items())]
+    )
+    thm = "BeanCert.strict_dispatch_implies_correct"
+    lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certRuleDType : String := {_lean_str(rule_dtype)}
+def certSpecDType : String := {_lean_str(spec_dtype)}
+def certIsDefault : Bool := {'true' if is_default else 'false'}
+def certRuleModes : List (String × Int) := {rule_pairs}
+def certSpecModes : List (String × Int) := {spec_pairs}
+
+theorem strict_dispatch_dtype_ok :
+    (certRuleDType == certSpecDType) && (!certIsDefault || certRuleModes.isEmpty) = true := by
+  decide
+
+theorem strict_dispatch_valid :
+    checkDispatchImpliesSpec certRuleModes certSpecModes = true := by
+  decide
+
+def strict_dispatch_implies_correct (env : String → Int)
+    (hRule : ∀ r ∈ certRuleModes, env r.1 = r.2) :=
+  checkDispatchImpliesSpec_sound certRuleModes certSpecModes env strict_dispatch_valid hRule
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="dispatch_spec",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="exact",
         hw_contract="target_independent",
         error=err,
         lean_source=lean_src,

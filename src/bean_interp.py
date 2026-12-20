@@ -16,11 +16,13 @@ import struct
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from bean_ast import (
-    BeanCompileError, BinOp, ContractExpr, Expr, ForStmt, GatherExpr, IfStmt,
-    IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, ParStmt, PopOpExpr,
-    RandExpr, SafeIdxExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp,
-    VarRef,
+    AbsentExpr, BeanCompileError, BinOp, ClampExpr, ContractExpr, Expr, ForStmt, GatherExpr,
+    IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr, ParStmt,
+    PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr, SortExpr, Stmt,
+    StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
+
+_ABSENT = object()
 from bean_typecheck import MonoidInfo, TypedProgram
 
 
@@ -30,6 +32,7 @@ DOMAIN_FAULT_PENALTIES: Dict[str, float] = {
     "log_domain": 1e6,
     "sqrt_domain": 1e6,
     "rsqrt_domain": 1e6,
+    "pow_domain": 1e6,
     "exp_overflow": 1e6,
     "nonfinite_intermediate": 1e6,
     "nonfinite_output": 1e6,
@@ -40,6 +43,34 @@ DOMAIN_FAULT_PENALTIES: Dict[str, float] = {
     "wall_budget_exceeded": 1.5e6,
     "invalid_pc": 2.0e6,
 }
+
+
+def _to_i32(v: int) -> int:
+    u = int(v) & 0xFFFFFFFF
+    return u - 0x100000000 if u >= 0x80000000 else u
+
+
+def _c_round(v: float) -> float:
+    return math.copysign(math.floor(abs(v) + 0.5), v)
+
+
+def _stable_sigmoid(v: float) -> float:
+    if v >= 0.0:
+        return 1.0 / (1.0 + math.exp(-v))
+    ev = math.exp(v)
+    return ev / (1.0 + ev)
+
+
+def _stable_softplus(v: float) -> float:
+    if v >= 0.0:
+        return v + math.log1p(math.exp(-v))
+    return math.log1p(math.exp(v))
+
+
+def _stable_logsigmoid(v: float) -> float:
+    if v >= 0.0:
+        return -math.log1p(math.exp(-v))
+    return v - math.log1p(math.exp(v))
 
 
 @dataclass(frozen=True)
@@ -402,6 +433,27 @@ def _online_softmax_combine(
     return (mn, ln, on)
 
 
+def _entropy_combine(
+    s1: Optional[Tuple[float, float, float]],
+    s2: Optional[Tuple[float, float, float]],
+) -> Optional[Tuple[float, float, float]]:
+    if s2 is None:
+        return s1
+    if s1 is None:
+        return s2
+    m1, l1, e1 = s1
+    m2, l2, e2 = s2
+    mn = m1 if m1 >= m2 else m2
+    try:
+        a1 = math.exp(m1 - mn)
+        a2 = math.exp(m2 - mn)
+    except OverflowError as exc:
+        raise BeanNumericalDomainError("exp_overflow", f"Entropy exp overflow: {exc}") from exc
+    ln = _check_finite(l1 * a1 + l2 * a2, "Entropy.l")
+    en = _check_finite(e1 * a1 + e2 * a2, "Entropy.s")
+    return (mn, ln, en)
+
+
 def _monoid_init(minfo: MonoidInfo, dims: Dict[str, int]) -> List[Any]:
     st: List[Any] = []
     for c in minfo.components:
@@ -409,56 +461,136 @@ def _monoid_init(minfo: MonoidInfo, dims: Dict[str, int]) -> List[Any]:
             st.append(0.0)
         elif c == "Max":
             st.append(-math.inf)
+        elif c == "Min":
+            st.append(math.inf)
         elif c == "OnlineLSE":
             st.append(None)  # Option (m, l)
+        elif c == "Welford":
+            st.append((0.0, 0.0, 0.0))  # (count, mean, m2)
+        elif c in ("ArgMin", "ArgMax"):
+            st.append(None)  # Option (val, idx)
+        elif c == "Entropy":
+            st.append(None)  # Option (m, l, sum_exp_z)
         elif c == "OnlineSoftmax":
             st.append(None)  # Option (m, l, vec[D])
         elif c == "SumVec":
             assert minfo.vec_dim is not None
             st.append([0.0] * dims[minfo.vec_dim])
+        elif c.startswith("TopK(") and c.endswith(")"):
+            st.append([])  # sorted list of (val, idx) up to K
         else:
             raise BeanCompileError(f"Interpreter unsupported monoid component {c}")
     return st
 
 
-def _monoid_step(minfo: MonoidInfo, state: List[Any], vals: List[Any]) -> List[Any]:
-    if minfo.components == ("OnlineSoftmax",):
-        score = _check_finite(float(vals[0]), "OnlineSoftmax score")
-        vec = [_check_finite(float(x), "OnlineSoftmax vec") for x in vals[1]]
-        return [_online_softmax_combine(state[0], (score, 1.0, vec))]
-    if minfo.components == ("SumVec",):
-        vec = [_check_finite(float(x), "SumVec input") for x in vals[0]]
-        return [[_check_finite(a + b, "SumVec combine") for a, b in zip(state[0], vec)]]
+def _monoid_step(minfo: MonoidInfo, state: List[Any], vals: Any, idx: int = 0) -> List[Any]:
+    if vals is _ABSENT:
+        return state
     out: List[Any] = []
-    for c, st, v in zip(minfo.components, state, vals):
+    vpos = 0
+    for c, st in zip(minfo.components, state):
+        if c == "OnlineSoftmax":
+            s_v, vec_v = vals[vpos], vals[vpos + 1]
+            vpos += 2
+            if s_v is _ABSENT or vec_v is _ABSENT:
+                out.append(st)
+            else:
+                score = _check_finite(float(s_v), "OnlineSoftmax score")
+                vec = [_check_finite(float(x), "OnlineSoftmax vec") for x in vec_v]
+                out.append(_online_softmax_combine(st, (score, 1.0, vec)))
+            continue
+        v = vals[vpos]
+        vpos += 1
+        if v is _ABSENT:
+            out.append(st)
+            continue
+        if c == "SumVec":
+            vec = [_check_finite(float(x), "SumVec input") for x in v]
+            out.append([_check_finite(a + b, "SumVec combine") for a, b in zip(st, vec)])
+            continue
         fv = _check_finite(float(v), f"monoid({c}) input")
         if c == "Sum":
             out.append(_check_finite(st + fv, "Sum monoid combine"))
         elif c == "Max":
             out.append(fv if fv > st else st)
+        elif c == "Min":
+            out.append(fv if fv < st else st)
         elif c == "OnlineLSE":
             out.append(_lse_combine(st, (fv, 1.0)))
+        elif c == "Welford":
+            cnt, mean, m2 = st
+            cnt_n = cnt + 1.0
+            delta = fv - mean
+            mean_n = mean + delta / cnt_n
+            delta2 = fv - mean_n
+            m2_n = _check_finite(m2 + delta * delta2, "Welford.m2")
+            out.append((cnt_n, mean_n, m2_n))
+        elif c == "ArgMin":
+            if st is None or fv < st[0] or (fv == st[0] and idx < st[1]):
+                out.append((fv, int(idx)))
+            else:
+                out.append(st)
+        elif c == "ArgMax":
+            if st is None or fv > st[0] or (fv == st[0] and idx < st[1]):
+                out.append((fv, int(idx)))
+            else:
+                out.append(st)
+        elif c == "Entropy":
+            out.append(_entropy_combine(st, (fv, 1.0, fv)))
+        elif c.startswith("TopK(") and c.endswith(")"):
+            k_lim = int(c[5:-1])
+            merged = list(st) + [(fv, int(idx))]
+            merged.sort(key=lambda p: (-p[0], p[1]))
+            out.append(merged[:k_lim])
+        else:
+            raise BeanCompileError(f"Interpreter unsupported monoid component {c}")
     return out
 
 
 def _monoid_unpack(minfo: MonoidInfo, state: List[Any], dims: Dict[str, int]) -> List[Any]:
-    if minfo.components == ("OnlineSoftmax",):
-        st = state[0]
-        assert minfo.vec_dim is not None
-        if st is None:
-            return [-1e300, 0.0, [0.0] * dims[minfo.vec_dim]]
-        return [float(st[0]), float(st[1]), [float(x) for x in st[2]]]
-    if minfo.components == ("SumVec",):
-        return [[float(x) for x in state[0]]]
     out: List[Any] = []
     for c, st in zip(minfo.components, state):
-        if c in ("Sum", "Max"):
+        if c == "Sum":
             out.append(float(st))
+        elif c == "Max":
+            out.append(-1e30 if math.isinf(st) and st < 0 else float(st))
+        elif c == "Min":
+            out.append(1e30 if math.isinf(st) and st > 0 else float(st))
         elif c == "OnlineLSE":
             if st is None:
-                out.extend([-1e300, 0.0])
+                out.extend([-1e30, 0.0])
             else:
                 out.extend([float(st[0]), float(st[1])])
+        elif c == "Welford":
+            out.extend([float(st[0]), float(st[1]), float(st[2])])
+        elif c == "ArgMin":
+            if st is None:
+                out.extend([1e30, 0])
+            else:
+                out.extend([float(st[0]), int(st[1])])
+        elif c == "ArgMax":
+            if st is None:
+                out.extend([-1e30, 0])
+            else:
+                out.extend([float(st[0]), int(st[1])])
+        elif c == "Entropy":
+            if st is None:
+                out.extend([-1e30, 0.0, 0.0])
+            else:
+                out.extend([float(st[0]), float(st[1]), float(st[2])])
+        elif c == "OnlineSoftmax":
+            assert minfo.vec_dim is not None
+            if st is None:
+                out.extend([-1e30, 0.0, [0.0] * dims[minfo.vec_dim]])
+            else:
+                out.extend([float(st[0]), float(st[1]), [float(x) for x in st[2]]])
+        elif c == "SumVec":
+            out.append([float(x) for x in st])
+        elif c.startswith("TopK(") and c.endswith(")"):
+            k_lim = int(c[5:-1])
+            vals_k = [float(p[0]) for p in st] + [-1e30] * (k_lim - len(st))
+            idxs_k = [int(p[1]) for p in st] + [0] * (k_lim - len(st))
+            out.extend([vals_k, idxs_k])
     return out
 
 
@@ -548,6 +680,8 @@ def _interpret_core(
         return int(env[bound])
 
     def eval_expr(e: Expr, env: Dict[str, Any]) -> Any:
+        if isinstance(e, AbsentExpr):
+            return _ABSENT
         if isinstance(e, NumLit):
             return float(e.value)
         if isinstance(e, VarRef):
@@ -555,12 +689,46 @@ def _interpret_core(
                 return [float(x) for x in read_bufs[e.name]]
             return env[e.name]
         if isinstance(e, IndexExpr):
-            if e.tensor in env and isinstance(env[e.tensor], list):
-                vec = env[e.tensor]
-                idx = int(eval_expr(e.indices[0], env))  # type: ignore[arg-type]
-                if idx < 0 or idx >= len(vec):
-                    raise BeanNumericalDomainError("oob_index", f"Vector OOB: {e.tensor}[{idx}] len={len(vec)}")
-                return float(vec[idx])
+            if e.tensor in env:
+                bound_val = env[e.tensor]
+                if isinstance(bound_val, list):
+                    idx = int(eval_expr(e.indices[0], env))  # type: ignore[arg-type]
+                    if idx < 0 or idx >= len(bound_val):
+                        raise BeanNumericalDomainError("oob_index", f"Vector OOB: {e.tensor}[{idx}] len={len(bound_val)}")
+                    el = bound_val[idx]
+                    return int(el) if isinstance(el, int) and not isinstance(el, bool) else float(el)
+                if isinstance(bound_val, tuple) and bound_val[0] == "_mat":
+                    _, u_vec, v_vec = bound_val
+                    i0 = int(eval_expr(e.indices[0], env))  # type: ignore[arg-type]
+                    i1 = int(eval_expr(e.indices[1], env))  # type: ignore[arg-type]
+                    if i0 < 0 or i0 >= len(u_vec) or i1 < 0 or i1 >= len(v_vec):
+                        raise BeanNumericalDomainError("oob_index", f"Outer matrix OOB: {e.tensor}[{i0},{i1}]")
+                    return _check_finite(float(u_vec[i0]) * float(v_vec[i1]), "outer_index")
+                if isinstance(bound_val, tuple) and bound_val[0] == "_view":
+                    _, base_tn, perm = bound_val
+                    base_p = read_params[base_tn]
+                    rk = len(perm)
+                    if e.indices[-1] is None:
+                        pref = [int(eval_expr(x, env)) for x in e.indices[:-1]]  # type: ignore[arg-type]
+                        last_axis = perm[-1]
+                        last_dim_s = base_p.shape[last_axis]
+                        last_len = int(last_dim_s) if last_dim_s.isdigit() else dims[last_dim_s]
+                        res_v: List[float] = []
+                        for d_i in range(last_len):
+                            p_idxs = pref + [d_i]
+                            orig_idxs = [0] * rk
+                            for k_a, ax in enumerate(perm):
+                                orig_idxs[ax] = p_idxs[k_a]
+                            flat = _flat_index(base_p.shape, dims, orig_idxs)
+                            res_v.append(float(read_bufs[base_tn][flat]))
+                        return res_v
+                    p_idxs = [int(eval_expr(x, env)) for x in e.indices]  # type: ignore[arg-type]
+                    orig_idxs = [0] * rk
+                    for k_a, ax in enumerate(perm):
+                        orig_idxs[ax] = p_idxs[k_a]
+                    flat = _flat_index(base_p.shape, dims, orig_idxs)
+                    v = read_bufs[base_tn][flat]
+                    return int(v) if base_p.dtype == "i32" else float(v)
             param = read_params[e.tensor]
             if e.indices[-1] is None:
                 prefix_idxs = [int(eval_expr(x, env)) for x in e.indices[:-1]]  # type: ignore[arg-type]
@@ -654,50 +822,194 @@ def _interpret_core(
             ro_vec = tuple(float(x) for x in vec)
             res = float(oracle_fns[e.oracle](ro_vec))
             return _check_finite(res, f"oracle({e.oracle}) return")
-        if isinstance(e, UnaryOp):
-            if e.op == "!":
-                return not bool(eval_expr(e.arg, env))
-            v = float(eval_expr(e.arg, env))
-            _check_finite(v, f"unary({e.op}) arg")
-            if e.op == "i32":
+        def _eval_scalar_unop(op_name: str, v: float) -> Any:
+            if op_name == "isfinite":
+                return math.isfinite(v)
+            if op_name == "isnan":
+                return math.isnan(v)
+            if op_name == "isinf":
+                return math.isinf(v)
+            _check_finite(v, f"unary({op_name}) arg")
+            if op_name == "i32":
                 return int(v)
-            if e.op == "-":
+            if op_name == "bit_not":
+                return _to_i32(~int(v))
+            if op_name == "-":
                 return -v
-            if e.op == "exp":
+            if op_name == "exp":
                 try:
                     res = math.exp(v)
                 except OverflowError as exc:
                     raise BeanNumericalDomainError("exp_overflow", f"exp({v}) overflowed FP64") from exc
                 return _check_finite(res, f"exp({v})", fault="exp_overflow")
-            if e.op == "log":
+            if op_name == "expm1":
+                try:
+                    res = math.expm1(v)
+                except OverflowError as exc:
+                    raise BeanNumericalDomainError("exp_overflow", f"expm1({v}) overflowed FP64") from exc
+                return _check_finite(res, f"expm1({v})", fault="exp_overflow")
+            if op_name == "log":
                 if v <= 0.0:
                     raise BeanNumericalDomainError("log_domain", f"log({v}) outside domain (0, +inf)")
                 return _check_finite(math.log(v), f"log({v})", fault="log_domain")
-            if e.op == "sqrt":
+            if op_name == "log1p":
+                if v <= -1.0:
+                    raise BeanNumericalDomainError("log_domain", f"log1p({v}) outside domain (-1, +inf)")
+                return _check_finite(math.log1p(v), f"log1p({v})", fault="log_domain")
+            if op_name == "sqrt":
                 if v < 0.0:
                     raise BeanNumericalDomainError("sqrt_domain", f"sqrt({v}) outside domain [0, +inf)")
                 return _check_finite(math.sqrt(v), f"sqrt({v})", fault="sqrt_domain")
-            if e.op == "rsqrt":
+            if op_name == "rsqrt":
                 if v <= 0.0:
                     raise BeanNumericalDomainError("rsqrt_domain", f"rsqrt({v}) outside domain (0, +inf)")
                 return _check_finite(1.0 / math.sqrt(v), f"rsqrt({v})", fault="rsqrt_domain")
-            if e.op == "tanh":
+            if op_name == "tanh":
                 return math.tanh(v)
-            if e.op == "abs":
+            if op_name == "sigmoid":
+                return _stable_sigmoid(v)
+            if op_name == "softplus":
+                return _check_finite(_stable_softplus(v), f"softplus({v})")
+            if op_name == "logsigmoid":
+                return _check_finite(_stable_logsigmoid(v), f"logsigmoid({v})")
+            if op_name == "abs":
                 return abs(v)
-            if e.op == "erf":
+            if op_name == "erf":
                 return math.erf(v)
-            if e.op == "sin":
+            if op_name == "sin":
                 return math.sin(v)
-            if e.op == "cos":
+            if op_name == "cos":
                 return math.cos(v)
-            if e.op == "f16":
+            if op_name == "floor":
+                return float(math.floor(v))
+            if op_name == "ceil":
+                return float(math.ceil(v))
+            if op_name == "round":
+                return _c_round(v)
+            if op_name == "trunc":
+                return float(math.trunc(v))
+            if op_name == "f16":
                 return quantize_f16(v)
-            if e.op == "bf16":
+            if op_name == "bf16":
                 return quantize_bf16(v)
-            if e.op in ("f32", "lift_lse"):
+            if op_name in ("f32", "lift_lse", "stop_grad"):
                 return v
-            raise BeanCompileError(f"Interpreter unsupported unary op {e.op!r}")
+            raise BeanCompileError(f"Interpreter unsupported unary op {op_name!r}")
+
+        def _eval_scalar_binop(op_name: str, l: Any, r: Any) -> Any:
+            if op_name == "+":
+                return _check_finite(float(l) + float(r), "binop(+)")
+            if op_name == "-":
+                return _check_finite(float(l) - float(r), "binop(-)")
+            if op_name == "*":
+                return _check_finite(float(l) * float(r), "binop(*)")
+            if op_name == "/":
+                rf = float(r)
+                if rf == 0.0:
+                    raise BeanNumericalDomainError("div_by_zero", f"division by zero ({l} / 0.0)")
+                return _check_finite(float(l) / rf, "binop(/)")
+            if op_name == "pow":
+                lf, rf = float(l), float(r)
+                _check_finite(lf, "pow lhs"); _check_finite(rf, "pow rhs")
+                if lf < 0.0 and rf != int(rf):
+                    raise BeanNumericalDomainError("pow_domain", f"pow({lf}, {rf}) negative base with non-int exp")
+                if lf == 0.0 and rf < 0.0:
+                    raise BeanNumericalDomainError("div_by_zero", f"pow(0, {rf}) division by zero")
+                try:
+                    return _check_finite(math.pow(lf, rf), f"pow({lf}, {rf})")
+                except (OverflowError, ValueError) as exc:
+                    raise BeanNumericalDomainError("pow_domain", f"pow({lf}, {rf}) failed: {exc}") from exc
+            if op_name == "quant_i8":
+                lf, sf = float(l), float(r)
+                _check_finite(lf, "quant_i8 x"); _check_finite(sf, "quant_i8 scale")
+                if sf <= 0.0:
+                    raise BeanNumericalDomainError("div_by_zero", f"quant_i8 scale must be > 0, got {sf}")
+                q = _c_round(lf / sf)
+                q = -127.0 if q < -127.0 else (127.0 if q > 127.0 else q)
+                return _check_finite(q * sf, "quant_i8")
+            if op_name == "straight_through":
+                return _check_finite(float(l), "straight_through")
+            if op_name == "floordiv":
+                ri = int(r)
+                if ri == 0:
+                    raise BeanNumericalDomainError("div_by_zero", f"integer floor division by zero ({l} floordiv 0)")
+                return int(int(l) // ri)
+            if op_name == "mod":
+                ri = int(r)
+                if ri == 0:
+                    raise BeanNumericalDomainError("div_by_zero", f"integer modulo by zero ({l} mod 0)")
+                return int(int(l) % ri)
+            if op_name == "bit_and":
+                return _to_i32(int(l) & int(r))
+            if op_name == "bit_or":
+                return _to_i32(int(l) | int(r))
+            if op_name == "bit_xor":
+                return _to_i32(int(l) ^ int(r))
+            if op_name == "shl":
+                return _to_i32(int(l) << (int(r) & 31))
+            if op_name == "shr":
+                return _to_i32(_to_i32(int(l)) >> (int(r) & 31))
+            if op_name == "max":
+                lf, rf = float(l), float(r)
+                _check_finite(lf, "max lhs"); _check_finite(rf, "max rhs")
+                return lf if lf >= rf else rf
+            if op_name == "min":
+                lf, rf = float(l), float(r)
+                _check_finite(lf, "min lhs"); _check_finite(rf, "min rhs")
+                return lf if lf <= rf else rf
+            if op_name == "==":
+                return l == r
+            if op_name == "!=":
+                return l != r
+            if op_name == "<":
+                return l < r
+            if op_name == "<=":
+                return l <= r
+            if op_name == ">":
+                return l > r
+            if op_name == ">=":
+                return l >= r
+            raise BeanCompileError(f"Interpreter unsupported binary op {op_name!r}")
+
+        if isinstance(e, UnaryOp):
+            if e.op == "!":
+                return not bool(eval_expr(e.arg, env))
+            if e.op == "lift_lse":
+                raw = eval_expr(e.arg, env)
+                return _ABSENT if raw is _ABSENT else _check_finite(float(raw), "lift_lse")
+            raw = eval_expr(e.arg, env)
+            if isinstance(raw, list):
+                return [_eval_scalar_unop(e.op, float(x)) for x in raw]
+            return _eval_scalar_unop(e.op, float(raw))
+        if isinstance(e, ClampExpr):
+            xv = eval_expr(e.expr, env)
+            lv = float(eval_expr(e.lo, env))
+            hv = float(eval_expr(e.hi, env))
+            _check_finite(lv, "clamp lo"); _check_finite(hv, "clamp hi")
+            if isinstance(xv, list):
+                return [lv if float(x) < lv else (hv if float(x) > hv else float(x)) for x in xv]
+            xf = float(xv)
+            _check_finite(xf, "clamp x")
+            return lv if xf < lv else (hv if xf > hv else xf)
+        if isinstance(e, OuterExpr):
+            u_v = eval_expr(e.lhs, env)
+            v_v = eval_expr(e.rhs, env)
+            return ("_mat", [float(x) for x in u_v], [float(x) for x in v_v])
+        if isinstance(e, PermuteExpr):
+            return ("_view", e.tensor, list(e.perm))
+        if isinstance(e, SortExpr):
+            vec = [float(x) for x in eval_expr(e.expr, env)]
+            for x in vec:
+                _check_finite(x, f"{e.op}")
+            if e.op == "sort_asc":
+                return [val for _, val in sorted(enumerate(vec), key=lambda p: (p[1], p[0]))]
+            if e.op == "sort_desc":
+                return [val for _, val in sorted(enumerate(vec), key=lambda p: (-p[1], p[0]))]
+            if e.op == "argsort_asc":
+                return [idx for idx, _ in sorted(enumerate(vec), key=lambda p: (p[1], p[0]))]
+            if e.op == "argsort_desc":
+                return [idx for idx, _ in sorted(enumerate(vec), key=lambda p: (-p[1], p[0]))]
+            raise BeanCompileError(f"Unsupported SortExpr {e.op!r}")
         if isinstance(e, BinOp):
             if e.op == "&&":
                 return bool(eval_expr(e.lhs, env)) and bool(eval_expr(e.rhs, env))
@@ -705,68 +1017,14 @@ def _interpret_core(
                 return bool(eval_expr(e.lhs, env)) or bool(eval_expr(e.rhs, env))
             l = eval_expr(e.lhs, env)
             r = eval_expr(e.rhs, env)
-            # Vector arithmetic
+            # Elementwise vector arithmetic & vector-scalar broadcasting
             if isinstance(l, list) or isinstance(r, list):
-                if e.op == "*" and isinstance(l, list) and not isinstance(r, list):
-                    rf = _check_finite(float(r), "vec_scale rhs")
-                    return [_check_finite(float(x) * rf, "vec_scale") for x in l]
-                if e.op == "*" and not isinstance(l, list) and isinstance(r, list):
-                    lf = _check_finite(float(l), "vec_scale lhs")
-                    return [_check_finite(lf * float(x), "vec_scale") for x in r]
-                if e.op == "/" and isinstance(l, list) and not isinstance(r, list):
-                    rf = float(r)
-                    if rf == 0.0:
-                        raise BeanNumericalDomainError("div_by_zero", "vector division by zero")
-                    return [_check_finite(float(x) / rf, "vec_div") for x in l]
-                if e.op == "+" and isinstance(l, list) and isinstance(r, list):
-                    return [_check_finite(float(a) + float(b), "vec_add") for a, b in zip(l, r)]
-                if e.op == "-" and isinstance(l, list) and isinstance(r, list):
-                    return [_check_finite(float(a) - float(b), "vec_sub") for a, b in zip(l, r)]
-                raise BeanCompileError(f"Interpreter unsupported vector binop {e.op!r}")
-            if e.op == "+":
-                return _check_finite(float(l) + float(r), "binop(+)")
-            if e.op == "-":
-                return _check_finite(float(l) - float(r), "binop(-)")
-            if e.op == "*":
-                return _check_finite(float(l) * float(r), "binop(*)")
-            if e.op == "/":
-                rf = float(r)
-                if rf == 0.0:
-                    raise BeanNumericalDomainError("div_by_zero", f"division by zero ({l} / 0.0)")
-                return _check_finite(float(l) / rf, "binop(/)")
-            if e.op == "floordiv":
-                ri = int(r)
-                if ri == 0:
-                    raise BeanNumericalDomainError("div_by_zero", f"integer floor division by zero ({l} floordiv 0)")
-                return int(int(l) // ri)
-            if e.op == "mod":
-                ri = int(r)
-                if ri == 0:
-                    raise BeanNumericalDomainError("div_by_zero", f"integer modulo by zero ({l} mod 0)")
-                return int(int(l) % ri)
-            if e.op == "max":
-                lf, rf = float(l), float(r)
-                _check_finite(lf, "max lhs")
-                _check_finite(rf, "max rhs")
-                return lf if lf >= rf else rf
-            if e.op == "min":
-                lf, rf = float(l), float(r)
-                _check_finite(lf, "min lhs")
-                _check_finite(rf, "min rhs")
-                return lf if lf <= rf else rf
-            if e.op == "==":
-                return l == r
-            if e.op == "!=":
-                return l != r
-            if e.op == "<":
-                return l < r
-            if e.op == "<=":
-                return l <= r
-            if e.op == ">":
-                return l > r
-            if e.op == ">=":
-                return l >= r
-            raise BeanCompileError(f"Interpreter unsupported binary op {e.op!r}")
+                if isinstance(l, list) and isinstance(r, list):
+                    return [_eval_scalar_binop(e.op, a, b) for a, b in zip(l, r)]
+                if isinstance(l, list):
+                    return [_eval_scalar_binop(e.op, a, r) for a in l]
+                return [_eval_scalar_binop(e.op, l, b) for b in r]
+            return _eval_scalar_binop(e.op, l, r)
         if isinstance(e, MaskExpr):
             c = bool(eval_expr(e.cond, env))
             return eval_expr(e.true_val if c else e.false_val, env)
@@ -787,29 +1045,44 @@ def _interpret_core(
             return _check_finite(acc, f"contract({ci.lhs_tensor}, {ci.rhs_tensor})")
         if isinstance(e, TupleExpr):
             return [eval_expr(el, env) for el in e.elems]
-        if isinstance(e, TileFoldExpr):
+        if isinstance(e, (TileFoldExpr, ScanFoldExpr)):
+            is_scan = isinstance(e, ScanFoldExpr)
             minfo = tp.monoids[e.node_id]
             bound = dims[e.bound]
             st = _monoid_init(minfo, dims)
             fenv = dict(env)
+            trajs: List[List[Any]] = [[] for _ in range(minfo.state_arity)]
             for it in range(bound):
                 fenv[e.var] = it
+                if is_scan and e.reset_cond is not None and bool(eval_expr(e.reset_cond, fenv)):
+                    st = _monoid_init(minfo, dims)
                 for bst in e.body_stmts:
                     exec_stmt(bst, fenv)
                 rv = eval_expr(e.result, fenv)
-                if minfo.components == ("OnlineSoftmax",):
-                    vals: List[Any] = list(rv)
-                elif minfo.components == ("SumVec",):
+                if rv is _ABSENT:
+                    vals: Any = _ABSENT
+                elif minfo.input_arity == 1:
                     vals = [rv]
                 else:
-                    vals = [float(x) for x in rv] if isinstance(rv, list) else [float(rv)]
-                st = _monoid_step(minfo, st, vals)
+                    vals = list(rv)
+                st = _monoid_step(minfo, st, vals, idx=it)
+                if is_scan:
+                    unp_step = _monoid_unpack(minfo, st, dims)
+                    for k_u, uv in enumerate(unp_step):
+                        trajs[k_u].append(uv)
+            if is_scan:
+                for tr in trajs:
+                    for uv in tr:
+                        if not isinstance(uv, int):
+                            _check_finite(uv, f"scan_fold({minfo.name}) unpack")
+                return trajs
             unpacked = _monoid_unpack(minfo, st, dims)
             for u in unpacked:
                 if isinstance(u, list):
                     for uv in u:
-                        _check_finite(uv, f"tile_fold({minfo.name}) vec unpack")
-                else:
+                        if not isinstance(uv, int):
+                            _check_finite(uv, f"tile_fold({minfo.name}) vec unpack")
+                elif not isinstance(u, int):
                     _check_finite(u, f"tile_fold({minfo.name}) unpack")
             return unpacked
         raise BeanCompileError(f"Interpreter unsupported expr {type(e).__name__}")
@@ -845,7 +1118,7 @@ def _interpret_core(
         if isinstance(st, LetStmt):
             val = eval_expr(st.rhs, env)
             if len(st.targets) == 1:
-                if isinstance(st.rhs, TileFoldExpr):
+                if isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
                     env[st.targets[0]] = val[0]
                 else:
                     env[st.targets[0]] = val

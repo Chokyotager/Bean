@@ -17,10 +17,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 from bean_ast import (
-    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, ForStmt,
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
-    OracleDecl, Param, ParStmt, PopOpExpr, RandExpr, SafeIdxExpr, Stmt,
-    StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, parse_bean_source,
+    OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
+    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    parse_bean_source,
 )
 
 # Curated numeric constant pool for total byte decoding (index 0 is always 0.0!)
@@ -38,6 +39,13 @@ LEGAL_MONOIDS: List[Tuple[str, int, int]] = [
 NUM_SSA_OPS = 16
 
 
+from bean_gbean_v2 import (
+    DEFAULT_V2_F_CONSTS, DEFAULT_V2_I_CONSTS, DictMutationConfig, ISADictEntry,
+    ISADictionary, UNIVERSAL_ISA_V2, V2_WORD_BYTES, count_neutral_v2_words,
+    decode_gbean_v2, encode_bean_to_gbean_v2, mutate_v2_genome,
+)
+
+
 @dataclass
 class GBeanFile:
     name: str
@@ -47,12 +55,47 @@ class GBeanFile:
     schedules: Dict[str, List[int]] = field(default_factory=dict)
     states: List[Param] = field(default_factory=list)
     oracles: List[OracleDecl] = field(default_factory=list)
+    version: int = 1
+    isa_dict: Optional[ISADictionary] = None
+    const_pool: Optional[List[float]] = None
+    int_const_pool: Optional[List[int]] = None
 
     @property
     def program(self) -> BeanProgram:
+        if self.version == 2:
+            return decode_gbean_v2(
+                self.name, self.inputs, self.outputs, self.genes,
+                isa_dict=self.isa_dict,
+                const_pool=self.const_pool,
+                int_const_pool=self.int_const_pool,
+                states=self.states, oracles=self.oracles,
+            )
         return decode_total_genome(
             self.name, self.inputs, self.outputs, self.genes,
             states=self.states, oracles=self.oracles,
+        )
+
+    @classmethod
+    def from_program_v2(
+        cls,
+        prog: BeanProgram,
+        *,
+        schedules: Optional[Dict[str, List[int]]] = None,
+        use_full_dict: bool = False,
+    ) -> GBeanFile:
+        enc = encode_bean_to_gbean_v2(prog, schedules=schedules, use_full_dict=use_full_dict)
+        return cls(
+            name=prog.name,
+            inputs=list(prog.inputs),
+            outputs=list(prog.outputs),
+            genes=list(enc["genes"]),
+            schedules=dict(enc["schedules"]),
+            states=list(prog.states),
+            oracles=list(prog.oracles),
+            version=2,
+            isa_dict=enc["isa_dict"],
+            const_pool=list(enc["const_pool"]),
+            int_const_pool=list(enc["int_const_pool"]),
         )
 
     def optimize(self, config: Optional[object] = None):
@@ -509,15 +552,39 @@ def _parse_sig_line(sig_line: str) -> Tuple[str, List[Param], List[Param], List[
 
 
 def parse_gbean_source(src: str) -> GBeanFile:
+    version = 1
     sig_line = ""
+    isa_dict_parts: List[str] = []
+    const_pool: Optional[List[float]] = None
+    int_const_pool: Optional[List[int]] = None
     genes: List[int] = []
     schedules: Dict[str, List[int]] = {}
     for raw in src.splitlines():
         line = raw.split("//", 1)[0].strip()
         if not line:
             continue
-        if line.startswith("sig "):
+        if line.startswith("version "):
+            version = int(line.split()[1])
+            if version not in (1, 2):
+                raise BeanCompileError(f"Unsupported .gbean version {version}")
+        elif line.startswith("sig "):
             sig_line = line
+        elif line.startswith("isa_dict"):
+            rest = line[len("isa_dict"):].strip()
+            if rest:
+                isa_dict_parts.append(rest)
+        elif line.startswith("consts"):
+            rest = line[len("consts"):].strip()
+            if const_pool is None:
+                const_pool = []
+            if rest:
+                const_pool.extend(float(x) for x in rest.split())
+        elif line.startswith("iconsts"):
+            rest = line[len("iconsts"):].strip()
+            if int_const_pool is None:
+                int_const_pool = []
+            if rest:
+                int_const_pool.extend(int(x) for x in rest.split())
         elif line.startswith("gene"):
             parts = line.split()[1:]
             genes.extend(int(x) & 0xFF for x in parts)
@@ -529,7 +596,14 @@ def parse_gbean_source(src: str) -> GBeanFile:
     if not sig_line:
         raise BeanCompileError("Missing `sig name(...) -> (...)` header in .gbean file")
     name, ins, outs, sts, ors = _parse_sig_line(sig_line)
-    return GBeanFile(name=name, inputs=ins, outputs=outs, genes=genes, schedules=schedules, states=sts, oracles=ors)
+    idict = ISADictionary.from_header_str(" ".join(isa_dict_parts)) if isa_dict_parts else None
+    if version == 1 and (idict is not None or const_pool is not None or int_const_pool is not None):
+        raise BeanCompileError("v2 directives (`isa_dict`/`consts`/`iconsts`) require `version 2` header")
+    return GBeanFile(
+        name=name, inputs=ins, outputs=outs, genes=genes, schedules=schedules,
+        states=sts, oracles=ors, version=version, isa_dict=idict,
+        const_pool=const_pool, int_const_pool=int_const_pool,
+    )
 
 
 def parse_gbean_file(path: str) -> GBeanFile:
@@ -549,10 +623,18 @@ def format_gbean_file(gf: GBeanFile) -> str:
         extra += " state (" + ", ".join(_fmt_param(p, False) for p in gf.states) + ")"
     if gf.oracles:
         extra += " oracle (" + ", ".join(_fmt_oracle(o) for o in gf.oracles) + ")"
-    lines = [
-        f"sig {gf.name}({ins}){extra} -> ({outs})",
-        "gene " + " ".join(str(b & 0xFF) for b in gf.genes),
-    ]
+    lines: List[str] = []
+    if gf.version == 2:
+        lines.append("version 2")
+    lines.append(f"sig {gf.name}({ins}){extra} -> ({outs})")
+    if gf.version == 2:
+        if gf.isa_dict is not None:
+            lines.append("isa_dict " + gf.isa_dict.to_header_str())
+        if gf.const_pool is not None:
+            lines.append("consts " + " ".join(repr(float(x)) for x in gf.const_pool))
+        if gf.int_const_pool is not None:
+            lines.append("iconsts " + " ".join(str(int(x)) for x in gf.int_const_pool))
+    lines.append("gene " + " ".join(str(b & 0xFF) for b in gf.genes))
     for tgt, vec in gf.schedules.items():
         lines.append(f"@{tgt} " + " ".join(str(b & 0xFF) for b in vec))
     return "\n".join(lines) + "\n"
@@ -576,9 +658,16 @@ def _op_prec(op: str) -> int:
     return 10
 
 
+_FUNC_BINOPS = {
+    "max", "min", "floordiv", "mod", "pow",
+    "quant_i8", "straight_through",
+    "bit_and", "bit_or", "bit_xor", "shl", "shr",
+}
+
+
 def _needs_parens_lhs(parent_op: str, child: Expr) -> bool:
     if isinstance(child, BinOp):
-        if child.op in ("max", "min", "floordiv", "mod"):
+        if child.op in _FUNC_BINOPS:
             return False
         pp, cp = _op_prec(parent_op), _op_prec(child.op)
         return cp < pp or (pp == 1 and cp == 1)
@@ -587,13 +676,15 @@ def _needs_parens_lhs(parent_op: str, child: Expr) -> bool:
 
 def _needs_parens_rhs(parent_op: str, child: Expr) -> bool:
     if isinstance(child, BinOp):
-        if child.op in ("max", "min", "floordiv", "mod"):
+        if child.op in _FUNC_BINOPS:
             return False
         return _op_prec(child.op) <= _op_prec(parent_op)
     return False
 
 
 def _fmt_expr(e: Expr, ind: int = 0) -> str:
+    if isinstance(e, AbsentExpr):
+        return "absent"
     if isinstance(e, NumLit):
         return repr(e.value)
     if isinstance(e, VarRef):
@@ -605,11 +696,20 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
         if e.op in ("-", "!"):
             inner = _fmt_expr(e.arg)
             if isinstance(e.arg, (BinOp, UnaryOp)) and not (
-                isinstance(e.arg, BinOp) and e.arg.op in ("max", "min", "floordiv", "mod")
+                isinstance(e.arg, BinOp) and e.arg.op in _FUNC_BINOPS
             ) and not (isinstance(e.arg, UnaryOp) and e.arg.op not in ("-", "!")):
                 return f"{e.op}({inner})"
             return f"{e.op}{inner}"
         return f"{e.op}({_fmt_expr(e.arg)})"
+    if isinstance(e, ClampExpr):
+        return f"clamp({_fmt_expr(e.expr)}, {_fmt_expr(e.lo)}, {_fmt_expr(e.hi)})"
+    if isinstance(e, OuterExpr):
+        return f"outer({_fmt_expr(e.lhs)}, {_fmt_expr(e.rhs)})"
+    if isinstance(e, PermuteExpr):
+        axes = ", ".join(str(a) for a in e.perm)
+        return f"permute({e.tensor}, {axes})"
+    if isinstance(e, SortExpr):
+        return f"{e.op}({_fmt_expr(e.expr)})"
     if isinstance(e, RandExpr):
         if e.bound_dim is not None:
             return f"{e.op}({_fmt_expr(e.seed)}, {_fmt_expr(e.stream)}, {_fmt_expr(e.step)}, {e.bound_dim})"
@@ -626,7 +726,7 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
     if isinstance(e, OracleCallExpr):
         return f"{e.oracle}({_fmt_expr(e.arg)})"
     if isinstance(e, BinOp):
-        if e.op in ("max", "min", "floordiv", "mod"):
+        if e.op in _FUNC_BINOPS:
             return f"{e.op}({_fmt_expr(e.lhs)}, {_fmt_expr(e.rhs)})"
         l = _fmt_expr(e.lhs)
         r = _fmt_expr(e.rhs)
@@ -645,6 +745,16 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
         pad = " " * ind
         inner_pad = " " * (ind + 2)
         out = [f"tile_fold {e.var} in 0..{e.bound} using {e.monoid} {{"]
+        for st in e.body_stmts:
+            out.append(_fmt_stmt_bean(st, ind + 2))
+        out.append(f"{inner_pad}{_fmt_expr(e.result, ind + 2)}")
+        out.append(f"{pad}}}")
+        return "\n".join(out)
+    if isinstance(e, ScanFoldExpr):
+        pad = " " * ind
+        inner_pad = " " * (ind + 2)
+        rst = f" reset {_fmt_expr(e.reset_cond)}" if e.reset_cond is not None else ""
+        out = [f"scan_fold {e.var} in 0..{e.bound}{rst} using {e.monoid} {{"]
         for st in e.body_stmts:
             out.append(_fmt_stmt_bean(st, ind + 2))
         out.append(f"{inner_pad}{_fmt_expr(e.result, ind + 2)}")

@@ -31,38 +31,51 @@ namespace Bean.Verified
 /-! ### 1. Shared Operator & Offset Matching Helpers -/
 
 def unOpToKStr : UnOp → String
-  | .neg   => "-"
-  | .exp   => "exp"
-  | .log   => "log"
-  | .sqrt  => "sqrt"
-  | .rsqrt => "rsqrt"
-  | .tanh  => "tanh"
-  | .abs   => "abs"
-  | .sin   => "sin"
-  | .cos   => "cos"
-  | .erf   => "erf"
-  | .toF32 => "f32"
-  | .toF16 => "f16"
-  | .toBF16 => "bf16"
-  | .toI32   => "i32"
-  | .not     => "!"
-  | .liftLSE => "lift_lse"
+  | .neg        => "-"
+  | .exp        => "exp"
+  | .log        => "log"
+  | .log1p      => "log1p"
+  | .expm1      => "expm1"
+  | .sqrt       => "sqrt"
+  | .rsqrt      => "rsqrt"
+  | .tanh       => "tanh"
+  | .sigmoid    => "sigmoid"
+  | .softplus   => "softplus"
+  | .logsigmoid => "logsigmoid"
+  | .abs        => "abs"
+  | .sin        => "sin"
+  | .cos        => "cos"
+  | .erf        => "erf"
+  | .floor      => "floor"
+  | .ceil       => "ceil"
+  | .round      => "round"
+  | .trunc      => "trunc"
+  | .stopGrad   => "stop_grad"
+  | .toF32      => "f32"
+  | .toF16      => "f16"
+  | .toBF16     => "bf16"
+  | .toI32      => "i32"
+  | .not        => "!"
+  | .liftLSE    => "lift_lse"
 
 def binOpToKStr : BinOp → String
-  | .add      => "+"
-  | .sub      => "-"
-  | .mul      => "*"
-  | .div      => "/"
-  | .floorDiv => "floordiv"
-  | .max      => "max"
-  | .min      => "min"
-  | .mod      => "mod"
-  | .bitAnd   => "&"
-  | .bitOr    => "|"
-  | .bitXor   => "^"
-  | .shl      => "<<"
-  | .shr      => ">>"
-  | .scale    => "*"
+  | .add             => "+"
+  | .sub             => "-"
+  | .mul             => "*"
+  | .div             => "/"
+  | .floorDiv        => "floordiv"
+  | .max             => "max"
+  | .min             => "min"
+  | .mod             => "mod"
+  | .pow             => "pow"
+  | .quantI8         => "quant_i8"
+  | .straightThrough => "straight_through"
+  | .bitAnd          => "&"
+  | .bitOr           => "|"
+  | .bitXor          => "^"
+  | .shl             => "<<"
+  | .shr             => ">>"
+  | .scale           => "*"
 
 def cmpOpToKStr : CmpOp → String
   | .lt => "<"
@@ -73,22 +86,32 @@ def cmpOpToKStr : CmpOp → String
   | .ne => "!="
 
 def parseKUnOpFull : String → Option UnOp
-  | "-"     => some .neg
-  | "exp"   => some .exp
-  | "log"   => some .log
-  | "sqrt"  => some .sqrt
-  | "rsqrt" => some .rsqrt
-  | "tanh"  => some .tanh
-  | "abs"   => some .abs
-  | "sin"   => some .sin
-  | "cos"   => some .cos
-  | "erf"   => some .erf
-  | "f32"   => some .toF32
-  | "f16"   => some .toF16
-  | "bf16"  => some .toBF16
-  | "i32"   => some .toI32
-  | "!"     => some .not
-  | _       => none
+  | "-"          => some .neg
+  | "exp"        => some .exp
+  | "log"        => some .log
+  | "log1p"      => some .log1p
+  | "expm1"      => some .expm1
+  | "sqrt"       => some .sqrt
+  | "rsqrt"      => some .rsqrt
+  | "tanh"       => some .tanh
+  | "sigmoid"    => some .sigmoid
+  | "softplus"   => some .softplus
+  | "logsigmoid" => some .logsigmoid
+  | "abs"        => some .abs
+  | "sin"        => some .sin
+  | "cos"        => some .cos
+  | "erf"        => some .erf
+  | "floor"      => some .floor
+  | "ceil"       => some .ceil
+  | "round"      => some .round
+  | "trunc"      => some .trunc
+  | "stop_grad"  => some .stopGrad
+  | "f32"        => some .toF32
+  | "f16"        => some .toF16
+  | "bf16"       => some .toBF16
+  | "i32"        => some .toI32
+  | "!"          => some .not
+  | _            => none
 
 def dimSymToKExpr (sym : String) : KExpr :=
   match sym.toNat? with
@@ -260,90 +283,134 @@ theorem checkAlgKExprMatch_preserves_binop (kir : KProgram) (op : BinOp) (l r : 
 
 /-! ### 3. Symbolic Row-Major & Tile-Local Address Semantics -/
 
-/-- Symbolic affine / row-major / tile-local address expression for memory loads, stores,
-    contraction operands, and intermediate tile arrays. -/
+/-- Symbolic affine / row-major / tile-local / safe-index address expression for memory loads,
+    stores, higher-rank contraction operands, and intermediate tile arrays. -/
 inductive AddrExpr where
   | const    (n : Int)
   | coord    (dimSym : String)      -- full coordinate ranging over `0 .. dimSym`
   | dim      (dimSym : String)      -- runtime dimension size `dimSym`
+  | scalarIn (name : String)        -- runtime i32 scalar input (e.g. `gqa_groups`)
   | tileOff  (dimSym : String)      -- tile-local offset `0 .. tileLen` within `dimSym`
   | localIdx (name : String)        -- bounded local register/array index (e.g. warp row `r`)
   | add      (lhs rhs : AddrExpr)
+  | sub      (lhs rhs : AddrExpr)
   | mul      (lhs rhs : AddrExpr)
+  | floorDiv (lhs rhs : AddrExpr)
+  | mod      (lhs rhs : AddrExpr)
+  | safeIdx  (op : SafeIdxOp) (arg bound : AddrExpr)
   | unknown
   deriving Repr
 
 def addrExprEq : AddrExpr → AddrExpr → Bool
-  | .const a, .const b       => a == b
-  | .coord a, .coord b       => a == b
-  | .dim a, .dim b           => a == b
-  | .tileOff a, .tileOff b   => a == b
-  | .localIdx a, .localIdx b => a == b
-  | .add l1 r1, .add l2 r2   => addrExprEq l1 l2 && addrExprEq r1 r2
-  | .mul l1 r1, .mul l2 r2   => addrExprEq l1 l2 && addrExprEq r1 r2
-  | _, _                     => false  -- `unknown` NEVER equals anything (fail-closed!)
+  | .const a, .const b             => a == b
+  | .coord a, .coord b             => a == b
+  | .dim a, .dim b                 => a == b
+  | .scalarIn a, .scalarIn b       => a == b
+  | .tileOff a, .tileOff b         => a == b
+  | .localIdx a, .localIdx b       => a == b
+  | .add l1 r1, .add l2 r2         => addrExprEq l1 l2 && addrExprEq r1 r2
+  | .sub l1 r1, .sub l2 r2         => addrExprEq l1 l2 && addrExprEq r1 r2
+  | .mul l1 r1, .mul l2 r2         => addrExprEq l1 l2 && addrExprEq r1 r2
+  | .floorDiv l1 r1, .floorDiv l2 r2 => addrExprEq l1 l2 && addrExprEq r1 r2
+  | .mod l1 r1, .mod l2 r2         => addrExprEq l1 l2 && addrExprEq r1 r2
+  | .safeIdx o1 a1 b1, .safeIdx o2 a2 b2 => (o1 == o2) && addrExprEq a1 a2 && addrExprEq b1 b2
+  | _, _                           => false  -- `unknown` NEVER equals anything (fail-closed!)
 
 def addrExprListEq : List AddrExpr → List AddrExpr → Bool
   | [], []           => true
   | a :: as, b :: bs => addrExprEq a b && addrExprListEq as bs
   | _, _             => false
 
-/-- Authoritative integer denotation of `AddrExpr` under any coordinate & dimension assignment. -/
+/-- Authoritative integer denotation of `AddrExpr` under any coordinate, scalar, & dimension assignment. -/
 structure AddrValEnv where
   coordVal    : String → Int
   dimVal      : String → Int
   tileOffVal  : String → Int
   localIdxVal : String → Int
+  scalarVal   : String → Int := fun _ => 0
 
 def evalAddr (env : AddrValEnv) : AddrExpr → Option Int
   | .const n    => some n
   | .coord d    => some (env.coordVal d)
   | .dim d      => some (env.dimVal d)
+  | .scalarIn s => some (env.scalarVal s)
   | .tileOff d  => some (env.tileOffVal d)
   | .localIdx s => some (env.localIdxVal s)
   | .add l r    =>
     match evalAddr env l, evalAddr env r with
     | some a, some b => some (a + b)
     | _, _ => none
+  | .sub l r    =>
+    match evalAddr env l, evalAddr env r with
+    | some a, some b => some (a - b)
+    | _, _ => none
   | .mul l r    =>
     match evalAddr env l, evalAddr env r with
     | some a, some b => some (a * b)
     | _, _ => none
+  | .floorDiv l r =>
+    match evalAddr env l, evalAddr env r with
+    | some a, some b => if b == 0 then none else some (Int.fdiv a b)
+    | _, _ => none
+  | .mod l r =>
+    match evalAddr env l, evalAddr env r with
+    | some a, some b => if b == 0 then none else some (Int.fmod a b)
+    | _, _ => none
+  | .safeIdx op a bd =>
+    match evalAddr env a, evalAddr env bd with
+    | some va, some vb =>
+      if vb <= 0 then none
+      else match op with
+        | .clampIdx => some (if va < 0 then 0 else if va >= vb then vb - 1 else va)
+        | .wrapIdx  => some (Int.fmod va vb)
+    | _, _ => none
   | .unknown    => none
 
 /-- Soundness of `addrExprEq`: equal `AddrExpr`s evaluate to the EXACT SAME flat memory offset
-    under EVERY coordinate, tile-offset, local-index, and dimension valuation (`unknown` fails closed!). -/
+    under EVERY coordinate, scalar, tile-offset, local-index, and dimension valuation (`unknown` fails closed!). -/
 theorem addrExprEq_sound (env : AddrValEnv) :
-    ∀ (a b : AddrExpr), addrExprEq a b = true → evalAddr env a = evalAddr env b
-  | .const n1, .const n2, h => by simp [addrExprEq] at h; subst h; rfl
-  | .coord d1, .coord d2, h => by simp [addrExprEq] at h; subst h; rfl
-  | .dim d1, .dim d2, h => by simp [addrExprEq] at h; subst h; rfl
-  | .tileOff d1, .tileOff d2, h => by simp [addrExprEq] at h; subst h; rfl
-  | .localIdx s1, .localIdx s2, h => by simp [addrExprEq] at h; subst h; rfl
-  | .add l1 r1, .add l2 r2, h => by
-    simp [addrExprEq] at h
-    rw [evalAddr, evalAddr, addrExprEq_sound env l1 l2 h.1, addrExprEq_sound env r1 r2 h.2]
-  | .mul l1 r1, .mul l2 r2, h => by
-    simp [addrExprEq] at h
-    rw [evalAddr, evalAddr, addrExprEq_sound env l1 l2 h.1, addrExprEq_sound env r1 r2 h.2]
-  | .unknown, .unknown, h => by simp [addrExprEq] at h
-  | .const _, .coord _, h | .const _, .dim _, h | .const _, .tileOff _, h | .const _, .localIdx _, h
-  | .const _, .add _ _, h | .const _, .mul _ _, h | .const _, .unknown, h
-  | .coord _, .const _, h | .coord _, .dim _, h | .coord _, .tileOff _, h | .coord _, .localIdx _, h
-  | .coord _, .add _ _, h | .coord _, .mul _ _, h | .coord _, .unknown, h
-  | .dim _, .const _, h | .dim _, .coord _, h | .dim _, .tileOff _, h | .dim _, .localIdx _, h
-  | .dim _, .add _ _, h | .dim _, .mul _ _, h | .dim _, .unknown, h
-  | .tileOff _, .const _, h | .tileOff _, .coord _, h | .tileOff _, .dim _, h | .tileOff _, .localIdx _, h
-  | .tileOff _, .add _ _, h | .tileOff _, .mul _ _, h | .tileOff _, .unknown, h
-  | .localIdx _, .const _, h | .localIdx _, .coord _, h | .localIdx _, .dim _, h | .localIdx _, .tileOff _, h
-  | .localIdx _, .add _ _, h | .localIdx _, .mul _ _, h | .localIdx _, .unknown, h
-  | .add _ _, .const _, h | .add _ _, .coord _, h | .add _ _, .dim _, h | .add _ _, .tileOff _, h
-  | .add _ _, .localIdx _, h | .add _ _, .mul _ _, h | .add _ _, .unknown, h
-  | .mul _ _, .const _, h | .mul _ _, .coord _, h | .mul _ _, .dim _, h | .mul _ _, .tileOff _, h
-  | .mul _ _, .localIdx _, h | .mul _ _, .add _ _, h | .mul _ _, .unknown, h
-  | .unknown, .const _, h | .unknown, .coord _, h | .unknown, .dim _, h | .unknown, .tileOff _, h
-  | .unknown, .localIdx _, h | .unknown, .add _ _, h | .unknown, .mul _ _, h =>
-    by simp [addrExprEq] at h
+    ∀ (a b : AddrExpr), addrExprEq a b = true → evalAddr env a = evalAddr env b := by
+  intro a
+  induction a with
+  | const n1 =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    subst h; rfl
+  | coord d1 =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    subst h; rfl
+  | dim d1 =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    subst h; rfl
+  | scalarIn s1 =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    subst h; rfl
+  | tileOff d1 =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    subst h; rfl
+  | localIdx s1 =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    subst h; rfl
+  | add l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    rw [evalAddr, evalAddr, ihl _ h.1, ihr _ h.2]
+  | sub l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    rw [evalAddr, evalAddr, ihl _ h.1, ihr _ h.2]
+  | mul l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    rw [evalAddr, evalAddr, ihl _ h.1, ihr _ h.2]
+  | floorDiv l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    rw [evalAddr, evalAddr, ihl _ h.1, ihr _ h.2]
+  | mod l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    rw [evalAddr, evalAddr, ihl _ h.1, ihr _ h.2]
+  | safeIdx o1 a1 b1 iha ihb =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    rcases h with ⟨⟨ho, ha⟩, hb⟩; subst ho
+    rw [evalAddr, evalAddr, iha _ ha, ihb _ hb]
+  | unknown =>
+    intro b h; cases b <;> simp [addrExprEq] at h
 
 /-! ### 4. Part B: Verified ML KernelIR Direct Semantic Extractor & Validator -/
 
@@ -362,6 +429,8 @@ inductive CanonMLExpr where
   | cmp       (op : CmpOp) (lhs rhs : CanonMLExpr)
   | logic     (op : LogicOp) (lhs rhs : CanonMLExpr)
   | mask      (cond tVal fVal : CanonMLExpr)
+  | safeIdx   (op : SafeIdxOp) (arg : CanonMLExpr) (bound : AddrExpr)
+  | absent
   | contract  (lhsTensor : String) (lhsRow : AddrExpr)
               (rhsTensor : String) (rhsRow : AddrExpr)
   | foldState (foldIdx : Nat) (monoid : MonoidKind) (compIdx : Nat)
@@ -382,6 +451,8 @@ def canonExprEq : CanonMLExpr → CanonMLExpr → Bool
   | .cmp o1 l1 r1, .cmp o2 l2 r2 => (o1 == o2) && canonExprEq l1 l2 && canonExprEq r1 r2
   | .logic o1 l1 r1, .logic o2 l2 r2 => (o1 == o2) && canonExprEq l1 l2 && canonExprEq r1 r2
   | .mask c1 t1 f1, .mask c2 t2 f2 => canonExprEq c1 c2 && canonExprEq t1 t2 && canonExprEq f1 f2
+  | .safeIdx o1 a1 b1, .safeIdx o2 a2 b2 => (o1 == o2) && canonExprEq a1 a2 && addrExprEq b1 b2
+  | .absent, .absent => true
   | .contract l1 lr1 r1 rr1, .contract l2 lr2 r2 rr2 =>
     ((l1 == l2) && (r1 == r2) && addrExprEq lr1 lr2 && addrExprEq rr1 rr2) ||
     ((l1 == r2) && (r1 == l2) && addrExprEq lr1 rr2 && addrExprEq rr1 lr2)
@@ -395,11 +466,14 @@ def normCanonExpr : CanonMLExpr → CanonMLExpr
   | .unop .toF16 a   => normCanonExpr a
   | .unop .toBF16 a  => normCanonExpr a
   | .unop .liftLSE a => normCanonExpr a
+  | .unop .stopGrad a => normCanonExpr a
   | .unop op a       => .unop op (normCanonExpr a)
+  | .binop .straightThrough l _ => normCanonExpr l
   | .binop op l r    => .binop op (normCanonExpr l) (normCanonExpr r)
   | .cmp op l r      => .cmp op (normCanonExpr l) (normCanonExpr r)
   | .logic op l r    => .logic op (normCanonExpr l) (normCanonExpr r)
   | .mask c t f      => .mask (normCanonExpr c) (normCanonExpr t) (normCanonExpr f)
+  | .safeIdx op a bd => .safeIdx op (normCanonExpr a) bd
   | e => e
 
 /-- Semantic equivalence on canonical expressions. -/
@@ -415,6 +489,8 @@ structure CanonValEnv (V : Type) where
   coordVal    : String → V
   contractVal : String → Option Int → String → Option Int → V
   foldVal     : Nat → MonoidKind → Nat → V
+  safeIdxVal  : SafeIdxOp → V → Option Int → Option V := fun _ _ _ => none
+  absentVal   : Option V := none
 
 /-- Dot-product commutativity (`dot(A[i,:], B[j,:]) = dot(B[j,:], A[i,:])`), keeping each
     tensor strictly paired with its own row address. -/
@@ -431,14 +507,21 @@ def evalCanonML {V : Type} (M : ArithModel V) (aenv : AddrValEnv) (env : CanonVa
   | .load tn addr          => some (env.loadVal tn (evalAddr aenv addr))
   | .contract l lr r rr    => some (env.contractVal l (evalAddr aenv lr) r (evalAddr aenv rr))
   | .foldState f m i       => some (env.foldVal f m i)
+  | .safeIdx op a bd       =>
+    match evalCanonML M aenv env a with
+    | some va => env.safeIdxVal op va (evalAddr aenv bd)
+    | none    => none
+  | .absent                => env.absentVal
   | .unop .toF32 a         => evalCanonML M aenv env a
   | .unop .toF16 a         => evalCanonML M aenv env a
   | .unop .toBF16 a        => evalCanonML M aenv env a
   | .unop .liftLSE a       => evalCanonML M aenv env a
+  | .unop .stopGrad a      => evalCanonML M aenv env a
   | .unop op a             =>
     match evalCanonML M aenv env a with
     | some v => M.unop op v
     | none   => none
+  | .binop .straightThrough l _ => evalCanonML M aenv env l
   | .binop op l r          =>
     match evalCanonML M aenv env l, evalCanonML M aenv env r with
     | some vl, some vr => M.binop op vl vr
@@ -467,8 +550,9 @@ def evalCanonBool {V : Type} (M : ArithModel V) (aenv : AddrValEnv) (env : Canon
     match evalCanonBool M aenv env a with
     | some b => some (!b)
     | none => none
-  | .unop .toF32 a | .unop .toF16 a | .unop .toBF16 a | .unop .liftLSE a =>
+  | .unop .toF32 a | .unop .toF16 a | .unop .toBF16 a | .unop .liftLSE a | .unop .stopGrad a =>
     evalCanonBool M aenv env a
+  | .binop .straightThrough l _ => evalCanonBool M aenv env l
   | _ => none
 end
 
@@ -478,99 +562,79 @@ theorem canonExprEq_sound_both {V : Type} (M : ArithModel V) (aenv : AddrValEnv)
     (env : CanonValEnv V) (hSym : SymContractLaw env) :
     ∀ (a b : CanonMLExpr), canonExprEq a b = true →
       evalCanonML M aenv env a = evalCanonML M aenv env b ∧
-      evalCanonBool M aenv env a = evalCanonBool M aenv env b
-  | .lit r1, .lit r2, h => by simp [canonExprEq] at h; subst h; exact ⟨rfl, rfl⟩
-  | .scalarIn a1, .scalarIn a2, h => by simp [canonExprEq] at h; subst h; exact ⟨rfl, rfl⟩
-  | .dimRef a1, .dimRef a2, h => by simp [canonExprEq] at h; subst h; exact ⟨rfl, rfl⟩
-  | .coord a1, .coord a2, h => by simp [canonExprEq] at h; subst h; exact ⟨rfl, rfl⟩
-  | .load t1 a1, .load t2 a2, h => by
-    simp only [canonExprEq, Bool.and_eq_true, beq_iff_eq] at h
+      evalCanonBool M aenv env a = evalCanonBool M aenv env b := by
+  intro a
+  induction a with
+  | lit r1 =>
+    intro b h; cases b <;> simp [canonExprEq] at h
+    subst h; exact ⟨rfl, rfl⟩
+  | scalarIn a1 =>
+    intro b h; cases b <;> simp [canonExprEq] at h
+    subst h; exact ⟨rfl, rfl⟩
+  | dimRef a1 =>
+    intro b h; cases b <;> simp [canonExprEq] at h
+    subst h; exact ⟨rfl, rfl⟩
+  | coord a1 =>
+    intro b h; cases b <;> simp [canonExprEq] at h
+    subst h; exact ⟨rfl, rfl⟩
+  | load t1 a1 =>
+    intro b h; cases b <;> simp [canonExprEq] at h
     rcases h with ⟨ht, ha⟩; subst ht
-    exact ⟨by simp [evalCanonML, addrExprEq_sound aenv a1 a2 ha], rfl⟩
-  | .contract l1 lr1 r1 rr1, .contract l2 lr2 r2 rr2, h => by
-    simp only [canonExprEq, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
+    exact ⟨by simp [evalCanonML, addrExprEq_sound aenv a1 _ ha], rfl⟩
+  | contract l1 lr1 r1 rr1 =>
+    intro b h; cases b <;> simp [canonExprEq] at h
     rcases h with ⟨⟨⟨hl, hr⟩, hlr⟩, hrr⟩ | ⟨⟨⟨hlr, hrl⟩, ha1⟩, ha2⟩
     · subst hl hr
-      exact ⟨by simp [evalCanonML, addrExprEq_sound aenv lr1 lr2 hlr, addrExprEq_sound aenv rr1 rr2 hrr], rfl⟩
+      exact ⟨by simp [evalCanonML, addrExprEq_sound aenv lr1 _ hlr, addrExprEq_sound aenv rr1 _ hrr], rfl⟩
     · subst hlr hrl
       exact ⟨by
-        simp [evalCanonML, addrExprEq_sound aenv lr1 rr2 ha1, addrExprEq_sound aenv rr1 lr2 ha2,
+        simp [evalCanonML, addrExprEq_sound aenv lr1 _ ha1, addrExprEq_sound aenv rr1 _ ha2,
               hSym.contract_sym], rfl⟩
-  | .foldState f1 m1 i1, .foldState f2 m2 i2, h => by
-    simp [canonExprEq] at h; rcases h with ⟨⟨hf, h1⟩, h2⟩; subst hf h1 h2; exact ⟨rfl, rfl⟩
-  | .unop o1 a1, .unop o2 a2, h => by
-    simp only [canonExprEq, Bool.and_eq_true, beq_iff_eq] at h
+  | foldState f1 m1 i1 =>
+    intro b h; cases b <;> simp [canonExprEq] at h
+    rcases h with ⟨⟨hf, h1⟩, h2⟩; subst hf h1 h2; exact ⟨rfl, rfl⟩
+  | absent =>
+    intro b h; cases b <;> simp [canonExprEq] at h
+    exact ⟨rfl, rfl⟩
+  | safeIdx o1 a1 bd1 iha =>
+    intro b h; cases b <;> simp [canonExprEq] at h
+    rcases h with ⟨⟨ho, ha⟩, hbd⟩; subst ho
+    have ih := iha _ ha
+    exact ⟨by simp [evalCanonML, ih.1, addrExprEq_sound aenv bd1 _ hbd], rfl⟩
+  | unop o1 a1 iha =>
+    intro b h; cases b <;> simp [canonExprEq] at h
     rcases h with ⟨ho, ha⟩; subst ho
-    have ih := canonExprEq_sound_both M aenv env hSym a1 a2 ha
+    have ih := iha _ ha
     constructor
     · cases o1 <;> simp [evalCanonML, ih.1]
     · cases o1 <;> simp [evalCanonBool, ih.2]
-  | .binop o1 l1 r1, .binop o2 l2 r2, h => by
-    simp only [canonExprEq, Bool.and_eq_true, beq_iff_eq] at h
+  | binop o1 l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [canonExprEq] at h
     rcases h with ⟨⟨ho, hl⟩, hr⟩; subst ho
-    have ihl := canonExprEq_sound_both M aenv env hSym l1 l2 hl
-    have ihr := canonExprEq_sound_both M aenv env hSym r1 r2 hr
-    exact ⟨by simp [evalCanonML, ihl.1, ihr.1], rfl⟩
-  | .cmp o1 l1 r1, .cmp o2 l2 r2, h => by
-    simp only [canonExprEq, Bool.and_eq_true, beq_iff_eq] at h
+    have ih1 := ihl _ hl
+    have ih2 := ihr _ hr
+    cases o1 <;> exact ⟨by simp [evalCanonML, ih1.1, ih2.1], by simp [evalCanonBool, ih1.2]⟩
+  | cmp o1 l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [canonExprEq] at h
     rcases h with ⟨⟨ho, hl⟩, hr⟩; subst ho
-    have ihl := canonExprEq_sound_both M aenv env hSym l1 l2 hl
-    have ihr := canonExprEq_sound_both M aenv env hSym r1 r2 hr
-    exact ⟨rfl, by simp [evalCanonBool, ihl.1, ihr.1]⟩
-  | .logic o1 l1 r1, .logic o2 l2 r2, h => by
-    simp only [canonExprEq, Bool.and_eq_true, beq_iff_eq] at h
+    have ih1 := ihl _ hl
+    have ih2 := ihr _ hr
+    exact ⟨rfl, by simp [evalCanonBool, ih1.1, ih2.1]⟩
+  | logic o1 l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [canonExprEq] at h
     rcases h with ⟨⟨ho, hl⟩, hr⟩; subst ho
-    have ihl := canonExprEq_sound_both M aenv env hSym l1 l2 hl
-    have ihr := canonExprEq_sound_both M aenv env hSym r1 r2 hr
-    exact ⟨rfl, by cases o1 <;> simp [evalCanonBool, ihl.2, ihr.2]⟩
-  | .mask c1 t1 f1, .mask c2 t2 f2, h => by
-    simp only [canonExprEq, Bool.and_eq_true] at h
+    have ih1 := ihl _ hl
+    have ih2 := ihr _ hr
+    exact ⟨rfl, by cases o1 <;> simp [evalCanonBool, ih1.2, ih2.2]⟩
+  | mask c1 t1 f1 ihc iht ihf =>
+    intro b h; cases b <;> simp [canonExprEq] at h
     rcases h with ⟨⟨hc, ht⟩, hf⟩
-    have ihc := canonExprEq_sound_both M aenv env hSym c1 c2 hc
-    have iht := canonExprEq_sound_both M aenv env hSym t1 t2 ht
-    have ihf := canonExprEq_sound_both M aenv env hSym f1 f2 hf
-    exact ⟨by simp [evalCanonML, ihc.2, iht.1, ihf.1], rfl⟩
-  | .unknown, .unknown, h => by simp [canonExprEq] at h
-  | .lit _, .scalarIn _, h | .lit _, .dimRef _, h | .lit _, .coord _, h | .lit _, .load _ _, h
-  | .lit _, .unop _ _, h | .lit _, .binop _ _ _, h | .lit _, .cmp _ _ _, h | .lit _, .logic _ _ _, h
-  | .lit _, .mask _ _ _, h | .lit _, .contract _ _ _ _, h | .lit _, .foldState _ _ _, h | .lit _, .unknown, h
-  | .scalarIn _, .lit _, h | .scalarIn _, .dimRef _, h | .scalarIn _, .coord _, h | .scalarIn _, .load _ _, h
-  | .scalarIn _, .unop _ _, h | .scalarIn _, .binop _ _ _, h | .scalarIn _, .cmp _ _ _, h | .scalarIn _, .logic _ _ _, h
-  | .scalarIn _, .mask _ _ _, h | .scalarIn _, .contract _ _ _ _, h | .scalarIn _, .foldState _ _ _, h | .scalarIn _, .unknown, h
-  | .dimRef _, .lit _, h | .dimRef _, .scalarIn _, h | .dimRef _, .coord _, h | .dimRef _, .load _ _, h
-  | .dimRef _, .unop _ _, h | .dimRef _, .binop _ _ _, h | .dimRef _, .cmp _ _ _, h | .dimRef _, .logic _ _ _, h
-  | .dimRef _, .mask _ _ _, h | .dimRef _, .contract _ _ _ _, h | .dimRef _, .foldState _ _ _, h | .dimRef _, .unknown, h
-  | .coord _, .lit _, h | .coord _, .scalarIn _, h | .coord _, .dimRef _, h | .coord _, .load _ _, h
-  | .coord _, .unop _ _, h | .coord _, .binop _ _ _, h | .coord _, .cmp _ _ _, h | .coord _, .logic _ _ _, h
-  | .coord _, .mask _ _ _, h | .coord _, .contract _ _ _ _, h | .coord _, .foldState _ _ _, h | .coord _, .unknown, h
-  | .load _ _, .lit _, h | .load _ _, .scalarIn _, h | .load _ _, .dimRef _, h | .load _ _, .coord _, h
-  | .load _ _, .unop _ _, h | .load _ _, .binop _ _ _, h | .load _ _, .cmp _ _ _, h | .load _ _, .logic _ _ _, h
-  | .load _ _, .mask _ _ _, h | .load _ _, .contract _ _ _ _, h | .load _ _, .foldState _ _ _, h | .load _ _, .unknown, h
-  | .unop _ _, .lit _, h | .unop _ _, .scalarIn _, h | .unop _ _, .dimRef _, h | .unop _ _, .coord _, h
-  | .unop _ _, .load _ _, h | .unop _ _, .binop _ _ _, h | .unop _ _, .cmp _ _ _, h | .unop _ _, .logic _ _ _, h
-  | .unop _ _, .mask _ _ _, h | .unop _ _, .contract _ _ _ _, h | .unop _ _, .foldState _ _ _, h | .unop _ _, .unknown, h
-  | .binop _ _ _, .lit _, h | .binop _ _ _, .scalarIn _, h | .binop _ _ _, .dimRef _, h | .binop _ _ _, .coord _, h
-  | .binop _ _ _, .load _ _, h | .binop _ _ _, .unop _ _, h | .binop _ _ _, .cmp _ _ _, h | .binop _ _ _, .logic _ _ _, h
-  | .binop _ _ _, .mask _ _ _, h | .binop _ _ _, .contract _ _ _ _, h | .binop _ _ _, .foldState _ _ _, h | .binop _ _ _, .unknown, h
-  | .cmp _ _ _, .lit _, h | .cmp _ _ _, .scalarIn _, h | .cmp _ _ _, .dimRef _, h | .cmp _ _ _, .coord _, h
-  | .cmp _ _ _, .load _ _, h | .cmp _ _ _, .unop _ _, h | .cmp _ _ _, .binop _ _ _, h | .cmp _ _ _, .logic _ _ _, h
-  | .cmp _ _ _, .mask _ _ _, h | .cmp _ _ _, .contract _ _ _ _, h | .cmp _ _ _, .foldState _ _ _, h | .cmp _ _ _, .unknown, h
-  | .logic _ _ _, .lit _, h | .logic _ _ _, .scalarIn _, h | .logic _ _ _, .dimRef _, h | .logic _ _ _, .coord _, h
-  | .logic _ _ _, .load _ _, h | .logic _ _ _, .unop _ _, h | .logic _ _ _, .binop _ _ _, h | .logic _ _ _, .cmp _ _ _, h
-  | .logic _ _ _, .mask _ _ _, h | .logic _ _ _, .contract _ _ _ _, h | .logic _ _ _, .foldState _ _ _, h | .logic _ _ _, .unknown, h
-  | .mask _ _ _, .lit _, h | .mask _ _ _, .scalarIn _, h | .mask _ _ _, .dimRef _, h | .mask _ _ _, .coord _, h
-  | .mask _ _ _, .load _ _, h | .mask _ _ _, .unop _ _, h | .mask _ _ _, .binop _ _ _, h | .mask _ _ _, .cmp _ _ _, h
-  | .mask _ _ _, .logic _ _ _, h | .mask _ _ _, .contract _ _ _ _, h | .mask _ _ _, .foldState _ _ _, h | .mask _ _ _, .unknown, h
-  | .contract _ _ _ _, .lit _, h | .contract _ _ _ _, .scalarIn _, h | .contract _ _ _ _, .dimRef _, h | .contract _ _ _ _, .coord _, h
-  | .contract _ _ _ _, .load _ _, h | .contract _ _ _ _, .unop _ _, h | .contract _ _ _ _, .binop _ _ _, h | .contract _ _ _ _, .cmp _ _ _, h
-  | .contract _ _ _ _, .logic _ _ _, h | .contract _ _ _ _, .mask _ _ _, h | .contract _ _ _ _, .foldState _ _ _, h | .contract _ _ _ _, .unknown, h
-  | .foldState _ _ _, .lit _, h | .foldState _ _ _, .scalarIn _, h | .foldState _ _ _, .dimRef _, h | .foldState _ _ _, .coord _, h
-  | .foldState _ _ _, .load _ _, h | .foldState _ _ _, .unop _ _, h | .foldState _ _ _, .binop _ _ _, h | .foldState _ _ _, .cmp _ _ _, h
-  | .foldState _ _ _, .logic _ _ _, h | .foldState _ _ _, .mask _ _ _, h | .foldState _ _ _, .contract _ _ _ _, h | .foldState _ _ _, .unknown, h
-  | .unknown, .lit _, h | .unknown, .scalarIn _, h | .unknown, .dimRef _, h | .unknown, .coord _, h
-  | .unknown, .load _ _, h | .unknown, .unop _ _, h | .unknown, .binop _ _ _, h | .unknown, .cmp _ _ _, h
-  | .unknown, .logic _ _ _, h | .unknown, .mask _ _ _, h | .unknown, .contract _ _ _ _, h | .unknown, .foldState _ _ _, h =>
-    by simp [canonExprEq] at h
+    have ih1 := ihc _ hc
+    have ih2 := iht _ ht
+    have ih3 := ihf _ hf
+    exact ⟨by simp [evalCanonML, ih1.2, ih2.1, ih3.1], rfl⟩
+  | unknown =>
+    intro b h; cases b <;> simp [canonExprEq] at h
 
 theorem canonExprEq_sound {V : Type} (M : ArithModel V) (aenv : AddrValEnv)
     (env : CanonValEnv V) (hSym : SymContractLaw env) (a b : CanonMLExpr)
@@ -584,14 +648,17 @@ theorem normCanonExpr_sound_both {V : Type} (M : ArithModel V) (aenv : AddrValEn
       evalCanonML M aenv env (normCanonExpr e) = evalCanonML M aenv env e ∧
       evalCanonBool M aenv env (normCanonExpr e) = evalCanonBool M aenv env e
   | .lit _ | .scalarIn _ | .dimRef _ | .coord _ | .load _ _
-  | .contract _ _ _ _ | .foldState _ _ _ | .unknown => ⟨rfl, rfl⟩
+  | .absent | .contract _ _ _ _ | .foldState _ _ _ | .unknown => ⟨rfl, rfl⟩
+  | .safeIdx op a bd => by
+    have ih := normCanonExpr_sound_both M aenv env a
+    exact ⟨by simp [normCanonExpr, evalCanonML, ih.1], rfl⟩
   | .unop op a => by
     have ih := normCanonExpr_sound_both M aenv env a
     cases op <;> exact ⟨by simp [normCanonExpr, evalCanonML, ih.1], by simp [normCanonExpr, evalCanonBool, ih.2]⟩
   | .binop op l r => by
     have ihl := normCanonExpr_sound_both M aenv env l
     have ihr := normCanonExpr_sound_both M aenv env r
-    exact ⟨by simp [normCanonExpr, evalCanonML, ihl.1, ihr.1], rfl⟩
+    cases op <;> exact ⟨by simp [normCanonExpr, evalCanonML, ihl.1, ihr.1], by simp [normCanonExpr, evalCanonBool, ihl.2]⟩
   | .cmp op l r => by
     have ihl := normCanonExpr_sound_both M aenv env l
     have ihr := normCanonExpr_sound_both M aenv env r
@@ -648,39 +715,76 @@ def dimSymToAddr (s : String) : AddrExpr :=
   | some n => .const (Int.ofNat n)
   | none   => .dim s
 
-/-- Exact row-major flat `AddrExpr` for shape `sh` and coordinate expressions `idxs`. -/
+/-- Exact row-major flat `AddrExpr` for ANY tensor rank `>= 1`. -/
 def computeRowMajorAddr (sh : List String) (idxs : List AddrExpr) : AddrExpr :=
   match sh, idxs with
-  | [_], [i0] => i0
-  | [_, d1], [i0, i1] => .add (.mul i0 (dimSymToAddr d1)) i1
-  | [_, d1, d2], [i0, i1, i2] =>
-    .add (.mul (.add (.mul i0 (dimSymToAddr d1)) i1) (dimSymToAddr d2)) i2
-  | [_, d1, d2, d3], [i0, i1, i2, i3] =>
-    .add (.mul (.add (.mul (.add (.mul i0 (dimSymToAddr d1)) i1) (dimSymToAddr d2)) i2) (dimSymToAddr d3)) i3
+  | _ :: ds, i0 :: is =>
+    if ds.length == is.length then
+      (ds.zip is).foldl (fun acc p =>
+        match acc, p.2 with
+        | .unknown, _ | _, .unknown => .unknown
+        | a, b => .add (.mul a (dimSymToAddr p.1)) b) i0
+    else .unknown
   | _, _ => .unknown
 
 def isScalarInputParam (inputs : List ParamSpec) (nm : String) : Bool :=
   inputs.any (fun p => p.name == nm && p.shape.isEmpty)
+
+def isIntScalarInputParam (inputs : List ParamSpec) (nm : String) : Bool :=
+  inputs.any (fun p => p.name == nm && p.shape.isEmpty && p.dtype == .i32)
 
 def findParamShape (ps : List ParamSpec) (tn : String) : Option (List String) :=
   match ps.find? (fun p => p.name == tn) with
   | some p => some p.shape
   | none   => none
 
-def extractSrcMLAddrExpr (parCoords : List (String × String)) : SrcMLExpr → AddrExpr
+def addrIsUnknown : AddrExpr → Bool
+  | .unknown => true
+  | _ => false
+
+def extractSrcMLAddrExpr (inputs : List ParamSpec) (parCoords : List (String × String))
+    (addrEnv : List (String × AddrExpr)) : SrcMLExpr → AddrExpr
   | .lit r => if r.denom == 1 then .const r.num else .unknown
   | .dimRef s => dimSymToAddr s
   | .var nm =>
-    match lookupAssoc parCoords nm with
-    | some d => .coord d
-    | none   => .unknown
-  | .binop .add l r => .add (extractSrcMLAddrExpr parCoords l) (extractSrcMLAddrExpr parCoords r)
-  | .binop .mul l r => .mul (extractSrcMLAddrExpr parCoords l) (extractSrcMLAddrExpr parCoords r)
+    match lookupAssoc addrEnv nm with
+    | some a => a
+    | none =>
+      match lookupAssoc parCoords nm with
+      | some d => .coord d
+      | none =>
+        if isScalarInputParam inputs nm then .scalarIn nm
+        else .unknown
+  | .binop .add l r =>
+    match extractSrcMLAddrExpr inputs parCoords addrEnv l, extractSrcMLAddrExpr inputs parCoords addrEnv r with
+    | .unknown, _ | _, .unknown => .unknown
+    | al, ar => .add al ar
+  | .binop .sub l r =>
+    match extractSrcMLAddrExpr inputs parCoords addrEnv l, extractSrcMLAddrExpr inputs parCoords addrEnv r with
+    | .unknown, _ | _, .unknown => .unknown
+    | al, ar => .sub al ar
+  | .binop .mul l r =>
+    match extractSrcMLAddrExpr inputs parCoords addrEnv l, extractSrcMLAddrExpr inputs parCoords addrEnv r with
+    | .unknown, _ | _, .unknown => .unknown
+    | al, ar => .mul al ar
+  | .binop .floorDiv l r =>
+    match extractSrcMLAddrExpr inputs parCoords addrEnv l, extractSrcMLAddrExpr inputs parCoords addrEnv r with
+    | .unknown, _ | _, .unknown => .unknown
+    | al, ar => .floorDiv al ar
+  | .binop .mod l r =>
+    match extractSrcMLAddrExpr inputs parCoords addrEnv l, extractSrcMLAddrExpr inputs parCoords addrEnv r with
+    | .unknown, _ | _, .unknown => .unknown
+    | al, ar => .mod al ar
+  | .safeIdx op arg bd =>
+    match extractSrcMLAddrExpr inputs parCoords addrEnv arg with
+    | .unknown => .unknown
+    | aa => .safeIdx op aa (dimSymToAddr bd)
   | _ => .unknown
 
 /-- Compute exact row-major `AddrExpr` for a source tensor load `tn[idxs]` (supporting full
-    rank indexing and slice axes `none` / trailing slice `tn[row, :]` inside vector-valued folds!). -/
+    rank indexing, indexed broadcasting, and slice axes `none` / trailing slice `tn[..., :]`!). -/
 def extractSrcLoadAddr (inputs : List ParamSpec) (parCoords : List (String × String))
+    (addrEnv : List (String × AddrExpr))
     (tn : String) (idxs : List (Option SrcMLExpr)) : AddrExpr :=
   match findParamShape inputs tn with
   | none => .unknown
@@ -688,20 +792,32 @@ def extractSrcLoadAddr (inputs : List ParamSpec) (parCoords : List (String × St
     if idxs.length == sh.length then
       let aIdxs := (sh.zip idxs).map fun (d, oix) =>
         match oix with
-        | some ix => extractSrcMLAddrExpr parCoords ix
+        | some ix => extractSrcMLAddrExpr inputs parCoords addrEnv ix
         | none    => .coord d
       computeRowMajorAddr sh aIdxs
     else if idxs.length + 1 == sh.length then
       let aIdxs := idxs.map fun oix =>
         match oix with
-        | some ix => extractSrcMLAddrExpr parCoords ix
+        | some ix => extractSrcMLAddrExpr inputs parCoords addrEnv ix
         | none    => .unknown
       match sh.reverse with
       | lastDim :: _ => computeRowMajorAddr sh (aIdxs ++ [.coord lastDim])
       | [] => .unknown
     else .unknown
 
+/-- Compute exact row-major prefix `AddrExpr` for an arbitrary-rank contraction operand
+    `tn[i_0, ..., i_{r-2}, :]` (handles rank 2, 3, 4, ... uniformly!). -/
+def extractSrcContractRowAddr (inputs : List ParamSpec) (parCoords : List (String × String))
+    (addrEnv : List (String × AddrExpr)) (tn : String) (idxs : List SrcMLExpr) : AddrExpr :=
+  match findParamShape inputs tn with
+  | some sh =>
+    if idxs.length + 1 == sh.length then
+      computeRowMajorAddr sh.dropLast (idxs.map (extractSrcMLAddrExpr inputs parCoords addrEnv))
+    else .unknown
+  | none => .unknown
+
 def extractSrcMLExpr (inputs : List ParamSpec) (parCoords : List (String × String))
+    (addrEnv : List (String × AddrExpr))
     (env : List (String × CanonMLExpr)) : SrcMLExpr → CanonMLExpr
   | .lit r => .lit r
   | .dimRef s => .dimRef s
@@ -717,42 +833,63 @@ def extractSrcMLExpr (inputs : List ParamSpec) (parCoords : List (String × Stri
   | .load tn idxs =>
     match lookupAssoc env tn with
     | some e => e  -- local vector accumulator (e.g. O_vec[d])
-    | none   => .load tn (extractSrcLoadAddr inputs parCoords tn idxs)
-  | .unop op a => .unop op (extractSrcMLExpr inputs parCoords env a)
-  | .binop op l r => .binop op (extractSrcMLExpr inputs parCoords env l) (extractSrcMLExpr inputs parCoords env r)
-  | .cmp op l r => .cmp op (extractSrcMLExpr inputs parCoords env l) (extractSrcMLExpr inputs parCoords env r)
-  | .logic op l r => .logic op (extractSrcMLExpr inputs parCoords env l) (extractSrcMLExpr inputs parCoords env r)
+    | none   => .load tn (extractSrcLoadAddr inputs parCoords addrEnv tn idxs)
+  | .unop .toI32 (.lit r) =>
+    if r.denom == 1 then .lit r else .unop .toI32 (.lit r)
+  | .unop op a => .unop op (extractSrcMLExpr inputs parCoords addrEnv env a)
+  | .binop op l r => .binop op (extractSrcMLExpr inputs parCoords addrEnv env l)
+                               (extractSrcMLExpr inputs parCoords addrEnv env r)
+  | .cmp op l r => .cmp op (extractSrcMLExpr inputs parCoords addrEnv env l)
+                           (extractSrcMLExpr inputs parCoords addrEnv env r)
+  | .logic op l r => .logic op (extractSrcMLExpr inputs parCoords addrEnv env l)
+                               (extractSrcMLExpr inputs parCoords addrEnv env r)
   | .mask c t f =>
-    .mask (extractSrcMLExpr inputs parCoords env c)
-          (extractSrcMLExpr inputs parCoords env t)
-          (extractSrcMLExpr inputs parCoords env f)
+    .mask (extractSrcMLExpr inputs parCoords addrEnv env c)
+          (extractSrcMLExpr inputs parCoords addrEnv env t)
+          (extractSrcMLExpr inputs parCoords addrEnv env f)
+  | .safeIdx op a bd =>
+    .safeIdx op (extractSrcMLExpr inputs parCoords addrEnv env a) (dimSymToAddr bd)
+  | .absent => .absent
   | .contract ltn lidxs rtn ridxs _ =>
-    let lRow := match lidxs with | [r0] => extractSrcMLAddrExpr parCoords r0 | _ => .unknown
-    let rRow := match ridxs with | [r0] => extractSrcMLAddrExpr parCoords r0 | _ => .unknown
+    let lRow := extractSrcContractRowAddr inputs parCoords addrEnv ltn lidxs
+    let rRow := extractSrcContractRowAddr inputs parCoords addrEnv rtn ridxs
     .contract ltn lRow rtn rRow
   | .tuple _ => .unknown
 
 -- Collect all `(lhsTensor, lhsRowAddr, rhsTensor, rhsRowAddr, kDim)` contractions in a `SrcMLExpr`
 mutual
-def collectSrcExprContracts (parCoords : List (String × String)) :
+def collectSrcExprContracts (inputs : List ParamSpec) (parCoords : List (String × String))
+    (addrEnv : List (String × AddrExpr)) :
     SrcMLExpr → List (String × AddrExpr × String × AddrExpr × String)
   | .contract ltn lidxs rtn ridxs kDim =>
-    let lRow := match lidxs with | [r0] => extractSrcMLAddrExpr parCoords r0 | _ => .unknown
-    let rRow := match ridxs with | [r0] => extractSrcMLAddrExpr parCoords r0 | _ => .unknown
+    let lRow := extractSrcContractRowAddr inputs parCoords addrEnv ltn lidxs
+    let rRow := extractSrcContractRowAddr inputs parCoords addrEnv rtn ridxs
     [(ltn, lRow, rtn, rRow, kDim)]
-  | .unop _ a => collectSrcExprContracts parCoords a
-  | .binop _ l r => collectSrcExprContracts parCoords l ++ collectSrcExprContracts parCoords r
-  | .cmp _ l r => collectSrcExprContracts parCoords l ++ collectSrcExprContracts parCoords r
-  | .logic _ l r => collectSrcExprContracts parCoords l ++ collectSrcExprContracts parCoords r
+  | .unop _ a => collectSrcExprContracts inputs parCoords addrEnv a
+  | .binop _ l r =>
+    collectSrcExprContracts inputs parCoords addrEnv l ++
+    collectSrcExprContracts inputs parCoords addrEnv r
+  | .cmp _ l r =>
+    collectSrcExprContracts inputs parCoords addrEnv l ++
+    collectSrcExprContracts inputs parCoords addrEnv r
+  | .logic _ l r =>
+    collectSrcExprContracts inputs parCoords addrEnv l ++
+    collectSrcExprContracts inputs parCoords addrEnv r
   | .mask c t f =>
-    collectSrcExprContracts parCoords c ++ collectSrcExprContracts parCoords t ++ collectSrcExprContracts parCoords f
-  | .tuple es => collectSrcExprListContracts parCoords es
+    collectSrcExprContracts inputs parCoords addrEnv c ++
+    collectSrcExprContracts inputs parCoords addrEnv t ++
+    collectSrcExprContracts inputs parCoords addrEnv f
+  | .safeIdx _ a _ => collectSrcExprContracts inputs parCoords addrEnv a
+  | .tuple es => collectSrcExprListContracts inputs parCoords addrEnv es
   | _ => []
 
-def collectSrcExprListContracts (parCoords : List (String × String)) :
+def collectSrcExprListContracts (inputs : List ParamSpec) (parCoords : List (String × String))
+    (addrEnv : List (String × AddrExpr)) :
     List SrcMLExpr → List (String × AddrExpr × String × AddrExpr × String)
   | [] => []
-  | e :: es => collectSrcExprContracts parCoords e ++ collectSrcExprListContracts parCoords es
+  | e :: es =>
+    collectSrcExprContracts inputs parCoords addrEnv e ++
+    collectSrcExprListContracts inputs parCoords addrEnv es
 end
 
 structure ExtractedMLSummary where
@@ -764,6 +901,7 @@ structure ExtractedMLSummary where
 structure SrcExtractState where
   env       : List (String × CanonMLExpr) := []
   parCoords : List (String × String) := []
+  addrEnv   : List (String × AddrExpr) := []
   foldIdx   : Nat := 0
   stores    : List (String × Bool × AddrExpr × CanonMLExpr) := []
   folds     : List (MonoidKind × String × List CanonMLExpr) := []
@@ -771,42 +909,46 @@ structure SrcExtractState where
 
 mutual
 def extractSrcMLStmt (src : SrcMLProg) : SrcExtractState → SrcMLStmt → SrcExtractState
-  | ⟨env, parCoords, foldIdx, stores, folds, contracts⟩, stmt =>
+  | ⟨env, parCoords, addrEnv, foldIdx, stores, folds, contracts⟩, stmt =>
     match stmt with
     | .letVal nm rhs =>
-      let ce := extractSrcMLExpr src.inputs parCoords env rhs
-      let cs := collectSrcExprContracts parCoords rhs
-      ⟨(nm, ce) :: env, parCoords, foldIdx, stores, folds, cs.reverse ++ contracts⟩
+      let ce := extractSrcMLExpr src.inputs parCoords addrEnv env rhs
+      let cs := collectSrcExprContracts src.inputs parCoords addrEnv rhs
+      match extractSrcMLAddrExpr src.inputs parCoords addrEnv rhs with
+      | .unknown =>
+        ⟨(nm, ce) :: env, parCoords, addrEnv, foldIdx, stores, folds, cs.reverse ++ contracts⟩
+      | ae =>
+        ⟨(nm, ce) :: env, parCoords, (nm, ae) :: addrEnv, foldIdx, stores, folds, cs.reverse ++ contracts⟩
     | .tileFold targets fvar fbound monoid fbody fres =>
       let bindings := (List.range targets.length).map fun i =>
         (targets.getD i "", CanonMLExpr.foldState foldIdx monoid i)
       let fParCoords := (fvar, fbound) :: parCoords
-      match extractSrcMLStmts src ⟨env, fParCoords, foldIdx, [], [], []⟩ fbody with
-      | ⟨envF, _, _, _, _, bodyCs⟩ =>
-        let resCs := collectSrcExprContracts fParCoords fres
+      match extractSrcMLStmts src ⟨env, fParCoords, addrEnv, foldIdx, [], [], []⟩ fbody with
+      | ⟨envF, _, addrEnvF, _, _, _, bodyCs⟩ =>
+        let resCs := collectSrcExprContracts src.inputs fParCoords addrEnvF fres
         let bodyInputs : List CanonMLExpr := match fres with
-          | .tuple es => es.map (extractSrcMLExpr src.inputs fParCoords envF)
-          | e         => [extractSrcMLExpr src.inputs fParCoords envF e]
-        ⟨bindings.reverse ++ env, parCoords, foldIdx + 1, stores,
+          | .tuple es => es.map (extractSrcMLExpr src.inputs fParCoords addrEnvF envF)
+          | e         => [extractSrcMLExpr src.inputs fParCoords addrEnvF envF e]
+        ⟨bindings.reverse ++ env, parCoords, addrEnv, foldIdx + 1, stores,
           (monoid, fbound, bodyInputs) :: folds, resCs.reverse ++ bodyCs ++ contracts⟩
     | .parLoop pvar pbound body =>
-      match extractSrcMLStmts src ⟨env, (pvar, pbound) :: parCoords, foldIdx, stores, folds, contracts⟩ body with
-      | ⟨_, _, fB, stB, foB, cB⟩ =>
-        ⟨env, parCoords, fB, stB, foB, cB⟩
+      match extractSrcMLStmts src ⟨env, (pvar, pbound) :: parCoords, addrEnv, foldIdx, stores, folds, contracts⟩ body with
+      | ⟨_, _, _, fB, stB, foB, cB⟩ =>
+        ⟨env, parCoords, addrEnv, fB, stB, foB, cB⟩
     | .store tn isAt idxs rhs =>
-      let ce := extractSrcMLExpr src.inputs parCoords env rhs
-      let cs := collectSrcExprContracts parCoords rhs
+      let ce := extractSrcMLExpr src.inputs parCoords addrEnv env rhs
+      let cs := collectSrcExprContracts src.inputs parCoords addrEnv rhs
       let addr := match findParamShape src.outputs tn with
-        | some sh => computeRowMajorAddr sh (idxs.map (extractSrcMLAddrExpr parCoords))
+        | some sh => computeRowMajorAddr sh (idxs.map (extractSrcMLAddrExpr src.inputs parCoords addrEnv))
         | none    => .unknown
-      ⟨env, parCoords, foldIdx, (tn, isAt, addr, ce) :: stores, folds, cs.reverse ++ contracts⟩
+      ⟨env, parCoords, addrEnv, foldIdx, (tn, isAt, addr, ce) :: stores, folds, cs.reverse ++ contracts⟩
 
 def extractSrcMLStmts (src : SrcMLProg) (st : SrcExtractState) : List SrcMLStmt → SrcExtractState
   | [] => st
   | s :: rest =>
     match extractSrcMLStmt src st s with
-    | ⟨env, parCoords, foldIdx, stores, folds, contracts⟩ =>
-      extractSrcMLStmts src ⟨env, parCoords, foldIdx, stores, folds, contracts⟩ rest
+    | ⟨env, parCoords, addrEnv, foldIdx, stores, folds, contracts⟩ =>
+      extractSrcMLStmts src ⟨env, parCoords, addrEnv, foldIdx, stores, folds, contracts⟩ rest
 end
 
 def extractSrcMLSummary (src : SrcMLProg) : ExtractedMLSummary :=
@@ -827,6 +969,7 @@ inductive CoordInfo where
   | tileOff   (d : String) (baseVar : String)
   | vecIdx    (d : String) (w : Nat)
   | tileCount (d : String) (b : Nat)
+  | addrVal   (a : AddrExpr)
   | rawBlock
   | blockTile (b : Nat)
   | dimProd   (ds : List String)
@@ -1048,15 +1191,18 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
   | .var nm =>
     let clean := stripU64Prefix nm
     if kir.dimArgs.contains clean then .dim clean
+    else if isScalarInputParam kir.inputs clean then .scalarIn clean
     else
       match lookupAssoc cEnv clean with
       | some (.fullDim d)   => .coord d
       | some (.vecIdx d _)  => .coord d
       | some (.flatRem [d]) => .coord d
+      | some (.addrVal a)   => a
       | _                   => .unknown
   | .arrayRef nm idxs =>
     match lookupArrEnv arrCEnv nm (idxs.map (evalKLocalIdx cEnv)) with
     | some (.fullDim d) => .coord d
+    | some (.addrVal a) => a
     | _                 => .unknown
   | .binop "+" (.var lv) (.var rv) _ =>
     match lookupAssoc cEnv lv, lookupAssoc cEnv rv with
@@ -1075,12 +1221,36 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
     match al, ar with
     | .unknown, _ | _, .unknown => .unknown
     | _, _ => .add al ar
+  | .binop "-" l r _ =>
+    let al := evalKAddrExpr kir cEnv arrCEnv l
+    let ar := evalKAddrExpr kir cEnv arrCEnv r
+    match al, ar with
+    | .unknown, _ | _, .unknown => .unknown
+    | _, _ => .sub al ar
   | .binop "*" l r _ =>
     let al := evalKAddrExpr kir cEnv arrCEnv l
     let ar := evalKAddrExpr kir cEnv arrCEnv r
     match al, ar with
     | .unknown, _ | _, .unknown => .unknown
     | _, _ => .mul al ar
+  | .binop "floordiv" l r _ =>
+    let al := evalKAddrExpr kir cEnv arrCEnv l
+    let ar := evalKAddrExpr kir cEnv arrCEnv r
+    match al, ar with
+    | .unknown, _ | _, .unknown => .unknown
+    | _, _ => .floorDiv al ar
+  | .binop "mod" l r _ =>
+    let al := evalKAddrExpr kir cEnv arrCEnv l
+    let ar := evalKAddrExpr kir cEnv arrCEnv r
+    match al, ar with
+    | .unknown, _ | _, .unknown => .unknown
+    | _, _ => .mod al ar
+  | .safeIdx op e bd =>
+    let ae := evalKAddrExpr kir cEnv arrCEnv e
+    let abd := evalKAddrExpr kir cEnv arrCEnv bd
+    match ae, abd with
+    | .unknown, _ | _, .unknown => .unknown
+    | _, _ => .safeIdx op ae abd
   | _ => .unknown
 
 /-- Evaluate a `KVecLoadPack` / `KVecStorePack` address (`base_offset_u64 + vec_idx * W`) into `AddrExpr`. -/
@@ -1155,9 +1325,29 @@ def extractKIRCmpOperand (kir : KProgram) (env : List (String × CanonMLExpr))
     | _ => fallback
   | _ => fallback
 
+/-- Predicate identifying exact integer `KExpr` operands whose comparison against an integer-valued
+    `f32` literal would trigger lossy `int -> float` promotion in C++/CUDA/HIP (e.g. `16777217 == 16777216.0f`). -/
+def isIntKExpr (kir : KProgram) (cEnv : List (String × CoordInfo)) : KExpr → Bool
+  | .litI _ => true
+  | .var nm =>
+    let clean := stripU64Prefix nm
+    kir.dimArgs.contains clean || isIntScalarInputParam kir.inputs clean ||
+    (lookupAssoc cEnv clean).isSome
+  | .safeIdx _ _ _ => true
+  | .loadGmem _ _ .i32 _ _ => true
+  | .unop "i32" _ _ => true
+  | .binop op l r _ =>
+    op == "floordiv" || op == "mod" ||
+    ((op == "+" || op == "-" || op == "*") && isIntKExpr kir cEnv l && isIntKExpr kir cEnv r)
+  | _ => false
+
+def isIntValuedFloatLit : KExpr → Bool
+  | .litF r => r.denom == 1
+  | _ => false
+
 /-- Symbolically extract `CanonMLExpr` directly from an executable `KExpr` using ONLY the
     live symbolic environment derived from `KProgram.body`!
-    Strictly verifies input tensor addresses and intermediate tile-array subscripts! -/
+    Strictly verifies input tensor addresses, exact `i32` comparisons, `safeIdx`, and tile-array subscripts! -/
 def extractKIRKExpr (kir : KProgram) (env : List (String × CanonMLExpr))
     (arrEnv : List ((String × List AddrExpr) × CanonMLExpr))
     (smemEnv : List (String × CanonMLExpr))
@@ -1195,11 +1385,15 @@ def extractKIRKExpr (kir : KProgram) (env : List (String × CanonMLExpr))
     else
       match parseKCmpOp op with
       | some cop =>
-        let cl := extractKIRCmpOperand kir env cEnv arrCEnv l
-                    (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv l)
-        let cr := extractKIRCmpOperand kir env cEnv arrCEnv r
-                    (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv r)
-        .cmp cop cl cr
+        if (isIntKExpr kir cEnv l && isIntValuedFloatLit r) ||
+           (isIntValuedFloatLit l && isIntKExpr kir cEnv r) then
+          .unknown  -- FAIL CLOSED: implicit i32 -> f32 promotion corrupts exact integer comparison!
+        else
+          let cl := extractKIRCmpOperand kir env cEnv arrCEnv l
+                      (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv l)
+          let cr := extractKIRCmpOperand kir env cEnv arrCEnv r
+                      (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv r)
+          .cmp cop cl cr
       | none =>
         match parseKBinOp op with
         | some bop =>
@@ -1219,6 +1413,9 @@ def extractKIRKExpr (kir : KProgram) (env : List (String × CanonMLExpr))
     .mask (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv c)
           (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv t)
           (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv f)
+  | .safeIdx op a bd =>
+    .safeIdx op (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv a)
+                (evalKAddrExpr kir cEnv arrCEnv bd)
   | .loadGmem tn off _ _ _ => .load tn (evalKAddrExpr kir cEnv arrCEnv off)
   | .loadSmem buf _ _ _ _ =>
     match lookupAssoc smemEnv buf with
@@ -1230,6 +1427,7 @@ def kMonoidToKind (km : KMonoid) : MonoidKind :=
   match km.components, km.vecDim with
   | [.sum], none => .sum
   | [.max], none => .max
+  | [.min], none => .min
   | [.onlineLSE], none => .onlineLSE
   | [.onlineLSE, .sum], none => .productLSESum
   | [.onlineSoftmax d], _ => .onlineSoftmax d
@@ -1376,6 +1574,7 @@ def extractKIRValAssign (kir : KProgram) (env : List (String × CanonMLExpr))
         let ce := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs
         match ce with
         | .binop .max _ _ => bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 0) folds contracts
+        | .mask _ (.binop .max _ _) _ => bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 0) folds contracts
         | _ => bindVal ce folds contracts
       | some (fi, .sumVec d, dimSym), .binop "+" a vEl _ =>
         if kExprVarName a == some nm then
@@ -1400,7 +1599,7 @@ def extractKIRStmt (kir : KProgram) : KExtractState → KStmt → KExtractState
     | .declScalar nm dt (some init) =>
       match dt with
       | .bool =>
-        if !kExprHasGmemLoad init then
+        if nm == "__bean_fault" then
           ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
         else
           ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
@@ -1414,11 +1613,16 @@ def extractKIRStmt (kir : KProgram) : KExtractState → KStmt → KExtractState
             ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
               arrEnv, smemEnv, (nm, ci) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
         | none =>
-          if !kExprHasGmemLoad init then
-            ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
-          else
+          match evalKAddrExpr kir coordEnv arrCoordEnv init with
+          | .unknown =>
+            if !kExprHasGmemLoad init then
+              ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
+            else
+              ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
+                arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
+          | ae =>
             ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
-              arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
+              arrEnv, smemEnv, (nm, .addrVal ae) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
       | _ =>
         ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
           arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
@@ -1771,6 +1975,9 @@ def canonExprOptEq : CanonMLExpr → CanonMLExpr → Bool
      (canonExprOptEq l1 r2 && canonExprOptEq r1 l2))
   | .mask c1 t1 f1, .mask c2 t2 f2 =>
     canonExprOptEq c1 c2 && canonExprOptEq t1 t2 && canonExprOptEq f1 f2
+  | .safeIdx o1 a1 b1, .safeIdx o2 a2 b2 =>
+    (o1 == o2) && canonExprOptEq a1 a2 && addrExprEq b1 b2
+  | .absent, .absent => true
   | .contract l1 lr1 r1 rr1, .contract l2 lr2 r2 rr2 =>
     ((l1 == l2) && (r1 == r2) && addrExprEq lr1 lr2 && addrExprEq rr1 rr2) ||
     ((l1 == r2) && (r1 == l2) && addrExprEq lr1 rr2 && addrExprEq rr1 lr2)
@@ -1781,131 +1988,112 @@ theorem canonExprOptEq_sound_both {V : Type} (M : ArithModel V) (hComm : CommAri
     (aenv : AddrValEnv) (env : CanonValEnv V) (hSym : SymContractLaw env) :
     ∀ (a b : CanonMLExpr), canonExprOptEq a b = true →
       evalCanonML M aenv env a = evalCanonML M aenv env b ∧
-      evalCanonBool M aenv env a = evalCanonBool M aenv env b
-  | .lit r1, .lit r2, h => by simp [canonExprOptEq] at h; subst h; exact ⟨rfl, rfl⟩
-  | .scalarIn a1, .scalarIn a2, h => by simp [canonExprOptEq] at h; subst h; exact ⟨rfl, rfl⟩
-  | .dimRef a1, .dimRef a2, h => by simp [canonExprOptEq] at h; subst h; exact ⟨rfl, rfl⟩
-  | .coord a1, .coord a2, h => by simp [canonExprOptEq] at h; subst h; exact ⟨rfl, rfl⟩
-  | .load t1 a1, .load t2 a2, h => by
-    simp only [canonExprOptEq, Bool.and_eq_true, beq_iff_eq] at h
+      evalCanonBool M aenv env a = evalCanonBool M aenv env b := by
+  intro a
+  induction a with
+  | lit r1 =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
+    subst h; exact ⟨rfl, rfl⟩
+  | scalarIn a1 =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
+    subst h; exact ⟨rfl, rfl⟩
+  | dimRef a1 =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
+    subst h; exact ⟨rfl, rfl⟩
+  | coord a1 =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
+    subst h; exact ⟨rfl, rfl⟩
+  | load t1 a1 =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
     rcases h with ⟨ht, ha⟩; subst ht
-    exact ⟨by simp [evalCanonML, addrExprEq_sound aenv a1 a2 ha], rfl⟩
-  | .contract l1 lr1 r1 rr1, .contract l2 lr2 r2 rr2, h => by
-    simp only [canonExprOptEq, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
+    exact ⟨by simp [evalCanonML, addrExprEq_sound aenv a1 _ ha], rfl⟩
+  | contract l1 lr1 r1 rr1 =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
     rcases h with ⟨⟨⟨hl, hr⟩, hlr⟩, hrr⟩ | ⟨⟨⟨hlr, hrl⟩, ha1⟩, ha2⟩
     · subst hl hr
-      exact ⟨by simp [evalCanonML, addrExprEq_sound aenv lr1 lr2 hlr, addrExprEq_sound aenv rr1 rr2 hrr], rfl⟩
+      exact ⟨by simp [evalCanonML, addrExprEq_sound aenv lr1 _ hlr, addrExprEq_sound aenv rr1 _ hrr], rfl⟩
     · subst hlr hrl
       exact ⟨by
-        simp [evalCanonML, addrExprEq_sound aenv lr1 rr2 ha1, addrExprEq_sound aenv rr1 lr2 ha2,
+        simp [evalCanonML, addrExprEq_sound aenv lr1 _ ha1, addrExprEq_sound aenv rr1 _ ha2,
               hSym.contract_sym], rfl⟩
-  | .foldState f1 m1 i1, .foldState f2 m2 i2, h => by
-    simp [canonExprOptEq] at h; rcases h with ⟨⟨hf, h1⟩, h2⟩; subst hf h1 h2; exact ⟨rfl, rfl⟩
-  | .unop o1 a1, .unop o2 a2, h => by
-    simp only [canonExprOptEq, Bool.and_eq_true, beq_iff_eq] at h
+  | foldState f1 m1 i1 =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
+    rcases h with ⟨⟨hf, h1⟩, h2⟩; subst hf h1 h2; exact ⟨rfl, rfl⟩
+  | absent =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
+    exact ⟨rfl, rfl⟩
+  | safeIdx o1 a1 bd1 iha =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
+    rcases h with ⟨⟨ho, ha⟩, hbd⟩; subst ho
+    have ih := iha _ ha
+    exact ⟨by simp [evalCanonML, ih.1, addrExprEq_sound aenv bd1 _ hbd], rfl⟩
+  | unop o1 a1 iha =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
     rcases h with ⟨ho, ha⟩; subst ho
-    have ih := canonExprOptEq_sound_both M hComm aenv env hSym a1 a2 ha
+    have ih := iha _ ha
     constructor
     · cases o1 <;> simp [evalCanonML, ih.1]
     · cases o1 <;> simp [evalCanonBool, ih.2]
-  | .binop o1 l1 r1, .binop o2 l2 r2, h => by
-    simp only [canonExprOptEq, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+  | binop o1 l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
     rcases h with ⟨ho, hDir | ⟨⟨hC, hlr⟩, hrl⟩⟩
     · subst ho
-      have ihl := canonExprOptEq_sound_both M hComm aenv env hSym l1 l2 hDir.1
-      have ihr := canonExprOptEq_sound_both M hComm aenv env hSym r1 r2 hDir.2
-      exact ⟨by simp [evalCanonML, ihl.1, ihr.1], rfl⟩
+      have ih1 := ihl _ hDir.1
+      have ih2 := ihr _ hDir.2
+      cases o1 <;> exact ⟨by simp [evalCanonML, ih1.1, ih2.1], by simp [evalCanonBool, ih1.2]⟩
     · subst ho
-      have ihlr := canonExprOptEq_sound_both M hComm aenv env hSym l1 r2 hlr
-      have ihrl := canonExprOptEq_sound_both M hComm aenv env hSym r1 l2 hrl
-      refine ⟨?_, rfl⟩
-      rw [evalCanonML, evalCanonML, ihlr.1, ihrl.1]
-      cases evalCanonML M aenv env l2 with
-      | none => cases evalCanonML M aenv env r2 <;> rfl
-      | some vl =>
-        cases evalCanonML M aenv env r2 with
-        | none => rfl
-        | some vr => exact hComm.binop_comm o1 hC vr vl
-  | .cmp o1 l1 r1, .cmp o2 l2 r2, h => by
-    simp only [canonExprOptEq, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+      have ihlr := ihl _ hlr
+      have ihrl := ihr _ hrl
+      cases o1 <;> simp [isCommBinOp] at hC <;> (
+        refine ⟨?_, rfl⟩
+        simp only [evalCanonML, ihlr.1, ihrl.1]
+        cases evalCanonML M aenv env _ with
+        | none => cases evalCanonML M aenv env _ <;> rfl
+        | some vr =>
+          cases evalCanonML M aenv env _ with
+          | none => rfl
+          | some vl => exact hComm.binop_comm _ (by simp [isCommBinOp]) vr vl)
+  | cmp o1 l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
     refine ⟨rfl, ?_⟩
     rcases h with ⟨⟨ho, hl⟩, hr⟩ | ⟨⟨hfo, hlr⟩, hrl⟩
     · subst ho
-      have ihl := canonExprOptEq_sound_both M hComm aenv env hSym l1 l2 hl
-      have ihr := canonExprOptEq_sound_both M hComm aenv env hSym r1 r2 hr
-      simp [evalCanonBool, ihl.1, ihr.1]
+      have ih1 := ihl _ hl
+      have ih2 := ihr _ hr
+      simp [evalCanonBool, ih1.1, ih2.1]
     · subst hfo
-      have ihlr := canonExprOptEq_sound_both M hComm aenv env hSym l1 r2 hlr
-      have ihrl := canonExprOptEq_sound_both M hComm aenv env hSym r1 l2 hrl
+      have ihlr := ihl _ hlr
+      have ihrl := ihr _ hrl
       rw [evalCanonBool, evalCanonBool, ihlr.1, ihrl.1]
-      cases evalCanonML M aenv env l2 with
-      | none => cases evalCanonML M aenv env r2 <;> rfl
-      | some vl =>
-        cases evalCanonML M aenv env r2 with
+      cases evalCanonML M aenv env _ with
+      | none => cases evalCanonML M aenv env _ <;> rfl
+      | some vr =>
+        cases evalCanonML M aenv env _ with
         | none => rfl
-        | some vr => simp [hComm.cmp_flip o1 vr vl]
-  | .logic o1 l1 r1, .logic o2 l2 r2, h => by
-    simp only [canonExprOptEq, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+        | some vl => simp [hComm.cmp_flip o1 vr vl]
+  | logic o1 l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
     refine ⟨rfl, ?_⟩
     rcases h with ⟨ho, hDir | hSwap⟩
     · subst ho
-      have ihl := canonExprOptEq_sound_both M hComm aenv env hSym l1 l2 hDir.1
-      have ihr := canonExprOptEq_sound_both M hComm aenv env hSym r1 r2 hDir.2
-      cases o1 <;> simp [evalCanonBool, ihl.2, ihr.2]
+      have ih1 := ihl _ hDir.1
+      have ih2 := ihr _ hDir.2
+      cases o1 <;> simp [evalCanonBool, ih1.2, ih2.2]
     · subst ho
-      have ihlr := canonExprOptEq_sound_both M hComm aenv env hSym l1 r2 hSwap.1
-      have ihrl := canonExprOptEq_sound_both M hComm aenv env hSym r1 l2 hSwap.2
+      have ihlr := ihl _ hSwap.1
+      have ihrl := ihr _ hSwap.2
       cases o1 <;> rw [evalCanonBool, evalCanonBool, ihlr.2, ihrl.2] <;>
-        cases evalCanonBool M aenv env l2 <;> cases evalCanonBool M aenv env r2 <;>
+        cases evalCanonBool M aenv env _ <;> cases evalCanonBool M aenv env _ <;>
         simp [Bool.and_comm, Bool.or_comm]
-  | .mask c1 t1 f1, .mask c2 t2 f2, h => by
-    simp only [canonExprOptEq, Bool.and_eq_true] at h
+  | mask c1 t1 f1 ihc iht ihf =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
     rcases h with ⟨⟨hc, ht⟩, hf⟩
-    have ihc := canonExprOptEq_sound_both M hComm aenv env hSym c1 c2 hc
-    have iht := canonExprOptEq_sound_both M hComm aenv env hSym t1 t2 ht
-    have ihf := canonExprOptEq_sound_both M hComm aenv env hSym f1 f2 hf
-    exact ⟨by simp [evalCanonML, ihc.2, iht.1, ihf.1], rfl⟩
-  | .unknown, .unknown, h => by simp [canonExprOptEq] at h
-  | .lit _, .scalarIn _, h | .lit _, .dimRef _, h | .lit _, .coord _, h | .lit _, .load _ _, h
-  | .lit _, .unop _ _, h | .lit _, .binop _ _ _, h | .lit _, .cmp _ _ _, h | .lit _, .logic _ _ _, h
-  | .lit _, .mask _ _ _, h | .lit _, .contract _ _ _ _, h | .lit _, .foldState _ _ _, h | .lit _, .unknown, h
-  | .scalarIn _, .lit _, h | .scalarIn _, .dimRef _, h | .scalarIn _, .coord _, h | .scalarIn _, .load _ _, h
-  | .scalarIn _, .unop _ _, h | .scalarIn _, .binop _ _ _, h | .scalarIn _, .cmp _ _ _, h | .scalarIn _, .logic _ _ _, h
-  | .scalarIn _, .mask _ _ _, h | .scalarIn _, .contract _ _ _ _, h | .scalarIn _, .foldState _ _ _, h | .scalarIn _, .unknown, h
-  | .dimRef _, .lit _, h | .dimRef _, .scalarIn _, h | .dimRef _, .coord _, h | .dimRef _, .load _ _, h
-  | .dimRef _, .unop _ _, h | .dimRef _, .binop _ _ _, h | .dimRef _, .cmp _ _ _, h | .dimRef _, .logic _ _ _, h
-  | .dimRef _, .mask _ _ _, h | .dimRef _, .contract _ _ _ _, h | .dimRef _, .foldState _ _ _, h | .dimRef _, .unknown, h
-  | .coord _, .lit _, h | .coord _, .scalarIn _, h | .coord _, .dimRef _, h | .coord _, .load _ _, h
-  | .coord _, .unop _ _, h | .coord _, .binop _ _ _, h | .coord _, .cmp _ _ _, h | .coord _, .logic _ _ _, h
-  | .coord _, .mask _ _ _, h | .coord _, .contract _ _ _ _, h | .coord _, .foldState _ _ _, h | .coord _, .unknown, h
-  | .load _ _, .lit _, h | .load _ _, .scalarIn _, h | .load _ _, .dimRef _, h | .load _ _, .coord _, h
-  | .load _ _, .unop _ _, h | .load _ _, .binop _ _ _, h | .load _ _, .cmp _ _ _, h | .load _ _, .logic _ _ _, h
-  | .load _ _, .mask _ _ _, h | .load _ _, .contract _ _ _ _, h | .load _ _, .foldState _ _ _, h | .load _ _, .unknown, h
-  | .unop _ _, .lit _, h | .unop _ _, .scalarIn _, h | .unop _ _, .dimRef _, h | .unop _ _, .coord _, h
-  | .unop _ _, .load _ _, h | .unop _ _, .binop _ _ _, h | .unop _ _, .cmp _ _ _, h | .unop _ _, .logic _ _ _, h
-  | .unop _ _, .mask _ _ _, h | .unop _ _, .contract _ _ _ _, h | .unop _ _, .foldState _ _ _, h | .unop _ _, .unknown, h
-  | .binop _ _ _, .lit _, h | .binop _ _ _, .scalarIn _, h | .binop _ _ _, .dimRef _, h | .binop _ _ _, .coord _, h
-  | .binop _ _ _, .load _ _, h | .binop _ _ _, .unop _ _, h | .binop _ _ _, .cmp _ _ _, h | .binop _ _ _, .logic _ _ _, h
-  | .binop _ _ _, .mask _ _ _, h | .binop _ _ _, .contract _ _ _ _, h | .binop _ _ _, .foldState _ _ _, h | .binop _ _ _, .unknown, h
-  | .cmp _ _ _, .lit _, h | .cmp _ _ _, .scalarIn _, h | .cmp _ _ _, .dimRef _, h | .cmp _ _ _, .coord _, h
-  | .cmp _ _ _, .load _ _, h | .cmp _ _ _, .unop _ _, h | .cmp _ _ _, .binop _ _ _, h | .cmp _ _ _, .logic _ _ _, h
-  | .cmp _ _ _, .mask _ _ _, h | .cmp _ _ _, .contract _ _ _ _, h | .cmp _ _ _, .foldState _ _ _, h | .cmp _ _ _, .unknown, h
-  | .logic _ _ _, .lit _, h | .logic _ _ _, .scalarIn _, h | .logic _ _ _, .dimRef _, h | .logic _ _ _, .coord _, h
-  | .logic _ _ _, .load _ _, h | .logic _ _ _, .unop _ _, h | .logic _ _ _, .binop _ _ _, h | .logic _ _ _, .cmp _ _ _, h
-  | .logic _ _ _, .mask _ _ _, h | .logic _ _ _, .contract _ _ _ _, h | .logic _ _ _, .foldState _ _ _, h | .logic _ _ _, .unknown, h
-  | .mask _ _ _, .lit _, h | .mask _ _ _, .scalarIn _, h | .mask _ _ _, .dimRef _, h | .mask _ _ _, .coord _, h
-  | .mask _ _ _, .load _ _, h | .mask _ _ _, .unop _ _, h | .mask _ _ _, .binop _ _ _, h | .mask _ _ _, .cmp _ _ _, h
-  | .mask _ _ _, .logic _ _ _, h | .mask _ _ _, .contract _ _ _ _, h | .mask _ _ _, .foldState _ _ _, h | .mask _ _ _, .unknown, h
-  | .contract _ _ _ _, .lit _, h | .contract _ _ _ _, .scalarIn _, h | .contract _ _ _ _, .dimRef _, h | .contract _ _ _ _, .coord _, h
-  | .contract _ _ _ _, .load _ _, h | .contract _ _ _ _, .unop _ _, h | .contract _ _ _ _, .binop _ _ _, h | .contract _ _ _ _, .cmp _ _ _, h
-  | .contract _ _ _ _, .logic _ _ _, h | .contract _ _ _ _, .mask _ _ _, h | .contract _ _ _ _, .foldState _ _ _, h | .contract _ _ _ _, .unknown, h
-  | .foldState _ _ _, .lit _, h | .foldState _ _ _, .scalarIn _, h | .foldState _ _ _, .dimRef _, h | .foldState _ _ _, .coord _, h
-  | .foldState _ _ _, .load _ _, h | .foldState _ _ _, .unop _ _, h | .foldState _ _ _, .binop _ _ _, h | .foldState _ _ _, .cmp _ _ _, h
-  | .foldState _ _ _, .logic _ _ _, h | .foldState _ _ _, .mask _ _ _, h | .foldState _ _ _, .contract _ _ _ _, h | .foldState _ _ _, .unknown, h
-  | .unknown, .lit _, h | .unknown, .scalarIn _, h | .unknown, .dimRef _, h | .unknown, .coord _, h
-  | .unknown, .load _ _, h | .unknown, .unop _ _, h | .unknown, .binop _ _ _, h | .unknown, .cmp _ _ _, h
-  | .unknown, .logic _ _ _, h | .unknown, .mask _ _ _, h | .unknown, .contract _ _ _ _, h | .unknown, .foldState _ _ _, h =>
-    by simp [canonExprOptEq] at h
+    have ih1 := ihc _ hc
+    have ih2 := iht _ ht
+    have ih3 := ihf _ hf
+    exact ⟨by simp [evalCanonML, ih1.2, ih2.1, ih3.1], rfl⟩
+  | unknown =>
+    intro b h; cases b <;> simp [canonExprOptEq] at h
 
 theorem canonExprOptEq_sound {V : Type} (M : ArithModel V) (hComm : CommArithLaw M)
     (aenv : AddrValEnv) (env : CanonValEnv V) (hSym : SymContractLaw env) (a b : CanonMLExpr)

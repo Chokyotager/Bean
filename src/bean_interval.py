@@ -22,11 +22,11 @@ import math
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import (
-    BinOp, ContractExpr, Expr, GatherExpr, IndexExpr, LetStmt, MaskExpr,
+    AbsentExpr, BinOp, ContractExpr, Expr, GatherExpr, IndexExpr, LetStmt, MaskExpr,
     NumLit, OracleCallExpr, PopOpExpr, RandExpr, SafeIdxExpr, TileFoldExpr,
     TupleExpr, UnaryOp, VarRef,
 )
-from bean_kir import KBinOp, KExpr, KLit, KSelect, KUnOp, KVar
+from bean_kir import KBinOp, KDeclScalar, KExpr, KLit, KSelect, KStmt, KUnOp, KVar
 from bean_typecheck import MonoidInfo, TypedProgram
 
 
@@ -173,6 +173,9 @@ class SymInterval:
     lo: SymBound
     hi: SymBound
 
+    def to_lean(self) -> str:
+        return f"({{ lo := {self.lo.to_lean()}, hi := {self.hi.to_lean()} }} : SymInterval)"
+
 
 @dataclass(frozen=True)
 class SymSegment:
@@ -185,7 +188,7 @@ class SymSegment:
 
 @dataclass(frozen=True)
 class FoldSkipPlan:
-    """Verified symbolic interval & segment plan for skipping inactive tiles of a `tile_fold`."""
+    """Verified symbolic interval / finite-union plan for skipping inactive tiles of a `tile_fold`."""
 
     fold_node_id: str
     fold_var: str
@@ -195,16 +198,27 @@ class FoldSkipPlan:
     pred: SymPred
     interval: SymInterval
     segments: Tuple[SymSegment, ...]
-    neutral_values: Tuple[float, ...]
-    runtime_full_guard: Optional[Expr] = None  # If true at runtime, active interval widens to [0, bound)
-    needs_nonempty_guard: bool = False         # OnlineLSE / OnlineSoftmax sentinel safety when lo >= hi
+    neutral_values: Tuple[object, ...]         # Each element is `"absent"` or `0.0` (Sum/SumVec only)
+    runtime_full_guard: Optional[Expr] = None  # If true at runtime, active range widens to [0, bound)
+    needs_nonempty_guard: bool = False         # Always False for exact `absent` identity
+    intervals: Tuple[SymInterval, ...] = ()    # Finite union of active intervals (e.g. sinks + sliding window)
+
+    def active_intervals(self) -> Tuple[SymInterval, ...]:
+        return self.intervals if self.intervals else (self.interval,)
+
+    @property
+    def is_multi_interval(self) -> bool:
+        return len(self.active_intervals()) >= 2
 
     @property
     def is_nontrivial(self) -> bool:
-        """True iff the active interval provably tightens `[0, bound)` on at least one side."""
+        """True iff the active union provably tightens `[0, bound)` (or has >= 2 disjoint segments)."""
         full_lo = SymBound("const", val=0)
         full_hi = SymBound("aff", aff=SymAff("var", name=self.bound_sym))
-        return self.interval.lo != full_lo or self.interval.hi != full_hi
+        ivs = self.active_intervals()
+        if len(ivs) != 1:
+            return True
+        return ivs[0].lo != full_lo or ivs[0].hi != full_hi
 
     @property
     def has_lower_skip(self) -> bool:
@@ -222,7 +236,7 @@ class FoldSkipPlan:
         bnd = KVar(self.bound_sym)
 
         # Clamp lo to [0, bound], hi to [0, bound]
-        lo_c = KSelect(KBinOp("<", lo_raw, zero), zero, lo_raw)
+        lo_c = KSelect(KBinOp("<", lo_raw, zero), zero, KSelect(KBinOp("<", lo_raw, bnd), lo_raw, bnd))
         hi_c = KSelect(KBinOp("<", hi_raw, zero), zero, KSelect(KBinOp("<", hi_raw, bnd), hi_raw, bnd))
 
         # Tile-align start down to a multiple of `tile_size` (matches Lean `tileStart lo B = (lo / B) * B`)
@@ -233,10 +247,9 @@ class FoldSkipPlan:
         else:
             start_k = zero
 
-        end_k: KExpr = hi_c
+        # Empty active interval (lo_c >= hi_c) executes 0 iterations (start_k == end_k)
+        end_k: KExpr = KSelect(KBinOp("<", lo_c, hi_c), hi_c, start_k)
 
-        # For OnlineLSE / OnlineSoftmax: if runtime active interval is empty (lo_c >= hi_c), fall back to [0, bound)
-        # so the `-1e30` sentinel denominator semantics are 100% preserved with zero NaN risk!
         if self.needs_nonempty_guard:
             empty_c = KBinOp(">=", lo_c, hi_c)
             start_k = KSelect(empty_c, zero, start_k)
@@ -244,19 +257,130 @@ class FoldSkipPlan:
 
         return start_k, end_k
 
-    def to_lean_cert(self, tile_size: int, kir_lo: Optional[SymBound] = None, kir_hi: Optional[SymBound] = None) -> str:
+    def lower_union_bounds_kstmts(
+        self,
+        tile_size: int,
+        guard_k: Optional[KExpr] = None,
+        prefix: str = "_seg",
+    ) -> Tuple[List[KStmt], List[Tuple[KExpr, KExpr]]]:
+        """Emit O(K) setup declarations & strictly ordered, pairwise-disjoint `(s_k, e_k)` bounds
+        for ANY finite union of active intervals (handling arbitrary runtime order and overlap!).
+
+        Guarantees at runtime:
+          `0 <= s_0 <= e_0 <= s_1 <= e_1 <= ... <= e_{K-1} <= bound`
+        and every `x` satisfying `self.pred` lies in exactly ONE `[s_k, e_k)`!
+        """
+        ivs = self.active_intervals()
+        zero = KLit(0, "i32")
+        bnd = KVar(self.bound_sym)
+        if len(ivs) == 0:
+            s_nm, e_nm = f"{prefix}_s_0", f"{prefix}_e_0"
+            s_v = KSelect(guard_k, zero, zero) if guard_k is not None else zero
+            e_v = KSelect(guard_k, bnd, zero) if guard_k is not None else zero
+            return [KDeclScalar(s_nm, "i32", s_v), KDeclScalar(e_nm, "i32", e_v)], [(KVar(s_nm), KVar(e_nm))]
+        if len(ivs) == 1 or len(ivs) > 4:
+            sk, ek = self.lower_bounds_kexpr(tile_size)
+            if guard_k is not None:
+                sk = KSelect(guard_k, zero, sk)
+                ek = KSelect(guard_k, bnd, ek)
+            s_nm, e_nm = f"{prefix}_s_0", f"{prefix}_e_0"
+            return [KDeclScalar(s_nm, "i32", sk), KDeclScalar(e_nm, "i32", ek)], [(KVar(s_nm), KVar(e_nm))]
+
+        stmts: List[KStmt] = []
+        k_n = len(ivs)
+
+        def _clamp0b(e: KExpr) -> KExpr:
+            return KSelect(KBinOp("<", e, zero), zero, KSelect(KBinOp("<", e, bnd), e, bnd))
+
+        # 1. Clamp raw endpoints to [0, bound]
+        cur_lo: List[str] = []
+        cur_hi: List[str] = []
+        for idx, iv in enumerate(ivs):
+            lnm, hnm = f"{prefix}_rlo_{idx}", f"{prefix}_rhi_{idx}"
+            stmts.append(KDeclScalar(lnm, "i32", _clamp0b(iv.lo.to_kexpr())))
+            stmts.append(KDeclScalar(hnm, "i32", _clamp0b(iv.hi.to_kexpr())))
+            cur_lo.append(lnm)
+            cur_hi.append(hnm)
+
+        # 2. Runtime bubble-sort network by `lo` (at most 6 swaps for K <= 4) so lo_0 <= ... <= lo_{K-1}
+        sw_step = 0
+        for i in range(k_n):
+            for j in range(i + 1, k_n):
+                swn = f"{prefix}_sw_{sw_step}"
+                l_i, h_i = cur_lo[i], cur_hi[i]
+                l_j, h_j = cur_lo[j], cur_hi[j]
+                nl_i, nh_i = f"{prefix}_sl_{sw_step}a", f"{prefix}_sh_{sw_step}a"
+                nl_j, nh_j = f"{prefix}_sl_{sw_step}b", f"{prefix}_sh_{sw_step}b"
+                stmts.append(KDeclScalar(swn, "bool", KBinOp("<", KVar(l_j), KVar(l_i))))
+                stmts.append(KDeclScalar(nl_i, "i32", KSelect(KVar(swn), KVar(l_j), KVar(l_i))))
+                stmts.append(KDeclScalar(nh_i, "i32", KSelect(KVar(swn), KVar(h_j), KVar(h_i))))
+                stmts.append(KDeclScalar(nl_j, "i32", KSelect(KVar(swn), KVar(l_i), KVar(l_j))))
+                stmts.append(KDeclScalar(nh_j, "i32", KSelect(KVar(swn), KVar(h_i), KVar(h_j))))
+                cur_lo[i], cur_hi[i] = nl_i, nh_i
+                cur_lo[j], cur_hi[j] = nl_j, nh_j
+                sw_step += 1
+
+        # 3. Tile-align starts and enforce strict runtime disjointness: s_k >= e_{k-1}
+        bounds: List[Tuple[KExpr, KExpr]] = []
+        prev_end: Optional[str] = None
+        for idx in range(k_n):
+            lo_v = KVar(cur_lo[idx])
+            hi_v = KVar(cur_hi[idx])
+            if tile_size > 1:
+                s_raw: KExpr = KBinOp("*", KBinOp("/", lo_v, KLit(tile_size, "i32")), KLit(tile_size, "i32"))
+            else:
+                s_raw = lo_v
+            s_nm = f"{prefix}_s_{idx}"
+            e_nm = f"{prefix}_e_{idx}"
+            if prev_end is None:
+                s_expr = s_raw
+                e_expr = KSelect(KBinOp("<", lo_v, hi_v), hi_v, KVar(s_nm))
+                if guard_k is not None:
+                    s_expr = KSelect(guard_k, zero, s_expr)
+                    e_expr = KSelect(guard_k, bnd, e_expr)
+            else:
+                s_raw_nm = f"{prefix}_sr_{idx}"
+                stmts.append(KDeclScalar(s_raw_nm, "i32", s_raw))
+                pe_v = KVar(prev_end)
+                sr_v = KVar(s_raw_nm)
+                s_expr = KSelect(KBinOp(">", pe_v, sr_v), pe_v, sr_v)
+                e_cond = KBinOp("&&", KBinOp("<", lo_v, hi_v), KBinOp(">", hi_v, KVar(s_nm)))
+                e_expr = KSelect(e_cond, hi_v, KVar(s_nm))
+                if guard_k is not None:
+                    s_expr = KSelect(guard_k, bnd, s_expr)
+                    e_expr = KSelect(guard_k, bnd, e_expr)
+            stmts.append(KDeclScalar(s_nm, "i32", s_expr))
+            stmts.append(KDeclScalar(e_nm, "i32", e_expr))
+            bounds.append((KVar(s_nm), KVar(e_nm)))
+            prev_end = e_nm
+
+        return stmts, bounds
+
+    def to_lean_cert(
+        self,
+        tile_size: int,
+        kir_lo: Optional[SymBound] = None,
+        kir_hi: Optional[SymBound] = None,
+        kir_intervals: Optional[Sequence[SymInterval]] = None,
+    ) -> str:
         """Emit Lean 4 `IntervalSkipCert` structure matching `Bean.Verified.IntervalSkip`."""
         mk_lean = _monoid_to_lean(self.monoid_name)
-        neut_list = "[" + ", ".join(_float_to_lean_rat(v) for v in self.neutral_values) + "]"
-        klo = (kir_lo if kir_lo is not None else (SymBound("const", val=0) if tile_size > 1 else self.interval.lo))
-        khi = (kir_hi if kir_hi is not None else self.interval.hi)
+        neut_list = "[" + ", ".join(_neutral_to_lean(v) for v in self.neutral_values) + "]"
+        if kir_intervals is not None:
+            kivs = list(kir_intervals)
+        elif kir_lo is not None or kir_hi is not None:
+            klo = kir_lo if kir_lo is not None else self.interval.lo
+            khi = kir_hi if kir_hi is not None else self.interval.hi
+            kivs = [SymInterval(klo, khi)]
+        else:
+            kivs = list(_extract_raw_pred_union(self.bound_sym, self.pred))
+        ivs_lean = "[" + ", ".join(iv.to_lean() for iv in kivs) + "]"
         return (
             f"({{ boundSym := \"{self.bound_sym}\", "
             f"monoid := {mk_lean}, "
             f"pred := {self.pred.to_lean()}, "
             f"neutrals := {neut_list}, "
-            f"kirLo := {klo.to_lean()}, "
-            f"kirHi := {khi.to_lean()}, "
+            f"kirIntervals := {ivs_lean}, "
             f"tileSize := {int(tile_size)} }} : IntervalSkipCert)"
         )
 
@@ -296,12 +420,26 @@ def _float_to_lean_rat(v: float) -> str:
     return f"⟨{ns}, {fr.denominator}⟩"
 
 
+def _neutral_to_lean(v: object) -> str:
+    if v == "absent":
+        return "NeutralKind.absent"
+    return f"(NeutralKind.lit {_float_to_lean_rat(float(v))})"
+
+
 # ============================================================================
 # 2. Pure Expression / Monoid Neutrality / Affine Predicate Extraction
 # ============================================================================
 
-def _is_neutral_for_component(comp: str, expr: Expr) -> Optional[float]:
-    """Return neutral float value iff `expr` is a provably valid identity/sentinel for `comp`."""
+def _is_neutral_for_component(comp: str, expr: Expr) -> Optional[object]:
+    """Return proven exact neutral descriptor iff `expr` is a true monoid identity for `comp`.
+
+    - Explicit `absent` (`AbsentExpr`) is the exact algebraic identity `M.empty` for EVERY monoid!
+    - Numeric `0.0` is an exact additive identity ONLY for `Sum` and `SumVec`!
+    - Finite sentinels like `-1e30` are NEVER accepted for `Max`, `OnlineLSE`, or `OnlineSoftmax`
+      (eliminating the equal-score `-1e30` softmax loophole!).
+    """
+    if isinstance(expr, AbsentExpr):
+        return "absent"
     val: Optional[float] = None
     if isinstance(expr, NumLit) and math.isfinite(expr.value):
         val = float(expr.value)
@@ -311,8 +449,6 @@ def _is_neutral_for_component(comp: str, expr: Expr) -> Optional[float]:
         return None
     if comp in ("Sum", "SumVec"):
         return 0.0 if val == 0.0 else None
-    if comp in ("Max", "OnlineLSE", "OnlineSoftmax"):
-        return val if val <= -1e29 else None
     return None
 
 
@@ -594,6 +730,74 @@ def _extract_raw_pred_interval(bound_sym: str, p: SymPred) -> SymInterval:
     return SymInterval(zero, bnd)
 
 
+def _extract_raw_pred_union(bound_sym: str, p: SymPred) -> Tuple[SymInterval, ...]:
+    """Exact un-simplified mirror of Lean 4 `Bean.Verified.extractPredUnion`."""
+    zero = SymBound("const", val=0)
+    bnd = SymBound("aff", aff=SymAff("var", name=bound_sym))
+    if p.kind in ("true", "opaque"):
+        return (SymInterval(zero, bnd),)
+    if p.kind == "false":
+        return ()
+    if p.kind in ("varLe", "varLt", "varGe", "varGt", "varEq"):
+        return (_extract_raw_pred_interval(bound_sym, p),)
+    if p.kind == "or":
+        assert p.a is not None and p.b is not None
+        return _extract_raw_pred_union(bound_sym, p.a) + _extract_raw_pred_union(bound_sym, p.b)
+    if p.kind == "and":
+        assert p.a is not None and p.b is not None
+        ua = _extract_raw_pred_union(bound_sym, p.a)
+        ub = _extract_raw_pred_union(bound_sym, p.b)
+        return tuple(
+            SymInterval(SymBound("max", a=ia.lo, b=ib.lo), SymBound("min", a=ia.hi, b=ib.hi))
+            for ia in ua for ib in ub
+        )
+    return (SymInterval(zero, bnd),)
+
+
+def extract_pred_union(bound_sym: str, p: SymPred) -> Tuple[SymInterval, ...]:
+    """Simplified sound finite union of active symbolic intervals for `p` (e.g. attention sinks
+    `[0, S)` ∪ sliding window `[q - W, q + 1)`)."""
+    zero = SymBound("const", val=0)
+    bnd = SymBound("aff", aff=SymAff("var", name=bound_sym))
+    full = SymInterval(zero, bnd)
+    empty = SymInterval(zero, zero)
+
+    def _rec(pr: SymPred) -> List[SymInterval]:
+        if pr.kind in ("true", "opaque"):
+            return [full]
+        if pr.kind == "false":
+            return []
+        if pr.kind in ("varLe", "varLt", "varGe", "varGt", "varEq"):
+            return [extract_pred_interval(bound_sym, pr)]
+        if pr.kind == "or":
+            assert pr.a is not None and pr.b is not None
+            ua = _rec(pr.a)
+            ub = _rec(pr.b)
+            if full in ua or full in ub:
+                return [full]
+            out: List[SymInterval] = []
+            for iv in ua + ub:
+                if iv != empty and iv not in out:
+                    out.append(iv)
+            return out
+        if pr.kind == "and":
+            assert pr.a is not None and pr.b is not None
+            ua = _rec(pr.a)
+            ub = _rec(pr.b)
+            out = []
+            for ia in ua:
+                for ib in ub:
+                    lo = ib.lo if ia.lo == zero else (ia.lo if ib.lo == zero else SymBound("max", a=ia.lo, b=ib.lo))
+                    hi = ib.hi if ia.hi == bnd else (ia.hi if ib.hi == bnd else SymBound("min", a=ia.hi, b=ib.hi))
+                    iv = SymInterval(lo, hi)
+                    if iv != empty and iv not in out:
+                        out.append(iv)
+            return out
+        return [full]
+
+    return tuple(_rec(p))
+
+
 def _subst_fold_lets(e: Expr, let_map: Dict[str, Expr]) -> Expr:
     if isinstance(e, VarRef) and e.name in let_map:
         return _subst_fold_lets(let_map[e.name], let_map)
@@ -612,16 +816,30 @@ def _subst_fold_lets(e: Expr, let_map: Dict[str, Expr]) -> Expr:
     return e
 
 
-def _build_segments(bound_sym: str, iv: SymInterval) -> Tuple[SymSegment, ...]:
-    """Partition `[0, bound)` into contiguous inactive/active/inactive symbolic segments."""
+def _build_segments(bound_sym: str, ivs: Sequence[SymInterval]) -> Tuple[SymSegment, ...]:
+    """Partition `[0, bound)` into inactive/active symbolic segments for single or multi-interval unions."""
     zero = SymBound("const", val=0)
     bnd = SymBound("aff", aff=SymAff("var", name=bound_sym))
-    segs: List[SymSegment] = []
-    if iv.lo != zero:
-        segs.append(SymSegment(zero, iv.lo, is_active=False))
-    segs.append(SymSegment(iv.lo, iv.hi, is_active=True))
-    if iv.hi != bnd:
-        segs.append(SymSegment(iv.hi, bnd, is_active=False))
+    if not ivs:
+        return (SymSegment(zero, bnd, is_active=False),)
+    if len(ivs) == 1:
+        iv = ivs[0]
+        segs: List[SymSegment] = []
+        if iv.lo != zero:
+            segs.append(SymSegment(zero, iv.lo, is_active=False))
+        segs.append(SymSegment(iv.lo, iv.hi, is_active=True))
+        if iv.hi != bnd:
+            segs.append(SymSegment(iv.hi, bnd, is_active=False))
+        return tuple(segs)
+    segs = []
+    if ivs[0].lo != zero:
+        segs.append(SymSegment(zero, ivs[0].lo, is_active=False))
+    for i, iv in enumerate(ivs):
+        segs.append(SymSegment(iv.lo, iv.hi, is_active=True))
+        if i + 1 < len(ivs):
+            segs.append(SymSegment(iv.hi, ivs[i + 1].lo, is_active=False))
+    if ivs[-1].hi != bnd:
+        segs.append(SymSegment(ivs[-1].hi, bnd, is_active=False))
     return tuple(segs)
 
 
@@ -635,11 +853,11 @@ def extract_fold_active_interval(
     tp: TypedProgram,
     outer_int_vars: Sequence[str],
 ) -> Optional[FoldSkipPlan]:
-    """Generically extract a provably sound active tile interval & segment partition for `fold`.
+    """Generically extract a provably sound active interval / finite union for `fold`.
 
     Returns `None` unless EVERY component of `minfo` is guarded by a pure mask whose false
-    branch is an exact/sentinel monoid identity AND the extracted interval strictly tightens
-    `[0, fold.bound)` on at least one side.
+    branch is an exact proven monoid identity (`absent`, or `0.0` for `Sum`/`SumVec`) AND
+    the extracted interval/union provably tightens `[0, fold.bound)`.
     """
     allowed_ints: Set[str] = (
         set(outer_int_vars)
@@ -654,41 +872,45 @@ def extract_fold_active_interval(
         if isinstance(bst, LetStmt) and len(bst.targets) == 1:
             let_map[bst.targets[0]] = bst.rhs
 
-    # Extract each monoid component's masked scalar/score expression
+    # Support whole-result `mask(cond, active_result, absent)` (or flipped) for ANY monoid!
+    res_resolved = _subst_fold_lets(fold.result, let_map)
     comp_exprs: List[Tuple[str, Expr]] = []
-    if minfo.components == ("OnlineSoftmax",):
-        if not (isinstance(fold.result, TupleExpr) and len(fold.result.elems) == 2):
+    if isinstance(res_resolved, MaskExpr) and (
+        isinstance(res_resolved.false_val, AbsentExpr) or isinstance(res_resolved.true_val, AbsentExpr)
+    ):
+        for comp in minfo.components:
+            comp_exprs.append((comp, res_resolved))
+    elif minfo.components == ("OnlineSoftmax",):
+        if not (isinstance(res_resolved, TupleExpr) and len(res_resolved.elems) == 2):
             return None
-        score_raw = _subst_fold_lets(fold.result.elems[0], let_map)
+        score_raw = res_resolved.elems[0]
         if isinstance(score_raw, UnaryOp) and score_raw.op == "lift_lse":
             score_raw = score_raw.arg
         comp_exprs.append(("OnlineSoftmax", score_raw))
     elif minfo.components == ("SumVec",):
         # SumVec(D): check scalar mask factor `mask(cond, w, 0.0) * V[...]` or `V[...] * mask(cond, w, 0.0)`
-        res_e = _subst_fold_lets(fold.result, let_map)
         cand: Optional[Expr] = None
-        if isinstance(res_e, BinOp) and res_e.op in ("*", "scale"):
-            if isinstance(res_e.lhs, MaskExpr):
-                cand = res_e.lhs
-            elif isinstance(res_e.rhs, MaskExpr):
-                cand = res_e.rhs
+        if isinstance(res_resolved, BinOp) and res_resolved.op in ("*", "scale"):
+            if isinstance(res_resolved.lhs, MaskExpr):
+                cand = res_resolved.lhs
+            elif isinstance(res_resolved.rhs, MaskExpr):
+                cand = res_resolved.rhs
         if cand is None:
             return None
         comp_exprs.append(("SumVec", cand))
     else:
-        elems = list(fold.result.elems) if (minfo.input_arity > 1 and isinstance(fold.result, TupleExpr)) else [fold.result]
+        elems = list(res_resolved.elems) if (minfo.input_arity > 1 and isinstance(res_resolved, TupleExpr)) else [res_resolved]
         if len(elems) != len(minfo.components):
             return None
         for comp, el in zip(minfo.components, elems):
-            resolved = _subst_fold_lets(el, let_map)
-            if comp == "OnlineLSE" and isinstance(resolved, UnaryOp) and resolved.op == "lift_lse":
-                resolved = resolved.arg
-            comp_exprs.append((comp, resolved))
+            if comp == "OnlineLSE" and isinstance(el, UnaryOp) and el.op == "lift_lse":
+                el = el.arg
+            comp_exprs.append((comp, el))
 
-    # Every component must be a MaskExpr with a valid monoid neutral on one branch!
+    # Every component must be a MaskExpr with a provably exact monoid identity on one branch!
     preds: List[SymPred] = []
     guards: List[Expr] = []
-    neutrals: List[float] = []
+    neutrals: List[object] = []
     for comp, ce in comp_exprs:
         if not isinstance(ce, MaskExpr):
             return None
@@ -725,7 +947,7 @@ def extract_fold_active_interval(
                 combined_guard = BinOp("||", combined_guard, g)
 
     iv = extract_pred_interval(fold.bound, combined_pred)
-    needs_ne = any(c in ("OnlineLSE", "OnlineSoftmax") for c in minfo.components)
+    ivs = extract_pred_union(fold.bound, combined_pred)
     plan = FoldSkipPlan(
         fold_node_id=fold.node_id,
         fold_var=fold.var,
@@ -734,10 +956,11 @@ def extract_fold_active_interval(
         monoid_components=minfo.components,
         pred=combined_pred,
         interval=iv,
-        segments=_build_segments(fold.bound, iv),
+        segments=_build_segments(fold.bound, ivs),
         neutral_values=tuple(neutrals),
         runtime_full_guard=combined_guard,
-        needs_nonempty_guard=needs_ne,
+        needs_nonempty_guard=False,
+        intervals=ivs,
     )
     if not plan.is_nontrivial:
         return None

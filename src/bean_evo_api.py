@@ -19,10 +19,10 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from bean_ast import (
-    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, ForStmt,
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
-    OracleDecl, Param, ParStmt, PopOpExpr, RandExpr, SafeIdxExpr, Stmt,
-    StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
+    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
 from bean_gbean import GBeanFile, format_bean, format_gbean_file
 from bean_typecheck import TypedProgram, check_signature_match, typecheck_program
@@ -49,6 +49,8 @@ from bean_bundle import (
 # ============================================================================
 
 def expr_to_dict(e: Expr) -> Dict[str, Any]:
+    if isinstance(e, AbsentExpr):
+        return {"k": "AbsentExpr"}
     if isinstance(e, NumLit):
         return {"k": "NumLit", "v": e.value}
     if isinstance(e, VarRef):
@@ -86,6 +88,20 @@ def expr_to_dict(e: Expr) -> Dict[str, Any]:
         return {"k": "GatherExpr", "t": e.tensor, "idx": [expr_to_dict(x) for x in e.indices]}
     if isinstance(e, PopOpExpr):
         return {"k": "PopOpExpr", "op": e.op, "t": e.tensor, "a": None if e.arg is None else expr_to_dict(e.arg)}
+    if isinstance(e, ClampExpr):
+        return {"k": "ClampExpr", "e": expr_to_dict(e.expr), "lo": expr_to_dict(e.lo), "hi": expr_to_dict(e.hi)}
+    if isinstance(e, OuterExpr):
+        return {"k": "OuterExpr", "l": expr_to_dict(e.lhs), "r": expr_to_dict(e.rhs)}
+    if isinstance(e, PermuteExpr):
+        return {"k": "PermuteExpr", "t": e.tensor, "p": list(e.perm)}
+    if isinstance(e, SortExpr):
+        return {"k": "SortExpr", "op": e.op, "e": expr_to_dict(e.expr)}
+    if isinstance(e, ScanFoldExpr):
+        return {
+            "k": "ScanFoldExpr", "id": e.node_id, "v": e.var, "b": e.bound, "m": e.monoid,
+            "st": [stmt_to_dict(s) for s in e.body_stmts], "res": expr_to_dict(e.result),
+            "rst": None if e.reset_cond is None else expr_to_dict(e.reset_cond),
+        }
     if isinstance(e, OracleCallExpr):
         return {"k": "OracleCallExpr", "o": e.oracle, "a": expr_to_dict(e.arg)}
     raise TypeError(f"Unknown Expr {type(e)}")
@@ -93,6 +109,8 @@ def expr_to_dict(e: Expr) -> Dict[str, Any]:
 
 def expr_from_dict(d: Dict[str, Any]) -> Expr:
     k = d["k"]
+    if k == "AbsentExpr":
+        return AbsentExpr()
     if k == "NumLit":
         return NumLit(float(d["v"]))
     if k == "VarRef":
@@ -119,6 +137,20 @@ def expr_from_dict(d: Dict[str, Any]) -> Expr:
         return GatherExpr(d["t"], [expr_from_dict(x) for x in d["idx"]])
     if k == "PopOpExpr":
         return PopOpExpr(d["op"], d["t"], None if d.get("a") is None else expr_from_dict(d["a"]))
+    if k == "ClampExpr":
+        return ClampExpr(expr_from_dict(d["e"]), expr_from_dict(d["lo"]), expr_from_dict(d["hi"]))
+    if k == "OuterExpr":
+        return OuterExpr(expr_from_dict(d["l"]), expr_from_dict(d["r"]))
+    if k == "PermuteExpr":
+        return PermuteExpr(d["t"], [int(x) for x in d["p"]])
+    if k == "SortExpr":
+        return SortExpr(d["op"], expr_from_dict(d["e"]))
+    if k == "ScanFoldExpr":
+        return ScanFoldExpr(
+            d["id"], d["v"], d["b"], d["m"],
+            [stmt_from_dict(s) for s in d["st"]], expr_from_dict(d["res"]),
+            None if d.get("rst") is None else expr_from_dict(d["rst"]),
+        )
     if k == "OracleCallExpr":
         return OracleCallExpr(d["o"], expr_from_dict(d["a"]))
     raise ValueError(f"Unknown Expr kind {k!r}")

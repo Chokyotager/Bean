@@ -1,0 +1,10 @@
+// Universal-ISA .gbean v2 encoding of examples/flce_fwd.bean
+// Hardware schedules (@cuda/@cpu/@rocm) remain separate from mathematical semantics.
+version 2
+sig flce_fwd(H: f32[BT, D], W: f32[V, D], target: i32[BT]) -> (loss: f32[BT], lse: f32[BT])
+isa_dict 0:enter_par:1:1.2 1:enter_tile_fold:1:1.2 2:contract:1:1.4 3:lift_lse:1:0.8 4:load_tensor:1:1.6 5:cmp_i:1:1 6:const_f:1:1.2 7:mask_f:1:1.1 8:fold_yield:1:1.3 9:end_block:1:1.4 10:log_f:1:1 11:add_f:1:1.5 12:store_out:1:1.5 13:sub_f:1:1.4
+consts 0.0 1.0 -1.0 0.5 2.0 -0.5 0.25 0.1 0.79788456 0.044715 0.70710678 1e-05 -1e+30 10.0 0.01 -2.0
+iconsts 0 1 2 -1 4 8 16 32
+gene 0 0 0 0 7 0 1 11 11 2 3 0 2 1 11 0 0 0 3 0 0 11 0 0 4 2 8 0 0 0 5 4 2 63 8 0 6 0 12 0 0 0 7 0 13 2 11 12 8 1 0 0 13 0 9 0 0 0 0 0 10 0 14 12 0 0 11 0 15 11 14 0 12 1 15 0 0 0 13 0 16 15 13 0 12 0 16 0 0 0 9 0 0 0 0 0
+@cuda 1 1 1 1 0 1 4 0 2
+@cpu 3 2 2 2 1 1

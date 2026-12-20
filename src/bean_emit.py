@@ -8,7 +8,7 @@ Lean 4 backend derives every single proof obligation directly from `analyze_kern
 from __future__ import annotations
 from typing import Dict, List, Optional, Tuple
 from bean_ast import (
-    BinOp, ContractExpr, Expr, GatherExpr, IndexExpr, MaskExpr, NumLit,
+    AbsentExpr, BinOp, ContractExpr, Expr, GatherExpr, IndexExpr, MaskExpr, NumLit,
     OracleCallExpr, PopOpExpr, RandExpr, SafeIdxExpr, TileFoldExpr, TupleExpr,
     UnaryOp, VarRef,
 )
@@ -28,6 +28,8 @@ from bean_analyze import analyze_kernel_ir, kernel_ir_fingerprint
 # ============================================================================
 
 def _ast_to_lean_expr(e: Expr, tp_contracts: Dict[str, str]) -> str:
+    if isinstance(e, AbsentExpr):
+        return '(.lit "absent")'
     if isinstance(e, NumLit):
         return f'(.lit "{e.value}")'
     if isinstance(e, VarRef):
@@ -414,6 +416,79 @@ def _fmt_float_c(v: float) -> str:
     return s + "f"
 
 
+def _kexpr_uses_checked_idiv(e: Optional[KExpr]) -> bool:
+    if e is None:
+        return False
+    if isinstance(e, KBinOp):
+        if e.op in ("floordiv", "mod"):
+            return True
+        return _kexpr_uses_checked_idiv(e.lhs) or _kexpr_uses_checked_idiv(e.rhs)
+    if isinstance(e, KUnOp):
+        return _kexpr_uses_checked_idiv(e.arg)
+    if isinstance(e, KFma):
+        return _kexpr_uses_checked_idiv(e.a) or _kexpr_uses_checked_idiv(e.b) or _kexpr_uses_checked_idiv(e.c)
+    if isinstance(e, KSelect):
+        return (
+            _kexpr_uses_checked_idiv(e.cond)
+            or _kexpr_uses_checked_idiv(e.true_val)
+            or _kexpr_uses_checked_idiv(e.false_val)
+        )
+    if isinstance(e, KArrayRef):
+        return any(_kexpr_uses_checked_idiv(ix) for ix in e.indices)
+    if isinstance(e, KLoadGmem):
+        return _kexpr_uses_checked_idiv(e.offset_u64)
+    if isinstance(e, KLoadSmem):
+        return _kexpr_uses_checked_idiv(e.slot_expr) or _kexpr_uses_checked_idiv(e.idx_expr)
+    if isinstance(e, KSafeIdx):
+        return _kexpr_uses_checked_idiv(e.expr) or _kexpr_uses_checked_idiv(e.bound_expr)
+    if isinstance(e, KRand):
+        return (
+            _kexpr_uses_checked_idiv(e.seed)
+            or _kexpr_uses_checked_idiv(e.stream)
+            or _kexpr_uses_checked_idiv(e.step)
+            or _kexpr_uses_checked_idiv(e.bound_expr)
+        )
+    if isinstance(e, KPopOp):
+        return _kexpr_uses_checked_idiv(e.length_expr) or _kexpr_uses_checked_idiv(e.arg_expr)
+    if isinstance(e, KOracleCall):
+        return _kexpr_uses_checked_idiv(e.base_offset_u64) or _kexpr_uses_checked_idiv(e.vec_len_expr)
+    return False
+
+
+def _kstmts_uses_checked_idiv(stmts: List[KStmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, KDeclScalar) and _kexpr_uses_checked_idiv(st.init):
+            return True
+        if isinstance(st, KDeclArray) and _kexpr_uses_checked_idiv(st.init_val):
+            return True
+        if isinstance(st, KAssign) and (_kexpr_uses_checked_idiv(st.lhs) or _kexpr_uses_checked_idiv(st.rhs)):
+            return True
+        if isinstance(st, KEarlyReturn) and _kexpr_uses_checked_idiv(st.cond):
+            return True
+        if isinstance(st, KIf):
+            if _kexpr_uses_checked_idiv(st.cond) or _kstmts_uses_checked_idiv(st.then_body) or _kstmts_uses_checked_idiv(st.else_body):
+                return True
+        if isinstance(st, KLoop):
+            if (
+                _kexpr_uses_checked_idiv(st.start)
+                or _kexpr_uses_checked_idiv(st.end)
+                or _kexpr_uses_checked_idiv(st.step)
+                or _kstmts_uses_checked_idiv(st.body)
+            ):
+                return True
+        if isinstance(st, KStoreGmem) and (_kexpr_uses_checked_idiv(st.offset_u64) or _kexpr_uses_checked_idiv(st.val)):
+            return True
+        if isinstance(st, KStoreSmem) and (_kexpr_uses_checked_idiv(st.slot_expr) or _kexpr_uses_checked_idiv(st.idx_expr) or _kexpr_uses_checked_idiv(st.val)):
+            return True
+        if isinstance(st, KMonoidCombine) and (any(_kexpr_uses_checked_idiv(v) for v in st.src_vars)):
+            return True
+        if isinstance(st, KVecStorePack) and any(_kexpr_uses_checked_idiv(v) for v in st.vals):
+            return True
+        if isinstance(st, KAvx2DotAccum) and (_kexpr_uses_checked_idiv(st.lhs_offset_u64) or _kexpr_uses_checked_idiv(st.rhs_offset_u64)):
+            return True
+    return False
+
+
 def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: bool) -> str:
     if isinstance(e, KLit):
         if e.dtype == "f32":
@@ -433,6 +508,10 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"(-({a}))"
         if e.op == "!":
             return f"(!({a}))"
+        if e.op == "bit_not":
+            return f"(~((int)({a})))"
+        if e.op == "stop_grad":
+            return f"({a})"
         if e.op == "i32":
             return f"((int)({a}))"
         if e.op == "f32":
@@ -441,13 +520,23 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"bean_f16_to_f32(bean_f32_to_f16({a}))"
         if e.op == "bf16":
             return f"bean_bf16_to_f32(bean_f32_to_bf16({a}))"
+        if e.op == "sigmoid":
+            return f"bean_sigmoid({a})"
+        if e.op == "softplus":
+            return f"bean_softplus({a})"
+        if e.op == "logsigmoid":
+            return f"bean_logsigmoid({a})"
         if is_cuda:
             if e.op == "exp":
                 return f"__expf({a})" if e.precision_tag != "exact" else f"expf({a})"
+            if e.op == "expm1":
+                return f"expm1f({a})"
             if e.op == "rsqrt":
                 return f"rsqrtf({a})" if e.precision_tag != "exact" else f"(1.0f / sqrtf({a}))"
             if e.op == "log":
                 return f"logf({a})"
+            if e.op == "log1p":
+                return f"log1pf({a})"
             if e.op == "sqrt":
                 return f"sqrtf({a})"
             if e.op == "tanh":
@@ -460,13 +549,31 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
                 return f"sinf({a})"
             if e.op == "cos":
                 return f"cosf({a})"
+            if e.op == "floor":
+                return f"floorf({a})"
+            if e.op == "ceil":
+                return f"ceilf({a})"
+            if e.op == "round":
+                return f"roundf({a})"
+            if e.op == "trunc":
+                return f"truncf({a})"
+            if e.op == "isfinite":
+                return f"(isfinite((float)({a})) != 0)"
+            if e.op == "isnan":
+                return f"(isnan((float)({a})) != 0)"
+            if e.op == "isinf":
+                return f"(isinf((float)({a})) != 0)"
         else:
             if e.op == "exp":
                 return f"std::exp({a})"
+            if e.op == "expm1":
+                return f"std::expm1({a})"
             if e.op == "rsqrt":
                 return f"(1.0f / std::sqrt({a}))"
             if e.op == "log":
                 return f"std::log({a})"
+            if e.op == "log1p":
+                return f"std::log1p({a})"
             if e.op == "sqrt":
                 return f"std::sqrt({a})"
             if e.op == "tanh":
@@ -479,6 +586,20 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
                 return f"std::sin({a})"
             if e.op == "cos":
                 return f"std::cos({a})"
+            if e.op == "floor":
+                return f"std::floor({a})"
+            if e.op == "ceil":
+                return f"std::ceil({a})"
+            if e.op == "round":
+                return f"std::round({a})"
+            if e.op == "trunc":
+                return f"std::trunc({a})"
+            if e.op == "isfinite":
+                return f"std::isfinite((float)({a}))"
+            if e.op == "isnan":
+                return f"std::isnan((float)({a}))"
+            if e.op == "isinf":
+                return f"std::isinf((float)({a}))"
         raise ValueError(f"Unsupported KUnOp {e.op}")
     if isinstance(e, KBinOp):
         l = _emit_kexpr(e.lhs, smem_offsets, is_cuda)
@@ -487,10 +608,26 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"fmaxf({l}, {r})" if is_cuda else f"(({l}) > ({r}) ? ({l}) : ({r}))"
         if e.op == "min":
             return f"fminf({l}, {r})" if is_cuda else f"(({l}) < ({r}) ? ({l}) : ({r}))"
+        if e.op == "pow":
+            return f"powf({l}, {r})" if is_cuda else f"std::pow((float)({l}), (float)({r}))"
+        if e.op == "quant_i8":
+            return f"bean_quant_i8({l}, {r})"
+        if e.op == "straight_through":
+            return f"({l})"
         if e.op == "floordiv":
-            return f"bean_floordiv((int)({l}), (int)({r}))"
+            return f"bean_floordiv((int)({l}), (int)({r}), __bean_fault)"
         if e.op == "mod":
-            return f"bean_mod((int)({l}), (int)({r}))"
+            return f"bean_mod((int)({l}), (int)({r}), __bean_fault)"
+        if e.op == "bit_and":
+            return f"(((int)({l})) & ((int)({r})))"
+        if e.op == "bit_or":
+            return f"(((int)({l})) | ((int)({r})))"
+        if e.op == "bit_xor":
+            return f"(((int)({l})) ^ ((int)({r})))"
+        if e.op == "shl":
+            return f"((int)(((unsigned int)(int)({l})) << (((int)({r})) & 31)))"
+        if e.op == "shr":
+            return f"(((int)({l})) >> (((int)({r})) & 31))"
         return f"(({l}) {e.op} ({r}))"
     if isinstance(e, KFma):
         a = _emit_kexpr(e.a, smem_offsets, is_cuda)
@@ -579,11 +716,37 @@ def _emit_monoid_init_lines(st: KMonoidInit, pad: str, smem_offsets: Dict[str, T
             v = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
             lines.append(f"{pad}{v} = -1e30f;")
             pos += 1
+        elif comp == "Min":
+            v = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
+            lines.append(f"{pad}{v} = 1e30f;")
+            pos += 1
         elif comp == "OnlineLSE":
             vm = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
             vl = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, is_cuda)
             lines.append(f"{pad}{vm} = -1e30f; {vl} = 0.0f;")
             pos += 2
+        elif comp == "Welford":
+            vc = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
+            vm = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, is_cuda)
+            vq = _emit_kexpr(st.state_vars[pos + 2], smem_offsets, is_cuda)
+            lines.append(f"{pad}{vc} = 0.0f; {vm} = 0.0f; {vq} = 0.0f;")
+            pos += 3
+        elif comp == "ArgMin":
+            vv = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
+            vi = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, is_cuda)
+            lines.append(f"{pad}{vv} = 1e30f; {vi} = -1;")
+            pos += 2
+        elif comp == "ArgMax":
+            vv = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
+            vi = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, is_cuda)
+            lines.append(f"{pad}{vv} = -1e30f; {vi} = -1;")
+            pos += 2
+        elif comp == "Entropy":
+            vm = _emit_kexpr(st.state_vars[pos], smem_offsets, is_cuda)
+            vl = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, is_cuda)
+            vs = _emit_kexpr(st.state_vars[pos + 2], smem_offsets, is_cuda)
+            lines.append(f"{pad}{vm} = -1e30f; {vl} = 0.0f; {vs} = 0.0f;")
+            pos += 3
     return lines
 
 
@@ -601,6 +764,11 @@ def _emit_monoid_combine_lines(st: KMonoidCombine, pad: str, smem_offsets: Dict[
             s = _emit_kexpr(st.src_vars[pos], smem_offsets, is_cuda)
             lines.append(f"{pad}{d} = {'fmaxf' if is_cuda else 'std::fmax'}({d}, {s});")
             pos += 1
+        elif comp == "Min":
+            d = _emit_kexpr(st.dst_vars[pos], smem_offsets, is_cuda)
+            s = _emit_kexpr(st.src_vars[pos], smem_offsets, is_cuda)
+            lines.append(f"{pad}{d} = {'fminf' if is_cuda else 'std::fmin'}({d}, {s});")
+            pos += 1
         elif comp == "OnlineLSE":
             dm = _emit_kexpr(st.dst_vars[pos], smem_offsets, is_cuda)
             dl = _emit_kexpr(st.dst_vars[pos + 1], smem_offsets, is_cuda)
@@ -609,6 +777,38 @@ def _emit_monoid_combine_lines(st: KMonoidCombine, pad: str, smem_offsets: Dict[
             fn = "bean_lse_combine_fast" if (is_cuda and st.fast_math) else "bean_lse_combine"
             lines.append(f"{pad}{fn}({dm}, {dl}, {sm}, {sl});")
             pos += 2
+        elif comp == "Welford":
+            dc = _emit_kexpr(st.dst_vars[pos], smem_offsets, is_cuda)
+            dm = _emit_kexpr(st.dst_vars[pos + 1], smem_offsets, is_cuda)
+            dq = _emit_kexpr(st.dst_vars[pos + 2], smem_offsets, is_cuda)
+            sc = _emit_kexpr(st.src_vars[pos], smem_offsets, is_cuda)
+            sm = _emit_kexpr(st.src_vars[pos + 1], smem_offsets, is_cuda)
+            sq = _emit_kexpr(st.src_vars[pos + 2], smem_offsets, is_cuda)
+            lines.append(f"{pad}bean_welford_combine({dc}, {dm}, {dq}, {sc}, {sm}, {sq});")
+            pos += 3
+        elif comp == "ArgMin":
+            dv = _emit_kexpr(st.dst_vars[pos], smem_offsets, is_cuda)
+            di = _emit_kexpr(st.dst_vars[pos + 1], smem_offsets, is_cuda)
+            sv = _emit_kexpr(st.src_vars[pos], smem_offsets, is_cuda)
+            si = _emit_kexpr(st.src_vars[pos + 1], smem_offsets, is_cuda)
+            lines.append(f"{pad}bean_argmin_combine({dv}, {di}, {sv}, (int)({si}));")
+            pos += 2
+        elif comp == "ArgMax":
+            dv = _emit_kexpr(st.dst_vars[pos], smem_offsets, is_cuda)
+            di = _emit_kexpr(st.dst_vars[pos + 1], smem_offsets, is_cuda)
+            sv = _emit_kexpr(st.src_vars[pos], smem_offsets, is_cuda)
+            si = _emit_kexpr(st.src_vars[pos + 1], smem_offsets, is_cuda)
+            lines.append(f"{pad}bean_argmax_combine({dv}, {di}, {sv}, (int)({si}));")
+            pos += 2
+        elif comp == "Entropy":
+            dm = _emit_kexpr(st.dst_vars[pos], smem_offsets, is_cuda)
+            dl = _emit_kexpr(st.dst_vars[pos + 1], smem_offsets, is_cuda)
+            ds = _emit_kexpr(st.dst_vars[pos + 2], smem_offsets, is_cuda)
+            sm = _emit_kexpr(st.src_vars[pos], smem_offsets, is_cuda)
+            sl = _emit_kexpr(st.src_vars[pos + 1], smem_offsets, is_cuda)
+            ss = _emit_kexpr(st.src_vars[pos + 2], smem_offsets, is_cuda)
+            lines.append(f"{pad}bean_entropy_combine({dm}, {dl}, {ds}, {sm}, {sl}, {ss});")
+            pos += 3
     return lines
 
 
@@ -647,14 +847,58 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
             "  int r = i % bound;",
             "  return (r < 0) ? (r + bound) : r;",
             "}",
-            "__device__ __forceinline__ int bean_floordiv(int a, int b) {",
-            "  if (b == 0) return 0;",
+            "__device__ __forceinline__ float bean_qnan_f32() {",
+            "  return __uint_as_float(0x7FC00000u);",
+            "}",
+            "__device__ __forceinline__ float bean_fault_or(float val, const bool &fault) {",
+            "  return fault ? bean_qnan_f32() : val;",
+            "}",
+            "__device__ __forceinline__ float bean_sigmoid(float x) {",
+            "  if (x >= 0.0f) return 1.0f / (1.0f + expf(-x));",
+            "  float e = expf(x); return e / (1.0f + e);",
+            "}",
+            "__device__ __forceinline__ float bean_softplus(float x) {",
+            "  return (x >= 0.0f) ? (x + log1pf(expf(-x))) : log1pf(expf(x));",
+            "}",
+            "__device__ __forceinline__ float bean_logsigmoid(float x) {",
+            "  return (x >= 0.0f) ? (-log1pf(expf(-x))) : (x - log1pf(expf(x)));",
+            "}",
+            "__device__ __forceinline__ float bean_quant_i8(float x, float s) {",
+            "  float q = roundf(x / s);",
+            "  q = (q < -127.0f) ? -127.0f : ((q > 127.0f) ? 127.0f : q);",
+            "  return q * s;",
+            "}",
+            "__device__ __forceinline__ void bean_welford_combine(float &c1, float &m1, float &q1, float c2, float m2, float q2) {",
+            "  if (c2 == 0.0f) return;",
+            "  if (c1 == 0.0f) { c1 = c2; m1 = m2; q1 = q2; return; }",
+            "  float c = c1 + c2; float d = m2 - m1;",
+            "  m1 = m1 + d * (c2 / c);",
+            "  q1 = q1 + q2 + d * d * (c1 * c2 / c);",
+            "  c1 = c;",
+            "}",
+            "__device__ __forceinline__ void bean_argmin_combine(float &v1, int &i1, float v2, int i2) {",
+            "  if (i2 < 0) return;",
+            "  if (i1 < 0 || v2 < v1 || (v2 == v1 && i2 < i1)) { v1 = v2; i1 = i2; }",
+            "}",
+            "__device__ __forceinline__ void bean_argmax_combine(float &v1, int &i1, float v2, int i2) {",
+            "  if (i2 < 0) return;",
+            "  if (i1 < 0 || v2 > v1 || (v2 == v1 && i2 < i1)) { v1 = v2; i1 = i2; }",
+            "}",
+            "__device__ __forceinline__ void bean_entropy_combine(float &m1, float &l1, float &s1, float m2, float l2, float s2) {",
+            "  if (l2 == 0.0f) return;",
+            "  if (l1 == 0.0f) { m1 = m2; l1 = l2; s1 = s2; return; }",
+            "  float mn = fmaxf(m1, m2);",
+            "  float a1 = expf(m1 - mn), a2 = expf(m2 - mn);",
+            "  l1 = l1 * a1 + l2 * a2; s1 = s1 * a1 + s2 * a2; m1 = mn;",
+            "}",
+            "__device__ __forceinline__ int bean_floordiv(int a, int b, bool &fault) {",
+            "  if (b == 0) { fault = true; return 0; }",
             "  int q = a / b, r = a % b;",
             "  if (r != 0 && ((r < 0) != (b < 0))) --q;",
             "  return q;",
             "}",
-            "__device__ __forceinline__ int bean_mod(int a, int b) {",
-            "  if (b == 0) return 0;",
+            "__device__ __forceinline__ int bean_mod(int a, int b, bool &fault) {",
+            "  if (b == 0) { fault = true; return 0; }",
             "  int r = a % b;",
             "  if (r != 0 && ((r < 0) != (b < 0))) r += b;",
             "  return r;",
@@ -741,14 +985,58 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
             "  int r = i % bound;",
             "  return (r < 0) ? (r + bound) : r;",
             "}",
-            "__device__ __forceinline__ int bean_floordiv(int a, int b) {",
-            "  if (b == 0) return 0;",
+            "__device__ __forceinline__ float bean_qnan_f32() {",
+            "  return __uint_as_float(0x7FC00000u);",
+            "}",
+            "__device__ __forceinline__ float bean_fault_or(float val, const bool &fault) {",
+            "  return fault ? bean_qnan_f32() : val;",
+            "}",
+            "__device__ __forceinline__ float bean_sigmoid(float x) {",
+            "  if (x >= 0.0f) return 1.0f / (1.0f + expf(-x));",
+            "  float e = expf(x); return e / (1.0f + e);",
+            "}",
+            "__device__ __forceinline__ float bean_softplus(float x) {",
+            "  return (x >= 0.0f) ? (x + log1pf(expf(-x))) : log1pf(expf(x));",
+            "}",
+            "__device__ __forceinline__ float bean_logsigmoid(float x) {",
+            "  return (x >= 0.0f) ? (-log1pf(expf(-x))) : (x - log1pf(expf(x)));",
+            "}",
+            "__device__ __forceinline__ float bean_quant_i8(float x, float s) {",
+            "  float q = roundf(x / s);",
+            "  q = (q < -127.0f) ? -127.0f : ((q > 127.0f) ? 127.0f : q);",
+            "  return q * s;",
+            "}",
+            "__device__ __forceinline__ void bean_welford_combine(float &c1, float &m1, float &q1, float c2, float m2, float q2) {",
+            "  if (c2 == 0.0f) return;",
+            "  if (c1 == 0.0f) { c1 = c2; m1 = m2; q1 = q2; return; }",
+            "  float c = c1 + c2; float d = m2 - m1;",
+            "  m1 = m1 + d * (c2 / c);",
+            "  q1 = q1 + q2 + d * d * (c1 * c2 / c);",
+            "  c1 = c;",
+            "}",
+            "__device__ __forceinline__ void bean_argmin_combine(float &v1, int &i1, float v2, int i2) {",
+            "  if (i2 < 0) return;",
+            "  if (i1 < 0 || v2 < v1 || (v2 == v1 && i2 < i1)) { v1 = v2; i1 = i2; }",
+            "}",
+            "__device__ __forceinline__ void bean_argmax_combine(float &v1, int &i1, float v2, int i2) {",
+            "  if (i2 < 0) return;",
+            "  if (i1 < 0 || v2 > v1 || (v2 == v1 && i2 < i1)) { v1 = v2; i1 = i2; }",
+            "}",
+            "__device__ __forceinline__ void bean_entropy_combine(float &m1, float &l1, float &s1, float m2, float l2, float s2) {",
+            "  if (l2 == 0.0f) return;",
+            "  if (l1 == 0.0f) { m1 = m2; l1 = l2; s1 = s2; return; }",
+            "  float mn = fmaxf(m1, m2);",
+            "  float a1 = expf(m1 - mn), a2 = expf(m2 - mn);",
+            "  l1 = l1 * a1 + l2 * a2; s1 = s1 * a1 + s2 * a2; m1 = mn;",
+            "}",
+            "__device__ __forceinline__ int bean_floordiv(int a, int b, bool &fault) {",
+            "  if (b == 0) { fault = true; return 0; }",
             "  int q = a / b, r = a % b;",
             "  if (r != 0 && ((r < 0) != (b < 0))) --q;",
             "  return q;",
             "}",
-            "__device__ __forceinline__ int bean_mod(int a, int b) {",
-            "  if (b == 0) return 0;",
+            "__device__ __forceinline__ int bean_mod(int a, int b, bool &fault) {",
+            "  if (b == 0) { fault = true; return 0; }",
             "  int r = a % b;",
             "  if (r != 0 && ((r < 0) != (b < 0))) r += b;",
             "  return r;",
@@ -797,6 +1085,9 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
     lines.append(f"{kernel_name}(")
     lines.append("    " + ",\n    ".join(sig_args) + ")")
     lines.append("{")
+    uses_checked_idiv = _kstmts_uses_checked_idiv(km.body)
+    if uses_checked_idiv:
+        lines.append("  bool __bean_fault = false;")
 
     # Pre-scan SMEM declarations to compute dynamic offsets
     smem_offsets: Dict[str, Tuple[int, int]] = {}
@@ -885,6 +1176,8 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
             elif isinstance(st, KStoreGmem):
                 off = _emit_kexpr_u64(st.offset_u64, smem_offsets, True)
                 val = _emit_kexpr(st.val, smem_offsets, True)
+                if uses_checked_idiv and st.dtype in ("f32", "f16", "bf16"):
+                    val = f"bean_fault_or(({val}), __bean_fault)"
                 if st.is_atomic:
                     lines.append(f"{pad}atomicAdd(&{st.tensor}[{off}], {val});")
                 elif st.dtype == "bf16":
@@ -974,6 +1267,11 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                         shfl = f"__shfl_xor({v}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {v}, __off)"
                         lines.append(f"{pad}  {v} = fmaxf({v}, {shfl});")
                         pos += 1
+                    elif comp == "Min":
+                        v = _emit_kexpr(st.state_vars[pos], smem_offsets, True)
+                        shfl = f"__shfl_xor({v}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {v}, __off)"
+                        lines.append(f"{pad}  {v} = fminf({v}, {shfl});")
+                        pos += 1
                     elif comp == "OnlineLSE":
                         vm = _emit_kexpr(st.state_vars[pos], smem_offsets, True)
                         vl = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, True)
@@ -984,6 +1282,35 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                         lines.append(f"{pad}  float __ol = {sl_shfl};")
                         lines.append(f"{pad}  {fn}({vm}, {vl}, __om, __ol);")
                         pos += 2
+                    elif comp == "Welford":
+                        vc = _emit_kexpr(st.state_vars[pos], smem_offsets, True)
+                        vm = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, True)
+                        vq = _emit_kexpr(st.state_vars[pos + 2], smem_offsets, True)
+                        sc_s = f"__shfl_xor({vc}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {vc}, __off)"
+                        sm_s = f"__shfl_xor({vm}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {vm}, __off)"
+                        sq_s = f"__shfl_xor({vq}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {vq}, __off)"
+                        lines.append(f"{pad}  float __oc = {sc_s}; float __om = {sm_s}; float __oq = {sq_s};")
+                        lines.append(f"{pad}  bean_welford_combine({vc}, {vm}, {vq}, __oc, __om, __oq);")
+                        pos += 3
+                    elif comp in ("ArgMin", "ArgMax"):
+                        vv = _emit_kexpr(st.state_vars[pos], smem_offsets, True)
+                        vi = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, True)
+                        sv_s = f"__shfl_xor({vv}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {vv}, __off)"
+                        si_s = f"__shfl_xor({vi}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {vi}, __off)"
+                        fn = "bean_argmin_combine" if comp == "ArgMin" else "bean_argmax_combine"
+                        lines.append(f"{pad}  float __ov = {sv_s}; int __oi = {si_s};")
+                        lines.append(f"{pad}  {fn}({vv}, {vi}, __ov, __oi);")
+                        pos += 2
+                    elif comp == "Entropy":
+                        vm = _emit_kexpr(st.state_vars[pos], smem_offsets, True)
+                        vl = _emit_kexpr(st.state_vars[pos + 1], smem_offsets, True)
+                        vs = _emit_kexpr(st.state_vars[pos + 2], smem_offsets, True)
+                        sm_s = f"__shfl_xor({vm}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {vm}, __off)"
+                        sl_s = f"__shfl_xor({vl}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {vl}, __off)"
+                        ss_s = f"__shfl_xor({vs}, __off)" if is_rocm else f"__shfl_xor_sync({hex(st.active_mask)}u, {vs}, __off)"
+                        lines.append(f"{pad}  float __om = {sm_s}; float __ol = {sl_s}; float __os = {ss_s};")
+                        lines.append(f"{pad}  bean_entropy_combine({vm}, {vl}, {vs}, __om, __ol, __os);")
+                        pos += 3
                 lines.append(f"{pad}}}")
             elif isinstance(st, KBlockReduce):
                 blk = st.blk_size
@@ -998,7 +1325,10 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                     # Step 2: warp/wavefront leaders write to SMEM/LDS
                     lines.append(f"{pad}if ((tid & {ws - 1}) == 0) {{")
                     for s_i, sv in enumerate(st.state_vars):
-                        lines.append(f"{pad}  {sm}[{s_i * blk} + (tid >> {log2_ws})] = {_emit_kexpr(sv, smem_offsets, True)};")
+                        sv_c = _emit_kexpr(sv, smem_offsets, True)
+                        is_i32_st = (s_i < len(st.monoid.state_types) and st.monoid.state_types[s_i] == "i32")
+                        val_c = f"__int_as_float({sv_c})" if is_i32_st else sv_c
+                        lines.append(f"{pad}  {sm}[{s_i * blk} + (tid >> {log2_ws})] = {val_c};")
                     lines.append(f"{pad}}}")
                     lines.append(f"{pad}__syncthreads();")
                     # Step 3: thread 0 reduces across warps/wavefronts
@@ -1015,21 +1345,49 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                             lines.append(f"{pad}  for (int __w = 0; __w < {warps}; ++__w) __t{pos} = fmaxf(__t{pos}, {sm}[{pos * blk} + __w]);")
                             lines.append(f"{pad}  {sm}[{pos * blk}] = __t{pos};")
                             pos += 1
+                        elif comp == "Min":
+                            lines.append(f"{pad}  float __t{pos} = 1e30f;")
+                            lines.append(f"{pad}  for (int __w = 0; __w < {warps}; ++__w) __t{pos} = fminf(__t{pos}, {sm}[{pos * blk} + __w]);")
+                            lines.append(f"{pad}  {sm}[{pos * blk}] = __t{pos};")
+                            pos += 1
                         elif comp == "OnlineLSE":
                             fn = "bean_lse_combine_fast" if st.fast_math else "bean_lse_combine"
                             lines.append(f"{pad}  float __tm{pos} = -1e30f, __tl{pos} = 0.0f;")
                             lines.append(f"{pad}  for (int __w = 0; __w < {warps}; ++__w) {fn}(__tm{pos}, __tl{pos}, {sm}[{pos * blk} + __w], {sm}[{(pos + 1) * blk} + __w]);")
                             lines.append(f"{pad}  {sm}[{pos * blk}] = __tm{pos}; {sm}[{(pos + 1) * blk}] = __tl{pos};")
                             pos += 2
+                        elif comp == "Welford":
+                            lines.append(f"{pad}  float __tc{pos} = 0.0f, __tm{pos} = 0.0f, __tq{pos} = 0.0f;")
+                            lines.append(f"{pad}  for (int __w = 0; __w < {warps}; ++__w) bean_welford_combine(__tc{pos}, __tm{pos}, __tq{pos}, {sm}[{pos * blk} + __w], {sm}[{(pos + 1) * blk} + __w], {sm}[{(pos + 2) * blk} + __w]);")
+                            lines.append(f"{pad}  {sm}[{pos * blk}] = __tc{pos}; {sm}[{(pos + 1) * blk}] = __tm{pos}; {sm}[{(pos + 2) * blk}] = __tq{pos};")
+                            pos += 3
+                        elif comp in ("ArgMin", "ArgMax"):
+                            init_v = "1e30f" if comp == "ArgMin" else "-1e30f"
+                            fn = "bean_argmin_combine" if comp == "ArgMin" else "bean_argmax_combine"
+                            lines.append(f"{pad}  float __tv{pos} = {init_v}; int __ti{pos} = -1;")
+                            lines.append(f"{pad}  for (int __w = 0; __w < {warps}; ++__w) {fn}(__tv{pos}, __ti{pos}, {sm}[{pos * blk} + __w], __float_as_int({sm}[{(pos + 1) * blk} + __w]));")
+                            lines.append(f"{pad}  if (__ti{pos} < 0) __ti{pos} = 0;")
+                            lines.append(f"{pad}  {sm}[{pos * blk}] = __tv{pos}; {sm}[{(pos + 1) * blk}] = __int_as_float(__ti{pos});")
+                            pos += 2
+                        elif comp == "Entropy":
+                            lines.append(f"{pad}  float __tm{pos} = -1e30f, __tl{pos} = 0.0f, __ts{pos} = 0.0f;")
+                            lines.append(f"{pad}  for (int __w = 0; __w < {warps}; ++__w) bean_entropy_combine(__tm{pos}, __tl{pos}, __ts{pos}, {sm}[{pos * blk} + __w], {sm}[{(pos + 1) * blk} + __w], {sm}[{(pos + 2) * blk} + __w]);")
+                            lines.append(f"{pad}  {sm}[{pos * blk}] = __tm{pos}; {sm}[{(pos + 1) * blk}] = __tl{pos}; {sm}[{(pos + 2) * blk}] = __ts{pos};")
+                            pos += 3
                     lines.append(f"{pad}}}")
                     lines.append(f"{pad}__syncthreads();")
                     # Step 4: broadcast to all threads
                     for s_i, sv in enumerate(st.state_vars):
-                        lines.append(f"{pad}{_emit_kexpr(sv, smem_offsets, True)} = {sm}[{s_i * blk}];")
+                        is_i32_st = (s_i < len(st.monoid.state_types) and st.monoid.state_types[s_i] == "i32")
+                        rd_c = f"__float_as_int({sm}[{s_i * blk}])" if is_i32_st else f"{sm}[{s_i * blk}]"
+                        lines.append(f"{pad}{_emit_kexpr(sv, smem_offsets, True)} = {rd_c};")
                 else:
                     # SMEM binary tree reduction
                     for s_i, sv in enumerate(st.state_vars):
-                        lines.append(f"{pad}{sm}[{s_i * blk} + tid] = {_emit_kexpr(sv, smem_offsets, True)};")
+                        sv_c = _emit_kexpr(sv, smem_offsets, True)
+                        is_i32_st = (s_i < len(st.monoid.state_types) and st.monoid.state_types[s_i] == "i32")
+                        val_c = f"__int_as_float({sv_c})" if is_i32_st else sv_c
+                        lines.append(f"{pad}{sm}[{s_i * blk} + tid] = {val_c};")
                     lines.append(f"{pad}__syncthreads();")
                     lines.append(f"{pad}for (int __s = {blk >> 1}; __s > 0; __s >>= 1) {{")
                     lines.append(f"{pad}  if (tid < __s) {{")
@@ -1041,15 +1399,32 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                         elif comp == "Max":
                             lines.append(f"{pad}    {sm}[{pos * blk} + tid] = fmaxf({sm}[{pos * blk} + tid], {sm}[{pos * blk} + tid + __s]);")
                             pos += 1
+                        elif comp == "Min":
+                            lines.append(f"{pad}    {sm}[{pos * blk} + tid] = fminf({sm}[{pos * blk} + tid], {sm}[{pos * blk} + tid + __s]);")
+                            pos += 1
                         elif comp == "OnlineLSE":
                             fn = "bean_lse_combine_fast" if st.fast_math else "bean_lse_combine"
                             lines.append(f"{pad}    {fn}({sm}[{pos * blk} + tid], {sm}[{(pos + 1) * blk} + tid], {sm}[{pos * blk} + tid + __s], {sm}[{(pos + 1) * blk} + tid + __s]);")
                             pos += 2
+                        elif comp == "Welford":
+                            lines.append(f"{pad}    bean_welford_combine({sm}[{pos * blk} + tid], {sm}[{(pos + 1) * blk} + tid], {sm}[{(pos + 2) * blk} + tid], {sm}[{pos * blk} + tid + __s], {sm}[{(pos + 1) * blk} + tid + __s], {sm}[{(pos + 2) * blk} + tid + __s]);")
+                            pos += 3
+                        elif comp in ("ArgMin", "ArgMax"):
+                            fn = "bean_argmin_combine" if comp == "ArgMin" else "bean_argmax_combine"
+                            lines.append(f"{pad}    float __av = {sm}[{pos * blk} + tid]; int __ai = __float_as_int({sm}[{(pos + 1) * blk} + tid]);")
+                            lines.append(f"{pad}    {fn}(__av, __ai, {sm}[{pos * blk} + tid + __s], __float_as_int({sm}[{(pos + 1) * blk} + tid + __s]));")
+                            lines.append(f"{pad}    {sm}[{pos * blk} + tid] = __av; {sm}[{(pos + 1) * blk} + tid] = __int_as_float(__ai);")
+                            pos += 2
+                        elif comp == "Entropy":
+                            lines.append(f"{pad}    bean_entropy_combine({sm}[{pos * blk} + tid], {sm}[{(pos + 1) * blk} + tid], {sm}[{(pos + 2) * blk} + tid], {sm}[{pos * blk} + tid + __s], {sm}[{(pos + 1) * blk} + tid + __s], {sm}[{(pos + 2) * blk} + tid + __s]);")
+                            pos += 3
                     lines.append(f"{pad}  }}")
                     lines.append(f"{pad}  __syncthreads();")
                     lines.append(f"{pad}}}")
                     for s_i, sv in enumerate(st.state_vars):
-                        lines.append(f"{pad}{_emit_kexpr(sv, smem_offsets, True)} = {sm}[{s_i * blk}];")
+                        is_i32_st = (s_i < len(st.monoid.state_types) and st.monoid.state_types[s_i] == "i32")
+                        rd_c = f"__float_as_int({sm}[{s_i * blk}])" if is_i32_st else f"{sm}[{s_i * blk}]"
+                        lines.append(f"{pad}{_emit_kexpr(sv, smem_offsets, True)} = {rd_c};")
             else:
                 raise TypeError(f"Unsupported CUDA KStmt {type(st)}")
 
@@ -1142,14 +1517,58 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
         "  int r = i % bound;",
         "  return (r < 0) ? (r + bound) : r;",
         "}",
-        "static inline int bean_floordiv(int a, int b) {",
-        "  if (b == 0) return 0;",
+        "static inline float bean_qnan_f32() {",
+        "  uint32_t u = 0x7FC00000u; float f; std::memcpy(&f, &u, 4); return f;",
+        "}",
+        "static inline float bean_fault_or(float val, const bool &fault) {",
+        "  return fault ? bean_qnan_f32() : val;",
+        "}",
+        "static inline float bean_sigmoid(float x) {",
+        "  if (x >= 0.0f) return 1.0f / (1.0f + std::exp(-x));",
+        "  float e = std::exp(x); return e / (1.0f + e);",
+        "}",
+        "static inline float bean_softplus(float x) {",
+        "  return (x >= 0.0f) ? (x + std::log1p(std::exp(-x))) : std::log1p(std::exp(x));",
+        "}",
+        "static inline float bean_logsigmoid(float x) {",
+        "  return (x >= 0.0f) ? (-std::log1p(std::exp(-x))) : (x - std::log1p(std::exp(x)));",
+        "}",
+        "static inline float bean_quant_i8(float x, float s) {",
+        "  float q = std::round(x / s);",
+        "  q = (q < -127.0f) ? -127.0f : ((q > 127.0f) ? 127.0f : q);",
+        "  return q * s;",
+        "}",
+        "static inline void bean_welford_combine(float &c1, float &m1, float &q1, float c2, float m2, float q2) {",
+        "  if (c2 == 0.0f) return;",
+        "  if (c1 == 0.0f) { c1 = c2; m1 = m2; q1 = q2; return; }",
+        "  float c = c1 + c2; float d = m2 - m1;",
+        "  m1 = m1 + d * (c2 / c);",
+        "  q1 = q1 + q2 + d * d * (c1 * c2 / c);",
+        "  c1 = c;",
+        "}",
+        "static inline void bean_argmin_combine(float &v1, int &i1, float v2, int i2) {",
+        "  if (i2 < 0) return;",
+        "  if (i1 < 0 || v2 < v1 || (v2 == v1 && i2 < i1)) { v1 = v2; i1 = i2; }",
+        "}",
+        "static inline void bean_argmax_combine(float &v1, int &i1, float v2, int i2) {",
+        "  if (i2 < 0) return;",
+        "  if (i1 < 0 || v2 > v1 || (v2 == v1 && i2 < i1)) { v1 = v2; i1 = i2; }",
+        "}",
+        "static inline void bean_entropy_combine(float &m1, float &l1, float &s1, float m2, float l2, float s2) {",
+        "  if (l2 == 0.0f) return;",
+        "  if (l1 == 0.0f) { m1 = m2; l1 = l2; s1 = s2; return; }",
+        "  float mn = (m1 > m2) ? m1 : m2;",
+        "  float a1 = std::exp(m1 - mn), a2 = std::exp(m2 - mn);",
+        "  l1 = l1 * a1 + l2 * a2; s1 = s1 * a1 + s2 * a2; m1 = mn;",
+        "}",
+        "static inline int bean_floordiv(int a, int b, bool &fault) {",
+        "  if (b == 0) { fault = true; return 0; }",
         "  int q = a / b, r = a % b;",
         "  if (r != 0 && ((r < 0) != (b < 0))) --q;",
         "  return q;",
         "}",
-        "static inline int bean_mod(int a, int b) {",
-        "  if (b == 0) return 0;",
+        "static inline int bean_mod(int a, int b, bool &fault) {",
+        "  if (b == 0) { fault = true; return 0; }",
         "  int r = a % b;",
         "  if (r != 0 && ((r < 0) != (b < 0))) r += b;",
         "  return r;",
@@ -1306,6 +1725,9 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
     lines.append(f'extern "C" void {fn_name}(')
     lines.append("    " + ",\n    ".join(sig_args) + ")")
     lines.append("{")
+    uses_checked_idiv = _kstmts_uses_checked_idiv(km.body)
+    if uses_checked_idiv:
+        lines.append("  bool __bean_fault = false;")
     if is_alg:
         lines.append("  if (__budget->start_ns == 0) __budget->start_ns = bean_now_ns();")
 
@@ -1360,6 +1782,8 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                 e_e = _emit_kexpr(st.end, smem_offsets, False)
                 step_e = _emit_kexpr(st.step, smem_offsets, False)
                 lines.append(f"{pad}for (int {st.var} = {s_e}; {st.var} < {e_e}; {st.var} += {step_e}) {{")
+                if st.is_omp and not is_alg and uses_checked_idiv:
+                    lines.append(f"{pad}  bool __bean_fault = false;")
                 if is_alg:
                     lines.append(f"{pad}  if (!bean_tick_step(__budget)) return;")
                 emit_stmts(st.body, ind + 2)
@@ -1369,23 +1793,32 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                 val = _emit_kexpr(st.val, smem_offsets, False)
                 if is_alg and st.dtype == "f32":
                     lines.append(f"{pad}if (!bean_tick_step(__budget)) return;")
-                    lines.append(f"{pad}{{ float __sv = ({val}); if (!std::isfinite(__sv)) {{ __budget->fault_code = 3; return; }}")
+                    if uses_checked_idiv:
+                        lines.append(f"{pad}{{ float __sv = ({val}); if (__bean_fault || !std::isfinite(__sv)) {{ __budget->fault_code = 3; return; }}")
+                    else:
+                        lines.append(f"{pad}{{ float __sv = ({val}); if (!std::isfinite(__sv)) {{ __budget->fault_code = 3; return; }}")
                     if st.is_atomic:
                         lines.append(f"{pad}  {st.tensor}[{off}] += __sv; }}")
                     else:
                         lines.append(f"{pad}  {st.tensor}[{off}] = __sv; }}")
                 elif is_alg:
                     lines.append(f"{pad}if (!bean_tick_step(__budget)) return;")
-                    lines.append(f"{pad}{st.tensor}[{off}] = {val};")
-                elif st.is_atomic:
-                    lines.append(f"{pad}#pragma omp atomic")
-                    lines.append(f"{pad}{st.tensor}[{off}] += {val};")
-                elif st.dtype == "bf16":
-                    lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_bf16({val});")
-                elif st.dtype == "f16":
-                    lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_f16({val});")
+                    if uses_checked_idiv:
+                        lines.append(f"{pad}{{ auto __sv = ({val}); if (__bean_fault) {{ __budget->fault_code = 3; return; }} {st.tensor}[{off}] = __sv; }}")
+                    else:
+                        lines.append(f"{pad}{st.tensor}[{off}] = {val};")
                 else:
-                    lines.append(f"{pad}{st.tensor}[{off}] = {val};")
+                    if uses_checked_idiv and st.dtype in ("f32", "f16", "bf16"):
+                        val = f"bean_fault_or(({val}), __bean_fault)"
+                    if st.is_atomic:
+                        lines.append(f"{pad}#pragma omp atomic")
+                        lines.append(f"{pad}{st.tensor}[{off}] += {val};")
+                    elif st.dtype == "bf16":
+                        lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_bf16({val});")
+                    elif st.dtype == "f16":
+                        lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_f16({val});")
+                    else:
+                        lines.append(f"{pad}{st.tensor}[{off}] = {val};")
             elif isinstance(st, KMonoidInit):
                 lines.extend(_emit_monoid_init_lines(st, pad, smem_offsets, False))
             elif isinstance(st, KMonoidCombine):

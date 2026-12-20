@@ -246,6 +246,8 @@ def kExprToTargetExpr (isGpu : Bool) (smemStrides : List (String × Nat)) : KExp
     let tr := kExprToTargetExpr isGpu smemStrides r
     if !isGpu && op == "max" then .select (.binop ">" tl tr) tl tr
     else if !isGpu && op == "min" then .select (.binop "<" tl tr) tl tr
+    else if op == "floordiv" || op == "mod" then
+      .binop op (.cast "i32" tl) (.cast "i32" tr)
     else .binop op tl tr
   | .fma a b c _ =>
     .fma (kExprToTargetExpr isGpu smemStrides a)
@@ -351,14 +353,64 @@ def expectedTargetBarriersKIR (kir : KProgram) : Nat :=
   let isGpu := match kir.launch.target with | .cpu => false | _ => true
   expectedTargetBarriersStmts isGpu kir.body
 
--- Collect every expected output store `(tensorName, isAtomic, offsetExpr, valExpr)` directly
--- from executable `kir.body` (including exact output dtype conversion `to_bf16`/`to_f16`!).
+-- Mirror `_kexpr_uses_checked_idiv` / `_kstmts_uses_checked_idiv` in `src/bean_emit.py`:
+-- any kernel using `floordiv` or `mod` MUST wrap float output stores with `bean_fault_or(val, __bean_fault)`!
 mutual
-def collectKIROutputStoresStmt (kir : KProgram) (isGpu : Bool) (ss : List (String × Nat)) :
-    KStmt → List TargetStoreFact
+def kExprUsesCheckedIdiv : KExpr → Bool
+  | .binop op l r _ =>
+    (op == "floordiv" || op == "mod") || kExprUsesCheckedIdiv l || kExprUsesCheckedIdiv r
+  | .unop _ a _ => kExprUsesCheckedIdiv a
+  | .fma a b c _ => kExprUsesCheckedIdiv a || kExprUsesCheckedIdiv b || kExprUsesCheckedIdiv c
+  | .select c t f => kExprUsesCheckedIdiv c || kExprUsesCheckedIdiv t || kExprUsesCheckedIdiv f
+  | .loadGmem _ off _ _ _ => kExprUsesCheckedIdiv off
+  | .loadSmem _ sl idx _ _ =>
+    (match sl with | some s => kExprUsesCheckedIdiv s | none => false) || kExprUsesCheckedIdiv idx
+  | .safeIdx _ e bd => kExprUsesCheckedIdiv e || kExprUsesCheckedIdiv bd
+  | .arrayRef _ idxs => kExprListUsesCheckedIdiv idxs
+  | _ => false
+
+def kExprListUsesCheckedIdiv : List KExpr → Bool
+  | [] => false
+  | e :: es => kExprUsesCheckedIdiv e || kExprListUsesCheckedIdiv es
+end
+
+mutual
+def kStmtUsesCheckedIdiv : KStmt → Bool
+  | .declScalar _ _ (some init) => kExprUsesCheckedIdiv init
+  | .assign l r => kExprUsesCheckedIdiv l || kExprUsesCheckedIdiv r
+  | .earlyReturn c _ => kExprUsesCheckedIdiv c
+  | .ifStmt c _ tb eb =>
+    kExprUsesCheckedIdiv c || kStmtsUsesCheckedIdiv tb || kStmtsUsesCheckedIdiv eb
+  | .loop _ s e st body _ _ _ _ _ =>
+    kExprUsesCheckedIdiv s || kExprUsesCheckedIdiv e || kExprUsesCheckedIdiv st ||
+    kStmtsUsesCheckedIdiv body
+  | .storeGmem _ off val _ _ _ _ => kExprUsesCheckedIdiv off || kExprUsesCheckedIdiv val
+  | .storeSmem _ sl idx val _ _ _ =>
+    (match sl with | some s => kExprUsesCheckedIdiv s | none => false) ||
+    kExprUsesCheckedIdiv idx || kExprUsesCheckedIdiv val
+  | .monoidCombine _ _ srcs _ => kExprListUsesCheckedIdiv srcs
+  | .vecStorePack _ _ _ _ vals _ => kExprListUsesCheckedIdiv vals
+  | .avx2DotAccum _ _ lo _ ro _ _ _ _ => kExprUsesCheckedIdiv lo || kExprUsesCheckedIdiv ro
+  | _ => false
+
+def kStmtsUsesCheckedIdiv : List KStmt → Bool
+  | [] => false
+  | s :: rest => kStmtUsesCheckedIdiv s || kStmtsUsesCheckedIdiv rest
+end
+
+-- Collect every expected output store `(tensorName, isAtomic, offsetExpr, valExpr)` directly
+-- from executable `kir.body` (including exact output dtype conversion `to_bf16`/`to_f16` AND
+-- checked integer-division fault guard `bean_fault_or(val, __bean_fault)`!).
+mutual
+def collectKIROutputStoresStmt (kir : KProgram) (isGpu : Bool) (ss : List (String × Nat))
+    (usesCheckedIdiv : Bool) : KStmt → List TargetStoreFact
   | .storeGmem tn off val dt isAt _ _ =>
     if kir.isOutput tn then
-      let vBase := kExprToTargetExpr isGpu ss val
+      let vRaw := kExprToTargetExpr isGpu ss val
+      let vBase :=
+        if usesCheckedIdiv && (dt == .f32 || dt == .f16 || dt == .bf16) then
+          .binop "fault_or" vRaw (.var "__bean_fault")
+        else vRaw
       let vEmit := match dt with
         | .bf16 => .cast "to_bf16" vBase
         | .f16  => .cast "to_f16" vBase
@@ -376,21 +428,25 @@ def collectKIROutputStoresStmt (kir : KProgram) (isGpu : Bool) (ss : List (Strin
           offsetExpr := offT,
           valExpr := kExprToTargetExpr isGpu ss v }
     else []
-  | .loop _ _ _ _ body _ _ _ _ _ => collectKIROutputStoresStmts kir isGpu ss body
+  | .loop _ _ _ _ body _ _ _ _ _ => collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv body
   | .ifStmt _ _ tb eb =>
-    collectKIROutputStoresStmts kir isGpu ss tb ++ collectKIROutputStoresStmts kir isGpu ss eb
+    collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv tb ++
+    collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv eb
   | _ => []
 
-def collectKIROutputStoresStmts (kir : KProgram) (isGpu : Bool) (ss : List (String × Nat)) :
-    List KStmt → List TargetStoreFact
+def collectKIROutputStoresStmts (kir : KProgram) (isGpu : Bool) (ss : List (String × Nat))
+    (usesCheckedIdiv : Bool) : List KStmt → List TargetStoreFact
   | [] => []
-  | s :: rest => collectKIROutputStoresStmt kir isGpu ss s ++ collectKIROutputStoresStmts kir isGpu ss rest
+  | s :: rest =>
+    collectKIROutputStoresStmt kir isGpu ss usesCheckedIdiv s ++
+    collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv rest
 end
 
 def collectKIROutputStores (kir : KProgram) : List TargetStoreFact :=
   let isGpu := match kir.launch.target with | .cpu => false | _ => true
   let ss := collectSmemStrides kir.body
-  collectKIROutputStoresStmts kir isGpu ss kir.body
+  let usesCheckedIdiv := kStmtsUsesCheckedIdiv kir.body
+  collectKIROutputStoresStmts kir isGpu ss usesCheckedIdiv kir.body
 
 def collectMonoidCombineAccums (isGpu : Bool) (ss : List (String × Nat)) (fm : Bool) :
     List MonoidKind → List KExpr → List KExpr → List TargetAccumFact

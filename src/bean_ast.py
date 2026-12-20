@@ -42,6 +42,12 @@ class NumLit(Expr):
 
 
 @dataclass(eq=True)
+class AbsentExpr(Expr):
+    """Explicit absent reduction contribution representing the exact monoid identity `M.empty`."""
+    pass
+
+
+@dataclass(eq=True)
 class VarRef(Expr):
     name: str
 
@@ -71,6 +77,42 @@ class MaskExpr(Expr):
     cond: Expr
     true_val: Expr
     false_val: Expr
+
+
+@dataclass(eq=True)
+class ClampExpr(Expr):
+    expr: Expr
+    lo: Expr
+    hi: Expr
+
+
+@dataclass(eq=True)
+class OuterExpr(Expr):
+    lhs: Expr
+    rhs: Expr
+
+
+@dataclass(eq=True)
+class PermuteExpr(Expr):
+    tensor: str
+    perm: List[int]
+
+
+@dataclass(eq=True)
+class ScanFoldExpr(Expr):
+    node_id: str
+    var: str
+    bound: str
+    monoid: str
+    body_stmts: List[Stmt]
+    result: Expr
+    reset_cond: Optional[Expr] = None
+
+
+@dataclass(eq=True)
+class SortExpr(Expr):
+    op: str                     # 'sort_asc' | 'sort_desc' | 'argsort_asc' | 'argsort_desc'
+    expr: Expr
 
 
 @dataclass(eq=True)
@@ -270,12 +312,12 @@ class BeanParser:
     def __init__(self, tokens: List[Token]):
         self.toks = tokens
         self.i = 0
-        self._counts = {"p": 0, "f": 0, "c": 0, "s": 0, "l": 0, "if": 0}
+        self._counts = {"p": 0, "f": 0, "sf": 0, "c": 0, "s": 0, "l": 0, "if": 0}
         self._oracle_names: set[str] = set()
 
     def _fresh(self, prefix: str) -> str:
-        idx = self._counts[prefix]
-        self._counts[prefix] += 1
+        idx = self._counts.get(prefix, 0)
+        self._counts[prefix] = idx + 1
         return f"{prefix}{idx}"
 
     def peek(self, offset: int = 0) -> Token:
@@ -438,6 +480,8 @@ class BeanParser:
     def parse_expr(self) -> Expr:
         if self.peek().text == "tile_fold":
             return self.parse_tile_fold()
+        if self.peek().text == "scan_fold":
+            return self.parse_scan_fold()
         return self.parse_or()
 
     def parse_or(self) -> Expr:
@@ -472,7 +516,32 @@ class BeanParser:
         self.eat("}")
         return TileFoldExpr(nid, var, bound, monoid, body_stmts, res)
 
+    def parse_scan_fold(self) -> ScanFoldExpr:
+        self.eat("scan_fold")
+        nid = self._fresh("sf")
+        var = self.eat("IDENT").text
+        self.eat("in")
+        self.eat("0")
+        self.eat("DOTDOT")
+        bound = self.eat("IDENT").text
+        reset_cond: Optional[Expr] = None
+        if self.peek().text == "reset":
+            self.eat("reset")
+            reset_cond = self.parse_or()
+        self.eat("using")
+        monoid = self.parse_monoid_name()
+        self.eat("{")
+        body_stmts: List[Stmt] = []
+        while self.peek().text == "let":
+            body_stmts.append(self.parse_stmt())
+        res = self.parse_expr()
+        self.eat("}")
+        return ScanFoldExpr(nid, var, bound, monoid, body_stmts, res, reset_cond=reset_cond)
+
     def parse_monoid_name(self) -> str:
+        t = self.peek()
+        if t.kind == "INT":
+            return self.eat("INT").text
         name = self.eat("IDENT").text
         if self.peek().text == "(":
             self.eat("(")
@@ -534,6 +603,11 @@ class BeanParser:
             return first
         if t.kind == "IDENT":
             name = self.eat("IDENT").text
+            if name == "absent":
+                if self.peek().text == "(" and not self.peek().newline_before:
+                    self.eat("(")
+                    self.eat(")")
+                return AbsentExpr()
             if self.peek().text == "(" and not self.peek().newline_before:
                 self.eat("(")
                 args: List[Expr] = []
@@ -550,7 +624,32 @@ class BeanParser:
                     if len(args) != 3:
                         raise BeanCompileError("mask() takes exactly 3 arguments")
                     return MaskExpr(args[0], args[1], args[2])
-                if name in ("max", "min", "floordiv", "idiv", "mod"):
+                if name == "clamp":
+                    if len(args) != 3:
+                        raise BeanCompileError("clamp(x, lo, hi) takes exactly 3 arguments")
+                    return ClampExpr(args[0], args[1], args[2])
+                if name == "outer":
+                    if len(args) != 2:
+                        raise BeanCompileError("outer(u, v) takes exactly 2 vector arguments")
+                    return OuterExpr(args[0], args[1])
+                if name == "permute":
+                    if len(args) < 2 or not isinstance(args[0], VarRef):
+                        raise BeanCompileError("permute(Tensor, a0, ...) requires a tensor and integer axes")
+                    perm_axes: List[int] = []
+                    for a in args[1:]:
+                        if not isinstance(a, NumLit) or a.value != int(a.value):
+                            raise BeanCompileError("permute() axis arguments must be integer literals")
+                        perm_axes.append(int(a.value))
+                    return PermuteExpr(args[0].name, perm_axes)
+                if name in ("sort_asc", "sort_desc", "argsort_asc", "argsort_desc"):
+                    if len(args) != 1:
+                        raise BeanCompileError(f"{name}(vec) takes exactly 1 vector argument")
+                    return SortExpr(name, args[0])
+                if name in (
+                    "max", "min", "floordiv", "idiv", "mod", "pow",
+                    "quant_i8", "straight_through",
+                    "bit_and", "bit_or", "bit_xor", "shl", "shr",
+                ):
                     if len(args) != 2:
                         raise BeanCompileError(f"{name}() takes exactly 2 arguments")
                     op_name = "floordiv" if name == "idiv" else name

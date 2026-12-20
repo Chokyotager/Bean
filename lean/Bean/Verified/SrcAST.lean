@@ -760,6 +760,8 @@ inductive SrcMLExpr where
   | cmp       (op : CmpOp) (lhs rhs : SrcMLExpr)
   | logic     (op : LogicOp) (lhs rhs : SrcMLExpr)
   | mask      (cond tVal fVal : SrcMLExpr)
+  | safeIdx   (op : SafeIdxOp) (arg : SrcMLExpr) (boundDim : String)
+  | absent
   | contract  (lhsTensor : String) (lhsIdx : List SrcMLExpr)
               (rhsTensor : String) (rhsIdx : List SrcMLExpr) (kDim : String)
   | tuple     (elems : List SrcMLExpr)
@@ -877,6 +879,15 @@ def evalMLExpr {V : Type} (M : ArithModel V) (st : MLExecState V) (e : SrcMLExpr
     | _, _, .fault k => .fault k
     | .ok (.boolVal b), .ok vt, .ok vf => .ok (if b then vt else vf)
     | _, _, _ => .fault .domainFault
+  | .safeIdx op arg bDim =>
+    let bound := st.dims.lookup bDim
+    match evalMLExpr M st arg with
+    | .fault k => .fault k
+    | .ok (.intVal i) =>
+      let idx := match op with | .clampIdx => clampIdx i bound | .wrapIdx => wrapIdx i bound
+      .ok (.intVal (Int.ofNat idx))
+    | _ => .fault .domainFault
+  | .absent => .fault .domainFault
   | .load tensor idxs =>
     match lookupAssoc st.locals tensor with
     | some (.vecVal vs) =>
@@ -1014,6 +1025,17 @@ def evalMLMonoidStep {V : Type} (M : ArithModel V) (mk : MonoidKind)
         | none   => .fault .domainFault
       | _ => .fault .domainFault
     | _ => .fault .domainFault
+  | .min =>
+    match item with
+    | .scalar v =>
+      match acc with
+      | none => .ok [.scalar v]
+      | some [.scalar a] =>
+        match M.binop .min a v with
+        | some m => .ok [.scalar m]
+        | none   => .fault .domainFault
+      | _ => .fault .domainFault
+    | _ => .fault .domainFault
   | .onlineLSE =>
     match item with
     | .scalar x =>
@@ -1097,6 +1119,7 @@ def evalMLMonoidStep {V : Type} (M : ArithModel V) (mk : MonoidKind)
 def evalMLMonoidEmpty {V : Type} (M : ArithModel V) (dims : DimEnv) : MonoidKind → List (MLVal V)
   | .sum             => [.scalar M.zero]
   | .max             => [.scalar M.zero]
+  | .min             => [.scalar M.zero]
   | .onlineLSE       => [.scalar M.zero, .scalar M.zero]
   | .productLSESum   => [.scalar M.zero, .scalar M.zero, .scalar M.zero]
   | .onlineSoftmax d => [.scalar M.zero, .scalar M.zero, .vecVal (Array.replicate (dims.lookup d) M.zero)]

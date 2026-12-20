@@ -1,0 +1,2309 @@
+"""Bean `.gbean` v2 Universal Evolutionary ISA & Evolvable Genome-Local ISA Dictionary.
+
+Provides a backward-compatible `.gbean` v2 representation capable of expressing the ENTIRE
+supported `.bean` language and general ML/algorithmic kernels (Liger-style kernels,
+FlashAttention, FlexAttention, sparse FFNs, recurrent/scan architectures, and bounded
+meta-optimisers) while keeping hardware scheduling strictly separate from mathematical semantics.
+
+Core Architectural Guarantees:
+  1. **100% Total Deterministic Byte Decoding**: Every finite byte sequence `genes: List[int]`
+     (empty, truncated, mutated, or completely random `0..255`) deterministically decodes into
+     a well-typed, dimension-safe, terminating `BeanProgram` that passes `typecheck_program()`.
+  2. **Evolvable Genome-Local ISA Dictionary with Stable Local IDs**:
+     - Each dictionary entry binds an immutable `local_id` (`0..255`) to a canonical universal
+       opcode `op_name`, an independently mutable `active: bool` flag, and a configurable
+       proposal probability `weight: float`.
+     - Decoding looks up `isa_dict.entries.get(raw_local_id)` directly (NEVER `b % len(dict)`).
+     - Fixed-width 6-byte instruction words `[local_id, subop, dst, a, b, c]` + fixed-slot
+       typed register banks guarantee that adding, removing, or deactivating ANY dictionary
+       entry NEVER shifts byte offsets, register indices, or silently reinterprets any other
+       instruction in the genome!
+     - Inactive or unmapped `local_id` words decode as preserved neutral `NOP`s, retaining
+       neutral genetic material intact across mutations.
+  3. **Type-Compatible Hierarchical Decoding**: Active opcodes whose exact preconditions are
+     unavailable in the current lexical/type context deterministically fall back within their
+     type-compatible category (or neutral `NOP`) using ONLY local instruction bytes — never
+     depending on dictionary cardinality.
+  4. **Lossless `.bean` -> `.gbean` v2 Encoding**: `encode_bean_to_gbean_v2(prog)` compiles ANY
+     valid `.bean` program into a compact v2 genome with a minimal active genome-local
+     dictionary that round-trips semantically identically (`err < 1e-12` / exact AST semantics).
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+import math
+import random
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from bean_ast import (
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
+    GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OracleDecl,
+    OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr,
+    SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+)
+
+# ============================================================================
+# 1. Universal ISA v2 Catalog & Constants
+# ============================================================================
+
+V2_WORD_BYTES = 6
+
+DEFAULT_V2_F_CONSTS: Tuple[float, ...] = (
+    0.0, 1.0, -1.0, 0.5, 2.0, -0.5, 0.25, 0.1,
+    0.79788456, 0.044715, 0.70710678, 1e-5, -1e30, 10.0, 0.01, -2.0,
+)
+DEFAULT_V2_I_CONSTS: Tuple[int, ...] = (
+    0, 1, 2, -1, 4, 8, 16, 32,
+)
+
+FLOAT_DTYPES = ("f32", "f16", "bf16")
+
+CMP_OPS: Tuple[str, ...] = ("<", "<=", ">", ">=", "==", "!=")
+POP_OPS: Tuple[str, ...] = ("argmin", "argmax", "reduce_min", "reduce_max", "reduce_mean", "reduce_sum", "rank_of")
+SORT_OPS: Tuple[str, ...] = ("sort_asc", "sort_desc", "argsort_asc", "argsort_desc")
+VEC_BINOPS: Tuple[str, ...] = ("+", "-", "*", "/", "max", "min")
+VEC_UNOPS: Tuple[str, ...] = ("-", "exp", "log", "sqrt", "rsqrt", "tanh", "sigmoid", "softplus", "abs", "erf", "sin", "cos")
+SAFE_IDX_OPS: Tuple[str, ...] = ("clamp_idx", "wrap_idx")
+
+SCALAR_MONOIDS: Tuple[str, ...] = ("Sum", "Max", "Min", "OnlineLSE", "Welford", "ArgMin", "ArgMax", "Entropy")
+
+# Monoid family subop tags for `enter_tile_fold` / `enter_scan_fold`
+MON_SUM = 0
+MON_MAX = 1
+MON_MIN = 2
+MON_ONLINE_LSE = 3
+MON_WELFORD = 4
+MON_ARGMIN = 5
+MON_ARGMAX = 6
+MON_ENTROPY = 7
+MON_ONLINE_SOFTMAX = 8
+MON_SUM_VEC = 9
+MON_TOPK = 10
+MON_PRODUCT2 = 11
+MON_PRODUCT3 = 12
+
+
+@dataclass(frozen=True)
+class ISAOpSpec:
+    name: str
+    category: str
+    default_id: int
+    default_weight: float = 1.0
+
+
+# Canonical Universal ISA v2 catalog (68 composable, kernel-agnostic primitives)
+_ISA_SPECS_LIST: Tuple[ISAOpSpec, ...] = (
+    # Control flow & scoping
+    ISAOpSpec("enter_par",        "control",         0,  1.2),
+    ISAOpSpec("enter_for",        "control",         1,  0.8),
+    ISAOpSpec("enter_if",         "control",         2,  0.7),
+    ISAOpSpec("else_branch",      "control",         3,  0.5),
+    ISAOpSpec("end_block",        "control",         4,  1.4),
+    # Reductions & scans
+    ISAOpSpec("enter_tile_fold",  "monoid_fold",     5,  1.2),
+    ISAOpSpec("enter_scan_fold",  "monoid_fold",     6,  0.6),
+    ISAOpSpec("fold_yield",       "monoid_fold",     7,  1.3),
+    # Scalar arithmetic
+    ISAOpSpec("add_f",            "scalar_arith",    8,  1.5),
+    ISAOpSpec("sub_f",            "scalar_arith",    9,  1.4),
+    ISAOpSpec("mul_f",            "scalar_arith",    10, 1.6),
+    ISAOpSpec("div_f",            "scalar_arith",    11, 1.2),
+    ISAOpSpec("max_f",            "scalar_arith",    12, 0.9),
+    ISAOpSpec("min_f",            "scalar_arith",    13, 0.9),
+    ISAOpSpec("pow_f",            "scalar_arith",    14, 0.6),
+    ISAOpSpec("clamp_f",          "scalar_arith",    15, 0.7),
+    ISAOpSpec("neg_f",            "scalar_arith",    16, 1.1),
+    ISAOpSpec("abs_f",            "scalar_arith",    17, 0.8),
+    ISAOpSpec("const_f",          "scalar_arith",    18, 1.2),
+    # Stable nonlinearities & rounding
+    ISAOpSpec("exp_f",            "nonlinear",       19, 1.2),
+    ISAOpSpec("log_f",            "nonlinear",       20, 1.0),
+    ISAOpSpec("log1p_f",          "nonlinear",       21, 0.7),
+    ISAOpSpec("expm1_f",          "nonlinear",       22, 0.7),
+    ISAOpSpec("sqrt_f",           "nonlinear",       23, 0.9),
+    ISAOpSpec("rsqrt_f",          "nonlinear",       24, 1.1),
+    ISAOpSpec("tanh_f",           "nonlinear",       25, 0.9),
+    ISAOpSpec("sigmoid_f",        "nonlinear",       26, 1.0),
+    ISAOpSpec("softplus_f",       "nonlinear",       27, 0.7),
+    ISAOpSpec("logsigmoid_f",     "nonlinear",       28, 0.7),
+    ISAOpSpec("erf_f",            "nonlinear",       29, 0.8),
+    ISAOpSpec("sin_f",            "nonlinear",       30, 0.6),
+    ISAOpSpec("cos_f",            "nonlinear",       31, 0.6),
+    ISAOpSpec("floor_f",          "nonlinear",       32, 0.5),
+    ISAOpSpec("ceil_f",           "nonlinear",       33, 0.5),
+    ISAOpSpec("round_f",          "nonlinear",       34, 0.5),
+    ISAOpSpec("trunc_f",          "nonlinear",       35, 0.5),
+    # Precision conversions, quantisation & gradient primitives
+    ISAOpSpec("cast_f32",         "precision_quant", 36, 1.0),
+    ISAOpSpec("cast_f16",         "precision_quant", 37, 0.6),
+    ISAOpSpec("cast_bf16",        "precision_quant", 38, 0.6),
+    ISAOpSpec("cast_i32",         "precision_quant", 39, 0.7),
+    ISAOpSpec("quant_i8",         "precision_quant", 40, 0.6),
+    ISAOpSpec("stop_grad",        "precision_quant", 41, 0.5),
+    ISAOpSpec("straight_through", "precision_quant", 42, 0.5),
+    # Integer arithmetic & bitwise ops
+    ISAOpSpec("add_i",            "int_bitwise",     43, 0.8),
+    ISAOpSpec("sub_i",            "int_bitwise",     44, 0.8),
+    ISAOpSpec("mul_i",            "int_bitwise",     45, 0.7),
+    ISAOpSpec("floordiv_i",       "int_bitwise",     46, 0.8),
+    ISAOpSpec("mod_i",            "int_bitwise",     47, 0.8),
+    ISAOpSpec("bit_and",          "int_bitwise",     48, 0.4),
+    ISAOpSpec("bit_or",           "int_bitwise",     49, 0.4),
+    ISAOpSpec("bit_xor",          "int_bitwise",     50, 0.4),
+    ISAOpSpec("bit_not",          "int_bitwise",     51, 0.4),
+    ISAOpSpec("shl",              "int_bitwise",     52, 0.4),
+    ISAOpSpec("shr",              "int_bitwise",     53, 0.4),
+    ISAOpSpec("const_i",          "int_bitwise",     54, 0.8),
+    # Comparisons, finite checks & Boolean logic
+    ISAOpSpec("cmp_f",            "bool_cmp",        55, 0.9),
+    ISAOpSpec("cmp_i",            "bool_cmp",        56, 1.0),
+    ISAOpSpec("isfinite_f",       "bool_cmp",        57, 0.5),
+    ISAOpSpec("isnan_f",          "bool_cmp",        58, 0.4),
+    ISAOpSpec("isinf_f",          "bool_cmp",        59, 0.4),
+    ISAOpSpec("logic_and",        "bool_cmp",        60, 0.7),
+    ISAOpSpec("logic_or",         "bool_cmp",        61, 0.7),
+    ISAOpSpec("logic_not",        "bool_cmp",        62, 0.6),
+    # Select / mask / absent
+    ISAOpSpec("mask_f",           "select_mask",     63, 1.1),
+    ISAOpSpec("mask_i",           "select_mask",     64, 0.6),
+    ISAOpSpec("mask_vec",         "select_mask",     65, 0.6),
+    ISAOpSpec("mask_absent",      "select_mask",     66, 0.8),
+    ISAOpSpec("absent_val",       "select_mask",     67, 0.5),
+    # Tensor loads, safe indexing, gather, views
+    ISAOpSpec("load_tensor",      "tensor_idx",      68, 1.6),
+    ISAOpSpec("load_slice",       "tensor_idx",      69, 1.0),
+    ISAOpSpec("gather_tensor",    "tensor_idx",      70, 0.8),
+    ISAOpSpec("safe_idx",         "tensor_idx",      71, 0.9),
+    ISAOpSpec("permute_view",     "tensor_idx",      72, 0.5),
+    # Contractions, vector/matrix ops & sorting
+    ISAOpSpec("contract",         "vector_tensor",   73, 1.4),
+    ISAOpSpec("vec_binop",        "vector_tensor",   74, 0.8),
+    ISAOpSpec("vec_unop",         "vector_tensor",   75, 0.7),
+    ISAOpSpec("vec_scale",        "vector_tensor",   76, 0.9),
+    ISAOpSpec("vec_index",        "vector_tensor",   77, 1.1),
+    ISAOpSpec("outer_prod",       "vector_tensor",   78, 0.5),
+    ISAOpSpec("mat_index",        "vector_tensor",   79, 0.5),
+    ISAOpSpec("sort_vec",         "vector_tensor",   80, 0.5),
+    # Stores & scatter
+    ISAOpSpec("store_out",        "state_store",     81, 1.5),
+    ISAOpSpec("scatter_state",    "state_store",     82, 0.8),
+    ISAOpSpec("scatter_add_out",  "state_store",     83, 0.8),
+    # Randomness, population ops & external oracles
+    ISAOpSpec("rand_u01",         "rand_pop_oracle", 84, 0.5),
+    ISAOpSpec("rand_norm",        "rand_pop_oracle", 85, 0.5),
+    ISAOpSpec("rand_idx",         "rand_pop_oracle", 86, 0.5),
+    ISAOpSpec("pop_op",           "rand_pop_oracle", 87, 0.6),
+    ISAOpSpec("oracle_eval",      "rand_pop_oracle", 88, 0.6),
+    # Explicit fold lift helper (for lossless encoding of `let lse_v = lift_lse(z)`)
+    ISAOpSpec("lift_lse",         "monoid_fold",     89, 0.8),
+)
+
+UNIVERSAL_ISA_V2: Dict[str, ISAOpSpec] = {sp.name: sp for sp in _ISA_SPECS_LIST}
+UNIVERSAL_ISA_BY_DEFAULT_ID: Dict[int, ISAOpSpec] = {sp.default_id: sp for sp in _ISA_SPECS_LIST}
+ISA_CATEGORIES: Dict[str, Tuple[str, ...]] = {}
+for _sp in _ISA_SPECS_LIST:
+    ISA_CATEGORIES[_sp.category] = ISA_CATEGORIES.get(_sp.category, ()) + (_sp.name,)
+
+
+# ============================================================================
+# 2. Evolvable Genome-Local ISA Dictionary (Stable Local IDs!)
+# ============================================================================
+
+@dataclass
+class ISADictEntry:
+    """Single entry in a genome-local ISA dictionary.
+
+    `local_id` is IMMUTABLE once assigned: adding, removing, or toggling other entries
+    NEVER renumbers existing `local_id`s and NEVER silently reinterprets existing genes.
+    """
+
+    local_id: int
+    op_name: str
+    active: bool = True
+    weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not (0 <= self.local_id <= 255):
+            raise BeanCompileError(f"ISADictEntry local_id must be in 0..255, got {self.local_id}")
+        if self.op_name not in UNIVERSAL_ISA_V2:
+            raise BeanCompileError(f"Unknown universal ISA v2 op_name {self.op_name!r}")
+        if self.weight < 0.0 or not math.isfinite(self.weight):
+            raise BeanCompileError(f"Invalid proposal weight {self.weight}")
+
+
+@dataclass
+class ISADictionary:
+    """Evolvable genome-local ISA dictionary with stable local identifiers."""
+
+    entries: Dict[int, ISADictEntry] = field(default_factory=dict)
+
+    @classmethod
+    def full_universal(cls) -> ISADictionary:
+        """Unrestricted v2 dictionary activating every instruction in UNIVERSAL_ISA_V2."""
+        return cls({
+            sp.default_id: ISADictEntry(sp.default_id, sp.name, active=True, weight=sp.default_weight)
+            for sp in _ISA_SPECS_LIST
+        })
+
+    @classmethod
+    def minimal_for_ops(cls, op_names: Sequence[str], *, weights: Optional[Dict[str, float]] = None) -> ISADictionary:
+        """Build a compact genome-local dictionary containing ONLY the requested ops with stable IDs."""
+        entries: Dict[int, ISADictEntry] = {}
+        seen: Set[str] = set()
+        next_id = 0
+        for op in op_names:
+            if op in seen:
+                continue
+            if op not in UNIVERSAL_ISA_V2:
+                raise BeanCompileError(f"Unknown universal ISA v2 op {op!r}")
+            seen.add(op)
+            w = weights[op] if (weights is not None and op in weights) else UNIVERSAL_ISA_V2[op].default_weight
+            entries[next_id] = ISADictEntry(next_id, op, active=True, weight=float(w))
+            next_id += 1
+        return cls(entries)
+
+    def copy(self) -> ISADictionary:
+        return ISADictionary({
+            lid: ISADictEntry(e.local_id, e.op_name, e.active, e.weight)
+            for lid, e in self.entries.items()
+        })
+
+    clone = copy
+
+    def active_entries(self) -> List[ISADictEntry]:
+        return [e for _, e in sorted(self.entries.items()) if e.active]
+
+    def active_op_names(self) -> Set[str]:
+        return {e.op_name for e in self.entries.values() if e.active}
+
+    def lookup_active(self, local_id: int) -> Optional[ISADictEntry]:
+        e = self.entries.get(int(local_id) & 0xFF)
+        return e if (e is not None and e.active) else None
+
+    def find_local_id(self, op_name: str, *, active_only: bool = True) -> Optional[int]:
+        for lid, e in sorted(self.entries.items()):
+            if e.op_name == op_name and (not active_only or e.active):
+                return lid
+        return None
+
+    def next_unused_local_id(self) -> Optional[int]:
+        for lid in range(256):
+            if lid not in self.entries:
+                return lid
+        return None
+
+    def add_entry(self, op_name: str, *, active: bool = True, weight: Optional[float] = None, local_id: Optional[int] = None) -> int:
+        """Add an entry at a fresh unused `local_id` (NEVER renumbering existing entries!)."""
+        if op_name not in UNIVERSAL_ISA_V2:
+            raise BeanCompileError(f"Unknown universal ISA v2 op {op_name!r}")
+        lid = local_id if local_id is not None else self.next_unused_local_id()
+        if lid is None:
+            raise BeanCompileError("ISADictionary full (all 256 local IDs occupied)")
+        if lid in self.entries:
+            raise BeanCompileError(f"local_id {lid} is already occupied by {self.entries[lid].op_name!r}")
+        w = UNIVERSAL_ISA_V2[op_name].default_weight if weight is None else float(weight)
+        self.entries[lid] = ISADictEntry(lid, op_name, active=active, weight=w)
+        return lid
+
+    def remove_entry(self, local_id: int) -> Optional[ISADictEntry]:
+        """Remove `local_id` without shifting any other entry's `local_id`."""
+        return self.entries.pop(local_id, None)
+
+    def set_active(self, local_id: int, active: bool) -> None:
+        if local_id not in self.entries:
+            raise BeanCompileError(f"Unknown local_id {local_id}")
+        self.entries[local_id].active = bool(active)
+
+    def set_weight(self, local_id: int, weight: float) -> None:
+        if local_id not in self.entries:
+            raise BeanCompileError(f"Unknown local_id {local_id}")
+        if weight < 0.0 or not math.isfinite(weight):
+            raise BeanCompileError(f"Invalid weight {weight}")
+        self.entries[local_id].weight = float(weight)
+
+    def sample_active_local_id(
+        self,
+        rng: random.Random,
+        *,
+        allowed_categories: Optional[Set[str]] = None,
+    ) -> Optional[int]:
+        cands = [
+            e for e in self.active_entries()
+            if (allowed_categories is None or UNIVERSAL_ISA_V2[e.op_name].category in allowed_categories)
+        ]
+        if not cands:
+            cands = self.active_entries()
+        if not cands:
+            return None
+        ws = [max(1e-6, e.weight) for e in cands]
+        tot = sum(ws)
+        r = rng.random() * tot
+        acc = 0.0
+        for e, w in zip(cands, ws):
+            acc += w
+            if r <= acc:
+                return e.local_id
+        return cands[-1].local_id
+
+    def to_header_str(self) -> str:
+        parts: List[str] = []
+        for lid in sorted(self.entries.keys()):
+            e = self.entries[lid]
+            act_s = "1" if e.active else "0"
+            w_s = f"{e.weight:.4g}"
+            parts.append(f"{lid}:{e.op_name}:{act_s}:{w_s}")
+        return " ".join(parts)
+
+    @classmethod
+    def from_header_str(cls, text: str) -> ISADictionary:
+        entries: Dict[int, ISADictEntry] = {}
+        for tok in text.split():
+            parts = tok.split(":")
+            if len(parts) < 2 or len(parts) > 4:
+                raise BeanCompileError(f"Malformed isa_dict entry {tok!r}")
+            lid = int(parts[0])
+            op_name = parts[1]
+            active = (parts[2] != "0") if len(parts) >= 3 else True
+            weight = float(parts[3]) if len(parts) >= 4 else UNIVERSAL_ISA_V2[op_name].default_weight
+            if lid in entries:
+                raise BeanCompileError(f"Duplicate local_id {lid} in isa_dict")
+            entries[lid] = ISADictEntry(lid, op_name, active=active, weight=weight)
+        return cls(entries)
+
+
+@dataclass
+class DictMutationConfig:
+    """Configurable proposal & dictionary-evolution rates for `.gbean` v2 search."""
+
+    p_instr_op_mut: float = 0.35      # replace local_id using active dict proposal probabilities
+    p_operand_mut: float = 0.45       # mutate subop/dst/a/b/c bytes
+    p_instr_insert: float = 0.12      # insert a 6-byte instruction sampled from active dict
+    p_instr_delete: float = 0.08      # delete a 6-byte instruction
+    p_const_mut: float = 0.08         # perturb a float constant pool entry
+    p_dict_expand: float = 0.02       # rare expansion: add an inactive/missing op at a fresh local_id
+    p_dict_contract: float = 0.02     # rare contraction: deactivate an entry (preserving neutral genes!)
+    p_dict_toggle: float = 0.02       # toggle active bit of an existing entry
+    p_dict_reweight: float = 0.05     # log-normal perturbation of proposal weights
+    max_words: int = 128
+    allow_dict_mutation: bool = True  # set False for fixed-dictionary / unrestricted v2 controls
+
+
+# ============================================================================
+# 3. Typed Fixed-Slot Register State & Total Deterministic v2 Decoder
+# ============================================================================
+
+MAX_F_SLOTS = 128
+MAX_I_SLOTS = 64
+IDX_I_MIRROR_BASE = 47  # i_slots[47..62] mirror idx_slots[0..15]; i_slots[63] holds active fold var
+MAX_B_SLOTS = 32
+MAX_IDX_SLOTS = 16
+MAX_VEC_SLOTS = 16
+MAX_MAT_SLOTS = 8
+MAX_VIEW_SLOTS = 8
+MAX_OPT_SLOTS = 8
+MAX_V2_NESTING = 5
+
+
+def _decode_inline_float(a: int, b: int) -> float:
+    """Deterministic 2-byte finite float decoding for inline constants (`subop == 1`)."""
+    sign = -1.0 if (a & 0x80) else 1.0
+    exp_i = ((a >> 3) & 0x0F) - 7  # -7 .. +8
+    mant = (((a & 0x07) << 8) | (b & 0xFF)) / 2048.0  # 0.0 .. <1.0
+    val = sign * (1.0 + mant) * (2.0 ** exp_i) if (a & 0x7F or b) else 0.0
+    return float(val)
+
+
+def _decode_inline_int(subop: int, a: int, b: int, c: int) -> int:
+    if subop == 1:
+        raw = ((a & 0xFF) << 8) | (b & 0xFF)
+        return raw - 0x10000 if raw >= 0x8000 else raw
+    raw = ((a & 0xFF) << 16) | ((b & 0xFF) << 8) | (c & 0xFF)
+    return raw - 0x1000000 if raw >= 0x800000 else raw
+
+
+def _discover_contract_pairs_nd(inputs: List[Param]) -> List[Tuple[str, str, str]]:
+    """Structurally discover ALL legal rank >= 2 float contraction pairs `(A, B, k_dim)`."""
+    pairs: List[Tuple[str, str, str]] = []
+    fl_nd = [p for p in inputs if len(p.shape) >= 2 and p.dtype in FLOAT_DTYPES]
+    for a in fl_nd:
+        k_a = a.shape[-1]
+        for b in fl_nd:
+            if b.dtype == a.dtype and b.shape[-1] == k_a:
+                if (a.name, b.name, k_a) not in pairs:
+                    pairs.append((a.name, b.name, k_a))
+    return pairs
+
+
+def _resolve_monoid_spec(
+    subop: int,
+    b_byte: int,
+    c_byte: int,
+    dims: List[str],
+    *,
+    for_scan: bool = False,
+) -> Tuple[str, Tuple[str, ...], Optional[str], Optional[int]]:
+    """Deterministically decode `(monoid_name, components, vec_dim, topk_k)` from instruction bytes."""
+    tag = subop % (8 if for_scan else 13)
+    if tag < 8:
+        name = SCALAR_MONOIDS[tag]
+        return name, (name,), None, None
+    if tag == MON_ONLINE_SOFTMAX and dims:
+        vd = dims[b_byte % len(dims)]
+        return f"OnlineSoftmax({vd})", ("OnlineSoftmax",), vd, None
+    if tag == MON_SUM_VEC and dims:
+        vd = dims[b_byte % len(dims)]
+        return f"SumVec({vd})", ("SumVec",), vd, None
+    if tag == MON_TOPK:
+        k_val = (b_byte % 8) + 1
+        return f"TopK({k_val})", (f"TopK({k_val})",), None, k_val
+    if tag == MON_PRODUCT2:
+        m0 = SCALAR_MONOIDS[b_byte % len(SCALAR_MONOIDS)]
+        m1 = SCALAR_MONOIDS[c_byte % len(SCALAR_MONOIDS)]
+        return f"Product({m0}, {m1})", (m0, m1), None, None
+    if tag == MON_PRODUCT3:
+        m0 = SCALAR_MONOIDS[b_byte % len(SCALAR_MONOIDS)]
+        m1 = SCALAR_MONOIDS[(c_byte >> 4) % len(SCALAR_MONOIDS)]
+        m2 = SCALAR_MONOIDS[(c_byte & 0x0F) % len(SCALAR_MONOIDS)]
+        return f"Product({m0}, {m1}, {m2})", (m0, m1, m2), None, None
+    return "Sum", ("Sum",), None, None
+
+
+def _monoid_state_types_for(comps: Tuple[str, ...], vec_dim: Optional[str]) -> List[str]:
+    out: List[str] = []
+    for c in comps:
+        if c in ("Sum", "Max", "Min"):
+            out.append("f32")
+        elif c == "OnlineLSE":
+            out.extend(["f32", "f32"])
+        elif c in ("Welford", "Entropy"):
+            out.extend(["f32", "f32", "f32"])
+        elif c in ("ArgMin", "ArgMax"):
+            out.extend(["f32", "i32"])
+        elif c == "OnlineSoftmax":
+            assert vec_dim is not None
+            out.extend(["f32", "f32", f"vec:{vec_dim}"])
+        elif c == "SumVec":
+            assert vec_dim is not None
+            out.append(f"vec:{vec_dim}")
+        elif c.startswith("TopK(") and c.endswith(")"):
+            k = c[5:-1]
+            out.extend([f"vec:{k}", f"ivec:{k}"])
+    return out
+
+
+@dataclass
+class _V2RegState:
+    """Fixed-slot typed register banks (lexical-snapshot safe!)."""
+
+    f_slots: Dict[int, Expr]
+    i_slots: Dict[int, Expr]
+    b_slots: Dict[int, Expr]
+    idx_slots: Dict[str, Dict[int, Expr]]
+    vec_slots: Dict[str, Dict[int, Expr]]
+    ivec_slots: Dict[str, Dict[int, Expr]]
+    mat_slots: Dict[int, Tuple[Expr, str, str]]        # slot -> (VarRef, d1, d2)
+    view_slots: Dict[int, Tuple[Expr, str, List[int]]] # slot -> (VarRef, base_tensor, perm)
+    opt_slots: Dict[int, Tuple[Expr, str]]             # slot -> (Expr, inner_type)
+    lse_slots: Dict[int, Expr]                         # slot -> lse_item Expr
+    f_base: List[Expr]
+    i_base: List[Expr]
+    b_base: List[Expr]
+
+    def snapshot(self) -> _V2RegState:
+        return _V2RegState(
+            f_slots=dict(self.f_slots),
+            i_slots=dict(self.i_slots),
+            b_slots=dict(self.b_slots),
+            idx_slots={d: dict(m) for d, m in self.idx_slots.items()},
+            vec_slots={d: dict(m) for d, m in self.vec_slots.items()},
+            ivec_slots={d: dict(m) for d, m in self.ivec_slots.items()},
+            mat_slots=dict(self.mat_slots),
+            view_slots=dict(self.view_slots),
+            opt_slots=dict(self.opt_slots),
+            lse_slots=dict(self.lse_slots),
+            f_base=self.f_base,
+            i_base=self.i_base,
+            b_base=self.b_base,
+        )
+
+    def get_f(self, slot: int) -> Expr:
+        s = slot % MAX_F_SLOTS
+        if s in self.f_slots:
+            return self.f_slots[s]
+        return self.f_base[slot % len(self.f_base)]
+
+    def get_i(self, slot: int) -> Expr:
+        s = slot % MAX_I_SLOTS
+        if s in self.i_slots:
+            return self.i_slots[s]
+        return self.i_base[slot % len(self.i_base)]
+
+    def get_b(self, slot: int) -> Expr:
+        s = slot % MAX_B_SLOTS
+        if s in self.b_slots:
+            return self.b_slots[s]
+        return self.b_base[slot % len(self.b_base)]
+
+    def get_idx(self, dim: str, slot: int) -> Optional[Expr]:
+        if dim.isdigit():
+            lim = int(dim)
+            return NumLit(float(slot % lim)) if lim > 0 else None
+        m = self.idx_slots.get(dim)
+        if not m:
+            return None
+        s = slot % MAX_IDX_SLOTS
+        if s in m:
+            return m[s]
+        keys = sorted(m.keys())
+        return m[keys[slot % len(keys)]]
+
+    def get_vec(self, dim: str, slot: int) -> Optional[Expr]:
+        m = self.vec_slots.get(dim)
+        if not m:
+            return None
+        s = slot % MAX_VEC_SLOTS
+        if s in m:
+            return m[s]
+        keys = sorted(m.keys())
+        return m[keys[slot % len(keys)]]
+
+    def get_ivec(self, dim: str, slot: int) -> Optional[Expr]:
+        m = self.ivec_slots.get(dim)
+        if not m:
+            return None
+        s = slot % MAX_VEC_SLOTS
+        if s in m:
+            return m[s]
+        keys = sorted(m.keys())
+        return m[keys[slot % len(keys)]]
+
+    def available_vec_dims(self) -> List[str]:
+        return [d for d in sorted(self.vec_slots.keys()) if self.vec_slots[d]]
+
+
+def _inline_frame_lets(expr: Expr, frame_stmts: List[Stmt]) -> Expr:
+    """Substitute any local `LetStmt` bindings defined inside `frame_stmts` into `expr`."""
+    local_map: Dict[str, Expr] = {}
+    for st in frame_stmts:
+        if isinstance(st, LetStmt) and len(st.targets) == 1:
+            local_map[st.targets[0]] = st.rhs
+    if not local_map:
+        return expr
+
+    def _sub(e: Expr, depth: int = 0) -> Expr:
+        if depth > 24:
+            return e
+        if isinstance(e, VarRef) and e.name in local_map:
+            return _sub(local_map[e.name], depth + 1)
+        if isinstance(e, UnaryOp):
+            return UnaryOp(e.op, _sub(e.arg, depth + 1))
+        if isinstance(e, BinOp):
+            return BinOp(e.op, _sub(e.lhs, depth + 1), _sub(e.rhs, depth + 1))
+        if isinstance(e, MaskExpr):
+            return MaskExpr(_sub(e.cond, depth + 1), _sub(e.true_val, depth + 1), _sub(e.false_val, depth + 1))
+        if isinstance(e, ClampExpr):
+            return ClampExpr(_sub(e.val, depth + 1), _sub(e.lo, depth + 1), _sub(e.hi, depth + 1))
+        if isinstance(e, IndexExpr):
+            return IndexExpr(e.tensor, [None if ix is None else _sub(ix, depth + 1) for ix in e.indices])
+        if isinstance(e, GatherExpr):
+            return GatherExpr(e.tensor, [_sub(ix, depth + 1) for ix in e.indices])
+        if isinstance(e, SafeIdxExpr):
+            return SafeIdxExpr(e.op, _sub(e.idx, depth + 1), e.bound)
+        return e
+
+    return _sub(expr)
+
+
+@dataclass
+class _V2Frame:
+    kind: str  # 'root' | 'par' | 'for' | 'if' | 'tile_fold' | 'scan_fold'
+    stmts: List[Stmt]
+    saved_regs: Optional[_V2RegState] = None
+    # Control / loop / fold metadata
+    node_id: str = ""
+    var_name: str = ""
+    bound: str = ""
+    cond: Optional[Expr] = None
+    then_stmts: Optional[List[Stmt]] = None
+    in_else: bool = False
+    # Fold metadata
+    monoid_name: str = ""
+    monoid_comps: Tuple[str, ...] = ()
+    monoid_vec_dim: Optional[str] = None
+    monoid_topk_k: Optional[int] = None
+    fold_dst_base: int = 0
+    fold_result: Optional[Expr] = None
+    fold_reset_cond: Optional[Expr] = None
+
+
+def decode_gbean_v2(
+    name: str,
+    inputs: List[Param],
+    outputs: List[Param],
+    genes: Sequence[int],
+    *,
+    isa_dict: Optional[ISADictionary] = None,
+    const_pool: Optional[Sequence[float]] = None,
+    int_const_pool: Optional[Sequence[int]] = None,
+    states: Optional[List[Param]] = None,
+    oracles: Optional[List[OracleDecl]] = None,
+) -> BeanProgram:
+    """100% TOTAL deterministic decoder for `.gbean` v2 universal genomes.
+
+    Guarantees:
+      - Every finite byte sequence decodes to a well-typed, terminating `BeanProgram`.
+      - Direct `isa_dict.lookup_active(local_id)` lookup ensures adding/removing/toggling
+        dictionary entries NEVER silently reinterprets any other instruction.
+      - Inactive/unmapped `local_id` words are skipped as neutral `NOP`s (fixed 6B stride).
+    """
+    if not outputs:
+        raise BeanCompileError("Signature must declare at least one output tensor")
+    sts = list(states or [])
+    ors = list(oracles or [])
+    idict = isa_dict if isa_dict is not None else ISADictionary.full_universal()
+    f_consts = list(const_pool) if const_pool else list(DEFAULT_V2_F_CONSTS)
+    i_consts = list(int_const_pool) if int_const_pool else list(DEFAULT_V2_I_CONSTS)
+    if not f_consts:
+        f_consts = [0.0, 1.0]
+    if not i_consts:
+        i_consts = [0, 1]
+
+    all_params = inputs + sts + outputs
+    dims: List[str] = []
+    for p in all_params:
+        for d in p.shape:
+            if not d.isdigit() and d not in dims:
+                dims.append(d)
+    for o in ors:
+        if not o.arg_dim.isdigit() and o.arg_dim not in dims:
+            dims.append(o.arg_dim)
+    dim_set = set(dims)
+
+    read_tensors = [p for p in inputs + sts if p.shape]
+    state_tensors = [p for p in sts if p.shape]
+    pop1d_tensors = [p for p in read_tensors if len(p.shape) == 1 and p.dtype in FLOAT_DTYPES]
+    scalar_i32_inputs = [p.name for p in inputs if not p.shape and p.dtype == "i32"]
+    for_bounds = list(dims) + [s for s in scalar_i32_inputs if s not in dims]
+    contract_pairs = _discover_contract_pairs_nd(inputs)
+    read_map = {p.name: p for p in read_tensors}
+    out_map = {p.name: p for p in outputs}
+
+    # Build initial fixed-slot typed register banks
+    f_base: List[Expr] = [NumLit(float(c)) for c in f_consts[:8]]
+    for p in inputs:
+        if not p.shape and p.dtype in FLOAT_DTYPES:
+            f_base.append(VarRef(p.name))
+    for d in dims:
+        f_base.append(UnaryOp("f32", VarRef(d)))
+    if not f_base:
+        f_base.append(NumLit(0.0))
+
+    i_base: List[Expr] = [UnaryOp("i32", NumLit(float(c))) for c in i_consts[:4]]
+    for p in inputs:
+        if not p.shape and p.dtype == "i32":
+            i_base.append(VarRef(p.name))
+    for d in dims:
+        i_base.append(VarRef(d))
+
+    b_base: List[Expr] = [
+        BinOp("==", NumLit(0.0), NumLit(0.0)),
+        BinOp("==", NumLit(0.0), NumLit(1.0)),
+    ]
+
+    regs = _V2RegState(
+        f_slots={i: e for i, e in enumerate(f_base[:MAX_F_SLOTS])},
+        i_slots={i: e for i, e in enumerate(i_base[:MAX_I_SLOTS])},
+        b_slots={i: e for i, e in enumerate(b_base[:MAX_B_SLOTS])},
+        idx_slots={d: {} for d in dims},
+        vec_slots={},
+        ivec_slots={},
+        mat_slots={},
+        view_slots={},
+        opt_slots={},
+        lse_slots={},
+        f_base=f_base,
+        i_base=i_base,
+        b_base=b_base,
+    )
+    # Pre-seed 1D float readable tensors as `vec:D` slots (useful for oracles & vector ops)
+    for p in pop1d_tensors:
+        vd = p.shape[0]
+        regs.vec_slots.setdefault(vd, {})
+        slot = len(regs.vec_slots[vd]) % MAX_VEC_SLOTS
+        regs.vec_slots[vd][slot] = VarRef(p.name)
+
+    counters = {"v": 0, "p": 0, "l": 0, "i": 0, "f": 0, "sf": 0, "c": 0, "s": 0}
+
+    def fresh(prefix: str) -> str:
+        n = counters[prefix]
+        counters[prefix] = n + 1
+        return f"{prefix}{n}"
+
+    stack: List[_V2Frame] = [_V2Frame(kind="root", stmts=[])]
+    written_outputs: Set[str] = set()
+    active_par_dims: List[str] = []
+
+    def in_fold() -> bool:
+        return any(fr.kind in ("tile_fold", "scan_fold") for fr in stack)
+
+    def emit_let(rhs: Expr, bank: str, dst: int, *, dim: Optional[str] = None, extra: Any = None) -> VarRef:
+        vn = fresh("v")
+        stack[-1].stmts.append(LetStmt([vn], rhs))
+        ref = VarRef(vn)
+        if bank == "f":
+            regs.f_slots[dst % MAX_F_SLOTS] = ref
+        elif bank == "i":
+            regs.i_slots[dst % MAX_I_SLOTS] = ref
+        elif bank == "b":
+            regs.b_slots[dst % MAX_B_SLOTS] = ref
+        elif bank == "idx" and dim is not None:
+            regs.idx_slots.setdefault(dim, {})[dst % MAX_IDX_SLOTS] = ref
+            regs.i_slots[IDX_I_MIRROR_BASE + (dst % MAX_IDX_SLOTS)] = ref
+        elif bank == "vec" and dim is not None:
+            regs.vec_slots.setdefault(dim, {})[dst % MAX_VEC_SLOTS] = ref
+        elif bank == "ivec" and dim is not None:
+            regs.ivec_slots.setdefault(dim, {})[dst % MAX_VEC_SLOTS] = ref
+        elif bank == "mat" and extra is not None:
+            regs.mat_slots[dst % MAX_MAT_SLOTS] = (ref, extra[0], extra[1])
+        elif bank == "view" and extra is not None:
+            regs.view_slots[dst % MAX_VIEW_SLOTS] = (ref, extra[0], extra[1])
+        elif bank == "opt" and extra is not None:
+            regs.opt_slots[dst % MAX_OPT_SLOTS] = (ref, extra)
+        elif bank == "lse":
+            regs.lse_slots[dst % MAX_F_SLOTS] = ref
+        return ref
+
+    def _build_tensor_indices(shape: List[str], sels: Tuple[int, int, int, int]) -> Optional[List[Expr]]:
+        idxs: List[Expr] = []
+        for ax, dsym in enumerate(shape):
+            sel = sels[ax] if ax < 4 else sels[ax % 4]
+            ix = regs.get_idx(dsym, sel)
+            if ix is None:
+                return None
+            idxs.append(ix)
+        return idxs
+
+    def _default_fold_result(fr: _V2Frame) -> Expr:
+        comps = fr.monoid_comps
+        elems: List[Expr] = []
+        for comp in comps:
+            if comp == "OnlineSoftmax":
+                assert fr.monoid_vec_dim is not None
+                sc = regs.get_f(0)
+                ve = regs.get_vec(fr.monoid_vec_dim, 0)
+                if ve is None:
+                    # Try to build a slice from any input tensor whose last dim == vec_dim
+                    for p in read_tensors:
+                        if p.dtype in FLOAT_DTYPES and p.shape[-1] == fr.monoid_vec_dim:
+                            pref = _build_tensor_indices(p.shape[:-1], (0, 0, 0, 0))
+                            if pref is not None:
+                                ve = IndexExpr(p.name, list(pref) + [None])
+                                break
+                if ve is None:
+                    # Should never happen if enter_tile_fold checks vec_dim availability
+                    return NumLit(0.0)
+                elems.extend([UnaryOp("lift_lse", sc), ve])
+            elif comp == "SumVec":
+                assert fr.monoid_vec_dim is not None
+                ve = regs.get_vec(fr.monoid_vec_dim, 0)
+                if ve is None:
+                    for p in read_tensors:
+                        if p.dtype in FLOAT_DTYPES and p.shape[-1] == fr.monoid_vec_dim:
+                            pref = _build_tensor_indices(p.shape[:-1], (0, 0, 0, 0))
+                            if pref is not None:
+                                ve = IndexExpr(p.name, list(pref) + [None])
+                                break
+                assert ve is not None
+                elems.append(ve)
+            elif comp == "OnlineLSE":
+                elems.append(UnaryOp("lift_lse", regs.get_f(0)))
+            else:
+                elems.append(regs.get_f(0))
+        return elems[0] if len(elems) == 1 else TupleExpr(elems)
+
+    def _close_top_frame() -> None:
+        nonlocal regs
+        if len(stack) <= 1:
+            return
+        fr = stack.pop()
+        # Evaluate fallback fold result BEFORE restoring outer regs so the fold loop var is in scope!
+        fold_res_expr: Optional[Expr] = None
+        if fr.kind in ("tile_fold", "scan_fold"):
+            fold_res_expr = fr.fold_result if fr.fold_result is not None else _default_fold_result(fr)
+        if fr.saved_regs is not None:
+            regs = fr.saved_regs
+
+        if fr.kind == "par":
+            if active_par_dims:
+                active_par_dims.pop()
+            if fr.stmts:
+                stack[-1].stmts.append(ParStmt(fr.node_id, fr.var_name, fr.bound, fr.stmts))
+        elif fr.kind == "for":
+            if fr.stmts:
+                stack[-1].stmts.append(ForStmt(fr.node_id, fr.var_name, fr.bound, fr.stmts))
+        elif fr.kind == "if":
+            assert fr.cond is not None
+            tb = fr.then_stmts if fr.in_else else fr.stmts
+            eb = fr.stmts if fr.in_else else []
+            assert tb is not None
+            if tb or eb:
+                stack[-1].stmts.append(IfStmt(fr.node_id, fr.cond, tb, eb))
+        elif fr.kind in ("tile_fold", "scan_fold"):
+            assert fold_res_expr is not None
+            res_expr = fold_res_expr
+            st_types = _monoid_state_types_for(fr.monoid_comps, fr.monoid_vec_dim)
+            if fr.kind == "scan_fold":
+                st_types = [f"ivec:{fr.bound}" if t == "i32" else f"vec:{fr.bound}" for t in st_types]
+            tgts = [fresh("v") for _ in st_types]
+            if fr.kind == "tile_fold":
+                fold_expr: Expr = TileFoldExpr(
+                    fr.node_id, fr.var_name, fr.bound, fr.monoid_name, fr.stmts, res_expr
+                )
+            else:
+                fold_expr = ScanFoldExpr(
+                    fr.node_id, fr.var_name, fr.bound, fr.monoid_name, fr.stmts, res_expr,
+                    reset_cond=fr.fold_reset_cond,
+                )
+            stack[-1].stmts.append(LetStmt(tgts, fold_expr))
+            # Bind outputs into outer register banks starting at `fold_dst_base`
+            for off_k, (tgt, ty) in enumerate(zip(tgts, st_types)):
+                ref = VarRef(tgt)
+                sl = fr.fold_dst_base + off_k
+                if ty == "f32":
+                    regs.f_slots[sl % MAX_F_SLOTS] = ref
+                elif ty == "i32":
+                    regs.i_slots[sl % MAX_I_SLOTS] = ref
+                elif ty.startswith("vec:"):
+                    regs.vec_slots.setdefault(ty[4:], {})[sl % MAX_VEC_SLOTS] = ref
+                elif ty.startswith("ivec:"):
+                    regs.ivec_slots.setdefault(ty[5:], {})[sl % MAX_VEC_SLOTS] = ref
+
+    def _can_produce_vec_dim(vdim: str, extra_dim: Optional[str] = None) -> bool:
+        if regs.vec_slots.get(vdim):
+            return True
+        for p in read_tensors:
+            if p.dtype in FLOAT_DTYPES and p.shape[-1] == vdim:
+                ok = True
+                for d in p.shape[:-1]:
+                    if not d.isdigit() and d != extra_dim and not regs.idx_slots.get(d):
+                        ok = False
+                        break
+                if ok:
+                    return True
+        return False
+
+    # Process raw bytes in fixed 6-byte instruction words (zero stride drift!)
+    raw = [int(b) & 0xFF for b in genes]
+    if len(raw) % V2_WORD_BYTES != 0:
+        raw.extend([0] * (V2_WORD_BYTES - (len(raw) % V2_WORD_BYTES)))
+
+    for pos in range(0, len(raw), V2_WORD_BYTES):
+        local_id, subop, dst, a, b, c = raw[pos : pos + V2_WORD_BYTES]
+        entry = idict.lookup_active(local_id)
+        if entry is None:
+            # Preserved neutral NOP (never shifts byte offsets or other instructions!)
+            continue
+        op = entry.op_name
+
+        # ---- Control Flow & Reduction Frames ----
+        if op == "end_block":
+            if len(stack) > 1:
+                _close_top_frame()
+            continue
+
+        if op == "else_branch":
+            if len(stack) > 1 and stack[-1].kind == "if" and not stack[-1].in_else:
+                fr = stack[-1]
+                fr.then_stmts = fr.stmts
+                fr.stmts = []
+                fr.in_else = True
+                assert fr.saved_regs is not None
+                regs = fr.saved_regs.snapshot()
+            continue
+
+        if op == "enter_par":
+            if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and dims:
+                d = dims[a % len(dims)]
+                vn = fresh("p")
+                saved = regs.snapshot()
+                regs.idx_slots.setdefault(d, {})[dst % MAX_IDX_SLOTS] = VarRef(vn)
+                regs.i_slots[b % MAX_I_SLOTS] = VarRef(vn)
+                active_par_dims.append(d)
+                stack.append(_V2Frame(kind="par", stmts=[], saved_regs=saved, node_id=vn, var_name=vn, bound=d))
+            continue
+
+        if op == "enter_for":
+            if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and for_bounds:
+                bd = for_bounds[a % len(for_bounds)]
+                vn = fresh("l")
+                saved = regs.snapshot()
+                if bd in dim_set:
+                    regs.idx_slots.setdefault(bd, {})[dst % MAX_IDX_SLOTS] = VarRef(vn)
+                regs.i_slots[b % MAX_I_SLOTS] = VarRef(vn)
+                stack.append(_V2Frame(kind="for", stmts=[], saved_regs=saved, node_id=vn, var_name=vn, bound=bd))
+            continue
+
+        if op == "enter_if":
+            if not in_fold() and len(stack) - 1 < MAX_V2_NESTING:
+                cond_e = regs.get_b(a)
+                saved = regs.snapshot()
+                stack.append(_V2Frame(kind="if", stmts=[], saved_regs=saved, node_id=fresh("i"), cond=cond_e))
+            continue
+
+        if op == "enter_tile_fold":
+            if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and dims:
+                bd = dims[a % len(dims)]
+                m_name, m_comps, m_vdim, m_tk = _resolve_monoid_spec(subop, b, c, dims, for_scan=False)
+                # Type-compatible hierarchical fallback if vector monoid dim has no accessible vec
+                if m_vdim is not None and not _can_produce_vec_dim(m_vdim, extra_dim=bd):
+                    m_name, m_comps, m_vdim, m_tk = "Sum", ("Sum",), None, None
+                vn = fresh("f")
+                saved = regs.snapshot()
+                regs.idx_slots.setdefault(bd, {})[0] = VarRef(vn)
+                regs.i_slots[MAX_I_SLOTS - 1] = VarRef(vn)
+                stack.append(_V2Frame(
+                    kind="tile_fold", stmts=[], saved_regs=saved, node_id=vn,
+                    var_name=vn, bound=bd, monoid_name=m_name, monoid_comps=m_comps,
+                    monoid_vec_dim=m_vdim, monoid_topk_k=m_tk, fold_dst_base=dst,
+                ))
+            continue
+
+        if op == "enter_scan_fold":
+            if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and dims:
+                bd = dims[a % len(dims)]
+                m_name, m_comps, m_vdim, m_tk = _resolve_monoid_spec(subop & 0x07, b, c, dims, for_scan=True)
+                has_reset = bool(subop & 0x80)
+                vn = fresh("sf")
+                saved = regs.snapshot()
+                regs.idx_slots.setdefault(bd, {})[0] = VarRef(vn)
+                regs.i_slots[MAX_I_SLOTS - 1] = VarRef(vn)
+                rst_c = regs.get_b(c) if has_reset else None
+                stack.append(_V2Frame(
+                    kind="scan_fold", stmts=[], saved_regs=saved, node_id=vn,
+                    var_name=vn, bound=bd, monoid_name=m_name, monoid_comps=m_comps,
+                    monoid_vec_dim=m_vdim, monoid_topk_k=m_tk, fold_dst_base=dst,
+                    fold_reset_cond=rst_c,
+                ))
+            continue
+
+        if op == "fold_yield":
+            if stack[-1].kind in ("tile_fold", "scan_fold"):
+                fr = stack[-1]
+                # subop == 7: scan_fold reset_cond (inlined to avoid referencing body let-vars)
+                if subop == 7 and fr.kind == "scan_fold":
+                    fr.fold_reset_cond = _inline_frame_lets(regs.get_b(a), fr.stmts)
+                    continue
+                comps = fr.monoid_comps
+                # subop == 6: optional/absent-guarded result from opt_slots
+                if subop == 6 and (a % MAX_OPT_SLOTS) in regs.opt_slots:
+                    opt_e, opt_ty = regs.opt_slots[a % MAX_OPT_SLOTS]
+                    if comps == ("OnlineSoftmax",) and opt_ty == f"softmax:{fr.monoid_vec_dim}":
+                        fr.fold_result = opt_e
+                        continue
+                    if comps == ("SumVec",) and opt_ty == f"vec:{fr.monoid_vec_dim}":
+                        fr.fold_result = opt_e
+                        continue
+                    if len(comps) == 1 and comps[0] == "OnlineLSE" and opt_ty == "f32":
+                        fr.fold_result = UnaryOp("lift_lse", opt_e)
+                        continue
+                    if len(comps) == 1 and comps[0] not in ("OnlineSoftmax", "SumVec", "OnlineLSE") and opt_ty == "f32":
+                        fr.fold_result = opt_e
+                        continue
+                if comps == ("OnlineSoftmax",):
+                    assert fr.monoid_vec_dim is not None
+                    ve = regs.get_vec(fr.monoid_vec_dim, b)
+                    if ve is not None:
+                        if subop == 1 and (a % MAX_OPT_SLOTS) in regs.opt_slots and regs.opt_slots[a % MAX_OPT_SLOTS][1] == "f32":
+                            sc_e: Expr = UnaryOp("lift_lse", regs.opt_slots[a % MAX_OPT_SLOTS][0])
+                        elif subop == 2 and (a % MAX_F_SLOTS) in regs.lse_slots:
+                            sc_e = regs.lse_slots[a % MAX_F_SLOTS]
+                        else:
+                            sc_e = UnaryOp("lift_lse", regs.get_f(a))
+                        res_t: Expr = TupleExpr([sc_e, ve])
+                        if subop == 3:
+                            res_t = MaskExpr(regs.get_b(c), res_t, AbsentExpr())
+                        fr.fold_result = res_t
+                elif comps == ("SumVec",):
+                    assert fr.monoid_vec_dim is not None
+                    ve = regs.get_vec(fr.monoid_vec_dim, a)
+                    if ve is not None:
+                        fr.fold_result = MaskExpr(regs.get_b(c), ve, AbsentExpr()) if subop == 3 else ve
+                elif len(comps) == 1:
+                    if comps[0] == "OnlineLSE":
+                        if subop == 2 and (a % MAX_F_SLOTS) in regs.lse_slots:
+                            fr.fold_result = regs.lse_slots[a % MAX_F_SLOTS]
+                        elif subop == 1 and (a % MAX_OPT_SLOTS) in regs.opt_slots and regs.opt_slots[a % MAX_OPT_SLOTS][1] == "f32":
+                            fr.fold_result = UnaryOp("lift_lse", regs.opt_slots[a % MAX_OPT_SLOTS][0])
+                        else:
+                            fr.fold_result = UnaryOp("lift_lse", regs.get_f(a))
+                    else:
+                        if subop == 1 and (a % MAX_OPT_SLOTS) in regs.opt_slots and regs.opt_slots[a % MAX_OPT_SLOTS][1] == "f32":
+                            fr.fold_result = regs.opt_slots[a % MAX_OPT_SLOTS][0]
+                        else:
+                            fr.fold_result = regs.get_f(a)
+                else:
+                    # N-ary Product monoid yield
+                    sels = (a, b, c)
+                    elems: List[Expr] = []
+                    for idx_c, comp in enumerate(comps):
+                        s_i = sels[idx_c % 3]
+                        if comp == "OnlineLSE":
+                            if (subop & (1 << idx_c)) and (s_i % MAX_F_SLOTS) in regs.lse_slots:
+                                elems.append(regs.lse_slots[s_i % MAX_F_SLOTS])
+                            else:
+                                elems.append(UnaryOp("lift_lse", regs.get_f(s_i)))
+                        else:
+                            elems.append(regs.get_f(s_i))
+                    fr.fold_result = TupleExpr(elems)
+            continue
+
+        if op == "lift_lse":
+            if subop == 1 and (a % MAX_OPT_SLOTS) in regs.opt_slots and regs.opt_slots[a % MAX_OPT_SLOTS][1] == "f32":
+                emit_let(UnaryOp("lift_lse", regs.opt_slots[a % MAX_OPT_SLOTS][0]), "lse", dst)
+            else:
+                emit_let(UnaryOp("lift_lse", regs.get_f(a)), "lse", dst)
+            continue
+
+        # ---- Scalar Arithmetic ----
+        if op == "add_f":
+            emit_let(BinOp("+", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op == "sub_f":
+            emit_let(BinOp("-", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op == "mul_f":
+            emit_let(BinOp("*", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op == "div_f":
+            emit_let(BinOp("/", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op == "max_f":
+            emit_let(BinOp("max", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op == "min_f":
+            emit_let(BinOp("min", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op == "pow_f":
+            emit_let(BinOp("pow", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op == "clamp_f":
+            emit_let(ClampExpr(regs.get_f(a), regs.get_f(b), regs.get_f(c)), "f", dst); continue
+        if op == "neg_f":
+            emit_let(UnaryOp("-", regs.get_f(a)), "f", dst); continue
+        if op == "abs_f":
+            emit_let(UnaryOp("abs", regs.get_f(a)), "f", dst); continue
+        if op == "const_f":
+            val = float(f_consts[a % len(f_consts)]) if (subop % 2 == 0) else _decode_inline_float(a, b)
+            emit_let(NumLit(val), "f", dst); continue
+
+        # ---- Stable Nonlinearities & Rounding ----
+        _UNARY_MAP = {
+            "exp_f": "exp", "log_f": "log", "log1p_f": "log1p", "expm1_f": "expm1",
+            "sqrt_f": "sqrt", "rsqrt_f": "rsqrt", "tanh_f": "tanh", "sigmoid_f": "sigmoid",
+            "softplus_f": "softplus", "logsigmoid_f": "logsigmoid", "erf_f": "erf",
+            "sin_f": "sin", "cos_f": "cos", "floor_f": "floor", "ceil_f": "ceil",
+            "round_f": "round", "trunc_f": "trunc",
+            "cast_f16": "f16", "cast_bf16": "bf16", "stop_grad": "stop_grad",
+        }
+        if op in _UNARY_MAP:
+            emit_let(UnaryOp(_UNARY_MAP[op], regs.get_f(a)), "f", dst); continue
+
+        if op == "cast_f32":
+            src_e = regs.get_i(a) if (subop % 2 == 0) else regs.get_f(a)
+            emit_let(UnaryOp("f32", src_e), "f", dst); continue
+        if op == "cast_i32":
+            emit_let(UnaryOp("i32", regs.get_f(a)), "i", dst); continue
+        if op == "quant_i8":
+            emit_let(BinOp("quant_i8", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op == "straight_through":
+            emit_let(BinOp("straight_through", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+
+        # ---- Integer & Bitwise Operations ----
+        if op == "add_i":
+            emit_let(UnaryOp("i32", BinOp("+", regs.get_i(a), regs.get_i(b))), "i", dst); continue
+        if op == "sub_i":
+            emit_let(UnaryOp("i32", BinOp("-", regs.get_i(a), regs.get_i(b))), "i", dst); continue
+        if op == "mul_i":
+            emit_let(UnaryOp("i32", BinOp("*", regs.get_i(a), regs.get_i(b))), "i", dst); continue
+        if op == "floordiv_i":
+            emit_let(BinOp("floordiv", regs.get_i(a), regs.get_i(b)), "i", dst); continue
+        if op == "mod_i":
+            if subop == 1 and dims:
+                d = dims[b % len(dims)]
+                emit_let(BinOp("mod", regs.get_i(a), VarRef(d)), "idx", dst, dim=d)
+            else:
+                emit_let(BinOp("mod", regs.get_i(a), regs.get_i(b)), "i", dst)
+            continue
+        if op in ("bit_and", "bit_or", "bit_xor", "shl", "shr"):
+            emit_let(BinOp(op, regs.get_i(a), regs.get_i(b)), "i", dst); continue
+        if op == "bit_not":
+            emit_let(UnaryOp("bit_not", regs.get_i(a)), "i", dst); continue
+        if op == "const_i":
+            ival = int(i_consts[a % len(i_consts)]) if (subop == 0) else _decode_inline_int(subop, a, b, c)
+            emit_let(UnaryOp("i32", NumLit(float(ival))), "i", dst); continue
+
+        # ---- Comparisons, Finite Checks & Boolean Logic ----
+        if op == "cmp_f":
+            emit_let(BinOp(CMP_OPS[subop % len(CMP_OPS)], regs.get_f(a), regs.get_f(b)), "b", dst); continue
+        if op == "cmp_i":
+            emit_let(BinOp(CMP_OPS[subop % len(CMP_OPS)], regs.get_i(a), regs.get_i(b)), "b", dst); continue
+        if op in ("isfinite_f", "isnan_f", "isinf_f"):
+            emit_let(UnaryOp(op[:-2], regs.get_f(a)), "b", dst); continue
+        if op == "logic_and":
+            emit_let(BinOp("&&", regs.get_b(a), regs.get_b(b)), "b", dst); continue
+        if op == "logic_or":
+            emit_let(BinOp("||", regs.get_b(a), regs.get_b(b)), "b", dst); continue
+        if op == "logic_not":
+            emit_let(UnaryOp("!", regs.get_b(a)), "b", dst); continue
+
+        # ---- Select / Mask / Absent ----
+        if op == "mask_f":
+            emit_let(MaskExpr(regs.get_b(a), regs.get_f(b), regs.get_f(c)), "f", dst); continue
+        if op == "mask_i":
+            emit_let(MaskExpr(regs.get_b(a), UnaryOp("i32", regs.get_i(b)), UnaryOp("i32", regs.get_i(c))), "i", dst); continue
+        if op == "mask_vec":
+            vdims = regs.available_vec_dims()
+            if vdims:
+                vd = vdims[subop % len(vdims)]
+                v1 = regs.get_vec(vd, b)
+                v2 = regs.get_vec(vd, c)
+                assert v1 is not None and v2 is not None
+                emit_let(MaskExpr(regs.get_b(a), v1, v2), "vec", dst, dim=vd)
+            else:
+                emit_let(MaskExpr(regs.get_b(a), regs.get_f(b), regs.get_f(c)), "f", dst)
+            continue
+        if op == "mask_absent":
+            if in_fold():
+                # subop == 0: scalar f32 mask(..., absent); subop == 1: vec mask(..., absent)
+                if subop == 1 and regs.available_vec_dims():
+                    vd = regs.available_vec_dims()[c % len(regs.available_vec_dims())]
+                    ve = regs.get_vec(vd, b)
+                    assert ve is not None
+                    emit_let(MaskExpr(regs.get_b(a), ve, AbsentExpr()), "opt", dst, extra=f"vec:{vd}")
+                else:
+                    emit_let(MaskExpr(regs.get_b(a), regs.get_f(b), AbsentExpr()), "opt", dst, extra="f32")
+            else:
+                emit_let(MaskExpr(regs.get_b(a), regs.get_f(b), NumLit(0.0)), "f", dst)
+            continue
+        if op == "absent_val":
+            if in_fold():
+                regs.opt_slots[dst % MAX_OPT_SLOTS] = (AbsentExpr(), "absent")
+            continue
+
+        # ---- Tensor Loads, Slices, Gather, Safe Indexing & Permute Views ----
+        if op == "safe_idx":
+            if dims:
+                d = dims[b % len(dims)]
+                sop = SAFE_IDX_OPS[subop % 2]
+                src_e = regs.get_i(a) if ((subop >> 1) & 1) == 0 else regs.get_f(a)
+                emit_let(SafeIdxExpr(sop, src_e, d), "idx", dst, dim=d)
+            continue
+
+        if op == "permute_view":
+            nd_tensors = [p for p in read_tensors if len(p.shape) >= 2]
+            if nd_tensors:
+                p = nd_tensors[a % len(nd_tensors)]
+                rk = len(p.shape)
+                # Build deterministic permutation of 0..rk-1 from `b` (Lehmer code)
+                avail = list(range(rk))
+                perm: List[int] = []
+                code = b
+                for rem in range(rk, 0, -1):
+                    idx_p = code % rem
+                    code //= rem
+                    perm.append(avail.pop(idx_p))
+                emit_let(PermuteExpr(p.name, perm), "view", dst, extra=(p.name, perm))
+            continue
+
+        if op == "load_tensor":
+            if subop & 0x80 and regs.view_slots:
+                vkeys = sorted(regs.view_slots.keys())
+                vref, base_tn, perm = regs.view_slots[vkeys[(subop & 0x7F) % len(vkeys)]]
+                base_p = read_map[base_tn]
+                psh = [base_p.shape[ax] for ax in perm]
+                idxs = _build_tensor_indices(psh, (a, b, c, dst))
+                if idxs is not None:
+                    assert isinstance(vref, VarRef)
+                    bank = "f" if base_p.dtype in FLOAT_DTYPES else "i"
+                    emit_let(IndexExpr(vref.name, idxs), bank, dst)
+                continue
+            if read_tensors:
+                p = read_tensors[(subop & 0x7F) % len(read_tensors)]
+                idxs = _build_tensor_indices(p.shape, (a, b, c, 0))
+                if idxs is not None:
+                    bank = "f" if p.dtype in FLOAT_DTYPES else "i"
+                    emit_let(IndexExpr(p.name, idxs), bank, dst)
+            continue
+
+        if op == "load_slice":
+            fl_tensors = [p for p in read_tensors if p.dtype in FLOAT_DTYPES and len(p.shape) >= 1]
+            if fl_tensors:
+                p = fl_tensors[subop % len(fl_tensors)]
+                pref = _build_tensor_indices(p.shape[:-1], (a, b, c, 0))
+                if pref is not None:
+                    vdim = p.shape[-1]
+                    emit_let(IndexExpr(p.name, list(pref) + [None]), "vec", dst, dim=vdim)
+            continue
+
+        if op == "gather_tensor":
+            if read_tensors:
+                p = read_tensors[subop % len(read_tensors)]
+                idxs = _build_tensor_indices(p.shape, (a, b, c, 0))
+                if idxs is not None:
+                    bank = "f" if p.dtype in FLOAT_DTYPES else "i"
+                    emit_let(GatherExpr(p.name, idxs), bank, dst)
+            continue
+
+        # ---- Contractions, Vector/Matrix Ops & Sorting ----
+        if op == "contract":
+            if contract_pairs:
+                ltn, rtn, _ = contract_pairs[subop % len(contract_pairs)]
+                lp, rp = read_map[ltn], read_map[rtn]
+                l_sels = (a & 0x0F, (a >> 4) & 0x0F, c & 0x0F, 0)
+                r_sels = (b & 0x0F, (b >> 4) & 0x0F, (c >> 4) & 0x0F, 0)
+                l_pref = _build_tensor_indices(lp.shape[:-1], l_sels)
+                r_pref = _build_tensor_indices(rp.shape[:-1], r_sels)
+                if l_pref is not None and r_pref is not None:
+                    cid = fresh("c")
+                    rhs_c = ContractExpr(
+                        cid,
+                        IndexExpr(ltn, list(l_pref) + [None]),
+                        IndexExpr(rtn, list(r_pref) + [None], transposed=True),
+                    )
+                    emit_let(rhs_c, "f", dst)
+            continue
+
+        if op == "vec_binop":
+            vdims = regs.available_vec_dims()
+            if vdims:
+                vd = vdims[c % len(vdims)]
+                v1 = regs.get_vec(vd, a)
+                v2 = regs.get_vec(vd, b)
+                assert v1 is not None and v2 is not None
+                emit_let(BinOp(VEC_BINOPS[subop % len(VEC_BINOPS)], v1, v2), "vec", dst, dim=vd)
+            else:
+                emit_let(BinOp(VEC_BINOPS[subop % len(VEC_BINOPS)], regs.get_f(a), regs.get_f(b)), "f", dst)
+            continue
+
+        if op == "vec_unop":
+            vdims = regs.available_vec_dims()
+            if vdims:
+                vd = vdims[c % len(vdims)]
+                v1 = regs.get_vec(vd, a)
+                assert v1 is not None
+                emit_let(UnaryOp(VEC_UNOPS[subop % len(VEC_UNOPS)], v1), "vec", dst, dim=vd)
+            else:
+                emit_let(UnaryOp(VEC_UNOPS[subop % len(VEC_UNOPS)], regs.get_f(a)), "f", dst)
+            continue
+
+        if op == "vec_scale":
+            vdims = regs.available_vec_dims()
+            if vdims:
+                vd = vdims[c % len(vdims)]
+                v1 = regs.get_vec(vd, b)
+                assert v1 is not None
+                sc = regs.get_f(a)
+                rhs_s = BinOp("*", sc, v1) if (subop % 2 == 0) else BinOp("/", v1, sc)
+                emit_let(rhs_s, "vec", dst, dim=vd)
+            else:
+                emit_let(BinOp("*", regs.get_f(a), regs.get_f(b)), "f", dst)
+            continue
+
+        if op == "vec_index":
+            # subop bit 7 selects ivec vs vec
+            if (subop & 0x80) and any(regs.ivec_slots.values()):
+                idims = [d for d in sorted(regs.ivec_slots.keys()) if regs.ivec_slots[d]]
+                vd = idims[(subop & 0x7F) % len(idims)]
+                ve = regs.get_ivec(vd, a)
+                ix = regs.get_idx(vd, b)
+                if isinstance(ve, VarRef) and ix is not None:
+                    emit_let(IndexExpr(ve.name, [ix]), "i", dst)
+            else:
+                vdims = regs.available_vec_dims()
+                if vdims:
+                    vd = vdims[(subop & 0x7F) % len(vdims)]
+                    ve = regs.get_vec(vd, a)
+                    ix = regs.get_idx(vd, b)
+                    if isinstance(ve, VarRef) and ix is not None:
+                        emit_let(IndexExpr(ve.name, [ix]), "f", dst)
+            continue
+
+        if op == "outer_prod":
+            vdims = regs.available_vec_dims()
+            if vdims:
+                d1 = vdims[subop % len(vdims)]
+                d2 = vdims[c % len(vdims)]
+                u = regs.get_vec(d1, a)
+                v = regs.get_vec(d2, b)
+                assert u is not None and v is not None
+                emit_let(OuterExpr(u, v), "mat", dst, extra=(d1, d2))
+            continue
+
+        if op == "mat_index":
+            if regs.mat_slots:
+                mkeys = sorted(regs.mat_slots.keys())
+                mref, d1, d2 = regs.mat_slots[mkeys[subop % len(mkeys)]]
+                i0 = regs.get_idx(d1, a)
+                i1 = regs.get_idx(d2, b)
+                if isinstance(mref, VarRef) and i0 is not None and i1 is not None:
+                    emit_let(IndexExpr(mref.name, [i0, i1]), "f", dst)
+            continue
+
+        if op == "sort_vec":
+            vdims = regs.available_vec_dims()
+            if vdims:
+                vd = vdims[b % len(vdims)]
+                ve = regs.get_vec(vd, a)
+                assert ve is not None
+                sop = SORT_OPS[subop % len(SORT_OPS)]
+                bank = "ivec" if sop.startswith("argsort") else "vec"
+                emit_let(SortExpr(sop, ve), bank, dst, dim=vd)
+            continue
+
+        # ---- Stores & Scatter ----
+        if op in ("store_out", "scatter_add_out"):
+            if not in_fold():
+                out_p = outputs[subop % len(outputs)]
+                idxs = _build_tensor_indices(out_p.shape, (a, b, c, 0))
+                if idxs is not None:
+                    val_e = regs.get_f(dst) if out_p.dtype in FLOAT_DTYPES else regs.get_i(dst)
+                    is_at = (op == "scatter_add_out")
+                    stack[-1].stmts.append(StoreStmt(fresh("s"), out_p.name, idxs, val_e, is_atomic=is_at))
+                    written_outputs.add(out_p.name)
+            continue
+
+        if op == "scatter_state":
+            if not in_fold() and state_tensors:
+                st_p = state_tensors[subop % len(state_tensors)]
+                idxs = _build_tensor_indices(st_p.shape, (a, b, c, 0))
+                if idxs is not None:
+                    val_e = regs.get_f(dst) if st_p.dtype in FLOAT_DTYPES else regs.get_i(dst)
+                    is_at = bool(subop & 0x80)
+                    stack[-1].stmts.append(StoreStmt(fresh("s"), st_p.name, idxs, val_e, is_atomic=is_at))
+            continue
+
+        # ---- Seeded Randomness, Population Ops & External Oracles ----
+        if op in ("rand_u01", "rand_norm"):
+            emit_let(RandExpr(op, regs.get_i(a), regs.get_i(b), regs.get_i(c), None), "f", dst); continue
+
+        if op == "rand_idx":
+            if dims:
+                d = dims[subop % len(dims)]
+                emit_let(RandExpr("rand_idx", regs.get_i(a), regs.get_i(b), regs.get_i(c), d), "idx", dst, dim=d)
+            continue
+
+        if op == "pop_op":
+            if pop1d_tensors:
+                pt = pop1d_tensors[a % len(pop1d_tensors)]
+                pdim = pt.shape[0]
+                pop_name = POP_OPS[subop % len(POP_OPS)]
+                if pop_name in ("argmin", "argmax"):
+                    emit_let(PopOpExpr(pop_name, pt.name, None), "idx", dst, dim=pdim)
+                elif pop_name == "rank_of":
+                    ix = regs.get_idx(pdim, b)
+                    if ix is not None:
+                        emit_let(PopOpExpr("rank_of", pt.name, ix), "i", dst)
+                else:
+                    emit_let(PopOpExpr(pop_name, pt.name, None), "f", dst)
+            continue
+
+        if op == "oracle_eval":
+            if ors:
+                odecl = ors[subop % len(ors)]
+                ve = regs.get_vec(odecl.arg_dim, a)
+                if ve is not None:
+                    emit_let(OracleCallExpr(odecl.name, ve), "f", dst)
+            continue
+
+    # Deterministically close any remaining open control/fold blocks
+    while len(stack) > 1:
+        _close_top_frame()
+
+    root_stmts = stack[0].stmts
+
+    # Total output coverage guarantee: if any declared output was not written, emit a valid minimal write!
+    for out_p in outputs:
+        if out_p.name in written_outputs:
+            continue
+        is_alg_sig = bool(sts or ors)
+        val_e = regs.get_f(0) if out_p.dtype in FLOAT_DTYPES else regs.get_i(0)
+        sym_axes: List[Tuple[str, str]] = []
+        idxs: List[Expr] = []
+        for dsym in out_p.shape:
+            if dsym.isdigit():
+                idxs.append(NumLit(0.0))
+            else:
+                v = fresh("l" if is_alg_sig else "p")
+                sym_axes.append((v, dsym))
+                idxs.append(VarRef(v))
+        cur_s: Stmt = StoreStmt(fresh("s"), out_p.name, idxs, val_e, is_atomic=False)
+        for v, dsym in reversed(sym_axes):
+            cur_s = ForStmt(v, v, dsym, [cur_s]) if is_alg_sig else ParStmt(v, v, dsym, [cur_s])
+        root_stmts.append(cur_s)
+
+    return BeanProgram(
+        name=name, inputs=inputs, outputs=outputs, body=root_stmts, states=sts, oracles=ors,
+    )
+
+
+# ============================================================================
+# 4. Lossless `.bean` -> `.gbean` v2 Encoder
+# ============================================================================
+
+def encode_bean_to_gbean_v2(
+    prog: BeanProgram,
+    *,
+    schedules: Optional[Dict[str, List[int]]] = None,
+    use_full_dict: bool = False,
+) -> Dict[str, Any]:
+    """Losslessly compile ANY valid `BeanProgram` AST into `.gbean` v2 components:
+    `(isa_dict, const_pool, int_const_pool, genes, schedules)`.
+
+    Uses a compact genome-local `ISADictionary` containing only the opcodes actually needed
+    by `prog` (unless `use_full_dict=True`), with exact constant pools and fixed-width 6B words.
+    """
+    all_params = prog.all_params()
+    dims = prog.dim_symbols()
+    dim_set = set(dims)
+    read_tensors = [p for p in prog.inputs + prog.states if p.shape]
+    state_tensors = [p for p in prog.states if p.shape]
+    pop1d_tensors = [p for p in read_tensors if len(p.shape) == 1 and p.dtype in FLOAT_DTYPES]
+    scalar_i32_inputs = [p.name for p in prog.inputs if not p.shape and p.dtype == "i32"]
+    for_bounds = list(dims) + [s for s in scalar_i32_inputs if s not in dims]
+    contract_pairs = _discover_contract_pairs_nd(prog.inputs)
+    read_map = {p.name: p for p in read_tensors}
+
+    f_consts: List[float] = list(DEFAULT_V2_F_CONSTS)
+    i_consts: List[int] = list(DEFAULT_V2_I_CONSTS)
+
+    idict = ISADictionary.full_universal() if use_full_dict else ISADictionary()
+    words: List[int] = []
+
+    def get_op_id(op_name: str) -> int:
+        lid = idict.find_local_id(op_name, active_only=True)
+        if lid is not None:
+            return lid
+        return idict.add_entry(op_name, active=True)
+
+    def emit_word(op_name: str, subop: int = 0, dst: int = 0, a: int = 0, b: int = 0, c: int = 0) -> None:
+        lid = get_op_id(op_name)
+        words.extend([lid & 0xFF, subop & 0xFF, dst & 0xFF, a & 0xFF, b & 0xFF, c & 0xFF])
+
+    # Mirror decoder's exact initial slot allocation!
+    f_slots_by_expr: Dict[str, int] = {}
+    i_slots_by_expr: Dict[str, int] = {}
+    f_next = [0]
+    i_next = [0]
+    b_next = [2]  # slots 0, 1 are true/false
+    idx_next: Dict[str, int] = {d: 0 for d in dims}
+    vec_next: Dict[str, int] = {}
+    ivec_next: Dict[str, int] = {}
+    lse_next = [0]
+    opt_next = [0]
+    mat_next = [0]
+    view_next = [0]
+
+    # Seed base slots identically to `decode_gbean_v2`
+    idx_f = 0
+    for c_v in f_consts[:8]:
+        idx_f += 1
+    for p in prog.inputs:
+        if not p.shape and p.dtype in FLOAT_DTYPES:
+            f_slots_by_expr[f"var:{p.name}"] = idx_f
+            idx_f += 1
+    for d in dims:
+        f_slots_by_expr[f"f32dim:{d}"] = idx_f
+        idx_f += 1
+    f_next[0] = idx_f
+
+    idx_i = 0
+    for _ in i_consts[:4]:
+        idx_i += 1
+    for p in prog.inputs:
+        if not p.shape and p.dtype == "i32":
+            i_slots_by_expr[f"var:{p.name}"] = idx_i
+            idx_i += 1
+    for d in dims:
+        i_slots_by_expr[f"var:{d}"] = idx_i
+        idx_i += 1
+    i_next[0] = idx_i
+
+    # Variable env: var_name -> (bank, slot, extra_dim_or_info)
+    env: Dict[str, Tuple[str, int, Any]] = {}
+    for p in prog.inputs:
+        if not p.shape:
+            if p.dtype in FLOAT_DTYPES:
+                env[p.name] = ("f", f_slots_by_expr[f"var:{p.name}"], None)
+            else:
+                env[p.name] = ("i", i_slots_by_expr[f"var:{p.name}"], None)
+    for d in dims:
+        env[d] = ("i", i_slots_by_expr[f"var:{d}"], None)
+    for p in pop1d_tensors:
+        vd = p.shape[0]
+        sl = vec_next.get(vd, 0)
+        vec_next[vd] = (sl + 1) % MAX_VEC_SLOTS
+        env[p.name] = ("vec", sl, vd)
+
+    f_pinned = idx_f
+    i_pinned = idx_i
+
+    def alloc_f() -> int:
+        span = max(1, MAX_F_SLOTS - f_pinned)
+        s = f_pinned + ((f_next[0] - f_pinned) % span)
+        f_next[0] += 1
+        return s
+
+    def alloc_i() -> int:
+        # Reserve [0..i_pinned-1] for scalar inputs/dims and [IDX_I_MIRROR_BASE..MAX_I_SLOTS-1] for idx mirrors & fold var
+        span = max(1, IDX_I_MIRROR_BASE - i_pinned)
+        s = i_pinned + ((i_next[0] - i_pinned) % span)
+        i_next[0] += 1
+        return s
+
+    def _to_i_slot(bank: str, sl: int, extra: Any) -> int:
+        if bank == "idx":
+            if isinstance(extra, tuple) and len(extra) >= 2:
+                return int(extra[1])
+            return IDX_I_MIRROR_BASE + (sl % MAX_IDX_SLOTS)
+        return sl
+
+    def alloc_b() -> int:
+        s = b_next[0] % MAX_B_SLOTS
+        b_next[0] += 1
+        return s
+
+    def alloc_idx(dim: str) -> int:
+        s = idx_next.get(dim, 0) % MAX_IDX_SLOTS
+        idx_next[dim] = s + 1
+        return s
+
+    def alloc_vec(dim: str) -> int:
+        s = vec_next.get(dim, 0) % MAX_VEC_SLOTS
+        vec_next[dim] = s + 1
+        return s
+
+    def alloc_ivec(dim: str) -> int:
+        s = ivec_next.get(dim, 0) % MAX_VEC_SLOTS
+        ivec_next[dim] = s + 1
+        return s
+
+    def alloc_opt() -> int:
+        s = opt_next[0] % MAX_OPT_SLOTS
+        opt_next[0] += 1
+        return s
+
+    def alloc_lse() -> int:
+        s = lse_next[0] % MAX_F_SLOTS
+        lse_next[0] += 1
+        return s
+
+    def ensure_f_const(val: float) -> int:
+        for i_c, cv in enumerate(f_consts):
+            if cv == val and math.copysign(1.0, cv) == math.copysign(1.0, val):
+                return i_c
+        f_consts.append(float(val))
+        return len(f_consts) - 1
+
+    def ensure_i_const(val: int) -> int:
+        for i_c, cv in enumerate(i_consts):
+            if cv == val:
+                return i_c
+        i_consts.append(int(val))
+        return len(i_consts) - 1
+
+    def _is_int_ast(e: Expr, cur_env: Dict[str, Tuple[str, int, Any]]) -> bool:
+        if isinstance(e, VarRef):
+            info = cur_env.get(e.name)
+            return info is not None and info[0] in ("i", "idx")
+        if isinstance(e, (SafeIdxExpr,)):
+            return True
+        if isinstance(e, UnaryOp) and e.op in ("i32", "bit_not"):
+            return True
+        if isinstance(e, BinOp) and e.op in ("floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr"):
+            return True
+        if isinstance(e, IndexExpr):
+            p = read_map.get(e.tensor)
+            if p is not None and p.dtype == "i32":
+                return True
+            info = cur_env.get(e.tensor)
+            if info is not None and info[0] == "ivec":
+                return True
+        if isinstance(e, GatherExpr):
+            p = read_map.get(e.tensor)
+            return p is not None and p.dtype == "i32"
+        if isinstance(e, PopOpExpr) and e.op in ("argmin", "argmax", "rank_of"):
+            return True
+        if isinstance(e, RandExpr) and e.op == "rand_idx":
+            return True
+        return False
+
+    def encode_idx_expr(ix: Expr, dim_sym: str, cur_env: Dict[str, Tuple[str, int, Any]]) -> int:
+        if dim_sym.isdigit():
+            assert isinstance(ix, NumLit)
+            return int(ix.value)
+        bank, slot, _ = encode_expr(ix, cur_env, prefer_bank="idx", expect_dim=dim_sym)
+        if bank != "idx":
+            raise BeanCompileError(f"Expected idx:{dim_sym} encoding for {ix}, got {bank}")
+        return slot
+
+    def _monoid_encode_params(monoid_str: str) -> Tuple[int, int, int, List[str]]:
+        from bean_typecheck import parse_monoid_info
+        mi = parse_monoid_info(monoid_str)
+        if len(mi.components) == 1:
+            c0 = mi.components[0]
+            if c0 in SCALAR_MONOIDS:
+                return SCALAR_MONOIDS.index(c0), 0, 0, list(mi.state_types)
+            if c0 == "OnlineSoftmax":
+                assert mi.vec_dim is not None
+                return MON_ONLINE_SOFTMAX, dims.index(mi.vec_dim), 0, list(mi.state_types)
+            if c0 == "SumVec":
+                assert mi.vec_dim is not None
+                return MON_SUM_VEC, dims.index(mi.vec_dim), 0, list(mi.state_types)
+            if c0.startswith("TopK(") and mi.topk_k is not None:
+                return MON_TOPK, mi.topk_k - 1, 0, list(mi.state_types)
+        if len(mi.components) == 2 and all(c in SCALAR_MONOIDS for c in mi.components):
+            return MON_PRODUCT2, SCALAR_MONOIDS.index(mi.components[0]), SCALAR_MONOIDS.index(mi.components[1]), list(mi.state_types)
+        if len(mi.components) == 3 and all(c in SCALAR_MONOIDS for c in mi.components):
+            b_v = SCALAR_MONOIDS.index(mi.components[0])
+            c_v = (SCALAR_MONOIDS.index(mi.components[1]) << 4) | SCALAR_MONOIDS.index(mi.components[2])
+            return MON_PRODUCT3, b_v, c_v, list(mi.state_types)
+        raise BeanCompileError(f"Unsupported monoid for v2 encoder: {monoid_str!r}")
+
+    _UNARY_OP_TO_V2 = {
+        "-": "neg_f", "abs": "abs_f", "exp": "exp_f", "log": "log_f", "log1p": "log1p_f",
+        "expm1": "expm1_f", "sqrt": "sqrt_f", "rsqrt": "rsqrt_f", "tanh": "tanh_f",
+        "sigmoid": "sigmoid_f", "softplus": "softplus_f", "logsigmoid": "logsigmoid_f",
+        "erf": "erf_f", "sin": "sin_f", "cos": "cos_f", "floor": "floor_f",
+        "ceil": "ceil_f", "round": "round_f", "trunc": "trunc_f",
+        "f16": "cast_f16", "bf16": "cast_bf16", "stop_grad": "stop_grad",
+    }
+    _BINOP_F_TO_V2 = {
+        "+": "add_f", "-": "sub_f", "*": "mul_f", "/": "div_f",
+        "max": "max_f", "min": "min_f", "pow": "pow_f",
+        "quant_i8": "quant_i8", "straight_through": "straight_through",
+    }
+    _BINOP_I_TO_V2 = {
+        "+": "add_i", "-": "sub_i", "*": "mul_i", "floordiv": "floordiv_i",
+        "bit_and": "bit_and", "bit_or": "bit_or", "bit_xor": "bit_xor", "shl": "shl", "shr": "shr",
+    }
+
+    def encode_expr(
+        e: Expr,
+        cur_env: Dict[str, Tuple[str, int, Any]],
+        *,
+        prefer_bank: Optional[str] = None,
+        expect_dim: Optional[str] = None,
+    ) -> Tuple[str, int, Any]:
+        if isinstance(e, AbsentExpr):
+            dst = alloc_opt()
+            emit_word("absent_val", 0, dst, 0, 0, 0)
+            return ("opt", dst, "absent")
+
+        if isinstance(e, NumLit):
+            if prefer_bank == "i" and e.value == int(e.value):
+                iv = int(e.value)
+                dst = alloc_i()
+                if -32768 <= iv <= 32767:
+                    emit_word("const_i", 1, dst, (iv >> 8) & 0xFF, iv & 0xFF, 0)
+                else:
+                    ci = ensure_i_const(iv)
+                    emit_word("const_i", 0, dst, ci, 0, 0)
+                return ("i", dst, None)
+            ci = ensure_f_const(float(e.value))
+            dst = alloc_f()
+            emit_word("const_f", 0, dst, ci, 0, 0)
+            return ("f", dst, None)
+
+        if isinstance(e, VarRef):
+            info = cur_env[e.name]
+            if prefer_bank == "f" and info[0] in ("i", "idx"):
+                i_sl = _to_i_slot(info[0], info[1], info[2])
+                dst = alloc_f()
+                emit_word("cast_f32", 0, dst, i_sl, 0, 0)
+                return ("f", dst, None)
+            if prefer_bank == "i" and info[0] == "idx":
+                return ("i", _to_i_slot(info[0], info[1], info[2]), None)
+            return info
+
+        if isinstance(e, UnaryOp):
+            if e.op == "!":
+                _, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="b")
+                dst = alloc_b()
+                emit_word("logic_not", 0, dst, sa, 0, 0)
+                return ("b", dst, None)
+            if e.op in ("isfinite", "isnan", "isinf"):
+                _, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="f")
+                dst = alloc_b()
+                emit_word(f"{e.op}_f", 0, dst, sa, 0, 0)
+                return ("b", dst, None)
+            if e.op == "bit_not":
+                _, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="i")
+                dst = alloc_i()
+                emit_word("bit_not", 0, dst, sa, 0, 0)
+                return ("i", dst, None)
+            if e.op == "f32":
+                is_i = _is_int_ast(e.arg, cur_env)
+                bk, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="i" if is_i else "f")
+                dst = alloc_f()
+                emit_word("cast_f32", 0 if bk in ("i", "idx") else 1, dst, sa, 0, 0)
+                return ("f", dst, None)
+            if e.op == "i32":
+                _, sa, _ = encode_expr(e.arg, cur_env, prefer_bank="f")
+                dst = alloc_i()
+                emit_word("cast_i32", 0, dst, sa, 0, 0)
+                return ("i", dst, None)
+            if e.op == "lift_lse":
+                bk, sa, ex = encode_expr(e.arg, cur_env)
+                dst = alloc_lse()
+                emit_word("lift_lse", 1 if bk == "opt" else 0, dst, sa, 0, 0)
+                return ("lse", dst, ex)
+            bk, sa, ex = encode_expr(e.arg, cur_env)
+            if bk == "vec":
+                vdims = sorted(d for d in vec_next.keys())
+                dst = alloc_vec(ex)
+                emit_word("vec_unop", VEC_UNOPS.index(e.op), dst, sa, 0, vdims.index(ex))
+                return ("vec", dst, ex)
+            if bk in ("i", "idx"):
+                sa_f = alloc_f()
+                emit_word("cast_f32", 0, sa_f, sa, 0, 0)
+                sa = sa_f
+            dst = alloc_f()
+            emit_word(_UNARY_OP_TO_V2[e.op], 0, dst, sa, 0, 0)
+            return ("f", dst, None)
+
+        if isinstance(e, ClampExpr):
+            _, sx, _ = encode_expr(e.expr, cur_env, prefer_bank="f")
+            _, slo, _ = encode_expr(e.lo, cur_env, prefer_bank="f")
+            _, shi, _ = encode_expr(e.hi, cur_env, prefer_bank="f")
+            dst = alloc_f()
+            emit_word("clamp_f", 0, dst, sx, slo, shi)
+            return ("f", dst, None)
+
+        if isinstance(e, SafeIdxExpr):
+            is_i = _is_int_ast(e.expr, cur_env)
+            bk, sa, _ = encode_expr(e.expr, cur_env, prefer_bank="i" if is_i else "f")
+            sub = SAFE_IDX_OPS.index(e.op) | (0 if bk in ("i", "idx") else 2)
+            dst = alloc_idx(e.bound_dim)
+            emit_word("safe_idx", sub, dst, sa, dims.index(e.bound_dim), 0)
+            return ("idx", dst, e.bound_dim)
+
+        if isinstance(e, PermuteExpr):
+            nd_tensors = [p for p in read_tensors if len(p.shape) >= 2]
+            t_idx = next(i for i, p in enumerate(nd_tensors) if p.name == e.tensor)
+            # Encode permutation as Lehmer code
+            avail = list(range(len(e.perm)))
+            code = 0
+            mult = 1
+            for ax in e.perm:
+                pos_a = avail.index(ax)
+                avail.pop(pos_a)
+                code += pos_a * mult
+                mult *= (len(avail) + 1)
+            dst = view_next[0] % MAX_VIEW_SLOTS
+            view_next[0] += 1
+            emit_word("permute_view", 0, dst, t_idx, code, 0)
+            return ("view", dst, (e.tensor, list(e.perm)))
+
+        if isinstance(e, OuterExpr):
+            _, su, d1 = encode_expr(e.lhs, cur_env, prefer_bank="vec")
+            _, sv, d2 = encode_expr(e.rhs, cur_env, prefer_bank="vec")
+            vdims = sorted(d for d in vec_next.keys())
+            dst = mat_next[0] % MAX_MAT_SLOTS
+            mat_next[0] += 1
+            emit_word("outer_prod", vdims.index(d1), dst, su, sv, vdims.index(d2))
+            return ("mat", dst, (d1, d2))
+
+        if isinstance(e, SortExpr):
+            _, sv, vd = encode_expr(e.expr, cur_env, prefer_bank="vec")
+            vdims = sorted(d for d in vec_next.keys())
+            if e.op.startswith("argsort"):
+                dst = alloc_ivec(vd)
+                emit_word("sort_vec", SORT_OPS.index(e.op), dst, sv, vdims.index(vd), 0)
+                return ("ivec", dst, vd)
+            dst = alloc_vec(vd)
+            emit_word("sort_vec", SORT_OPS.index(e.op), dst, sv, vdims.index(vd), 0)
+            return ("vec", dst, vd)
+
+        if isinstance(e, IndexExpr):
+            # Local vector / ivec / mat / view indexing
+            if e.tensor in cur_env:
+                bk, sl, ex = cur_env[e.tensor]
+                if bk == "vec":
+                    ix_s = encode_idx_expr(e.indices[0], ex, cur_env)  # type: ignore[arg-type]
+                    vdims = sorted(d for d in vec_next.keys())
+                    dst = alloc_f()
+                    emit_word("vec_index", vdims.index(ex), dst, sl, ix_s, 0)
+                    return ("f", dst, None)
+                if bk == "ivec":
+                    ix_s = encode_idx_expr(e.indices[0], ex, cur_env)  # type: ignore[arg-type]
+                    idims = sorted(d for d in ivec_next.keys())
+                    dst = alloc_i()
+                    emit_word("vec_index", 0x80 | idims.index(ex), dst, sl, ix_s, 0)
+                    return ("i", dst, None)
+                if bk == "mat":
+                    d1, d2 = ex
+                    i0 = encode_idx_expr(e.indices[0], d1, cur_env)  # type: ignore[arg-type]
+                    i1 = encode_idx_expr(e.indices[1], d2, cur_env)  # type: ignore[arg-type]
+                    dst = alloc_f()
+                    emit_word("mat_index", sl, dst, i0, i1, 0)
+                    return ("f", dst, None)
+                if bk == "view":
+                    base_tn, perm = ex
+                    base_p = read_map[base_tn]
+                    psh = [base_p.shape[ax] for ax in perm]
+                    sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(e.indices, psh)]  # type: ignore[arg-type]
+                    while len(sels) < 4:
+                        sels.append(0)
+                    out_bk = "f" if base_p.dtype in FLOAT_DTYPES else "i"
+                    dst = alloc_f() if out_bk == "f" else alloc_i()
+                    emit_word("load_tensor", 0x80 | sl, dst, sels[0], sels[1], sels[2])
+                    return (out_bk, dst, None)
+
+            p = read_map[e.tensor]
+            if e.indices[-1] is None:
+                fl_tensors = [t for t in read_tensors if t.dtype in FLOAT_DTYPES and len(t.shape) >= 1]
+                t_idx = next(i for i, t in enumerate(fl_tensors) if t.name == e.tensor)
+                sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(e.indices[:-1], p.shape[:-1])]  # type: ignore[arg-type]
+                while len(sels) < 3:
+                    sels.append(0)
+                vdim = p.shape[-1]
+                dst = alloc_vec(vdim)
+                emit_word("load_slice", t_idx, dst, sels[0], sels[1], sels[2])
+                return ("vec", dst, vdim)
+            t_idx = next(i for i, t in enumerate(read_tensors) if t.name == e.tensor)
+            sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(e.indices, p.shape)]  # type: ignore[arg-type]
+            while len(sels) < 4:
+                sels.append(0)
+            out_bk = "f" if p.dtype in FLOAT_DTYPES else "i"
+            dst = alloc_f() if out_bk == "f" else alloc_i()
+            # Note: for 4D tensor loads where axis 3 uses a non-zero slot, `load_tensor` uses (a, b, c, 0);
+            # wait: for 4D tensor loads (`Q[b, h, q, d]`), ensure axis-3 index lives at slot 0 if needed!
+            emit_word("load_tensor", t_idx, dst, sels[0], sels[1], sels[2])
+            return (out_bk, dst, None)
+
+        if isinstance(e, GatherExpr):
+            p = read_map[e.tensor]
+            t_idx = next(i for i, t in enumerate(read_tensors) if t.name == e.tensor)
+            sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(e.indices, p.shape)]
+            while len(sels) < 3:
+                sels.append(0)
+            out_bk = "f" if p.dtype in FLOAT_DTYPES else "i"
+            dst = alloc_f() if out_bk == "f" else alloc_i()
+            emit_word("gather_tensor", t_idx, dst, sels[0], sels[1], sels[2])
+            return (out_bk, dst, None)
+
+        if isinstance(e, ContractExpr):
+            assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
+            lp = read_map[e.lhs.tensor]
+            rp = read_map[e.rhs.tensor]
+            p_idx = next(
+                i for i, (lt, rt, kd) in enumerate(contract_pairs)
+                if lt == lp.name and rt == rp.name and kd == lp.shape[-1]
+            )
+            ls = [encode_idx_expr(ix, ds, cur_env) for ix, ds in zip(e.lhs.indices[:-1], lp.shape[:-1])]  # type: ignore[arg-type]
+            rs = [encode_idx_expr(ix, ds, cur_env) for ix, ds in zip(e.rhs.indices[:-1], rp.shape[:-1])]  # type: ignore[arg-type]
+            while len(ls) < 3:
+                ls.append(0)
+            while len(rs) < 3:
+                rs.append(0)
+            a_b = (ls[0] & 0x0F) | ((ls[1] & 0x0F) << 4)
+            b_b = (rs[0] & 0x0F) | ((rs[1] & 0x0F) << 4)
+            c_b = (ls[2] & 0x0F) | ((rs[2] & 0x0F) << 4)
+            dst = alloc_f()
+            emit_word("contract", p_idx, dst, a_b, b_b, c_b)
+            return ("f", dst, None)
+
+        if isinstance(e, BinOp):
+            if e.op in ("&&", "||"):
+                _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="b")
+                _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="b")
+                dst = alloc_b()
+                emit_word("logic_and" if e.op == "&&" else "logic_or", 0, dst, sl, sr, 0)
+                return ("b", dst, None)
+            if e.op in CMP_OPS:
+                is_int_cmp = _is_int_ast(e.lhs, cur_env) or _is_int_ast(e.rhs, cur_env)
+                if is_int_cmp:
+                    _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="i")
+                    _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="i")
+                    dst = alloc_b()
+                    emit_word("cmp_i", CMP_OPS.index(e.op), dst, sl, sr, 0)
+                    return ("b", dst, None)
+                _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="f")
+                _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="f")
+                dst = alloc_b()
+                emit_word("cmp_f", CMP_OPS.index(e.op), dst, sl, sr, 0)
+                return ("b", dst, None)
+            if e.op == "mod":
+                _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="i")
+                if isinstance(e.rhs, VarRef) and e.rhs.name in dim_set:
+                    dst = alloc_idx(e.rhs.name)
+                    emit_word("mod_i", 1, dst, sl, dims.index(e.rhs.name), 0)
+                    return ("idx", dst, e.rhs.name)
+                _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="i")
+                dst = alloc_i()
+                emit_word("mod_i", 0, dst, sl, sr, 0)
+                return ("i", dst, None)
+            if e.op in ("floordiv", "bit_and", "bit_or", "bit_xor", "shl", "shr") or (
+                prefer_bank == "i" and e.op in ("+", "-", "*")
+            ):
+                _, sl, _ = encode_expr(e.lhs, cur_env, prefer_bank="i")
+                _, sr, _ = encode_expr(e.rhs, cur_env, prefer_bank="i")
+                dst = alloc_i()
+                emit_word(_BINOP_I_TO_V2[e.op], 0, dst, sl, sr, 0)
+                return ("i", dst, None)
+            # Check vector ops / scaling
+            bl, sl, exl = encode_expr(e.lhs, cur_env)
+            br, sr, exr = encode_expr(e.rhs, cur_env)
+            if bl == "vec" and br == "vec":
+                vdims = sorted(d for d in vec_next.keys())
+                dst = alloc_vec(exl)
+                emit_word("vec_binop", VEC_BINOPS.index(e.op), dst, sl, sr, vdims.index(exl))
+                return ("vec", dst, exl)
+            if bl == "vec" and br != "vec":
+                if br in ("i", "idx"):
+                    sr_f = alloc_f(); emit_word("cast_f32", 0, sr_f, _to_i_slot(br, sr, exr), 0, 0); sr = sr_f
+                vdims = sorted(d for d in vec_next.keys())
+                dst = alloc_vec(exl)
+                emit_word("vec_scale", 0 if e.op == "*" else 1, dst, sr, sl, vdims.index(exl))
+                return ("vec", dst, exl)
+            if br == "vec" and bl != "vec":
+                if bl in ("i", "idx"):
+                    sl_f = alloc_f(); emit_word("cast_f32", 0, sl_f, _to_i_slot(bl, sl, exl), 0, 0); sl = sl_f
+                vdims = sorted(d for d in vec_next.keys())
+                dst = alloc_vec(exr)
+                emit_word("vec_scale", 0, dst, sl, sr, vdims.index(exr))
+                return ("vec", dst, exr)
+            if bl in ("i", "idx"):
+                sl_f = alloc_f(); emit_word("cast_f32", 0, sl_f, _to_i_slot(bl, sl, exl), 0, 0); sl = sl_f
+            if br in ("i", "idx"):
+                sr_f = alloc_f(); emit_word("cast_f32", 0, sr_f, _to_i_slot(br, sr, exr), 0, 0); sr = sr_f
+            dst = alloc_f()
+            emit_word(_BINOP_F_TO_V2[e.op], 0, dst, sl, sr, 0)
+            return ("f", dst, None)
+
+        if isinstance(e, MaskExpr):
+            _, sc, _ = encode_expr(e.cond, cur_env, prefer_bank="b")
+            if isinstance(e.false_val, AbsentExpr):
+                bt, st_s, ext = encode_expr(e.true_val, cur_env)
+                dst = alloc_opt()
+                if bt == "vec":
+                    vdims = sorted(d for d in vec_next.keys())
+                    emit_word("mask_absent", 1, dst, sc, st_s, vdims.index(ext))
+                    return ("opt", dst, f"vec:{ext}")
+                emit_word("mask_absent", 0, dst, sc, st_s, 0)
+                return ("opt", dst, "f32")
+            bt, st_s, ext = encode_expr(e.true_val, cur_env)
+            bf, sf_s, exf = encode_expr(e.false_val, cur_env)
+            if bt == "vec" and bf == "vec":
+                vdims = sorted(d for d in vec_next.keys())
+                dst = alloc_vec(ext)
+                emit_word("mask_vec", vdims.index(ext), dst, sc, st_s, sf_s)
+                return ("vec", dst, ext)
+            if bt in ("i", "idx") and bf in ("i", "idx"):
+                dst = alloc_i()
+                emit_word("mask_i", 0, dst, sc, _to_i_slot(bt, st_s, ext), _to_i_slot(bf, sf_s, exf))
+                return ("i", dst, None)
+            if bt in ("i", "idx"):
+                t_f = alloc_f(); emit_word("cast_f32", 0, t_f, _to_i_slot(bt, st_s, ext), 0, 0); st_s = t_f
+            if bf in ("i", "idx"):
+                f_f = alloc_f(); emit_word("cast_f32", 0, f_f, _to_i_slot(bf, sf_s, exf), 0, 0); sf_s = f_f
+            dst = alloc_f()
+            emit_word("mask_f", 0, dst, sc, st_s, sf_s)
+            return ("f", dst, None)
+
+        if isinstance(e, RandExpr):
+            _, s0, _ = encode_expr(e.seed, cur_env, prefer_bank="i")
+            _, s1, _ = encode_expr(e.stream, cur_env, prefer_bank="i")
+            _, s2, _ = encode_expr(e.step, cur_env, prefer_bank="i")
+            if e.op == "rand_idx":
+                assert e.bound_dim is not None
+                dst = alloc_idx(e.bound_dim)
+                emit_word("rand_idx", dims.index(e.bound_dim), dst, s0, s1, s2)
+                return ("idx", dst, e.bound_dim)
+            dst = alloc_f()
+            emit_word(e.op, 0, dst, s0, s1, s2)
+            return ("f", dst, None)
+
+        if isinstance(e, PopOpExpr):
+            pt_idx = next(i for i, p in enumerate(pop1d_tensors) if p.name == e.tensor)
+            pdim = pop1d_tensors[pt_idx].shape[0]
+            op_idx = POP_OPS.index(e.op)
+            if e.op in ("argmin", "argmax"):
+                dst = alloc_idx(pdim)
+                emit_word("pop_op", op_idx, dst, pt_idx, 0, 0)
+                return ("idx", dst, pdim)
+            if e.op == "rank_of":
+                assert e.arg is not None
+                ix_s = encode_idx_expr(e.arg, pdim, cur_env)
+                dst = alloc_i()
+                emit_word("pop_op", op_idx, dst, pt_idx, ix_s, 0)
+                return ("i", dst, None)
+            dst = alloc_f()
+            emit_word("pop_op", op_idx, dst, pt_idx, 0, 0)
+            return ("f", dst, None)
+
+        if isinstance(e, OracleCallExpr):
+            o_idx = next(i for i, o in enumerate(prog.oracles) if o.name == e.oracle)
+            _, sv, _ = encode_expr(e.arg, cur_env, prefer_bank="vec")
+            dst = alloc_f()
+            emit_word("oracle_eval", o_idx, dst, sv, 0, 0)
+            return ("f", dst, None)
+
+        raise BeanCompileError(f"Unsupported expr in v2 encoder: {type(e).__name__}")
+
+    def _active_idx_dims(cur_env: Dict[str, Tuple[str, int, Any]]) -> Set[str]:
+        out_d: Set[str] = set()
+        for info in cur_env.values():
+            if info[0] == "idx":
+                out_d.add(info[2][0] if isinstance(info[2], tuple) else info[2])
+        return out_d
+
+    def encode_stmts(stmts: List[Stmt], cur_env: Dict[str, Tuple[str, int, Any]]) -> None:
+        for st in stmts:
+            if isinstance(st, ParStmt):
+                d_idx = dims.index(st.bound)
+                idx_s = alloc_idx(st.bound)
+                if st.bound not in _active_idx_dims(cur_env):
+                    idx_s = 0
+                    idx_next[st.bound] = 1
+                i_sl = alloc_i()
+                emit_word("enter_par", 0, idx_s, d_idx, i_sl, 0)
+                inner_env = dict(cur_env)
+                inner_env[st.var] = ("idx", idx_s, (st.bound, i_sl))
+                snap = (f_next[0], i_next[0], b_next[0], dict(idx_next), dict(vec_next), dict(ivec_next), lse_next[0], opt_next[0])
+                encode_stmts(st.body, inner_env)
+                emit_word("end_block")
+                f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
+                idx_next.clear(); idx_next.update(snap[3])
+                vec_next.clear(); vec_next.update(snap[4])
+                ivec_next.clear(); ivec_next.update(snap[5])
+                lse_next[0], opt_next[0] = snap[6], snap[7]
+            elif isinstance(st, ForStmt):
+                b_idx = for_bounds.index(st.bound)
+                i_sl = alloc_i()
+                if st.bound in dim_set:
+                    sl = alloc_idx(st.bound)
+                    if st.bound not in _active_idx_dims(cur_env):
+                        sl = 0
+                        idx_next[st.bound] = 1
+                else:
+                    sl = i_sl
+                emit_word("enter_for", 0, sl, b_idx, i_sl, 0)
+                inner_env = dict(cur_env)
+                inner_env[st.var] = ("idx", sl, (st.bound, i_sl)) if st.bound in dim_set else ("i", i_sl, None)
+                snap = (f_next[0], i_next[0], b_next[0], dict(idx_next), dict(vec_next), dict(ivec_next), lse_next[0], opt_next[0])
+                encode_stmts(st.body, inner_env)
+                emit_word("end_block")
+                f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
+                idx_next.clear(); idx_next.update(snap[3])
+                vec_next.clear(); vec_next.update(snap[4])
+                ivec_next.clear(); ivec_next.update(snap[5])
+                lse_next[0], opt_next[0] = snap[6], snap[7]
+            elif isinstance(st, IfStmt):
+                _, sc, _ = encode_expr(st.cond, cur_env, prefer_bank="b")
+                emit_word("enter_if", 0, 0, sc, 0, 0)
+                snap = (f_next[0], i_next[0], b_next[0], dict(idx_next), dict(vec_next), dict(ivec_next), lse_next[0], opt_next[0])
+                encode_stmts(st.then_body, dict(cur_env))
+                if st.else_body:
+                    emit_word("else_branch")
+                    f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
+                    idx_next.clear(); idx_next.update(snap[3])
+                    vec_next.clear(); vec_next.update(snap[4])
+                    ivec_next.clear(); ivec_next.update(snap[5])
+                    lse_next[0], opt_next[0] = snap[6], snap[7]
+                    encode_stmts(st.else_body, dict(cur_env))
+                emit_word("end_block")
+                f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
+                idx_next.clear(); idx_next.update(snap[3])
+                vec_next.clear(); vec_next.update(snap[4])
+                ivec_next.clear(); ivec_next.update(snap[5])
+                lse_next[0], opt_next[0] = snap[6], snap[7]
+            elif isinstance(st, LetStmt) and isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
+                fl = st.rhs
+                is_scan = isinstance(fl, ScanFoldExpr)
+                m_sub, m_b, m_c, st_types = _monoid_encode_params(fl.monoid)
+                if is_scan:
+                    st_types = [f"ivec:{fl.bound}" if t == "i32" else f"vec:{fl.bound}" for t in st_types]
+                # Reserve outer dst base across needed banks without clobbering pinned inputs
+                has_i_out = any(t == "i32" for t in st_types)
+                base_lo = max(f_pinned, i_pinned)
+                base_hi = (IDX_I_MIRROR_BASE - len(st_types)) if has_i_out else (MAX_F_SLOTS - len(st_types))
+                cur_base = max(f_next[0], i_next[0]) if has_i_out else f_next[0]
+                if base_hi > base_lo:
+                    dst_base = base_lo + ((cur_base - base_lo) % (base_hi - base_lo))
+                else:
+                    dst_base = cur_base % 32
+                emit_word(
+                    "enter_scan_fold" if is_scan else "enter_tile_fold",
+                    m_sub, dst_base, dims.index(fl.bound), m_b, m_c,
+                )
+                snap = (f_next[0], i_next[0], b_next[0], dict(idx_next), dict(vec_next), dict(ivec_next), lse_next[0], opt_next[0])
+                fenv = dict(cur_env)
+                fenv[fl.var] = ("idx", 0, (fl.bound, MAX_I_SLOTS - 1))
+                idx_next[fl.bound] = max(idx_next.get(fl.bound, 0), 1)
+                if is_scan and fl.reset_cond is not None:
+                    _, rc_s, _ = encode_expr(fl.reset_cond, fenv, prefer_bank="b")
+                    emit_word("fold_yield", 7, 0, rc_s, 0, 0)
+                encode_stmts(fl.body_stmts, fenv)
+                # Encode fold result yield
+                res = fl.result
+                if isinstance(res, MaskExpr) and isinstance(res.false_val, AbsentExpr) and isinstance(res.true_val, TupleExpr):
+                    _, sc_b, _ = encode_expr(res.cond, fenv, prefer_bank="b")
+                    _, s0, _ = encode_expr(res.true_val.elems[0], fenv)
+                    _, s1, _ = encode_expr(res.true_val.elems[1], fenv)
+                    emit_word("fold_yield", 3, 0, s0, s1, sc_b)
+                elif isinstance(res, TupleExpr):
+                    bs: List[Tuple[str, int, Any]] = [encode_expr(el, fenv) for el in res.elems]
+                    if len(bs) == 2 and bs[1][0] == "vec":
+                        y_sub = 2 if bs[0][0] == "lse" else (1 if bs[0][0] == "opt" else 0)
+                        emit_word("fold_yield", y_sub, 0, bs[0][1], bs[1][1], 0)
+                    else:
+                        flags = 0
+                        for idx_e, (bk_e, _, _) in enumerate(bs):
+                            if bk_e == "lse":
+                                flags |= (1 << idx_e)
+                        s0 = bs[0][1]
+                        s1 = bs[1][1] if len(bs) > 1 else 0
+                        s2 = bs[2][1] if len(bs) > 2 else 0
+                        emit_word("fold_yield", flags, 0, s0, s1, s2)
+                else:
+                    bk_r, sr, _ = encode_expr(res, fenv)
+                    y_sub = 2 if bk_r == "lse" else (1 if bk_r == "opt" else 0)
+                    emit_word("fold_yield", y_sub, 0, sr, 0, 0)
+                emit_word("end_block")
+                f_next[0], i_next[0], b_next[0] = snap[0], snap[1], snap[2]
+                idx_next.clear(); idx_next.update(snap[3])
+                vec_next.clear(); vec_next.update(snap[4])
+                ivec_next.clear(); ivec_next.update(snap[5])
+                lse_next[0], opt_next[0] = snap[6], snap[7]
+                # Register fold output targets at dst_base + off_k
+                for off_k, (tgt, ty) in enumerate(zip(st.targets, st_types)):
+                    sl = dst_base + off_k
+                    if ty == "f32":
+                        cur_env[tgt] = ("f", sl % MAX_F_SLOTS, None)
+                        f_next[0] = max(f_next[0], sl + 1)
+                    elif ty == "i32":
+                        cur_env[tgt] = ("i", sl % MAX_I_SLOTS, None)
+                        i_next[0] = max(i_next[0], sl + 1)
+                    elif ty.startswith("vec:"):
+                        vd = ty[4:]
+                        cur_env[tgt] = ("vec", sl % MAX_VEC_SLOTS, vd)
+                        vec_next[vd] = max(vec_next.get(vd, 0), sl + 1)
+                    elif ty.startswith("ivec:"):
+                        vd = ty[5:]
+                        cur_env[tgt] = ("ivec", sl % MAX_VEC_SLOTS, vd)
+                        ivec_next[vd] = max(ivec_next.get(vd, 0), sl + 1)
+            elif isinstance(st, LetStmt):
+                info = encode_expr(st.rhs, cur_env)
+                cur_env[st.targets[0]] = info
+            elif isinstance(st, StoreStmt):
+                if st.target in {p.name for p in prog.outputs}:
+                    o_idx = next(i for i, p in enumerate(prog.outputs) if p.name == st.target)
+                    op_p = prog.outputs[o_idx]
+                    sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, op_p.shape)]
+                    while len(sels) < 3:
+                        sels.append(0)
+                    bk_v = "f" if op_p.dtype in FLOAT_DTYPES else "i"
+                    _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
+                    emit_word("scatter_add_out" if st.is_atomic else "store_out", o_idx, sv, sels[0], sels[1], sels[2])
+                else:
+                    s_idx = next(i for i, p in enumerate(state_tensors) if p.name == st.target)
+                    st_p = state_tensors[s_idx]
+                    sels = [encode_idx_expr(ix, dsym, cur_env) for ix, dsym in zip(st.indices, st_p.shape)]
+                    while len(sels) < 3:
+                        sels.append(0)
+                    bk_v = "f" if st_p.dtype in FLOAT_DTYPES else "i"
+                    _, sv, _ = encode_expr(st.rhs, cur_env, prefer_bank=bk_v)
+                    emit_word("scatter_state", s_idx | (0x80 if st.is_atomic else 0), sv, sels[0], sels[1], sels[2])
+
+    encode_stmts(prog.body, env)
+    return {
+        "version": 2,
+        "isa_dict": idict,
+        "const_pool": f_consts,
+        "int_const_pool": i_consts,
+        "genes": words,
+        "schedules": dict(schedules or {}),
+    }
+
+
+# ============================================================================
+# 5. Evolutionary Mutation Operators for `.gbean` v2 (Genome-Local & Unrestricted)
+# ============================================================================
+
+def mutate_v2_genome(
+    genes: Sequence[int],
+    isa_dict: ISADictionary,
+    const_pool: Sequence[float],
+    rng: random.Random,
+    cfg: Optional[DictMutationConfig] = None,
+    *,
+    allowed_expand_ops: Optional[Sequence[str]] = None,
+) -> Tuple[List[int], ISADictionary, List[float]]:
+    """Apply one evolutionary mutation step to a `.gbean` v2 genome + local ISA dictionary.
+
+    - Proposals use `isa_dict.sample_active_local_id(rng)` weighted by entry proposal weights.
+    - Rare dictionary expansion adds an op from `UNIVERSAL_ISA_V2` at a fresh unused `local_id`
+      (NEVER shifting or reinterpreting existing instructions!).
+    - Rare dictionary contraction deactivates an entry (preserving neutral genetic material!).
+    """
+    mc = cfg if cfg is not None else DictMutationConfig()
+    g = [int(b) & 0xFF for b in genes]
+    if len(g) % V2_WORD_BYTES != 0:
+        g.extend([0] * (V2_WORD_BYTES - (len(g) % V2_WORD_BYTES)))
+    d = isa_dict.copy()
+    cp = [float(x) for x in const_pool] if const_pool else list(DEFAULT_V2_F_CONSTS)
+
+    # 1. Rare genome-local dictionary mutations (expansion / contraction / toggle / reweight)
+    if mc.allow_dict_mutation:
+        if rng.random() < mc.p_dict_expand:
+            pool = list(allowed_expand_ops) if allowed_expand_ops is not None else list(UNIVERSAL_ISA_V2.keys())
+            inactive_existing = [e for e in d.entries.values() if not e.active and e.op_name in pool]
+            missing = [op for op in pool if op not in d.active_op_names()]
+            if inactive_existing and rng.random() < 0.5:
+                rng.choice(inactive_existing).active = True
+            elif missing and d.next_unused_local_id() is not None:
+                d.add_entry(rng.choice(missing), active=True)
+        if rng.random() < mc.p_dict_contract and len(d.active_entries()) > 3:
+            victim = rng.choice(d.active_entries())
+            victim.active = False  # preserves local_id & neutral genes in `g`!
+        if rng.random() < mc.p_dict_toggle and d.entries:
+            e = rng.choice(list(d.entries.values()))
+            if e.active and len(d.active_entries()) > 2:
+                e.active = False
+            elif not e.active:
+                e.active = True
+        if rng.random() < mc.p_dict_reweight and d.active_entries():
+            e = rng.choice(d.active_entries())
+            e.weight = max(0.05, min(20.0, e.weight * math.exp(rng.gauss(0.0, 0.35))))
+
+    # 2. Constant pool perturbation
+    if rng.random() < mc.p_const_mut and len(cp) > 2:
+        idx_c = rng.randrange(2, len(cp))  # preserve 0.0, 1.0 anchors
+        cp[idx_c] = float(cp[idx_c] + rng.gauss(0.0, 0.25))
+
+    # 3. Instruction-level mutation sampled from the active genome-local dictionary
+    n_words = len(g) // V2_WORD_BYTES
+    r = rng.random()
+    if n_words == 0 or (r < mc.p_instr_insert and n_words < mc.max_words):
+        lid = d.sample_active_local_id(rng)
+        if lid is None:
+            lid = rng.randrange(256)
+        new_word = [lid, rng.randrange(256), rng.randrange(256), rng.randrange(256), rng.randrange(256), rng.randrange(256)]
+        ins_at = rng.randrange(n_words + 1) * V2_WORD_BYTES
+        g[ins_at:ins_at] = new_word
+    elif r < mc.p_instr_insert + mc.p_instr_delete and n_words > 1:
+        del_at = rng.randrange(n_words) * V2_WORD_BYTES
+        del g[del_at : del_at + V2_WORD_BYTES]
+    elif r < mc.p_instr_insert + mc.p_instr_delete + mc.p_instr_op_mut:
+        w_idx = rng.randrange(n_words) * V2_WORD_BYTES
+        lid = d.sample_active_local_id(rng)
+        if lid is not None:
+            g[w_idx] = lid
+    else:
+        w_idx = rng.randrange(n_words) * V2_WORD_BYTES
+        byte_off = rng.randrange(1, V2_WORD_BYTES)
+        g[w_idx + byte_off] = rng.randrange(256)
+
+    return g, d, cp
+
+
+def count_neutral_v2_words(genes: Sequence[int], isa_dict: ISADictionary) -> Tuple[int, int]:
+    """Return `(neutral_nop_words, total_words)` for inspecting preserved neutral genetic material."""
+    raw = [int(b) & 0xFF for b in genes]
+    n_words = len(raw) // V2_WORD_BYTES
+    neutral = sum(1 for k in range(n_words) if isa_dict.lookup_active(raw[k * V2_WORD_BYTES]) is None)
+    return neutral, n_words

@@ -673,28 +673,41 @@ def AlgInitEnv.toAlgKIRState {V : Type} (layout : VMLayout) (env : AlgInitEnv V)
     oracles := env.oracles, env := initEnv, budget := env.budget, tensorShapes := env.tensorShapes }
 
 def parseKUnOp : String → Option UnOp
-  | "-"     => some .neg
-  | "exp"   => some .exp
-  | "log"   => some .log
-  | "sqrt"  => some .sqrt
-  | "rsqrt" => some .rsqrt
-  | "tanh"  => some .tanh
-  | "abs"   => some .abs
-  | "sin"   => some .sin
-  | "cos"   => some .cos
-  | "erf"   => some .erf
-  | _       => none
+  | "-"          => some .neg
+  | "exp"        => some .exp
+  | "log"        => some .log
+  | "log1p"      => some .log1p
+  | "expm1"      => some .expm1
+  | "sqrt"       => some .sqrt
+  | "rsqrt"      => some .rsqrt
+  | "tanh"       => some .tanh
+  | "sigmoid"    => some .sigmoid
+  | "softplus"   => some .softplus
+  | "logsigmoid" => some .logsigmoid
+  | "abs"        => some .abs
+  | "sin"        => some .sin
+  | "cos"        => some .cos
+  | "erf"        => some .erf
+  | "floor"      => some .floor
+  | "ceil"       => some .ceil
+  | "round"      => some .round
+  | "trunc"      => some .trunc
+  | "stop_grad"  => some .stopGrad
+  | _            => none
 
 def parseKBinOp : String → Option BinOp
-  | "+"        => some .add
-  | "-"        => some .sub
-  | "*"        => some .mul
-  | "/"        => some .div
-  | "floordiv" => some .floorDiv
-  | "mod"      => some .mod
-  | "max"      => some .max
-  | "min"      => some .min
-  | _          => none
+  | "+"                => some .add
+  | "-"                => some .sub
+  | "*"                => some .mul
+  | "/"                => some .div
+  | "floordiv"         => some .floorDiv
+  | "mod"              => some .mod
+  | "max"              => some .max
+  | "min"              => some .min
+  | "pow"              => some .pow
+  | "quant_i8"         => some .quantI8
+  | "straight_through" => some .straightThrough
+  | _                  => none
 
 def parseKCmpOp : String → Option CmpOp
   | "<"  => some .lt

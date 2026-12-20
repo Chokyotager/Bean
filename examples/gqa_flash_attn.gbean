@@ -1,0 +1,8 @@
+// Universal-ISA .gbean v2 encoding of examples/gqa_flash_attn.bean
+// Hardware schedules (@cuda/@cpu/@rocm) remain separate from mathematical semantics.
+version 2
+sig gqa_flash_attn(Q: f32[B, H, N, D], K: f32[B, H_kv, M, D], V: f32[B, H_kv, M, D], head_scale: f32[H], causal: i32, gqa_groups: i32) -> (O: f32[B, H, N, D], LSE: f32[B, H, N])
+isa_dict 0:enter_par:1:1.2 1:floordiv_i:1:0.8 2:safe_idx:1:0.9 3:vec_index:1:1.1 4:enter_tile_fold:1:1.2 5:contract:1:1.4 6:mul_f:1:1.6 7:const_i:1:0.8 8:cmp_i:1:1 9:logic_or:1:0.7 10:const_f:1:1.2 11:neg_f:1:1.1 12:mask_f:1:1.1 13:lift_lse:1:0.8 14:load_slice:1:1 15:fold_yield:1:1.3 16:end_block:1:1.4 17:log_f:1:1 18:add_f:1:1.5 19:store_out:1:1.5 20:div_f:1:1.2
+consts 0.0 1.0 -1.0 0.5 2.0 -0.5 0.25 0.1 0.79788456 0.044715 0.70710678 1e-05 -1e+30 10.0 0.01 -2.0 1e+30
+iconsts 0 1 2 -1 4 8 16 32
+gene 0 0 0 0 12 0 0 0 0 1 13 0 0 0 0 2 14 0 1 0 15 13 5 0 2 0 0 15 4 0 3 0 14 0 0 0 4 8 15 5 3 0 5 1 15 0 0 0 6 0 16 15 14 0 7 1 16 0 0 0 8 4 2 4 16 0 8 1 3 63 14 0 9 0 4 2 3 0 10 0 17 16 0 0 11 0 18 17 0 0 12 0 19 4 16 18 13 0 0 19 0 0 14 2 0 0 0 0 15 2 0 0 0 0 16 0 0 0 0 0 17 0 17 16 0 0 18 0 18 15 17 0 19 1 18 0 0 0 0 0 0 3 16 0 3 0 19 1 0 0 20 0 20 19 16 0 19 0 20 0 0 0 16 0 0 0 0 0 16 0 0 0 0 0 16 0 0 0 0 0 16 0 0 0 0 0

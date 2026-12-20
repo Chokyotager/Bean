@@ -23,10 +23,10 @@ import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from bean_ast import (
-    BeanCompileError, BeanProgram, BinOp, ContractExpr, Expr, ForStmt,
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
-    OracleDecl, Param, ParStmt, PopOpExpr, RandExpr, SafeIdxExpr, Stmt,
-    StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
+    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
 from bean_typecheck import TypedProgram, typecheck_program
 from bean_gbean import GBeanFile
@@ -332,6 +332,8 @@ def _eval_binop_const(op: str, l: float, r: float) -> Optional[float]:
 
 def is_total_pure(e: Expr, preserve_faults: bool = True) -> bool:
     """Return True iff evaluating `e` has zero side effects (no oracle) and cannot fault."""
+    if isinstance(e, AbsentExpr):
+        return True
     if isinstance(e, NumLit):
         return (not preserve_faults) or math.isfinite(e.value)
     if isinstance(e, VarRef):
@@ -348,6 +350,25 @@ def is_total_pure(e: Expr, preserve_faults: bool = True) -> bool:
         )
     if isinstance(e, SafeIdxExpr):
         return is_total_pure(e.expr, preserve_faults)
+    if isinstance(e, ClampExpr):
+        return (
+            is_total_pure(e.expr, preserve_faults)
+            and is_total_pure(e.lo, preserve_faults)
+            and is_total_pure(e.hi, preserve_faults)
+        )
+    if isinstance(e, OuterExpr):
+        return is_total_pure(e.lhs, preserve_faults) and is_total_pure(e.rhs, preserve_faults)
+    if isinstance(e, PermuteExpr):
+        return True
+    if isinstance(e, SortExpr):
+        return is_total_pure(e.expr, preserve_faults)
+    if isinstance(e, ScanFoldExpr):
+        if e.reset_cond is not None and not is_total_pure(e.reset_cond, preserve_faults):
+            return False
+        return (
+            all(isinstance(s, LetStmt) and is_total_pure(s.rhs, preserve_faults) for s in e.body_stmts)
+            and is_total_pure(e.result, preserve_faults)
+        )
     if isinstance(e, PopOpExpr):
         return e.arg is None or is_total_pure(e.arg, preserve_faults)
     if isinstance(e, OracleCallExpr):
@@ -435,7 +456,7 @@ def _stmt_has_side_effect_or_fault(s: Stmt, preserve_faults: bool) -> bool:
 
 
 def _collect_free_vars_expr(e: Expr, out: Set[str]) -> None:
-    if isinstance(e, NumLit):
+    if isinstance(e, (NumLit, AbsentExpr)):
         return
     if isinstance(e, VarRef):
         out.add(e.name)
@@ -479,6 +500,26 @@ def _collect_free_vars_expr(e: Expr, out: Set[str]) -> None:
         _collect_free_vars_expr(e.step, out)
     elif isinstance(e, SafeIdxExpr):
         _collect_free_vars_expr(e.expr, out)
+    elif isinstance(e, ClampExpr):
+        _collect_free_vars_expr(e.expr, out)
+        _collect_free_vars_expr(e.lo, out)
+        _collect_free_vars_expr(e.hi, out)
+    elif isinstance(e, OuterExpr):
+        _collect_free_vars_expr(e.lhs, out)
+        _collect_free_vars_expr(e.rhs, out)
+    elif isinstance(e, SortExpr):
+        _collect_free_vars_expr(e.expr, out)
+    elif isinstance(e, ScanFoldExpr):
+        inner: Set[str] = set()
+        if e.reset_cond is not None:
+            _collect_free_vars_expr(e.reset_cond, inner)
+        _collect_free_vars_stmts(e.body_stmts, inner)
+        _collect_free_vars_expr(e.result, inner)
+        bound: Set[str] = {e.var}
+        for st in e.body_stmts:
+            if isinstance(st, LetStmt):
+                bound.update(st.targets)
+        out.update(inner - bound)
     elif isinstance(e, PopOpExpr):
         if e.arg is not None:
             _collect_free_vars_expr(e.arg, out)
@@ -573,6 +614,18 @@ def _rename_expr(e: Expr, env: Dict[str, str]) -> Expr:
         return RandExpr(e.op, _rename_expr(e.seed, env), _rename_expr(e.stream, env), _rename_expr(e.step, env), e.bound_dim)
     if isinstance(e, SafeIdxExpr):
         return SafeIdxExpr(e.op, _rename_expr(e.expr, env), e.bound_dim)
+    if isinstance(e, ClampExpr):
+        return ClampExpr(_rename_expr(e.expr, env), _rename_expr(e.lo, env), _rename_expr(e.hi, env))
+    if isinstance(e, OuterExpr):
+        return OuterExpr(_rename_expr(e.lhs, env), _rename_expr(e.rhs, env))
+    if isinstance(e, SortExpr):
+        return SortExpr(e.op, _rename_expr(e.expr, env))
+    if isinstance(e, ScanFoldExpr):
+        inner = dict(env)
+        inner.pop(e.var, None)
+        nrst = None if e.reset_cond is None else _rename_expr(e.reset_cond, inner)
+        nb, inner2 = _rename_stmts_scoped(e.body_stmts, inner)
+        return ScanFoldExpr(e.node_id, e.var, e.bound, e.monoid, nb, _rename_expr(e.result, inner2), nrst)
     if isinstance(e, PopOpExpr):
         return PopOpExpr(e.op, e.tensor, None if e.arg is None else _rename_expr(e.arg, env))
     if isinstance(e, OracleCallExpr):
@@ -671,6 +724,8 @@ def _capture_avoiding_splice(
 # ============================================================================
 
 def _expr_sort_key(e: Expr) -> str:
+    if isinstance(e, AbsentExpr):
+        return "0:absent"
     if isinstance(e, NumLit):
         return f"0:{_norm_zero(e.value):.17g}"
     if isinstance(e, VarRef):
@@ -695,6 +750,17 @@ def _expr_sort_key(e: Expr) -> str:
         return f"9:{e.op}({_expr_sort_key(e.seed)},{_expr_sort_key(e.stream)},{_expr_sort_key(e.step)},{e.bound_dim})"
     if isinstance(e, SafeIdxExpr):
         return f"A:{e.op}({_expr_sort_key(e.expr)},{e.bound_dim})"
+    if isinstance(e, ClampExpr):
+        return f"A1:clamp({_expr_sort_key(e.expr)},{_expr_sort_key(e.lo)},{_expr_sort_key(e.hi)})"
+    if isinstance(e, OuterExpr):
+        return f"A2:outer({_expr_sort_key(e.lhs)},{_expr_sort_key(e.rhs)})"
+    if isinstance(e, PermuteExpr):
+        return f"A3:permute({e.tensor},{e.perm})"
+    if isinstance(e, SortExpr):
+        return f"A4:{e.op}({_expr_sort_key(e.expr)})"
+    if isinstance(e, ScanFoldExpr):
+        rk = "" if e.reset_cond is None else _expr_sort_key(e.reset_cond)
+        return f"D2:scan({e.monoid},{e.bound},{rk},{_expr_sort_key(e.result)})"
     if isinstance(e, PopOpExpr):
         ak = "" if e.arg is None else _expr_sort_key(e.arg)
         return f"B:{e.op}({e.tensor},{ak})"
@@ -730,6 +796,8 @@ def _fold_and_simplify_expr(
     non_f32_vars: Set[str],
     copy_env: Optional[Dict[str, str]] = None,
 ) -> Expr:
+    if isinstance(e, AbsentExpr):
+        return e
     if isinstance(e, NumLit):
         nv = _norm_zero(e.value) if math.isfinite(e.value) else e.value
         return NumLit(nv)
@@ -1441,6 +1509,18 @@ def _count_var_uses_expr(e: Expr, target: str) -> int:
         )
     if isinstance(e, SafeIdxExpr):
         return _count_var_uses_expr(e.expr, target)
+    if isinstance(e, ClampExpr):
+        return _count_var_uses_expr(e.expr, target) + _count_var_uses_expr(e.lo, target) + _count_var_uses_expr(e.hi, target)
+    if isinstance(e, OuterExpr):
+        return _count_var_uses_expr(e.lhs, target) + _count_var_uses_expr(e.rhs, target)
+    if isinstance(e, SortExpr):
+        return _count_var_uses_expr(e.expr, target)
+    if isinstance(e, ScanFoldExpr):
+        if e.var == target:
+            return 0
+        inner_free: Set[str] = set()
+        _collect_free_vars_expr(e, inner_free)
+        return 2 if target in inner_free else 0
     if isinstance(e, PopOpExpr):
         return 0 if e.arg is None else _count_var_uses_expr(e.arg, target)
     if isinstance(e, OracleCallExpr):
@@ -1476,6 +1556,12 @@ def _subst_var_expr(e: Expr, target: str, repl: Expr) -> Expr:
         return RandExpr(e.op, _subst_var_expr(e.seed, target, repl), _subst_var_expr(e.stream, target, repl), _subst_var_expr(e.step, target, repl), e.bound_dim)
     if isinstance(e, SafeIdxExpr):
         return SafeIdxExpr(e.op, _subst_var_expr(e.expr, target, repl), e.bound_dim)
+    if isinstance(e, ClampExpr):
+        return ClampExpr(_subst_var_expr(e.expr, target, repl), _subst_var_expr(e.lo, target, repl), _subst_var_expr(e.hi, target, repl))
+    if isinstance(e, OuterExpr):
+        return OuterExpr(_subst_var_expr(e.lhs, target, repl), _subst_var_expr(e.rhs, target, repl))
+    if isinstance(e, SortExpr):
+        return SortExpr(e.op, _subst_var_expr(e.expr, target, repl))
     if isinstance(e, PopOpExpr):
         return PopOpExpr(e.op, e.tensor, None if e.arg is None else _subst_var_expr(e.arg, target, repl))
     if isinstance(e, OracleCallExpr):
@@ -1638,6 +1724,22 @@ def alpha_canonicalize_program(prog: BeanProgram) -> BeanProgram:
             return RandExpr(e.op, canon_expr(e.seed, env), canon_expr(e.stream, env), canon_expr(e.step, env), e.bound_dim)
         if isinstance(e, SafeIdxExpr):
             return SafeIdxExpr(e.op, canon_expr(e.expr, env), e.bound_dim)
+        if isinstance(e, ClampExpr):
+            return ClampExpr(canon_expr(e.expr, env), canon_expr(e.lo, env), canon_expr(e.hi, env))
+        if isinstance(e, OuterExpr):
+            return OuterExpr(canon_expr(e.lhs, env), canon_expr(e.rhs, env))
+        if isinstance(e, PermuteExpr):
+            return PermuteExpr(e.tensor, list(e.perm))
+        if isinstance(e, SortExpr):
+            return SortExpr(e.op, canon_expr(e.expr, env))
+        if isinstance(e, ScanFoldExpr):
+            fid = f"sf{f_cnt[0]}"; f_cnt[0] += 1
+            nv = fresh_var()
+            inner = dict(env)
+            inner[e.var] = nv
+            nrst = None if e.reset_cond is None else canon_expr(e.reset_cond, inner)
+            nb, inner2 = canon_stmts(e.body_stmts, inner)
+            return ScanFoldExpr(fid, nv, e.bound, e.monoid, nb, canon_expr(e.result, inner2), nrst)
         if isinstance(e, PopOpExpr):
             return PopOpExpr(e.op, e.tensor, None if e.arg is None else canon_expr(e.arg, env))
         if isinstance(e, OracleCallExpr):
@@ -2330,7 +2432,7 @@ def optimize_gbean(
         original_schedules=frozen_scheds,
     )
     bc_res: Optional[OptimizedBytecode] = None
-    if gbean_copy.states or gbean_copy.oracles:
+    if gbean_copy.version == 1 and (gbean_copy.states or gbean_copy.oracles):
         cb = decode_algorithmic_bytecode(
             gbean_copy.inputs, gbean_copy.outputs, gbean_copy.states, gbean_copy.oracles, list(frozen_genes)
         )

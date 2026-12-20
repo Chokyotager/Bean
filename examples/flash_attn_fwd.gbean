@@ -1,0 +1,8 @@
+// Universal-ISA .gbean v2 encoding of examples/flash_attn_fwd.bean
+// Hardware schedules (@cuda/@cpu/@rocm) remain separate from mathematical semantics.
+version 2
+sig flash_attn_fwd(Q: f32[N, D], K: f32[M, D], V: f32[M, D], scale: f32) -> (O: f32[N, D])
+isa_dict 0:enter_par:1:1.2 1:enter_tile_fold:1:1.2 2:contract:1:1.4 3:mul_f:1:1.6 4:lift_lse:1:0.8 5:load_slice:1:1 6:fold_yield:1:1.3 7:end_block:1:1.4 8:vec_index:1:1.1 9:div_f:1:1.2 10:store_out:1:1.5
+consts 0.0 1.0 -1.0 0.5 2.0 -0.5 0.25 0.1 0.79788456 0.044715 0.70710678 1e-05 -1e+30 10.0 0.01 -2.0
+iconsts 0 1 2 -1 4 8 16 32
+gene 0 0 0 0 7 0 1 8 12 2 1 0 2 1 12 0 0 0 3 0 13 12 8 0 4 0 0 13 0 0 5 2 0 0 0 0 6 2 0 0 0 0 7 0 0 0 0 0 0 0 0 1 8 0 8 0 14 14 0 0 9 0 15 14 13 0 10 0 15 0 0 0 7 0 0 0 0 0 7 0 0 0 0 0

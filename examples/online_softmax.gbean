@@ -1,0 +1,8 @@
+// Universal-ISA .gbean v2 encoding of examples/online_softmax.bean
+// Hardware schedules (@cuda/@cpu/@rocm) remain separate from mathematical semantics.
+version 2
+sig online_softmax(X: f32[R, C], inv_temp: f32) -> (P: f32[R, C])
+isa_dict 0:enter_par:1:1.2 1:enter_tile_fold:1:1.2 2:load_tensor:1:1.6 3:mul_f:1:1.6 4:lift_lse:1:0.8 5:fold_yield:1:1.3 6:end_block:1:1.4 7:log_f:1:1 8:add_f:1:1.5 9:sub_f:1:1.4 10:exp_f:1:1.2 11:store_out:1:1.5
+consts 0.0 1.0 -1.0 0.5 2.0 -0.5 0.25 0.1 0.79788456 0.044715 0.70710678 1e-05 -1e+30 10.0 0.01 -2.0
+iconsts 0 1 2 -1 4 8 16 32
+gene 0 0 0 0 6 0 1 3 11 1 0 0 2 0 11 0 0 0 3 0 12 11 8 0 4 0 0 12 0 0 5 2 0 0 0 0 6 0 0 0 0 0 7 0 13 12 0 0 8 0 14 11 13 0 0 0 0 1 7 0 2 0 15 0 0 0 3 0 16 15 8 0 9 0 17 16 14 0 10 0 18 17 0 0 11 0 18 0 0 0 6 0 0 0 0 0 6 0 0 0 0 0

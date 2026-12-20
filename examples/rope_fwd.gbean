@@ -1,0 +1,8 @@
+// Universal-ISA .gbean v2 encoding of examples/rope_fwd.bean
+// Hardware schedules (@cuda/@cpu/@rocm) remain separate from mathematical semantics.
+version 2
+sig rope_fwd(Q: f32[BH, T, 2, Dh], Cos: f32[T, Dh], Sin: f32[T, Dh]) -> (Out: f32[BH, T, 2, Dh])
+isa_dict 0:enter_par:1:1.2 1:load_tensor:1:1.6 2:mul_f:1:1.6 3:sub_f:1:1.4 4:store_out:1:1.5 5:add_f:1:1.5 6:end_block:1:1.4
+consts 0.0 1.0 -1.0 0.5 2.0 -0.5 0.25 0.1 0.79788456 0.044715 0.70710678 1e-05 -1e+30 10.0 0.01 -2.0
+iconsts 0 1 2 -1 4 8 16 32
+gene 0 0 0 0 7 0 0 0 0 1 8 0 0 0 0 2 9 0 1 0 11 0 0 0 1 0 12 0 0 1 1 1 13 0 0 0 1 2 14 0 0 0 2 0 15 11 13 0 2 0 16 12 14 0 3 0 17 15 16 0 4 0 17 0 0 0 2 0 18 12 13 0 2 0 19 11 14 0 5 0 20 18 19 0 4 0 20 0 0 1 6 0 0 0 0 0 6 0 0 0 0 0 6 0 0 0 0 0

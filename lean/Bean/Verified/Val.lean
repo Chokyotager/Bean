@@ -21,12 +21,15 @@ inductive DType where
   deriving DecidableEq, Repr
 
 inductive UnOp where
-  | neg | exp | log | sqrt | rsqrt | tanh | abs | sin | cos | erf
+  | neg | exp | log | log1p | expm1 | sqrt | rsqrt | tanh
+  | sigmoid | softplus | logsigmoid | abs | sin | cos | erf
+  | floor | ceil | round | trunc | stopGrad
   | not | toF32 | toI32 | toF16 | toBF16 | liftLSE
   deriving DecidableEq, Repr
 
 inductive BinOp where
-  | add | sub | mul | div | floorDiv | mod | max | min
+  | add | sub | mul | div | floorDiv | mod | max | min | pow
+  | quantI8 | straightThrough
   | bitAnd | bitOr | bitXor | shl | shr
   | scale
   deriving DecidableEq, Repr
@@ -54,6 +57,7 @@ inductive RandOp where
 inductive MonoidKind where
   | sum
   | max
+  | min
   | onlineLSE
   | productLSESum
   | onlineSoftmax (vecDim : String)
@@ -252,35 +256,59 @@ def FloatModel : ArithModel Float where
   unop op x :=
     if !floatIsFinite x then none else
     match op with
-    | .neg     => floatChecked (-x)
-    | .exp     => if x > 709.0 then none else floatChecked (Float.exp x)
-    | .log     => if x <= 0.0 then none else floatChecked (Float.log x)
-    | .sqrt    => if x < 0.0 then none else floatChecked (Float.sqrt x)
-    | .rsqrt   => if x <= 0.0 then none else floatChecked (1.0 / Float.sqrt x)
-    | .tanh    => floatChecked (Float.tanh x)
-    | .abs     => floatChecked (Float.abs x)
-    | .sin     => floatChecked (Float.sin x)
-    | .cos     => floatChecked (Float.cos x)
-    | .erf     => floatChecked (Float.tanh (1.1283791670955126 * (x + 0.044715 * x * x * x)))
-    | .not     => floatChecked (if x == 0.0 then 1.0 else 0.0)
-    | .toF32   => floatChecked x
-    | .toI32   => floatChecked x
-    | .toF16   => floatChecked x
-    | .toBF16  => floatChecked x
-    | .liftLSE => floatChecked x
+    | .neg        => floatChecked (-x)
+    | .exp        => if x > 709.0 then none else floatChecked (Float.exp x)
+    | .log        => if x <= 0.0 then none else floatChecked (Float.log x)
+    | .log1p      => if x <= -1.0 then none else floatChecked (Float.log (1.0 + x))
+    | .expm1      => if x > 709.0 then none else floatChecked (Float.exp x - 1.0)
+    | .sqrt       => if x < 0.0 then none else floatChecked (Float.sqrt x)
+    | .rsqrt      => if x <= 0.0 then none else floatChecked (1.0 / Float.sqrt x)
+    | .tanh       => floatChecked (Float.tanh x)
+    | .sigmoid    =>
+      if x >= 0.0 then floatChecked (1.0 / (1.0 + Float.exp (-x)))
+      else let ex := Float.exp x; floatChecked (ex / (1.0 + ex))
+    | .softplus   =>
+      if x >= 0.0 then floatChecked (x + Float.log (1.0 + Float.exp (-x)))
+      else floatChecked (Float.log (1.0 + Float.exp x))
+    | .logsigmoid =>
+      if x >= 0.0 then floatChecked (-(Float.log (1.0 + Float.exp (-x))))
+      else floatChecked (x - Float.log (1.0 + Float.exp x))
+    | .abs        => floatChecked (Float.abs x)
+    | .sin        => floatChecked (Float.sin x)
+    | .cos        => floatChecked (Float.cos x)
+    | .erf        => floatChecked (Float.tanh (1.1283791670955126 * (x + 0.044715 * x * x * x)))
+    | .floor      => floatChecked (Float.floor x)
+    | .ceil       => floatChecked (Float.ceil x)
+    | .round      => floatChecked (Float.round x)
+    | .trunc      => floatChecked (if x < 0.0 then Float.ceil x else Float.floor x)
+    | .stopGrad   => floatChecked x
+    | .not        => floatChecked (if x == 0.0 then 1.0 else 0.0)
+    | .toF32      => floatChecked x
+    | .toI32      => floatChecked x
+    | .toF16      => floatChecked x
+    | .toBF16     => floatChecked x
+    | .liftLSE    => floatChecked x
   binop op x y :=
     if !floatIsFinite x || !floatIsFinite y then none else
     match op with
-    | .add    => floatChecked (x + y)
-    | .sub    => floatChecked (x - y)
-    | .mul    => floatChecked (x * y)
-    | .div    => if y == 0.0 then none else floatChecked (x / y)
+    | .add      => floatChecked (x + y)
+    | .sub      => floatChecked (x - y)
+    | .mul      => floatChecked (x * y)
+    | .div      => if y == 0.0 then none else floatChecked (x / y)
     | .floorDiv => if y == 0.0 then none else floatChecked (Float.floor (x / y))
-    | .mod    => if y == 0.0 then none else floatChecked (x - y * Float.floor (x / y))
-    | .max    => floatChecked (if x >= y then x else y)
-    | .min    => floatChecked (if x <= y then x else y)
-    | .scale  => floatChecked (x * y)
-    | _       => none
+    | .mod      => if y == 0.0 then none else floatChecked (x - y * Float.floor (x / y))
+    | .max      => floatChecked (if x >= y then x else y)
+    | .min      => floatChecked (if x <= y then x else y)
+    | .pow      => floatChecked (Float.pow x y)
+    | .quantI8  =>
+      if y <= 0.0 then none
+      else
+        let q := Float.round (x / y)
+        let qc := if q < -127.0 then -127.0 else if q > 127.0 then 127.0 else q
+        floatChecked (qc * y)
+    | .straightThrough => floatChecked x
+    | .scale    => floatChecked (x * y)
+    | _         => none
   cmp op x y :=
     match op with
     | .lt => x < y

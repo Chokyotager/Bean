@@ -11,7 +11,7 @@ from typing import Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bean_ast import BeanProgram, parse_bean_file
-from bean_gbean import format_bean, parse_gbean_file
+from bean_gbean import GBeanFile, format_bean, format_gbean_file, parse_gbean_file
 from bean_typecheck import typecheck_program
 from bean_sched import derive_schedule_schema
 from bean_lower import lower_typed_program
@@ -35,6 +35,20 @@ def cmd_expand(args: argparse.Namespace) -> int:
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"[beanc] expanded {args.gbean_file} -> {args.out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_encode(args: argparse.Namespace) -> int:
+    prog = parse_bean_file(args.bean_file)
+    typecheck_program(prog)
+    gf = GBeanFile.from_program_v2(prog, use_full_dict=getattr(args, "full_dict", False))
+    typecheck_program(gf.program)
+    text = format_gbean_file(gf)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"[beanc] encoded {args.bean_file} -> {args.out} (v2, {len(gf.genes)} bytes, {len(gf.isa_dict.entries)} ops)")
     else:
         sys.stdout.write(text)
     return 0
@@ -399,6 +413,12 @@ def main() -> int:
     sp_ex.add_argument("gbean_file")
     sp_ex.add_argument("-o", "--out", default="")
     sp_ex.set_defaults(func=cmd_expand)
+
+    sp_en = sub.add_parser("encode", help="Encode a .bean program losslessly into universal-ISA v2 .gbean")
+    sp_en.add_argument("bean_file")
+    sp_en.add_argument("--full-dict", action="store_true", help="Emit full universal ISA dictionary instead of compact active subset")
+    sp_en.add_argument("-o", "--out", default="")
+    sp_en.set_defaults(func=cmd_encode)
 
     sp_dc = sub.add_parser("decompile", help="Decompile .gbean or .bean into standalone readable PyTorch or .bean")
     sp_dc.add_argument("bean_file")
