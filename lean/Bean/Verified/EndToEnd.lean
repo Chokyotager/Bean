@@ -106,7 +106,7 @@ theorem end_to_end_alg_sound
     hKIRSound.2.2.2.2.2.2.2.1, hKIRSound.2.2.2.2.2.2.2.2,
     hTgtSound.2.2.2.1, hTgtSound.2.2.2.2.1, hTgtSound.2.2.2.2.2.1,
     hTgtSound.2.2.2.2.2.2.2.2.2.1, hTgtSound.2.2.2.2.2.2.2.2.2.2.1,
-    hTgtSound.2.2.2.2.2.2.2.2.2.2.2.2⟩
+    hTgtSound.2.2.2.2.2.2.2.2.2.2.2.2.1⟩
   · intro bs hbs
     rw [hbs] at hDec
     exact hDec
@@ -163,7 +163,7 @@ theorem end_to_end_alg_src_sound
     hK.2.2.2.2.1, hK.2.2.2.2.2.1, hK.2.2.2.2.2.2.1, hK.2.2.2.2.2.2.2.1, hK.2.2.2.2.2.2.2.2,
     hT.2.2.2.1, hT.2.2.2.2.1, hT.2.2.2.2.2.1,
     hT.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.1,
-    hT.2.2.2.2.2.2.2.2.2.2.2.2⟩
+    hT.2.2.2.2.2.2.2.2.2.2.2.2.1⟩
   intro V M st st' hOk
   exact evalAlgStmts_preserves_inputs M src.body st st' hOk
 
@@ -192,10 +192,18 @@ theorem end_to_end_ml_sound
       ∃ ss ∈ (extractSrcMLSummary src).stores,
         ks.1 = ss.1 ∧ ks.2.1 = ss.2.1 ∧
         (∀ aenv, evalAddr aenv ss.2.2.1 = evalAddr aenv ks.2.2.1) ∧
-        (∀ (V : Type) (M : ArithModel V) (env : CanonValEnv V),
-          evalCanonML M env ss.2.2.2 = evalCanonML M env ks.2.2.2)) ∧
-    (∀ sf ∈ (extractSrcMLSummary src).folds, sf ∈ (extractKIRMLSummary kir).folds) ∧
-    (∀ sc ∈ (extractSrcMLSummary src).contracts, sc ∈ (extractKIRMLSummary kir).contracts) ∧
+        (∀ (V : Type) (M : ArithModel V) (aenv : AddrValEnv) (env : CanonValEnv V),
+          SymContractLaw env → evalCanonML M aenv env ss.2.2.2 = evalCanonML M aenv env ks.2.2.2)) ∧
+    (∀ sf ∈ (extractSrcMLSummary src).folds,
+      ∃ kf ∈ (extractKIRMLSummary kir).folds,
+        kf.1 = sf.1 ∧ kf.2.1 = sf.2.1 ∧
+        (∀ (V : Type) (M : ArithModel V) (aenv : AddrValEnv) (env : CanonValEnv V),
+          SymContractLaw env → sf.2.2.map (evalCanonML M aenv env) = kf.2.2.map (evalCanonML M aenv env))) ∧
+    (∀ sc ∈ (extractSrcMLSummary src).contracts,
+      ∃ kc ∈ (extractKIRMLSummary kir).contracts,
+        ∀ aenv, sc.2.2.2.2 = kc.2.2.2.2 ∧
+          ((sc.1 = kc.1 ∧ sc.2.2.1 = kc.2.2.1 ∧ evalAddr aenv sc.2.1 = evalAddr aenv kc.2.1 ∧ evalAddr aenv sc.2.2.2.1 = evalAddr aenv kc.2.2.2.1) ∨
+           (sc.1 = kc.2.2.1 ∧ sc.2.2.1 = kc.1 ∧ evalAddr aenv sc.2.1 = evalAddr aenv kc.2.2.2.1 ∧ evalAddr aenv sc.2.2.2.1 = evalAddr aenv kc.2.1))) ∧
     Bean.checkDeadlockFree (deriveSyncFromKIR kir) = true ∧
     fp.permitsAll (derivePrecisionFromKIR kir) = true ∧
     checkSmemSwizzleKIR kir hw = true ∧
@@ -217,7 +225,16 @@ theorem end_to_end_ml_sound
       ts.tensorName = ks.tensorName ∧ ts.isAtomic = ks.isAtomic ∧
       (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
         evalTargetExpr M env ks.offsetExpr = evalTargetExpr M env ts.offsetExpr ∧
-        evalTargetExpr M env ks.valExpr = evalTargetExpr M env ts.valExpr)) := by
+        evalTargetExpr M env ks.valExpr = evalTargetExpr M env ts.valExpr)) ∧
+    (∀ ta ∈ tgt.accums, ∃ ka ∈ collectKIRAccumFacts kir,
+      ta.op = ka.op ∧
+      (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
+        evalTargetExpr M env ka.dstExpr = evalTargetExpr M env ta.dstExpr ∧
+        evalTargetExpr M env ka.srcExpr = evalTargetExpr M env ta.srcExpr)) ∧
+    (∀ td ∈ tgt.decls, ∃ kd ∈ collectKIRFloatDecls kir,
+      td.1 = kd.1 ∧
+      (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
+        evalTargetExpr M env kd.2 = evalTargetExpr M env td.2)) := by
   unfold validateEndToEndML at h
   simp only [Bool.and_eq_true] at h
   rcases h with ⟨hML, hTgt⟩
@@ -228,7 +245,8 @@ theorem end_to_end_ml_sound
     hM.2.2.2.2.2.2.2.2.2.2.1, ?_,
     hT.1, hT.2.1, hT.2.2.2.1, hT.2.2.2.2.1, hT.2.2.2.2.2.1,
     hT.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.1,
-    hT.2.2.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.2.2⟩
+    hT.2.2.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.2.2.1,
+    hT.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hT.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
   intro hEx
   have hFpT := hT.2.2.2.2.2.2.2.2.1 hEx
   exact ⟨hM.2.2.2.2.2.2.2.2.2.2.2 hEx, hFpT.1, hFpT.2⟩
@@ -246,9 +264,9 @@ def validateEndToEndMLWithOpt
 
 /-- **End-to-End Optimization-Preserving ML Soundness Theorem**:
     Composes `validateMLOptEquiv_sound` (`origSrc ≡ optSrc`) with `end_to_end_ml_sound`
-    (`optSrc ≡ kir ≡ tgt`) by transitivity to establish exact semantic, address, fold/contract
-    coverage, safety, and ordered target-expression preservation directly from `origSrc`
-    through optimization, `KernelIR`, and emitted CPU/CUDA/ROCm code! -/
+    (`optSrc ≡ kir ≡ tgt`) by transitivity to establish exact semantic, input/output address,
+    fold-body & predicate, contraction-row, safety, and target store/reduction/decl preservation
+    directly from `origSrc` through optimization, `KernelIR`, and emitted CPU/CUDA/ROCm code! -/
 theorem end_to_end_ml_opt_sound
     (origSrc optSrc : SrcMLProg)
     (kir : KProgram)
@@ -262,10 +280,18 @@ theorem end_to_end_ml_opt_sound
       ∃ os ∈ (extractSrcMLSummary origSrc).stores,
         ks.1 = os.1 ∧ ks.2.1 = os.2.1 ∧
         (∀ aenv, evalAddr aenv os.2.2.1 = evalAddr aenv ks.2.2.1) ∧
-        (∀ (V : Type) (M : ArithModel V), CommArithLaw M → ∀ (env : CanonValEnv V),
-          evalCanonML M env os.2.2.2 = evalCanonML M env ks.2.2.2)) ∧
-    (∀ sf ∈ (extractSrcMLSummary origSrc).folds, sf ∈ (extractKIRMLSummary kir).folds) ∧
-    (∀ sc ∈ (extractSrcMLSummary origSrc).contracts, sc ∈ (extractKIRMLSummary kir).contracts) ∧
+        (∀ (V : Type) (M : ArithModel V), CommArithLaw M → ∀ (aenv : AddrValEnv) (env : CanonValEnv V),
+          SymContractLaw env → evalCanonML M aenv env os.2.2.2 = evalCanonML M aenv env ks.2.2.2)) ∧
+    (∀ sf ∈ (extractSrcMLSummary origSrc).folds,
+      ∃ kf ∈ (extractKIRMLSummary kir).folds,
+        kf.1 = sf.1 ∧ kf.2.1 = sf.2.1 ∧
+        (∀ (V : Type) (M : ArithModel V), CommArithLaw M → ∀ (aenv : AddrValEnv) (env : CanonValEnv V),
+          SymContractLaw env → sf.2.2.map (evalCanonML M aenv env) = kf.2.2.map (evalCanonML M aenv env))) ∧
+    (∀ sc ∈ (extractSrcMLSummary origSrc).contracts,
+      ∃ kc ∈ (extractKIRMLSummary kir).contracts,
+        ∀ aenv, sc.2.2.2.2 = kc.2.2.2.2 ∧
+          ((sc.1 = kc.1 ∧ sc.2.2.1 = kc.2.2.1 ∧ evalAddr aenv sc.2.1 = evalAddr aenv kc.2.1 ∧ evalAddr aenv sc.2.2.2.1 = evalAddr aenv kc.2.2.2.1) ∨
+           (sc.1 = kc.2.2.1 ∧ sc.2.2.1 = kc.1 ∧ evalAddr aenv sc.2.1 = evalAddr aenv kc.2.2.2.1 ∧ evalAddr aenv sc.2.2.2.1 = evalAddr aenv kc.2.1))) ∧
     Bean.checkDeadlockFree (deriveSyncFromKIR kir) = true ∧
     fp.permitsAll (derivePrecisionFromKIR kir) = true ∧
     checkSmemSwizzleKIR kir hw = true ∧
@@ -274,7 +300,12 @@ theorem end_to_end_ml_opt_sound
       ts.tensorName = ks.tensorName ∧ ts.isAtomic = ks.isAtomic ∧
       (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
         evalTargetExpr M env ks.offsetExpr = evalTargetExpr M env ts.offsetExpr ∧
-        evalTargetExpr M env ks.valExpr = evalTargetExpr M env ts.valExpr)) := by
+        evalTargetExpr M env ks.valExpr = evalTargetExpr M env ts.valExpr)) ∧
+    (∀ ta ∈ tgt.accums, ∃ ka ∈ collectKIRAccumFacts kir,
+      ta.op = ka.op ∧
+      (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
+        evalTargetExpr M env ka.dstExpr = evalTargetExpr M env ta.dstExpr ∧
+        evalTargetExpr M env ka.srcExpr = evalTargetExpr M env ta.srcExpr)) := by
   unfold validateEndToEndMLWithOpt at h
   simp only [Bool.and_eq_true] at h
   rcases h with ⟨hOpt, hE2E⟩
@@ -282,16 +313,36 @@ theorem end_to_end_ml_opt_sound
   have hE := end_to_end_ml_sound optSrc kir tgt fp hw hE2E
   refine ⟨hO.1.trans hE.1, hO.2.1.trans hE.2.1, ?_, ?_, ?_,
     hE.2.2.2.2.2.2.1, hE.2.2.2.2.2.2.2.1, hE.2.2.2.2.2.2.2.2.1, hE.2.2.2.2.2.2.2.2.2.1,
-    hE.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+    hE.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1,
+    hE.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1⟩
   · intro ks hks
     rcases hE.2.2.2.1 ks hks with ⟨ps, hpsMem, h1, h2, hAddr1, hVal1⟩
     rcases hO.2.2.1 ps hpsMem with ⟨os, hosMem, h3, h4, hAddr2, hVal2⟩
     refine ⟨os, hosMem, h1.trans h3, h2.trans h4, ?_, ?_⟩
     · intro aenv; exact (hAddr2 aenv).trans (hAddr1 aenv)
-    · intro V M hComm env; exact (hVal2 V M hComm env).trans (hVal1 V M env)
+    · intro V M hComm aenv env hSym
+      exact (hVal2 V M hComm aenv env hSym).trans (hVal1 V M aenv env hSym)
   · intro sf hsf
-    exact hE.2.2.2.2.1 sf (hO.2.2.2.1 sf hsf)
+    rcases hO.2.2.2.1 sf hsf with ⟨pf, hpfMem, h1, h2, hBody1⟩
+    rcases hE.2.2.2.2.1 pf hpfMem with ⟨kf, hkfMem, h3, h4, hBody2⟩
+    refine ⟨kf, hkfMem, h3.trans h1, h4.trans h2, ?_⟩
+    intro V M hComm aenv env hSym
+    exact (hBody1 V M hComm aenv env hSym).trans (hBody2 V M aenv env hSym)
   · intro sc hsc
-    exact hE.2.2.2.2.2.1 sc (hO.2.2.2.2 sc hsc)
+    rcases hO.2.2.2.2 sc hsc with ⟨pc, hpcMem, hC1⟩
+    rcases hE.2.2.2.2.2.1 pc hpcMem with ⟨kc, hkcMem, hC2⟩
+    refine ⟨kc, hkcMem, ?_⟩
+    intro aenv
+    rcases hC1 aenv with ⟨hk1, h1Dir | h1Swap⟩
+    · rcases hC2 aenv with ⟨hk2, h2Dir | h2Swap⟩
+      · exact ⟨hk1.trans hk2, Or.inl ⟨h1Dir.1.trans h2Dir.1, h1Dir.2.1.trans h2Dir.2.1,
+          h1Dir.2.2.1.trans h2Dir.2.2.1, h1Dir.2.2.2.trans h2Dir.2.2.2⟩⟩
+      · exact ⟨hk1.trans hk2, Or.inr ⟨h1Dir.1.trans h2Swap.1, h1Dir.2.1.trans h2Swap.2.1,
+          h1Dir.2.2.1.trans h2Swap.2.2.1, h1Dir.2.2.2.trans h2Swap.2.2.2⟩⟩
+    · rcases hC2 aenv with ⟨hk2, h2Dir | h2Swap⟩
+      · exact ⟨hk1.trans hk2, Or.inr ⟨h1Swap.1.trans h2Dir.2.1, h1Swap.2.1.trans h2Dir.1,
+          h1Swap.2.2.1.trans h2Dir.2.2.2, h1Swap.2.2.2.trans h2Dir.2.2.1⟩⟩
+      · exact ⟨hk1.trans hk2, Or.inl ⟨h1Swap.1.trans h2Swap.2.1, h1Swap.2.1.trans h2Swap.1,
+          h1Swap.2.2.1.trans h2Swap.2.2.2, h1Swap.2.2.2.trans h2Swap.2.2.1⟩⟩
 
 end Bean.Verified

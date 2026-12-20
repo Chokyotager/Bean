@@ -162,7 +162,10 @@ def test_suite_1_lean_axiom_audit():
         "Bean.Verified.addrExprEq_sound",
         "Bean.Verified.checkKIRSafety_sound",
         "Bean.Verified.canonExprEquiv_sound",
+        "Bean.Verified.canonExprListEq_sound",
         "Bean.Verified.canonExprOptEq_sound",
+        "Bean.Verified.canonExprOptListEq_sound",
+        "Bean.Verified.contractEntryEq_sound",
         "Bean.Verified.evalRowMajor_lt_prod",
         "Bean.Verified.evalRowMajor_injective",
         "Bean.Verified.tiledPartition_bijective",
@@ -276,7 +279,7 @@ def test_suite_3_positive_algorithmic_gbean():
 # ---------------------------------------------------------------------------
 
 def test_suite_4_adversarial_mutations():
-    print("[Suite 4] Mandatory Adversarial Mutation Tests (M1-M16)...")
+    print("[Suite 4] Mandatory Adversarial Mutation Tests (M1-M23)...")
 
     # M1: FLCE subtraction-to-addition in executable km.body while Source AST & output_ast_exprs are UNTOUCHED!
     prog, _, km, code = _compile_ml("flce_fwd", "cpu")
@@ -499,6 +502,89 @@ def test_suite_4_adversarial_mutations():
         f"M16a FAILED: Hand-authored meta_anneal_opt strict campaign must pass WITH lean_verified=True, got {rep_strict}"
     )
     print("  [M16 PASS] Strict MetaOptimizationCampaign certified hand-authored meta_anneal_opt.bean via end_to_end_alg_src_sound")
+
+    # M17: Swapped-operand contractions (`contract(W[v,:], H[t,:]^T)` & Pattern-3 `contract(Wgate[n,:], X[m,:]^T)`)
+    # MUST compile accurately AND pass Lean 4 strict_v1 verification across CPU & CUDA!
+    from bean_ast import parse_bean_source
+    from bean_interp import interpret_bean
+    swapped_flce_src = (EXAMPLES / "flce_fwd.bean").read_text().replace("H[t, :], W[v, :]^T", "W[v, :], H[t, :]^T")
+    prog_sw = parse_bean_source(swapped_flce_src)
+    tp_sw = typecheck_program(prog_sw)
+    ref_sw = interpret_bean(tp_sw, {"H": [1.0, 2.0], "W": [1.0, 0.0], "target": [0, 1]}, {"BT": 2, "D": 1, "V": 2})["loss"]
+    for tgt_sw in ("cpu", "cuda"):
+        sc_sw = derive_schedule_schema(tp_sw, target=tgt_sw)
+        q_sw = sc_sw.default_vector()
+        km_sw = lower_typed_program(tp_sw, tgt_sw, sc_sw.unpack(q_sw), q_sw)
+        code_sw = EMITTERS[tgt_sw](km_sw, "flce_fwd")
+        res_sw = verify_ml_strict(prog_sw, km_sw, code_sw, kernel_name="flce_fwd")
+        assert res_sw.ok, f"M17 FAILED on swapped FLCE [{tgt_sw}]: {res_sw.error}"
+        assert set(res_sw.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+    swapped_p3_src = (EXAMPLES / "fused_swiglu_linear.bean").read_text().replace("X[m, :], Wgate[n, :]^T", "Wgate[n, :], X[m, :]^T")
+    prog_sw3 = parse_bean_source(swapped_p3_src)
+    tp_sw3 = typecheck_program(prog_sw3)
+    for tgt_sw in ("cpu", "cuda"):
+        sc_sw3 = derive_schedule_schema(tp_sw3, target=tgt_sw)
+        q_sw3 = sc_sw3.default_vector()
+        km_sw3 = lower_typed_program(tp_sw3, tgt_sw, sc_sw3.unpack(q_sw3), q_sw3)
+        code_sw3 = EMITTERS[tgt_sw](km_sw3, "fused_swiglu_linear")
+        res_sw3 = verify_ml_strict(prog_sw3, km_sw3, code_sw3, kernel_name="fused_swiglu_linear")
+        assert res_sw3.ok, f"M17 FAILED on swapped Pattern-3 [{tgt_sw}]: {res_sw3.error}"
+    assert len(ref_sw) == 2
+    print("  [M17 PASS] Swapped-operand contractions (Pattern-2 & Pattern-3, CPU & CUDA) lowered accurately & proved via strict_v1")
+
+    # M18: `opt changed predicate` (`v == target` -> `v != target` between origSrc and optSrc)
+    mut_pred_src = (EXAMPLES / "flce_fwd.bean").read_text().replace("v == target", "v != target")
+    prog_mp = parse_bean_source(mut_pred_src)
+    tp_mp = typecheck_program(prog_mp)
+    sc_mp = derive_schedule_schema(tp_mp, target="cpu")
+    q_mp = sc_mp.default_vector()
+    km_mp = lower_typed_program(tp_mp, "cpu", sc_mp.unpack(q_mp), q_mp)
+    code_mp = emit_cpu(km_mp, "flce_fwd")
+    res_m18 = verify_ml_strict(prog_mp, km_mp, code_mp, orig_prog=prog_fc, kernel_name="flce_fwd")
+    assert not res_m18.ok, "M18 FAILED: Changed reduction predicate between origSrc & optSrc MUST be rejected!"
+    print("  [M18 PASS] Fold-body predicate check caught `v == target` -> `v != target` in optSrc")
+
+    # M19: `KIR input address` (`dot.lhs_offset_u64 = KLit(0, 'u64')`)
+    km_m19 = copy.deepcopy(km_fc)
+    dot_m19 = next(st for st in _walk_k(km_m19.body) if isinstance(st, kir_mod.KAvx2DotAccum))
+    dot_m19.lhs_offset_u64 = kir_mod.KLit(0, "u64")
+    code_m19 = emit_cpu(km_m19, "flce_fwd")
+    res_m19 = verify_ml_strict(prog_fc, km_m19, code_m19, kernel_name="flce_fwd")
+    assert not res_m19.ok, "M19 FAILED: Corrupted contraction input address `lhs_offset_u64 = 0` MUST be rejected!"
+    print("  [M19 PASS] Input AddrExpr semantics caught `dot.lhs_offset_u64 = 0` contraction corruption")
+
+    # M20: `KIR predicate` (`hit.init.cond.op = '!='`)
+    km_m20 = copy.deepcopy(km_fc)
+    hit_m20 = next(st for st in _walk_k(km_m20.body) if isinstance(st, kir_mod.KDeclScalar) and st.name == "hit")
+    hit_m20.init.cond.op = "!="
+    code_m20 = emit_cpu(km_m20, "flce_fwd")
+    res_m20 = verify_ml_strict(prog_fc, km_m20, code_m20, kernel_name="flce_fwd")
+    assert not res_m20.ok, "M20 FAILED: Mutated KIR fold predicate `!=` MUST be rejected!"
+    print("  [M20 PASS] Reduction-body extraction caught `hit.init.cond.op = '!='` in KIR")
+
+    # M21: `KIR local row` (`loss.val.rhs.indices[0] = KLit(0, 'i32')`)
+    km_m21 = copy.deepcopy(km_fc)
+    loss_m21 = next(st for st in _walk_k(km_m21.body) if isinstance(st, kir_mod.KStoreGmem) and st.tensor == "loss")
+    loss_m21.val.rhs.indices[0] = kir_mod.KLit(0, "i32")
+    code_m21 = emit_cpu(km_m21, "flce_fwd")
+    res_m21 = verify_ml_strict(prog_fc, km_m21, code_m21, kernel_name="flce_fwd")
+    assert not res_m21.ok, "M21 FAILED: Corrupted tile-local array index `run_z_tgt[0]` MUST be rejected!"
+    print("  [M21 PASS] Index-keyed intermediate array tracking caught `run_z_tgt[r]` -> `run_z_tgt[0]` in KIR")
+
+    # M22: `C++ narrowing cast` (`(int)((lse_val) - (run_z_tgt[r]))`)
+    expr_m22 = "((lse_val) - (run_z_tgt[r]))"
+    assert expr_m22 in code_fc
+    code_m22 = code_fc.replace(expr_m22, "(int)" + expr_m22, 1)
+    res_m22 = verify_ml_strict(prog_fc, km_fc, code_m22, kernel_name="flce_fwd")
+    assert not res_m22.ok, "M22 FAILED: Narrowing `(int)` cast in emitted C++ MUST be rejected!"
+    print("  [M22 PASS] Explicit TargetExpr.cast caught `(int)` narrowing cast in emitted C++")
+
+    # M23: `C++ reduction` (`mc_z_tgt += hit;` -> `mc_z_tgt -= hit;`)
+    assert "mc_z_tgt += hit;" in code_fc
+    code_m23 = code_fc.replace("mc_z_tgt += hit;", "mc_z_tgt -= hit;", 1)
+    res_m23 = verify_ml_strict(prog_fc, km_fc, code_m23, kernel_name="flce_fwd")
+    assert not res_m23.ok, "M23 FAILED: Corrupted reduction `mc_z_tgt -= hit;` in emitted C++ MUST be rejected!"
+    print("  [M23 PASS] TargetAccumFact caught `mc_z_tgt += hit;` -> `mc_z_tgt -= hit;` in emitted C++")
 
 
 # ---------------------------------------------------------------------------

@@ -311,7 +311,10 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str], tensor_shapes: Dict[str, L
             return f"(SrcMLExpr.dimRef {_lean_str(e.name)})"
         return f"(SrcMLExpr.var {_lean_str(e.name)})"
     if isinstance(e, ast.IndexExpr):
-        idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in e.indices if ix is not None])
+        idxs = _lean_list([
+            "none" if ix is None else f"(some {_ml_expr_to_lean(ix, dim_syms, tensor_shapes)})"
+            for ix in e.indices
+        ])
         return f"(SrcMLExpr.load {_lean_str(e.tensor)} {idxs})"
     if isinstance(e, ast.UnaryOp):
         return f"(SrcMLExpr.unop {_unop_to_lean(e.op)} {_ml_expr_to_lean(e.arg, dim_syms, tensor_shapes)})"
@@ -968,13 +971,24 @@ def serialize_kprogram(km: kir_mod.KernelModule, hw_target: Optional[str] = None
 #    Parses emitted store LHS offsets and RHS values into ordered `TargetExpr` ASTs!
 # ---------------------------------------------------------------------------
 
-_C_CAST_TYPES = {"float", "double", "int", "u64", "int32_t", "uint64_t", "uint32_t", "size_t"}
+_C_OFFSET_CAST_TYPES = {"u64", "uint64_t", "size_t"}
 
-_C_WRAPPER_FNS = {
-    "bean_f32_to_f16", "bean_f16_to_f32", "bean_f32_to_bf16", "bean_bf16_to_f32",
-    "__bean_to_f16", "__bean_from_f16", "__bean_to_bf16", "__bean_from_bf16",
-    "__float2half", "__float2half_rn", "__half2float",
-    "__float2bfloat16", "__float2bfloat16_rn", "__bfloat162float",
+_C_SEMANTIC_CAST_MAP = {
+    "int": "i32", "int32_t": "i32", "short": "i32", "char": "i32",
+    "uint32_t": "u32",
+    "float": "f32", "double": "f64",
+    "u64": "u64", "uint64_t": "u64", "size_t": "u64",
+}
+
+_C_CAST_FNS = {
+    "bean_f32_to_f16": "to_f16", "__bean_to_f16": "to_f16",
+    "__float2half": "to_f16", "__float2half_rn": "to_f16",
+    "bean_f16_to_f32": "from_f16", "__bean_from_f16": "from_f16",
+    "__half2float": "from_f16",
+    "bean_f32_to_bf16": "to_bf16", "__bean_to_bf16": "to_bf16",
+    "__float2bfloat16": "to_bf16", "__float2bfloat16_rn": "to_bf16",
+    "bean_bf16_to_f32": "from_bf16", "__bean_from_bf16": "from_bf16",
+    "__bfloat162float": "from_bf16",
 }
 
 _C_UNARY_FNS = {
@@ -990,8 +1004,8 @@ _C_UNARY_FNS = {
 }
 
 _C_BINARY_FNS = {
-    "fmaxf": "max", "std::max": "max",
-    "fminf": "min", "std::min": "min",
+    "fmaxf": "max", "std::max": "max", "std::fmax": "max",
+    "fminf": "min", "std::min": "min", "std::fmin": "min",
     "__bean_clamp_idx": "clamp_idx",
     "bean_clamp_idx": "clamp_idx",
     "__bean_wrap_idx": "wrap_idx",
@@ -1011,13 +1025,11 @@ _C_TOKEN_RE = re.compile(
 
 
 def _lex_c_expr(expr: str) -> List[Tuple[str, str]]:
-    # Strip `static_cast<...>` template brackets into plain cast wrapper call
-    cleaned = re.sub(r"\bstatic_cast\s*<[^>]+>", "__bean_to_f16", expr)
     toks: List[Tuple[str, str]] = []
     pos = 0
-    n = len(cleaned)
+    n = len(expr)
     while pos < n:
-        m = _C_TOKEN_RE.match(cleaned, pos)
+        m = _C_TOKEN_RE.match(expr, pos)
         if not m:
             break
         pos = m.end()
@@ -1035,12 +1047,15 @@ def _lex_c_expr(expr: str) -> List[Tuple[str, str]]:
 
 
 class _TargetExprParser:
-    """Fail-closed recursive-descent C++/CUDA/HIP expression parser -> Lean `TargetExpr`."""
+    """Fail-closed recursive-descent C++/CUDA/HIP expression parser -> Lean `TargetExpr`.
+    Preserves ALL semantic type conversions (`(int)`, `(float)`, `bean_f32_to_bf16`, etc.);
+    strips ONLY `(u64)`/`(size_t)`/`(uint64_t)` widening casts inside offset contexts!"""
 
-    def __init__(self, toks: List[Tuple[str, str]], prefer_512: bool = False):
+    def __init__(self, toks: List[Tuple[str, str]], prefer_512: bool = False, in_offset: bool = False):
         self.toks = toks
         self.pos = 0
         self.prefer_512 = prefer_512
+        self.in_offset = in_offset
 
     def peek(self, off: int = 0) -> Optional[Tuple[str, str]]:
         idx = self.pos + off
@@ -1088,7 +1103,10 @@ class _TargetExprParser:
         return self._parse_binop_left(self._parse_bitor, {"&&"})
 
     def _parse_bitor(self) -> str:
-        return self._parse_binop_left(self._parse_bitand, {"|"})
+        return self._parse_binop_left(self._parse_bitxor, {"|"})
+
+    def _parse_bitxor(self) -> str:
+        return self._parse_binop_left(self._parse_bitand, {"^"})
 
     def _parse_bitand(self) -> str:
         return self._parse_binop_left(self._parse_eq, {"&"})
@@ -1112,22 +1130,25 @@ class _TargetExprParser:
         t = self.peek()
         if t is None:
             raise ValueError("Unexpected EOF in unary")
-        # C-style type cast `(u64)x`, `(float)x`, `(int)x`
+        # C-style type cast `(T)x`: ONLY strip `(u64)`/`(size_t)`/`(uint64_t)` inside offset contexts;
+        # ALWAYS preserve `(int)`, `(float)`, `(double)`, and any value-context cast as `TargetExpr.cast`!
         if (
             t == ("OP", "(")
             and self.peek(1) is not None
             and self.peek(1)[0] == "ID"
-            and self.peek(1)[1] in _C_CAST_TYPES
+            and self.peek(1)[1] in _C_SEMANTIC_CAST_MAP
             and self.peek(2) == ("OP", ")")
         ):
             self.eat("OP", "(")
-            self.eat("ID")
+            ty = self.eat("ID")[1]
             self.eat("OP", ")")
-            return self._parse_unary()
+            arg = self._parse_unary()
+            if self.in_offset and ty in _C_OFFSET_CAST_TYPES:
+                return arg
+            return f"(TargetExpr.cast {_lean_str(_C_SEMANTIC_CAST_MAP[ty])} {arg})"
         if t == ("OP", "-"):
             self.eat("OP", "-")
             nxt = self.peek()
-            # Direct negative numeric literal (`-1.0f`, `-12`, `-0.5f`) without parens -> negative lit
             if nxt is not None and nxt[0] == "NUM":
                 raw = self.eat("NUM")[1]
                 return self._num_to_lean("-" + raw)
@@ -1176,32 +1197,42 @@ class _TargetExprParser:
                         self.eat("OP", ",")
                         args.append(self._parse_ternary())
                 self.eat("OP", ")")
-                if ident in _C_WRAPPER_FNS and len(args) == 1:
-                    return args[0]
+                if ident in _C_CAST_FNS and len(args) == 1:
+                    return f"(TargetExpr.cast {_lean_str(_C_CAST_FNS[ident])} {args[0]})"
                 if ident in _C_UNARY_FNS and len(args) == 1:
                     return f"(TargetExpr.unop {_lean_str(_C_UNARY_FNS[ident])} {args[0]})"
                 if ident in _C_BINARY_FNS and len(args) == 2:
                     return f"(TargetExpr.binop {_lean_str(_C_BINARY_FNS[ident])} {args[0]} {args[1]})"
-                if ident in ("fmaf", "std::fma") and len(args) == 3:
+                if ident in ("fmaf", "std::fmaf", "std::fma") and len(args) == 3:
                     return f"(TargetExpr.fma {args[0]} {args[1]} {args[2]})"
-                raise ValueError(f"Unsupported C++ function call in target store: {ident!r}")
-            # Array subscript `arr[idx]`
+                raise ValueError(f"Unsupported C++ function call in target expr: {ident!r}")
+            # Array subscript `arr[i0]` or 2D `arr[i0][i1]` (subscripts enter offset context for `(u64)`)
             if self.peek() == ("OP", "["):
-                self.eat("OP", "[")
-                idx_e = self._parse_ternary()
-                self.eat("OP", "]")
-                return f"(TargetExpr.index {_lean_str(ident)} {idx_e})"
+                prev_off = self.in_offset
+                self.in_offset = True
+                try:
+                    self.eat("OP", "[")
+                    idx0 = self._parse_ternary()
+                    self.eat("OP", "]")
+                    if self.peek() == ("OP", "["):
+                        self.eat("OP", "[")
+                        idx1 = self._parse_ternary()
+                        self.eat("OP", "]")
+                        return f"(TargetExpr.index2 {_lean_str(ident)} {idx0} {idx1})"
+                    return f"(TargetExpr.index {_lean_str(ident)} {idx0})"
+                finally:
+                    self.in_offset = prev_off
             return f"(TargetExpr.var {_lean_str(ident)})"
         raise ValueError(f"Unexpected token in C++ target expression: {t}")
 
 
-def parse_target_expr_to_lean(expr: str, prefer_512: bool = False) -> str:
+def parse_target_expr_to_lean(expr: str, prefer_512: bool = False, in_offset: bool = False) -> str:
     """Parse a C++/CUDA/HIP expression into ordered Lean `TargetExpr` (fail-closed -> `unknown`)."""
     try:
         toks = _lex_c_expr(expr)
         if not toks or any(k == "BAD" for k, _ in toks):
             return "TargetExpr.unknown"
-        return _TargetExprParser(toks, prefer_512=prefer_512).parse()
+        return _TargetExprParser(toks, prefer_512=prefer_512, in_offset=in_offset).parse()
     except Exception:
         return "TargetExpr.unknown"
 
@@ -1253,6 +1284,24 @@ def _split_top_level_args(s: str) -> List[str]:
     return parts
 
 
+def _is_reduce_internal_line(line: str) -> bool:
+    return any(tok in line for tok in ("__shfl_xor", "sm_red", "__t0", "__t1", "__t2", "__om", "__ol", "__va0", "__va1", "__vb0", "__vb1"))
+
+
+def _leading_ident(expr: str) -> str:
+    m = re.match(r"^\s*\(*\s*([A-Za-z_][A-Za-z0-9_]*)", expr)
+    return m.group(1) if m else ""
+
+
+def _parse_ptr_plus_off(arg: str) -> str:
+    m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+)$", arg)
+    if not m:
+        return "TargetExpr.unknown"
+    tn = m.group(1)
+    off = parse_target_expr_to_lean(m.group(2).strip(), in_offset=True)
+    return f"(TargetExpr.index {_lean_str(tn)} {off})"
+
+
 def scan_target_module(
     code: str,
     kernel_name: str,
@@ -1262,6 +1311,7 @@ def scan_target_module(
     launch_wave_size: int,
     launch_threads: int,
     launch_smem_bytes: int,
+    prefer_512: bool = False,
 ) -> Dict[str, Any]:
     """Independently scan and parse emitted CPU C++ / CUDA `.cu` / ROCm `.hip` source text."""
     sig_params, body, lb_threads = _extract_kernel_fn_block(code, kernel_name)
@@ -1303,16 +1353,18 @@ def scan_target_module(
     # 5. Atomic & fast-math intrinsics inside kernel body
     uses_atomic_add = bool(re.search(r"\batomicAdd\s*\(", body))
     uses_fast_math = bool(
-        re.search(r"\b(?:__expf|__frsqrt_rn|__logf|__fdividef|__bean_lse_combine_fast)\s*\(", body)
+        re.search(r"\b(?:__expf|__frsqrt_rn|__logf|__fdividef|bean_lse_combine_fast|__bean_lse_combine_fast)\s*\(", body)
     )
 
-    # 6. Output stores: parse BOTH LHS offset AST AND ordered RHS value AST!
+    # 6. Output stores, reduction/accumulation facts, and float scalar declarations!
     stores: List[Tuple[str, bool, str, str]] = []  # (tensorName, isAtomic, offsetLean, valLean)
+    accums: List[Tuple[str, str, str]] = []        # (TargetAccumOp, dstLean, srcLean)
+    decls: List[Tuple[str, str]] = []              # (varName, exprLean)
     out_set = set(output_names)
     lines = body.splitlines()
     for idx_line, raw_line in enumerate(lines):
         line = raw_line.strip()
-        if not line or line.startswith("//"):
+        if not line or line.startswith("//") or line.startswith("#"):
             continue
         # (a) atomicAdd(&out[<off>], <rhs>);
         m_at = re.match(r"atomicAdd\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", line)
@@ -1327,8 +1379,8 @@ def scan_target_module(
             rhs_str = args[1] if len(args) >= 2 else ""
             stores.append((
                 tn, True,
-                parse_target_expr_to_lean(off_str),
-                parse_target_expr_to_lean(rhs_str),
+                parse_target_expr_to_lean(off_str, in_offset=True),
+                parse_target_expr_to_lean(rhs_str, in_offset=False),
             ))
             continue
         # (b) Vectorized store: reinterpret_cast<float4*>(out + <base>)[<vi>] = make_float4(r0, r1, r2, r3);
@@ -1340,10 +1392,14 @@ def scan_target_module(
             tn = m_vs.group(1)
             base_s = m_vs.group(2).strip()
             vi_s = m_vs.group(3).strip()
-            off_lean = f"(TargetExpr.binop {_lean_str('+')} {parse_target_expr_to_lean(base_s)} {parse_target_expr_to_lean(vi_s)})"
+            off_lean = (
+                f"(TargetExpr.binop {_lean_str('+')} "
+                f"{parse_target_expr_to_lean(base_s, in_offset=True)} "
+                f"{parse_target_expr_to_lean(vi_s, in_offset=True)})"
+            )
             lanes = _split_top_level_args(m_vs.group(4))
             for lane_rhs in lanes:
-                stores.append((tn, False, off_lean, parse_target_expr_to_lean(lane_rhs)))
+                stores.append((tn, False, off_lean, parse_target_expr_to_lean(lane_rhs, in_offset=False)))
             continue
         # (c) Scalar / algorithmic store: out[<off>] = <rhs>;  (or `out[<off>] = __sv; }`)
         m_st = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*\[", line)
@@ -1379,9 +1435,127 @@ def scan_target_module(
                     rhs = m_sv.group(1).strip()
             stores.append((
                 tn, is_at,
-                parse_target_expr_to_lean(off_str),
-                parse_target_expr_to_lean(rhs),
+                parse_target_expr_to_lean(off_str, in_offset=True),
+                parse_target_expr_to_lean(rhs, prefer_512=False, in_offset=False),
             ))
+            continue
+
+        # (d) OnlineLSE monoid combine: `bean_lse_combine(dm, dl, sm, sl);`
+        m_lse = re.match(r"(bean_lse_combine(?:_fast)?)\s*\((.*)\)\s*;$", line)
+        if m_lse and not _is_reduce_internal_line(line):
+            fn = m_lse.group(1)
+            args = _split_top_level_args(m_lse.group(2))
+            if len(args) == 4:
+                op_c = "TargetAccumOp.lseCombineFast" if fn.endswith("_fast") else "TargetAccumOp.lseCombine"
+                dst_l = (
+                    f"(TargetExpr.binop {_lean_str(',')} "
+                    f"{parse_target_expr_to_lean(args[0])} {parse_target_expr_to_lean(args[1])})"
+                )
+                src_l = (
+                    f"(TargetExpr.binop {_lean_str(',')} "
+                    f"{parse_target_expr_to_lean(args[2])} {parse_target_expr_to_lean(args[3])})"
+                )
+                accums.append((op_c, dst_l, src_l))
+            else:
+                accums.append(("TargetAccumOp.unknown", "TargetExpr.unknown", "TargetExpr.unknown"))
+            continue
+
+        # (e) Float scalar declarations: `float nm = <expr>;` (excluding internal helpers & alg intrinsics)
+        m_decl = re.match(r"^(?:const\s+)?float\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*;$", line)
+        if m_decl:
+            nm = m_decl.group(1)
+            rhs_d = m_decl.group(2).strip()
+            if (
+                not nm.startswith("__")
+                and "__v." not in rhs_d
+                and "__vl_" not in rhs_d
+                and not any(
+                    k in rhs_d
+                    for k in (
+                        "bean_prng_", "bean_invoke_oracle", "bean_reduce_",
+                        "bean_mean(", "bean_sum(", "bean_min(", "bean_max(",
+                        "bean_argmin(", "bean_argmax(", "bean_rank_of(",
+                    )
+                )
+            ):
+                is_bare_num = bool(re.match(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[fF]?$", rhs_d))
+                decls.append((
+                    nm,
+                    parse_target_expr_to_lean(rhs_d, prefer_512=(prefer_512 and is_bare_num), in_offset=False),
+                ))
+            continue
+
+        # Skip loop/branch/block control lines before scanning accumulation assignments
+        if line.startswith(("for ", "for(", "if ", "if(", "else", "while", "{", "}", "return", "__syncthreads", "int ", "bool ", "unsigned ", "float ", "const ", "extern ")):
+            continue
+        if _is_reduce_internal_line(line):
+            continue
+
+        # (f) Compound assignments: `<lhs> (+=|-=|*=|/=) <rhs>;`
+        m_cmp = re.match(r"^(.+?)\s*(\+=|-=|\*=|/=)\s*(.+?)\s*;$", line)
+        if m_cmp:
+            lhs_s, op_s, rhs_s = m_cmp.group(1).strip(), m_cmp.group(2), m_cmp.group(3).strip()
+            m_dot = re.match(r"^bean_dot_(?:simd|bf16|f16)\s*\((.*)\)$", rhs_s)
+            if m_dot and op_s == "+=":
+                dargs = _split_top_level_args(m_dot.group(1))
+                if len(dargs) >= 3:
+                    a_l = _parse_ptr_plus_off(dargs[0])
+                    b_l = _parse_ptr_plus_off(dargs[1])
+                    k_l = parse_target_expr_to_lean(dargs[2], in_offset=False)
+                    src_l = f"(TargetExpr.binop {_lean_str(',')} {a_l} (TargetExpr.binop {_lean_str(',')} {b_l} {k_l}))"
+                    accums.append(("TargetAccumOp.dotAccum", parse_target_expr_to_lean(lhs_s), src_l))
+                else:
+                    accums.append(("TargetAccumOp.unknown", "TargetExpr.unknown", "TargetExpr.unknown"))
+            else:
+                op_map = {
+                    "+=": "TargetAccumOp.addEq",
+                    "-=": "TargetAccumOp.subEq",
+                    "*=": "TargetAccumOp.mulEq",
+                    "/=": "TargetAccumOp.divEq",
+                }
+                accums.append((
+                    op_map[op_s],
+                    parse_target_expr_to_lean(lhs_s),
+                    parse_target_expr_to_lean(rhs_s),
+                ))
+            continue
+
+        # (g) Max monoid update: `<dst> = (fmaxf|std::fmax)(<dst>, <src>);`
+        m_max = re.match(r"^(.+?)\s*=\s*(?:fmaxf|std::fmax)\s*\((.*)\)\s*;$", line)
+        if m_max:
+            dst_s = m_max.group(1).strip()
+            margs = _split_top_level_args(m_max.group(2))
+            if len(margs) == 2 and margs[0].strip() == dst_s:
+                accums.append((
+                    "TargetAccumOp.maxUpdate",
+                    parse_target_expr_to_lean(dst_s),
+                    parse_target_expr_to_lean(margs[1].strip()),
+                ))
+                continue
+
+        # (h) FMA accumulator update: `<dst> = (fmaf|std::fmaf|std::fma)(a, b, c);`
+        m_fma = re.match(r"^(.+?)\s*=\s*((?:fmaf|std::fmaf|std::fma)\s*\(.*\))\s*;$", line)
+        if m_fma:
+            accums.append((
+                "TargetAccumOp.fmaAssign",
+                parse_target_expr_to_lean(m_fma.group(1).strip()),
+                parse_target_expr_to_lean(m_fma.group(2).strip()),
+            ))
+            continue
+
+        # (i) Self-add accumulator update: `<dst> = (<dst>) + (<rhs>);`
+        m_asg = re.match(r"^([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])*)\s*=\s*(.+?)\s*;$", line)
+        if m_asg:
+            dst_s, rhs_s = m_asg.group(1).strip(), m_asg.group(2).strip()
+            dst_id = _leading_ident(dst_s)
+            if dst_id and not dst_id.startswith(("sA_", "sB_", "sm_", "t_idx", "hoist_", "w_reg", "_rem_bid", "sc_")):
+                rhs_l = parse_target_expr_to_lean(rhs_s)
+                if rhs_l.startswith('(TargetExpr.binop "+" ') and _leading_ident(rhs_s) == dst_id:
+                    accums.append((
+                        "TargetAccumOp.addAssign",
+                        parse_target_expr_to_lean(dst_s),
+                        rhs_l,
+                    ))
 
     eff_threads = lb_threads if lb_threads > 0 else launch_threads
     return {
@@ -1398,6 +1572,8 @@ def scan_target_module(
         "usesAtomicAdd": uses_atomic_add,
         "usesFastMathIntrinsic": uses_fast_math,
         "stores": stores,
+        "accums": accums,
+        "decls": decls,
     }
 
 
@@ -1408,6 +1584,14 @@ def serialize_target_module(scan: Dict[str, Any]) -> str:
             f"offsetExpr := {off_lean}, valExpr := {val_lean} }}"
         )
         for tn, is_at, off_lean, val_lean in scan["stores"]
+    ])
+    accums_s = _lean_list([
+        f"{{ op := {op_c}, dstExpr := {dst_l}, srcExpr := {src_l} }}"
+        for op_c, dst_l, src_l in scan.get("accums", [])
+    ])
+    decls_s = _lean_list([
+        f"({_lean_str(nm)}, {expr_l})"
+        for nm, expr_l in scan.get("decls", [])
     ])
     return (
         f"{{ arch := {scan['arch']}, "
@@ -1422,7 +1606,7 @@ def serialize_target_module(scan: Dict[str, Any]) -> str:
         f"ctaBarrierCount := {scan['ctaBarrierCount']}, "
         f"usesAtomicAdd := {'true' if scan['usesAtomicAdd'] else 'false'}, "
         f"usesFastMathIntrinsic := {'true' if scan['usesFastMathIntrinsic'] else 'false'}, "
-        f"stores := {stores_s} }}"
+        f"stores := {stores_s}, accums := {accums_s}, decls := {decls_s} }}"
     )
 
 
@@ -1722,6 +1906,7 @@ def verify_alg_strict(
             launch_wave_size=km.launch.warp_size,
             launch_threads=km.launch.threads_per_cta,
             launch_smem_bytes=km.launch.dynamic_smem_bytes,
+            prefer_512=prefer_512,
         )
         tgt_lean = serialize_target_module(scan)
     except Exception as exc:
