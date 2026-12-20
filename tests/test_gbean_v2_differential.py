@@ -2092,7 +2092,67 @@ def test_pytorch_lazy_mask_no_eager_div_zero() -> None:
         y1.sum().backward()
     assert torch.allclose(y1, torch.tensor([3.0, 0.5, -0.25, 2.0]))
     assert torch.allclose(x1.grad, torch.tensor([0.0, -0.25, -0.0625, -4.0]))
-    assert torch.allclose(fn1(torch.tensor([0.0, 0.0])), torch.tensor([3.0, 3.0]))
+    # All-zero input: every lane selects constant 3.0 -> MUST preserve zero-grad autograd connectivity!
+    x1_all0 = torch.tensor([0.0, 0.0], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        y1_all0 = fn1(x1_all0)
+        assert y1_all0.requires_grad, "All-constant branch must preserve autograd connectivity"
+        y1_all0.sum().backward()
+    assert torch.allclose(y1_all0, torch.tensor([3.0, 3.0]))
+    assert x1_all0.grad is not None and torch.allclose(x1_all0.grad, torch.zeros_like(x1_all0))
+    with torch.no_grad():
+        assert not fn1(x1_all0).requires_grad
+    assert not fn1(torch.tensor([0.0, 0.0])).requires_grad
+
+    # 1b. All-true constant branch (`mask(X == 0, 3.0, 1/X)`), multi-input skipped branch,
+    #     non-finite masked-out input (`[inf, nan]`), scalar-cond constant branch, empty tensor, & stop_grad
+    _, fn1_rev = _compile_pt(
+        "bean mdiv_rev(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(X[i] == 0.0, 3.0, 1.0 / X[i]) } }",
+        "mdiv_rev",
+    )
+    xr = torch.tensor([0.0, 0.0], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        yr = fn1_rev(xr)
+        assert yr.requires_grad
+        yr.sum().backward()
+    assert torch.allclose(yr, torch.tensor([3.0, 3.0]))
+    assert xr.grad is not None and torch.allclose(xr.grad, torch.zeros_like(xr))
+
+    _, fn1_multi = _compile_pt(
+        "bean multi_skip(X: f32[N], A: f32[N], B: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(X[i] != 0.0, A[i] / X[i], B[i]) } }",
+        "multi_skip",
+    )
+    xm = torch.tensor([0.0, 0.0], requires_grad=True)
+    am = torch.tensor([5.0, 6.0], requires_grad=True)
+    bm = torch.tensor([1.0, 2.0], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        ym = fn1_multi(xm, am, bm)
+        ym.sum().backward()
+    assert ym.tolist() == [1.0, 2.0]
+    assert bm.grad.tolist() == [1.0, 1.0] and xm.grad.tolist() == [0.0, 0.0] and am.grad.tolist() == [0.0, 0.0]
+
+    _, fn1_fin = _compile_pt(
+        "bean fin_guard(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(isfinite(X[i]), 1.0 / X[i], 3.0) } }",
+        "fin_guard",
+    )
+    xf = torch.tensor([float("inf"), float("nan")], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        yf = fn1_fin(xf)
+        assert yf.requires_grad
+        yf.sum().backward()
+    assert yf.tolist() == [3.0, 3.0] and xf.grad.tolist() == [0.0, 0.0]
+
+    _, fn1_sg = _compile_pt(
+        "bean sg_skip(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(X[i] != 0.0, stop_grad(1.0 / X[i]), 3.0) } }",
+        "sg_skip",
+    )
+    assert not fn1_sg(torch.tensor([0.0, 0.0], requires_grad=True)).requires_grad
+
+    xe = torch.tensor([], requires_grad=True)
+    ye = fn1(xe)
+    assert ye.requires_grad
+    ye.sum().backward()
+    assert xe.grad.shape == (0,)
 
     # 2. Masked integer floordiv & mod by zero (mixed & all-zero, both f32-promoted and pure i32 mask)
     _, fn2 = _compile_pt(
@@ -2118,12 +2178,17 @@ def test_pytorch_lazy_mask_no_eager_div_zero() -> None:
     except ZeroDivisionError:
         pass
 
-    # 4. Scalar-cond mask with scalar 0 divisor (`mode == 0`)
+    # 4. Scalar-cond mask with scalar 0 divisor (`mode == 0`) — preserves zero-grad connectivity on X!
     _, fn4 = _compile_pt(
         "bean sc_div(X: f32[N], mode: i32) -> (Y: f32[N]) { par i in 0..N { Y[i] := mask(mode != 0, X[i] / f32(mode) + f32(floordiv(i, mode)), 9.0) } }",
         "sc_div",
     )
-    assert fn4(torch.tensor([2.0, 4.0]), 0).tolist() == [9.0, 9.0]
+    x4 = torch.tensor([2.0, 4.0], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        y4 = fn4(x4, 0)
+        assert y4.requires_grad
+        y4.sum().backward()
+    assert y4.tolist() == [9.0, 9.0] and x4.grad.tolist() == [0.0, 0.0]
     assert fn4(torch.tensor([2.0, 4.0]), 2).tolist() == [1.0, 2.0]
 
     # 5. Guarded LetExpr (branch-local bindings + anomaly-detected backward)
@@ -2146,6 +2211,12 @@ def test_pytorch_lazy_mask_no_eager_div_zero() -> None:
         y5.sum().backward()
     assert torch.allclose(y5, torch.tensor([3.0, 4.0, -2.0, 16.0]))
     assert torch.allclose(x5.grad, torch.tensor([0.0, -2.0, -0.5, -32.0]))
+    x5_all0 = torch.tensor([0.0, 0.0], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        y5_all0 = fn5(x5_all0)
+        assert y5_all0.requires_grad
+        y5_all0.sum().backward()
+    assert y5_all0.tolist() == [3.0, 3.0] and x5_all0.grad.tolist() == [0.0, 0.0]
 
     # 6. Nested masks (`log` + `sqrt` + `rsqrt` + `1/X`) + anomaly-detected backward
     _, fn6 = _compile_pt(
@@ -2219,6 +2290,12 @@ def test_pytorch_lazy_mask_no_eager_div_zero() -> None:
         y10.sum().backward()
     assert torch.allclose(y10, torch.tensor([0.75, 0.0]))
     assert torch.allclose(x10.grad, torch.tensor([[0.0, -0.25, -0.0625], [0.0, 0.0, 0.0]]))
+    x10_all0 = torch.tensor([[0.0, 0.0], [0.0, 0.0]], requires_grad=True)
+    with torch.autograd.set_detect_anomaly(True):
+        y10_all0 = fn10(x10_all0)
+        assert y10_all0.requires_grad
+        y10_all0.sum().backward()
+    assert y10_all0.tolist() == [0.0, 0.0] and x10_all0.grad.tolist() == [[0.0, 0.0], [0.0, 0.0]]
 
     _, fn11 = _compile_pt(
         """bean idx_mdiv(A: f32[N], M: i32[N]) -> (Y: f32[N]) {

@@ -240,6 +240,73 @@ class _ParallelPyTorchEmitter:
                 return None
         return "(" + ", ".join(dims_s) + ("," if len(dims_s) == 1 else "") + ")"
 
+    def _collect_grad_deps(self, e: Expr) -> Tuple[str, ...]:
+        """Collect in-scope differentiable float variable names referenced in `e` so skipped
+        lazy branches preserve zero-gradient autograd connectivity without executing."""
+        found: List[str] = []
+        seen: Set[str] = set()
+
+        def _maybe_add(name: str, bound: Set[str]) -> None:
+            if name in bound or name in seen:
+                return
+            if name in self.var_axes and self.var_kind.get(name) in ("f32", "vec", "mat", "view"):
+                seen.add(name)
+                found.append(name)
+            elif name in self.tp.input_map and self.tp.input_map[name].dtype in ("f32", "f16", "bf16"):
+                seen.add(name)
+                found.append(name)
+
+        def _walk(cur: Expr, bound: Set[str]) -> None:
+            if isinstance(cur, VarRef):
+                _maybe_add(cur.name, bound)
+            elif isinstance(cur, (IndexExpr, GatherExpr, PermuteExpr)):
+                _maybe_add(cur.tensor, bound)
+            elif isinstance(cur, UnaryOp):
+                if cur.op in ("stop_grad", "i32", "bit_not", "!", "isfinite", "isnan", "isinf", "floor", "ceil", "round", "trunc"):
+                    return
+                _walk(cur.arg, bound)
+            elif isinstance(cur, BinOp):
+                if cur.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr"):
+                    return
+                if cur.op == "straight_through":
+                    _walk(cur.rhs, bound)
+                    return
+                _walk(cur.lhs, bound)
+                _walk(cur.rhs, bound)
+            elif isinstance(cur, MaskExpr):
+                _walk(cur.true_val, bound)
+                _walk(cur.false_val, bound)
+            elif isinstance(cur, ClampExpr):
+                _walk(cur.expr, bound)
+                _walk(cur.lo, bound)
+                _walk(cur.hi, bound)
+            elif isinstance(cur, LetExpr):
+                cur_b = set(bound)
+                for st in cur.stmts:
+                    _walk(st.rhs, cur_b)
+                    cur_b.update(st.targets)
+                _walk(cur.result, cur_b)
+            elif isinstance(cur, (ContractExpr, OuterExpr)):
+                _walk(cur.lhs, bound)
+                _walk(cur.rhs, bound)
+            elif isinstance(cur, SortExpr):
+                if not cur.op.startswith("argsort"):
+                    _walk(cur.expr, bound)
+            elif isinstance(cur, TupleExpr):
+                for el in cur.elems:
+                    _walk(el, bound)
+
+        _walk(e, set())
+        return tuple(found)
+
+    @staticmethod
+    def _fmt_deps_tuple(deps: Tuple[str, ...]) -> str:
+        if not deps:
+            return "()"
+        if len(deps) == 1:
+            return f"({deps[0]},)"
+        return "(" + ", ".join(deps) + ")"
+
     def _emit_index_expr(self, e: IndexExpr, active: Tuple[str, ...]) -> Tuple[str, Tuple[str, ...], str]:
         # Case 1: Indexing a local vector-valued variable (`vec:D` or `ivec:D`)
         if e.tensor in self.var_kind and (
@@ -688,6 +755,10 @@ class _ParallelPyTorchEmitter:
                 fa_al = self._to_tensor(self._align(fc, fa, out_ax), out_ax if fa else (), fk)
                 return (f"torch.where({ca_al}, {ta_al}, {fa_al})", out_ax, out_kind)
             # Lazy scalar-cond path when unguarded: untaken branch is never evaluated!
+            t_deps = self._collect_grad_deps(e.true_val)
+            f_deps = self._collect_grad_deps(e.false_val)
+            t_deps_s = self._fmt_deps_tuple(t_deps)
+            f_deps_s = self._fmt_deps_tuple(f_deps)
             if not ca and outer_g is None:
                 tc, ta, tk = self._emit_expr(e.true_val, active)
                 fc, fa, fk = self._emit_expr(e.false_val, active)
@@ -697,7 +768,7 @@ class _ParallelPyTorchEmitter:
                     else ("bool" if (tk == "bool" and fk == "bool")
                           else ("i32" if (tk == "i32" and fk == "i32") else "f32"))
                 )
-                if not out_ax:
+                if not out_ax and not t_deps and not f_deps:
                     return (f"(({tc}) if ({cc}) else ({fc}))", (), out_kind)
                 self.needs_tensor_helpers = True
                 out_dt = "torch.int64" if out_kind == "i32" else ("torch.bool" if out_kind == "bool" else "torch.float32")
@@ -706,12 +777,12 @@ class _ParallelPyTorchEmitter:
                 sh_s = self._axis_shape_expr(out_ax) or "None"
                 m_t, m_f = self._fresh("_m"), self._fresh("_m")
                 return (
-                    f"_bean_where({cc}, lambda {m_t}: {tc_out}, lambda {m_f}: {fc_out}, _dev, {out_dt}, None, {sh_s}, None)",
+                    f"_bean_where({cc}, lambda {m_t}: {tc_out}, lambda {m_f}: {fc_out}, _dev, {out_dt}, None, {sh_s}, None, {t_deps_s}, {f_deps_s})",
                     out_ax,
                     out_kind,
                 )
             # General lazy tensor-masked path: untaken branches are skipped when all-True/all-False,
-            # and masked-out lanes never divide by zero, raise ZeroDivisionError, or poison autograd!
+            # preserving zero-gradient autograd connectivity while never dividing by zero or faulting!
             self.needs_tensor_helpers = True
             cond_axes = self._union_axes(outer_ga, ca, active)
             m_t = self._fresh("_m")
@@ -740,7 +811,7 @@ class _ParallelPyTorchEmitter:
             sh_s = self._axis_shape_expr(out_ax) or "None"
             c_al_s = f"lambda _c: {self._align('_c', cond_axes, out_ax)}" if (cond_axes and cond_axes != out_ax) else "None"
             return (
-                f"_bean_where({cc_c}, lambda {m_t}: {tc_out}, lambda {m_f}: {fc_out}, _dev, {out_dt}, {om_c}, {sh_s}, {c_al_s})",
+                f"_bean_where({cc_c}, lambda {m_t}: {tc_out}, lambda {m_f}: {fc_out}, _dev, {out_dt}, {om_c}, {sh_s}, {c_al_s}, {t_deps_s}, {f_deps_s})",
                 out_ax,
                 out_kind,
             )
@@ -1719,16 +1790,31 @@ class _ParallelPyTorchEmitter:
                 "    xt = _bean_to_tensor(x, m.device, torch.float32)",
                 "    return torch.where(m, xt, torch.tensor(safe_val, device=m.device, dtype=torch.float32))",
                 "",
-                "def _bean_where(cond, true_fn, false_fn, dev, dtype, outer_mask=None, shape=None, c_align_fn=None):",
+                "def _bean_attach_zero_grad(out, deps):",
+                "    if not torch.is_grad_enabled() or not out.is_floating_point() or not deps:",
+                "        return out",
+                "    z = None",
+                "    for d in deps:",
+                "        if isinstance(d, torch.Tensor) and d.requires_grad:",
+                "            dt = d.to(device=out.device, dtype=out.dtype)",
+                "            term = torch.where(torch.isfinite(dt), dt, torch.zeros((), device=out.device, dtype=out.dtype)).sum() * 0.0",
+                "            z = term if z is None else (z + term)",
+                "    return (out + z) if z is not None else out",
+                "",
+                "def _bean_where(cond, true_fn, false_fn, dev, dtype, outer_mask=None, shape=None, c_align_fn=None, t_deps=(), f_deps=()):",
                 "    if not isinstance(cond, torch.Tensor):",
-                "        val = true_fn(outer_mask) if bool(cond) else false_fn(outer_mask)",
+                "        take_t = bool(cond)",
+                "        val = true_fn(outer_mask) if take_t else false_fn(outer_mask)",
                 "        t = _bean_to_tensor(val, dev, dtype)",
-                "        return t.expand(shape) if (shape is not None and t.shape != shape) else t",
+                "        out = t.expand(shape) if (shape is not None and t.shape != shape) else t",
+                "        return _bean_attach_zero_grad(out, f_deps if take_t else t_deps)",
                 "    c = cond.to(device=dev, dtype=torch.bool)",
                 "    if c.ndim == 0:",
-                "        val = true_fn(outer_mask) if bool(c.item()) else false_fn(outer_mask)",
+                "        take_t = bool(c.item())",
+                "        val = true_fn(outer_mask) if take_t else false_fn(outer_mask)",
                 "        t = _bean_to_tensor(val, dev, dtype)",
-                "        return t.expand(shape) if (shape is not None and t.shape != shape) else t",
+                "        out = t.expand(shape) if (shape is not None and t.shape != shape) else t",
+                "        return _bean_attach_zero_grad(out, f_deps if take_t else t_deps)",
                 "    if outer_mask is not None and isinstance(outer_mask, torch.Tensor):",
                 "        om = outer_mask.to(device=dev, dtype=torch.bool)",
                 "        mt, mf = om & c, om & (~c)",
@@ -1738,16 +1824,15 @@ class _ParallelPyTorchEmitter:
                 "    has_t, has_f = bool(mt.any().item()), bool(mf.any().item())",
                 "    if has_t and not has_f:",
                 "        t = _bean_to_tensor(true_fn(mt), dev, dtype)",
-                "        if shape is not None:",
-                "            return t.expand(shape) if t.shape != shape else t",
-                "        return t.expand(torch.broadcast_shapes(c_w.shape, t.shape))",
+                "        out = (t.expand(shape) if t.shape != shape else t) if shape is not None else t.expand(torch.broadcast_shapes(c_w.shape, t.shape))",
+                "        return _bean_attach_zero_grad(out, f_deps)",
                 "    if has_f and not has_t:",
                 "        t = _bean_to_tensor(false_fn(mf), dev, dtype)",
-                "        if shape is not None:",
-                "            return t.expand(shape) if t.shape != shape else t",
-                "        return t.expand(torch.broadcast_shapes(c_w.shape, t.shape))",
+                "        out = (t.expand(shape) if t.shape != shape else t) if shape is not None else t.expand(torch.broadcast_shapes(c_w.shape, t.shape))",
+                "        return _bean_attach_zero_grad(out, t_deps)",
                 "    if not has_t and not has_f:",
-                "        return torch.zeros(shape if shape is not None else c_w.shape, device=dev, dtype=dtype)",
+                "        out = torch.zeros(shape if shape is not None else c_w.shape, device=dev, dtype=dtype)",
+                "        return _bean_attach_zero_grad(out, t_deps + f_deps)",
                 "    tv = _bean_to_tensor(true_fn(mt), dev, dtype)",
                 "    fv = _bean_to_tensor(false_fn(mf), dev, dtype)",
                 "    out = torch.where(c_w, tv, fv)",
