@@ -303,7 +303,7 @@ def _collect_dim_syms(prog: ast.BeanProgram) -> Set[str]:
     return dims
 
 
-def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str]) -> str:
+def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str], tensor_shapes: Dict[str, List[str]]) -> str:
     if isinstance(e, ast.NumLit):
         return f"(SrcMLExpr.lit {_float_to_ratlit(e.value)})"
     if isinstance(e, ast.VarRef):
@@ -311,13 +311,13 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str]) -> str:
             return f"(SrcMLExpr.dimRef {_lean_str(e.name)})"
         return f"(SrcMLExpr.var {_lean_str(e.name)})"
     if isinstance(e, ast.IndexExpr):
-        idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms) for ix in e.indices if ix is not None])
+        idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in e.indices if ix is not None])
         return f"(SrcMLExpr.load {_lean_str(e.tensor)} {idxs})"
     if isinstance(e, ast.UnaryOp):
-        return f"(SrcMLExpr.unop {_unop_to_lean(e.op)} {_ml_expr_to_lean(e.arg, dim_syms)})"
+        return f"(SrcMLExpr.unop {_unop_to_lean(e.op)} {_ml_expr_to_lean(e.arg, dim_syms, tensor_shapes)})"
     if isinstance(e, ast.BinOp):
-        l = _ml_expr_to_lean(e.lhs, dim_syms)
-        r = _ml_expr_to_lean(e.rhs, dim_syms)
+        l = _ml_expr_to_lean(e.lhs, dim_syms, tensor_shapes)
+        r = _ml_expr_to_lean(e.rhs, dim_syms, tensor_shapes)
         if e.op in ("<", "<=", ">", ">=", "==", "!="):
             return f"(SrcMLExpr.cmp {_cmpop_to_lean(e.op)} {l} {r})"
         if e.op == "&&":
@@ -327,54 +327,67 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str]) -> str:
         return f"(SrcMLExpr.binop {_binop_to_lean(e.op)} {l} {r})"
     if isinstance(e, ast.MaskExpr):
         return (
-            f"(SrcMLExpr.mask {_ml_expr_to_lean(e.cond, dim_syms)} "
-            f"{_ml_expr_to_lean(e.true_val, dim_syms)} {_ml_expr_to_lean(e.false_val, dim_syms)})"
+            f"(SrcMLExpr.mask {_ml_expr_to_lean(e.cond, dim_syms, tensor_shapes)} "
+            f"{_ml_expr_to_lean(e.true_val, dim_syms, tensor_shapes)} {_ml_expr_to_lean(e.false_val, dim_syms, tensor_shapes)})"
         )
     if isinstance(e, ast.ContractExpr):
         l = e.lhs
         r = e.rhs
-        l_idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms) for ix in l.indices if ix is not None])
-        r_idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms) for ix in r.indices if ix is not None])
+        l_idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in l.indices if ix is not None])
+        r_idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in r.indices if ix is not None])
+        # Derive exact contraction dimension symbol from the sliced (`None`) axis of `lhs`!
+        l_shape = tensor_shapes.get(l.tensor, [])
+        k_dim = ""
+        for axis_i, ix in enumerate(l.indices):
+            if ix is None and axis_i < len(l_shape):
+                k_dim = str(l_shape[axis_i])
+                break
+        if not k_dim and l_shape:
+            k_dim = str(l_shape[-1])
         return (
             f"(SrcMLExpr.contract {_lean_str(l.tensor)} {l_idxs} "
-            f"{_lean_str(r.tensor)} {r_idxs} {_lean_str('K')})"
+            f"{_lean_str(r.tensor)} {r_idxs} {_lean_str(k_dim)})"
         )
     if isinstance(e, ast.TupleExpr):
-        return f"(SrcMLExpr.tuple {_lean_list([_ml_expr_to_lean(x, dim_syms) for x in e.elems])})"
+        return f"(SrcMLExpr.tuple {_lean_list([_ml_expr_to_lean(x, dim_syms, tensor_shapes) for x in e.elems])})"
     if isinstance(e, ast.GatherExpr):
-        idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms) for ix in e.indices])
+        idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in e.indices])
         return f"(SrcMLExpr.load {_lean_str(e.tensor)} {idxs})"
     raise ValueError(f"Unsupported ML expr in strict_v1: {type(e).__name__}")
 
 
-def _ml_stmt_to_lean(st: ast.Stmt, dim_syms: Set[str]) -> str:
+def _ml_stmt_to_lean(st: ast.Stmt, dim_syms: Set[str], tensor_shapes: Dict[str, List[str]]) -> str:
     if isinstance(st, ast.LetStmt):
         if isinstance(st.rhs, ast.TileFoldExpr):
             tf = st.rhs
             tgts = _lean_list([_lean_str(t) for t in st.targets])
-            b_stmts = _lean_list([_ml_stmt_to_lean(s, dim_syms) for s in tf.body_stmts])
+            b_stmts = _lean_list([_ml_stmt_to_lean(s, dim_syms, tensor_shapes) for s in tf.body_stmts])
             return (
                 f"(SrcMLStmt.tileFold {tgts} {_lean_str(tf.var)} {_lean_str(str(tf.bound))} "
-                f"{_monoid_str_to_lean(tf.monoid)} {b_stmts} {_ml_expr_to_lean(tf.result, dim_syms)})"
+                f"{_monoid_str_to_lean(tf.monoid)} {b_stmts} {_ml_expr_to_lean(tf.result, dim_syms, tensor_shapes)})"
             )
-        return f"(SrcMLStmt.letVal {_lean_str(st.targets[0])} {_ml_expr_to_lean(st.rhs, dim_syms)})"
+        return f"(SrcMLStmt.letVal {_lean_str(st.targets[0])} {_ml_expr_to_lean(st.rhs, dim_syms, tensor_shapes)})"
     if isinstance(st, ast.ParStmt):
-        body = _lean_list([_ml_stmt_to_lean(s, dim_syms) for s in st.body])
+        body = _lean_list([_ml_stmt_to_lean(s, dim_syms, tensor_shapes) for s in st.body])
         return f"(SrcMLStmt.parLoop {_lean_str(st.var)} {_lean_str(str(st.bound))} {body})"
     if isinstance(st, ast.StoreStmt):
-        idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms) for ix in st.indices])
+        idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in st.indices])
         return (
             f"(SrcMLStmt.store {_lean_str(st.target)} {'true' if st.is_atomic else 'false'} "
-            f"{idxs} {_ml_expr_to_lean(st.rhs, dim_syms)})"
+            f"{idxs} {_ml_expr_to_lean(st.rhs, dim_syms, tensor_shapes)})"
         )
     raise ValueError(f"Unsupported ML stmt in strict_v1: {type(st).__name__}")
 
 
 def serialize_src_ml_prog(prog: ast.BeanProgram) -> str:
     dim_syms = _collect_dim_syms(prog)
+    tensor_shapes = {
+        p.name: [str(s) for s in p.shape]
+        for p in list(prog.inputs) + list(prog.states) + list(prog.outputs)
+    }
     ins = _lean_list([_param_to_lean(p) for p in prog.inputs])
     outs = _lean_list([_param_to_lean(p) for p in prog.outputs])
-    body = _lean_list([_ml_stmt_to_lean(s, dim_syms) for s in prog.body])
+    body = _lean_list([_ml_stmt_to_lean(s, dim_syms, tensor_shapes) for s in prog.body])
     return f"{{ name := {_lean_str(prog.name)}, inputs := {ins}, outputs := {outs}, body := {body} }}"
 
 
@@ -951,13 +964,250 @@ def serialize_kprogram(km: kir_mod.KernelModule, hw_target: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
-# 5. Independent Syntax-Directed Scanner of Emitted CPU/CUDA/ROCm Target Code
-#    (Never trusts Python metadata; parses the actual emitted source text!)
+# 5. Independent Recursive-Descent Target Code Parser (CPU C++ / CUDA / ROCm)
+#    Parses emitted store LHS offsets and RHS values into ordered `TargetExpr` ASTs!
 # ---------------------------------------------------------------------------
+
+_C_CAST_TYPES = {"float", "double", "int", "u64", "int32_t", "uint64_t", "uint32_t", "size_t"}
+
+_C_WRAPPER_FNS = {
+    "bean_f32_to_f16", "bean_f16_to_f32", "bean_f32_to_bf16", "bean_bf16_to_f32",
+    "__bean_to_f16", "__bean_from_f16", "__bean_to_bf16", "__bean_from_bf16",
+    "__float2half", "__float2half_rn", "__half2float",
+    "__float2bfloat16", "__float2bfloat16_rn", "__bfloat162float",
+}
+
+_C_UNARY_FNS = {
+    "expf": "exp", "__expf": "exp", "std::exp": "exp", "exp": "exp",
+    "logf": "log", "__logf": "log", "std::log": "log", "log": "log",
+    "sqrtf": "sqrt", "std::sqrt": "sqrt", "sqrt": "sqrt",
+    "rsqrtf": "rsqrt", "__frsqrt_rn": "rsqrt", "__bean_rsqrt": "rsqrt",
+    "fabsf": "abs", "std::fabs": "abs", "std::abs": "abs",
+    "tanhf": "tanh", "std::tanh": "tanh", "tanh": "tanh",
+    "erff": "erf", "std::erf": "erf", "erf": "erf",
+    "sinf": "sin", "std::sin": "sin", "sin": "sin",
+    "cosf": "cos", "std::cos": "cos", "cos": "cos",
+}
+
+_C_BINARY_FNS = {
+    "fmaxf": "max", "std::max": "max",
+    "fminf": "min", "std::min": "min",
+    "__bean_clamp_idx": "clamp_idx",
+    "bean_clamp_idx": "clamp_idx",
+    "__bean_wrap_idx": "wrap_idx",
+    "bean_wrap_idx": "wrap_idx",
+}
+
+_C_TOKEN_RE = re.compile(
+    r"""\s*(?:
+        (?P<num>(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?[fFuUlL]*)
+      | (?P<id>(?:std::)?[A-Za-z_][A-Za-z0-9_]*(?:\.[xyz])?)
+      | (?P<op2><<|>>|<=|>=|==|!=|&&|\|\|)
+      | (?P<op1>[+\-*/%&|^!<>=()\[\],?:])
+      | (?P<bad>.)
+    )""",
+    re.VERBOSE,
+)
+
+
+def _lex_c_expr(expr: str) -> List[Tuple[str, str]]:
+    # Strip `static_cast<...>` template brackets into plain cast wrapper call
+    cleaned = re.sub(r"\bstatic_cast\s*<[^>]+>", "__bean_to_f16", expr)
+    toks: List[Tuple[str, str]] = []
+    pos = 0
+    n = len(cleaned)
+    while pos < n:
+        m = _C_TOKEN_RE.match(cleaned, pos)
+        if not m:
+            break
+        pos = m.end()
+        if m.group("num") is not None:
+            toks.append(("NUM", m.group("num")))
+        elif m.group("id") is not None:
+            toks.append(("ID", m.group("id")))
+        elif m.group("op2") is not None:
+            toks.append(("OP", m.group("op2")))
+        elif m.group("op1") is not None:
+            toks.append(("OP", m.group("op1")))
+        elif m.group("bad") is not None:
+            toks.append(("BAD", m.group("bad")))
+    return toks
+
+
+class _TargetExprParser:
+    """Fail-closed recursive-descent C++/CUDA/HIP expression parser -> Lean `TargetExpr`."""
+
+    def __init__(self, toks: List[Tuple[str, str]], prefer_512: bool = False):
+        self.toks = toks
+        self.pos = 0
+        self.prefer_512 = prefer_512
+
+    def peek(self, off: int = 0) -> Optional[Tuple[str, str]]:
+        idx = self.pos + off
+        return self.toks[idx] if idx < len(self.toks) else None
+
+    def eat(self, kind: Optional[str] = None, val: Optional[str] = None) -> Tuple[str, str]:
+        t = self.peek()
+        if t is None:
+            raise ValueError("Unexpected EOF in C++ target expression")
+        if kind is not None and t[0] != kind:
+            raise ValueError(f"Expected {kind}, got {t}")
+        if val is not None and t[1] != val:
+            raise ValueError(f"Expected {val!r}, got {t}")
+        self.pos += 1
+        return t
+
+    def parse(self) -> str:
+        res = self._parse_ternary()
+        if self.pos != len(self.toks):
+            raise ValueError(f"Trailing tokens in C++ target expr: {self.toks[self.pos:]}")
+        return res
+
+    def _parse_ternary(self) -> str:
+        cond = self._parse_or()
+        if self.peek() == ("OP", "?"):
+            self.eat("OP", "?")
+            tv = self._parse_ternary()
+            self.eat("OP", ":")
+            fv = self._parse_ternary()
+            return f"(TargetExpr.select {cond} {tv} {fv})"
+        return cond
+
+    def _parse_binop_left(self, sub_fn, ops: Set[str]) -> str:
+        lhs = sub_fn()
+        while self.peek() is not None and self.peek()[0] == "OP" and self.peek()[1] in ops:
+            op = self.eat("OP")[1]
+            rhs = sub_fn()
+            lhs = f"(TargetExpr.binop {_lean_str(op)} {lhs} {rhs})"
+        return lhs
+
+    def _parse_or(self) -> str:
+        return self._parse_binop_left(self._parse_and, {"||"})
+
+    def _parse_and(self) -> str:
+        return self._parse_binop_left(self._parse_bitor, {"&&"})
+
+    def _parse_bitor(self) -> str:
+        return self._parse_binop_left(self._parse_bitand, {"|"})
+
+    def _parse_bitand(self) -> str:
+        return self._parse_binop_left(self._parse_eq, {"&"})
+
+    def _parse_eq(self) -> str:
+        return self._parse_binop_left(self._parse_rel, {"==", "!="})
+
+    def _parse_rel(self) -> str:
+        return self._parse_binop_left(self._parse_shift, {"<", "<=", ">", ">="})
+
+    def _parse_shift(self) -> str:
+        return self._parse_binop_left(self._parse_add, {"<<", ">>"})
+
+    def _parse_add(self) -> str:
+        return self._parse_binop_left(self._parse_mul, {"+", "-"})
+
+    def _parse_mul(self) -> str:
+        return self._parse_binop_left(self._parse_unary, {"*", "/", "%"})
+
+    def _parse_unary(self) -> str:
+        t = self.peek()
+        if t is None:
+            raise ValueError("Unexpected EOF in unary")
+        # C-style type cast `(u64)x`, `(float)x`, `(int)x`
+        if (
+            t == ("OP", "(")
+            and self.peek(1) is not None
+            and self.peek(1)[0] == "ID"
+            and self.peek(1)[1] in _C_CAST_TYPES
+            and self.peek(2) == ("OP", ")")
+        ):
+            self.eat("OP", "(")
+            self.eat("ID")
+            self.eat("OP", ")")
+            return self._parse_unary()
+        if t == ("OP", "-"):
+            self.eat("OP", "-")
+            nxt = self.peek()
+            # Direct negative numeric literal (`-1.0f`, `-12`, `-0.5f`) without parens -> negative lit
+            if nxt is not None and nxt[0] == "NUM":
+                raw = self.eat("NUM")[1]
+                return self._num_to_lean("-" + raw)
+            arg = self._parse_unary()
+            return f"(TargetExpr.unop {_lean_str('-')} {arg})"
+        if t == ("OP", "!"):
+            self.eat("OP", "!")
+            arg = self._parse_unary()
+            return f"(TargetExpr.unop {_lean_str('!')} {arg})"
+        if t == ("OP", "+"):
+            self.eat("OP", "+")
+            return self._parse_unary()
+        return self._parse_postfix()
+
+    def _num_to_lean(self, raw: str) -> str:
+        s = raw.rstrip("fFuUlL")
+        is_float = ("." in raw) or ("e" in s) or ("E" in s) or raw.endswith(("f", "F"))
+        if is_float:
+            return f"(TargetExpr.litF {_float_to_ratlit(float(s), prefer_512=self.prefer_512)})"
+        return f"(TargetExpr.litI {_lean_int(int(s))})"
+
+    def _parse_postfix(self) -> str:
+        t = self.peek()
+        if t is None:
+            raise ValueError("Unexpected EOF in primary")
+        if t == ("OP", "("):
+            self.eat("OP", "(")
+            inner = self._parse_ternary()
+            self.eat("OP", ")")
+            return inner
+        if t[0] == "NUM":
+            return self._num_to_lean(self.eat("NUM")[1])
+        if t[0] == "ID":
+            ident = self.eat("ID")[1]
+            if ident == "true":
+                return "(TargetExpr.litB true)"
+            if ident == "false":
+                return "(TargetExpr.litB false)"
+            # Function call
+            if self.peek() == ("OP", "("):
+                self.eat("OP", "(")
+                args: List[str] = []
+                if self.peek() != ("OP", ")"):
+                    args.append(self._parse_ternary())
+                    while self.peek() == ("OP", ","):
+                        self.eat("OP", ",")
+                        args.append(self._parse_ternary())
+                self.eat("OP", ")")
+                if ident in _C_WRAPPER_FNS and len(args) == 1:
+                    return args[0]
+                if ident in _C_UNARY_FNS and len(args) == 1:
+                    return f"(TargetExpr.unop {_lean_str(_C_UNARY_FNS[ident])} {args[0]})"
+                if ident in _C_BINARY_FNS and len(args) == 2:
+                    return f"(TargetExpr.binop {_lean_str(_C_BINARY_FNS[ident])} {args[0]} {args[1]})"
+                if ident in ("fmaf", "std::fma") and len(args) == 3:
+                    return f"(TargetExpr.fma {args[0]} {args[1]} {args[2]})"
+                raise ValueError(f"Unsupported C++ function call in target store: {ident!r}")
+            # Array subscript `arr[idx]`
+            if self.peek() == ("OP", "["):
+                self.eat("OP", "[")
+                idx_e = self._parse_ternary()
+                self.eat("OP", "]")
+                return f"(TargetExpr.index {_lean_str(ident)} {idx_e})"
+            return f"(TargetExpr.var {_lean_str(ident)})"
+        raise ValueError(f"Unexpected token in C++ target expression: {t}")
+
+
+def parse_target_expr_to_lean(expr: str, prefer_512: bool = False) -> str:
+    """Parse a C++/CUDA/HIP expression into ordered Lean `TargetExpr` (fail-closed -> `unknown`)."""
+    try:
+        toks = _lex_c_expr(expr)
+        if not toks or any(k == "BAD" for k, _ in toks):
+            return "TargetExpr.unknown"
+        return _TargetExprParser(toks, prefer_512=prefer_512).parse()
+    except Exception:
+        return "TargetExpr.unknown"
+
 
 def _extract_kernel_fn_block(code: str, kernel_name: str) -> Tuple[str, str, int]:
     """Locate the emitted `extern "C"` kernel signature and body (brace-balanced)."""
-    # Match `extern "C" [__global__] void [__launch_bounds__(N)] <kernel_name>(...)`
     pat = re.compile(
         r'extern\s+"C"\s+(?:__global__\s+)?void\s+(?:__launch_bounds__\(\s*(\d+)\s*\)\s*)?'
         + re.escape(kernel_name)
@@ -982,85 +1232,6 @@ def _extract_kernel_fn_block(code: str, kernel_name: str) -> Tuple[str, str, int
         i += 1
     body = code[body_start : i - 1]
     return sig_params, body, lb_threads
-
-
-def _strip_index_brackets(expr: str) -> str:
-    """Replace `[...]` index expressions with `[]` so address arithmetic `+`/`*`
-    inside array subscripts is NOT confused with value arithmetic on the store RHS!"""
-    out: List[str] = []
-    depth = 0
-    for ch in expr:
-        if ch == "[":
-            depth += 1
-            if depth == 1:
-                out.append("[")
-        elif ch == "]":
-            if depth == 1:
-                out.append("]")
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            out.append(ch)
-    return "".join(out)
-
-
-def _strip_cast_wrappers(expr: str) -> str:
-    """Remove pure precision conversion calls like `__bean_to_f16(...)`, `__bean_from_bf16(...)`,
-    `(float)`, `static_cast<float>(...)` while keeping their inner operand expressions."""
-    s = re.sub(r"\b__bean_(?:to|from)_(?:f16|bf16)\s*\(", "(", expr)
-    s = re.sub(r"\b__float2(?:half|bfloat16|half_rn|bfloat16_rn)\s*\(", "(", s)
-    s = re.sub(r"\b__(?:half|bfloat16)2float\s*\(", "(", s)
-    s = re.sub(r"\bstatic_cast<[^>]+>\s*\(", "(", s)
-    s = re.sub(r"\(\s*(?:float|double|int|u64|int32_t|uint64_t)\s*\)", "", s)
-    return s
-
-
-def _tokenize_rhs_ops(rhs: str) -> List[str]:
-    """Independently extract arithmetic/comparison/transcendental operator tokens from a
-    C++/CUDA/ROCm store RHS expression."""
-    s = _strip_cast_wrappers(_strip_index_brackets(rhs))
-    # Remove floating-point scientific notation exponents like `1e-5f` so `-` isn't misread as sub
-    s = re.sub(r"\b\d+(?:\.\d+)?[eE][+-]\d+[fF]?\b", "0.0", s)
-    ops: List[str] = []
-    # Transcendental / math function tokens
-    fn_map = {
-        "expf": "exp", "__expf": "exp", "std::exp": "exp", "exp": "exp",
-        "logf": "log", "__logf": "log", "std::log": "log", "log": "log",
-        "sqrtf": "sqrt", "std::sqrt": "sqrt", "sqrt": "sqrt",
-        "rsqrtf": "rsqrt", "__frsqrt_rn": "rsqrt", "__bean_rsqrt": "rsqrt",
-        "fabsf": "abs", "std::fabs": "abs", "std::abs": "abs",
-        "tanhf": "tanh", "std::tanh": "tanh", "tanh": "tanh",
-        "erff": "erf", "std::erf": "erf", "erf": "erf",
-        "sinf": "sin", "std::sin": "sin",
-        "cosf": "cos", "std::cos": "cos",
-        "fmaxf": "max", "std::max": "max",
-        "fminf": "min", "std::min": "min",
-        "fmaf": "fma", "std::fma": "fma",
-    }
-    for m in re.finditer(r"(?:std::)?[A-Za-z_][A-Za-z0-9_]*\s*(?=\()", s):
-        fn = m.group(0).strip()
-        if fn in fn_map:
-            tok = fn_map[fn]
-            if tok == "fma":
-                ops.extend(["*", "+"])
-            else:
-                ops.append(tok)
-    # Remove identifiers and signed/unsigned numeric literals before scanning infix operators
-    s_no_id = re.sub(r"(?:std::)?[A-Za-z_][A-Za-z0-9_]*", "V", s)
-    s_no_id = re.sub(r"(?<![V0-9\)\]])-\s*\d+(?:\.\d+)?[fFuUlL]*\b", "0", s_no_id)
-    s_no_id = re.sub(r"\b\d+(?:\.\d+)?[fFuUlL]*\b", "0", s_no_id)
-    # Scan multi-char then single-char operators
-    i = 0
-    while i < len(s_no_id):
-        two = s_no_id[i : i + 2]
-        if two in ("<=", ">=", "==", "!=", "&&", "||"):
-            ops.append(two)
-            i += 2
-            continue
-        ch = s_no_id[i]
-        if ch in ("+", "-", "*", "/", "<", ">"):
-            ops.append(ch)
-        i += 1
-    return ops
 
 
 def _split_top_level_args(s: str) -> List[str]:
@@ -1092,7 +1263,7 @@ def scan_target_module(
     launch_threads: int,
     launch_smem_bytes: int,
 ) -> Dict[str, Any]:
-    """Independently scan emitted CPU C++ / CUDA `.cu` / ROCm `.hip` source text."""
+    """Independently scan and parse emitted CPU C++ / CUDA `.cu` / ROCm `.hip` source text."""
     sig_params, body, lb_threads = _extract_kernel_fn_block(code, kernel_name)
 
     # 1. Parse ABI parameter names & dim names from actual C/C++ signature
@@ -1106,10 +1277,7 @@ def scan_target_module(
                 continue
             all_names.append(nm)
     dim_set = set(dim_names_hint)
-    # Dim args are trailing `int` parameters matching dim_args
-    param_names: List[str] = []
     dim_names: List[str] = []
-    # Walk from end for trailing dim_args
     idx_split = len(all_names)
     while idx_split > 0 and all_names[idx_split - 1] in dim_set and len(dim_names) < len(dim_names_hint):
         dim_names.insert(0, all_names[idx_split - 1])
@@ -1138,41 +1306,52 @@ def scan_target_module(
         re.search(r"\b(?:__expf|__frsqrt_rn|__logf|__fdividef|__bean_lse_combine_fast)\s*\(", body)
     )
 
-    # 6. Output stores & their RHS operator tokens directly from kernel body!
-    stores: List[Tuple[str, bool, List[str]]] = []
+    # 6. Output stores: parse BOTH LHS offset AST AND ordered RHS value AST!
+    stores: List[Tuple[str, bool, str, str]] = []  # (tensorName, isAtomic, offsetLean, valLean)
     out_set = set(output_names)
     lines = body.splitlines()
     for idx_line, raw_line in enumerate(lines):
         line = raw_line.strip()
         if not line or line.startswith("//"):
             continue
-        # (a) atomicAdd(&out[...], rhs);
+        # (a) atomicAdd(&out[<off>], <rhs>);
         m_at = re.match(r"atomicAdd\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", line)
         if m_at and m_at.group(1) in out_set:
             tn = m_at.group(1)
             inner = line[line.find("(") + 1 : line.rfind(")")]
             args = _split_top_level_args(inner)
-            rhs = args[1] if len(args) >= 2 else ""
-            stores.append((tn, True, _tokenize_rhs_ops(rhs)))
+            lhs_arg = args[0] if args else ""
+            lb = lhs_arg.find("[")
+            rb = lhs_arg.rfind("]")
+            off_str = lhs_arg[lb + 1 : rb] if (lb != -1 and rb > lb) else ""
+            rhs_str = args[1] if len(args) >= 2 else ""
+            stores.append((
+                tn, True,
+                parse_target_expr_to_lean(off_str),
+                parse_target_expr_to_lean(rhs_str),
+            ))
             continue
-        # (b) Vectorized store: reinterpret_cast<float4*>(out + ...)[...] = make_float4(r0, r1, r2, r3);
+        # (b) Vectorized store: reinterpret_cast<float4*>(out + <base>)[<vi>] = make_float4(r0, r1, r2, r3);
         m_vs = re.search(
-            r"reinterpret_cast<[^>]+>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+.*\)\s*\[[^\]]+\]\s*=\s*make_(?:float4|float2)\s*\((.*)\)\s*;",
+            r"reinterpret_cast<[^>]+>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[([^\]]+)\]\s*=\s*make_(?:float4|float2)\s*\((.*)\)\s*;",
             line,
         )
         if m_vs and m_vs.group(1) in out_set:
             tn = m_vs.group(1)
-            lanes = _split_top_level_args(m_vs.group(2))
+            base_s = m_vs.group(2).strip()
+            vi_s = m_vs.group(3).strip()
+            off_lean = f"(TargetExpr.binop {_lean_str('+')} {parse_target_expr_to_lean(base_s)} {parse_target_expr_to_lean(vi_s)})"
+            lanes = _split_top_level_args(m_vs.group(4))
             for lane_rhs in lanes:
-                stores.append((tn, False, _tokenize_rhs_ops(lane_rhs)))
+                stores.append((tn, False, off_lean, parse_target_expr_to_lean(lane_rhs)))
             continue
-        # (c) Scalar / algorithmic store: out[...] = rhs;  (or `out[...] = __sv; }`)
+        # (c) Scalar / algorithmic store: out[<off>] = <rhs>;  (or `out[<off>] = __sv; }`)
         m_st = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*\[", line)
         if m_st and m_st.group(1) in out_set:
             tn = m_st.group(1)
-            # Find matching `]` then `=` or `+=`
             depth = 0
-            pos = m_st.end() - 1
+            open_pos = m_st.end() - 1
+            pos = open_pos
             while pos < len(line):
                 if line[pos] == "[":
                     depth += 1
@@ -1181,6 +1360,7 @@ def scan_target_module(
                     if depth == 0:
                         break
                 pos += 1
+            off_str = line[open_pos + 1 : pos].strip()
             rest = line[pos + 1 :].strip()
             is_at = False
             rhs = ""
@@ -1197,7 +1377,11 @@ def scan_target_module(
                 m_sv = re.search(r"float\s+__sv\s*=\s*(.+?);\s*if\s*\(", prev)
                 if m_sv:
                     rhs = m_sv.group(1).strip()
-            stores.append((tn, is_at, _tokenize_rhs_ops(rhs)))
+            stores.append((
+                tn, is_at,
+                parse_target_expr_to_lean(off_str),
+                parse_target_expr_to_lean(rhs),
+            ))
 
     eff_threads = lb_threads if lb_threads > 0 else launch_threads
     return {
@@ -1221,9 +1405,9 @@ def serialize_target_module(scan: Dict[str, Any]) -> str:
     stores_s = _lean_list([
         (
             f"{{ tensorName := {_lean_str(tn)}, isAtomic := {'true' if is_at else 'false'}, "
-            f"opTokens := {_lean_list([_lean_str(op) for op in ops])} }}"
+            f"offsetExpr := {off_lean}, valExpr := {val_lean} }}"
         )
-        for tn, is_at, ops in scan["stores"]
+        for tn, is_at, off_lean, val_lean in scan["stores"]
     ])
     return (
         f"{{ arch := {scan['arch']}, "
@@ -1295,12 +1479,16 @@ def verify_ml_strict(
     km: kir_mod.KernelModule,
     target_code: str,
     *,
+    orig_prog: Optional[ast.BeanProgram] = None,
     kernel_name: Optional[str] = None,
     fp_contract: str = "auto",
     hw_contract: str = "auto",
     timeout_s: int = 90,
 ) -> StrictVerifyResult:
-    """End-to-end Lean 4 formal translation validation for an ML tensor kernel."""
+    """End-to-end Lean 4 formal translation validation for an ML tensor kernel.
+    When `orig_prog` is supplied (e.g. under `--opt --verify-strict`), certifies full
+    semantic preservation from `orig_prog` -> optimized `prog` -> `km` -> emitted target
+    via `end_to_end_ml_opt_sound`!"""
     fn_name = kernel_name or km.name
     fp_lean, fp_label = _fp_contract_to_lean(fp_contract, km)
     hw_lean, hw_label = _hw_contract_to_lean(hw_contract, km.launch.target, km.launch.warp_size)
@@ -1311,6 +1499,7 @@ def verify_ml_strict(
     )
     try:
         src_lean = serialize_src_ml_prog(prog)
+        orig_lean = serialize_src_ml_prog(orig_prog) if orig_prog is not None else None
         kir_lean = serialize_kprogram(km, hw_target=hw_target_str)
         scan = scan_target_module(
             target_code,
@@ -1329,8 +1518,45 @@ def verify_ml_strict(
             error=f"Serialization/scanning error: {exc}",
         )
 
-    thm = "BeanCert.strict_ml_correct"
-    lean_src = f"""import Bean.Verified
+    if orig_lean is not None:
+        thm = "BeanCert.strict_ml_opt_correct"
+        lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 4000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certOrigSrc : SrcMLProg :=
+  {orig_lean}
+
+def certSrc : SrcMLProg :=
+  {src_lean}
+
+def certKIR : KProgram :=
+  {kir_lean}
+
+def certTgt : TargetModule :=
+  {tgt_lean}
+
+def certFP : FPContract := {fp_lean}
+def certHW : HWContract := {hw_lean}
+
+theorem strict_ml_opt_valid :
+    validateEndToEndMLWithOpt certOrigSrc certSrc certKIR certTgt certFP certHW = true := by
+  decide
+
+def strict_ml_opt_correct :=
+  end_to_end_ml_opt_sound certOrigSrc certSrc certKIR certTgt certFP certHW strict_ml_opt_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    else:
+        thm = "BeanCert.strict_ml_correct"
+        lean_src = f"""import Bean.Verified
 open Bean.Verified
 
 set_option maxHeartbeats 4000000
@@ -1365,7 +1591,89 @@ end BeanCert
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
-        mode="ml",
+        mode="ml_opt" if orig_lean is not None else "ml",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract=fp_label,
+        hw_contract=hw_label,
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def verify_alg_src_strict(
+    prog: ast.BeanProgram,
+    km: kir_mod.KernelModule,
+    target_code: str,
+    *,
+    kernel_name: Optional[str] = None,
+    fp_contract: str = "auto",
+    hw_contract: str = "cpu",
+    timeout_s: int = 90,
+) -> StrictVerifyResult:
+    """End-to-end Lean 4 formal translation validation for a hand-authored algorithmic `.bean`
+    program (`SrcAlgProg` -> executable `KProgram` -> emitted `TargetModule`) via
+    `Bean.Verified.end_to_end_alg_src_sound`!"""
+    fn_name = kernel_name or km.name
+    fp_lean, fp_label = _fp_contract_to_lean(fp_contract, km)
+    hw_lean, hw_label = _hw_contract_to_lean(hw_contract, km.launch.target, km.launch.warp_size)
+    try:
+        src_lean = serialize_src_alg_prog(prog, prefer_512=False, layout=None)
+        kir_lean = serialize_kprogram(km, hw_target=km.launch.target, prefer_512=False)
+        scan = scan_target_module(
+            target_code,
+            kernel_name=fn_name,
+            target=km.launch.target,
+            output_names=[p.name for p in km.program.outputs],
+            dim_names_hint=km.dim_args,
+            launch_wave_size=km.launch.warp_size,
+            launch_threads=km.launch.threads_per_cta,
+            launch_smem_bytes=km.launch.dynamic_smem_bytes,
+        )
+        tgt_lean = serialize_target_module(scan)
+    except Exception as exc:
+        return StrictVerifyResult(
+            ok=False, mode="alg_src", fp_contract=fp_label, hw_contract=hw_label,
+            error=f"Serialization/scanning error: {exc}",
+        )
+
+    thm = "BeanCert.strict_alg_src_correct"
+    lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 4000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certSrc : SrcAlgProg :=
+  {src_lean}
+
+def certKIR : KProgram :=
+  {kir_lean}
+
+def certTgt : TargetModule :=
+  {tgt_lean}
+
+def certFP : FPContract := {fp_lean}
+def certHW : HWContract := {hw_lean}
+
+theorem strict_alg_src_valid :
+    validateEndToEndAlgSrc certSrc certKIR certTgt certFP certHW = true := by
+  decide
+
+def strict_alg_src_correct :=
+  end_to_end_alg_src_sound certSrc certKIR certTgt certFP certHW strict_alg_src_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="alg_src",
         theorem_name=thm,
         axioms=axioms,
         fp_contract=fp_label,

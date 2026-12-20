@@ -119,6 +119,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
     else:
         prog, g_scheds = parse_bean_file(args.bean_file), {}
 
+    orig_prog = prog
     opt_info = None
     if getattr(args, "opt", False):
         opt_res = optimize_program(prog, original_genome=raw_genes, original_schedules=g_scheds)
@@ -130,6 +131,22 @@ def cmd_compile(args: argparse.Namespace) -> int:
         }
     tp = typecheck_program(prog)
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    if getattr(args, "verify_strict", False):
+        # Fail closed for any emitted target without a Lean 4 TargetValidator certificate!
+        if "pytorch" in targets:
+            print(
+                "[beanc] STRICT VERIFICATION (strict_v1) FAILED: target 'pytorch' has no Lean 4 "
+                "TargetValidator certificate (fail-closed).",
+                file=sys.stderr,
+            )
+            return 1
+        unsupported_tgts = [t for t in targets if t not in ("cpu", "cuda", "rocm", "lean")]
+        if unsupported_tgts:
+            print(
+                f"[beanc] STRICT VERIFICATION (strict_v1) FAILED: unsupported targets {unsupported_tgts} (fail-closed).",
+                file=sys.stderr,
+            )
+            return 1
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -239,28 +256,44 @@ def cmd_compile(args: argparse.Namespace) -> int:
             print(f"[beanc] wrote CPU kernel:  {cpp_path}  (fp={fp}, {schema.summary(q)})")
 
         if getattr(args, "verify_strict", False):
-            from bean_verify_strict import verify_ml_strict, verify_alg_strict
+            from bean_verify_strict import verify_ml_strict, verify_alg_strict, verify_alg_src_strict
             from bean_alg_isa import decode_algorithmic_bytecode, pack_vm_instrs_u32
             emitted_src = cu_code if et == "cuda" else hip_code if et == "rocm" else cpp_code
             fn_sym = f"bean_{prog.name}_{et}"
             fp_c = getattr(args, "fp_contract", "auto")
             hw_c = getattr(args, "hw_contract", "auto")
             is_alg = bool(prog.states or prog.oracles or getattr(tp, "has_algorithmic", False))
-            if is_alg and raw_genes is not None:
-                bc = decode_algorithmic_bytecode(
-                    prog.inputs, prog.outputs, prog.states, prog.oracles, raw_genes
-                )
-                sres = verify_alg_strict(
-                    prog, bc, km, emitted_src,
-                    genome_bytes=bytes(raw_genes),
-                    packed_words=pack_vm_instrs_u32(bc),
-                    kernel_name=fn_sym,
-                    fp_contract=fp_c,
-                    hw_contract=hw_c,
-                )
+            if is_alg:
+                if getattr(args, "opt", False):
+                    print(
+                        "[beanc] STRICT VERIFICATION (strict_v1) FAILED: `--opt --verify-strict` "
+                        "for algorithmic programs requires a certified optimization witness (fail-closed).",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if raw_genes is not None:
+                    bc = decode_algorithmic_bytecode(
+                        prog.inputs, prog.outputs, prog.states, prog.oracles, raw_genes
+                    )
+                    sres = verify_alg_strict(
+                        prog, bc, km, emitted_src,
+                        genome_bytes=bytes(raw_genes),
+                        packed_words=pack_vm_instrs_u32(bc),
+                        kernel_name=fn_sym,
+                        fp_contract=fp_c,
+                        hw_contract=hw_c,
+                    )
+                else:
+                    sres = verify_alg_src_strict(
+                        prog, km, emitted_src,
+                        kernel_name=fn_sym,
+                        fp_contract=fp_c,
+                        hw_contract=hw_c,
+                    )
             else:
                 sres = verify_ml_strict(
                     prog, km, emitted_src,
+                    orig_prog=(orig_prog if getattr(args, "opt", False) else None),
                     kernel_name=fn_sym,
                     fp_contract=fp_c,
                     hw_contract=hw_c,

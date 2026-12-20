@@ -591,6 +591,12 @@ class CompilationCampaign:
         and returns a finite fitness penalty on failure.
         """
         # 1. Reconstruct and SHA-256 verify frozen task spec and integer domains
+        if verify_mode not in ("standard", "strict_v1"):
+            raise BeanCompileError(f"Unsupported verify_mode {verify_mode!r}; expected 'standard' or 'strict_v1'")
+        if verify_mode == "strict_v1" and ast_only:
+            raise BeanCompileError(
+                "Strict Lean 4 verification (verify_mode='strict_v1') cannot run with ast_only=True (fail-closed)"
+            )
         _, spec_tp = self._reconstruct_verified_spec()
         domains = self._reconstruct_verified_domains()
 

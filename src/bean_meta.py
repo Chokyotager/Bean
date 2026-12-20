@@ -1037,32 +1037,53 @@ class MetaOptimizationCampaign:
             if mode in ("native", "both") or check_lean or verify_mode == "strict_v1":
                 compiled = CompiledBeanAlgorithm(prog, check_lean=check_lean)
                 lean_ok = compiled.lean_verified
-            if verify_mode == "strict_v1" and isinstance(candidate, GBeanFile):
-                from bean_alg_isa import decode_algorithmic_bytecode, pack_vm_instrs_u32
-                from bean_verify_strict import verify_alg_strict
+            if verify_mode == "strict_v1":
+                from bean_verify_strict import verify_alg_strict, verify_alg_src_strict
                 from bean_lower import lower_typed_program
                 from bean_sched import derive_schedule_schema
                 from bean_emit import emit_cpu
-                bc = decode_algorithmic_bytecode(
-                    prog.inputs, prog.outputs, prog.states, prog.oracles, list(candidate.genes)
-                )
                 schema_s = derive_schedule_schema(cand_tp, target="cpu")
                 qv_s = schema_s.default_vector()
                 km_s = lower_typed_program(cand_tp, "cpu", schema_s.unpack(qv_s), qv_s)
                 code_s = emit_cpu(km_s, f"bean_{prog.name}_cpu")
-                sres = verify_alg_strict(
-                    prog, bc, km_s, code_s,
-                    genome_bytes=bytes(candidate.genes),
-                    packed_words=pack_vm_instrs_u32(bc),
-                    kernel_name=f"bean_{prog.name}_cpu",
-                )
+                if isinstance(candidate, GBeanFile):
+                    from bean_alg_isa import decode_algorithmic_bytecode, pack_vm_instrs_u32
+                    bc = decode_algorithmic_bytecode(
+                        prog.inputs, prog.outputs, prog.states, prog.oracles, list(candidate.genes)
+                    )
+                    sres = verify_alg_strict(
+                        prog, bc, km_s, code_s,
+                        genome_bytes=bytes(candidate.genes),
+                        packed_words=pack_vm_instrs_u32(bc),
+                        kernel_name=f"bean_{prog.name}_cpu",
+                    )
+                else:
+                    sres = verify_alg_src_strict(
+                        prog, km_s, code_s,
+                        kernel_name=f"bean_{prog.name}_cpu",
+                    )
                 if not sres.ok:
-                    raise BeanCompileError(f"Strict Lean 4 verification failed: {sres.error}")
+                    return MetaEvalReport(
+                        passed=False,
+                        status="STRICT_VERIFY_FAIL",
+                        meta_loss=1e7,
+                        mean_objective=1e7,
+                        total_steps=0,
+                        total_oracle_evals=0,
+                        lean_verified=False,
+                        detail=f"Strict Lean 4 verification ({sres.version}) failed: {sres.error}",
+                    )
                 lean_ok = True
         except BeanCompileError as err:
             return MetaEvalReport(
-                passed=False, status="COMPILE_FAIL", meta_loss=1e7, mean_objective=1e7,
-                total_steps=0, total_oracle_evals=0, lean_verified=False, detail=str(err),
+                passed=False,
+                status="STRICT_VERIFY_FAIL" if verify_mode == "strict_v1" else "COMPILE_FAIL",
+                meta_loss=1e7,
+                mean_objective=1e7,
+                total_steps=0,
+                total_oracle_evals=0,
+                lean_verified=False,
+                detail=str(err),
             )
 
         try:

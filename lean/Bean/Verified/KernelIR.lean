@@ -429,26 +429,173 @@ def checkSmemSwizzleKIR (kir : KProgram) (hw : HWContract) : Bool :=
   let decls := collectSmemDecls kir.body
   checkSmemStmts decls kir.body && kir.launch.dynamicSmemBytes ≤ hw.maxSmemBytes
 
-/-- 3D. Bounds, Read-Only Input Protection, Vector Width, Ownership & Hardware Wave-Mask Checker! -/
+/-- 3D. Bounds, Read-Only Input Protection, Vector Width, Ownership, Loop Bounds & Wave-Mask Checker! -/
 def validVecWidth (w : Nat) : Bool := w == 1 || w == 2 || w == 4
 
 def checkOwnershipValid (o : KOutputOwnership) : Bool :=
   o.lanes > 0 && o.elemsPerLane > 0 && o.tileM > 0 && o.tileN > 0
 
+def checkOwnershipForLaunch (kir : KProgram) (hw : HWContract) (isAt : Bool) (o : KOutputOwnership) : Bool :=
+  checkOwnershipValid o &&
+  (o.isAtomic == isAt) &&
+  (match hw.arch with
+   | .cpu => true
+   | _    =>
+     o.lanes ≤ kir.launch.threadsPerCta &&
+     (if isAt then true else o.lanes * o.elemsPerLane == o.tileM * o.tileN))
+
+/-- Every executable `KLoop` must have a strictly positive step and a non-zero upper bound
+    (rejects silently skipped loops such as `end = litI 0` or `step ≤ 0`!). -/
+def checkKLoopStepPositive : KExpr → Bool
+  | .litI k => k > 0
+  | _       => false
+
+def checkKLoopBoundNonZero : KExpr → Bool
+  | .litI k => k > 0
+  | .litF _ | .litB _ => false
+  | _       => true
+
+/-! ### 3E. Machine-Checked Loop Partition & Row-Major Address Bijection Theorems -/
+
+/-- Exact row-major flat offset for multi-dimensional shape `ds` and coordinates `xs`. -/
+def evalRowMajor : List Nat → List Nat → Nat
+  | [], [] => 0
+  | _ :: ds, x :: xs => x * (ds.foldl (· * ·) 1) + evalRowMajor ds xs
+  | _, _ => 0
+
+def shapeProd : List Nat → Nat
+  | [] => 1
+  | d :: ds => d * shapeProd ds
+
+private theorem foldl_mul_eq (init : Nat) : ∀ (ds : List Nat),
+    ds.foldl (· * ·) init = init * shapeProd ds
+  | [] => by simp [shapeProd]
+  | d :: ds => by
+    simp only [List.foldl, shapeProd]
+    rw [foldl_mul_eq (init * d) ds, Nat.mul_assoc]
+
+private theorem foldl_mul_one (ds : List Nat) : ds.foldl (· * ·) 1 = shapeProd ds := by
+  rw [foldl_mul_eq 1 ds, Nat.one_mul]
+
+/-- **Row-Major Bounds Theorem**: every valid coordinate tuple `xs` with `∀ i, xs[i] < ds[i]`
+    maps strictly inside `[0, shapeProd ds)`! -/
+theorem evalRowMajor_lt_prod : ∀ (ds xs : List Nat),
+    ds.length = xs.length →
+    (∀ i (h1 : i < ds.length) (h2 : i < xs.length), xs[i]'h2 < ds[i]'h1) →
+    evalRowMajor ds xs < shapeProd ds
+  | [], [], _, _ => by simp [evalRowMajor, shapeProd]
+  | d :: ds, x :: xs, hlen, hlt => by
+    simp only [evalRowMajor, shapeProd, foldl_mul_one]
+    have hx : x < d := hlt 0 (by simp) (by simp)
+    have hrest : evalRowMajor ds xs < shapeProd ds :=
+      evalRowMajor_lt_prod ds xs (by simpa using hlen) (fun i h1 h2 =>
+        hlt (i + 1) (by simpa using Nat.succ_lt_succ h1) (by simpa using Nat.succ_lt_succ h2))
+    have hprod_pos : 0 < shapeProd ds := Nat.lt_of_le_of_lt (Nat.zero_le _) hrest
+    have hstep : (x + 1) * shapeProd ds ≤ d * shapeProd ds :=
+      Nat.mul_le_mul_right (shapeProd ds) (Nat.succ_le_of_lt hx)
+    rw [Nat.add_mul, Nat.one_mul] at hstep
+    omega
+
+/-- **Row-Major Injectivity Theorem (Disjoint Output Ownership)**:
+    distinct in-bounds multi-dimensional coordinates ALWAYS map to distinct flat offsets
+    (zero aliasing / zero overwrites for non-atomic output stores!). -/
+theorem evalRowMajor_injective : ∀ (ds xs ys : List Nat),
+    ds.length = xs.length →
+    ds.length = ys.length →
+    (∀ i (h1 : i < ds.length) (h2 : i < xs.length), xs[i]'h2 < ds[i]'h1) →
+    (∀ i (h1 : i < ds.length) (h2 : i < ys.length), ys[i]'h2 < ds[i]'h1) →
+    evalRowMajor ds xs = evalRowMajor ds ys →
+    xs = ys
+  | [], [], [], _, _, _, _, _ => rfl
+  | d :: ds, x :: xs, y :: ys, hlenX, hlenY, hltX, hltY, heq => by
+    simp only [evalRowMajor, foldl_mul_one] at heq
+    have hrx : evalRowMajor ds xs < shapeProd ds :=
+      evalRowMajor_lt_prod ds xs (by simpa using hlenX) (fun i h1 h2 =>
+        hltX (i + 1) (by simpa using Nat.succ_lt_succ h1) (by simpa using Nat.succ_lt_succ h2))
+    have hry : evalRowMajor ds ys < shapeProd ds :=
+      evalRowMajor_lt_prod ds ys (by simpa using hlenY) (fun i h1 h2 =>
+        hltY (i + 1) (by simpa using Nat.succ_lt_succ h1) (by simpa using Nat.succ_lt_succ h2))
+    have hxy : x = y := by
+      have hpos : 0 < shapeProd ds := Nat.lt_of_le_of_lt (Nat.zero_le _) hrx
+      by_cases hlt : x < y
+      · have : (x + 1) * shapeProd ds ≤ y * shapeProd ds :=
+          Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hlt)
+        rw [Nat.add_mul, Nat.one_mul] at this
+        omega
+      · by_cases hgt : y < x
+        · have : (y + 1) * shapeProd ds ≤ x * shapeProd ds :=
+            Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hgt)
+          rw [Nat.add_mul, Nat.one_mul] at this
+          omega
+        · omega
+    subst hxy
+    have hremEq : evalRowMajor ds xs = evalRowMajor ds ys := Nat.add_left_cancel heq
+    have htail := evalRowMajor_injective ds xs ys
+      (by simpa using hlenX) (by simpa using hlenY)
+      (fun i h1 h2 => hltX (i + 1) (by simpa using Nat.succ_lt_succ h1) (by simpa using Nat.succ_lt_succ h2))
+      (fun i h1 h2 => hltY (i + 1) (by simpa using Nat.succ_lt_succ h1) (by simpa using Nat.succ_lt_succ h2))
+      hremEq
+    rw [htail]
+
+/-- **Tiled Loop Partition Theorem**: for any tile size `B > 0` and dimension `D`, every index
+    `i < D` is visited by unique tile base `k0 = (i / B) * B < D` and unique intra-tile offset
+    `dk = i % B < min (k0 + B) D - k0` with `k0 + dk = i`! -/
+theorem tiledPartition_bijective (B D i : Nat) (hB : 0 < B) (hi : i < D) :
+    let k0 := (i / B) * B
+    let dk := i % B
+    k0 < D ∧ dk < min (k0 + B) D - k0 ∧ k0 + dk = i := by
+  dsimp only
+  have hdiv : B * (i / B) + i % B = i := Nat.div_add_mod i B
+  have hmod : i % B < B := Nat.mod_lt i hB
+  have hmul : (i / B) * B = B * (i / B) := Nat.mul_comm (i / B) B
+  refine ⟨by omega, ?_, by omega⟩
+  rw [Nat.min_def]
+  split <;> omega
+
+/-- **Strided CTA Loop Partition Theorem**: for any block size `T > 0` and dimension `D`,
+    every `i < D` is uniquely assigned to thread `tid = i % T < T` at iteration `q = i / T`. -/
+theorem stridedPartition_bijective (T D i : Nat) (hT : 0 < T) (hi : i < D) :
+    i % T < T ∧ (i / T) * T + i % T = i ∧ (i / T) * T + i % T < D := by
+  have hdiv := Nat.div_add_mod i T
+  have hmod := Nat.mod_lt i hT
+  have hmul := Nat.mul_comm (i / T) T
+  exact ⟨hmod, by omega, by omega⟩
+
+/-- **Vectorized Loop Partition Theorem**: when `W > 0` divides `D`, every `i < D` maps
+    bijectively to vector index `vi = i / W < D / W` and lane `l = i % W < W`. -/
+theorem vecPartition_bijective (W D i : Nat) (hW : 0 < W) (hdvd : D % W = 0) (hi : i < D) :
+    i / W < D / W ∧ i % W < W ∧ (i / W) * W + i % W = i := by
+  have hdiv := Nat.div_add_mod i W
+  have hmod := Nat.mod_lt i hW
+  have hmul := Nat.mul_comm (i / W) W
+  have hDdiv := Nat.div_add_mod D W
+  have hlt : i / W < D / W :=
+    match Nat.lt_or_ge (i / W) (D / W) with
+    | Or.inl h => h
+    | Or.inr hge =>
+      have h2 : W * (D / W) ≤ W * (i / W) := Nat.mul_le_mul_left W hge
+      by omega
+  exact ⟨hlt, hmod, by omega⟩
+
 mutual
 def checkBoundsStmt (kir : KProgram) (hw : HWContract) : KStmt → Bool
   | .ifStmt _ _ tb eb => checkBoundsStmts kir hw tb && checkBoundsStmts kir hw eb
-  | .loop _ _ _ _ body _ _ _ _ _ => checkBoundsStmts kir hw body
+  | .loop _ _ endE stepE body _ _ _ _ _ =>
+    checkKLoopStepPositive stepE && checkKLoopBoundNonZero endE && checkBoundsStmts kir hw body
   | .storeGmem tn _ _ _ isAt vw own =>
     let writable := (kir.isOutput tn || kir.isState tn) && !kir.isInput tn
-    let ownOk := match own with | none => true | some o => checkOwnershipValid o && (o.isAtomic == isAt)
+    let ownOk := match own with
+      | none => (hw.arch == .cpu) || kir.isState tn
+      | some o => checkOwnershipForLaunch kir hw isAt o
     writable && validVecWidth vw && ownOk
   | .vecLoadPack tn _ _ vw dsts =>
     let readable := kir.isInput tn || kir.isState tn
     readable && validVecWidth vw && dsts.length == vw
   | .vecStorePack tn _ _ vw vals own =>
     let writable := (kir.isOutput tn || kir.isState tn) && !kir.isInput tn
-    let ownOk := match own with | none => true | some o => checkOwnershipValid o
+    let ownOk := match own with
+      | none => false
+      | some o => checkOwnershipForLaunch kir hw false o
     writable && validVecWidth vw && vals.length == vw && ownOk
   | .warpReduce _ _ mask _ ws =>
     (hw.arch == .cpu || hw.supportedWaveSizes.contains ws) && (mask == expectedWaveMask ws)

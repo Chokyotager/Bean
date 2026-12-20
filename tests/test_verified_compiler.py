@@ -150,13 +150,24 @@ def test_suite_1_lean_axiom_audit():
     print("[Suite 1] Lean 4 Bean.Verified Axiom & Zero-Sorry Audit...")
     theorems = [
         "Bean.Verified.end_to_end_alg_sound",
+        "Bean.Verified.end_to_end_alg_src_sound",
         "Bean.Verified.end_to_end_ml_sound",
+        "Bean.Verified.end_to_end_ml_opt_sound",
         "Bean.Verified.validateAlgBytecode_sound",
         "Bean.Verified.validateAlgKIR_sound",
         "Bean.Verified.validateMLKIR_sound",
+        "Bean.Verified.validateMLOptEquiv_sound",
         "Bean.Verified.validateTargetModule_sound",
+        "Bean.Verified.targetExprEq_sound",
+        "Bean.Verified.addrExprEq_sound",
         "Bean.Verified.checkKIRSafety_sound",
         "Bean.Verified.canonExprEquiv_sound",
+        "Bean.Verified.canonExprOptEq_sound",
+        "Bean.Verified.evalRowMajor_lt_prod",
+        "Bean.Verified.evalRowMajor_injective",
+        "Bean.Verified.tiledPartition_bijective",
+        "Bean.Verified.stridedPartition_bijective",
+        "Bean.Verified.vecPartition_bijective",
         "Bean.Verified.optDeadLetF_sound",
         "Bean.Verified.optUnreachIf_true_sound",
         "Bean.Verified.optCanonicalize_gt_sound",
@@ -181,7 +192,7 @@ def test_suite_1_lean_axiom_audit():
             ax_part = line.split("[", 1)[1].rsplit("]", 1)[0]
             axs = {a.strip() for a in ax_part.split(",") if a.strip()}
             assert axs.issubset(ALLOWED_LEAN_AXIOMS), f"Unexpected axioms in {line}: {axs}"
-    print(f"  PASS: {len(theorems)}/13 core soundness theorems audited (0 sorry, standard axioms only)")
+    print(f"  PASS: {len(theorems)}/{len(theorems)} core soundness theorems audited (0 sorry, standard axioms only)")
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +276,7 @@ def test_suite_3_positive_algorithmic_gbean():
 # ---------------------------------------------------------------------------
 
 def test_suite_4_adversarial_mutations():
-    print("[Suite 4] Mandatory Adversarial Mutation Tests (M1-M10)...")
+    print("[Suite 4] Mandatory Adversarial Mutation Tests (M1-M16)...")
 
     # M1: FLCE subtraction-to-addition in executable km.body while Source AST & output_ast_exprs are UNTOUCHED!
     prog, _, km, code = _compile_ml("flce_fwd", "cpu")
@@ -422,6 +433,73 @@ def test_suite_4_adversarial_mutations():
     assert not res_m10.ok, "M10 FAILED: Dropped __syncthreads() in emitted CUDA target MUST be rejected!"
     print("  [M10 PASS] Dropped __syncthreads() in emitted CUDA .cu REJECTED")
 
+    # M11: Operand swap in emitted C++ target code (same operator bag `-`, reversed operands!)
+    code_fc_swap = code_fc.replace("((lse_val) - (run_z_tgt[r]))", "((run_z_tgt[r]) - (lse_val))")
+    assert code_fc_swap != code_fc
+    res_m11 = verify_ml_strict(prog_fc, km_fc, code_fc_swap, kernel_name="flce_fwd")
+    assert not res_m11.ok, "M11 FAILED: Operand swap `a - b` -> `b - a` in emitted C++ MUST be rejected!"
+    print("  [M11 PASS] Ordered TargetExpr caught `lse_val - run_z_tgt[r]` -> `run_z_tgt[r] - lse_val` swap in C++")
+
+    # M12: Truncated/skipped contraction loop (`k0.end = KLit(0)`) in executable KIR!
+    km_skip_dot = copy.deepcopy(km_fc)
+    def _walk_k(stmts):
+        for s in stmts:
+            yield s
+            for fld in ("body", "then_body", "else_body"):
+                yield from _walk_k(getattr(s, fld, ()))
+    k0_loop = next(s for s in _walk_k(km_skip_dot.body) if isinstance(s, kir_mod.KLoop) and s.var == "k0")
+    k0_loop.end = kir_mod.KLit(0, "i32")
+    res_m12 = verify_ml_strict(prog_fc, km_skip_dot, emit_cpu(km_skip_dot, "flce_fwd"), kernel_name="flce_fwd")
+    assert not res_m12.ok, "M12 FAILED: Skipped dot-product loop (`k0.end = 0`) MUST be rejected!"
+    print("  [M12 PASS] Loop-bound & contraction coverage caught `k0.end = 0` skipped dot loop")
+
+    # M13: Output overwrite / address corruption (`loss.offset_u64 = KLit(0)`) in executable KIR!
+    km_overwrite = copy.deepcopy(km_fc)
+    loss_st = next(s for s in _walk_k(km_overwrite.body) if isinstance(s, kir_mod.KStoreGmem) and s.tensor == "loss")
+    loss_st.offset_u64 = kir_mod.KLit(0, "u64")
+    res_m13 = verify_ml_strict(prog_fc, km_overwrite, emit_cpu(km_overwrite, "flce_fwd"), kernel_name="flce_fwd")
+    assert not res_m13.ok, "M13 FAILED: Output address overwrite (`loss[0]`) MUST be rejected!"
+    print("  [M13 PASS] Row-major AddrExpr semantics caught `loss.offset_u64 = 0` output overwrite")
+
+    # M14: Emitted C++ LHS store subscript corruption (`loss[(u64)(t)]` -> `loss[0ULL]`, Src & KIR untouched!)
+    code_fc_lhs = code_fc.replace("loss[(u64)(t)] =", "loss[0ULL] =")
+    assert code_fc_lhs != code_fc
+    res_m14 = verify_ml_strict(prog_fc, km_fc, code_fc_lhs, kernel_name="flce_fwd")
+    assert not res_m14.ok, "M14 FAILED: Emitted C++ LHS store address corruption MUST be rejected!"
+    print("  [M14 PASS] TargetExpr LHS subscript check caught `loss[0ULL]` corruption in emitted C++")
+
+    # M15: Corrupted GPU OutputOwnership tile product (`lanes * elems_per_lane != tile_m * tile_n`)
+    km_bad_own = copy.deepcopy(km_r)
+    for st in _walk_k(km_bad_own.body):
+        if isinstance(st, kir_mod.KStoreGmem) and st.tensor == "Y" and st.ownership is not None:
+            st.ownership = dataclasses.replace(st.ownership, tile_n=st.ownership.tile_n * 2)
+            break
+    res_m15 = verify_ml_strict(prog_r, km_bad_own, code_r, kernel_name="rmsnorm_swiglu")
+    assert not res_m15.ok, "M15 FAILED: Inconsistent GPU OutputOwnership tile coverage MUST be rejected!"
+    print("  [M15 PASS] GPU OutputOwnership tile-product mismatch REJECTED")
+
+    # M16: Strict MetaOptimizationCampaign with hand-authored BeanProgram (must certify via Lean 4 & fail-closed on corruption!)
+    from bean_meta import (
+        FrozenObjective, MetaOptimizationCampaign, ResourceBudget,
+        TaskDistribution, TaskInstance,
+    )
+    rng_c = random.Random(12345)
+    task = TaskInstance(
+        task_id="quad", dims={"P": 8, "D": 4},
+        inputs={"init_pop": [rng_c.uniform(-2, 2) for _ in range(32)], "steps": 25, "seed": 2026},
+        objective=FrozenObjective.quadratic((0.7, -1.1, 0.4, -0.5), (1.0, 1.0, 1.0, 1.0)),
+    )
+    prog_ma = parse_bean_file(EXAMPLES / "meta_anneal_opt.bean")
+    mc = MetaOptimizationCampaign(
+        prog_ma, TaskDistribution("test", (task,)),
+        ResourceBudget(max_steps=50_000, max_oracle_evals=200),
+    )
+    rep_strict = mc.evaluate_algorithm(prog_ma, mode="both", verify_mode="strict_v1")
+    assert rep_strict.passed and rep_strict.lean_verified, (
+        f"M16a FAILED: Hand-authored meta_anneal_opt strict campaign must pass WITH lean_verified=True, got {rep_strict}"
+    )
+    print("  [M16 PASS] Strict MetaOptimizationCampaign certified hand-authored meta_anneal_opt.bean via end_to_end_alg_src_sound")
+
 
 # ---------------------------------------------------------------------------
 # Suite 5: Opt-In CLI `--verify-strict`, `verify_mode="strict_v1"`, & Backwards Compatibility
@@ -477,7 +555,31 @@ def test_suite_5_opt_in_cli_and_compat():
             prog_flce, dim_cases, targets=("cpu",), check_lean=False, verify_mode="strict_v1"
         )
         assert ev.passed, f"Campaign strict_v1 evaluation failed: {ev}"
-    print("  PASS: CLI `--verify-strict`, `verify_mode=strict_v1`, & CompilationCampaign backwards-compatible")
+
+        # 5e. Optimization-preserving strict compilation (`--opt --verify-strict` -> `end_to_end_ml_opt_sound`!)
+        out_opt = Path(td) / "opt_strict"
+        p_opt = subprocess.run(
+            [sys.executable, str(SRC / "beanc.py"), "compile", str(EXAMPLES / "rmsnorm_swiglu.bean"),
+             "--targets", "cpu", "--out-dir", str(out_opt), "--opt", "--verify-strict"],
+            capture_output=True, text=True, check=True,
+        )
+        assert "strict_ml_opt_correct" in p_opt.stdout, f"Expected end_to_end_ml_opt_sound cert: {p_opt.stdout}"
+
+        # 5f. Fail-closed checks: unsupported `--targets pytorch --verify-strict` & `ast_only=True` under `strict_v1`!
+        p_py = subprocess.run(
+            [sys.executable, str(SRC / "beanc.py"), "compile", str(EXAMPLES / "flce_fwd.bean"),
+             "--targets", "pytorch", "--out-dir", str(Path(td) / "py_strict"), "--verify-strict"],
+            capture_output=True, text=True,
+        )
+        assert p_py.returncode != 0, "Expected fail-closed rejection for `--targets pytorch --verify-strict`!"
+        try:
+            camp.evaluate_candidate(
+                prog_flce, dim_cases, targets=("cpu",), ast_only=True, verify_mode="strict_v1"
+            )
+            raise AssertionError("Expected fail-closed BeanCompileError for ast_only=True with verify_mode='strict_v1'!")
+        except Exception as exc:
+            assert "fail-closed" in str(exc).lower() or "ast_only" in str(exc).lower()
+    print("  PASS: CLI `--verify-strict`, `--opt --verify-strict`, fail-closed gates, & CompilationCampaign backwards-compatible")
 
 
 def main() -> int:
