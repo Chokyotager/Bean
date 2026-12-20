@@ -1046,7 +1046,7 @@ class MetaOptimizationCampaign:
                 qv_s = schema_s.default_vector()
                 km_s = lower_typed_program(cand_tp, "cpu", schema_s.unpack(qv_s), qv_s)
                 code_s = emit_cpu(km_s, f"bean_{prog.name}_cpu")
-                if isinstance(candidate, GBeanFile):
+                if isinstance(candidate, GBeanFile) and candidate.version == 1:
                     from bean_alg_isa import decode_algorithmic_bytecode, pack_vm_instrs_u32
                     bc = decode_algorithmic_bytecode(
                         prog.inputs, prog.outputs, prog.states, prog.oracles, list(candidate.genes)
@@ -1058,6 +1058,9 @@ class MetaOptimizationCampaign:
                         kernel_name=f"bean_{prog.name}_cpu",
                     )
                 else:
+                    # Hand-authored `.bean` and v2 `.gbean` algorithmic candidates verify
+                    # `SrcAlgProg -> KernelIR -> TargetModule` via `end_to_end_alg_src_sound`
+                    # (v2 decoding is outside the Lean certificate scope).
                     sres = verify_alg_src_strict(
                         prog, km_s, code_s,
                         kernel_name=f"bean_{prog.name}_cpu",

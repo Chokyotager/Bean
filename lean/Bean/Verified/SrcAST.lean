@@ -248,6 +248,7 @@ inductive AlgStmt where
   | letInt   (name : String) (rhs : AlgExpr)
   | letBool  (name : String) (rhs : AlgExpr)
   | letIdx   (name : String) (dimSym : String) (rhs : AlgExpr)
+  | letSlice (name : String) (tensor : String) (rowIdx : Option AlgExpr)
   | store    (tensor : String) (isOutput : Bool) (isAtomic : Bool) (indices : List AlgExpr) (rhs : AlgExpr)
   | forLoop  (ivName : String) (idxName : Option String) (boundSym : String) (body : List AlgStmt)
   | ifStmt   (cond : AlgExpr) (thenBody : List AlgStmt) (elseBody : List AlgStmt)
@@ -272,6 +273,7 @@ structure AlgExecState (V : Type) where
   envI         : List (String × Int)
   envB         : List (String × Bool)
   envIdx       : List (String × Nat)
+  envSlice     : List (String × String × Option Nat) := []
   budget       : Budget
   tensorShapes : List (String × List String)
 
@@ -345,13 +347,34 @@ def evalAlgExprF {V : Type} (M : ArithModel V) (st : AlgExecState V) (e : AlgExp
     match evalAlgIdxList M st idxs with
     | .fault k => .fault k
     | .ok (ixVals, b1) =>
-      let sh := st.tensorShape tensor
-      match computeFlatOffset sh ixVals, st.readTensor tensor with
-      | some off, some arr =>
-        match arr[off]? with
-        | some v => if M.isFinite v then .ok (v, b1) else .fault .domainFault
-        | none   => .fault .boundsFault
-      | _, _ => .fault .boundsFault
+      match lookupAssoc st.envSlice tensor with
+      | some (baseTn, some rIdx) =>
+        match ixVals with
+        | [cIdx] =>
+          let sh := st.tensorShape baseTn
+          match computeFlatOffset sh [rIdx, cIdx], st.readTensor baseTn with
+          | some off, some arr =>
+            match arr[off]? with
+            | some v => if M.isFinite v then .ok (v, b1) else .fault .domainFault
+            | none   => .fault .boundsFault
+          | _, _ => .fault .boundsFault
+        | _ => .fault .boundsFault
+      | some (baseTn, none) =>
+        let sh := st.tensorShape baseTn
+        match computeFlatOffset sh ixVals, st.readTensor baseTn with
+        | some off, some arr =>
+          match arr[off]? with
+          | some v => if M.isFinite v then .ok (v, b1) else .fault .domainFault
+          | none   => .fault .boundsFault
+        | _, _ => .fault .boundsFault
+      | none =>
+        let sh := st.tensorShape tensor
+        match computeFlatOffset sh ixVals, st.readTensor tensor with
+        | some off, some arr =>
+          match arr[off]? with
+          | some v => if M.isFinite v then .ok (v, b1) else .fault .domainFault
+          | none   => .fault .boundsFault
+        | _, _ => .fault .boundsFault
   | .popOp op tensor _ =>
     match st.readTensor tensor with
     | none => .fault .boundsFault
@@ -369,15 +392,42 @@ def evalAlgExprF {V : Type} (M : ArithModel V) (st : AlgExecState V) (e : AlgExp
     | .ok b1 =>
       match rowOpt with
       | none =>
-        match st.readTensor tensor with
-        | none => .fault .boundsFault
-        | some arr =>
-          let vec := arr.toList
-          if !vec.all M.isFinite then .fault .domainFault
-          else
-            match st.oracles oname vec with
-            | some res => if M.isFinite res then .ok (res, b1) else .fault .domainFault
-            | none     => .fault .domainFault
+        match lookupAssoc st.envSlice tensor with
+        | some (baseTn, some rIdx) =>
+          let sh := st.tensorShape baseTn
+          match sh, st.readTensor baseTn with
+          | [rows, cols], some arr =>
+            if rIdx < rows then
+              match sliceArrayRange arr (rIdx * cols) cols M.zero with
+              | none => .fault .boundsFault
+              | some vec =>
+                if !vec.all M.isFinite then .fault .domainFault
+                else
+                  match st.oracles oname vec with
+                  | some res => if M.isFinite res then .ok (res, b1) else .fault .domainFault
+                  | none     => .fault .domainFault
+            else .fault .boundsFault
+          | _, _ => .fault .boundsFault
+        | some (baseTn, none) =>
+          match st.readTensor baseTn with
+          | none => .fault .boundsFault
+          | some arr =>
+            let vec := arr.toList
+            if !vec.all M.isFinite then .fault .domainFault
+            else
+              match st.oracles oname vec with
+              | some res => if M.isFinite res then .ok (res, b1) else .fault .domainFault
+              | none     => .fault .domainFault
+        | none =>
+          match st.readTensor tensor with
+          | none => .fault .boundsFault
+          | some arr =>
+            let vec := arr.toList
+            if !vec.all M.isFinite then .fault .domainFault
+            else
+              match st.oracles oname vec with
+              | some res => if M.isFinite res then .ok (res, b1) else .fault .domainFault
+              | none     => .fault .domainFault
       | some rowE =>
         match evalAlgExprIdx M { st with budget := b1 } rowE with
         | .fault k => .fault k
@@ -541,6 +591,13 @@ def evalAlgStmt {V : Type} (M : ArithModel V) (st : AlgExecState V) (s : AlgStmt
       match evalAlgExprIdx M st1 rhs with
       | .fault k => .fault k
       | .ok (v, b2) => .ok { st1 with envIdx := (nm, v) :: st1.envIdx, budget := b2 }
+    | .letSlice nm tn rowOpt =>
+      match rowOpt with
+      | none => .ok { st1 with envSlice := (nm, tn, none) :: st1.envSlice }
+      | some rE =>
+        match evalAlgExprIdx M st1 rE with
+        | .fault k => .fault k
+        | .ok (rIdx, b2) => .ok { st1 with envSlice := (nm, tn, some rIdx) :: st1.envSlice, budget := b2 }
     | .store tensor isOut isAtomic idxs rhs =>
       match evalAlgIdxList M st1 idxs with
       | .fault k => .fault k
@@ -579,7 +636,7 @@ def evalAlgStmt {V : Type} (M : ArithModel V) (st : AlgExecState V) (s : AlgStmt
         match (if cv then evalAlgStmts M stC tBody else evalAlgStmts M stC eBody) with
         | .fault k => .fault k
         | .ok st2 =>
-          .ok { st2 with envF := st1.envF, envI := st1.envI, envB := st1.envB, envIdx := st1.envIdx }
+          .ok { st2 with envF := st1.envF, envI := st1.envI, envB := st1.envB, envIdx := st1.envIdx, envSlice := st1.envSlice }
     | .forLoop ivName idxName boundSym body =>
       let bound := st1.dims.lookup boundSym
       evalAlgForIter M st1 ivName idxName body 0 bound
@@ -603,7 +660,7 @@ def evalAlgForIter {V : Type} (M : ArithModel V) (st : AlgExecState V)
       | .fault k => .fault k
       | .ok stAfter =>
         let stNext := { stAfter with
-          envF := st.envF, envI := st.envI, envB := st.envB, envIdx := st.envIdx }
+          envF := st.envF, envI := st.envI, envB := st.envB, envIdx := st.envIdx, envSlice := st.envSlice }
         evalAlgForIter M stNext ivName idxName body (i + 1) r
 termination_by (sizeOf body, rem + 1)
 
@@ -669,6 +726,20 @@ theorem evalAlgStmt_preserves_readonly {V : Type} (M : ArithModel V) :
           · split at h
             · cases h
             · injection h with heq; rw [← heq]
+        | letSlice _ _ rowOpt =>
+          cases rowOpt with
+          | none =>
+            unfold evalAlgStmt at h; dsimp only at h
+            split at h
+            · cases h
+            · injection h with heq; rw [← heq]
+          | some _ =>
+            unfold evalAlgStmt at h; dsimp only at h
+            split at h
+            · cases h
+            · split at h
+              · cases h
+              · injection h with heq; rw [← heq]
         | store tensor isOut isAtomic idxs rhs =>
           unfold evalAlgStmt at h; dsimp only at h
           split at h

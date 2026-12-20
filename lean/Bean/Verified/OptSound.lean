@@ -105,7 +105,7 @@ theorem optUnreachIf_true_sound {V : Type} (M : ArithModel V) (st : AlgExecState
     evalAlgStmt M st (.ifStmt (.litB true) tBody eBody) =
     match evalAlgStmts M { st with budget := b1 } tBody with
     | .fault k => .fault k
-    | .ok st2  => .ok { st2 with envF := st.envF, envI := st.envI, envB := st.envB, envIdx := st.envIdx } := by
+    | .ok st2  => .ok { st2 with envF := st.envF, envI := st.envI, envB := st.envB, envIdx := st.envIdx, envSlice := st.envSlice } := by
   conv => lhs; unfold evalAlgStmt
   rw [hTick]
   dsimp only
@@ -118,7 +118,7 @@ theorem optUnreachIf_false_sound {V : Type} (M : ArithModel V) (st : AlgExecStat
     evalAlgStmt M st (.ifStmt (.litB false) tBody eBody) =
     match evalAlgStmts M { st with budget := b1 } eBody with
     | .fault k => .fault k
-    | .ok st2  => .ok { st2 with envF := st.envF, envI := st.envI, envB := st.envB, envIdx := st.envIdx } := by
+    | .ok st2  => .ok { st2 with envF := st.envF, envI := st.envI, envB := st.envB, envIdx := st.envIdx, envSlice := st.envSlice } := by
   conv => lhs; unfold evalAlgStmt
   rw [hTick]
   dsimp only
@@ -163,6 +163,8 @@ def stmtFreeOfF (nm : String) : AlgStmt → Bool
   | .letInt _ rhs => optExprFreeOfF nm rhs
   | .letBool _ rhs => optExprFreeOfF nm rhs
   | .letIdx _ _ rhs => optExprFreeOfF nm rhs
+  | .letSlice _ _ none => true
+  | .letSlice _ _ (some rhs) => optExprFreeOfF nm rhs
   | .store _ _ _ idxs rhs => idxs.all (optExprFreeOfF nm) && optExprFreeOfF nm rhs
   | .ifStmt c tb eb => optExprFreeOfF nm c && stmtsFreeOfF nm tb && stmtsFreeOfF nm eb
   | .forLoop _ _ _ body => stmtsFreeOfF nm body
@@ -205,6 +207,7 @@ theorem evalAlgExpr_unused_F {V : Type} (M : ArithModel V) (nm : String) :
         st1.outputs = st2.outputs → st1.oracles = st2.oracles → st1.budget = st2.budget →
         st1.tensorShapes = st2.tensorShapes →
         st1.envI = st2.envI → st1.envB = st2.envB → st1.envIdx = st2.envIdx →
+        st1.envSlice = st2.envSlice →
         EnvFAgreesExcept nm st1.envF st2.envF →
         evalAlgExprF M st1 e = evalAlgExprF M st2 e ∧
         evalAlgExprI M st1 e = evalAlgExprI M st2 e ∧
@@ -215,7 +218,7 @@ theorem evalAlgExpr_unused_F {V : Type} (M : ArithModel V) (nm : String) :
   | zero =>
     intro e _ _ hsz; cases e <;> simp at hsz
   | succ k ih =>
-    intro e st1 st2 hsz hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hF
+    intro e st1 st2 hsz hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF
     have hRead : ∀ tn, st1.readTensor tn = st2.readTensor tn := by
       intro tn; unfold AlgExecState.readTensor; rw [hSt, hIn]
     have hIdxL : ∀ (idxs : List AlgExpr) (s1 s2 : AlgExecState V),
@@ -225,23 +228,24 @@ theorem evalAlgExpr_unused_F {V : Type} (M : ArithModel V) (nm : String) :
         s1.outputs = s2.outputs → s1.oracles = s2.oracles → s1.budget = s2.budget →
         s1.tensorShapes = s2.tensorShapes →
         s1.envI = s2.envI → s1.envB = s2.envB → s1.envIdx = s2.envIdx →
+        s1.envSlice = s2.envSlice →
         EnvFAgreesExcept nm s1.envF s2.envF →
         evalAlgIdxList M s1 idxs = evalAlgIdxList M s2 idxs := by
       intro idxs
       induction idxs with
       | nil =>
-        intro s1 s2 _ _ _ _ _ _ _ hb _ _ _ _ _; unfold evalAlgIdxList; rw [hb]
+        intro s1 s2 _ _ _ _ _ _ _ hb _ _ _ _ _ _; unfold evalAlgIdxList; rw [hb]
       | cons a ar iha =>
-        intro s1 s2 hszL hfrL hd hi hs ho hor hb hsh hti htb htx htf
+        intro s1 s2 hszL hfrL hd hi hs ho hor hb hsh hti htb htx htsl htf
         simp only [List.all_cons, Bool.and_eq_true] at hfrL
         unfold evalAlgIdxList
-        have h1 := (ih a s1 s2 (by simp at hszL; omega) hfrL.1 hd hi hs ho hor hb hsh hti htb htx htf).2.2.2
+        have h1 := (ih a s1 s2 (by simp at hszL; omega) hfrL.1 hd hi hs ho hor hb hsh hti htb htx htsl htf).2.2.2
         rw [h1]
         cases evalAlgExprIdx M s2 a with
         | fault fk => rfl
         | ok p =>
           have h2 := iha { s1 with budget := p.2 } { s2 with budget := p.2 }
-            (by simp at hszL; omega) hfrL.2 hd hi hs ho hor rfl hsh hti htb htx htf
+            (by simp at hszL; omega) hfrL.2 hd hi hs ho hor rfl hsh hti htb htx htsl htf
           simp only [h2]
     cases e with
     | litF r =>
@@ -273,136 +277,136 @@ theorem evalAlgExpr_unused_F {V : Type} (M : ArithModel V) (nm : String) :
               by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rw [hX, hBud]⟩
     | unopF uop a =>
       unfold optExprFreeOfF at hfree
-      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hF).1
+      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).1
       refine ⟨by unfold evalAlgExprF; rw [ha], by unfold evalAlgExprI; rfl,
               by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rfl⟩
     | binopF bop l r =>
       unfold optExprFreeOfF at hfree; simp only [Bool.and_eq_true] at hfree
-      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hF).1
+      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).1
       refine ⟨?_, by unfold evalAlgExprI; rfl, by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rfl⟩
       unfold evalAlgExprF; rw [hl]
       cases evalAlgExprF M st2 l with
       | fault _ => rfl
       | ok p =>
         have hr := (ih r { st1 with budget := p.2 } { st2 with budget := p.2 }
-          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).1
+          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).1
         simp only [hr]
     | addI l r =>
       unfold optExprFreeOfF at hfree; simp only [Bool.and_eq_true] at hfree
-      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.1
+      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.1
       refine ⟨by unfold evalAlgExprF; rfl, ?_, by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rfl⟩
       unfold evalAlgExprI; rw [hl]
       cases evalAlgExprI M st2 l with
       | fault _ => rfl
       | ok p =>
         have hr := (ih r { st1 with budget := p.2 } { st2 with budget := p.2 }
-          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.1
+          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.1
         simp only [hr]
     | cmpB cop l r =>
       unfold optExprFreeOfF at hfree; simp only [Bool.and_eq_true] at hfree
-      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hF).1
+      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).1
       refine ⟨by unfold evalAlgExprF; rfl, by unfold evalAlgExprI; rfl, ?_, by unfold evalAlgExprIdx; rfl⟩
       unfold evalAlgExprB; rw [hl]
       cases evalAlgExprF M st2 l with
       | fault _ => rfl
       | ok p =>
         have hr := (ih r { st1 with budget := p.2 } { st2 with budget := p.2 }
-          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).1
+          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).1
         simp only [hr]
     | logicAnd l r =>
       unfold optExprFreeOfF at hfree; simp only [Bool.and_eq_true] at hfree
-      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.2.1
+      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.2.1
       refine ⟨by unfold evalAlgExprF; rfl, by unfold evalAlgExprI; rfl, ?_, by unfold evalAlgExprIdx; rfl⟩
       unfold evalAlgExprB; rw [hl]
       cases evalAlgExprB M st2 l with
       | fault _ => rfl
       | ok p =>
         have hr := (ih r { st1 with budget := p.2 } { st2 with budget := p.2 }
-          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.2.1
+          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.2.1
         simp only [hr]
     | logicOr l r =>
       unfold optExprFreeOfF at hfree; simp only [Bool.and_eq_true] at hfree
-      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.2.1
+      have hl := (ih l st1 st2 (by simp at hsz; omega) hfree.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.2.1
       refine ⟨by unfold evalAlgExprF; rfl, by unfold evalAlgExprI; rfl, ?_, by unfold evalAlgExprIdx; rfl⟩
       unfold evalAlgExprB; rw [hl]
       cases evalAlgExprB M st2 l with
       | fault _ => rfl
       | ok p =>
         have hr := (ih r { st1 with budget := p.2 } { st2 with budget := p.2 }
-          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.2.1
+          (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.2.1
         simp only [hr]
     | logicNot a =>
       unfold optExprFreeOfF at hfree
-      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.2.1
+      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.2.1
       refine ⟨by unfold evalAlgExprF; rfl, by unfold evalAlgExprI; rfl,
               by unfold evalAlgExprB; rw [ha], by unfold evalAlgExprIdx; rfl⟩
     | maskF c t f =>
       unfold optExprFreeOfF at hfree; simp only [Bool.and_eq_true] at hfree
-      have hc := (ih c st1 st2 (by simp at hsz; omega) hfree.1.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.2.1
+      have hc := (ih c st1 st2 (by simp at hsz; omega) hfree.1.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.2.1
       refine ⟨?_, by unfold evalAlgExprI; rfl, by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rfl⟩
       unfold evalAlgExprF; rw [hc]
       cases evalAlgExprB M st2 c with
       | fault _ => rfl
       | ok p1 =>
         have ht := (ih t { st1 with budget := p1.2 } { st2 with budget := p1.2 }
-          (by simp at hsz; omega) hfree.1.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).1
+          (by simp at hsz; omega) hfree.1.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).1
         simp only [ht]
         cases evalAlgExprF M { st2 with budget := p1.2 } t with
         | fault _ => rfl
         | ok p2 =>
           have hf := (ih f { st1 with budget := p2.2 } { st2 with budget := p2.2 }
-            (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).1
+            (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).1
           simp only [hf]
     | castFtoI a =>
       unfold optExprFreeOfF at hfree
-      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hF).1
+      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).1
       refine ⟨by unfold evalAlgExprF; rfl, by unfold evalAlgExprI; rw [ha],
               by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rfl⟩
     | castItoF a =>
       unfold optExprFreeOfF at hfree
-      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.1
+      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.1
       refine ⟨by unfold evalAlgExprF; rw [ha], by unfold evalAlgExprI; rfl,
               by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rfl⟩
     | randF isN sd sm sp =>
       unfold optExprFreeOfF at hfree; simp only [Bool.and_eq_true] at hfree
-      have h1 := (ih sd st1 st2 (by simp at hsz; omega) hfree.1.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.1
+      have h1 := (ih sd st1 st2 (by simp at hsz; omega) hfree.1.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.1
       refine ⟨?_, by unfold evalAlgExprI; rfl, by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rfl⟩
       unfold evalAlgExprF; rw [h1]
       cases evalAlgExprI M st2 sd with
       | fault _ => rfl
       | ok p1 =>
         have h2 := (ih sm { st1 with budget := p1.2 } { st2 with budget := p1.2 }
-          (by simp at hsz; omega) hfree.1.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.1
+          (by simp at hsz; omega) hfree.1.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.1
         simp only [h2]
         cases evalAlgExprI M { st2 with budget := p1.2 } sm with
         | fault _ => rfl
         | ok p2 =>
           have h3 := (ih sp { st1 with budget := p2.2 } { st2 with budget := p2.2 }
-            (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.1
+            (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.1
           simp only [h3]
     | randIdx sd sm sp dsym =>
       unfold optExprFreeOfF at hfree; simp only [Bool.and_eq_true] at hfree
-      have h1 := (ih sd st1 st2 (by simp at hsz; omega) hfree.1.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.1
+      have h1 := (ih sd st1 st2 (by simp at hsz; omega) hfree.1.1 hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.1
       refine ⟨by unfold evalAlgExprF; rfl, by unfold evalAlgExprI; rfl, by unfold evalAlgExprB; rfl, ?_⟩
       unfold evalAlgExprIdx; rw [h1]
       cases evalAlgExprI M st2 sd with
       | fault _ => rfl
       | ok p1 =>
         have h2 := (ih sm { st1 with budget := p1.2 } { st2 with budget := p1.2 }
-          (by simp at hsz; omega) hfree.1.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.1
+          (by simp at hsz; omega) hfree.1.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.1
         simp only [h2]
         cases evalAlgExprI M { st2 with budget := p1.2 } sm with
         | fault _ => rfl
         | ok p2 =>
           have h3 := (ih sp { st1 with budget := p2.2 } { st2 with budget := p2.2 }
-            (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.1
+            (by simp at hsz; omega) hfree.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.1
           dsimp only; simp only [h3]
           cases evalAlgExprI M { st2 with budget := p2.2 } sp with
           | fault _ => rfl
           | ok p3 => dsimp only; rw [hD]
     | safeIdx sop a dsym =>
       unfold optExprFreeOfF at hfree
-      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.1
+      have ha := (ih a st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.1
       refine ⟨by unfold evalAlgExprF; rfl, by unfold evalAlgExprI; rfl, by unfold evalAlgExprB; rfl,
               by unfold evalAlgExprIdx; rw [ha, hD]⟩
     | popOp pop tn argOpt =>
@@ -414,19 +418,19 @@ theorem evalAlgExpr_unused_F {V : Type} (M : ArithModel V) (nm : String) :
                 by unfold evalAlgExprIdx; cases pop <;> simp [hRead tn, hBud]⟩
       | some ae =>
         unfold optExprFreeOfF at hfree
-        have ha := (ih ae st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hF).2.2.2
+        have ha := (ih ae st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF).2.2.2
         refine ⟨by unfold evalAlgExprF; rw [hRead tn, hBud],
                 by unfold evalAlgExprI; cases pop <;> simp [ha, hRead tn],
                 by unfold evalAlgExprB; rfl,
                 by unfold evalAlgExprIdx; cases pop <;> rfl⟩
     | gather tn idxs =>
       unfold optExprFreeOfF at hfree
-      have hIL := hIdxL idxs st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hF
+      have hIL := hIdxL idxs st1 st2 (by simp at hsz; omega) hfree hD hIn hSt hOut hOr hBud hSh hI hB hX hSl hF
       refine ⟨?_, by unfold evalAlgExprI; rfl, by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rfl⟩
       unfold evalAlgExprF; rw [hIL]
       cases evalAlgIdxList M st2 idxs with
       | fault _ => rfl
-      | ok p => simp only [AlgExecState.tensorShape, AlgExecState.readTensor, hSh, hD, hSt, hIn]
+      | ok p => simp only [AlgExecState.tensorShape, AlgExecState.readTensor, hSh, hD, hSt, hIn, hSl]
     | oracle oname tn rowOpt =>
       refine ⟨?_, by unfold evalAlgExprI; rfl, by unfold evalAlgExprB; rfl, by unfold evalAlgExprIdx; rfl⟩
       unfold evalAlgExprF; rw [hBud]
@@ -435,11 +439,11 @@ theorem evalAlgExpr_unused_F {V : Type} (M : ArithModel V) (nm : String) :
       | ok b1 =>
         cases rowOpt with
         | none =>
-          simp only [AlgExecState.readTensor, hSt, hIn, hOr]
+          simp only [AlgExecState.tensorShape, AlgExecState.readTensor, hSh, hD, hSt, hIn, hOr, hSl]
         | some re =>
           unfold optExprFreeOfF at hfree
           have hr := (ih re { st1 with budget := b1 } { st2 with budget := b1 }
-            (by simp at hsz; omega) hfree hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.2.2
+            (by simp at hsz; omega) hfree hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.2.2
           simp only [hr]
           cases evalAlgExprIdx M { st2 with budget := b1 } re with
           | fault _ => rfl
@@ -451,6 +455,7 @@ def StatesAgreeExceptF {V : Type} (nm : String) (s1 s2 : AlgExecState V) : Prop 
   s1.outputs = s2.outputs ∧ s1.oracles = s2.oracles ∧ s1.budget = s2.budget ∧
   s1.tensorShapes = s2.tensorShapes ∧
   s1.envI = s2.envI ∧ s1.envB = s2.envB ∧ s1.envIdx = s2.envIdx ∧
+  s1.envSlice = s2.envSlice ∧
   EnvFAgreesExcept nm s1.envF s2.envF
 
 /-- Exact observable equivalence for `evalAlgStmts` when float variable `nm` is unused:
@@ -483,7 +488,7 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
         | .ok r1, .ok r2       => StatesAgreeExceptF nm r1 r2
         | _, _                 => False := by
       intro s s1 s2 hsz hfr hAg
-      rcases hAg with ⟨hD, hIn, hSt, hOut, hOr, hBud, hSh, hI, hB, hX, hF⟩
+      rcases hAg with ⟨hD, hIn, hSt, hOut, hOr, hBud, hSh, hI, hB, hX, hSl, hF⟩
       unfold evalAlgStmt; rw [hBud]
       cases hTk : s2.budget.tickStep with
       | fault _ => rfl
@@ -492,35 +497,46 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
         | letFloat x rhs =>
           unfold stmtFreeOfF at hfr
           have he := (evalAlgExpr_unused_F M nm (sizeOf rhs) rhs { s1 with budget := b1 } { s2 with budget := b1 }
-            (Nat.le_refl _) hfr hD hIn hSt hOut hOr rfl hSh hI hB hX hF).1
+            (Nat.le_refl _) hfr hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).1
           dsimp only; simp only [he]
           cases evalAlgExprF M { s2 with budget := b1 } rhs with
           | fault _ => rfl
-          | ok p => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, hX, envFAgreesExcept_cons_same nm x p.1 s1.envF s2.envF hF⟩
+          | ok p => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, hX, hSl, envFAgreesExcept_cons_same nm x p.1 s1.envF s2.envF hF⟩
         | letInt x rhs =>
           unfold stmtFreeOfF at hfr
           have he := (evalAlgExpr_unused_F M nm (sizeOf rhs) rhs { s1 with budget := b1 } { s2 with budget := b1 }
-            (Nat.le_refl _) hfr hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.1
+            (Nat.le_refl _) hfr hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.1
           dsimp only; simp only [he]
           cases evalAlgExprI M { s2 with budget := b1 } rhs with
           | fault _ => rfl
-          | ok p => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, by simp [hI], hB, hX, hF⟩
+          | ok p => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, by simp [hI], hB, hX, hSl, hF⟩
         | letBool x rhs =>
           unfold stmtFreeOfF at hfr
           have he := (evalAlgExpr_unused_F M nm (sizeOf rhs) rhs { s1 with budget := b1 } { s2 with budget := b1 }
-            (Nat.le_refl _) hfr hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.2.1
+            (Nat.le_refl _) hfr hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.2.1
           dsimp only; simp only [he]
           cases evalAlgExprB M { s2 with budget := b1 } rhs with
           | fault _ => rfl
-          | ok p => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, by simp [hB], hX, hF⟩
+          | ok p => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, by simp [hB], hX, hSl, hF⟩
         | letIdx x ds rhs =>
           unfold stmtFreeOfF at hfr
           have he := (evalAlgExpr_unused_F M nm (sizeOf rhs) rhs { s1 with budget := b1 } { s2 with budget := b1 }
-            (Nat.le_refl _) hfr hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.2.2
+            (Nat.le_refl _) hfr hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.2.2
           dsimp only; simp only [he]
           cases evalAlgExprIdx M { s2 with budget := b1 } rhs with
           | fault _ => rfl
-          | ok p => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, by simp [hX], hF⟩
+          | ok p => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, by simp [hX], hSl, hF⟩
+        | letSlice x tn rowOpt =>
+          cases rowOpt with
+          | none => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, hX, by simp [hSl], hF⟩
+          | some rE =>
+            unfold stmtFreeOfF at hfr
+            have he := (evalAlgExpr_unused_F M nm (sizeOf rE) rE { s1 with budget := b1 } { s2 with budget := b1 }
+              (Nat.le_refl _) hfr hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.2.2
+            dsimp only; simp only [he]
+            cases evalAlgExprIdx M { s2 with budget := b1 } rE with
+            | fault _ => rfl
+            | ok p => exact ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, hX, by simp [hSl], hF⟩
         | store tn isOut isAdd idxs rhs =>
           unfold stmtFreeOfF at hfr; simp only [Bool.and_eq_true] at hfr
           have hIL : evalAlgIdxList M { s1 with budget := b1 } idxs = evalAlgIdxList M { s2 with budget := b1 } idxs := by
@@ -534,7 +550,7 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
                 simp only [List.all_cons, Bool.and_eq_true] at hfi
                 unfold evalAlgIdxList
                 have ha := (evalAlgExpr_unused_F M nm (sizeOf a) a { s1 with budget := b0 } { s2 with budget := b0 }
-                  (Nat.le_refl _) hfi.1 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.2.2
+                  (Nat.le_refl _) hfi.1 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.2.2
                 rw [ha]
                 cases evalAlgExprIdx M { s2 with budget := b0 } a with
                 | fault _ => rfl
@@ -547,7 +563,7 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
           | fault _ => rfl
           | ok p1 =>
             have hr := (evalAlgExpr_unused_F M nm (sizeOf rhs) rhs { s1 with budget := p1.2 } { s2 with budget := p1.2 }
-              (Nat.le_refl _) hfr.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).1
+              (Nat.le_refl _) hfr.2 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).1
             dsimp only; simp only [hr]
             cases evalAlgExprF M { s2 with budget := p1.2 } rhs with
             | fault _ => rfl
@@ -574,11 +590,11 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
                       | none => rfl
                       | some mem' =>
                         dsimp only
-                        cases isOut <;> exact ⟨rfl, hIn, rfl, rfl, hOr, rfl, rfl, hI, hB, hX, hF⟩
+                        cases isOut <;> exact ⟨rfl, hIn, rfl, rfl, hOr, rfl, rfl, hI, hB, hX, hSl, hF⟩
         | ifStmt c tb eb =>
           unfold stmtFreeOfF at hfr; simp only [Bool.and_eq_true] at hfr
           have hc := (evalAlgExpr_unused_F M nm (sizeOf c) c { s1 with budget := b1 } { s2 with budget := b1 }
-            (Nat.le_refl _) hfr.1.1 hD hIn hSt hOut hOr rfl hSh hI hB hX hF).2.2.1
+            (Nat.le_refl _) hfr.1.1 hD hIn hSt hOut hOr rfl hSh hI hB hX hSl hF).2.2.1
           dsimp only; simp only [hc]
           cases evalAlgExprB M { s2 with budget := b1 } c with
           | fault _ => rfl
@@ -586,7 +602,7 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
             cases p with
             | mk cv bp =>
               have hRelP : StatesAgreeExceptF nm { s1 with budget := bp } { s2 with budget := bp } :=
-                ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, hX, hF⟩
+                ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, hX, hSl, hF⟩
               cases cv with
               | true =>
                 have hStep := ihL tb { s1 with budget := bp } { s2 with budget := bp } (by simp at hsz; omega) hfr.1.2 hRelP
@@ -602,7 +618,7 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
                   | ok r2    =>
                     simp only [↓reduceIte, h1, h2] at hStep ⊢
                     exact ⟨hStep.1, hStep.2.1, hStep.2.2.1, hStep.2.2.2.1, hStep.2.2.2.2.1, hStep.2.2.2.2.2.1,
-                           hStep.2.2.2.2.2.2.1, hI, hB, hX, hF⟩
+                           hStep.2.2.2.2.2.2.1, hI, hB, hX, hSl, hF⟩
               | false =>
                 have hStep := ihL eb { s1 with budget := bp } { s2 with budget := bp } (by simp at hsz; omega) hfr.2 hRelP
                 dsimp only
@@ -617,7 +633,7 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
                   | ok r2    =>
                     simp only [Bool.false_eq_true, ↓reduceIte, h1, h2] at hStep ⊢
                     exact ⟨hStep.1, hStep.2.1, hStep.2.2.1, hStep.2.2.2.1, hStep.2.2.2.2.1, hStep.2.2.2.2.2.1,
-                           hStep.2.2.2.2.2.2.1, hI, hB, hX, hF⟩
+                           hStep.2.2.2.2.2.2.1, hI, hB, hX, hSl, hF⟩
         | forLoop iv idxOpt bSym body =>
           unfold stmtFreeOfF at hfr
           have hIter : ∀ (rem i : Nat) (a1 a2 : AlgExecState V),
@@ -632,7 +648,7 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
             | zero => intro i a1 a2 hr; unfold evalAlgForIter; exact hr
             | succ r ihr =>
               intro i a1 a2 hr
-              rcases hr with ⟨d0, i0, st0, o0, or0, b0, sh0, ti0, tb0, tx0, tf0⟩
+              rcases hr with ⟨d0, i0, st0, o0, or0, b0, sh0, ti0, tb0, tx0, tsl0, tf0⟩
               unfold evalAlgForIter; rw [b0]
               cases hTk0 : a2.budget.tickStep with
               | fault _ => rfl
@@ -643,7 +659,7 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
                 let u2 : AlgExecState V := { a2 with envI := (iv, Int.ofNat i) :: a2.envI, envIdx := ex2, budget := bt }
                 have hRelU : StatesAgreeExceptF nm u1 u2 :=
                   ⟨d0, i0, st0, o0, or0, rfl, sh0, by simp [u1, u2, ti0], tb0,
-                   by cases idxOpt <;> simp [u1, u2, ex1, ex2, tx0], tf0⟩
+                   by cases idxOpt <;> simp [u1, u2, ex1, ex2, tx0], tsl0, tf0⟩
                 have hBody := ihL body u1 u2 (by simp at hsz; omega) hfr hRelU
                 dsimp only
                 cases h1 : evalAlgStmts M u1 body with
@@ -657,11 +673,11 @@ theorem evalAlgStmts_unused_F {V : Type} (M : ArithModel V) (nm : String) :
                   | ok r2    =>
                     simp only [u1, u2, ex1, ex2, h1, h2] at hBody ⊢
                     exact ihr (i + 1) _ _ ⟨hBody.1, hBody.2.1, hBody.2.2.1, hBody.2.2.2.1, hBody.2.2.2.2.1,
-                      hBody.2.2.2.2.2.1, hBody.2.2.2.2.2.2.1, ti0, tb0, tx0, tf0⟩
+                      hBody.2.2.2.2.2.1, hBody.2.2.2.2.2.2.1, ti0, tb0, tx0, tsl0, tf0⟩
           have hBndEq : s1.dims.lookup bSym = s2.dims.lookup bSym := by rw [hD]
           dsimp only; rw [hBndEq]
           exact hIter (s2.dims.lookup bSym) 0 { s1 with budget := b1 } { s2 with budget := b1 }
-            ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, hX, hF⟩
+            ⟨hD, hIn, hSt, hOut, hOr, rfl, hSh, hI, hB, hX, hSl, hF⟩
     refine ⟨hStmt, ?_⟩
     intro ss s1 s2 hsz hfr hAg
     cases ss with
@@ -707,7 +723,7 @@ theorem optDeadLetF_sound {V : Type} (M : ArithModel V) (st : AlgExecState V)
     unfold evalAlgStmt; rw [hTick]; dsimp only; rw [hPureTotal]
   rw [hUnf, hLet]
   have hAg0 : StatesAgreeExceptF nm { st with envF := (nm, v) :: st.envF, budget := b1 } { st with budget := b1 } :=
-    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, envFAgreesExcept_cons_unused nm v st.envF⟩
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, envFAgreesExcept_cons_unused nm v st.envF⟩
   have hSim := (evalAlgStmts_unused_F M nm (sizeOf rest)).2 rest _ _ (Nat.le_refl _) hDead hAg0
   dsimp only
   cases h1 : evalAlgStmts M { st with envF := (nm, v) :: st.envF, budget := b1 } rest with

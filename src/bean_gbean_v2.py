@@ -413,15 +413,15 @@ class DictMutationConfig:
 # 3. Typed Fixed-Slot Register State & Total Deterministic v2 Decoder
 # ============================================================================
 
-MAX_F_SLOTS = 256
+MAX_F_SLOTS = 128
 MAX_I_SLOTS = 64
 IDX_I_MIRROR_BASE = 47  # i_slots[47..62] mirror idx_slots[0..15]; i_slots[63] holds active fold var
-MAX_B_SLOTS = 64
+MAX_B_SLOTS = 32
 MAX_IDX_SLOTS = 16
 MAX_VEC_SLOTS = 16
 MAX_MAT_SLOTS = 8
 MAX_VIEW_SLOTS = 8
-MAX_OPT_SLOTS = 16
+MAX_OPT_SLOTS = 8
 MAX_V2_NESTING = 5
 
 
@@ -1714,6 +1714,11 @@ def encode_bean_to_gbean_v2(
         for i_c, cv in enumerate(f_consts):
             if cv == val and math.copysign(1.0, cv) == math.copysign(1.0, val):
                 return i_c
+        if len(f_consts) >= 256:
+            raise BeanCompileError(
+                f"v2 encoder float constant pool overflow: >256 distinct float constants "
+                f"(const_f 1-byte pool index cannot address index {len(f_consts)})"
+            )
         f_consts.append(float(val))
         return len(f_consts) - 1
 
@@ -1721,6 +1726,11 @@ def encode_bean_to_gbean_v2(
         for i_c, cv in enumerate(i_consts):
             if cv == val:
                 return i_c
+        if len(i_consts) >= 256:
+            raise BeanCompileError(
+                f"v2 encoder integer constant pool overflow: >256 distinct integer constants "
+                f"(const_i 1-byte pool index cannot address index {len(i_consts)})"
+            )
         i_consts.append(int(val))
         return len(i_consts) - 1
 

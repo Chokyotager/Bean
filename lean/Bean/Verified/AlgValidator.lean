@@ -465,7 +465,8 @@ def RegAgrees {V : Type} (M : ArithModel V) (st : AlgExecState V) (r : VMRegs V)
   (∀ i < MAX_I_REGS, evalAlgExprI M st (rm.getI i) = .ok (r.getI i, st.budget)) ∧
   (∀ i < MAX_B_REGS, evalAlgExprB M st (rm.getB i) = .ok (r.getB i, st.budget)) ∧
   (∀ i < MAX_IDX_REGS, evalAlgExprIdx M st (rm.getIdx BOUND_P i) = .ok (r.getIdx BOUND_P i, st.budget)) ∧
-  (∀ i < MAX_IDX_REGS, evalAlgExprIdx M st (rm.getIdx BOUND_D i) = .ok (r.getIdx BOUND_D i, st.budget))
+  (∀ i < MAX_IDX_REGS, evalAlgExprIdx M st (rm.getIdx BOUND_D i) = .ok (r.getIdx BOUND_D i, st.budget)) ∧
+  st.envSlice = []
 
 def StatesRel {V : Type} (M : ArithModel V) (rm : RegMap) (st : AlgExecState V) (vmSt : VMExecState V) : Prop :=
   vmSt.dims = st.dims ∧
@@ -648,14 +649,15 @@ private theorem regAgrees_frame {V : Type} (M : ArithModel V) (st1 st2 : AlgExec
     (r : VMRegs V) (rm : RegMap) (hAg : RegAgrees M st1 r rm)
     (hDims : st2.dims = st1.dims)
     (hF : st2.envF = st1.envF) (hI : st2.envI = st1.envI)
-    (hB : st2.envB = st1.envB) (hX : st2.envIdx = st1.envIdx) :
+    (hB : st2.envB = st1.envB) (hX : st2.envIdx = st1.envIdx)
+    (hSlEq : st2.envSlice = st1.envSlice := by rfl) :
     RegAgrees M st2 r rm := by
-  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD⟩
+  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD, hSl⟩
   have hp := hPure
   unfold RegMap.isPure at hp
   simp only [Bool.and_eq_true, beq_iff_eq] at hp
   rcases hp with ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, hpF⟩, hpI⟩, hpB⟩, hpP⟩, hpD⟩
-  refine ⟨hszF, hszI, hszB, hszP, hszD, hPure, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨hszF, hszI, hszB, hszP, hszD, hPure, ?_, ?_, ?_, ?_, ?_, hSlEq.trans hSl⟩
   · intro i hi
     exact evalPureF_frame M st1 st2 (rm.getF i) _ (list_all_getD _ _ _ _ hpF rfl) (heF i hi) (fun _ _ => by rw [hF])
   · intro i hi
@@ -705,7 +707,7 @@ private theorem regAgrees_bindF {V : Type} (M : ArithModel V) (st : AlgExecState
     (r : VMRegs V) (rm : RegMap) (dst : Nat) (nm : String) (v : V) (b2 : Budget)
     (hAg : RegAgrees M st r rm) (hdst : dst < MAX_F_REGS) (hFree : rm.allFreeOfF nm = true) :
     RegAgrees M { st with envF := (nm, v) :: st.envF, budget := b2 } (r.setF dst v) (rm.setF dst (.varF nm)) := by
-  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD⟩
+  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD, hSl⟩
   have hp := hPure
   unfold RegMap.isPure at hp
   simp only [Bool.and_eq_true, beq_iff_eq] at hp
@@ -719,7 +721,7 @@ private theorem regAgrees_bindF {V : Type} (M : ArithModel V) (st : AlgExecState
                hpI, hpB, hpP, hpD, Bool.and_true]
     exact list_all_setAt rm.fMap dst (.varF nm) isPureFExpr hpF rfl
   refine ⟨by rw [hSetF]; simp [hszF], by rw [hO_i]; exact hszI, by rw [hO_b]; exact hszB,
-          by rw [hO_p]; exact hszP, by rw [hO_d]; exact hszD, hPure', ?_, ?_, ?_, ?_, ?_⟩
+          by rw [hO_p]; exact hszP, by rw [hO_d]; exact hszD, hPure', ?_, ?_, ?_, ?_, ?_, hSl⟩
   · intro i hi
     by_cases heq : i = dst
     · subst heq
@@ -759,7 +761,7 @@ private theorem regAgrees_bindI {V : Type} (M : ArithModel V) (st : AlgExecState
     (r : VMRegs V) (rm : RegMap) (dst : Nat) (nm : String) (v : Int) (b2 : Budget)
     (hAg : RegAgrees M st r rm) (hdst : dst < MAX_I_REGS) (hFree : rm.allFreeOfI nm = true) :
     RegAgrees M { st with envI := (nm, v) :: st.envI, budget := b2 } (r.setI dst v) (rm.setI dst (.varI nm)) := by
-  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD⟩
+  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD, hSl⟩
   have hp := hPure
   unfold RegMap.isPure at hp
   simp only [Bool.and_eq_true, beq_iff_eq] at hp
@@ -773,7 +775,7 @@ private theorem regAgrees_bindI {V : Type} (M : ArithModel V) (st : AlgExecState
                hpF, hpB, hpP, hpD, Bool.and_true]
     exact list_all_setAt rm.iMap dst (.varI nm) isPureIExpr hpI rfl
   refine ⟨by rw [hO_f]; exact hszF, by rw [hSetI]; simp [hszI], by rw [hO_b]; exact hszB,
-          by rw [hO_p]; exact hszP, by rw [hO_d]; exact hszD, hPure', ?_, ?_, ?_, ?_, ?_⟩
+          by rw [hO_p]; exact hszP, by rw [hO_d]; exact hszD, hPure', ?_, ?_, ?_, ?_, ?_, hSl⟩
   · intro i hi
     have hvg : (r.setI dst v).getF M i = r.getF M i := by unfold VMRegs.getF; rw [hO_f]
     rw [hvg]; exact evalPureF_frame M st _ (rm.getF i) _ (list_all_getD _ _ _ _ hpF rfl) (heF i hi) (fun _ _ => rfl)
@@ -813,7 +815,7 @@ private theorem regAgrees_bindB {V : Type} (M : ArithModel V) (st : AlgExecState
     (r : VMRegs V) (rm : RegMap) (dst : Nat) (nm : String) (v : Bool) (b2 : Budget)
     (hAg : RegAgrees M st r rm) (hdst : dst < MAX_B_REGS) (hFree : rm.allFreeOfB nm = true) :
     RegAgrees M { st with envB := (nm, v) :: st.envB, budget := b2 } (r.setB dst v) (rm.setB dst (.varB nm)) := by
-  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD⟩
+  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD, hSl⟩
   have hp := hPure
   unfold RegMap.isPure at hp
   simp only [Bool.and_eq_true, beq_iff_eq] at hp
@@ -827,7 +829,7 @@ private theorem regAgrees_bindB {V : Type} (M : ArithModel V) (st : AlgExecState
                hpF, hpI, hpP, hpD, Bool.and_true]
     exact list_all_setAt rm.bMap dst (.varB nm) isPureBExpr hpB rfl
   refine ⟨by rw [hO_f]; exact hszF, by rw [hO_i]; exact hszI, by rw [hSetB]; simp [hszB],
-          by rw [hO_p]; exact hszP, by rw [hO_d]; exact hszD, hPure', ?_, ?_, ?_, ?_, ?_⟩
+          by rw [hO_p]; exact hszP, by rw [hO_d]; exact hszD, hPure', ?_, ?_, ?_, ?_, ?_, hSl⟩
   · intro i hi
     have hvg : (r.setB dst v).getF M i = r.getF M i := by unfold VMRegs.getF; rw [hO_f]
     rw [hvg]; exact evalPureF_frame M st _ (rm.getF i) _ (list_all_getD _ _ _ _ hpF rfl) (heF i hi) (fun _ _ => rfl)
@@ -869,7 +871,7 @@ private theorem regAgrees_bindIdx {V : Type} (M : ArithModel V) (st : AlgExecSta
     (hdst : dst < MAX_IDX_REGS) (hFree : rm.allFreeOfIdx nm = true) :
     RegAgrees M { st with envIdx := (nm, v) :: st.envIdx, budget := b2 }
       (r.setIdx dimId dst v) (rm.setIdx dimId dst (.varIdx nm)) := by
-  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD⟩
+  rcases hAg with ⟨hszF, hszI, hszB, hszP, hszD, hPure, heF, heI, heB, heP, heD, hSl⟩
   have hp := hPure
   unfold RegMap.isPure at hp
   simp only [Bool.and_eq_true, beq_iff_eq] at hp
@@ -891,7 +893,7 @@ private theorem regAgrees_bindIdx {V : Type} (M : ArithModel V) (st : AlgExecSta
                  Bool.true_and, hpF, hpI, hpB, hpD, Bool.and_true]
       exact list_all_setAt rm.idxPMap dst (.varIdx nm) isPureIdxExpr hpP rfl
     refine ⟨by rw [hO_f]; exact hszF, by rw [hO_i]; exact hszI, by rw [hO_b]; exact hszB,
-            by rw [hSetP]; simp [hszP], by rw [hSetD]; exact hszD, hPure', ?_, ?_, ?_, ?_, ?_⟩
+            by rw [hSetP]; simp [hszP], by rw [hSetD]; exact hszD, hPure', ?_, ?_, ?_, ?_, ?_, hSl⟩
     · intro i hi
       have hvg : (r.setIdx BOUND_P dst v).getF M i = r.getF M i := by unfold VMRegs.getF; rw [hO_f]
       rw [hvg]; exact evalPureF_frame M st _ (rm.getF i) _ (list_all_getD _ _ _ _ hpF rfl) (heF i hi) (fun _ _ => rfl)
@@ -950,7 +952,7 @@ private theorem regAgrees_bindIdx {V : Type} (M : ArithModel V) (st : AlgExecSta
                  hlF, hlI, hlB, hlP, hlD, beq_self_eq_true, Bool.true_and, hpF, hpI, hpB, hpP, Bool.and_true]
       exact list_all_setAt rm.idxDMap dst (.varIdx nm) isPureIdxExpr hpD rfl
     refine ⟨by rw [hO_f]; exact hszF, by rw [hO_i]; exact hszI, by rw [hO_b]; exact hszB,
-            by rw [hSetP]; exact hszP, by rw [hSetD]; simp [hszD], hPure', ?_, ?_, ?_, ?_, ?_⟩
+            by rw [hSetP]; exact hszP, by rw [hSetD]; simp [hszD], hPure', ?_, ?_, ?_, ?_, ?_, hSl⟩
     · intro i hi
       have hvg : (r.setIdx BOUND_D dst v).getF M i = r.getF M i := by unfold VMRegs.getF; rw [hO_f]
       rw [hvg]; exact evalPureF_frame M st _ (rm.getF i) _ (list_all_getD _ _ _ _ hpF rfl) (heF i hi) (fun _ _ => rfl)
@@ -1028,7 +1030,7 @@ private theorem eval_expectedSlotIdxs {V : Type} (M : ArithModel V) (st : AlgExe
             else if tslot == T_TRIAL || tslot == T_BEST_X || tslot == T_OUT_X then [r.getIdx BOUND_D a]
             else [0]), st.budget) := by
   have heP := hAg.2.2.2.2.2.2.2.2.2.1
-  have heD := hAg.2.2.2.2.2.2.2.2.2.2
+  have heD := hAg.2.2.2.2.2.2.2.2.2.2.1
   unfold expectedSlotIdxs
   by_cases h2 : (tslot == T_INIT_POP || tslot == T_POP) = true
   · simp only [h2, ↓reduceIte] at hOk ⊢
@@ -1088,7 +1090,9 @@ theorem checkSimpleMatch_sound {V : Type} (M : ArithModel V) (layout : VMLayout)
     have heI1 := hAg1.2.2.2.2.2.2.2.1
     have heB1 := hAg1.2.2.2.2.2.2.2.2.1
     have heP1 := hAg1.2.2.2.2.2.2.2.2.2.1
-    have heD1 := hAg1.2.2.2.2.2.2.2.2.2.2
+    have heD1 := hAg1.2.2.2.2.2.2.2.2.2.2.1
+    have hSlNil : ∀ tn, lookupAssoc st.envSlice tn = none := fun tn => by
+      rw [hAg1.2.2.2.2.2.2.2.2.2.2.2]; rfl
     have hReadEqAll : ∀ tn, ({ vmSt with budget := b1 } : VMExecState V).readTensor tn = ({ st with budget := b1 } : AlgExecState V).readTensor tn := by
       intro tn; dsimp only [VMExecState.readTensor, AlgExecState.readTensor]; rw [hSt, hIn]
       rfl
@@ -1361,7 +1365,7 @@ theorem checkSimpleMatch_sound {V : Type} (M : ArithModel V) (layout : VMLayout)
                     have hEvalIx := eval_expectedSlotIdxs M { st with budget := b1 } vmSt.regs rm ins.subop ins.a ins.b hAg1 hIdxOk2
                     simp only [hNotOut, Bool.or_false] at hEvalIx
                     dsimp only
-                    simp only [hSlot, evalAlgExprF, hEvalIx, hShEqAll, hReadEqAll]
+                    simp only [hSlot, evalAlgExprF, hEvalIx, hSlNil, hShEqAll, hReadEqAll]
                     cases hco : computeFlatOffset (({ st with budget := b1 } : AlgExecState V).tensorShape tname) _ with
                     | none => dsimp only
                     | some off =>
@@ -1475,7 +1479,7 @@ theorem checkSimpleMatch_sound {V : Type} (M : ArithModel V) (layout : VMLayout)
                                               exact ⟨hDims, hIn, hSt, hOut, rfl, rfl, hSh, regAgrees_bindF M { st with budget := b1 } vmSt.regs rm ins.dst nm res b2 hAg1 hdst hFree⟩
                                             · simp only [hrf, Bool.false_eq_true, ↓reduceIte]
                                     · simp only [hlt, ↓reduceIte]
-                          · simp only [h2d, Bool.false_eq_true, ↓reduceIte, Bool.not_false, hReadEqAll]
+                          · simp only [h2d, Bool.false_eq_true, ↓reduceIte, Bool.not_false, hSlNil, hReadEqAll]
                             cases hrt : ({ st with budget := b1 } : AlgExecState V).readTensor tname with
                             | none => dsimp only
                             | some arr =>
@@ -1625,6 +1629,18 @@ private theorem evalAlgStmts_dims_eq {V : Type} (M : ArithModel V) :
             cases hE : evalAlgExprIdx M { st with budget := b1 } rhs with
             | fault _ => simp [hE] at h
             | ok p => simp only [hE] at h; cases h; rfl
+        | letSlice nm tn rowOpt =>
+          unfold evalAlgStmt at h
+          cases hT : st.budget.tickStep with
+          | fault _ => simp [hT] at h
+          | ok b1 =>
+            simp only [hT] at h
+            cases rowOpt with
+            | none => cases h; rfl
+            | some rE =>
+              cases hE : evalAlgExprIdx M { st with budget := b1 } rE with
+              | fault _ => simp [hE] at h
+              | ok p => simp only [hE] at h; cases h; rfl
         | store tn isOut isAdd idxs rhs =>
           unfold evalAlgStmt at h
           cases hT : st.budget.tickStep with
@@ -1892,7 +1908,7 @@ theorem checkBlocksMatch_sound {V : Type} (M : ArithModel V) (layout : VMLayout)
                             have hDAs := evalAlgStmts_dims_eq M sIter stA srcBody hsA
                             rcases hBody with ⟨hDA, hIA, hSA, hOA, hOrA, hBA, hShA, _⟩
                             have hRelNext : StatesRel M rm
-                                { stA with envF := s0.envF, envI := s0.envI, envB := s0.envB, envIdx := s0.envIdx }
+                                { stA with envF := s0.envF, envI := s0.envI, envB := s0.envB, envIdx := s0.envIdx, envSlice := s0.envSlice }
                                 { vmA with regs := v0.regs } :=
                               ⟨hDA, hIA, hSA, hOA, hOrA, hBA, hShA,
                                regAgrees_frame M s0 _ v0.regs rm hAg0 hDAs rfl rfl rfl rfl⟩
@@ -1945,7 +1961,7 @@ theorem checkBlocksMatch_sound {V : Type} (M : ArithModel V) (layout : VMLayout)
                             have hDAs := evalAlgStmts_dims_eq M sIter stA srcBody hsA
                             rcases hBody with ⟨hDA, hIA, hSA, hOA, hOrA, hBA, hShA, _⟩
                             have hRelNext : StatesRel M rm
-                                { stA with envF := s0.envF, envI := s0.envI, envB := s0.envB, envIdx := s0.envIdx }
+                                { stA with envF := s0.envF, envI := s0.envI, envB := s0.envB, envIdx := s0.envIdx, envSlice := s0.envSlice }
                                 { vmA with regs := v0.regs } :=
                               ⟨hDA, hIA, hSA, hOA, hOrA, hBA, hShA,
                                regAgrees_frame M s0 _ v0.regs rm hAg0 hDAs rfl rfl rfl rfl⟩
@@ -2037,7 +2053,7 @@ private theorem init_statesRel {V : Type} (M : ArithModel V) (layout : VMLayout)
           by simp [AlgInitEnv.toVMState, VMRegs.init, MAX_I_REGS],
           by simp [AlgInitEnv.toVMState, VMRegs.init, MAX_B_REGS],
           by simp [AlgInitEnv.toVMState, VMRegs.init, MAX_IDX_REGS],
-          by simp [AlgInitEnv.toVMState, VMRegs.init, MAX_IDX_REGS], ?_, ?_, ?_, ?_, ?_, ?_⟩
+          by simp [AlgInitEnv.toVMState, VMRegs.init, MAX_IDX_REGS], ?_, ?_, ?_, ?_, ?_, ?_, rfl⟩
   · unfold RegMap.isPure RegMap.init INIT_F_RATS MAX_F_REGS MAX_I_REGS MAX_B_REGS MAX_IDX_REGS
     cases layout.seedVar <;> simp [isPureFExpr, isPureIExpr, isPureBExpr, isPureIdxExpr]
   · intro i hi

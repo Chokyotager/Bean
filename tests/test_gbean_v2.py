@@ -438,7 +438,21 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
         err = _max_output_err(r1.outputs, r2.outputs)
         assert err == 0.0, f"{gpath.name}: round-trip error {err}"
 
-    # 4A: Liveness-aware register allocation (deep chains reuse slots; >250 live values fail explicitly!)
+    # 4A: Liveness-aware register allocation (deep chains reuse slots; >128 live values fail explicitly!)
+    # AND v13 archived mutated genome backward compatibility (high bit on 128-slot float bank neutral!)
+    v13_archive = (
+        "version 2\n"
+        "sig demo(X: f32[N]) -> (Y: f32[N])\n"
+        "isa_dict 0:enter_par:1:1.2 1:vec_index:1:1.1 2:const_f:1:1.2 3:add_f:1:1.5 4:store_out:1:1.5 5:end_block:1:1.4\n"
+        "consts 0.0 1.0 -1.0 0.5 2.0 -0.5 0.25 0.1 0.79788456 0.044715 0.70710678 1e-05 -1e+30 10.0 0.01 -2.0\n"
+        "iconsts 0 1 2 -1 4 8 16 32\n"
+        "gene 0 0 0 0 5 0 1 0 9 0 0 0 2 0 10 1 0 0 3 0 11 9 10 0 4 0 139 0 0 0 5 0 0 0 0 0\n"
+    )
+    p_arch = parse_gbean_source(v13_archive).program
+    for xv in (2.0, -4.0):
+        got_a = interpret_bean(typecheck_program(p_arch), {"X": [xv]}, {"N": 1})["Y"][0]
+        assert got_a == xv + 1.0, f"v13 archive replay broken for x={xv}: got {got_a}, expected {xv + 1.0}"
+
     chain_stmts = ["let t0 = X[i]"] + [f"let t{k} = t{k-1} + 1.0" for k in range(1, 121)]
     p_chain = parse_bean_source(
         "bean chain120(X: f32[N]) -> (Y: f32[N]) { par i in 0..N {\n"
@@ -449,17 +463,50 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
     v_chain = interpret_bean(typecheck_program(p_chain_dec), {"X": [2.0]}, {"N": 1})["Y"][0]
     assert v_chain == 124.0, f"Liveness register clobber on 120-chain: got {v_chain}, expected 124.0"
 
-    wide_stmts = [f"let w{k} = X[i] + {float(k)}" for k in range(255)]
+    wide_stmts = [f"let w{k} = X[i] + {float(k % 16)}" for k in range(130)]
     p_wide = parse_bean_source(
-        "bean wide255(X: f32[N]) -> (Y: f32[N]) { par i in 0..N {\n"
-        + "\n".join(wide_stmts) + "\nY[i] := " + " + ".join(f"w{k}" for k in range(255)) + "\n} }"
+        "bean wide130(X: f32[N]) -> (Y: f32[N]) { par i in 0..N {\n"
+        + "\n".join(wide_stmts) + "\nY[i] := " + " + ".join(f"w{k}" for k in range(130)) + "\n} }"
     )
     overflow_rejected = False
     try:
         GBeanFile.from_program_v2(p_wide)
-    except BeanCompileError:
-        overflow_rejected = True
-    assert overflow_rejected, "Simultaneously live >250 float clique MUST raise BeanCompileError!"
+    except BeanCompileError as exc:
+        overflow_rejected = "register" in str(exc).lower()
+    assert overflow_rejected, "Simultaneously live >128 float clique MUST raise BeanCompileError!"
+
+    # Float constant pool boundary: 16 seeded + 240 new = 256 (exact), 241st MUST fail closed!
+    for n_extra in (240, 241):
+        c_stmts = ["let t0 = X[i]"] + [f"let t{j} = t{j-1} + {100 + j}.0" for j in range(1, n_extra + 1)]
+        p_cp = parse_bean_source(
+            f"bean cp{n_extra}(X: f32[N]) -> (Y: f32[N]) {{ par i in 0..N {{\n"
+            + "\n".join(c_stmts) + f"\nY[i] := t0 + t{n_extra}\n}} }}"
+        )
+        exp_cp = interpret_bean(typecheck_program(p_cp), {"X": [2.0]}, {"N": 1})["Y"][0]
+        if n_extra == 240:
+            g_cp = GBeanFile.from_program_v2(p_cp)
+            got_cp = interpret_bean(typecheck_program(parse_gbean_source(format_gbean_file(g_cp)).program), {"X": [2.0]}, {"N": 1})["Y"][0]
+            assert got_cp == exp_cp, f"256-entry float constant pool mismatch: {got_cp} != {exp_cp}"
+        else:
+            cp_rejected = False
+            try:
+                GBeanFile.from_program_v2(p_cp)
+            except BeanCompileError as exc:
+                cp_rejected = ("const" in str(exc).lower() or "pool" in str(exc).lower())
+            assert cp_rejected, "257th float constant MUST raise BeanCompileError instead of wrapping!"
+
+    # Integer constant pool overflow guard (out-of-i16-inline-range ints > 256 distinct entries)
+    ic_stmts = ["let a0 = i32(X[i])"] + [f"let a{j} = a{j-1} + {100000 + j}" for j in range(1, 255)]
+    p_icp = parse_bean_source(
+        "bean icp(X: f32[N]) -> (Y: f32[N]) { par i in 0..N {\n"
+        + "\n".join(ic_stmts) + "\nY[i] := f32(a254)\n} }"
+    )
+    icp_rejected = False
+    try:
+        GBeanFile.from_program_v2(p_icp)
+    except BeanCompileError as exc:
+        icp_rejected = ("const" in str(exc).lower() or "pool" in str(exc).lower())
+    assert icp_rejected, "257th integer constant MUST raise BeanCompileError instead of wrapping!"
 
     # 4B: Complete TopK(1..64) round-trip fidelity
     x64 = [float(i + 1) for i in range(64)]
@@ -474,16 +521,45 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
         got_tk = interpret_bean(typecheck_program(p_tk_dec), {"X": x64}, {"N": 1, "D": 64})["Y"][0]
         assert got_tk == float(65 - k_top), f"TopK({k_top}): expected {65 - k_top}, got {got_tk}"
 
-    # 4C: CPU C++ compilation of BOTH algorithmic v2 examples (`meta_anneal_opt.gbean`, `meta_pop_opt.gbean`)
+    # 4C: CPU C++ compilation + Lean 4 strict_v1 CLI & adversarial slice/cmp checks on BOTH algorithmic v2 examples
+    import json as _json
+    from bean_verify_strict import verify_alg_src_strict
+    from bean_kir import KOracleCall
     with tempfile.TemporaryDirectory() as td:
         for alg_stem in ("meta_anneal_opt", "meta_pop_opt"):
             out_a = Path(td) / alg_stem
-            subprocess.run([sys.executable, str(ROOT / "src/beanc.py"), "compile",
-                            str(ROOT / "examples" / f"{alg_stem}.gbean"), "--targets", "cpu",
-                            "--out-dir", str(out_a)], check=True, capture_output=True)
+            proc_s = subprocess.run(
+                [sys.executable, str(ROOT / "src/beanc.py"), "compile",
+                 str(ROOT / "examples" / f"{alg_stem}.gbean"), "--targets", "cpu",
+                 "--out-dir", str(out_a), "--verify-strict"],
+                check=True, capture_output=True, text=True,
+            )
+            assert "STRICT VERIFIED" in proc_s.stdout, proc_s.stdout
+            mf = _json.loads((out_a / f"{alg_stem}_manifest.json").read_text())
+            sv = mf["targets"]["cpu"]["strict_verify"]
+            assert sv["scope"] == "src_to_target" and sv["genome_decode_verified"] is False
+            assert sv["theorem"] == "BeanCert.strict_alg_src_correct"
+            assert set(sv["axioms"]) <= ALLOWED_LEAN_AXIOMS
             cpp_a = next(out_a.glob("*.cpp"))
             subprocess.run(["g++", "-std=c++17", "-march=native", "-fopenmp", "-fsyntax-only", str(cpp_a)],
                            check=True, capture_output=True)
+
+        # Adversarial mutation check: corrupting the slice-alias oracle tensor in meta_anneal_opt.gbean KIR MUST fail!
+        gf_alg = parse_gbean_file(ROOT / "examples/meta_anneal_opt.gbean")
+        tp_alg = typecheck_program(gf_alg.program)
+        sc_alg = derive_schedule_schema(tp_alg, "cpu")
+        q_alg = sc_alg.default_vector()
+        km_alg = lower_typed_program(tp_alg, "cpu", sc_alg.unpack(q_alg), q_alg)
+        # Mutate the oracle call inside loop[0] to read `init_pop` instead of `pop`
+        mutated_orc = False
+        for st_a in km_alg.body[0].body:
+            if getattr(st_a, "init", None) is not None and isinstance(st_a.init, KOracleCall):
+                st_a.init.tensor = "init_pop"
+                mutated_orc = True
+                break
+        assert mutated_orc
+        res_mut_alg = verify_alg_src_strict(gf_alg.program, km_alg, emit_cpu(km_alg, "bean_meta_anneal_opt_cpu"), kernel_name="bean_meta_anneal_opt_cpu")
+        assert not res_mut_alg.ok, "Corrupted slice-alias oracle tensor in meta_anneal_opt.gbean KIR MUST be rejected!"
 
     # 4D: Test `beanc encode` & `beanc expand` CLI
     with tempfile.TemporaryDirectory() as td:

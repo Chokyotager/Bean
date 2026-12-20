@@ -136,101 +136,196 @@ def algExprMatchesDim (sym : String) : KExpr → Bool
   | .var s  => s == sym
   | _       => false
 
-mutual
-def checkAlgKExprMatch (kir : KProgram) : AlgExpr → KExpr → Bool
-  | .litF r, .litF r' => r == r'
-  | .litI n, .litI n' => n == n'
-  | .litI n, .litF r' => r' == ⟨n, 1⟩
-  | .litB b, .litB b' => b == b'
-  | .litB true, .binop "<" (.litF ⟨0, 1⟩) (.litF ⟨1, 1⟩) _ => true
-  | .litB false, .binop "<" (.litF ⟨1, 1⟩) (.litF ⟨0, 1⟩) _ => true
-  | .varF nm, .var nm' => nm == nm'
-  | .varI nm, .var nm' => nm == nm'
-  | .varB nm, .var nm' => nm == nm'
-  | .varIdx nm, .var nm' => nm == nm'
-  | .dimRef sym, ke => algExprMatchesDim sym ke
-  | .unopF op a, .unop op' a' _ => (unOpToKStr op == op') && checkAlgKExprMatch kir a a'
-  | .binopF op l r, .binop op' l' r' _ =>
-    (binOpToKStr op == op') && checkAlgKExprMatch kir l l' && checkAlgKExprMatch kir r r'
-  | .cmpB op l r, .binop op' l' r' _ =>
-    (cmpOpToKStr op == op') && checkAlgKExprMatch kir l l' && checkAlgKExprMatch kir r r'
-  | .logicAnd l r, .binop "&&" l' r' _ =>
-    checkAlgKExprMatch kir l l' && checkAlgKExprMatch kir r r'
-  | .logicOr l r, .binop "||" l' r' _ =>
-    checkAlgKExprMatch kir l l' && checkAlgKExprMatch kir r r'
-  | .logicNot a, .unop "!" a' _ => checkAlgKExprMatch kir a a'
-  | .maskF c t f, .select c' t' f' =>
-    checkAlgKExprMatch kir c c' && checkAlgKExprMatch kir t t' && checkAlgKExprMatch kir f f'
-  | .castItoF a, .unop "f32" a' _ => checkAlgKExprMatch kir a a'
-  | .castFtoI a, .unop "i32" a' _ => checkAlgKExprMatch kir a a'
-  | .addI l r, .binop "+" l' r' _ =>
-    checkAlgKExprMatch kir l l' && checkAlgKExprMatch kir r r'
-  | .randF isN sd sm sp, .rand op' sd' sm' sp' none =>
-    (op' == (if isN then .randNorm else .randU01)) &&
-    checkAlgKExprMatch kir sd sd' && checkAlgKExprMatch kir sm sm' && checkAlgKExprMatch kir sp sp'
-  | .randIdx sd sm sp dsym, .rand .randIdx sd' sm' sp' (some bde) =>
-    algExprMatchesDim dsym bde &&
-    checkAlgKExprMatch kir sd sd' && checkAlgKExprMatch kir sm sm' && checkAlgKExprMatch kir sp sp'
-  | .safeIdx op e dsym, .safeIdx op' e' bde =>
-    (op == op') && algExprMatchesDim dsym bde && checkAlgKExprMatch kir e e'
-  | .popOp op tn none, .popOp op' tn' _ none =>
-    (op == op') && (tn == tn')
-  | .popOp op tn (some ae), .popOp op' tn' _ (some ae') =>
-    (op == op') && (tn == tn') && checkAlgKExprMatch kir ae ae'
-  | .gather tn idxs, .loadGmem tn' off' _ _ _ =>
-    if tn != tn' then false else
-    match kir.tensorShapeSyms tn with
-    | none => false
-    | some sh => checkAlgOffsetMatch kir sh idxs off'
-  | .oracle oname tn none, .oracleCall oname' tn' (.litI 0) _ _ =>
-    (oname == oname') && (tn == tn')
-  | .oracle oname tn (some rowE), .oracleCall oname' tn' off' _ _ =>
-    if oname != oname' || tn != tn' then false else
-    match kir.tensorShapeSyms tn, off' with
-    | some [_, d1], .binop "+" (.binop "*" k0 kd1 _) (.litI 0) _ =>
-      algExprMatchesDim d1 kd1 && checkAlgKExprMatch kir rowE k0
-    | some [_, d1], .binop "*" k0 kd1 _ =>
-      algExprMatchesDim d1 kd1 && checkAlgKExprMatch kir rowE k0
-    | _, _ => false
-  | _, _ => false
+abbrev AlgRenEnv := List (String × String)
+abbrev AlgSliceEnv := List (String × String × Option (AlgExpr × AlgRenEnv))
 
-def checkAlgOffsetMatch (kir : KProgram) (shape : List String) (idxs : List AlgExpr) (off : KExpr) : Bool :=
+def lookupAlgRen (ren : AlgRenEnv) (nm : String) : String :=
+  match lookupAssoc ren nm with
+  | some nm' => nm'
+  | none     => nm
+
+/-- Enforce injective alpha-renaming: a fresh KIR binding `nm'` cannot silently alias
+    a distinct live source variable `other ≠ nm`. -/
+def algRenFresh (ren : AlgRenEnv) (nm nm' : String) : Bool :=
+  !(ren.any fun p => p.1 != nm && p.2 == nm')
+
+def checkAlgKExprMatchFuel (kir : KProgram) (fuel : Nat) (ren : AlgRenEnv) (slices : AlgSliceEnv)
+    (e : AlgExpr) (ke : KExpr) : Bool :=
+  match fuel with
+  | 0 => false
+  | f + 1 =>
+    let matchOff (r : AlgRenEnv) (shape : List String) (idxs : List AlgExpr) (off : KExpr) : Bool :=
+      match shape, idxs with
+      | [_], [i0] => checkAlgKExprMatchFuel kir f r slices i0 off
+      | [_, d1], [i0, i1] =>
+        match off with
+        | .binop "+" (.binop "*" k0 kd1 _) k1 _ =>
+          algExprMatchesDim d1 kd1 &&
+          checkAlgKExprMatchFuel kir f r slices i0 k0 &&
+          checkAlgKExprMatchFuel kir f r slices i1 k1
+        | _ => false
+      | _, _ => false
+    match e, ke with
+    | .litF r, .litF r' => r == r'
+    | .litI n, .litI n' => n == n'
+    | .litI n, .litF r' => r' == ⟨n, 1⟩
+    | .litB b, .litB b' => b == b'
+    | .litB true, .binop "<" (.litF ⟨0, 1⟩) (.litF ⟨1, 1⟩) _ => true
+    | .litB false, .binop "<" (.litF ⟨1, 1⟩) (.litF ⟨0, 1⟩) _ => true
+    | .varF nm, .var nm' => lookupAlgRen ren nm == nm'
+    | .varI nm, .var nm' => lookupAlgRen ren nm == nm'
+    | .varB nm, .var nm' => lookupAlgRen ren nm == nm'
+    | .varIdx nm, .var nm' => lookupAlgRen ren nm == nm'
+    | .dimRef sym, ke => algExprMatchesDim sym ke
+    | .unopF op a, .unop op' a' _ => (unOpToKStr op == op') && checkAlgKExprMatchFuel kir f ren slices a a'
+    | .binopF op l r, .binop op' l' r' _ =>
+      (binOpToKStr op == op') &&
+      checkAlgKExprMatchFuel kir f ren slices l l' &&
+      checkAlgKExprMatchFuel kir f ren slices r r'
+    | .cmpB op l r, .binop op' l' r' _ =>
+      (cmpOpToKStr op == op') &&
+      checkAlgKExprMatchFuel kir f ren slices l l' &&
+      checkAlgKExprMatchFuel kir f ren slices r r'
+    | .logicAnd l r, .binop "&&" l' r' _ =>
+      checkAlgKExprMatchFuel kir f ren slices l l' && checkAlgKExprMatchFuel kir f ren slices r r'
+    | .logicOr l r, .binop "||" l' r' _ =>
+      checkAlgKExprMatchFuel kir f ren slices l l' && checkAlgKExprMatchFuel kir f ren slices r r'
+    | .logicNot a, .unop "!" a' _ => checkAlgKExprMatchFuel kir f ren slices a a'
+    | .maskF c t fE, .select c' t' f' =>
+      checkAlgKExprMatchFuel kir f ren slices c c' &&
+      checkAlgKExprMatchFuel kir f ren slices t t' &&
+      checkAlgKExprMatchFuel kir f ren slices fE f'
+    | .castItoF a, .unop "f32" a' _ => checkAlgKExprMatchFuel kir f ren slices a a'
+    | .castFtoI a, .unop "i32" a' _ => checkAlgKExprMatchFuel kir f ren slices a a'
+    | .addI l r, .binop "+" l' r' _ =>
+      checkAlgKExprMatchFuel kir f ren slices l l' && checkAlgKExprMatchFuel kir f ren slices r r'
+    | .randF isN sd sm sp, .rand op' sd' sm' sp' none =>
+      (op' == (if isN then .randNorm else .randU01)) &&
+      checkAlgKExprMatchFuel kir f ren slices sd sd' &&
+      checkAlgKExprMatchFuel kir f ren slices sm sm' &&
+      checkAlgKExprMatchFuel kir f ren slices sp sp'
+    | .randIdx sd sm sp dsym, .rand .randIdx sd' sm' sp' (some bde) =>
+      algExprMatchesDim dsym bde &&
+      checkAlgKExprMatchFuel kir f ren slices sd sd' &&
+      checkAlgKExprMatchFuel kir f ren slices sm sm' &&
+      checkAlgKExprMatchFuel kir f ren slices sp sp'
+    | .safeIdx op e dsym, .safeIdx op' e' bde =>
+      (op == op') && algExprMatchesDim dsym bde && checkAlgKExprMatchFuel kir f ren slices e e'
+    | .popOp op tn none, .popOp op' tn' _ none =>
+      (op == op') && (tn == tn')
+    | .popOp op tn (some ae), .popOp op' tn' _ (some ae') =>
+      (op == op') && (tn == tn') && checkAlgKExprMatchFuel kir f ren slices ae ae'
+    | .gather tn idxs, .loadGmem tn' off' _ _ _ =>
+      match lookupAssoc slices tn with
+      | some (baseTn, some (rowE, rowRen)) =>
+        if baseTn != tn' then false else
+        match idxs, kir.tensorShapeSyms baseTn, off' with
+        | [colE], some [_, d1], .binop "+" (.binop "*" k0 kd1 _) k1 _ =>
+          algExprMatchesDim d1 kd1 &&
+          checkAlgKExprMatchFuel kir f rowRen slices rowE k0 &&
+          checkAlgKExprMatchFuel kir f ren slices colE k1
+        | _, _, _ => false
+      | some (baseTn, none) =>
+        if baseTn != tn' then false else
+        match kir.tensorShapeSyms baseTn with
+        | none => false
+        | some sh => matchOff ren sh idxs off'
+      | none =>
+        if tn != tn' then false else
+        match kir.tensorShapeSyms tn with
+        | none => false
+        | some sh => matchOff ren sh idxs off'
+    | .oracle oname tn none, .oracleCall oname' tn' off' _ _ =>
+      if oname != oname' then false else
+      match lookupAssoc slices tn with
+      | some (baseTn, some (rowE, rowRen)) =>
+        if baseTn != tn' then false else
+        match kir.tensorShapeSyms baseTn, off' with
+        | some [_, d1], .binop "+" (.binop "*" k0 kd1 _) (.litI 0) _ =>
+          algExprMatchesDim d1 kd1 && checkAlgKExprMatchFuel kir f rowRen slices rowE k0
+        | some [_, d1], .binop "*" k0 kd1 _ =>
+          algExprMatchesDim d1 kd1 && checkAlgKExprMatchFuel kir f rowRen slices rowE k0
+        | _, _ => false
+      | some (baseTn, none) =>
+        (baseTn == tn') && (off' == .litI 0)
+      | none =>
+        (tn == tn') && (off' == .litI 0)
+    | .oracle oname tn (some rowE), .oracleCall oname' tn' off' _ _ =>
+      if oname != oname' || tn != tn' then false else
+      match kir.tensorShapeSyms tn, off' with
+      | some [_, d1], .binop "+" (.binop "*" k0 kd1 _) (.litI 0) _ =>
+        algExprMatchesDim d1 kd1 && checkAlgKExprMatchFuel kir f ren slices rowE k0
+      | some [_, d1], .binop "*" k0 kd1 _ =>
+        algExprMatchesDim d1 kd1 && checkAlgKExprMatchFuel kir f ren slices rowE k0
+      | _, _ => false
+    | _, _ => false
+
+def checkAlgKExprMatch (kir : KProgram) (e : AlgExpr) (ke : KExpr)
+    (ren : AlgRenEnv := []) (slices : AlgSliceEnv := []) : Bool :=
+  checkAlgKExprMatchFuel kir 32 ren slices e ke
+
+def checkAlgOffsetMatch (kir : KProgram) (ren : AlgRenEnv) (slices : AlgSliceEnv)
+    (shape : List String) (idxs : List AlgExpr) (off : KExpr) : Bool :=
   match shape, idxs with
-  | [_], [i0] => checkAlgKExprMatch kir i0 off
+  | [_], [i0] => checkAlgKExprMatch kir i0 off ren slices
   | [_, d1], [i0, i1] =>
     match off with
     | .binop "+" (.binop "*" k0 kd1 _) k1 _ =>
-      algExprMatchesDim d1 kd1 && checkAlgKExprMatch kir i0 k0 && checkAlgKExprMatch kir i1 k1
+      algExprMatchesDim d1 kd1 &&
+      checkAlgKExprMatch kir i0 k0 ren slices &&
+      checkAlgKExprMatch kir i1 k1 ren slices
     | _ => false
   | _, _ => false
-end
 
-mutual
-def checkAlgKStmtMatch (kir : KProgram) : AlgStmt → KStmt → Bool
-  | .letFloat nm rhs, .declScalar nm' _ (some rhs') =>
-    (nm == nm') && checkAlgKExprMatch kir rhs rhs'
-  | .letInt nm rhs, .declScalar nm' _ (some rhs') =>
-    (nm == nm') && checkAlgKExprMatch kir rhs rhs'
-  | .letBool nm rhs, .declScalar nm' _ (some rhs') =>
-    (nm == nm') && checkAlgKExprMatch kir rhs rhs'
-  | .letIdx nm _ rhs, .declScalar nm' _ (some rhs') =>
-    (nm == nm') && checkAlgKExprMatch kir rhs rhs'
-  | .store tn _ isAdd idxs rhs, .storeGmem tn' off' rhs' _ isAt' _ _ =>
+def checkAlgKStmtsMatchList (kir : KProgram)
+    (sub : AlgRenEnv → AlgSliceEnv → List AlgStmt → List KStmt → Bool)
+    (r : AlgRenEnv) (sl : AlgSliceEnv) : List AlgStmt → List KStmt → Bool
+  | [], [] => true
+  | .letSlice nm tn rowOpt :: sRest, kAll =>
+    checkAlgKStmtsMatchList kir sub r ((nm, tn, rowOpt.map (·, r)) :: sl) sRest kAll
+  | .letFloat nm rhs :: sRest, .declScalar nm' _ (some rhs') :: kRest =>
+    algRenFresh r nm nm' &&
+    checkAlgKExprMatch kir rhs rhs' r sl &&
+    checkAlgKStmtsMatchList kir sub ((nm, nm') :: r) sl sRest kRest
+  | .letInt nm rhs :: sRest, .declScalar nm' _ (some rhs') :: kRest =>
+    algRenFresh r nm nm' &&
+    checkAlgKExprMatch kir rhs rhs' r sl &&
+    checkAlgKStmtsMatchList kir sub ((nm, nm') :: r) sl sRest kRest
+  | .letBool nm rhs :: sRest, .declScalar nm' _ (some rhs') :: kRest =>
+    algRenFresh r nm nm' &&
+    checkAlgKExprMatch kir rhs rhs' r sl &&
+    checkAlgKStmtsMatchList kir sub ((nm, nm') :: r) sl sRest kRest
+  | .letIdx nm _ rhs :: sRest, .declScalar nm' _ (some rhs') :: kRest =>
+    algRenFresh r nm nm' &&
+    checkAlgKExprMatch kir rhs rhs' r sl &&
+    checkAlgKStmtsMatchList kir sub ((nm, nm') :: r) sl sRest kRest
+  | .store tn _ isAdd idxs rhs :: sRest, .storeGmem tn' off' rhs' _ isAt' _ _ :: kRest =>
     if tn != tn' || isAdd != isAt' then false else
     match kir.tensorShapeSyms tn with
     | none => false
-    | some sh => checkAlgOffsetMatch kir sh idxs off' && checkAlgKExprMatch kir rhs rhs'
-  | .ifStmt c tb eb, .ifStmt c' _ tb' eb' =>
-    checkAlgKExprMatch kir c c' && checkAlgKStmtsMatch kir tb tb' && checkAlgKStmtsMatch kir eb eb'
-  | .forLoop iv _ bsym body, .loop iv' (.litI 0) endE (.litI 1) body' _ _ _ _ _ =>
-    (iv == iv') && algExprMatchesDim bsym endE && checkAlgKStmtsMatch kir body body'
+    | some sh =>
+      checkAlgOffsetMatch kir r sl sh idxs off' &&
+      checkAlgKExprMatch kir rhs rhs' r sl &&
+      checkAlgKStmtsMatchList kir sub r sl sRest kRest
+  | .ifStmt c tb eb :: sRest, .ifStmt c' _ tb' eb' :: kRest =>
+    checkAlgKExprMatch kir c c' r sl &&
+    sub r sl tb tb' &&
+    sub r sl eb eb' &&
+    checkAlgKStmtsMatchList kir sub r sl sRest kRest
+  | .forLoop iv _ bsym body :: sRest, .loop iv' (.litI 0) endE (.litI 1) body' _ _ _ _ _ :: kRest =>
+    algRenFresh r iv iv' &&
+    algExprMatchesDim bsym endE &&
+    sub ((iv, iv') :: r) sl body body' &&
+    checkAlgKStmtsMatchList kir sub r sl sRest kRest
   | _, _ => false
 
-def checkAlgKStmtsMatch (kir : KProgram) : List AlgStmt → List KStmt → Bool
-  | [], [] => true
-  | s :: ss, k :: ks => checkAlgKStmtMatch kir s k && checkAlgKStmtsMatch kir ss ks
-  | _, _ => false
-end
+def checkAlgKStmtsMatchDepth (kir : KProgram) : Nat → AlgRenEnv → AlgSliceEnv → List AlgStmt → List KStmt → Bool
+  | 0, _, _, _, _ => false
+  | d + 1, ren, slices, ss, ks =>
+    checkAlgKStmtsMatchList kir (checkAlgKStmtsMatchDepth kir d) ren slices ss ks
+
+def checkAlgKStmtsMatch (kir : KProgram) (ss : List AlgStmt) (ks : List KStmt) : Bool :=
+  checkAlgKStmtsMatchDepth kir 32 [] [] ss ks
 
 def checkAlgSignatureMatch (src : SrcAlgProg) (kir : KProgram) : Bool :=
   decide (src.inputs = kir.inputs) && decide (src.states = kir.states) && decide (src.outputs = kir.outputs)
@@ -263,21 +358,27 @@ theorem validateAlgKIR_sound (src : SrcAlgProg) (kir : KProgram) (fp : FPContrac
   exact ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, hSafe.1, hSafe.2.1, hSafe.2.2.1, hSafe.2.2.2.1, hSafe.2.2.2.2⟩
 
 /-- Exact operator-preservation theorem on `checkAlgKExprMatch` for comparisons & arithmetic:
-    if `checkAlgKExprMatch kir (.cmpB op l r) (.binop op' l' r' p) = true`, then `op'` MUST equal
+    if `checkAlgKExprMatch kir (.cmpB op l r) (.binop op' l' r' p) ren slices = true`, then `op'` MUST equal
     `cmpOpToKStr op` (making reversed `<` vs `>` comparisons impossible to sneak past Lean!). -/
 theorem checkAlgKExprMatch_preserves_cmp (kir : KProgram) (op : CmpOp) (l r : AlgExpr)
     (op' : String) (l' r' : KExpr) (p : PrecisionTag)
-    (h : checkAlgKExprMatch kir (.cmpB op l r) (.binop op' l' r' p) = true) :
-    op' = cmpOpToKStr op ∧ checkAlgKExprMatch kir l l' = true ∧ checkAlgKExprMatch kir r r' = true := by
-  unfold checkAlgKExprMatch at h
+    (ren : AlgRenEnv := []) (slices : AlgSliceEnv := [])
+    (h : checkAlgKExprMatch kir (.cmpB op l r) (.binop op' l' r' p) ren slices = true) :
+    op' = cmpOpToKStr op ∧
+    checkAlgKExprMatchFuel kir 31 ren slices l l' = true ∧
+    checkAlgKExprMatchFuel kir 31 ren slices r r' = true := by
+  unfold checkAlgKExprMatch checkAlgKExprMatchFuel at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
   exact ⟨h.1.1.symm, h.1.2, h.2⟩
 
 theorem checkAlgKExprMatch_preserves_binop (kir : KProgram) (op : BinOp) (l r : AlgExpr)
     (op' : String) (l' r' : KExpr) (p : PrecisionTag)
-    (h : checkAlgKExprMatch kir (.binopF op l r) (.binop op' l' r' p) = true) :
-    op' = binOpToKStr op ∧ checkAlgKExprMatch kir l l' = true ∧ checkAlgKExprMatch kir r r' = true := by
-  unfold checkAlgKExprMatch at h
+    (ren : AlgRenEnv := []) (slices : AlgSliceEnv := [])
+    (h : checkAlgKExprMatch kir (.binopF op l r) (.binop op' l' r' p) ren slices = true) :
+    op' = binOpToKStr op ∧
+    checkAlgKExprMatchFuel kir 31 ren slices l l' = true ∧
+    checkAlgKExprMatchFuel kir 31 ren slices r r' = true := by
+  unfold checkAlgKExprMatch checkAlgKExprMatchFuel at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
   exact ⟨h.1.1.symm, h.1.2, h.2⟩
 

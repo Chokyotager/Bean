@@ -593,6 +593,16 @@ def _alg_stmt_to_lean(
 ) -> str:
     if isinstance(st, ast.LetStmt):
         nm = st.targets[0]
+        if isinstance(st.rhs, ast.IndexExpr) and st.rhs.indices and st.rhs.indices[-1] is None:
+            if len(st.rhs.indices) == 1:
+                return f"(AlgStmt.letSlice {_lean_str(nm)} {_lean_str(st.rhs.tensor)} none)"
+            if len(st.rhs.indices) == 2 and st.rhs.indices[0] is not None:
+                row_s = _alg_expr_to_lean(
+                    st.rhs.indices[0], int_vars, bool_vars, idx_vars, dim_syms,
+                    tensor_shapes, False, expect_idx=True,
+                )
+                return f"(AlgStmt.letSlice {_lean_str(nm)} {_lean_str(st.rhs.tensor)} (some {row_s}))"
+            raise ValueError(f"Unsupported higher-rank slice binding in strict_v1: {st.rhs!r}")
         kind = _alg_infer_expr_kind(st.rhs, int_vars, bool_vars, idx_vars, dim_syms)
         # Only bare float constant declarations (`OP_CAST_CONST` subop=2) use `/512` dyadic rationals;
         # inline literals inside expressions come from `rf[0..7]` reduced rationals (`⟨-1, 2⟩`, etc.)!

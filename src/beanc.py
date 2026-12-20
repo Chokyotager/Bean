@@ -126,10 +126,12 @@ def cmd_schema(args: argparse.Namespace) -> int:
 
 def cmd_compile(args: argparse.Namespace) -> int:
     raw_genes = None
+    gbean_version = None
     if args.bean_file.endswith(".gbean"):
         gf = parse_gbean_file(args.bean_file)
         prog, g_scheds = gf.program, gf.schedules
         raw_genes = list(gf.genes)
+        gbean_version = gf.version
     else:
         prog, g_scheds = parse_bean_file(args.bean_file), {}
 
@@ -285,7 +287,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 1
-                if raw_genes is not None:
+                if raw_genes is not None and gbean_version == 1:
                     bc = decode_algorithmic_bytecode(
                         prog.inputs, prog.outputs, prog.states, prog.oracles, raw_genes
                     )
@@ -298,6 +300,10 @@ def cmd_compile(args: argparse.Namespace) -> int:
                         hw_contract=hw_c,
                     )
                 else:
+                    # Hand-authored `.bean` and universal-ISA v2 `.gbean` algorithmic programs
+                    # certify `SrcAlgProg -> KernelIR -> TargetModule` via `end_to_end_alg_src_sound`
+                    # (note: legacy 4-byte `decode_algorithmic_bytecode` only applies to v1 genomes;
+                    # v2 `.gbean` decoding is outside the Lean certificate scope, matching ML v2).
                     sres = verify_alg_src_strict(
                         prog, km, emitted_src,
                         kernel_name=fn_sym,
@@ -318,9 +324,13 @@ def cmd_compile(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            genome_decode_verified = bool(is_alg and raw_genes is not None and gbean_version == 1)
+            cert_scope = "v1_genome_to_target" if genome_decode_verified else "src_to_target"
             manifest["targets"][et]["strict_verify"] = {
                 "version": sres.version,
                 "mode": sres.mode,
+                "scope": cert_scope,
+                "genome_decode_verified": genome_decode_verified,
                 "theorem": sres.theorem_name,
                 "axioms": sres.axioms,
                 "fp_contract": sres.fp_contract,
@@ -328,7 +338,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
             }
             print(
                 f"[beanc] STRICT VERIFIED ({sres.version}): {prog.name} [{et}] "
-                f"thm={sres.theorem_name} axioms={sres.axioms}"
+                f"scope={cert_scope} thm={sres.theorem_name} axioms={sres.axioms}"
             )
 
         if "lean" in targets:
