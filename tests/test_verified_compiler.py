@@ -196,6 +196,8 @@ def test_suite_1_lean_axiom_audit():
         "Bean.Verified.optCanonicalize_gt_sound",
         "Bean.Verified.exact_monoid_chunk_refinement",
         "Bean.Verified.unpack_pack_jumpPC",
+        "Bean.Verified.tcMmaGrid_bijective_coverage",
+        "Bean.Verified.xor_swizzle_chunk_involution",
     ]
     script = "import Bean.Verified\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
     proc = subprocess.run(
@@ -1267,6 +1269,368 @@ def test_suite_8_v03_abi_precision_reduction_and_sched_compat():
     print("  [8D PASS] v0.2 schedule-vector backward compatibility verified for rmsnorm_bwd & 2D elementwise")
 
 
+# ---------------------------------------------------------------------------
+# Suite 9: v0.3 Exact Float Serialisation, Full TC MMA PTX/Fallback, & Boundary Audit (M32-M34)
+# ---------------------------------------------------------------------------
+
+def test_suite_9_v03_exact_floats_tc_mma_and_boundary_audit():
+    print("[Suite 9] v0.3 Exact Float Serialisation, Full TC MMA PTX/Fallback & Boundary Audit (M32-M34)...")
+    import ctypes as ct
+    import re
+    from bean_ast import parse_bean_source
+    from bean_gbean import GBeanFile, format_gbean_file, parse_gbean_source
+
+    # M32: Exact lossless float serialisation (Cases #1-#6 + native execution + extreme 1e-30 + NaN fail-closed)
+    p_pr = parse_bean_source(
+        "bean probe(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := X[i] * 0.00000001 } }"
+    )
+    tp_pr = typecheck_program(p_pr)
+    sc_pr = derive_schedule_schema(tp_pr, target="cpu")
+    q_pr = sc_pr.default_vector()
+    km_pr = lower_typed_program(tp_pr, "cpu", sc_pr.unpack(q_pr), q_pr)
+    cpp_pr = emit_cpu(km_pr, "probe")
+    assert "1e-08f" in cpp_pr
+
+    # Confirm actual native CPU outputs for X=1e8 are 1.0, 2.0, 0.0
+    def _exec_probe(code_s: str) -> float:
+        with tempfile.TemporaryDirectory(prefix="bean_probe_") as td:
+            so_p = Path(td) / "probe.so"
+            subprocess.run(
+                ["g++", "-std=c++17", "-O2", "-march=native", "-fopenmp", "-fPIC", "-shared",
+                 "-x", "c++", "-", "-o", str(so_p)],
+                input=code_s, text=True, check=True,
+            )
+            fn = getattr(ct.CDLL(str(so_p)), "probe")
+            fp = ct.POINTER(ct.c_float)
+            fn.argtypes = [fp, fp, ct.c_int]
+            fn.restype = None
+            x = (ct.c_float * 1)(1e8)
+            y = (ct.c_float * 1)(-99.0)
+            fn(x, y, 1)
+            return float(y[0])
+
+    cpp_2e8 = cpp_pr.replace("1e-08f", "2e-08f", 1)
+    cpp_0 = cpp_pr.replace("1e-08f", "0.0f", 1)
+    assert abs(_exec_probe(cpp_pr) - 1.0) < 1e-5
+    assert abs(_exec_probe(cpp_2e8) - 2.0) < 1e-5
+    assert _exec_probe(cpp_0) == 0.0
+
+    # Positive baselines
+    for fn_v in (verify_ml_strict, verify_ml_direct_exec_strict):
+        r_ok = fn_v(p_pr, km_pr, cpp_pr, kernel_name="probe")
+        assert r_ok.ok, f"M32 baseline {fn_v.__name__} failed: {r_ok.error}"
+        assert set(r_ok.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+    gf_pr = parse_gbean_source(format_gbean_file(GBeanFile.from_program_v2(p_pr)))
+    r_v2_ok = verify_ml_strict(gf_pr.program, km_pr, cpp_pr, v2_genome=gf_pr, kernel_name="probe")
+    assert r_v2_ok.ok and r_v2_ok.genome_decode_verified, f"M32 v2 baseline failed: {r_v2_ok.error}"
+    assert set(r_v2_ok.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+    idx_1e8 = next(i for i, v in enumerate(gf_pr.const_pool) if v == 1e-8)
+
+    # Cases 1-4: Emitted CPU literal mutations (1e-08f -> 2e-08f / 0.0f) under both validators
+    for fn_v in (verify_ml_strict, verify_ml_direct_exec_strict):
+        assert not fn_v(p_pr, km_pr, cpp_2e8, kernel_name="probe").ok, f"M32 FAILED: {fn_v.__name__} accepted 2e-08f"
+        assert not fn_v(p_pr, km_pr, cpp_0, kernel_name="probe").ok, f"M32 FAILED: {fn_v.__name__} accepted 0.0f"
+    # Cases 5-6: Raw .gbean v2 const_pool mutations (1e-8 -> 2e-8 / 0.0 / NaN)
+    for bad_val in (2e-8, 0.0, float("nan")):
+        gf_bad = copy.deepcopy(gf_pr)
+        gf_bad.const_pool = [bad_val if i == idx_1e8 else v for i, v in enumerate(gf_pr.const_pool)]
+        assert not verify_ml_strict(gf_pr.program, km_pr, cpp_pr, v2_genome=gf_bad, kernel_name="probe").ok, (
+            f"M32 FAILED: v2 accepted const_pool={bad_val}"
+        )
+    # Extreme tiny float literal (1e-30 vs 2e-30 vs 0.0)
+    p_tiny = parse_bean_source("bean tiny(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := X[i] * 1e-30 } }")
+    tp_tiny = typecheck_program(p_tiny)
+    sc_tiny = derive_schedule_schema(tp_tiny, target="cpu")
+    q_tiny = sc_tiny.default_vector()
+    km_tiny = lower_typed_program(tp_tiny, "cpu", sc_tiny.unpack(q_tiny), q_tiny)
+    cpp_tiny = emit_cpu(km_tiny, "tiny")
+    assert verify_ml_strict(p_tiny, km_tiny, cpp_tiny, kernel_name="tiny").ok
+    assert not verify_ml_strict(p_tiny, km_tiny, cpp_tiny.replace("1e-30f", "2e-30f", 1), kernel_name="tiny").ok
+    assert not verify_ml_strict(p_tiny, km_tiny, cpp_tiny.replace("1e-30f", "0.0f", 1), kernel_name="tiny").ok
+    print("  [M32 PASS] Exact lossless float serialisation rejected all 6 1e-8/2e-8/0.0 cases + 1e-30 + NaN")
+
+    # M33: Complete KTcMmaTile PTX & fallback semantics (Cases #7-#10 + extras, CUDA & ROCm)
+    p_tc = parse_bean_file(EXAMPLES / "bf16_linear_gelu.bean")
+    tp_tc = typecheck_program(p_tc)
+    sc_tc = derive_schedule_schema(tp_tc, target="cuda")
+    q_tc = sc_tc.default_vector()
+    km_tc = lower_typed_program(tp_tc, "cuda", sc_tc.unpack(q_tc), q_tc)
+    cu_tc = emit_cuda(km_tc, "bf16_linear_gelu")
+    r_tc_ok = verify_ml_strict(p_tc, km_tc, cu_tc, kernel_name="bf16_linear_gelu")
+    assert r_tc_ok.ok, f"M33 CUDA baseline failed: {r_tc_ok.error}"
+    assert set(r_tc_ok.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+
+    tc_mutations = [
+        ("case7_pack_idx", "2 * mt + 1]);", "2 * mt + 0]);"),
+        ("case8_mma_in_swap", '"r"(__a0), "r"(__a1)', '"r"(__a1), "r"(__a0)'),
+        ("case9_fallback_stride", "__kk < 16; ++__kk", "__kk < 16; __kk += 2"),
+        ("case10_fallback_fma", "fmaf(__va0, __vb0, acc_c0_0)", "fmaf(__va0, __vb1, acc_c0_0)"),
+        ("mma_out_swap", '"+f"(acc_c0_0), "+f"(acc_c0_1)', '"+f"(acc_c0_1), "+f"(acc_c0_0)'),
+        ("ptx_template_swap", "{%4,%5,%6,%7}", "{%5,%4,%6,%7}"),
+        ("outer_ks_stride", "__ks += 16", "__ks += 32"),
+        ("mo_no_offset", "int __mo = (0), __no = (((wid) * (8)));", "int __mo = (0), __no = (0);"),
+    ]
+    for label, old, new in tc_mutations:
+        assert old in cu_tc, f"M33 missing {old!r} in CUDA tc_mma output"
+        bad_cu = cu_tc.replace(old, new, 1)
+        assert not verify_ml_strict(p_tc, km_tc, bad_cu, kernel_name="bf16_linear_gelu").ok, (
+            f"M33 FAILED: accepted CUDA tc_mma mutation {label}"
+        )
+    # ROCm portable FMA fallback positive + mutations
+    sc_rc = derive_schedule_schema(tp_tc, target="rocm")
+    q_rc = sc_rc.default_vector()
+    km_rc = lower_typed_program(tp_tc, "rocm", sc_rc.unpack(q_rc), q_rc)
+    hip_rc = emit_rocm(km_rc, "bf16_linear_gelu")
+    assert verify_ml_strict(p_tc, km_rc, hip_rc, kernel_name="bf16_linear_gelu").ok
+    assert not verify_ml_strict(
+        p_tc, km_rc, hip_rc.replace("__kk < 16; ++__kk", "__kk < 16; __kk += 2", 1), kernel_name="bf16_linear_gelu"
+    ).ok
+    assert not verify_ml_strict(
+        p_tc, km_rc, hip_rc.replace("fmaf(__va0, __vb0, acc_c0_0)", "fmaf(__va0, __vb1, acc_c0_0)", 1),
+        kernel_name="bf16_linear_gelu",
+    ).ok
+    print("  [M33 PASS] Full TC MMA PTX & fallback semantics rejected cases #7-#10 + out-swap/PTX-template/ks-stride/mo-no/ROCm")
+
+    # M34: Analogous Python-to-Lean boundary information-loss regressions
+    # (a) Dynamic SMEM offset aliasing (`__bean_dyn_smem + <off>;` -> `__bean_dyn_smem + 0;`)
+    p_fl, _, km_fl_cu, cu_fl = _compile_ml("flce_fwd", "cuda")
+    assert verify_ml_strict(p_fl, km_fl_cu, cu_fl, kernel_name="flce_fwd").ok
+    m_dyn = re.search(r"__bean_dyn_smem \+ ([1-9]\d*);", cu_fl)
+    assert m_dyn, "Expected non-zero dynamic SMEM offset in flce_fwd CUDA"
+    assert not verify_ml_strict(
+        p_fl, km_fl_cu, cu_fl.replace(m_dyn.group(0), "__bean_dyn_smem + 0;", 1), kernel_name="flce_fwd"
+    ).ok
+    # (b) Narrow integer cast separation (`(int)(` -> `(short)(` / `(char)(`)
+    p_ic = parse_bean_source("bean icast(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := f32(i32(X[i])) } }")
+    tp_ic = typecheck_program(p_ic)
+    sc_ic = derive_schedule_schema(tp_ic, target="cpu")
+    q_ic = sc_ic.default_vector()
+    km_ic = lower_typed_program(tp_ic, "cpu", sc_ic.unpack(q_ic), q_ic)
+    cpp_ic = emit_cpu(km_ic, "icast")
+    pre_ic, mk_ic, fn_ic = cpp_ic.rpartition('extern "C" void icast(')
+    assert mk_ic and "(int)(" in fn_ic
+    assert verify_ml_strict(p_ic, km_ic, cpp_ic, kernel_name="icast").ok
+    assert not verify_ml_strict(
+        p_ic, km_ic, pre_ic + mk_ic + fn_ic.replace("(int)(", "(short)(", 1), kernel_name="icast"
+    ).ok
+    assert not verify_ml_strict(
+        p_ic, km_ic, pre_ic + mk_ic + fn_ic.replace("(int)(", "(char)(", 1), kernel_name="icast"
+    ).ok
+    # (c) CPU `bean_dot_simd` 4th arg (`simd_width`) mutation
+    p_fl_cpu, _, km_fl_cpu, cpp_fl_cpu = _compile_ml("flce_fwd", "cpu")
+    pre_f, mk_f, fn_f = cpp_fl_cpu.rpartition('extern "C" void flce_fwd(')
+    assert mk_f and ", 8);" in fn_f
+    assert verify_ml_strict(p_fl_cpu, km_fl_cpu, cpp_fl_cpu, kernel_name="flce_fwd").ok
+    assert not verify_ml_strict(
+        p_fl_cpu, km_fl_cpu, pre_f + mk_f + fn_f.replace(", 8);", ", 1);", 1), kernel_name="flce_fwd"
+    ).ok
+    print("  [M34 PASS] Boundary audit fixes (dynamic SMEM offset, (short)/(char) narrow casts, dot simd_width) ALL REJECTED")
+
+
+# ---------------------------------------------------------------------------
+# Suite 10: v0.3 Multi-Warp Tensor Core, Async Pipeline & Search Space (M35–M37)
+# ---------------------------------------------------------------------------
+
+def test_suite_10_v03_multiwarp_tc_async_and_search_space():
+    print("[Suite 10] v0.3 Multi-Warp TC, Async Pipeline, Adversarial & Search Space (M35–M37)...")
+    from bean_evo_api import (
+        HardwareLimits, ScheduleDedupCache, audit_schedule_diversity,
+        check_schedule_validity, mutate_schedule_local,
+    )
+    from bean_hw import gpu_info_for_arch
+
+    def _walk(stmts):
+        for s in stmts:
+            yield s
+            for fld in ("body", "then_body", "else_body"):
+                yield from _walk(getattr(s, fld, ()))
+
+    def _compile_opts(prog, target, opts):
+        tp = typecheck_program(prog)
+        sc = derive_schedule_schema(tp, target=target)
+        cfg = sc.unpack(sc.default_vector())
+        for k in opts:
+            assert k in cfg, f"Unknown schedule knob {k!r}"
+        cfg.update(opts)
+        q = sc.pack(cfg)
+        km = lower_typed_program(tp, target, sc.unpack(q), q)
+        code = emit_cuda(km, prog.name) if target == "cuda" else emit_rocm(km, prog.name)
+        return km, code
+
+    gelu = parse_bean_file(EXAMPLES / "bf16_linear_gelu.bean")
+
+    # M35: Positive strict_v1 proofs for multi-warp KTcMmaGrid + cp.async + ldmatrix + XOR swizzle
+    # across CUDA (64x64 s3 swz4, 128x128 s3 swz4, 128x128 s4 cuda_ampere, 64x64 m16n8k8 nm,
+    # 64x64 persistent) and ROCm (64x64 s2 portable FMA fallback).
+    m35_cases = [
+        ("64x64_s3_swz4", "cuda", "cuda", {
+            "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+            "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native",
+            "c0.pipe_stages": 3, "p0.cta_order": "swizzle4",
+        }),
+        ("128x128_s3_swz4", "cuda", "cuda", {
+            "p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32,
+            "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native",
+            "c0.pipe_stages": 3, "p0.cta_order": "swizzle4",
+        }),
+        ("128x128_s4_ampere", "cuda", "cuda_ampere", {
+            "p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32,
+            "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native",
+            "c0.pipe_stages": 4, "p0.cta_order": "swizzle4",
+        }),
+        ("64x64_m16n8k8_nm", "cuda", "cuda", {
+            "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+            "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native",
+            "c0.pipe_stages": 2, "c0.mma_shape": "m16n8k8", "c0.frag_reuse": "nm",
+        }),
+        ("64x64_persistent", "cuda", "cuda", {
+            "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+            "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native",
+            "c0.pipe_stages": 2, "p0.cta_order": "persistent",
+        }),
+        ("rocm_64x64_s2", "rocm", "rocm", {
+            "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+            "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native",
+            "c0.pipe_stages": 2,
+        }),
+    ]
+    for label, target, hw_c, opts in m35_cases:
+        km, code = _compile_opts(gelu, target, opts)
+        assert any(isinstance(s, kir_mod.KTcMmaGrid) for s in _walk(km.body)), f"M35 {label}: no KTcMmaGrid"
+        res = verify_ml_strict(gelu, km, code, kernel_name=gelu.name, hw_contract=hw_c)
+        assert res.ok, f"M35 {label} failed strict_v1: {res.error}"
+        assert set(res.axioms).issubset(ALLOWED_LEAN_AXIOMS)
+    print("  [M35 PASS] 6 multi-warp KTcMmaGrid + async + XOR-swizzle configs (CUDA & ROCm) strict_v1 verified")
+
+    # M36: Adversarial rejections on multi-warp TC + async pipeline (12 mutations)
+    km_base, code_base = _compile_opts(gelu, "cuda", {
+        "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+        "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native",
+        "c0.pipe_stages": 3, "p0.cta_order": "swizzle4",
+    })
+    pre_b, mk_b, kbody_b = code_base.rpartition('extern "C" __global__')
+    assert mk_b
+
+    code_muts = [
+        ("wait_depth", "bean_cp_async_wait<2>();", "bean_cp_async_wait<3>();"),
+        ("ldm_swz", "(__k8A ^ (__rA & 3))", "(__k8A ^ (__rA & 1))"),
+        ("mma_reg_swap", '"r"(__fA[__tm][0]), "r"(__fA[__tm][1])', '"r"(__fA[__tm][1]), "r"(__fA[__tm][0])'),
+        ("fallback_fma_swap", "fmaf(__va0[__tm], __vb0[__tn], acc_c0[__tm][__tn][0])", "fmaf(__va0[__tm], __vb1[__tn], acc_c0[__tm][__tn][0])"),
+        ("dyn_smem_alias", "(__bean_dyn_smem_raw + 12288)", "(__bean_dyn_smem_raw + 0)"),
+        ("ks_stride", "for (int __ks = 0; __ks < 32; __ks += 16)", "for (int __ks = 0; __ks < 32; __ks += 32)"),
+        ("cp_async_swz", "((k8_i) ^ ((r_i) & 3))", "((k8_i) ^ ((r_i) & 1))"),
+        ("mma_accum_swap", '"+f"(acc_c0[__tm][__tn][0]), "+f"(acc_c0[__tm][__tn][1])', '"+f"(acc_c0[__tm][__tn][1]), "+f"(acc_c0[__tm][__tn][0])'),
+        ("ldm_buf_swap", "bean_ldmatrix_x4(__fA[__tm], &sA_c0[", "bean_ldmatrix_x4(__fA[__tm], &sB_c0["),
+    ]
+    for label, old, new in code_muts:
+        assert old in kbody_b, f"M36 missing {old!r}"
+        bad_code = pre_b + mk_b + kbody_b.replace(old, new, 1)
+        assert not verify_ml_strict(gelu, km_base, bad_code, kernel_name=gelu.name, hw_contract="cuda").ok, (
+            f"M36 FAILED: accepted adversarial mutation {label}"
+        )
+
+    # 64KB dynamic SMEM on 48KB cudaDefault contract must be rejected
+    km_s4, code_s4 = _compile_opts(gelu, "cuda", {
+        "p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32,
+        "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native",
+        "c0.pipe_stages": 4, "p0.cta_order": "swizzle4",
+    })
+    assert not verify_ml_strict(gelu, km_s4, code_s4, kernel_name=gelu.name, hw_contract="cuda").ok, (
+        "M36 FAILED: accepted 64KB SMEM kernel under 48KB cudaDefault contract"
+    )
+
+    # KIR async RAW race (drop post-wait barrier) & WAR race (drop post-MMA barrier)
+    km_raw = copy.deepcopy(km_base)
+    for st in _walk(km_raw.body):
+        if hasattr(st, "body") and any(isinstance(c, kir_mod.KAsyncWait) for c in st.body):
+            nb, dropped = [], False
+            for idx, c in enumerate(st.body):
+                if not dropped and idx > 0 and isinstance(st.body[idx - 1], kir_mod.KAsyncWait) and isinstance(c, kir_mod.KCtaBarrier):
+                    dropped = True
+                    continue
+                nb.append(c)
+            if dropped:
+                st.body = nb
+                break
+    assert not verify_ml_strict(gelu, km_raw, emit_cuda(km_raw, gelu.name), kernel_name=gelu.name).ok, (
+        "M36 FAILED: accepted KIR async RAW race"
+    )
+
+    km_war = copy.deepcopy(km_base)
+    for st in _walk(km_war.body):
+        if hasattr(st, "body") and any(isinstance(c, kir_mod.KAsyncWait) for c in st.body):
+            nb = list(st.body)
+            if nb and isinstance(nb[-1], kir_mod.KCtaBarrier):
+                nb.pop()
+                st.body = nb
+                break
+    assert not verify_ml_strict(gelu, km_war, emit_cuda(km_war, gelu.name), kernel_name=gelu.name).ok, (
+        "M36 FAILED: accepted KIR async WAR race"
+    )
+
+    # Unsupported high-level patterns must fail closed cleanly (never false-positive!)
+    km_epi, code_epi = _compile_opts(gelu, "cuda", {
+        "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+        "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native",
+        "c0.pipe_stages": 2, "p1.epilogue_mode": "smem_vec",
+    })
+    assert not verify_ml_strict(gelu, km_epi, code_epi, kernel_name=gelu.name).ok, (
+        "M36 FAILED: smem_vec epilogue must fail closed until SMEM epilogue value tracking is proven"
+    )
+    print("  [M36 PASS] 12 multi-warp TC/async adversarial mutations + SMEM contract + fail-closed checks REJECTED")
+
+    # M37: Search-space hygiene (diversity audit, KIR dedup, v0.2 migration, HW resource gating)
+    tp_g = typecheck_program(gelu)
+    sc_g = derive_schedule_schema(tp_g, target="cuda")
+    # Historical v0.2 6-element vector migrates losslessly to v0.3 schema defaults
+    q_v02 = [1, 1, 1, 1, 4, 2]
+    q_mig = sc_g.migrate_vector(q_v02)
+    assert len(q_mig) == len(sc_g.knobs) and q_mig[:6] == q_v02
+    assert sc_g.unpack(q_mig)["p0.tile_m"] == 16 and sc_g.unpack(q_mig)["c0.pipe_stages"] == 1
+    # Resource gating rejects 128x128 s4 on sm_61 (48KB SMEM) but accepts on sm_86 (101KB opt-in)
+    cfg_s4 = sc_g.unpack(sc_g.default_vector())
+    cfg_s4.update({"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 4})
+    q_s4 = sc_g.pack(cfg_s4)
+    hw_pascal = gpu_info_for_arch("sm_61")
+    hw_ampere = gpu_info_for_arch("sm_86")
+    lim_p = HardwareLimits.for_target("cuda", hw_pascal)
+    lim_a = HardwareLimits.for_target("cuda", hw_ampere)
+    vr_p = check_schedule_validity(tp_g, sc_g, q_s4, limits=lim_p, hw=hw_pascal)
+    vr_a = check_schedule_validity(tp_g, sc_g, q_s4, limits=lim_a, hw=hw_ampere)
+    assert not vr_p.valid, "M37: 128x128 s4 should be pre-filtered on sm_61 (48KB SMEM)"
+    assert vr_a.valid, f"M37: 128x128 s4 should be valid on sm_86: {vr_a.reasons}"
+    # Diversity audit + KIR dedup cache
+    audit = audit_schedule_diversity(tp_g, sc_g, n_samples=40, seed=42, limits=lim_a, hw=hw_ampere)
+    assert audit["distinct_canonical_q"] >= 20, f"M37: low canonical diversity: {audit}"
+    assert audit["distinct_kir_fingerprints"] == audit["distinct_canonical_q"], (
+        f"M37: canonical schedules collapsed to duplicate KIR: {audit}"
+    )
+    assert audit["distinct_emitted_kernels"] == audit["distinct_kir_fingerprints"], (
+        f"M37: distinct KIR collapsed to identical emitted kernels: {audit}"
+    )
+    # Locality-preserving mutation produces valid neighbours
+    import random as _rnd
+    rng = _rnd.Random(7)
+    mut_ok = 0
+    for _ in range(10):
+        qm = mutate_schedule_local(q_s4, sc_g, rng, tp=tp_g, limits=lim_a)
+        if check_schedule_validity(tp_g, sc_g, qm, limits=lim_a, hw=hw_ampere).valid:
+            mut_ok += 1
+    assert mut_ok == 10, f"M37: mutate_schedule_local produced invalid schedules ({mut_ok}/10)"
+    cache = ScheduleDedupCache()
+    calls = {"n": 0}
+    def _eval(_km, _qc, _fp):
+        calls["n"] += 1
+        return calls["n"]
+    r1, h1 = cache.lookup_or_eval(tp_g, sc_g, q_mig, _eval)
+    r2, h2 = cache.lookup_or_eval(tp_g, sc_g, list(q_mig), _eval)
+    r3, h3 = cache.lookup_or_eval(tp_g, sc_g, q_s4, _eval)
+    assert r1 == r2 == 1 and not h1 and h2 and r3 == 2 and not h3 and calls["n"] == 2, (
+        f"M37: dedup cache failed ({r1},{h1},{r2},{h2},{r3},{h3},{calls})"
+    )
+    print(f"  [M37 PASS] Search-space hygiene verified (v0.2 migration, sm_61 vs sm_86 gating, {audit['distinct_emitted_kernels']}/{audit['valid_samples']} 1:1 distinct kernels)")
+
+
 def main() -> int:
     test_suite_1_lean_axiom_audit()
     test_suite_2_positive_flagship_ml()
@@ -1276,7 +1640,9 @@ def main() -> int:
     test_suite_6_v03_loop_stride_and_control_flow_mutations()
     test_suite_7_v03_gbean_v2_letexpr_alg_opt_and_exec_sim()
     test_suite_8_v03_abi_precision_reduction_and_sched_compat()
-    print("\nALL 8 FORMAL VERIFICATION & ADVERSARIAL MUTATION SUITES PASSED (0 sorry, standard axioms only)!")
+    test_suite_9_v03_exact_floats_tc_mma_and_boundary_audit()
+    test_suite_10_v03_multiwarp_tc_async_and_search_space()
+    print("\nALL 10 FORMAL VERIFICATION & ADVERSARIAL MUTATION SUITES PASSED (0 sorry, standard axioms only)!")
     return 0
 
 

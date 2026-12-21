@@ -102,15 +102,18 @@ def _lean_opt(val: Optional[str]) -> str:
 
 
 def _float_to_ratlit(v: float, prefer_512: bool = False) -> str:
-    """Deterministic float -> Lean `RatLit` (`⟨num, den⟩`)."""
+    """Exact, lossless float -> Lean `RatLit` (`⟨num, den⟩`) with ZERO denominator truncation."""
+    fv = float(v)
+    if not math.isfinite(fv):
+        raise ValueError(f"Non-finite float literal cannot be certified as RatLit: {v!r}")
     if prefer_512:
-        n512 = round(v * 512.0)
-        if abs(v - (n512 / 512.0)) < 1e-12:
+        n512 = round(fv * 512.0)
+        # Exact IEEE-754 equality only (512 = 2^9 is exact; ZERO epsilon tolerance!).
+        if fv == (n512 / 512.0):
             return f"⟨{_lean_int(n512)}, 512⟩"
-    # Canonical decimal rational (limit denominator so Lean `decide` stays instant)
-    if v == int(v) and abs(v) < 10**9:
-        return f"⟨{_lean_int(int(v))}, 1⟩"
-    fr = Fraction(str(float(v))).limit_denominator(10**7)
+    # Python's shortest-round-trip `repr(fv)` is an exact 1-to-1 bijection over all
+    # finite IEEE-754 FP64 values (preserving 1e-8, 2e-8, 1e-30, subnormals, etc. losslessly).
+    fr = Fraction(repr(fv))
     return f"⟨{_lean_int(fr.numerator)}, {fr.denominator}⟩"
 
 
@@ -185,6 +188,8 @@ def _hw_contract_to_lean(hw_contract: str, target: str, warp_size: int = 32) -> 
     m = {
         "cpu": "HWContract.cpuDefault",
         "cuda": "HWContract.cudaDefault",
+        "cuda_ampere": "HWContract.cudaAmpere",
+        "cuda_a100": "HWContract.cudaA100",
         "rocm_cdna": "HWContract.rocmCDNA",
         "rocm": "HWContract.rocmCDNA",
         "rocm_rdna": "HWContract.rocmRDNA",
@@ -901,7 +906,8 @@ def _kexpr_to_lean(e: kir_mod.KExpr, prefer_512: bool = False) -> str:
         slot = _lean_opt(None if e.slot_expr is None else _kexpr_to_lean(e.slot_expr, prefer_512))
         return (
             f"(KExpr.loadSmem {_lean_str(e.buf_name)} {slot} "
-            f"{_kexpr_to_lean(e.idx_expr, prefer_512)} {_kswizzle_to_lean(e.swizzle)} {e.width_bytes})"
+            f"{_kexpr_to_lean(e.idx_expr, prefer_512)} {_kswizzle_to_lean(e.swizzle)} {e.width_bytes} "
+            f"{_dtype_to_lean(e.dtype)})"
         )
     if isinstance(e, kir_mod.KSafeIdx):
         sm = "SafeIdxOp.clampIdx" if e.op == "clamp_idx" else "SafeIdxOp.wrapIdx"
@@ -982,8 +988,23 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False) -> str:
         return (
             f"(KStmt.storeSmem {_lean_str(st.buf_name)} {slot} "
             f"{_kexpr_to_lean(st.idx_expr, prefer_512)} {_kexpr_to_lean(st.val, prefer_512)} "
-            f"{_kswizzle_to_lean(st.swizzle)} {st.coop_threads} {st.coop_elems})"
+            f"{_kswizzle_to_lean(st.swizzle)} {st.coop_threads} {st.coop_elems} {_dtype_to_lean(st.dtype)})"
         )
+    if isinstance(st, kir_mod.KAsyncCopyG2S):
+        slot = _lean_opt(None if st.slot_expr is None else _kexpr_to_lean(st.slot_expr, prefer_512))
+        ag = _lean_opt(_lean_str(st.aligned_guard) if st.aligned_guard else None)
+        return (
+            f"(KStmt.asyncCopyG2S {_lean_str(st.buf_name)} {slot} "
+            f"{_kexpr_to_lean(st.row_expr, prefer_512)} {_kexpr_to_lean(st.vec_col_expr, prefer_512)} "
+            f"{_lean_str(st.gmem_tensor)} {_kexpr_to_lean(st.gmem_offset_u64, False)} "
+            f"{_kexpr_to_lean(st.row_valid, False)} {_kexpr_to_lean(st.col_base_expr, prefer_512)} "
+            f"{_kexpr_to_lean(st.col_bound_expr, prefer_512)} {_dtype_to_lean(st.dtype)} "
+            f"{st.row_stride_elems} {st.swz_mask} {ag} {st.coop_threads} {st.coop_elems})"
+        )
+    if isinstance(st, kir_mod.KAsyncCommit):
+        return "KStmt.asyncCommit"
+    if isinstance(st, kir_mod.KAsyncWait):
+        return f"(KStmt.asyncWait {int(st.wait_groups)})"
     if isinstance(st, kir_mod.KLoop):
         body = _lean_list([_kstmt_to_lean(s, prefer_512) for s in st.body])
         fm = _lean_opt(None if st.fold_monoid is None else _monoid_str_to_lean(st.fold_monoid))
@@ -1044,6 +1065,18 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False) -> str:
             f"(KStmt.tcMmaTile {accs} {_lean_str(st.smem_a)} {_lean_str(st.smem_b)} "
             f"{_dtype_to_lean(st.dtype)} {st.bk} {_kexpr_to_lean(st.warp_m_off, prefer_512)} "
             f"{_kexpr_to_lean(st.warp_n_off, prefer_512)} {st.warp_size})"
+        )
+    if isinstance(st, kir_mod.KTcMmaGrid):
+        sl_a = _lean_opt(None if st.slot_a is None else _kexpr_to_lean(st.slot_a, prefer_512))
+        sl_b = _lean_opt(None if st.slot_b is None else _kexpr_to_lean(st.slot_b, prefer_512))
+        return (
+            f"(KStmt.tcMmaGrid {_lean_str(st.acc_array)} {_lean_str(st.smem_a)} {_lean_str(st.smem_b)} "
+            f"{_dtype_to_lean(st.dtype)} {_dtype_to_lean(st.smem_dtype)} "
+            f"{st.bm} {st.bn} {st.bk} {st.wm_tiles} {st.wn_tiles} "
+            f"{_kexpr_to_lean(st.warp_m_off, prefer_512)} {_kexpr_to_lean(st.warp_n_off, prefer_512)} "
+            f"{sl_a} {sl_b} {st.mma_m} {st.mma_n} {st.mma_k} {st.swz_mask_a} {st.swz_mask_b} "
+            f"{'true' if st.use_ldmatrix else 'false'} {_lean_str(st.frag_reuse)} "
+            f"{st.unroll_k} {st.warp_size} {st.warps_m} {st.warps_n})"
         )
     raise ValueError(f"Unsupported KStmt in strict_v1: {type(st).__name__}")
 
@@ -1120,8 +1153,10 @@ def serialize_v2_genome(gf: Any) -> str:
 _C_OFFSET_CAST_TYPES = {"u64", "uint64_t", "size_t"}
 
 _C_SEMANTIC_CAST_MAP = {
-    "int": "i32", "int32_t": "i32", "short": "i32", "char": "i32",
-    "uint32_t": "u32",
+    "int": "i32", "int32_t": "i32",
+    "short": "i16", "int16_t": "i16",
+    "char": "i8", "int8_t": "i8",
+    "uint32_t": "u32", "uint16_t": "u16", "uint8_t": "u8",
     "float": "f32", "double": "f64",
     "u64": "u64", "uint64_t": "u64", "size_t": "u64",
 }
@@ -1334,19 +1369,22 @@ class _TargetExprParser:
         t = self.peek()
         if t is None:
             raise ValueError("Unexpected EOF in unary")
-        # Two-word C-style cast `(unsigned int)x` (used in `_emit_kexpr` `shl`)
+        # Two-word C-style casts: `(unsigned int)x`, `(unsigned short)x`, `(unsigned char)x`
         if (
             t == ("OP", "(")
             and self.peek(1) == ("ID", "unsigned")
-            and self.peek(2) == ("ID", "int")
+            and self.peek(2) is not None
+            and self.peek(2)[0] == "ID"
+            and self.peek(2)[1] in ("int", "short", "char")
             and self.peek(3) == ("OP", ")")
         ):
             self.eat("OP", "(")
             self.eat("ID", "unsigned")
-            self.eat("ID", "int")
+            sub_ty = self.eat("ID")[1]
             self.eat("OP", ")")
             arg = self._parse_unary()
-            return f'(TargetExpr.cast "u32" {arg})'
+            u_map = {"int": "u32", "short": "u16", "char": "u8"}
+            return f'(TargetExpr.cast "{u_map[sub_ty]}" {arg})'
         # C-style type cast `(T)x`: ONLY strip `(u64)`/`(size_t)`/`(uint64_t)` inside offset contexts;
         # ALWAYS preserve `(int)`, `(float)`, `(double)`, and any value-context cast as `TargetExpr.cast`!
         if (
@@ -1391,7 +1429,15 @@ class _TargetExprParser:
         s = raw.rstrip("fFuUlL")
         is_float = ("." in raw) or ("e" in s) or ("E" in s) or raw.endswith(("f", "F"))
         if is_float:
-            return f"(TargetExpr.litF {_float_to_ratlit(float(s), prefer_512=self.prefer_512)})"
+            fv = float(s)
+            if not math.isfinite(fv):
+                raise ValueError(f"Non-finite float literal in target C++: {raw!r}")
+            fr = Fraction(s)
+            if self.prefer_512:
+                n512 = round(fv * 512.0)
+                if fv == (n512 / 512.0) and fr == Fraction(n512, 512):
+                    return f"(TargetExpr.litF ⟨{_lean_int(n512)}, 512⟩)"
+            return f"(TargetExpr.litF ⟨{_lean_int(fr.numerator)}, {fr.denominator}⟩)"
         return f"(TargetExpr.litI {_lean_int(int(s))})"
 
     def _parse_c_lambda_type(self) -> str:
@@ -1515,6 +1561,11 @@ class _TargetExprParser:
                         self.eat("OP", "[")
                         idx1 = self._parse_ternary()
                         self.eat("OP", "]")
+                        if self.peek() == ("OP", "["):
+                            self.eat("OP", "[")
+                            idx2 = self._parse_ternary()
+                            self.eat("OP", "]")
+                            return f"(TargetExpr.index {_lean_str(ident)} (TargetExpr.binop \",\" {idx0} (TargetExpr.binop \",\" {idx1} {idx2})))"
                         return f"(TargetExpr.index2 {_lean_str(ident)} {idx0} {idx1})"
                     return f"(TargetExpr.index {_lean_str(ident)} {idx0})"
                 finally:
@@ -2004,40 +2055,490 @@ def _parse_broadcast_lines(lines: List[str], start_idx: int, count: int) -> Opti
     return bcasts, k
 
 
-def _extract_tc_mma_info(inner_lines: List[str]) -> Optional[Tuple[str, str, List[str], Optional[str]]]:
-    """Extract `(smemA, smemB, [d0, d1, d2, d3], dtypeOpt)` from a `KTcMmaTile` loop body.
-    When CUDA PTX `mma.sync` / `bean_pack_{bf16,f16}x2` lines are present, enforces that EVERY
-    pack call and the `mma.sync` instruction agree on the exact same dtype (`bf16` or `f16`)!"""
-    sa = sb = ""
-    accs: List[str] = []
-    pack_dts: Set[str] = set()
-    mma_dts: Set[str] = set()
-    for raw in inner_lines:
-        ln = raw.strip()
-        m_va0 = re.search(r"float\s+__va0\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", ln)
-        if m_va0 and not sa:
-            sa = m_va0.group(1)
-        m_vb0 = re.search(r"float\s+__vb0\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", ln)
-        if m_vb0 and not sb:
-            sb = m_vb0.group(1)
-        for m_f in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*fmaf\s*\(\s*__va[01]\s*,\s*__vb[01]\s*,", ln):
-            if m_f.group(1) not in accs:
-                accs.append(m_f.group(1))
-        for m_pk in re.finditer(r"\bbean_pack_(bf16|f16)x2\s*\(", ln):
-            pack_dts.add(m_pk.group(1))
-        for m_mm in re.finditer(r"mma\.sync\.aligned\.m16n8k16\.row\.col\.f32\.(bf16|f16)\.(bf16|f16)\.f32", ln):
-            if m_mm.group(1) != m_mm.group(2):
-                return None
-            mma_dts.add(m_mm.group(1))
-    dt_opt: Optional[str] = None
-    if pack_dts or mma_dts:
-        all_dts = pack_dts | mma_dts
-        if len(all_dts) != 1 or not pack_dts or not mma_dts:
+def _parse_mo_no_decl(line: str) -> Optional[Tuple[str, str]]:
+    """Parse `int __mo = (<mo>), __no = (<no>);` -> `(moLean, noLean)`."""
+    s = line.strip()
+    if not s.startswith("int ") or not s.endswith(";"):
+        return None
+    parts = _split_top_level_args(s[4:-1].strip())
+    if len(parts) != 2:
+        return None
+    m0 = re.match(r"^__mo\s*=\s*(.+)$", parts[0].strip())
+    m1 = re.match(r"^__no\s*=\s*(.+)$", parts[1].strip())
+    if not m0 or not m1:
+        return None
+    mo_l = parse_target_expr_to_lean(m0.group(1).strip())
+    no_l = parse_target_expr_to_lean(m1.group(1).strip())
+    if mo_l == "TargetExpr.unknown" or no_l == "TargetExpr.unknown":
+        return None
+    return mo_l, no_l
+
+
+def _parse_tc_ptx_branch(arch_guard: str, branch_lines: List[str]) -> Optional[str]:
+    """Strictly parse the CUDA `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)` PTX MMA
+    branch into Lean `TargetTcPtxBranch` (verifying `__mo`/`__no`, ALL 6 pack calls and 12 SMEM
+    index expressions, exact PTX template string, output constraints/vars, and input constraints/vars!)."""
+    clean = [ln.strip() for ln in branch_lines if ln.strip() and not _is_canonical_boilerplate_line(ln.strip())]
+    if len(clean) < 2:
+        return None
+    mn = _parse_mo_no_decl(clean[0])
+    if mn is None:
+        return None
+    mo_l, no_l = mn
+    packs: List[str] = []
+    idx = 1
+    while idx < len(clean) and clean[idx].startswith("unsigned int "):
+        m_pk = re.match(
+            r"^unsigned\s+int\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*bean_pack_(bf16|f16)x2\s*\((.*)\)\s*;$",
+            clean[idx],
+        )
+        if not m_pk:
             return None
-        dt_opt = next(iter(all_dts))
-    if sa and sb and len(accs) == 4:
-        return sa, sb, accs, dt_opt
-    return None
+        dst_var, dt_s, args_s = m_pk.group(1), m_pk.group(2), m_pk.group(3)
+        pargs = _split_top_level_args(args_s)
+        if len(pargs) != 2:
+            return None
+        s0 = _parse_smem_subscript(pargs[0])
+        s1 = _parse_smem_subscript(pargs[1])
+        if s0 is None or s1 is None:
+            return None
+        if s0[1] == "TargetExpr.unknown" or s1[1] == "TargetExpr.unknown":
+            return None
+        packs.append(
+            f"{{ dstVar := {_lean_str(dst_var)}, dtype := {_dtype_to_lean(dt_s)}, "
+            f"smem0 := {_lean_str(s0[0])}, idx0 := {s0[1]}, "
+            f"smem1 := {_lean_str(s1[0])}, idx1 := {s1[1]} }}"
+        )
+        idx += 1
+    if not packs or idx >= len(clean):
+        return None
+    # Remaining lines MUST form a single `asm volatile("..." : <outs> : <ins>);` statement!
+    asm_joined = " ".join(clean[idx:])
+    m_asm = re.match(r'^asm\s+volatile\s*\(\s*"([^"]+)"\s*:\s*(.+?)\s*:\s*(.+?)\s*\)\s*;$', asm_joined)
+    if not m_asm:
+        return None
+    ptx_str, outs_s, ins_s = m_asm.group(1), m_asm.group(2), m_asm.group(3)
+
+    def _parse_asm_ops(ops_str: str) -> Optional[List[str]]:
+        items = _split_top_level_args(ops_str)
+        res: List[str] = []
+        for it in items:
+            mo = re.match(r'^"([^"]+)"\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$', it.strip())
+            if not mo:
+                return None
+            res.append(f"({_lean_str(mo.group(1))}, {_lean_str(mo.group(2))})")
+        return res if res else None
+
+    out_ops = _parse_asm_ops(outs_s)
+    in_ops = _parse_asm_ops(ins_s)
+    if out_ops is None or in_ops is None:
+        return None
+    return (
+        f"{{ archGuard := {_lean_str(arch_guard)}, moExpr := {mo_l}, noExpr := {no_l}, "
+        f"packs := {_lean_list(packs)}, ptxAsm := {_lean_str(ptx_str)}, "
+        f"outOps := {_lean_list(out_ops)}, inOps := {_lean_list(in_ops)} }}"
+    )
+
+
+def _parse_tc_fma_branch(branch_lines: List[str]) -> Optional[str]:
+    """Strictly parse the `#else` / ROCm portable FMA contraction branch into Lean
+    `TargetTcFmaBranch` (verifying `__mo`/`__no`, `__kk` loop header & stride, ALL 4 SMEM
+    loads & index expressions, and ALL 4 `fmaf` statements & operand ordering!)."""
+    clean = [ln.strip() for ln in branch_lines if ln.strip() and not _is_canonical_boilerplate_line(ln.strip())]
+    if len(clean) < 3:
+        return None
+    mn = _parse_mo_no_decl(clean[0])
+    if mn is None:
+        return None
+    mo_l, no_l = mn
+    loop_ln = clean[1]
+    if not (loop_ln.startswith("for ") or loop_ln.startswith("for(")):
+        return None
+    try:
+        kk_hdr, cp = _extract_balanced_parens(loop_ln, loop_ln.find("("))
+    except ValueError:
+        return None
+    if loop_ln[cp + 1 :].strip() != "{":
+        return None
+    parsed_kk = _parse_for_header(kk_hdr)
+    if parsed_kk is None:
+        return None
+    kk_var, kk_start, kk_end, kk_step, kk_cmp = parsed_kk
+    try:
+        kk_inner, kk_close = _collect_braced_block(clean, 1)
+    except ValueError:
+        return None
+    # Reject ANY trailing statements after the inner `__kk` loop!
+    if any(ln.strip() for ln in clean[kk_close + 1 :]):
+        return None
+    inner_clean = [ln.strip() for ln in kk_inner if ln.strip() and not _is_canonical_boilerplate_line(ln.strip())]
+    loads: List[str] = []
+    fmas: List[str] = []
+    seen_fma = False
+    for raw_ln in inner_clean:
+        sub_stmts = _split_top_level_semicolons(raw_ln)
+        if not sub_stmts or not raw_ln.endswith(";"):
+            return None
+        for sub in sub_stmts:
+            m_ld = re.match(r"^float\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", sub)
+            if m_ld and not seen_fma:
+                sref = _parse_smem_subscript(m_ld.group(2))
+                if sref is None or sref[1] == "TargetExpr.unknown":
+                    return None
+                loads.append(f"({_lean_str(m_ld.group(1))}, {_lean_str(sref[0])}, {sref[1]})")
+                continue
+            m_fma = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*fmaf\s*\((.*)\)$", sub)
+            if m_fma:
+                seen_fma = True
+                fargs = _split_top_level_args(m_fma.group(2))
+                if len(fargs) != 3:
+                    return None
+                a_l = parse_target_expr_to_lean(fargs[0])
+                b_l = parse_target_expr_to_lean(fargs[1])
+                c_l = parse_target_expr_to_lean(fargs[2])
+                if "TargetExpr.unknown" in (a_l, b_l, c_l):
+                    return None
+                fmas.append(f"({_lean_str(m_fma.group(1))}, {a_l}, {b_l}, {c_l})")
+                continue
+            # Any unrecognised statement inside `__kk` loop fails closed!
+            return None
+    if not loads or not fmas:
+        return None
+    return (
+        f"{{ moExpr := {mo_l}, noExpr := {no_l}, "
+        f"kkVar := {_lean_str(kk_var)}, kkStart := {kk_start}, kkCmp := {_lean_str(kk_cmp)}, "
+        f"kkEnd := {kk_end}, kkStep := {kk_step}, "
+        f"loads := {_lean_list(loads)}, fmas := {_lean_list(fmas)} }}"
+    )
+
+
+def _parse_tc_mma_spec(hdr_str: str, inner_lines: List[str]) -> Optional[str]:
+    """Strictly parse a complete `KTcMmaTile` loop (`for (int __ks = ...)`), verifying BOTH
+    the `#if` CUDA PTX MMA branch (when present) AND the `#else` / ROCm portable FMA branch!"""
+    parsed_ks = _parse_for_header(hdr_str)
+    if parsed_ks is None:
+        return None
+    ks_var, ks_start, ks_end, ks_step, ks_cmp = parsed_ks
+    non_empty = [ln.strip() for ln in inner_lines if ln.strip() and not ln.strip().startswith("//")]
+    if not non_empty:
+        return None
+    if non_empty[0].startswith("#if "):
+        arch_guard = non_empty[0][4:].strip()
+        # Split strictly into `#if ... #else ... #endif` with zero stray lines outside!
+        else_idx = -1
+        endif_idx = -1
+        for k_i in range(1, len(non_empty)):
+            if non_empty[k_i] == "#else" and else_idx == -1:
+                else_idx = k_i
+            elif non_empty[k_i] == "#endif" and endif_idx == -1:
+                endif_idx = k_i
+        if else_idx == -1 or endif_idx == -1 or endif_idx != len(non_empty) - 1 or else_idx >= endif_idx:
+            return None
+        ptx_lines = non_empty[1:else_idx]
+        fma_lines = non_empty[else_idx + 1 : endif_idx]
+        ptx_s = _parse_tc_ptx_branch(arch_guard, ptx_lines)
+        fma_s = _parse_tc_fma_branch(fma_lines)
+        if ptx_s is None or fma_s is None:
+            return None
+        ptx_opt = f"(some {ptx_s})"
+    else:
+        # ROCm portable FMA branch (no `#if`/`#else`/`#endif`)
+        if any(ln.startswith(("#if", "#else", "#endif")) for ln in non_empty):
+            return None
+        fma_s = _parse_tc_fma_branch(non_empty)
+        if fma_s is None:
+            return None
+        ptx_opt = "none"
+    return (
+        f"{{ ksVar := {_lean_str(ks_var)}, ksStart := {ks_start}, ksCmp := {_lean_str(ks_cmp)}, "
+        f"ksEnd := {ks_end}, ksStep := {ks_step}, ptxBranch := {ptx_opt}, fmaBranch := {fma_s} }}"
+    )
+
+
+def _parse_async_fallback_block(lines: List[str]) -> Optional[Tuple[str, str, str, str, str, str, str, int]]:
+    """Parse `{ bool __rv = (<rv>); for (int __e = 0; __e < <E>; ++__e) { <buf>[<dst> + __e] = (__rv && ((<cb>) + __e < (<cbd>))) ? <gt>[<goff> + (u64)__e] : <zero>; } }`."""
+    clean = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#pragma")]
+    if len(clean) < 4:
+        return None
+    m_rv = re.match(r"^bool\s+__rv\s*=\s*\((.+)\)\s*;$", clean[0])
+    m_for = re.match(r"^for\s*\(\s*int\s+__e\s*=\s*0\s*;\s*__e\s*<\s*(\d+)\s*;\s*\+\+__e\s*\)\s*\{$", clean[1])
+    if not m_rv or not m_for or clean[-1] != "}":
+        return None
+    elems16 = int(m_for.group(1))
+    stmt = clean[2]
+    m_st = re.match(
+        r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\s*\+\s*__e\]\s*=\s*\(__rv\s*&&\s*\(\((.+)\)\s*\+\s*__e\s*<\s*\((.+)\)\)\)\s*\?\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\s*\+\s*\(u64\)__e\]\s*:\s*(0u|0\.0f)\s*;$",
+        stmt,
+    )
+    if not m_st:
+        return None
+    zero_ok = (m_st.group(7) == "0u" and elems16 == 8) or (m_st.group(7) == "0.0f" and elems16 == 4)
+    if not zero_ok:
+        return None
+    return (
+        m_st.group(1),             # buf
+        m_st.group(2).strip(),     # dst_base
+        m_st.group(5),             # gmem_tensor
+        m_st.group(6).strip(),     # gmem_off
+        m_rv.group(1).strip(),     # row_valid
+        m_st.group(3).strip(),     # col_base
+        m_st.group(4).strip(),     # col_bound
+        elems16,
+    )
+
+
+def _parse_async_copy_block(cuda_lines: Optional[List[str]], fb_lines: List[str]) -> Optional[str]:
+    """Parse `KAsyncCopyG2S` (both CUDA cp.async+fallback and ROCm fallback) -> Lean `TargetAsyncCopySpec`."""
+    fb = _parse_async_fallback_block(fb_lines)
+    if fb is None:
+        return None
+    buf, dst_s, gt, goff_s, rv_s, cb_s, cbd_s, elems16 = fb
+    al_guard: Optional[str] = None
+    has_cp_async = False
+    if cuda_lines is not None:
+        clean = [l.strip() for l in cuda_lines if l.strip() and not l.strip().startswith("#pragma")]
+        if len(clean) < 7:
+            return None
+        m_if = re.match(
+            r"^if\s*\(\s*(?:false|\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*&&\s*\(\((.+)\)\s*\+\s*(\d+)\s*<=\s*\((.+)\)\))\s*\)\s*\{$",
+            clean[0],
+        )
+        if not m_if:
+            return None
+        if m_if.group(1) is not None:
+            al_guard = m_if.group(1)
+            if int(m_if.group(3)) != elems16:
+                return None
+            if m_if.group(2).strip() != cb_s or m_if.group(4).strip() != cbd_s:
+                return None
+        m_cp = re.match(
+            r"^bean_cp_async_cg_16\(\s*&([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\]\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+)\s*,\s*\((.+)\)\s*\)\s*;$",
+            clean[1],
+        )
+        if not m_cp:
+            return None
+        if m_cp.group(1) != buf or m_cp.group(2).strip() != dst_s or m_cp.group(3) != gt:
+            return None
+        if m_cp.group(4).strip() != goff_s or m_cp.group(5).strip() != rv_s:
+            return None
+        if not re.match(r"^\}\s*else\s*\{$", clean[2]) or clean[-1] != "}":
+            return None
+        # Verify the inline else-tail matches the exact same fallback!
+        tail_fb = _parse_async_fallback_block(clean[3:-1])
+        if tail_fb != fb:
+            return None
+        has_cp_async = True
+    try:
+        dst_l = parse_target_expr_to_lean(dst_s, in_offset=False)
+        goff_l = parse_target_expr_to_lean(goff_s, in_offset=True)
+        rv_l = parse_target_expr_to_lean(rv_s, in_offset=False)
+        cb_l = parse_target_expr_to_lean(cb_s, in_offset=False)
+        cbd_l = parse_target_expr_to_lean(cbd_s, in_offset=False)
+    except ValueError:
+        return None
+    al_l = _lean_opt(None if al_guard is None else _lean_str(al_guard))
+    return (
+        f"{{ bufName := {_lean_str(buf)}, dstBaseExpr := {dst_l}, "
+        f"gmemTensor := {_lean_str(gt)}, gmemOffExpr := {goff_l}, "
+        f"rowValidExpr := {rv_l}, colBaseExpr := {cb_l}, colBoundExpr := {cbd_l}, "
+        f"elems16 := {elems16}, alignedGuard := {al_l}, "
+        f"hasCpAsync := {'true' if has_cp_async else 'false'}, fallbackOk := true }}"
+    )
+
+
+def _parse_tc_mma_grid_ptx(lines: List[str]) -> Optional[Tuple[int, int, str]]:
+    """Parse CUDA `sm_80+` PTX branch of `KTcMmaGrid` -> `(wm_tiles, wn_tiles, TargetTcMmaGridPtxSpec)`."""
+    clean = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#pragma")]
+    if len(clean) < 10:
+        return None
+    m_fa = re.match(r"^unsigned int\s+__fA\[(\d+)\]\[(\d+)\]\s*;$", clean[0])
+    m_fb = re.match(r"^unsigned int\s+__fB\[(\d+)\]\[(\d+)\]\s*;$", clean[1])
+    if not m_fa or not m_fb:
+        return None
+    wm_t, a_regs = int(m_fa.group(1)), int(m_fa.group(2))
+    wn_t, b_regs = int(m_fb.group(1)), int(m_fb.group(2))
+    joined = "\n".join(clean)
+
+    # Check ldmatrix vs pack path
+    m_la = re.search(r"bean_ldmatrix_x(?:4|2)\(__fA\[__tm\],\s*&([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]\);", joined)
+    m_lb = re.search(r"bean_ldmatrix_x(?:2|1)\(__fB\[__tn\](?:\[0\])?,\s*&([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]\);", joined)
+    if m_la and m_lb:
+        use_ldm = True
+        a_buf, a_idx_s = m_la.group(1), m_la.group(2).strip()
+        b_buf, b_idx_s = m_lb.group(1), m_lb.group(2).strip()
+        m_sa = re.search(r"__k8A\s*\^\s*\(__rA\s*&\s*(\d+)\)", a_idx_s)
+        m_sb = re.search(r"__k8B\s*\^\s*\(__rB\s*&\s*(\d+)\)", b_idx_s)
+        swz_a = int(m_sa.group(1)) if m_sa else 0
+        swz_b = int(m_sb.group(1)) if m_sb else 0
+        try:
+            a_idx_l = parse_target_expr_to_lean(a_idx_s, in_offset=False)
+            b_idx_l = parse_target_expr_to_lean(b_idx_s, in_offset=False)
+        except ValueError:
+            return None
+    else:
+        use_ldm = False
+        m_pa = re.search(r"__fA\[__tm\]\[0\]\s*=\s*bean_pack_(?:bf16|f16)x2\((?:bean_(?:bf16|f16)_to_f32\()?([A-Za-z_][A-Za-z0-9_]*)\[", joined)
+        m_pb = re.search(r"__fB\[__tn\]\[0\]\s*=\s*bean_pack_(?:bf16|f16)x2\((?:bean_(?:bf16|f16)_to_f32\()?([A-Za-z_][A-Za-z0-9_]*)\[", joined)
+        if not m_pa or not m_pb:
+            return None
+        a_buf, b_buf = m_pa.group(1), m_pb.group(1)
+        m_sa = re.search(r"\(__r0\)\s*&\s*(\d+)", joined)
+        m_sb = re.search(r"\(__rb\)\s*&\s*(\d+)", joined)
+        swz_a = int(m_sa.group(1)) if m_sa else 0
+        swz_b = int(m_sb.group(1)) if m_sb else 0
+        a_idx_l = "(TargetExpr.litI 0)"
+        b_idx_l = "(TargetExpr.litI 0)"
+
+    # Determine frag_reuse loop order right before `asm volatile`
+    asm_idx = next((idx for idx, l in enumerate(clean) if l.startswith('asm volatile("mma.sync.')), -1)
+    if asm_idx < 2 or asm_idx + 2 >= len(clean):
+        return None
+    outer_l, inner_l = clean[asm_idx - 2], clean[asm_idx - 1]
+    if re.match(r"^for\s*\(\s*int\s+__tm\s*=\s*0\s*;\s*__tm\s*<\s*" + str(wm_t) + r"\s*;\s*\+\+__tm\s*\)$", outer_l) and \
+       re.match(r"^for\s*\(\s*int\s+__tn\s*=\s*0\s*;\s*__tn\s*<\s*" + str(wn_t) + r"\s*;\s*\+\+__tn\s*\)$", inner_l):
+        frag_reuse = "mn"
+    elif re.match(r"^for\s*\(\s*int\s+__tn\s*=\s*0\s*;\s*__tn\s*<\s*" + str(wn_t) + r"\s*;\s*\+\+__tn\s*\)$", outer_l) and \
+         re.match(r"^for\s*\(\s*int\s+__tm\s*=\s*0\s*;\s*__tm\s*<\s*" + str(wm_t) + r"\s*;\s*\+\+__tm\s*\)$", inner_l):
+        frag_reuse = "nm"
+    else:
+        return None
+
+    m_asm = re.match(r'^asm volatile\("([^"]+)"$', clean[asm_idx])
+    if not m_asm:
+        return None
+    ptx_asm = m_asm.group(1)
+    m_outs = re.findall(r'"\+f"\(([^)]+)\)', clean[asm_idx + 1])
+    m_ins = re.findall(r'"r"\(([^)]+)\)', clean[asm_idx + 2])
+    if len(m_outs) != 4 or len(m_ins) not in (3, 6):
+        return None
+    m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[__tm\]\[__tn\]\[0\]$", m_outs[0])
+    if not m_acc:
+        return None
+    acc_arr = m_acc.group(1)
+    return wm_t, wn_t, (
+        f"{{ useLdmatrix := {'true' if use_ldm else 'false'}, aRegs := {a_regs}, bRegs := {b_regs}, "
+        f"aLoadBuf := {_lean_str(a_buf)}, bLoadBuf := {_lean_str(b_buf)}, "
+        f"aLoadIdx := {a_idx_l}, bLoadIdx := {b_idx_l}, "
+        f"swzMaskA := {swz_a}, swzMaskB := {swz_b}, fragReuse := {_lean_str(frag_reuse)}, "
+        f"ptxAsm := {_lean_str(ptx_asm)}, accArray := {_lean_str(acc_arr)}, "
+        f"mmaOuts := {_lean_list([_lean_str(o) for o in m_outs])}, "
+        f"mmaIns := {_lean_list([_lean_str(x) for x in m_ins])} }}"
+    )
+
+
+def _parse_tc_mma_grid_fma(lines: List[str]) -> Optional[Tuple[int, int, str]]:
+    """Parse portable `<sm_80` / ROCm FMA fallback branch of `KTcMmaGrid`."""
+    clean = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#pragma")]
+    if len(clean) < 12 or not clean[0].startswith("for "):
+        return None
+    open_p = clean[0].find("(")
+    try:
+        kk_hdr, close_p = _extract_balanced_parens(clean[0], open_p)
+    except ValueError:
+        return None
+    if clean[0][close_p + 1 :].strip() != "{" or clean[-1] != "}":
+        return None
+    p_kk = _parse_for_header(kk_hdr)
+    if p_kk is None:
+        return None
+    kk_var, kk_s, kk_e, kk_st, kk_cmp = p_kk
+    joined = "\n".join(clean[1:-1])
+    m_arrs = re.search(r"float\s+__va0\[(\d+)\],\s*__va1\[\1\],\s*__vb0\[(\d+)\],\s*__vb1\[\2\]\s*;", joined)
+    if not m_arrs:
+        return None
+    wm_t, wn_t = int(m_arrs.group(1)), int(m_arrs.group(2))
+    m_va0 = re.search(r"__va0\[__tm\]\s*=\s*(bean_(bf16|f16)_to_f32\()?([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]", joined)
+    m_vb0 = re.search(r"__vb0\[__tn\]\s*=\s*(bean_(bf16|f16)_to_f32\()?([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]", joined)
+    if not m_va0 or not m_vb0:
+        return None
+    dt_a = m_va0.group(2) or "f32"
+    dt_b = m_vb0.group(2) or "f32"
+    if dt_a != dt_b:
+        return None
+    sa, sb = m_va0.group(3), m_vb0.group(3)
+    m_sa = re.search(r"\(__r0\)\s*&\s*(\d+)", m_va0.group(4))
+    m_sb = re.search(r"\(__c0\)\s*&\s*(\d+)", m_vb0.group(4))
+    swz_a = int(m_sa.group(1)) if m_sa else 0
+    swz_b = int(m_sb.group(1)) if m_sb else 0
+
+    fma_lines = [l for l in clean if "= fmaf(" in l]
+    if len(fma_lines) != 4:
+        return None
+    fmas_l: List[str] = []
+    acc_arr = ""
+    for fl in fma_lines:
+        m_f = re.match(r"^([A-Za-z_][A-Za-z0-9_]*\[[^\]]+\]\[[^\]]+\]\[\d+\])\s*=\s*fmaf\((.+)\)\s*;$", fl)
+        if not m_f:
+            return None
+        dst_s = m_f.group(1)
+        m_an = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[", dst_s)
+        if not m_an:
+            return None
+        if not acc_arr:
+            acc_arr = m_an.group(1)
+        elif acc_arr != m_an.group(1):
+            return None
+        fargs = _split_top_level_args(m_f.group(2))
+        if len(fargs) != 3:
+            return None
+        try:
+            d_l = parse_target_expr_to_lean(dst_s)
+            a_l = parse_target_expr_to_lean(fargs[0])
+            b_l = parse_target_expr_to_lean(fargs[1])
+            c_l = parse_target_expr_to_lean(fargs[2])
+        except ValueError:
+            return None
+        fmas_l.append(f"({d_l}, {a_l}, {b_l}, {c_l})")
+    return wm_t, wn_t, (
+        f"{{ kkVar := {_lean_str(kk_var)}, kkStart := {kk_s}, kkCmp := {_lean_str(kk_cmp)}, "
+        f"kkEnd := {kk_e}, kkStep := {kk_st}, smemA := {_lean_str(sa)}, smemB := {_lean_str(sb)}, "
+        f"smemDtype := {_dtype_to_lean(dt_a)}, swzMaskA := {swz_a}, swzMaskB := {swz_b}, "
+        f"accArray := {_lean_str(acc_arr)}, fmas := {_lean_list(fmas_l)} }}"
+    )
+
+
+def _parse_tc_mma_grid_spec(hdr_str: str, inner_lines: List[str]) -> Optional[str]:
+    """Parse `KTcMmaGrid` loop (`for (int __ks = ...)` -> Lean `TargetTcMmaGridSpec`)."""
+    p_ks = _parse_for_header(hdr_str)
+    if p_ks is None:
+        return None
+    ks_var, ks_s, ks_e, ks_st, ks_cmp = p_ks
+    clean = [l.strip() for l in inner_lines if l.strip()]
+    if len(clean) < 5:
+        return None
+    mo_no = _parse_mo_no_decl(clean[0])
+    if mo_no is None:
+        return None
+    mo_l, no_l = mo_no
+    rest = clean[1:]
+    if rest and rest[0] == "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)":
+        try:
+            else_i = rest.index("#else")
+            endif_i = rest.index("#endif")
+        except ValueError:
+            return None
+        if not (0 < else_i < endif_i and endif_i == len(rest) - 1):
+            return None
+        p_ptx = _parse_tc_mma_grid_ptx(rest[1:else_i])
+        p_fma = _parse_tc_mma_grid_fma(rest[else_i + 1 : endif_i])
+        if p_ptx is None or p_fma is None:
+            return None
+        wm_t, wn_t, ptx_s = p_ptx
+        wm_f, wn_f, fma_s = p_fma
+        if wm_t != wm_f or wn_t != wn_f:
+            return None
+        ptx_opt = f"(some {ptx_s})"
+    else:
+        p_fma = _parse_tc_mma_grid_fma(rest)
+        if p_fma is None:
+            return None
+        wm_t, wn_t, fma_s = p_fma
+        ptx_opt = "none"
+    return (
+        f"{{ ksVar := {_lean_str(ks_var)}, ksStart := {ks_s}, ksCmp := {_lean_str(ks_cmp)}, "
+        f"ksEnd := {ks_e}, ksStep := {ks_st}, moExpr := {mo_l}, noExpr := {no_l}, "
+        f"wmTiles := {wm_t}, wnTiles := {wn_t}, ptxBranch := {ptx_opt}, fmaBranch := {fma_s} }}"
+    )
 
 
 def _is_canonical_boilerplate_line(ln: str) -> bool:
@@ -2046,6 +2547,7 @@ def _is_canonical_boilerplate_line(ln: str) -> bool:
     if ln in (
         "bool __bean_fault = false;",
         "extern __shared__ float __bean_dyn_smem[];",
+        "extern __shared__ __align__(16) unsigned char __bean_dyn_smem_raw[];",
         "if (__budget->start_ns == 0) __budget->start_ns = bean_now_ns();",
         "if (!bean_tick_step(__budget)) return;",
     ):
@@ -2083,12 +2585,60 @@ class _TargetStmtParser:
                 continue
 
             # 1. Dynamic SMEM declaration: `float* nm = __bean_dyn_smem + off;`
+            #    OR typed 16B-aligned: `<T>* nm = reinterpret_cast<T*>(__bean_dyn_smem_raw + off);`
             m_dsm = re.match(r"^float\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*__bean_dyn_smem\s*\+\s*(\d+)\s*;$", ln)
+            if not m_dsm:
+                m_dsm = re.match(
+                    r"^(?:unsigned\s+short|float)\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*reinterpret_cast<(?:unsigned\s+short|float)\*>\s*\(\s*__bean_dyn_smem_raw\s*\+\s*(\d+)\s*\)\s*;$",
+                    ln,
+                )
             if m_dsm:
-                nm = m_dsm.group(1)
+                nm, dyn_off = m_dsm.group(1), int(m_dsm.group(2))
                 self.smem_names.add(nm)
-                out.append(f"(TargetStmt.declSmem {_lean_str(nm)} true 0)")
+                out.append(f"(TargetStmt.declSmem {_lean_str(nm)} true {dyn_off})")
                 i += 1
+                continue
+
+            # 1b. CUDA `sm_80+` preprocessor-guarded async primitives (`KAsyncCommit`, `KAsyncWait`, `KAsyncCopyG2S`)
+            if ln == "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)":
+                end_i = i + 1
+                else_i = -1
+                depth_pp = 1
+                while end_i < n and depth_pp > 0:
+                    s_pp = lines[end_i].strip()
+                    if s_pp.startswith("#if"):
+                        depth_pp += 1
+                    elif s_pp == "#endif":
+                        depth_pp -= 1
+                        if depth_pp == 0:
+                            break
+                    elif s_pp == "#else" and depth_pp == 1:
+                        else_i = end_i
+                    end_i += 1
+                if depth_pp == 0:
+                    if else_i == -1:
+                        inner_pp = [l.strip() for l in lines[i + 1 : end_i] if l.strip()]
+                        if inner_pp == ["bean_cp_async_commit();"]:
+                            out.append("TargetStmt.asyncCommit")
+                            i = end_i + 1
+                            continue
+                        if len(inner_pp) == 1:
+                            m_aw = re.match(r"^bean_cp_async_wait<(\d+)>\(\)\s*;$", inner_pp[0])
+                            if m_aw:
+                                out.append(f"(TargetStmt.asyncWait {int(m_aw.group(1))})")
+                                i = end_i + 1
+                                continue
+                    else:
+                        cu_blk = lines[i + 1 : else_i]
+                        el_raw = [l.strip() for l in lines[else_i + 1 : end_i] if l.strip()]
+                        if el_raw and el_raw[0] == "{" and el_raw[-1] == "}":
+                            ac_spec = _parse_async_copy_block(cu_blk, el_raw[1:-1])
+                            if ac_spec is not None:
+                                out.append(f"(TargetStmt.asyncCopyG2S {ac_spec})")
+                                i = end_i + 1
+                                continue
+                out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                i = (end_i + 1) if end_i < n else (i + 1)
                 continue
 
             # 2. Static SMEM declaration: `__shared__ <T> nm[N];`
@@ -2270,22 +2820,30 @@ class _TargetStmtParser:
                 i += 1
                 continue
 
-            # 7. `KTcMmaTile` loop: `for (int __ks = 0; __ks < <bk>; __ks += 16) { ... }`
-            m_tc = re.match(r"^for\s*\(\s*int\s+__ks\s*=\s*0\s*;\s*__ks\s*<\s*(\d+)\s*;\s*__ks\s*\+=\s*16\s*\)\s*\{$", ln)
-            if m_tc:
-                bk = int(m_tc.group(1))
-                inner, close_idx = _collect_braced_block(lines, i)
-                tc_info = _extract_tc_mma_info(inner)
-                if tc_info is not None:
-                    sa, sb, accs, dt_opt = tc_info
-                    dt_lean_opt = "none" if dt_opt is None else f"(some {_dtype_to_lean(dt_opt)})"
-                    out.append(
-                        f"(TargetStmt.tcMmaLoop {bk} {_lean_str(sa)} {_lean_str(sb)} "
-                        f"{_lean_list([_lean_str(a) for a in accs])} {dt_lean_opt})"
-                    )
-                else:
+            # 7. `KTcMmaTile` OR `KTcMmaGrid` loop: `for (int __ks = ...; ...; ...) { ... }`
+            if re.match(r"^for\s*\(\s*int\s+__ks\s*=", ln):
+                open_p = ln.find("(")
+                try:
+                    ks_hdr, close_p = _extract_balanced_parens(ln, open_p)
+                except ValueError:
                     out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
-                i = close_idx + 1
+                    i += 1
+                    continue
+                if ln[close_p + 1 :].strip() == "{":
+                    inner, close_idx = _collect_braced_block(lines, i)
+                    tc_spec = _parse_tc_mma_spec(ks_hdr, inner)
+                    if tc_spec is not None:
+                        out.append(f"(TargetStmt.tcMmaLoop {tc_spec})")
+                    else:
+                        tc_grid_spec = _parse_tc_mma_grid_spec(ks_hdr, inner)
+                        if tc_grid_spec is not None:
+                            out.append(f"(TargetStmt.tcMmaGridLoop {tc_grid_spec})")
+                        else:
+                            out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                    i = close_idx + 1
+                    continue
+                out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                i += 1
                 continue
 
             # 8. `KWarpReduce` or `KBlockReduce` (`warp_shfl` mode):
@@ -2467,23 +3025,31 @@ class _TargetStmtParser:
                         i += 1
                         continue
 
-            # 12. Bare `{ ... }` block (GPU `KIf(true, ...)`):
+            # 12. Bare `{ ... }` block: either ROCm `KAsyncCopyG2S` fallback OR GPU `KIf(true, ...)`:
             if ln == "{":
                 inner, close_idx = _collect_braced_block(lines, i)
-                body_stmts = self.parse_block(inner)
-                out.append(f"(TargetStmt.ifStmt (TargetExpr.litB true) {_lean_list(body_stmts)} [])")
+                ac_rocm = _parse_async_copy_block(None, inner)
+                if ac_rocm is not None:
+                    out.append(f"(TargetStmt.asyncCopyG2S {ac_rocm})")
+                else:
+                    body_stmts = self.parse_block(inner)
+                    out.append(f"(TargetStmt.ifStmt (TargetExpr.litB true) {_lean_list(body_stmts)} [])")
                 i = close_idx + 1
                 continue
 
-            # 13. Local array declaration: `<T> nm[d0];` or `<T> nm[d0][d1];` (+ optional canonical init loops!)
+            # 13. Local array declaration: `<T> nm[d0];`, `<T> nm[d0][d1];`, or `<T> nm[d0][d1][d2];`
             m_arr = re.match(
-                r"^(unsigned\s+short|float|int|u64|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\](?:\s*\[\s*(\d+)\s*\])?\s*;$",
+                r"^(unsigned\s+short|float|int|u64|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\](?:\s*\[\s*(\d+)\s*\])?(?:\s*\[\s*(\d+)\s*\])?\s*;$",
                 ln,
             )
             if m_arr:
                 tty = re.sub(r"\s+", " ", m_arr.group(1))
                 nm = m_arr.group(2)
-                dims = [int(m_arr.group(3))] + ([int(m_arr.group(4))] if m_arr.group(4) else [])
+                dims = [int(m_arr.group(3))]
+                if m_arr.group(4):
+                    dims.append(int(m_arr.group(4)))
+                if m_arr.group(5):
+                    dims.append(int(m_arr.group(5)))
                 init_opt = "none"
                 j = i + 1
                 while j < n and lines[j].strip().startswith("#pragma"):
@@ -2517,6 +3083,40 @@ class _TargetStmtParser:
                             if m_i2b:
                                 init_opt = f"(some {parse_target_expr_to_lean(m_i2b.group(1).strip(), prefer_512=self.prefer_512)})"
                                 j = k + 1
+                            else:
+                                j = i + 1
+                        else:
+                            j = i + 1
+                    else:
+                        j = i + 1
+                elif len(dims) == 3 and j < n:
+                    m_i3a = re.match(
+                        r"^for\s*\(\s*int\s+__i\s*=\s*0\s*;\s*__i\s*<\s*" + str(dims[0]) + r"\s*;\s*\+\+__i\s*\)$",
+                        lines[j].strip(),
+                    )
+                    if m_i3a:
+                        k = j + 1
+                        while k < n and lines[k].strip().startswith("#pragma"):
+                            k += 1
+                        m_i3b = (
+                            re.match(r"^for\s*\(\s*int\s+__j\s*=\s*0\s*;\s*__j\s*<\s*" + str(dims[1]) + r"\s*;\s*\+\+__j\s*\)$", lines[k].strip())
+                            if k < n else None
+                        )
+                        if m_i3b:
+                            k2 = k + 1
+                            while k2 < n and lines[k2].strip().startswith("#pragma"):
+                                k2 += 1
+                            m_i3c = (
+                                re.match(
+                                    r"^for\s*\(\s*int\s+__k\s*=\s*0\s*;\s*__k\s*<\s*" + str(dims[2])
+                                    + r"\s*;\s*\+\+__k\s*\)\s*" + re.escape(nm) + r"\s*\[\s*__i\s*\]\s*\[\s*__j\s*\]\s*\[\s*__k\s*\]\s*=\s*(.+?)\s*;$",
+                                    lines[k2].strip(),
+                                )
+                                if k2 < n else None
+                            )
+                            if m_i3c:
+                                init_opt = f"(some {parse_target_expr_to_lean(m_i3c.group(1).strip(), prefer_512=self.prefer_512)})"
+                                j = k2 + 1
                             else:
                                 j = i + 1
                         else:
@@ -2620,12 +3220,20 @@ class _TargetStmtParser:
             if m_dot and op_s == "+=":
                 dot_kind = m_dot.group(1)
                 dargs = _split_top_level_args(m_dot.group(2))
-                if len(dargs) >= 3:
+                if dot_kind == "simd" and len(dargs) == 4:
+                    a_l = _parse_ptr_plus_off(dargs[0])
+                    b_l = _parse_ptr_plus_off(dargs[1])
+                    k_l = parse_target_expr_to_lean(dargs[2], in_offset=False)
+                    sw_l = parse_target_expr_to_lean(dargs[3], in_offset=False)
+                    k_tail = f"(TargetExpr.binop {_lean_str(',')} {k_l} {sw_l})"
+                    src_l = f"(TargetExpr.binop {_lean_str(',')} {a_l} (TargetExpr.binop {_lean_str(',')} {b_l} {k_tail}))"
+                    return f"(TargetStmt.accum TargetAccumOp.dotAccum {parse_target_expr_to_lean(lhs_s)} {src_l})"
+                if dot_kind in ("bf16", "f16") and len(dargs) == 3:
                     a_l = _parse_ptr_plus_off(dargs[0])
                     b_l = _parse_ptr_plus_off(dargs[1])
                     k_l = parse_target_expr_to_lean(dargs[2], in_offset=False)
                     src_l = f"(TargetExpr.binop {_lean_str(',')} {a_l} (TargetExpr.binop {_lean_str(',')} {b_l} {k_l}))"
-                    dop = {"simd": "TargetAccumOp.dotAccum", "bf16": "TargetAccumOp.dotAccumBF16", "f16": "TargetAccumOp.dotAccumF16"}[dot_kind]
+                    dop = "TargetAccumOp.dotAccumBF16" if dot_kind == "bf16" else "TargetAccumOp.dotAccumF16"
                     return f"(TargetStmt.accum {dop} {parse_target_expr_to_lean(lhs_s)} {src_l})"
                 return f"(TargetStmt.unknownStmt {_lean_str(s[:80])})"
             op_map = {
@@ -3026,12 +3634,20 @@ def scan_target_module(
             if m_dot and op_s == "+=":
                 dot_kind = m_dot.group(1)
                 dargs = _split_top_level_args(m_dot.group(2))
-                if len(dargs) >= 3:
+                if dot_kind == "simd" and len(dargs) == 4:
+                    a_l = _parse_ptr_plus_off(dargs[0])
+                    b_l = _parse_ptr_plus_off(dargs[1])
+                    k_l = parse_target_expr_to_lean(dargs[2], in_offset=False)
+                    sw_l = parse_target_expr_to_lean(dargs[3], in_offset=False)
+                    k_tail = f"(TargetExpr.binop {_lean_str(',')} {k_l} {sw_l})"
+                    src_l = f"(TargetExpr.binop {_lean_str(',')} {a_l} (TargetExpr.binop {_lean_str(',')} {b_l} {k_tail}))"
+                    accums.append(("TargetAccumOp.dotAccum", parse_target_expr_to_lean(lhs_s), src_l))
+                elif dot_kind in ("bf16", "f16") and len(dargs) == 3:
                     a_l = _parse_ptr_plus_off(dargs[0])
                     b_l = _parse_ptr_plus_off(dargs[1])
                     k_l = parse_target_expr_to_lean(dargs[2], in_offset=False)
                     src_l = f"(TargetExpr.binop {_lean_str(',')} {a_l} (TargetExpr.binop {_lean_str(',')} {b_l} {k_l}))"
-                    dop = {"simd": "TargetAccumOp.dotAccum", "bf16": "TargetAccumOp.dotAccumBF16", "f16": "TargetAccumOp.dotAccumF16"}[dot_kind]
+                    dop = "TargetAccumOp.dotAccumBF16" if dot_kind == "bf16" else "TargetAccumOp.dotAccumF16"
                     accums.append((dop, parse_target_expr_to_lean(lhs_s), src_l))
                 else:
                     accums.append(("TargetAccumOp.unknown", "TargetExpr.unknown", "TargetExpr.unknown"))

@@ -69,9 +69,11 @@ def flce_fwd(H: torch.Tensor, W: torch.Tensor, target: torch.Tensor):
     return (v11.to(torch.float32), v10.to(torch.float32))
 ```
 
-## Examples
+## Examples & Scheduling
 
 [`examples/`](examples/) includes paired `.bean` and `.gbean` implementations covering **ML kernels** (FLCE forward/backward, RMSNorm + SwiGLU forward/backward, FlashAttention & 4D GQA FlashAttention, LayerNorm + GELU, BF16 Tensor Core linear + GELU, online Softmax, fused SwiGLU linear, 4D RoPE, and 3D GroupNorm) as well as **bounded stateful meta-optimisers** (`meta_anneal_opt`, `meta_pop_opt`). The universal ISA also supports FlexAttention masks with `absent`, sparse `TopK(K)` FFNs, segmented `scan_fold` recurrences, `Welford`/`Min`/`ArgMin`/`ArgMax`/`Entropy`/N-ary `Product(...)` monoids, stable nonlinearities, quantisation (`quant_i8`), bitwise ops, `outer`/`permute`/`sort`, and gradient primitives (`stop_grad`, `straight_through`, `scatter_add`).
+
+Hardware schedules (`@cuda`, `@rocm`, `@cpu`) are cleanly separated from mathematical semantics and expose evolvable multi-warp Tensor Core CTA tiling (`16×16` up to `128×128`), native BF16/FP16 shared memory with XOR bank-conflict swizzles, 1–4 stage `cp.async` + `ldmatrix` pipelines (with portable `<sm_80`/ROCm fallbacks), Split-K, persistent/swizzled CTA traversal, vectorised SMEM epilogues, multi-query dual-TC FlashAttention/GQA, automatic inactive-knob pruning, canonicalisation, and pre-compilation hardware resource gating. See [`benchmarks/BENCHMARK_REPORT_V03.md`](benchmarks/BENCHMARK_REPORT_V03.md) for the hardware support matrix, Compute Sanitizer audit, and reproducible RTX 3090 benchmarks.
 
 ## Usage
 

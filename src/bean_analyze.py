@@ -10,12 +10,13 @@ from dataclasses import dataclass, field
 import hashlib
 from typing import Dict, List, Optional, Set, Tuple
 from bean_kir import (
-    KArrayRef, KAssign, KAvx2DotAccum, KBinOp, KBlockReduce, KCtaBarrier,
-    KDeclArray, KDeclScalar, KDeclSmem, KEarlyReturn, KExpr, KFma, KIf, KLetExpr,
-    KLit, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KMonoidInit,
-    KOracleCall, KPopOp, KRand, KSafeIdx, KSelect, KStmt, KStoreGmem,
-    KStoreSmem, KTcMmaTile, KUnOp, KVar, KVecLoadPack, KVecStorePack,
-    KWarpReduce, KernelModule, OutputOwnership, SwizzleSpec,
+    KArrayRef, KAssign, KAsyncCommit, KAsyncCopyG2S, KAsyncWait, KAvx2DotAccum,
+    KBinOp, KBlockReduce, KCtaBarrier, KDeclArray, KDeclScalar, KDeclSmem,
+    KEarlyReturn, KExpr, KFma, KIf, KLetExpr, KLit, KLoadGmem, KLoadSmem,
+    KLoop, KMonoidCombine, KMonoidInit, KOracleCall, KPopOp, KRand, KSafeIdx,
+    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaGrid, KTcMmaTile, KUnOp,
+    KVar, KVecLoadPack, KVecStorePack, KWarpReduce, KernelModule,
+    OutputOwnership, SwizzleSpec,
 )
 
 
@@ -241,6 +242,20 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                 if st.swizzle is not None and (st.buf_name, st.swizzle) not in seen_swz:
                     seen_swz.add((st.buf_name, st.swizzle))
                     swizzles.append((st.buf_name, st.swizzle))
+            elif isinstance(st, KAsyncCopyG2S):
+                _walk_expr_precision(st.gmem_offset_u64, precision_sites, seen_prec)
+                _walk_expr_precision(st.row_valid, precision_sites, seen_prec)
+                if st.dtype in ("f16", "bf16"):
+                    record_prec(f"load_{st.dtype}", f"Mixed-precision {st.dtype} async G2S load")
+                    vec_widths.add(8)
+                else:
+                    vec_widths.add(4)
+                if st.coop_threads > 0 and st.coop_elems > 0:
+                    smem_coop[st.buf_name] = (st.coop_threads, st.coop_elems)
+            elif isinstance(st, KAsyncCommit):
+                pass
+            elif isinstance(st, KAsyncWait):
+                pass
             elif isinstance(st, KStoreGmem):
                 _walk_expr_precision(st.val, precision_sites, seen_prec)
                 scan_alg_expr(st.offset_u64)
@@ -259,6 +274,10 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                 wmask = "0xFFFFFFFFFFFFFFFF" if st.warp_size == 64 else "0xFFFFFFFF"
                 sync_ops.append(f"(.warpShuffle {wmask})")
                 record_prec(f"tc_mma_{st.dtype}", f"Matrix Core MMA uses {st.dtype} inputs with f32 accum")
+            elif isinstance(st, KTcMmaGrid):
+                wmask = "0xFFFFFFFFFFFFFFFF" if st.warp_size == 64 else "0xFFFFFFFF"
+                sync_ops.append(f"(.warpShuffle {wmask})")
+                record_prec(f"tc_mma_{st.dtype}", f"Multi-warp Matrix Core MMA ({st.mma_m}x{st.mma_n}x{st.mma_k}) uses {st.dtype} inputs with f32 accum")
             elif isinstance(st, KVecLoadPack):
                 vec_widths.add(st.vec_width)
             elif isinstance(st, KVecStorePack):

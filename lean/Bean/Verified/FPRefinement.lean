@@ -131,6 +131,14 @@ def HWContract.cudaDefault : HWContract :=
   { arch := .cuda, supportedWaveSizes := [32], maxSmemBytes := 49152,
     maxThreadsPerCta := 1024, forbidPtxAsm := false }
 
+def HWContract.cudaAmpere : HWContract :=
+  { arch := .cuda, supportedWaveSizes := [32], maxSmemBytes := 101376,
+    maxThreadsPerCta := 1024, forbidPtxAsm := false }
+
+def HWContract.cudaA100 : HWContract :=
+  { arch := .cuda, supportedWaveSizes := [32], maxSmemBytes := 166912,
+    maxThreadsPerCta := 1024, forbidPtxAsm := false }
+
 def HWContract.rocmCDNA : HWContract :=
   { arch := .rocm, supportedWaveSizes := [64], maxSmemBytes := 65536,
     maxThreadsPerCta := 1024, forbidPtxAsm := true }

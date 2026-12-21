@@ -10,7 +10,7 @@ Key properties:
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from bean_ast import (
     BeanCompileError, ContractExpr, LetStmt, ParStmt, ScanFoldExpr, Stmt, StoreStmt,
     TileFoldExpr,
@@ -105,14 +105,21 @@ class ScheduleSchema:
         key_idx = {k.key: i for i, k in enumerate(self.knobs)}
         out = list(q_full)
 
-        # Rule 1: If `c*.swz_B` exceeds log2(`c*.tile_k`), clamp to effective max bit width
+        # Rule 1: If `c*.swz_B` exceeds effective max bit width, clamp
         for k in self.knobs:
             if k.field == "swz_B":
                 tk_key = f"{k.node_id}.tile_k"
                 if tk_key in s:
-                    log2_bk = int(s[tk_key]).bit_length() - 1
-                    eff_b = min(int(s[k.key]), log2_bk)
-                    # Snap to largest value <= eff_b in domain
+                    is_tc_native = (
+                        s.get(f"{k.node_id}.mma_mode") == "tc_mma"
+                        or any(s.get(kk) == "tc_mma" for kk in s if kk.endswith(".mma_mode"))
+                    ) and any(s.get(kk) == "native" for kk in s if kk.endswith(".smem_prec"))
+                    if is_tc_native:
+                        k8 = max(1, int(s[tk_key]) // 8)
+                        eff_b = min(int(s[k.key]), k8.bit_length() - 1)
+                    else:
+                        log2_bk = int(s[tk_key]).bit_length() - 1
+                        eff_b = min(int(s[k.key]), log2_bk)
                     valid = [v for v in k.values if v <= eff_b]
                     if valid:
                         out[key_idx[k.key]] = k.values.index(max(valid))
@@ -127,7 +134,127 @@ class ScheduleSchema:
                 if k.field == "mma_order":
                     out[key_idx[k.key]] = 0
 
+        # Rule 3: Conditionally inactive Pattern 3 TC MMA / FMA knobs
+        mma_modes = [v for kk, v in s.items() if kk.endswith(".mma_mode")]
+        if mma_modes and all(m == "fma" for m in mma_modes):
+            for k in self.knobs:
+                if k.field in ("warps_m", "warps_n", "smem_prec", "mma_shape", "frag_reuse", "epilogue_mode", "split_k", "cta_order"):
+                    out[key_idx[k.key]] = k.v02_compat_idx
+                elif k.field == "pipe_stages" and k.node_id.startswith("c"):
+                    out[key_idx[k.key]] = k.v02_compat_idx
+                elif k.field in ("tile_m", "tile_n") and int(s[k.key]) > 32 and 32 in k.values:
+                    out[key_idx[k.key]] = k.values.index(32)
+        elif mma_modes and any(m == "tc_mma" for m in mma_modes):
+            # Snap tile_m/tile_n < 16 to 16 under tc_mma
+            tm_val, tn_val = 16, 16
+            for k in self.knobs:
+                if k.field == "tile_m":
+                    tm_val = max(16, int(s[k.key]))
+                    if int(s[k.key]) < 16 and 16 in k.values:
+                        out[key_idx[k.key]] = k.values.index(16)
+                elif k.field == "tile_n":
+                    tn_val = max(16, int(s[k.key]))
+                    if int(s[k.key]) < 16 and 16 in k.values:
+                        out[key_idx[k.key]] = k.values.index(16)
+            # Snap warps_m / warps_n to effective divisors of (bm/16, bn/8)
+            for k in self.knobs:
+                if k.field == "warps_m":
+                    req = int(s[k.key])
+                    eff = max((d for d in range(min(req, max(1, tm_val // 16)), 0, -1) if (tm_val // 16) % d == 0), default=1)
+                    if eff in k.values:
+                        out[key_idx[k.key]] = k.values.index(eff)
+                elif k.field == "warps_n":
+                    req = int(s[k.key])
+                    eff = max((d for d in range(min(req, max(1, tn_val // 8)), 0, -1) if (tn_val // 8) % d == 0), default=1)
+                    if eff in k.values:
+                        out[key_idx[k.key]] = k.values.index(eff)
+            # When using f32 SMEM in Pattern 3 tc_mma, swz_B is unused
+            if any(s.get(kk) == "f32" for kk in s if kk.endswith(".smem_prec")):
+                for k in self.knobs:
+                    if k.field == "swz_B" and k.node_id.startswith("c"):
+                        out[key_idx[k.key]] = 0
+
+        # Rule 4: Pattern 4 multi-query conditional knobs inactive when tile_q == 1
+        tq_vals = [int(v) for kk, v in s.items() if kk.endswith(".tile_q")]
+        if tq_vals and all(t == 1 for t in tq_vals):
+            for k in self.knobs:
+                if k.field in ("mma_mode", "pipe_stages", "smem_prec", "cta_order"):
+                    out[key_idx[k.key]] = k.v02_compat_idx
+
         return out
+
+    def migrate_vector(self, q: List[int], from_version: str = "v0.2") -> List[int]:
+        """Versioned schedule migration (e.g. historical `v0.2` vectors -> `v0.3`)."""
+        if from_version in ("v0.3", "current") and len(q) == len(self.knobs):
+            return list(q)
+        if from_version in ("v0.2", "v0.1", "legacy"):
+            return self.normalize_vector(q)
+        raise ValueError(f"Unsupported schedule version {from_version!r} for len(q)={len(q)} (dim={len(self.knobs)})")
+
+    def recommended_high_perf_vector(self, hw: Optional[Any] = None) -> List[int]:
+        """Return a hardware-aware high-performance schedule vector within this schema."""
+        from bean_hw import detect_gpu_hardware
+        info = hw
+        if info is None and self.target in ("cuda", "rocm"):
+            info = detect_gpu_hardware(self.target)
+        s = self.unpack(self.default_vector())
+        key_set = {k.key: k for k in self.knobs}
+
+        # Pattern 3 BF16/FP16 Tensor Core high-perf preset
+        c0_mma = next((k for k in self.knobs if k.field == "mma_mode" and k.node_id.startswith("c")), None)
+        if c0_mma is not None and "tc_mma" in c0_mma.values and self.target in ("cuda", "rocm"):
+            can_optin_128 = (info is not None and getattr(info, "max_smem_per_block_optin", 49152) >= 65536)
+            pref = {
+                "mma_mode": "tc_mma",
+                "smem_prec": "native",
+                "tile_m": 128 if can_optin_128 else 64,
+                "tile_n": 128 if can_optin_128 else 64,
+                "warps_m": 2,
+                "warps_n": 4 if can_optin_128 else 2,
+                "tile_k": 32,
+                "pipe_stages": 3 if (info is not None and getattr(info, "supports_cp_async", False)) else 2,
+                "swz_B": 2,
+                "mma_shape": "m16n8k16",
+                "frag_reuse": "mn",
+                "cta_order": "swizzle4",
+                "epilogue_mode": "direct",
+                "split_k": 1,
+            }
+            for k in self.knobs:
+                if k.field in pref and pref[k.field] in k.values:
+                    s[k.key] = pref[k.field]
+            return self.canonicalize(self.pack(s))
+
+        # Pattern 4 FlashAttention multi-query preset
+        tq_k = next((k for k in self.knobs if k.field == "tile_q"), None)
+        if tq_k is not None and self.target in ("cuda", "rocm"):
+            pref4 = {
+                "tile_q": 32 if 32 in tq_k.values else 16,
+                "tile_chunk": 32,
+                "block_size": 128,
+                "mma_mode": "tc_mma",
+                "smem_prec": "native",
+                "pipe_stages": 2,
+            }
+            for k in self.knobs:
+                if k.field in pref4 and pref4[k.field] in k.values:
+                    s[k.key] = pref4[k.field]
+            return self.canonicalize(self.pack(s))
+
+        # Pattern 2 contracting fold preset
+        p2_ps = next((k for k in self.knobs if k.field == "pipe_stages" and k.node_id.startswith("f")), None)
+        if p2_ps is not None and self.target in ("cuda", "rocm"):
+            pref2 = {
+                "pipe_stages": 3 if (3 in p2_ps.values and info is not None and getattr(info, "supports_cp_async", False)) else 2,
+                "smem_prec": "native",
+                "mma_mode": "tc_mma",
+            }
+            for k in self.knobs:
+                if k.field in pref2 and pref2[k.field] in k.values:
+                    s[k.key] = pref2[k.field]
+            return self.canonicalize(self.pack(s))
+
+        return self.default_vector()
 
     def summary(self, q: List[int]) -> str:
         s = self.unpack(q)
@@ -157,13 +284,18 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             contracts = find_contracts_in_stmt(p1)
             all_low_prec = (
                 len(contracts) > 0
-                and all(tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in ("bf16", "f16") for c in contracts)
+                and all(
+                    tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in ("bf16", "f16")
+                    and tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype == tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype
+                    for c in contracts
+                )
             )
             if target in ("cuda", "rocm"):
                 if target == "rocm":
                     knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
-                knobs.append(KnobSpec(p_m.node_id, "tile_m", [8, 16, 32], default_idx=1, scope=target))
-                knobs.append(KnobSpec(p1.node_id, "tile_n", [8, 16, 32], default_idx=1, scope=target))
+                tile_dom = [8, 16, 32, 64, 128] if all_low_prec else [8, 16, 32]
+                knobs.append(KnobSpec(p_m.node_id, "tile_m", tile_dom, default_idx=1, scope=target))
+                knobs.append(KnobSpec(p1.node_id, "tile_n", tile_dom, default_idx=1, scope=target))
                 knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 if len(contracts) == 0 and len(leaf_chain) == 2:
                     has_low = any(p.dtype in ("bf16", "f16") for p in tp.program.all_params())
@@ -177,6 +309,18 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                     knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope=target))
                     knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope=target))
                     knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope=target))
+                # v0.3 multi-warp Tensor Core, native SMEM, cp.async pipelining, CTA order, epilogue & Split-K knobs
+                if all_low_prec:
+                    c0_id = contracts[0].node_id
+                    knobs.append(KnobSpec(p_m.node_id, "warps_m", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(p1.node_id, "warps_n", [2, 1, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(c0_id, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(c0_id, "pipe_stages", [1, 2, 3, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(c0_id, "mma_shape", ["m16n8k16", "m16n8k8"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(c0_id, "frag_reuse", ["mn", "nm"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(p_m.node_id, "cta_order", ["row", "swizzle2", "swizzle4", "swizzle8", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(p1.node_id, "epilogue_mode", ["direct", "smem_vec"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(c0_id, "split_k", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
             else:
                 knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
                 knobs.append(KnobSpec(p_m.node_id, "tile_m", [8, 16, 32], default_idx=1, scope="cpu"))
@@ -202,6 +346,15 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             for f in vec_folds:
                 knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64], default_idx=1, scope=target))
                 knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
+            # v0.3 Multi-Query FlashAttention-2 + Tensor Core + Pipelining knobs (v0.2 compat at idx 0!)
+            knobs.append(KnobSpec(p0.node_id, "tile_q", [1, 16, 32, 64], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+            has_low_p4 = any(p.dtype in ("bf16", "f16") for p in tp.program.inputs)
+            for f in vec_folds:
+                if has_low_p4:
+                    knobs.append(KnobSpec(f.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(f.node_id, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2, 3], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+            knobs.append(KnobSpec(p0.node_id, "cta_order", ["row", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
             for f in vec_folds:
@@ -215,6 +368,11 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             st.rhs for st in inner_body
             if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and find_contracts_in_expr(st.rhs)
         ]
+        all_low_p2 = all(
+            tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in ("bf16", "f16")
+            and tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype == tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype
+            for c in all_contracts
+        )
         if target in ("cuda", "rocm"):
             if target == "rocm":
                 knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
@@ -224,13 +382,19 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             knobs.append(KnobSpec(p0.node_id, "tile_m", [16, 32, 64], default_idx=1, scope=target))
             for f in contract_folds:
                 knobs.append(KnobSpec(f.node_id, "tile_chunk", [32, 64] if target == "rocm" else [16, 32, 64], default_idx=1, scope=target))
-                knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2], default_idx=1, scope=target))
+                knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2, 3, 4], default_idx=1, scope=target))
                 knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
             for c in all_contracts:
                 knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope=target))
                 knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope=target))
                 knobs.append(KnobSpec(c.node_id, "mma_order", ["row", "snake"], default_idx=0, scope=target))
                 knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope=target))
+            # v0.3 Tensor Core + native SMEM + persistent CTA knobs for Pattern 2 (v0.2 compat at idx 0!)
+            if all_low_p2:
+                c0_p2 = all_contracts[0].node_id
+                knobs.append(KnobSpec(c0_p2, "mma_mode", ["fma", "tc_mma"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                knobs.append(KnobSpec(c0_p2, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                knobs.append(KnobSpec(p0.node_id, "cta_order", ["row", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
             knobs.append(KnobSpec(p0.node_id, "tile_m", [4, 8, 16, 32], default_idx=2, scope="cpu"))
@@ -293,11 +457,26 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
         return ScheduleSchema(tp.program.name, target, raw_knobs)
 
     # Probe every knob across its domain against lowered executable KernelIR!
-    # Also test at min/max probe points so conditionally active knobs (e.g. `mma_order` when
-    # `tile_chunk == 64`, or FMA tile knobs when `mma_mode == 'fma'`) are retained while dead knobs are pruned!
+    # Include a high-perf multi-warp TC probe point so conditionally active v0.3 knobs
+    # (e.g. `smem_prec`, `mma_shape`, `frag_reuse`, `epilogue_mode`, `split_k`, `tile_q`) are discovered.
     base_default = {k.key: k.values[k.default_idx] for k in raw_knobs}
     base_min = {k.key: k.values[0] for k in raw_knobs}
     base_max = {k.key: k.values[-1] for k in raw_knobs}
+    base_hp = dict(base_default)
+    for k in raw_knobs:
+        if k.field == "mma_mode" and "tc_mma" in k.values:
+            base_hp[k.key] = "tc_mma"
+        elif k.field == "smem_prec" and "native" in k.values:
+            base_hp[k.key] = "native"
+        elif k.field in ("tile_m", "tile_n") and 64 in k.values:
+            base_hp[k.key] = 64
+        elif k.field in ("warps_m", "warps_n") and 2 in k.values:
+            base_hp[k.key] = 2
+        elif k.field == "pipe_stages" and 2 in k.values:
+            base_hp[k.key] = 2
+        elif k.field == "tile_q" and 16 in k.values:
+            base_hp[k.key] = 16
+    probe_bases = (base_default, base_min, base_max, base_hp)
 
     active_v02: List[KnobSpec] = []
     active_v03: List[KnobSpec] = []
@@ -319,7 +498,7 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
             pruned.append(k.key)
             continue
         is_active = False
-        for base in (base_default, base_min, base_max):
+        for base in probe_bases:
             fps = set()
             for v in k.values:
                 s = dict(base)

@@ -30,7 +30,10 @@ from bean_interp import IntDomain, generate_inputs, interpret_bean_safe
 from bean_sched import KnobSpec, ScheduleSchema, derive_schedule_schema
 from bean_lower import lower_typed_program
 from bean_analyze import kernel_ir_fingerprint
-from bean_hw import GpuHardwareInfo, detect_gpu_hardware, validate_wave_size_compat
+from bean_hw import (
+    GpuHardwareInfo, ResourceEstimate, detect_gpu_hardware,
+    estimate_kernel_resources, validate_wave_size_compat,
+)
 from bean_kir import KernelModule
 from bean_opt import (
     OptConfig, OptimizationStats, OptimizedGBean, OptimizedProgram,
@@ -369,7 +372,7 @@ class HardwareLimits:
         if target == "cuda":
             info = hw or detect_gpu_hardware("cuda")
             return HardwareLimits(
-                max_smem_bytes=49152,
+                max_smem_bytes=info.max_smem_per_block_optin if (hw is not None or info.available) else 49152,
                 max_threads_per_cta=info.max_threads_per_cta,
                 max_spill_bytes=0,
                 supported_wave_sizes=(32,),
@@ -384,6 +387,8 @@ class ValidityResult:
     smem_bytes: int
     threads_per_cta: int
     canonical_q: List[int]
+    kir_fingerprint: str = ""
+    resource_estimate: Optional[ResourceEstimate] = None
 
 
 def check_schedule_validity(
@@ -391,6 +396,7 @@ def check_schedule_validity(
     schema: ScheduleSchema,
     q: List[int],
     limits: HardwareLimits = HardwareLimits(),
+    hw: Optional[GpuHardwareInfo] = None,
 ) -> ValidityResult:
     """Explicitly validate any schedule vector `q` against structural and hardware constraints."""
     violations: List[str] = []
@@ -408,6 +414,8 @@ def check_schedule_validity(
     q_canon = schema.canonicalize(q)
     sched = schema.unpack(q_canon)
     km = lower_typed_program(tp, schema.target, sched, q_canon)
+    fp = kernel_ir_fingerprint(km)
+    res_est: Optional[ResourceEstimate] = None
 
     if schema.target in ("cuda", "rocm"):
         ws = km.launch.warp_size
@@ -429,6 +437,23 @@ def check_schedule_validity(
         if "p0.tile_m" in sched and "p0.warps" in sched:
             if int(sched["p0.tile_m"]) < int(sched["p0.warps"]):
                 violations.append(f"tile_m={sched['p0.tile_m']} < warps={sched['p0.warps']} (idle warps)")
+        # Multi-warp TC geometry & pre-NVRTC resource check
+        mma_modes = [v for kk, v in sched.items() if kk.endswith(".mma_mode")]
+        if mma_modes and any(m == "tc_mma" for m in mma_modes):
+            tm_vals = [int(v) for kk, v in sched.items() if kk.endswith(".tile_m")]
+            tn_vals = [int(v) for kk, v in sched.items() if kk.endswith(".tile_n")]
+            wm_vals = [int(v) for kk, v in sched.items() if kk.endswith(".warps_m")]
+            wn_vals = [int(v) for kk, v in sched.items() if kk.endswith(".warps_n")]
+            if tm_vals and wm_vals and (tm_vals[0] // 16 < wm_vals[0] or (tm_vals[0] // 16) % wm_vals[0] != 0):
+                violations.append(f"tile_m={tm_vals[0]} not divisible by warps_m={wm_vals[0]}*16")
+            if tn_vals and wn_vals and (tn_vals[0] // 8 < wn_vals[0] or (tn_vals[0] // 8) % wn_vals[0] != 0):
+                violations.append(f"tile_n={tn_vals[0]} not divisible by warps_n={wn_vals[0]}*8")
+        if hw is not None:
+            res_est = estimate_kernel_resources(km, hw)
+            if not res_est.fits_hardware:
+                for vmsg in res_est.violations:
+                    if vmsg not in violations:
+                        violations.append(vmsg)
 
     return ValidityResult(
         valid=(len(violations) == 0),
@@ -436,7 +461,139 @@ def check_schedule_validity(
         smem_bytes=km.launch.dynamic_smem_bytes,
         threads_per_cta=km.launch.threads_per_cta,
         canonical_q=q_canon,
+        kir_fingerprint=fp,
+        resource_estimate=res_est,
     )
+
+
+class ScheduleDedupCache:
+    """Deduplicates equivalent schedules by canonical vector and executable KernelIR fingerprint."""
+
+    def __init__(self) -> None:
+        self._by_canon: Dict[Tuple[int, ...], str] = {}
+        self._by_fp: Dict[str, Any] = {}
+        self.hits_canon: int = 0
+        self.hits_fp: int = 0
+        self.misses: int = 0
+
+    def lookup_or_eval(
+        self,
+        tp: TypedProgram,
+        schema: ScheduleSchema,
+        q: List[int],
+        eval_fn: Callable[[KernelModule, List[int], str], Any],
+    ) -> Tuple[Any, bool]:
+        """Return `(result, was_cached)`. Avoids re-evaluating identical executable KernelIR."""
+        q_c = schema.canonicalize(q)
+        ck = tuple(q_c)
+        if ck in self._by_canon:
+            self.hits_canon += 1
+            return self._by_fp[self._by_canon[ck]], True
+        sched = schema.unpack(q_c)
+        km = lower_typed_program(tp, schema.target, sched, q_c)
+        fp = kernel_ir_fingerprint(km)
+        self._by_canon[ck] = fp
+        if fp in self._by_fp:
+            self.hits_fp += 1
+            return self._by_fp[fp], True
+        self.misses += 1
+        res = eval_fn(km, q_c, fp)
+        self._by_fp[fp] = res
+        return res, False
+
+
+def mutate_schedule_local(
+    q: List[int],
+    schema: ScheduleSchema,
+    rng: Any,
+    tp: Optional[TypedProgram] = None,
+    limits: Optional[HardwareLimits] = None,
+    max_attempts: int = 16,
+) -> List[int]:
+    """Locality-preserving schedule mutation: perturbs 1-2 active coordinates by +-1 ordinal step,
+    retaining hardware validity when `tp` and `limits` are supplied."""
+    base = schema.canonicalize(q)
+    if schema.dim == 0:
+        return base
+    for _ in range(max_attempts):
+        cand = list(base)
+        n_steps = 1 if rng.random() < 0.75 else min(2, schema.dim)
+        idxs = rng.sample(range(schema.dim), n_steps)
+        for idx in idxs:
+            lim = schema.knobs[idx].limit
+            if lim <= 1:
+                continue
+            delta = rng.choice((-1, 1))
+            nv = cand[idx] + delta
+            if nv < 0 or nv >= lim:
+                nv = cand[idx] - delta
+            cand[idx] = max(0, min(lim - 1, nv))
+        cand_c = schema.canonicalize(cand)
+        if cand_c == base:
+            continue
+        if tp is not None and limits is not None:
+            vr = check_schedule_validity(tp, schema, cand_c, limits)
+            if not vr.valid:
+                continue
+        return cand_c
+    return base
+
+
+def audit_schedule_diversity(
+    tp: TypedProgram,
+    schema: ScheduleSchema,
+    n_samples: int = 200,
+    seed: int = 42,
+    limits: Optional[HardwareLimits] = None,
+    hw: Optional[GpuHardwareInfo] = None,
+) -> Dict[str, Any]:
+    """Audit actual schedule-space diversity: distinct canonical vectors, executable KernelIR
+    fingerprints, and emitted target source hashes across `n_samples` sampled schedules."""
+    import random as _rnd
+    from bean_emit import emit_cpu, emit_cuda, emit_rocm
+
+    rng = _rnd.Random(seed)
+    lim = limits or HardwareLimits.for_target(schema.target, hw)
+    emitter = {"cuda": emit_cuda, "rocm": emit_rocm, "cpu": emit_cpu}[schema.target]
+
+    valid_cnt = 0
+    canon_set: set[Tuple[int, ...]] = set()
+    fp_set: set[str] = set()
+    code_hash_set: set[str] = set()
+    invalid_reasons: Dict[str, int] = {}
+
+    for i in range(n_samples):
+        if i == 0:
+            q = schema.default_vector()
+        elif i == 1:
+            q = schema.recommended_high_perf_vector(hw)
+        else:
+            q = [rng.randrange(k.limit) for k in schema.knobs]
+        vr = check_schedule_validity(tp, schema, q, lim, hw=hw)
+        if not vr.valid:
+            key = vr.violations[0].split("=")[0] if vr.violations else "invalid"
+            invalid_reasons[key] = invalid_reasons.get(key, 0) + 1
+            continue
+        valid_cnt += 1
+        canon_set.add(tuple(vr.canonical_q))
+        fp_set.add(vr.kir_fingerprint)
+        km = lower_typed_program(tp, schema.target, schema.unpack(vr.canonical_q), vr.canonical_q)
+        code = emitter(km, f"bean_{tp.program.name}_{schema.target}")
+        code_hash_set.add(hashlib.sha256(code.encode("utf-8")).hexdigest()[:16])
+
+    return {
+        "program": tp.program.name,
+        "target": schema.target,
+        "schema_dim": schema.dim,
+        "pruned_knobs": list(schema.pruned_knobs),
+        "n_samples": n_samples,
+        "valid_samples": valid_cnt,
+        "distinct_canonical_q": len(canon_set),
+        "distinct_kir_fingerprints": len(fp_set),
+        "distinct_emitted_kernels": len(code_hash_set),
+        "dedup_ratio": (float(valid_cnt) / float(len(fp_set))) if fp_set else 0.0,
+        "invalid_reasons": invalid_reasons,
+    }
 
 
 def schema_to_dict(schema: ScheduleSchema) -> Dict[str, Any]:

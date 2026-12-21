@@ -116,6 +116,7 @@ class KLoadSmem(KExpr):
     idx_expr: KExpr
     swizzle: Optional[SwizzleSpec] = None
     width_bytes: int = 4
+    dtype: str = "f32"          # 'f32' | 'bf16' | 'f16' | 'i32'
 
 
 @dataclass(eq=True)
@@ -243,6 +244,45 @@ class KStoreSmem(KStmt):
     swizzle: Optional[SwizzleSpec] = None
     coop_threads: int = 0       # >0 if written cooperatively via `for idx = tid; idx < coop_elems; idx += coop_threads`
     coop_elems: int = 0
+    dtype: str = "f32"          # 'f32' | 'bf16' | 'f16' | 'i32'
+
+
+@dataclass(eq=True)
+class KAsyncCopyG2S(KStmt):
+    """Cooperative 16-byte cp.async.cg global->shared copy with XOR swizzle & alignment/tail fallback.
+
+    On CUDA sm_80+ when `aligned_guard` holds and the 16-byte chunk is fully in-bounds along K,
+    emits `cp.async.cg.shared.global` with hardware zero-fill on OOB rows (`row_valid == false`).
+    On unaligned pointers, K tails (`col_base + elems_per_16b > col_bound`), `<sm_80` NVIDIA GPUs,
+    or ROCm, emits bit-identical synchronous elementwise loads with the exact same swizzle!
+    """
+    buf_name: str
+    slot_expr: Optional[KExpr]
+    row_expr: KExpr
+    vec_col_expr: KExpr          # 16B chunk index `k8` (in units of 8 for bf16/f16, 4 for f32)
+    gmem_tensor: str
+    gmem_offset_u64: KExpr       # element offset in GMEM (u64)
+    row_valid: KExpr             # boolean predicate: global_row < row_bound
+    col_base_expr: KExpr         # global k start index for this 16B chunk
+    col_bound_expr: KExpr        # global K dimension bound
+    dtype: str                   # 'bf16' | 'f16' | 'f32'
+    row_stride_elems: int        # SMEM row stride in elements (BK)
+    swz_mask: int = 0            # XOR swizzle mask applied to vec_col: `vec_col ^ (row & swz_mask)`
+    aligned_guard: Optional[str] = None
+    coop_threads: int = 0
+    coop_elems: int = 0
+
+
+@dataclass(eq=True)
+class KAsyncCommit(KStmt):
+    """Commits the current batch of `KAsyncCopyG2S` transfers (`cp.async.commit_group`)."""
+    pass
+
+
+@dataclass(eq=True)
+class KAsyncWait(KStmt):
+    """Waits until at most `wait_groups` committed `cp.async` groups remain in flight."""
+    wait_groups: int = 0
 
 
 @dataclass(eq=True)
@@ -336,6 +376,43 @@ class KTcMmaTile(KStmt):
     warp_m_off: KExpr            # row offset of this warp's 16x8 tile inside sA
     warp_n_off: KExpr            # col offset of this warp's 16x8 tile inside sB
     warp_size: int = 32
+
+
+@dataclass(eq=True)
+class KTcMmaGrid(KStmt):
+    """Multi-warp, register-tiled Matrix Core MMA grid (ldmatrix + mma.sync + portable FMA fallback).
+
+    Each warp computes a `(wm_tiles * mma_m) x (wn_tiles * mma_n)` tile using fragment reuse:
+    loads `fA[wm_tiles]` and `fB[wn_tiles]` once per K-step from XOR-swizzled native BF16/FP16
+    (or f32) SMEM via `ldmatrix.sync.aligned` on sm_80+, then issues `wm_tiles * wn_tiles`
+    `mma.sync.aligned.{m16n8k16,m16n8k8}` instructions. Portable `<sm_80` / ROCm fallback uses
+    the exact same SMEM swizzle and accumulator bijection.
+    """
+    acc_array: str               # 3D f32 register array `acc[wm_tiles][wn_tiles][4]`
+    smem_a: str                  # SMEM tile A[stages, bm, bk]
+    smem_b: str                  # SMEM tile B[stages, bn, bk]
+    dtype: str                   # 'bf16' | 'f16'
+    smem_dtype: str              # 'bf16' | 'f16' | 'f32'
+    bm: int
+    bn: int
+    bk: int                      # multiple of mma_k
+    wm_tiles: int                # warp tiles along M (WM = wm_tiles * mma_m)
+    wn_tiles: int                # warp tiles along N (WN = wn_tiles * mma_n)
+    warp_m_off: KExpr            # row offset of this warp's WM tile inside sA
+    warp_n_off: KExpr            # col offset of this warp's WN tile inside sB
+    slot_a: Optional[KExpr] = None
+    slot_b: Optional[KExpr] = None
+    mma_m: int = 16
+    mma_n: int = 8
+    mma_k: int = 16              # 16 (m16n8k16) or 8 (m16n8k8)
+    swz_mask_a: int = 0          # XOR mask on 8-elem chunks for sA
+    swz_mask_b: int = 0          # XOR mask on 8-elem chunks for sB
+    use_ldmatrix: bool = True
+    frag_reuse: str = "mn"       # 'mn' (outer tm, inner tn) | 'nm' (outer tn, inner tm)
+    unroll_k: int = 1
+    warp_size: int = 32
+    warps_m: int = 1
+    warps_n: int = 1
 
 
 @dataclass

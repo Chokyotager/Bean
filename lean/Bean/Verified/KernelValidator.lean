@@ -1305,15 +1305,55 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
       | some ci => some ci
       | none => none
   | .arrayRef nm idxs => lookupArrEnv arrCEnv nm (idxs.map (evalKLocalIdx cEnv))
+  | .binop "*" (.binop "/" (.var pt) (.var gn) _) (.litI b) _ =>
+    if b > 0 then
+      match lookupAssoc cEnv pt, lookupAssoc cEnv gn with
+      | some (.dimProd [dm, dn]), some (.tileCount dn' _) =>
+        if dn == dn' then some (.tileBase dm b.toNat) else some (.blockTile b.toNat)
+      | _, _ => some (.blockTile b.toNat)
+    else none
+  | .binop "*" (.binop "%" (.var pt) (.var gn) _) (.litI b) _ =>
+    if b > 0 then
+      match lookupAssoc cEnv pt, lookupAssoc cEnv gn with
+      | some (.dimProd [_, dn]), some (.tileCount dn' _) =>
+        if dn == dn' then some (.tileBase dn b.toNat) else some (.blockTile b.toNat)
+      | _, _ => some (.blockTile b.toNat)
+    else none
+  | .binop "*" (.binop "/" _ _ _) (.litI b) _ =>
+    if b > 0 then some (.blockTile b.toNat) else none
+  | .binop "*" (.binop "+" _ (.binop "%" _ _ _) _) (.litI b) _ =>
+    if b > 0 then some (.blockTile b.toNat) else none
+  | .binop "*" (.binop "%" _ _ _) (.litI b) _ =>
+    if b > 0 then some (.blockTile b.toNat) else none
+  | .binop "*" (.var gm) (.var gn) _ =>
+    match lookupAssoc cEnv gm, lookupAssoc cEnv gn with
+    | some (.tileCount dm _), some (.tileCount dn _) => some (.dimProd [dm, dn])
+    | _, _ =>
+      match extractDimProd kir.dimArgs (.binop "*" (.var gm) (.var gn) .exact) with
+      | some ds => some (.dimProd ds)
+      | none => none
+  | .binop "*" (.binop "+" (.litI 0) (.var ks) _) (.litI b) _ =>
+    match lookupAssoc cEnv ks with
+    | some (.tileCount d b') => if b == Int.ofNat b' then some (.tileBase d b') else none
+    | _ => none
+  | .binop "*" (.binop "+" (.litI 0) (.litI _) _) (.litI b) _ =>
+    if b > 0 then some .localOff else none
+  | .binop "*" (.binop "+" (.var _) (.var ks) _) (.litI b) _ =>
+    match lookupAssoc cEnv ks with
+    | some (.tileCount d b') => if b == Int.ofNat b' then some (.tileBase d b') else none
+    | _ => none
   | .binop "*" (.var blk) (.litI b) _ =>
     if (blk == "blockIdx.x" || blk == "blockIdx.y") && b > 0 then some (.blockTile b.toNat)
     else
-      match extractDimProd kir.dimArgs (.binop "*" (.var blk) (.litI b) .exact) with
-      | some ds => some (.dimProd ds)
-      | none =>
-        match inferCoordInfo kir cEnv arrCEnv (.var blk) with
-        | some .localOff | some .ctaThread | some .warpLane | some .warpId => some .localOff
-        | _ => none
+      match lookupAssoc cEnv blk with
+      | some (.tileCount d b') => if b == Int.ofNat b' then some (.tileBase d b') else none
+      | _ =>
+        match extractDimProd kir.dimArgs (.binop "*" (.var blk) (.litI b) .exact) with
+        | some ds => some (.dimProd ds)
+        | none =>
+          match inferCoordInfo kir cEnv arrCEnv (.var blk) with
+          | some .localOff | some .ctaThread | some .warpLane | some .warpId => some .localOff
+          | _ => none
   | .binop "*" l r _ =>
     match extractDimProd kir.dimArgs (.binop "*" l r .exact) with
     | some ds => some (.dimProd ds)
@@ -1326,6 +1366,10 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
       | _, _ => none
   | .binop "+" l r _ =>
     match inferCoordInfo kir cEnv arrCEnv l, inferCoordInfo kir cEnv arrCEnv r with
+    | some (.tileCount d b), none =>
+      match r with | .litI c => if c ≥ 0 then some (.tileCount d b) else none | _ => none
+    | none, some (.tileCount d b) =>
+      match l with | .litI c => if c ≥ 0 then some (.tileCount d b) else none | _ => none
     | some (.tileBase d _), some (.tileOff d' _) => if d == d' then some (.fullDim d) else none
     | some (.tileBase d _), some .localOff       => some (.fullDim d)
     | some (.tileBase d _), some .ctaThread      => some (.fullDim d)
@@ -1372,6 +1416,10 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
       | last :: restRev => if last == d then some (.flatRem restRev.reverse) else none
       | [] => none
     | _ => none
+  | .binop "/" (.binop "+" (.var d) (.litI pad) _) (.litI b) _ =>
+    if kir.dimArgs.contains d && b > 0 && pad == b - 1 then
+      some (.tileCount d b.toNat)
+    else none
   | .binop "/" l (.litI b) _ =>
     if b > 0 then
       match inferCoordInfo kir cEnv arrCEnv l with
@@ -1381,6 +1429,7 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
   | .binop "<<" (.var ks) (.litI sh) _ =>
     match lookupAssoc cEnv ks, isPow2Log sh with
     | some (.tileCount d b), some b' => if b == b' then some (.tileBase d b) else none
+    | some .localOff, _ | some .ctaThread, _ | some .warpLane, _ | some .warpId, _ => some .localOff
     | _, _ => none
   | .binop "<<" (.binop "+" (.var ks) (.litI 1) _) (.litI sh) _ =>
     match lookupAssoc cEnv ks, isPow2Log sh with
@@ -1491,6 +1540,10 @@ def analyzeKLoopDomain (kir : KProgram) (cEnv : List (String × CoordInfo))
       | some (.tileBase td tb) => if td == d && tb == b.toNat then some (d, .fullDim d) else none
       | _ => none
     else none
+  | .var "blockIdx.x", .var tot, .var "gridDim.x" =>
+    match lookupAssoc cEnv tot with
+    | some (.dimProd ds) => some ("_ptile", .dimProd ds)
+    | _ => none
   | _, _, _ => none
 
 /-- Check whether a constant-bounded inner helper loop `(0, litI k, 1)` or cooperative SMEM
@@ -1500,6 +1553,7 @@ def isValidHelperLoop (kir : KProgram) (cEnv : List (String × CoordInfo))
     (startE endE stepE : KExpr) : Bool :=
   match startE, endE, stepE with
   | .litI 0, .litI k, .litI 1 => k > 0
+  | .var "blockIdx.x", .var _, .var "gridDim.x" => true
   | .var sv, .litI k, .litI s =>
     k > 0 &&
     match lookupAssoc cEnv sv with
@@ -1713,7 +1767,12 @@ def extractKIRKExpr (kir : KProgram) (env : List (String × CanonMLExpr))
   | .arrayRef nm idxs =>
     match lookupArrEnv arrEnv nm (idxs.map (evalKLocalIdx cEnv)) with
     | some e => e
-    | none   => .unknown
+    | none   =>
+      if idxs.length == 3 then
+        match lookupArrEnv arrEnv nm [.localIdx "__tc_grid_any"] with
+        | some e => e
+        | none   => .unknown
+      else .unknown
   | .unop "i32" (.litF r) _ =>
     if r.denom == 1 then .lit r else .unop .toI32 (.lit r)
   | .unop op a _ =>
@@ -2024,11 +2083,16 @@ def extractKIRStmt (kir : KProgram)
       let addr := evalKVecAddr kir coordEnv arrCoordEnv baseOff vecIdx vw
       let binds := dsts.map (fun d => (d, CanonMLExpr.load tn addr))
       ⟨binds ++ env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
-    | .storeSmem buf _ _ val _ _ _ =>
+    | .storeSmem buf _ _ val _ _ _ _ =>
       let smVal := match extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv val with
         | some (tn, addr) => CanonMLExpr.load tn addr
         | none            => extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv val
       ⟨env, arrEnv, (buf, smVal) :: smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
+    | .asyncCopyG2S buf _ _ _ tn goff _ _ _ _ _ _ _ _ _ =>
+      let addr := evalKAddrExpr kir coordEnv arrCoordEnv goff
+      ⟨env, arrEnv, (buf, CanonMLExpr.load tn addr) :: smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
+    | .asyncCommit | .asyncWait _ =>
+      ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
     | .monoidInit km svars =>
       let mk := kMonoidToKind km
       let (thisIdx, nextIdx) := match inFold with
@@ -2098,6 +2162,17 @@ def extractKIRStmt (kir : KProgram)
         let ce := CanonMLExpr.contract ltn .unknown rtn .unknown
         let binds := accs.map (fun nm => (nm, ce))
         ⟨binds ++ env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
+    | .tcMmaGrid accArr sA sB _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+      let (ltn, la) := match lookupAssoc smemEnv sA with | some (.load t a) => (t, a) | _ => (sA, .unknown)
+      let (rtn, ra) := match lookupAssoc smemEnv sB with | some (.load t a) => (t, a) | _ => (sB, .unknown)
+      let (ce, contracts') := match activeDotDim with
+        | some kd =>
+          let lRow := extractRowFromFlatAddr kd la
+          let rRow := extractRowFromFlatAddr kd ra
+          (CanonMLExpr.contract ltn lRow rtn rRow, (ltn, lRow, rtn, rRow, kd) :: contracts)
+        | none =>
+          (CanonMLExpr.contract ltn .unknown rtn .unknown, contracts)
+      ⟨env, ((accArr, [.localIdx "__tc_grid_any"]), ce) :: arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts'⟩
     | .storeGmem tn off val _ isAt _ _ =>
       if kir.isOutput tn then
         let ce := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv val

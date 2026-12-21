@@ -277,6 +277,22 @@ end
 def collectSmemStrides (stmts : List KStmt) : List (String × Nat) :=
   collectSmemStridesStmts stmts
 
+def collectDynSmemOffsets (stmts : List KStmt) : List (String × Nat) :=
+  let usesTyped := stmts.any fun s =>
+    match s with
+    | .declSmem _ dt _ _ _ true => dt == .f16 || dt == .bf16
+    | _ => false
+  let rec go (cursor : Nat) : List KStmt → List (String × Nat)
+    | [] => []
+    | .declSmem nm dt elems stages _ true :: rest =>
+      if usesTyped then
+        let aligned := ((cursor + 15) / 16) * 16
+        (nm, aligned) :: go (aligned + elems * stages * smemDTypeBytes dt) rest
+      else
+        (nm, cursor) :: go (cursor + elems * stages) rest
+    | _ :: rest => go cursor rest
+  go 0 stmts
+
 def lookupSmemStride (ss : List (String × Nat)) (nm : String) : Nat :=
   match lookupAssoc ss nm with
   | some n => n
@@ -308,9 +324,12 @@ def kExprToTargetExpr (isGpu : Bool) (smemStrides : List (String × Nat)) : KExp
   | .var nm => .var (stripU64Prefix nm)
   | .arrayRef nm idxs =>
     match idxs with
-    | [i0]     => .index nm (kExprToTargetExpr isGpu smemStrides i0)
-    | [i0, i1] => .index2 nm (kExprToTargetExpr isGpu smemStrides i0) (kExprToTargetExpr isGpu smemStrides i1)
-    | _        => .unknown
+    | [i0]         => .index nm (kExprToTargetExpr isGpu smemStrides i0)
+    | [i0, i1]     => .index2 nm (kExprToTargetExpr isGpu smemStrides i0) (kExprToTargetExpr isGpu smemStrides i1)
+    | [i0, i1, i2] => .index nm (.binop "," (kExprToTargetExpr isGpu smemStrides i0)
+                                  (.binop "," (kExprToTargetExpr isGpu smemStrides i1)
+                                              (kExprToTargetExpr isGpu smemStrides i2)))
+    | _            => .unknown
   | .unop op a ptag =>
     let ta := kExprToTargetExpr isGpu smemStrides a
     if op == "i32" then .cast "i32" ta
@@ -357,7 +376,7 @@ def kExprToTargetExpr (isGpu : Bool) (smemStrides : List (String × Nat)) : KExp
     | .bf16 => .cast "from_bf16" idx
     | .f16  => .cast "from_f16" idx
     | _     => idx
-  | .loadSmem buf slotOpt idx swzOpt _ =>
+  | .loadSmem buf slotOpt idx swzOpt _ dt =>
     let idxT := kExprToTargetExpr isGpu smemStrides idx
     let idxSwz := match swzOpt with
       | some swz =>
@@ -371,7 +390,11 @@ def kExprToTargetExpr (isGpu : Bool) (smemStrides : List (String × Nat)) : KExp
         let stride := lookupSmemStride smemStrides buf
         .binop "+" (.binop "*" (kExprToTargetExpr isGpu smemStrides sl) (.litI (Int.ofNat stride))) idxSwz
       | none => idxSwz
-    .index buf fullIdx
+    let rawIdx := TargetExpr.index buf fullIdx
+    match dt with
+    | .bf16 => .cast "from_bf16" rawIdx
+    | .f16  => .cast "from_f16" rawIdx
+    | _     => rawIdx
   | .safeIdx op e bd =>
     let opStr := match op with | .clampIdx => "clamp_idx" | .wrapIdx => "wrap_idx"
     .binop opStr (.cast "i32" (kExprToTargetExpr isGpu smemStrides e))
@@ -518,27 +541,142 @@ inductive TargetBlockReduceSpec where
       (hasPostBarrier : Bool)
   deriving Repr
 
+/-- Single `unsigned int <dst> = bean_pack_<dt>x2(<sm0>[<idx0>], <sm1>[<idx1>]);` packing binding. -/
+structure TargetTcPackBind where
+  dstVar : String
+  dtype  : DType
+  smem0  : String
+  idx0   : TargetExpr
+  smem1  : String
+  idx1   : TargetExpr
+  deriving Repr
+
+/-- Complete CUDA PTX `mma.sync` branch inside `KTcMmaTile` (`#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)`). -/
+structure TargetTcPtxBranch where
+  archGuard : String
+  moExpr    : TargetExpr
+  noExpr    : TargetExpr
+  packs     : List TargetTcPackBind
+  ptxAsm    : String
+  outOps    : List (String × String)
+  inOps     : List (String × String)
+  deriving Repr
+
+/-- Complete portable FMA contraction branch (`#else` on CUDA, or main body on ROCm). -/
+structure TargetTcFmaBranch where
+  moExpr  : TargetExpr
+  noExpr  : TargetExpr
+  kkVar   : String
+  kkStart : TargetExpr
+  kkCmp   : String
+  kkEnd   : TargetExpr
+  kkStep  : TargetExpr
+  loads   : List (String × String × TargetExpr)
+  fmas    : List (String × TargetExpr × TargetExpr × TargetExpr)
+  deriving Repr
+
+/-- Complete executable specification of a `KTcMmaTile` loop (`for (int __ks = ...)`). -/
+structure TargetTcMmaSpec where
+  ksVar     : String
+  ksStart   : TargetExpr
+  ksCmp     : String
+  ksEnd     : TargetExpr
+  ksStep    : TargetExpr
+  ptxBranch : Option TargetTcPtxBranch
+  fmaBranch : TargetTcFmaBranch
+  deriving Repr
+
+/-- Exact parsed `KAsyncCopyG2S` emitted CUDA/ROCm block: verifies buffer, slot/row/col
+    XOR-swizzled destination index, GMEM tensor & offset, row/col bounds, alignment guard,
+    `cp.async.cg.shared.global` (16B) call on CUDA, AND portable elementwise fallback loop! -/
+structure TargetAsyncCopySpec where
+  bufName       : String
+  dstBaseExpr   : TargetExpr
+  gmemTensor    : String
+  gmemOffExpr   : TargetExpr
+  rowValidExpr  : TargetExpr
+  colBaseExpr   : TargetExpr
+  colBoundExpr  : TargetExpr
+  elems16       : Nat
+  alignedGuard  : Option String
+  hasCpAsync    : Bool
+  fallbackOk    : Bool
+  deriving Repr
+
+/-- Exact parsed `KTcMmaGrid` CUDA `sm_80+` PTX branch (`ldmatrix` / pack + `mma.sync`). -/
+structure TargetTcMmaGridPtxSpec where
+  useLdmatrix : Bool
+  aRegs       : Nat
+  bRegs       : Nat
+  aLoadBuf    : String
+  bLoadBuf    : String
+  aLoadIdx    : TargetExpr
+  bLoadIdx    : TargetExpr
+  swzMaskA    : Nat
+  swzMaskB    : Nat
+  fragReuse   : String
+  ptxAsm      : String
+  accArray    : String
+  mmaOuts     : List String
+  mmaIns      : List String
+  deriving Repr
+
+/-- Exact parsed `KTcMmaGrid` portable `<sm_80` / ROCm FMA fallback branch. -/
+structure TargetTcMmaGridFmaSpec where
+  kkVar     : String
+  kkStart   : TargetExpr
+  kkCmp     : String
+  kkEnd     : TargetExpr
+  kkStep    : TargetExpr
+  smemA     : String
+  smemB     : String
+  smemDtype : DType
+  swzMaskA  : Nat
+  swzMaskB  : Nat
+  accArray  : String
+  fmas      : List (TargetExpr × TargetExpr × TargetExpr × TargetExpr)
+  deriving Repr
+
+/-- Complete parsed `KTcMmaGrid` loop specification for independent Lean 4 validation. -/
+structure TargetTcMmaGridSpec where
+  ksVar     : String
+  ksStart   : TargetExpr
+  ksCmp     : String
+  ksEnd     : TargetExpr
+  ksStep    : TargetExpr
+  moExpr    : TargetExpr
+  noExpr    : TargetExpr
+  wmTiles   : Nat
+  wnTiles   : Nat
+  ptxBranch : Option TargetTcMmaGridPtxSpec
+  fmaBranch : TargetTcMmaGridFmaSpec
+  deriving Repr
+
 /-- Complete structured statement AST parsed directly from emitted C++/CUDA/ROCm kernel bodies.
     `unknownStmt` is fail-closed: any unrecognized line in emitted target code causes
     `checkTargetBodyMatch` to return `false`! -/
 inductive TargetStmt where
-  | declScalar  (ty : String) (name : String) (init : Option TargetExpr)
-  | declArray   (ty : String) (name : String) (dims : List Nat) (initVal : Option TargetExpr)
-  | declSmem    (name : String) (isDynamic : Bool) (elems : Nat)
-  | assign      (lhs rhs : TargetExpr)
-  | storeGmem   (tensorName : String) (isAtomic : Bool) (offsetExpr valExpr : TargetExpr)
-  | storeSmem   (bufName : String) (idxExpr valExpr : TargetExpr)
-  | vecLoad     (tensorName : String) (baseOff vecIdx : TargetExpr) (dstVars : List String) (dtype : DType := .f32)
-  | vecStore    (tensorName : String) (baseOff vecIdx : TargetExpr) (vals : List TargetExpr) (dtype : DType := .f32)
-  | forLoop     (var : String) (startExpr endExpr stepExpr : TargetExpr) (cmpOp : String) (body : List TargetStmt)
-  | ifStmt      (cond : TargetExpr) (thenBody elseBody : List TargetStmt)
-  | earlyReturn (cond : TargetExpr)
+  | declScalar    (ty : String) (name : String) (init : Option TargetExpr)
+  | declArray     (ty : String) (name : String) (dims : List Nat) (initVal : Option TargetExpr)
+  | declSmem      (name : String) (isDynamic : Bool) (elems : Nat)
+  | assign        (lhs rhs : TargetExpr)
+  | storeGmem     (tensorName : String) (isAtomic : Bool) (offsetExpr valExpr : TargetExpr)
+  | storeSmem     (bufName : String) (idxExpr valExpr : TargetExpr)
+  | asyncCopyG2S  (spec : TargetAsyncCopySpec)
+  | asyncCommit
+  | asyncWait     (waitGroups : Nat)
+  | vecLoad       (tensorName : String) (baseOff vecIdx : TargetExpr) (dstVars : List String) (dtype : DType := .f32)
+  | vecStore      (tensorName : String) (baseOff vecIdx : TargetExpr) (vals : List TargetExpr) (dtype : DType := .f32)
+  | forLoop       (var : String) (startExpr endExpr stepExpr : TargetExpr) (cmpOp : String) (body : List TargetStmt)
+  | ifStmt        (cond : TargetExpr) (thenBody elseBody : List TargetStmt)
+  | earlyReturn   (cond : TargetExpr)
   | ctaBarrier
-  | accum       (op : TargetAccumOp) (dstExpr srcExpr : TargetExpr)
-  | warpReduce  (spec : TargetWarpReduceSpec)
-  | blockReduce (blkSize warpSize : Nat) (smemBuf : String) (spec : TargetBlockReduceSpec)
-  | tcMmaLoop   (bk : Nat) (smemA smemB : String) (accVars : List String) (dtype : Option DType := none)
-  | unknownStmt (snippet : String)
+  | accum         (op : TargetAccumOp) (dstExpr srcExpr : TargetExpr)
+  | warpReduce    (spec : TargetWarpReduceSpec)
+  | blockReduce   (blkSize warpSize : Nat) (smemBuf : String) (spec : TargetBlockReduceSpec)
+  | tcMmaLoop     (spec : TargetTcMmaSpec)
+  | tcMmaGridLoop (spec : TargetTcMmaGridSpec)
+  | unknownStmt   (snippet : String)
   deriving Repr
 
 structure TargetModule where
@@ -625,9 +763,14 @@ def kStmtUsesCheckedIdiv : KStmt → Bool
     kExprUsesCheckedIdiv s || kExprUsesCheckedIdiv e || kExprUsesCheckedIdiv st ||
     kStmtsUsesCheckedIdiv body
   | .storeGmem _ off val _ _ _ _ => kExprUsesCheckedIdiv off || kExprUsesCheckedIdiv val
-  | .storeSmem _ sl idx val _ _ _ =>
+  | .storeSmem _ sl idx val _ _ _ _ =>
     (match sl with | some s => kExprUsesCheckedIdiv s | none => false) ||
     kExprUsesCheckedIdiv idx || kExprUsesCheckedIdiv val
+  | .asyncCopyG2S _ sl r vc _ goff rv cb cbd _ _ _ _ _ _ =>
+    (match sl with | some s => kExprUsesCheckedIdiv s | none => false) ||
+    kExprUsesCheckedIdiv r || kExprUsesCheckedIdiv vc || kExprUsesCheckedIdiv goff ||
+    kExprUsesCheckedIdiv rv || kExprUsesCheckedIdiv cb || kExprUsesCheckedIdiv cbd
+  | .asyncCommit | .asyncWait _ => false
   | .monoidCombine _ _ srcs _ => kExprListUsesCheckedIdiv srcs
   | .vecStorePack _ _ _ _ vals _ _ => kExprListUsesCheckedIdiv vals
   | .avx2DotAccum _ _ lo _ ro _ _ _ _ => kExprUsesCheckedIdiv lo || kExprUsesCheckedIdiv ro
@@ -770,16 +913,20 @@ mutual
 def collectKIRAccumFactsStmt (isGpu : Bool) (ss : List (String × Nat)) : KStmt → List TargetAccumFact
   | .monoidCombine km dsts srcs fm =>
     collectMonoidCombineAccums isGpu ss fm km.components dsts srcs
-  | .avx2DotAccum acc ltn loff rtn roff klen _ ldt rdt =>
+  | .avx2DotAccum acc ltn loff rtn roff klen sw ldt rdt =>
     let dop :=
       if ldt == .bf16 && rdt == .bf16 then TargetAccumOp.dotAccumBF16
       else if ldt == .f16 && rdt == .f16 then TargetAccumOp.dotAccumF16
       else TargetAccumOp.dotAccum
+    let kTail :=
+      if dop == TargetAccumOp.dotAccum then
+        TargetExpr.binop "," (kExprToTargetExpr isGpu ss klen) (.litI (Int.ofNat sw))
+      else
+        kExprToTargetExpr isGpu ss klen
     [{ op := dop,
        dstExpr := kExprToTargetExpr isGpu ss acc,
        srcExpr := .binop "," (.index ltn (kExprToTargetExpr isGpu ss loff))
-                             (.binop "," (.index rtn (kExprToTargetExpr isGpu ss roff))
-                                         (kExprToTargetExpr isGpu ss klen)) }]
+                             (.binop "," (.index rtn (kExprToTargetExpr isGpu ss roff)) kTail) }]
   | .assign lhs (.fma a b c _) =>
     [{ op := .fmaAssign,
        dstExpr := kExprToTargetExpr isGpu ss lhs,
@@ -1143,135 +1290,419 @@ def checkBlockReduceSpec (isGpu : Bool) (ss : List (String × Nat))
   else
     false
 
+def checkTcPackBindEq (e a : TargetTcPackBind) : Bool :=
+  (e.dstVar == a.dstVar) &&
+  (e.dtype == a.dtype) &&
+  (e.smem0 == a.smem0) &&
+  targetExprEq e.idx0 a.idx0 &&
+  (e.smem1 == a.smem1) &&
+  targetExprEq e.idx1 a.idx1
+
+def checkTcPackBindListEq : List TargetTcPackBind → List TargetTcPackBind → Bool
+  | [], [] => true
+  | e :: r1, a :: r2 => checkTcPackBindEq e a && checkTcPackBindListEq r1 r2
+  | _, _ => false
+
+def checkTcLoadListEq :
+    List (String × String × TargetExpr) → List (String × String × TargetExpr) → Bool
+  | [], [] => true
+  | (d1, s1, i1) :: r1, (d2, s2, i2) :: r2 =>
+    (d1 == d2) && (s1 == s2) && targetExprEq i1 i2 && checkTcLoadListEq r1 r2
+  | _, _ => false
+
+def checkTcFmaListEq :
+    List (String × TargetExpr × TargetExpr × TargetExpr) →
+    List (String × TargetExpr × TargetExpr × TargetExpr) → Bool
+  | [], [] => true
+  | (d1, a1, b1, c1) :: r1, (d2, a2, b2, c2) :: r2 =>
+    (d1 == d2) && targetExprEq a1 a2 && targetExprEq b1 b2 && targetExprEq c1 c2 &&
+    checkTcFmaListEq r1 r2
+  | _, _ => false
+
+def expectedTcPackIdx (bkI rowE : TargetExpr) (kOff : Int) : TargetExpr :=
+  let base := TargetExpr.binop "+"
+    (.binop "+" (.binop "*" rowE bkI) (.var "__ks"))
+    (.binop "*" (.litI 2) (.var "mt"))
+  if kOff == 0 then base else .binop "+" base (.litI kOff)
+
+def expectedTcFmaIdx (bkI rowE : TargetExpr) : TargetExpr :=
+  .binop "+" (.binop "+" (.binop "*" rowE bkI) (.var "__ks")) (.var "__kk")
+
+def checkTcMmaSpec (arch : TargetArch) (ss : List (String × Nat))
+    (accs : List String) (sa sb : String) (dt : DType) (bk : Nat)
+    (warpMOff warpNOff : KExpr) (spec : TargetTcMmaSpec) : Bool :=
+  match accs with
+  | [d0, d1, d2, d3] =>
+    if !(dt == .bf16 || dt == .f16) || bk == 0 || bk % 16 != 0 then false else
+    let moT := kExprToTargetExpr true ss warpMOff
+    let noT := kExprToTargetExpr true ss warpNOff
+    let bkI := TargetExpr.litI (Int.ofNat bk)
+    let outerOk :=
+      (spec.ksVar == "__ks") &&
+      targetExprEq (.litI 0) spec.ksStart &&
+      (spec.ksCmp == "<") &&
+      targetExprEq bkI spec.ksEnd &&
+      targetExprEq (.litI 16) spec.ksStep
+    -- PTX `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)` branch (required on CUDA, forbidden on ROCm)
+    let ptxOk := match arch, spec.ptxBranch with
+      | .cuda, some pb =>
+        let rowA0 := TargetExpr.binop "+" (.var "__mo") (.var "mg")
+        let rowA1 := TargetExpr.binop "+" rowA0 (.litI 8)
+        let rowB  := TargetExpr.binop "+" (.var "__no") (.var "mg")
+        let expPacks : List TargetTcPackBind := [
+          { dstVar := "__a0", dtype := dt, smem0 := sa, idx0 := expectedTcPackIdx bkI rowA0 0, smem1 := sa, idx1 := expectedTcPackIdx bkI rowA0 1 },
+          { dstVar := "__a1", dtype := dt, smem0 := sa, idx0 := expectedTcPackIdx bkI rowA1 0, smem1 := sa, idx1 := expectedTcPackIdx bkI rowA1 1 },
+          { dstVar := "__a2", dtype := dt, smem0 := sa, idx0 := expectedTcPackIdx bkI rowA0 8, smem1 := sa, idx1 := expectedTcPackIdx bkI rowA0 9 },
+          { dstVar := "__a3", dtype := dt, smem0 := sa, idx0 := expectedTcPackIdx bkI rowA1 8, smem1 := sa, idx1 := expectedTcPackIdx bkI rowA1 9 },
+          { dstVar := "__b0", dtype := dt, smem0 := sb, idx0 := expectedTcPackIdx bkI rowB  0, smem1 := sb, idx1 := expectedTcPackIdx bkI rowB  1 },
+          { dstVar := "__b1", dtype := dt, smem0 := sb, idx0 := expectedTcPackIdx bkI rowB  8, smem1 := sb, idx1 := expectedTcPackIdx bkI rowB  9 }
+        ]
+        let ptxDt := match dt with | .bf16 => "bf16" | _ => "f16"
+        let expAsm := "mma.sync.aligned.m16n8k16.row.col.f32." ++ ptxDt ++ "." ++ ptxDt ++ ".f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        let expOuts := [("+f", d0), ("+f", d1), ("+f", d2), ("+f", d3)]
+        let expIns  := [("r", "__a0"), ("r", "__a1"), ("r", "__a2"), ("r", "__a3"), ("r", "__b0"), ("r", "__b1")]
+        (pb.archGuard == "defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)") &&
+        targetExprEq moT pb.moExpr &&
+        targetExprEq noT pb.noExpr &&
+        checkTcPackBindListEq expPacks pb.packs &&
+        (pb.ptxAsm == expAsm) &&
+        (pb.outOps == expOuts) &&
+        (pb.inOps == expIns)
+      | .rocm, none => true
+      | _, _ => false
+    -- Portable FMA contraction branch (`#else` on CUDA, main body on ROCm)
+    let fb := spec.fmaBranch
+    let rowFmaA0 := TargetExpr.binop "+" (.var "__mo") (.var "mg")
+    let rowFmaA1 := TargetExpr.binop "+" rowFmaA0 (.litI 8)
+    let rowFmaB0 := TargetExpr.binop "+" (.var "__no") (.binop "*" (.litI 2) (.var "mt"))
+    let rowFmaB1 := TargetExpr.binop "+" rowFmaB0 (.litI 1)
+    let expLoads : List (String × String × TargetExpr) := [
+      ("__va0", sa, expectedTcFmaIdx bkI rowFmaA0),
+      ("__va1", sa, expectedTcFmaIdx bkI rowFmaA1),
+      ("__vb0", sb, expectedTcFmaIdx bkI rowFmaB0),
+      ("__vb1", sb, expectedTcFmaIdx bkI rowFmaB1)
+    ]
+    let expFmas : List (String × TargetExpr × TargetExpr × TargetExpr) := [
+      (d0, .var "__va0", .var "__vb0", .var d0),
+      (d1, .var "__va0", .var "__vb1", .var d1),
+      (d2, .var "__va1", .var "__vb0", .var d2),
+      (d3, .var "__va1", .var "__vb1", .var d3)
+    ]
+    let fmaOk :=
+      targetExprEq moT fb.moExpr &&
+      targetExprEq noT fb.noExpr &&
+      (fb.kkVar == "__kk") &&
+      targetExprEq (.litI 0) fb.kkStart &&
+      (fb.kkCmp == "<") &&
+      targetExprEq (.litI 16) fb.kkEnd &&
+      targetExprEq (.litI 1) fb.kkStep &&
+      checkTcLoadListEq expLoads fb.loads &&
+      checkTcFmaListEq expFmas fb.fmas
+    outerOk && ptxOk && fmaOk
+  | _ => false
+
 /-- Lockstep structural & semantic matcher between executable `KStmt` list and parsed
     emitted `TargetStmt` list!
     Every single loop (`var`, `start`, `cmpOp == "<"`, `end_`, **`step`**), branch (`cond`,
-    `thenBody`, `elseBody`), `earlyReturn`, scalar/array/SMEM declaration, assignment,
-    store, vector load/store dtype, monoid init/combine, dot-accum, warp/block reduction
-    (including shuffle loops, leader stores, cross-warp merge loops, SMEM tree loops,
-    operators, strides, SMEM indices, and broadcasts), TC MMA loop, and barrier
-    must match in exact order! Any `unknownStmt` immediately fails closed (`false`). -/
-def checkTargetBodyList (isGpu : Bool) (ss : List (String × Nat))
+    `thenBody`, `elseBody`), `earlyReturn`, scalar/array/SMEM declaration (including dynamic
+    SMEM byte offsets), assignment, store, vector load/store dtype, monoid init/combine,
+    dot-accum, warp/block reduction (including shuffle loops, leader stores, cross-warp merge
+    loops, SMEM tree loops, operators, strides, SMEM indices, and broadcasts), complete TC MMA
+    loop (PTX packing/operands AND fallback loop/FMAs), and barrier must match in exact order!
+    Any `unknownStmt` immediately fails closed (`false`). -/
+def expectedAsyncDstBase (ss : List (String × Nat)) (buf : String)
+    (slotOpt : Option KExpr) (rowE vcE : KExpr) (dt : DType) (rowStride swzMask : Nat) : TargetExpr :=
+  let shift16 : Int := if dt == .f16 || dt == .bf16 then 3 else 2
+  let rT := kExprToTargetExpr true ss rowE
+  let vcT := kExprToTargetExpr true ss vcE
+  let swzVc :=
+    if swzMask > 0 then .binop "^" vcT (.binop "&" rT (.litI (Int.ofNat swzMask)))
+    else vcT
+  let rowOff := TargetExpr.binop "*" rT (.litI (Int.ofNat rowStride))
+  let colOff := TargetExpr.binop "<<" swzVc (.litI shift16)
+  match slotOpt with
+  | some sl =>
+    let stride := lookupSmemStride ss buf
+    .binop "+" (.binop "+" (.binop "*" (kExprToTargetExpr true ss sl) (.litI (Int.ofNat stride))) rowOff) colOff
+  | none => .binop "+" rowOff colOff
+
+def checkAsyncCopySpec (arch : TargetArch) (ss : List (String × Nat))
+    (buf : String) (slotOpt : Option KExpr) (rowE vcE : KExpr)
+    (gmemT : String) (gmemOff rvE cbE cbdE : KExpr)
+    (dt : DType) (rowStride swzMask : Nat) (alGuard : Option String)
+    (tSpec : TargetAsyncCopySpec) : Bool :=
+  let elems16 := if dt == .f16 || dt == .bf16 then 8 else 4
+  let expDst := expectedAsyncDstBase ss buf slotOpt rowE vcE dt rowStride swzMask
+  let archAsyncOk := match arch with
+    | .cuda => tSpec.hasCpAsync && (tSpec.alignedGuard == alGuard)
+    | .rocm => !tSpec.hasCpAsync && (tSpec.alignedGuard == none)
+    | .cpu  => false
+  (tSpec.bufName == buf) &&
+  (tSpec.gmemTensor == gmemT) &&
+  (tSpec.elems16 == elems16) &&
+  archAsyncOk &&
+  tSpec.fallbackOk &&
+  targetExprEq expDst tSpec.dstBaseExpr &&
+  targetExprEq (kExprToTargetExpr true ss gmemOff) tSpec.gmemOffExpr &&
+  targetExprEq (kExprToTargetExpr true ss rvE) tSpec.rowValidExpr &&
+  targetExprEq (kExprToTargetExpr true ss cbE) tSpec.colBaseExpr &&
+  targetExprEq (kExprToTargetExpr true ss cbdE) tSpec.colBoundExpr
+
+def checkTcGridFmaListEq :
+    List (TargetExpr × TargetExpr × TargetExpr × TargetExpr) →
+    List (TargetExpr × TargetExpr × TargetExpr × TargetExpr) → Bool
+  | [], [] => true
+  | (d1, a1, b1, c1) :: r1, (d2, a2, b2, c2) :: r2 =>
+    targetExprEq d1 d2 && targetExprEq a1 a2 && targetExprEq b1 b2 && targetExprEq c1 c2 &&
+    checkTcGridFmaListEq r1 r2
+  | _, _ => false
+
+def expectedTcGridLdmatrixIdx (ss : List (String × Nat)) (buf : String)
+    (slotOpt : Option KExpr) (rVar k8Var : String) (bk swzMask : Nat) : TargetExpr :=
+  let k8Swz :=
+    if swzMask > 0 then .binop "^" (.var k8Var) (.binop "&" (.var rVar) (.litI (Int.ofNat swzMask)))
+    else .var k8Var
+  let rowOff := TargetExpr.binop "*" (.var rVar) (.litI (Int.ofNat bk))
+  let colOff := TargetExpr.binop "<<" k8Swz (.litI 3)
+  match slotOpt with
+  | some sl =>
+    let stride := lookupSmemStride ss buf
+    .binop "+" (.binop "+" (.binop "*" (kExprToTargetExpr true ss sl) (.litI (Int.ofNat stride))) rowOff) colOff
+  | none => .binop "+" rowOff colOff
+
+def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
+    (accArr sa sb : String) (dt sdt : DType) (bk wmT wnT : Nat)
+    (wmE wnE : KExpr) (slA slB : Option KExpr) (mK swzA swzB : Nat)
+    (useLdm : Bool) (fragR : String) (tSpec : TargetTcMmaGridSpec) : Bool :=
+  let moT := kExprToTargetExpr true ss wmE
+  let noT := kExprToTargetExpr true ss wnE
+  let outerOk :=
+    (tSpec.ksVar == "__ks") &&
+    targetExprEq (.litI 0) tSpec.ksStart &&
+    (tSpec.ksCmp == "<") &&
+    targetExprEq (.litI (Int.ofNat bk)) tSpec.ksEnd &&
+    targetExprEq (.litI (Int.ofNat mK)) tSpec.ksStep &&
+    targetExprEq moT tSpec.moExpr &&
+    targetExprEq noT tSpec.noExpr &&
+    (tSpec.wmTiles == wmT) &&
+    (tSpec.wnTiles == wnT)
+  let ptxDt := if dt == .bf16 then "bf16" else "f16"
+  let expAsm :=
+    if mK == 16 then
+      "mma.sync.aligned.m16n8k16.row.col.f32." ++ ptxDt ++ "." ++ ptxDt ++ ".f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+    else
+      "mma.sync.aligned.m16n8k8.row.col.f32." ++ ptxDt ++ "." ++ ptxDt ++ ".f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+  let expOuts : List String := [
+    accArr ++ "[__tm][__tn][0]", accArr ++ "[__tm][__tn][1]",
+    accArr ++ "[__tm][__tn][2]", accArr ++ "[__tm][__tn][3]"
+  ]
+  let expIns : List String :=
+    if mK == 16 then
+      ["__fA[__tm][0]", "__fA[__tm][1]", "__fA[__tm][2]", "__fA[__tm][3]", "__fB[__tn][0]", "__fB[__tn][1]"]
+    else
+      ["__fA[__tm][0]", "__fA[__tm][1]", "__fB[__tn][0]"]
+  let expUseLdm := (sdt == .bf16 || sdt == .f16) && useLdm
+  let ptxOk := match arch, tSpec.ptxBranch with
+    | .cuda, some ptx =>
+      let idxOk :=
+        if expUseLdm then
+          targetExprEq (expectedTcGridLdmatrixIdx ss sa slA "__rA" "__k8A" bk swzA) ptx.aLoadIdx &&
+          targetExprEq (expectedTcGridLdmatrixIdx ss sb slB "__rB" "__k8B" bk swzB) ptx.bLoadIdx
+        else true
+      (ptx.useLdmatrix == expUseLdm) &&
+      (ptx.aRegs == (if mK == 16 then 4 else 2)) &&
+      (ptx.bRegs == (if mK == 16 then 2 else 1)) &&
+      (ptx.aLoadBuf == sa) && (ptx.bLoadBuf == sb) &&
+      (ptx.swzMaskA == swzA) && (ptx.swzMaskB == swzB) &&
+      (ptx.fragReuse == fragR) &&
+      (ptx.ptxAsm == expAsm) &&
+      (ptx.accArray == accArr) &&
+      (ptx.mmaOuts == expOuts) &&
+      (ptx.mmaIns == expIns) &&
+      idxOk
+    | .rocm, none => true
+    | _, _ => false
+  let fb := tSpec.fmaBranch
+  let accRef (s : Nat) : TargetExpr :=
+    .index accArr (.binop "," (.var "__tm") (.binop "," (.var "__tn") (.litI (Int.ofNat s))))
+  let va0 : TargetExpr := .index "__va0" (.var "__tm")
+  let va1 : TargetExpr := .index "__va1" (.var "__tm")
+  let vb0 : TargetExpr := .index "__vb0" (.var "__tn")
+  let vb1 : TargetExpr := .index "__vb1" (.var "__tn")
+  let expFmas : List (TargetExpr × TargetExpr × TargetExpr × TargetExpr) := [
+    (accRef 0, va0, vb0, accRef 0),
+    (accRef 1, va0, vb1, accRef 1),
+    (accRef 2, va1, vb0, accRef 2),
+    (accRef 3, va1, vb1, accRef 3)
+  ]
+  let fmaOk :=
+    (fb.kkVar == "__kk") &&
+    targetExprEq (.litI 0) fb.kkStart &&
+    (fb.kkCmp == "<") &&
+    targetExprEq (.litI (Int.ofNat mK)) fb.kkEnd &&
+    targetExprEq (.litI 1) fb.kkStep &&
+    (fb.smemA == sa) && (fb.smemB == sb) &&
+    (fb.smemDtype == sdt) &&
+    (fb.swzMaskA == swzA) && (fb.swzMaskB == swzB) &&
+    (fb.accArray == accArr) &&
+    checkTcGridFmaListEq expFmas fb.fmas
+  outerOk && ptxOk && fmaOk
+
+def checkTargetBodyList (arch : TargetArch) (isGpu : Bool) (ss dynOffs : List (String × Nat))
     (isAlg usesCheckedIdiv : Bool)
     (sub : List KStmt → List TargetStmt → Bool) :
     List KStmt → List TargetStmt → Bool
   | [], [] => true
   | .declSmem nm _ elems stages _ dyn :: ksRest, .declSmem tnm tdyn telems :: tsRest =>
-    (nm == tnm) && (dyn == tdyn) && (if dyn then true else telems == elems * stages) &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    let offOrElemsOk :=
+      if dyn then telems == lookupSmemStride dynOffs nm
+      else telems == elems * stages
+    (nm == tnm) && (dyn == tdyn) && offOrElemsOk &&
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .declScalar nm dt initOpt :: ksRest, .declScalar tty tnm tinitOpt :: tsRest =>
     let initOk := match initOpt, tinitOpt with
       | none, none => true
       | some ki, some ti => targetExprEq (kExprToTargetExpr isGpu ss ki) ti
       | _, _ => false
     (dtypeToCStr dt == tty) && (nm == tnm) && initOk &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .declArray nm dt dims initOpt :: ksRest, .declArray tty tnm tdims tinitOpt :: tsRest =>
     let initOk := match initOpt, tinitOpt with
       | none, none => true
       | some ki, some ti => targetExprEq (kExprToTargetExpr isGpu ss ki) ti
       | _, _ => false
     (dtypeToCStr dt == tty) && (nm == tnm) && (dims == tdims) && initOk &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .assign l r :: ksRest, .assign tl tr :: tsRest =>
     targetExprEq (kExprToTargetExpr isGpu ss l) tl &&
     targetExprEq (kExprToTargetExpr isGpu ss r) tr &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .assign l (.fma a b c _) :: ksRest, .accum .fmaAssign td ts :: tsRest =>
     targetExprEq (kExprToTargetExpr isGpu ss l) td &&
     targetExprEq (.fma (kExprToTargetExpr isGpu ss a) (kExprToTargetExpr isGpu ss b) (kExprToTargetExpr isGpu ss c)) ts &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .assign l (.binop "+" a b pt) :: ksRest, .accum .addAssign td ts :: tsRest =>
     targetExprEq (kExprToTargetExpr isGpu ss l) td &&
     targetExprEq (kExprToTargetExpr isGpu ss (.binop "+" a b pt)) ts &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .earlyReturn c _ :: ksRest, .earlyReturn tc :: tsRest =>
     targetExprEq (kExprToTargetExpr isGpu ss c) tc &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .ifStmt c _ tb eb :: ksRest, .ifStmt tc ttb teb :: tsRest =>
     targetExprEq (kExprToTargetExpr isGpu ss c) tc &&
     sub tb ttb && sub eb teb &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .loop v s e step body _ _ _ _ _ :: ksRest, .forLoop tv ts te tstep tcmp tbody :: tsRest =>
     (v == tv) && (tcmp == "<") &&
     targetExprEq (kExprToTargetExpr isGpu ss s) ts &&
     targetExprEq (kExprToTargetExpr isGpu ss e) te &&
     targetExprEq (kExprToTargetExpr isGpu ss step) tstep &&
     sub body tbody &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .ctaBarrier :: ksRest, .ctaBarrier :: tsRest =>
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
-  | .storeSmem buf sl idx val swzOpt _ _ :: ksRest, .storeSmem tbuf tidx tval :: tsRest =>
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
+  | .asyncCommit :: ksRest, ts =>
+    match arch, ts with
+    | .cuda, .asyncCommit :: tsRest =>
+      checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
+    | .rocm, _ =>
+      checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest ts
+    | _, _ => false
+  | .asyncWait wg :: ksRest, ts =>
+    match arch, ts with
+    | .cuda, .asyncWait twg :: tsRest =>
+      (wg == twg) &&
+      checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
+    | .rocm, _ =>
+      checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest ts
+    | _, _ => false
+  | .asyncCopyG2S buf sl r vc gt goff rv cb cbd dt stride swz alG _ _ :: ksRest, .asyncCopyG2S tSpec :: tsRest =>
+    checkAsyncCopySpec arch ss buf sl r vc gt goff rv cb cbd dt stride swz alG tSpec &&
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
+  | .storeSmem buf sl idx val swzOpt _ _ dt :: ksRest, .storeSmem tbuf tidx tval :: tsRest =>
+    let expVal := match dt with
+      | .bf16 => TargetExpr.cast "to_bf16" (kExprToTargetExpr isGpu ss val)
+      | .f16  => TargetExpr.cast "to_f16" (kExprToTargetExpr isGpu ss val)
+      | _     => kExprToTargetExpr isGpu ss val
     (buf == tbuf) &&
     targetExprEq (kStoreSmemIdxTarget isGpu ss buf sl idx swzOpt) tidx &&
-    targetExprEq (kExprToTargetExpr isGpu ss val) tval &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    targetExprEq expVal tval &&
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .storeGmem tn off val dt isAt _ _ :: ksRest, .storeGmem ttn tisAt toff tval :: tsRest =>
     (tn == ttn) && (isAt == tisAt) &&
     targetExprEq (kExprToTargetExpr isGpu ss off) toff &&
     targetExprEq (expectedStoreValTarget isGpu ss isAlg usesCheckedIdiv dt val) tval &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .vecLoadPack tn base vidx vw dsts dt :: ksRest, .vecLoad ttn tbase tvidx tdsts tdt :: tsRest =>
     (tn == ttn) && (dt == tdt) && (dsts == tdsts) && (dsts.length == vw) &&
     targetExprEq (kExprToTargetExpr isGpu ss base) tbase &&
     targetExprEq (kExprToTargetExpr isGpu ss vidx) tvidx &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .vecStorePack tn base vidx vw vals _ dt :: ksRest, .vecStore ttn tbase tvidx tvals tdt :: tsRest =>
     (tn == ttn) && (dt == tdt) && (tvals.length == vw) &&
     targetExprEq (kExprToTargetExpr isGpu ss base) tbase &&
     targetExprEq (kExprToTargetExpr isGpu ss vidx) tvidx &&
     targetExprListEq (vals.map (kExprToTargetExpr isGpu ss)) tvals &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .monoidInit km vars :: ksRest, ts =>
     let expected := collectMonoidInitAssigns isGpu ss km.components vars
     if expected.isEmpty then false else
     match matchTargetAssignPrefix expected ts with
-    | some tsRest => checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    | some tsRest => checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
     | none => false
   | .monoidCombine km dsts srcs fm :: ksRest, ts =>
     let expected := collectMonoidCombineAccums isGpu ss fm km.components dsts srcs
     if expected.isEmpty then false else
     match matchTargetAccumPrefix expected ts with
-    | some tsRest => checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    | some tsRest => checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
     | none => false
-  | .avx2DotAccum acc ltn loff rtn roff klen _ ldt rdt :: ksRest, .accum top td ts :: tsRest =>
+  | .avx2DotAccum acc ltn loff rtn roff klen sw ldt rdt :: ksRest, .accum top td ts :: tsRest =>
     let expOp :=
       if ldt == .bf16 && rdt == .bf16 then TargetAccumOp.dotAccumBF16
       else if ldt == .f16 && rdt == .f16 then TargetAccumOp.dotAccumF16
       else TargetAccumOp.dotAccum
+    let kTail :=
+      if expOp == TargetAccumOp.dotAccum then
+        TargetExpr.binop "," (kExprToTargetExpr isGpu ss klen) (.litI (Int.ofNat sw))
+      else
+        kExprToTargetExpr isGpu ss klen
     let expSrc := TargetExpr.binop ","
       (.index ltn (kExprToTargetExpr isGpu ss loff))
-      (.binop "," (.index rtn (kExprToTargetExpr isGpu ss roff)) (kExprToTargetExpr isGpu ss klen))
+      (.binop "," (.index rtn (kExprToTargetExpr isGpu ss roff)) kTail)
     (top == expOp) &&
     targetExprEq (kExprToTargetExpr isGpu ss acc) td &&
     targetExprEq expSrc ts &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .warpReduce km vars _ fm ws :: ksRest, .warpReduce tSpec :: tsRest =>
     checkWarpReduceSpec isGpu ss km vars fm ws tSpec &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .blockReduce km vars sm blk mode fm ws :: ksRest, .blockReduce tblk tws tsm tSpec :: tsRest =>
     (tblk == blk) && (tws == ws) && (tsm == sm) &&
     checkBlockReduceSpec isGpu ss km vars sm blk mode fm ws tSpec &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
-  | .tcMmaTile accs sa sb dt bk _ _ _ :: ksRest, .tcMmaLoop tbk tsa tsb taccs tdtOpt :: tsRest =>
-    let dtOk := match tdtOpt with | none => true | some tdt => tdt == dt
-    (tbk == bk) && (tsa == sa) && (tsb == sb) && (taccs == accs) && dtOk &&
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
+  | .tcMmaTile accs sa sb dt bk wm wn _ :: ksRest, .tcMmaLoop tSpec :: tsRest =>
+    checkTcMmaSpec arch ss accs sa sb dt bk wm wn tSpec &&
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
+  | .tcMmaGrid acc sa sb dt sdt _ _ bk wmT wnT wm wn slA slB _ _ mK swzA swzB uLdm fragR _ _ _ _ :: ksRest, .tcMmaGridLoop tSpec :: tsRest =>
+    checkTcMmaGridSpec arch ss acc sa sb dt sdt bk wmT wnT wm wn slA slB mK swzA swzB uLdm fragR tSpec &&
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | _, _ => false
 
-def checkTargetBodyDepth (isGpu : Bool) (ss : List (String × Nat))
+def checkTargetBodyDepth (arch : TargetArch) (isGpu : Bool) (ss dynOffs : List (String × Nat))
     (isAlg usesCheckedIdiv : Bool) : Nat → List KStmt → List TargetStmt → Bool
   | 0, _, _ => false
   | d + 1, ks, ts =>
-    checkTargetBodyList isGpu ss isAlg usesCheckedIdiv
-      (checkTargetBodyDepth isGpu ss isAlg usesCheckedIdiv d) ks ts
+    checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv
+      (checkTargetBodyDepth arch isGpu ss dynOffs isAlg usesCheckedIdiv d) ks ts
 
 def checkTargetBodyMatch (kir : KProgram) (tgt : TargetModule) : Bool :=
-  let isGpu := match kir.launch.target with | .cpu => false | _ => true
+  let arch := kir.launch.target
+  let isGpu := match arch with | .cpu => false | _ => true
   let ss := collectSmemStrides kir.body
+  let dynOffs := collectDynSmemOffsets kir.body
   let isAlg := kirIsAlg kir
   let usesCheckedIdiv := kStmtsUsesCheckedIdiv kir.body
-  checkTargetBodyDepth isGpu ss isAlg usesCheckedIdiv 32 kir.body tgt.body
+  checkTargetBodyDepth arch isGpu ss dynOffs isAlg usesCheckedIdiv 32 kir.body tgt.body
 
 /-- Every emitted target store MUST match an executable KIR store's tensor, atomicity,
     ordered LHS offset AST, AND ordered RHS value AST (including casts) — both directions! -/
@@ -1935,10 +2366,11 @@ private theorem evalTargetKExpr_eq_evalMLKExpr {V : Type} (M : ArithModel V) (ss
       | fault _ => rfl
       | ok v => exact ihB rest (st.setVar nm v) (by simp at hsz; omega) hDir.2
 
-private theorem checkTargetBodyDepth_exec_sound {V : Type} (M : ArithModel V) (ss : List (String × Nat)) :
+private theorem checkTargetBodyDepth_exec_sound {V : Type} (M : ArithModel V)
+    (arch : TargetArch) (ss dynOffs : List (String × Nat)) :
     ∀ (d : Nat) (ks : List KStmt) (ts : List TargetStmt) (st : MLKIRState V),
       isDirectExecKStmts ks = true →
-      checkTargetBodyDepth false ss false false d ks ts = true →
+      checkTargetBodyDepth arch false ss dynOffs false false d ks ts = true →
       evalTargetStmts M st ts = evalMLKStmts M st ks := by
   intro d
   induction d with
@@ -2030,7 +2462,7 @@ private theorem checkTargetBodyDepth_exec_sound {V : Type} (M : ArithModel V) (s
                       | fault _ => rfl
                       | ok v => exact ihk tRest (st.updateVar nm v) hRestDir hRest
                     · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
-                  · have hF : checkTargetBodyDepth false ss false false (d + 1)
+                  · have hF : checkTargetBodyDepth arch false ss dynOffs false false (d + 1)
                         (.assign (.var nm) (.binop bop a b pt) :: kRest)
                         (.accum .addAssign td tr :: tRest) = false := by
                       unfold checkTargetBodyDepth checkTargetBodyList; simp [hPlus]
@@ -2213,10 +2645,12 @@ private theorem checkTargetBodyDepth_exec_sound {V : Type} (M : ArithModel V) (s
                 | vF _ | vB _ => rfl
             · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
           | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
-      | declArray _ _ _ _ | declSmem _ _ _ _ _ _ | ctaBarrier | storeSmem _ _ _ _ _ _ _
+      | declArray _ _ _ _ | declSmem _ _ _ _ _ _ | ctaBarrier | storeSmem _ _ _ _ _ _ _ _
+      | asyncCopyG2S _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ | asyncCommit | asyncWait _
       | vecLoadPack _ _ _ _ _ _ | vecStorePack _ _ _ _ _ _ _ | monoidInit _ _ | monoidCombine _ _ _ _
       | avx2DotAccum _ _ _ _ _ _ _ _ _ | warpReduce _ _ _ _ _ | blockReduce _ _ _ _ _ _ _
-      | tcMmaTile _ _ _ _ _ _ _ _ => simp [isDirectExecKStmt] at hkDir
+      | tcMmaTile _ _ _ _ _ _ _ _ | tcMmaGrid _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+        simp [isDirectExecKStmt] at hkDir
 
 def validateTargetDirectExec (kir : KProgram) (tgt : TargetModule) : Bool :=
   (match kir.launch.target with | .cpu => true | _ => false) &&
@@ -2243,7 +2677,7 @@ theorem validateTargetDirectExec_sound (kir : KProgram) (tgt : TargetModule)
   rw [hIsGpu, hNotAlg, hNoIdiv] at hBody
   intro V M kst
   unfold evalTargetProg evalMLKIR
-  rw [checkTargetBodyDepth_exec_sound M (collectSmemStrides kir.body) 32 kir.body tgt.body kst hDir hBody]
+  rw [checkTargetBodyDepth_exec_sound M kir.launch.target (collectSmemStrides kir.body) (collectDynSmemOffsets kir.body) 32 kir.body tgt.body kst hDir hBody]
   rfl
 
 end Bean.Verified
