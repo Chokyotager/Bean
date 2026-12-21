@@ -17,7 +17,7 @@ namespace Bean.Verified
 /-! ### 1. Core Operators & Data Types -/
 
 inductive DType where
-  | f32 | f16 | bf16 | i32 | u64 | bool
+  | f32 | f16 | bf16 | f8e4m3 | f8e5m2 | i8 | u8 | i4x2 | i32 | u32 | u64 | bool
   deriving DecidableEq, Repr
 
 inductive UnOp where
@@ -25,11 +25,13 @@ inductive UnOp where
   | sigmoid | softplus | logsigmoid | abs | sin | cos | erf
   | floor | ceil | round | trunc | stopGrad
   | not | toF32 | toI32 | toF16 | toBF16 | liftLSE
+  | toF8E4M3 | toF8E5M2 | toI8 | toU8 | e8m0Scale | unpackI4Lo | unpackI4Hi
   deriving DecidableEq, Repr
 
 inductive BinOp where
   | add | sub | mul | div | floorDiv | mod | max | min | pow
   | quantI8 | straightThrough
+  | quantF8E4M3 | quantF8E5M2 | dequant | packI4x2
   | bitAnd | bitOr | bitXor | shl | shr
   | scale
   deriving DecidableEq, Repr
@@ -62,7 +64,139 @@ inductive MonoidKind where
   | productLSESum
   | onlineSoftmax (vecDim : String)
   | sumVec (vecDim : String)
-  deriving DecidableEq, Repr
+  | entropy
+  | welford
+  | argMin
+  | argMax
+  | product (comps : List MonoidKind)
+  deriving Repr
+
+mutual
+def decEqMonoidKind : (a b : MonoidKind) → Decidable (a = b)
+  | .sum, .sum => isTrue rfl
+  | .max, .max => isTrue rfl
+  | .min, .min => isTrue rfl
+  | .onlineLSE, .onlineLSE => isTrue rfl
+  | .productLSESum, .productLSESum => isTrue rfl
+  | .onlineSoftmax d1, .onlineSoftmax d2 =>
+    match decEq d1 d2 with
+    | isTrue h => isTrue (by rw [h])
+    | isFalse h => isFalse (by intro heq; injection heq; exact h ‹_›)
+  | .sumVec d1, .sumVec d2 =>
+    match decEq d1 d2 with
+    | isTrue h => isTrue (by rw [h])
+    | isFalse h => isFalse (by intro heq; injection heq; exact h ‹_›)
+  | .entropy, .entropy => isTrue rfl
+  | .welford, .welford => isTrue rfl
+  | .argMin, .argMin => isTrue rfl
+  | .argMax, .argMax => isTrue rfl
+  | .product c1, .product c2 =>
+    match decEqMonoidKindList c1 c2 with
+    | isTrue h => isTrue (by rw [h])
+    | isFalse h => isFalse (by intro heq; injection heq; exact h ‹_›)
+  | .sum, .max | .sum, .min | .sum, .onlineLSE | .sum, .productLSESum | .sum, .onlineSoftmax _
+  | .sum, .sumVec _ | .sum, .entropy | .sum, .welford | .sum, .argMin | .sum, .argMax | .sum, .product _
+  | .max, .sum | .max, .min | .max, .onlineLSE | .max, .productLSESum | .max, .onlineSoftmax _
+  | .max, .sumVec _ | .max, .entropy | .max, .welford | .max, .argMin | .max, .argMax | .max, .product _
+  | .min, .sum | .min, .max | .min, .onlineLSE | .min, .productLSESum | .min, .onlineSoftmax _
+  | .min, .sumVec _ | .min, .entropy | .min, .welford | .min, .argMin | .min, .argMax | .min, .product _
+  | .onlineLSE, .sum | .onlineLSE, .max | .onlineLSE, .min | .onlineLSE, .productLSESum | .onlineLSE, .onlineSoftmax _
+  | .onlineLSE, .sumVec _ | .onlineLSE, .entropy | .onlineLSE, .welford | .onlineLSE, .argMin | .onlineLSE, .argMax | .onlineLSE, .product _
+  | .productLSESum, .sum | .productLSESum, .max | .productLSESum, .min | .productLSESum, .onlineLSE | .productLSESum, .onlineSoftmax _
+  | .productLSESum, .sumVec _ | .productLSESum, .entropy | .productLSESum, .welford | .productLSESum, .argMin | .productLSESum, .argMax | .productLSESum, .product _
+  | .onlineSoftmax _, .sum | .onlineSoftmax _, .max | .onlineSoftmax _, .min | .onlineSoftmax _, .onlineLSE | .onlineSoftmax _, .productLSESum
+  | .onlineSoftmax _, .sumVec _ | .onlineSoftmax _, .entropy | .onlineSoftmax _, .welford | .onlineSoftmax _, .argMin | .onlineSoftmax _, .argMax | .onlineSoftmax _, .product _
+  | .sumVec _, .sum | .sumVec _, .max | .sumVec _, .min | .sumVec _, .onlineLSE | .sumVec _, .productLSESum | .sumVec _, .onlineSoftmax _
+  | .sumVec _, .entropy | .sumVec _, .welford | .sumVec _, .argMin | .sumVec _, .argMax | .sumVec _, .product _
+  | .entropy, .sum | .entropy, .max | .entropy, .min | .entropy, .onlineLSE | .entropy, .productLSESum | .entropy, .onlineSoftmax _
+  | .entropy, .sumVec _ | .entropy, .welford | .entropy, .argMin | .entropy, .argMax | .entropy, .product _
+  | .welford, .sum | .welford, .max | .welford, .min | .welford, .onlineLSE | .welford, .productLSESum | .welford, .onlineSoftmax _
+  | .welford, .sumVec _ | .welford, .entropy | .welford, .argMin | .welford, .argMax | .welford, .product _
+  | .argMin, .sum | .argMin, .max | .argMin, .min | .argMin, .onlineLSE | .argMin, .productLSESum | .argMin, .onlineSoftmax _
+  | .argMin, .sumVec _ | .argMin, .entropy | .argMin, .welford | .argMin, .argMax | .argMin, .product _
+  | .argMax, .sum | .argMax, .max | .argMax, .min | .argMax, .onlineLSE | .argMax, .productLSESum | .argMax, .onlineSoftmax _
+  | .argMax, .sumVec _ | .argMax, .entropy | .argMax, .welford | .argMax, .argMin | .argMax, .product _
+  | .product _, .sum | .product _, .max | .product _, .min | .product _, .onlineLSE | .product _, .productLSESum | .product _, .onlineSoftmax _
+  | .product _, .sumVec _ | .product _, .entropy | .product _, .welford | .product _, .argMin | .product _, .argMax =>
+    isFalse (by intro h; cases h)
+
+def decEqMonoidKindList : (a b : List MonoidKind) → Decidable (a = b)
+  | [], [] => isTrue rfl
+  | x :: xs, y :: ys =>
+    match decEqMonoidKind x y, decEqMonoidKindList xs ys with
+    | isTrue h1, isTrue h2 => isTrue (by rw [h1, h2])
+    | isFalse h1, _ => isFalse (by intro h; injection h; exact h1 ‹_›)
+    | _, isFalse h2 => isFalse (by intro h; injection h; exact h2 ‹_›)
+  | [], _ :: _ | _ :: _, [] => isFalse (by intro h; cases h)
+end
+
+instance : DecidableEq MonoidKind := decEqMonoidKind
+
+/-- Direct non-mutual Nat-fuel structural equality on `MonoidKind`.
+    Avoids Lean 4 kernel `brecOn` + 132-arm `Decidable` proof-term reduction blowup
+    during `decide` on fold/monoid checks. -/
+def monoidKindListEqWith (eqFn : MonoidKind → MonoidKind → Bool) :
+    List MonoidKind → List MonoidKind → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => eqFn x y && monoidKindListEqWith eqFn xs ys
+  | _, _ => false
+
+def monoidKindEqFuel : Nat → MonoidKind → MonoidKind → Bool
+  | 0, _, _ => false
+  | d + 1, a, b =>
+    match a, b with
+    | .sum, .sum => true
+    | .max, .max => true
+    | .min, .min => true
+    | .onlineLSE, .onlineLSE => true
+    | .productLSESum, .productLSESum => true
+    | .onlineSoftmax d1, .onlineSoftmax d2 => d1 == d2
+    | .sumVec d1, .sumVec d2 => d1 == d2
+    | .entropy, .entropy => true
+    | .welford, .welford => true
+    | .argMin, .argMin => true
+    | .argMax, .argMax => true
+    | .product c1, .product c2 => monoidKindListEqWith (monoidKindEqFuel d) c1 c2
+    | _, _ => false
+
+def monoidKindEq (a b : MonoidKind) : Bool :=
+  monoidKindEqFuel 16 a b
+
+theorem monoidKindListEqWith_sound (eqFn : MonoidKind → MonoidKind → Bool)
+    (hEq : ∀ a b, eqFn a b = true → a = b) :
+    ∀ xs ys, monoidKindListEqWith eqFn xs ys = true → xs = ys
+  | [], [], _ => rfl
+  | x :: xs, y :: ys, h => by
+    simp only [monoidKindListEqWith, Bool.and_eq_true] at h
+    rw [hEq x y h.1, monoidKindListEqWith_sound eqFn hEq xs ys h.2]
+  | [], _ :: _, h | _ :: _, [], h => by simp [monoidKindListEqWith] at h
+
+theorem monoidKindEqFuel_sound : ∀ d a b, monoidKindEqFuel d a b = true → a = b
+  | 0, _, _, h => by simp [monoidKindEqFuel] at h
+  | d + 1, a, b, h => by
+    cases a with
+    | sum => cases b <;> simp [monoidKindEqFuel] at h; rfl
+    | max => cases b <;> simp [monoidKindEqFuel] at h; rfl
+    | min => cases b <;> simp [monoidKindEqFuel] at h; rfl
+    | onlineLSE => cases b <;> simp [monoidKindEqFuel] at h; rfl
+    | productLSESum => cases b <;> simp [monoidKindEqFuel] at h; rfl
+    | onlineSoftmax d1 =>
+      cases b <;> simp [monoidKindEqFuel] at h; rw [h]
+    | sumVec d1 =>
+      cases b <;> simp [monoidKindEqFuel] at h; rw [h]
+    | entropy => cases b <;> simp [monoidKindEqFuel] at h; rfl
+    | welford => cases b <;> simp [monoidKindEqFuel] at h; rfl
+    | argMin => cases b <;> simp [monoidKindEqFuel] at h; rfl
+    | argMax => cases b <;> simp [monoidKindEqFuel] at h; rfl
+    | product c1 =>
+      cases b with
+      | product c2 =>
+        simp only [monoidKindEqFuel] at h
+        rw [monoidKindListEqWith_sound (monoidKindEqFuel d) (monoidKindEqFuel_sound d) c1 c2 h]
+      | _ => simp [monoidKindEqFuel] at h
+
+theorem monoidKindEq_sound (a b : MonoidKind) (h : monoidKindEq a b = true) : a = b :=
+  monoidKindEqFuel_sound 16 a b h
 
 /-! ### 2. Execution Faults & Budgets -/
 
@@ -204,12 +338,115 @@ theorem evalSafeIdx_lt (op : SafeIdxOp) (i : Int) (bound : Nat) (h : bound > 0) 
 
 /-! ### 4. Universal Parametric Arithmetic Model (`ArithModel V`) -/
 
-/-- Exact rational representation for source/bytecode float literals (`num / 2^shift`, exact).
+/-- Exact rational representation for source/bytecode float literals (`num / denom`, exact).
     Allows bit-exact decidable equality on literals without relying on `Float` BEq quirks! -/
 structure RatLit where
   num   : Int
   denom : Nat := 1
   deriving DecidableEq, Repr
+
+def RatLit.isZero (r : RatLit) : Bool :=
+  r.num == 0 && r.denom > 0
+
+def RatLit.isOne (r : RatLit) : Bool :=
+  r.denom > 0 && r.num == Int.ofNat r.denom
+
+def RatLit.eqRat (a b : RatLit) : Bool :=
+  a.denom > 0 && b.denom > 0 && a.num * Int.ofNat b.denom == b.num * Int.ofNat a.denom
+
+def RatLit.leRat (a b : RatLit) : Bool :=
+  a.denom > 0 && b.denom > 0 && a.num * Int.ofNat b.denom ≤ b.num * Int.ofNat a.denom
+
+def RatLit.ltRat (a b : RatLit) : Bool :=
+  a.denom > 0 && b.denom > 0 && a.num * Int.ofNat b.denom < b.num * Int.ofNat a.denom
+
+/-- Exact cross-multiplied integer tolerance check:
+    `|a - b| ≤ 10^-9 * max(1, |a|, |b|)` (100% kernel-reducible, zero `@[extern]` `Float`!). -/
+def RatLit.approxEq (a b : RatLit) : Bool :=
+  if a.denom == 0 || b.denom == 0 then false
+  else
+    let da : Int := Int.ofNat a.denom
+    let db : Int := Int.ofNat b.denom
+    let lhs : Int := a.num * db
+    let rhs : Int := b.num * da
+    let diff : Int := Int.ofNat (lhs - rhs).natAbs
+    let scale : Int := Int.ofNat (max (da * db).natAbs (max lhs.natAbs rhs.natAbs))
+    diff * 1000000000 ≤ scale
+
+def RatLit.norm (n : Int) (d : Nat) : Option RatLit :=
+  if d == 0 then none
+  else
+    let g := Nat.gcd n.natAbs d
+    if g == 0 then some ⟨0, 1⟩
+    else some ⟨n / Int.ofNat g, d / g⟩
+
+/-- Pure kernel-reducible exact rational binary evaluation (for constant folding validation). -/
+def RatLit.evalBinOpExact (op : BinOp) (a b : RatLit) : Option RatLit :=
+  if a.denom == 0 || b.denom == 0 then none
+  else
+    let da : Int := Int.ofNat a.denom
+    let db : Int := Int.ofNat b.denom
+    match op with
+    | .add => RatLit.norm (a.num * db + b.num * da) (a.denom * b.denom)
+    | .sub => RatLit.norm (a.num * db - b.num * da) (a.denom * b.denom)
+    | .mul => RatLit.norm (a.num * b.num) (a.denom * b.denom)
+    | .div =>
+      if b.num == 0 then none
+      else if b.num > 0 then RatLit.norm (a.num * db) (a.denom * b.num.toNat)
+      else RatLit.norm (-(a.num * db)) (a.denom * (-b.num).toNat)
+    | .max => if RatLit.leRat b a then some a else some b
+    | .min => if RatLit.leRat a b then some a else some b
+    | .floorDiv =>
+      if a.denom == 1 && b.denom == 1 && b.num != 0 then some ⟨Int.fdiv a.num b.num, 1⟩
+      else none
+    | .mod =>
+      if a.denom == 1 && b.denom == 1 && b.num != 0 then some ⟨Int.fmod a.num b.num, 1⟩
+      else none
+    | _ => none
+
+def RatLit.evalCmpExact (op : CmpOp) (a b : RatLit) : Option Bool :=
+  if a.denom == 0 || b.denom == 0 then none
+  else
+    match op with
+    | .lt => some (RatLit.ltRat a b)
+    | .le => some (RatLit.leRat a b)
+    | .gt => some (RatLit.ltRat b a)
+    | .ge => some (RatLit.leRat b a)
+    | .eq => some (RatLit.eqRat a b)
+    | .ne => some (!RatLit.eqRat a b)
+
+/-- Pure kernel-reducible exact/algebraic unary constant-fold verification:
+    - `-`, `abs`, `f32`, `stopGrad`, `liftLSE`: exact rational equality,
+    - `sqrt`: `a ≥ 0`, `r ≥ 0`, and `r² ≈ a` via cross-multiplied integer tolerance,
+    - `rsqrt`: `a > 0`, `r > 0`, and `r² * a ≈ 1` via cross-multiplied integer tolerance,
+    - `floor`/`ceil`/`trunc`: exact rational bracket checks! -/
+def RatLit.checkUnOpFold (op : UnOp) (a r : RatLit) : Bool :=
+  if a.denom == 0 || r.denom == 0 then false
+  else
+    match op with
+    | .neg => RatLit.eqRat ⟨-a.num, a.denom⟩ r
+    | .abs => RatLit.eqRat ⟨Int.ofNat a.num.natAbs, a.denom⟩ r
+    | .toF32 | .stopGrad | .liftLSE => RatLit.eqRat a r
+    | .toI32 => r.denom == 1 && RatLit.eqRat ⟨Int.tdiv a.num (Int.ofNat a.denom), 1⟩ r
+    | .sqrt =>
+      a.num ≥ 0 && r.num ≥ 0 &&
+      RatLit.approxEq ⟨r.num * r.num, r.denom * r.denom⟩ a
+    | .rsqrt =>
+      a.num > 0 && r.num > 0 &&
+      RatLit.approxEq ⟨r.num * r.num * a.num, r.denom * r.denom * a.denom⟩ ⟨1, 1⟩
+    | .floor => r.denom == 1 && RatLit.eqRat ⟨Int.fdiv a.num (Int.ofNat a.denom), 1⟩ r
+    | .ceil =>
+      r.denom == 1 &&
+      RatLit.eqRat ⟨-Int.fdiv (-a.num) (Int.ofNat a.denom), 1⟩ r
+    | .trunc => r.denom == 1 && RatLit.eqRat ⟨Int.tdiv a.num (Int.ofNat a.denom), 1⟩ r
+    | _ => false
+
+/-- Pure kernel-reducible binary constant-fold verification (handles both exact rational folds
+    AND float64-rounded results of `+`, `-`, `*`, `/` like `2.0 / 3.141592653589793`). -/
+def RatLit.checkBinOpFold (op : BinOp) (a b r : RatLit) : Bool :=
+  match RatLit.evalBinOpExact op a b with
+  | some exactR => RatLit.approxEq exactR r
+  | none => false
 
 /-- Universal arithmetic interface parameterized over value type `V`.
     Every operation that can raise a numerical domain fault (`log(≤0)`, `sqrt(<0)`,
@@ -288,6 +525,13 @@ def FloatModel : ArithModel Float where
     | .toF16      => floatChecked x
     | .toBF16     => floatChecked x
     | .liftLSE    => floatChecked x
+    | .toF8E4M3   => floatChecked (if x > 448.0 then 448.0 else if x < -448.0 then -448.0 else x)
+    | .toF8E5M2   => floatChecked (if x > 57344.0 then 57344.0 else if x < -57344.0 then -57344.0 else x)
+    | .toI8       => floatChecked (let q := Float.round x; if q > 127.0 then 127.0 else if q < -128.0 then -128.0 else q)
+    | .toU8       => floatChecked (let q := Float.round x; if q > 255.0 then 255.0 else if q < 0.0 then 0.0 else q)
+    | .e8m0Scale  => if x <= 0.0 then floatChecked 0.0 else floatChecked x
+    | .unpackI4Lo => floatChecked x
+    | .unpackI4Hi => floatChecked x
   binop op x y :=
     if !floatIsFinite x || !floatIsFinite y then none else
     match op with
@@ -306,6 +550,20 @@ def FloatModel : ArithModel Float where
         let q := Float.round (x / y)
         let qc := if q < -127.0 then -127.0 else if q > 127.0 then 127.0 else q
         floatChecked (qc * y)
+    | .quantF8E4M3 =>
+      if y <= 0.0 then none
+      else
+        let q := x / y
+        let qc := if q > 448.0 then 448.0 else if q < -448.0 then -448.0 else q
+        floatChecked qc
+    | .quantF8E5M2 =>
+      if y <= 0.0 then none
+      else
+        let q := x / y
+        let qc := if q > 57344.0 then 57344.0 else if q < -57344.0 then -57344.0 else q
+        floatChecked qc
+    | .dequant         => floatChecked (x * y)
+    | .packI4x2        => floatChecked x
     | .straightThrough => floatChecked x
     | .scale    => floatChecked (x * y)
     | _         => none

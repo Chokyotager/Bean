@@ -168,7 +168,10 @@ class ScheduleSchema:
                     eff = max((d for d in range(min(req, max(1, tn_val // 8)), 0, -1) if (tn_val // 8) % d == 0), default=1)
                     if eff in k.values:
                         out[key_idx[k.key]] = k.values.index(eff)
-            # When using f32 SMEM in Pattern 3 tc_mma, swz_B is unused
+            # When using f32 SMEM in Pattern 3 tc_mma, swz_B is unused; mma_order is unused under tc_mma
+            for k in self.knobs:
+                if k.field == "mma_order":
+                    out[key_idx[k.key]] = 0
             if any(s.get(kk) == "f32" for kk in s if kk.endswith(".smem_prec")):
                 for k in self.knobs:
                     if k.field == "swz_B" and k.node_id.startswith("c"):
@@ -178,7 +181,23 @@ class ScheduleSchema:
         tq_vals = [int(v) for kk, v in s.items() if kk.endswith(".tile_q")]
         if tq_vals and all(t == 1 for t in tq_vals):
             for k in self.knobs:
-                if k.field in ("mma_mode", "pipe_stages", "smem_prec", "cta_order"):
+                if k.field in ("mma_mode", "pipe_stages", "smem_prec", "cta_order", "q_resident", "p_reuse"):
+                    out[key_idx[k.key]] = k.v02_compat_idx
+        elif tq_vals:
+            # When Pattern 4 is not using native TC MMA, p_reuse=reg_frag is inactive
+            p4_native_tc = any(s.get(kk) == "tc_mma" for kk in s if kk.endswith(".mma_mode")) and any(
+                s.get(kk) == "native" for kk in s if kk.endswith(".smem_prec")
+            )
+            if not p4_native_tc:
+                for k in self.knobs:
+                    if k.field == "p_reuse":
+                        out[key_idx[k.key]] = k.v02_compat_idx
+
+        # Rule 5: Top-level 1D elementwise `unroll` is inactive when `grid_mode == "exact"`
+        gm_vals = [str(v) for kk, v in s.items() if kk.endswith(".grid_mode")]
+        if gm_vals and all(g == "exact" for g in gm_vals):
+            for k in self.knobs:
+                if k.field == "unroll" and k.node_id.startswith("p"):
                     out[key_idx[k.key]] = k.v02_compat_idx
 
         return out
@@ -229,12 +248,14 @@ class ScheduleSchema:
         tq_k = next((k for k in self.knobs if k.field == "tile_q"), None)
         if tq_k is not None and self.target in ("cuda", "rocm"):
             pref4 = {
-                "tile_q": 32 if 32 in tq_k.values else 16,
+                "tile_q": 64 if 64 in tq_k.values else (32 if 32 in tq_k.values else 16),
                 "tile_chunk": 32,
                 "block_size": 128,
                 "mma_mode": "tc_mma",
                 "smem_prec": "native",
-                "pipe_stages": 2,
+                "pipe_stages": 1,
+                "q_resident": "smem",
+                "p_reuse": "reg_frag",
             }
             for k in self.knobs:
                 if k.field in pref4 and pref4[k.field] in k.values:
@@ -282,20 +303,38 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
         p_m, p1 = leaf_chain[-2], leaf_chain[-1]
         if len(leaf_chain) == 2 or find_contracts_in_stmt(p1):
             contracts = find_contracts_in_stmt(p1)
-            all_low_prec = (
+            _tc_1b = ("i8", "f8e4m3", "f8e5m2")
+            _tc_2b = ("bf16", "f16")
+            all_1b_prec = (
                 len(contracts) > 0
                 and all(
-                    tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in ("bf16", "f16")
-                    and tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype == tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype
+                    (
+                        tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in _tc_1b
+                        and (
+                            tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype == tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype
+                            or {tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype, tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype} <= {"f8e4m3", "f8e5m2"}
+                        )
+                    )
                     for c in contracts
+                )
+            )
+            all_low_prec = (
+                all_1b_prec
+                or (
+                    len(contracts) > 0
+                    and all(
+                        tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in _tc_2b
+                        and tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype == tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype
+                        for c in contracts
+                    )
                 )
             )
             if target in ("cuda", "rocm"):
                 if target == "rocm":
                     knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
                 tile_dom = [8, 16, 32, 64, 128] if all_low_prec else [8, 16, 32]
-                knobs.append(KnobSpec(p_m.node_id, "tile_m", tile_dom, default_idx=1, scope=target))
-                knobs.append(KnobSpec(p1.node_id, "tile_n", tile_dom, default_idx=1, scope=target))
+                knobs.append(KnobSpec(p_m.node_id, "tile_m", tile_dom, default_idx=2 if all_1b_prec else 1, scope=target))
+                knobs.append(KnobSpec(p1.node_id, "tile_n", tile_dom, default_idx=2 if all_1b_prec else 1, scope=target))
                 knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 if len(contracts) == 0 and len(leaf_chain) == 2:
                     has_low = any(p.dtype in ("bf16", "f16") for p in tp.program.all_params())
@@ -306,7 +345,7 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 for ci_i, c in enumerate(contracts):
                     if all_low_prec and ci_i == 0:
                         knobs.append(KnobSpec(c.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=1, scope=target))
-                    knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope=target))
+                    knobs.append(KnobSpec(c.node_id, "tile_k", [32, 64, 128] if all_1b_prec else [16, 32, 64], default_idx=1, scope=target))
                     knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope=target))
                     knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope=target))
                 # v0.3 multi-warp Tensor Core, native SMEM, cp.async pipelining, CTA order, epilogue & Split-K knobs
@@ -314,9 +353,11 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                     c0_id = contracts[0].node_id
                     knobs.append(KnobSpec(p_m.node_id, "warps_m", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(p1.node_id, "warps_n", [2, 1, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-                    knobs.append(KnobSpec(c0_id, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    if not all_1b_prec:
+                        knobs.append(KnobSpec(c0_id, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(c0_id, "pipe_stages", [1, 2, 3, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-                    knobs.append(KnobSpec(c0_id, "mma_shape", ["m16n8k16", "m16n8k8"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    if not all_1b_prec:
+                        knobs.append(KnobSpec(c0_id, "mma_shape", ["m16n8k16", "m16n8k8"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(c0_id, "frag_reuse", ["mn", "nm"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(p_m.node_id, "cta_order", ["row", "swizzle2", "swizzle4", "swizzle8", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(p1.node_id, "epilogue_mode", ["direct", "smem_vec"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
@@ -354,6 +395,9 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                     knobs.append(KnobSpec(f.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(f.node_id, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                 knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2, 3], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                knobs.append(KnobSpec(f.node_id, "q_resident", ["per_kv", "smem"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                if has_low_p4:
+                    knobs.append(KnobSpec(f.node_id, "p_reuse", ["smem", "reg_frag"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
             knobs.append(KnobSpec(p0.node_id, "cta_order", ["row", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
@@ -363,13 +407,23 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
 
     # Pattern 2: 1D par with a scalar contracting tile_fold
     all_contracts = find_contracts_in_stmt(p0)
-    if all_contracts:
-        contract_folds = [
-            st.rhs for st in inner_body
-            if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and find_contracts_in_expr(st.rhs)
-        ]
-        all_low_p2 = all(
-            tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in ("bf16", "f16")
+    contract_folds = [
+        st.rhs for st in inner_body
+        if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and find_contracts_in_expr(st.rhs)
+    ] if all_contracts else []
+    if all_contracts and contract_folds:
+        _p2_1b = ("i8", "f8e4m3", "f8e5m2")
+        _p2_2b = ("bf16", "f16")
+        all_1b_p2 = all(
+            tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in _p2_1b
+            and (
+                tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype == tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype
+                or {tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype, tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype} <= {"f8e4m3", "f8e5m2"}
+            )
+            for c in all_contracts
+        )
+        all_low_p2 = all_1b_p2 or all(
+            tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in _p2_2b
             and tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype == tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype
             for c in all_contracts
         )
@@ -385,7 +439,7 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2, 3, 4], default_idx=1, scope=target))
                 knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
             for c in all_contracts:
-                knobs.append(KnobSpec(c.node_id, "tile_k", [16, 32, 64], default_idx=1, scope=target))
+                knobs.append(KnobSpec(c.node_id, "tile_k", [32, 64] if all_1b_p2 else [16, 32, 64], default_idx=1, scope=target))
                 knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope=target))
                 knobs.append(KnobSpec(c.node_id, "mma_order", ["row", "snake"], default_idx=0, scope=target))
                 knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope=target))
@@ -393,7 +447,8 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             if all_low_p2:
                 c0_p2 = all_contracts[0].node_id
                 knobs.append(KnobSpec(c0_p2, "mma_mode", ["fma", "tc_mma"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-                knobs.append(KnobSpec(c0_p2, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                if not all_1b_p2:
+                    knobs.append(KnobSpec(c0_p2, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                 knobs.append(KnobSpec(p0.node_id, "cta_order", ["row", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
@@ -432,8 +487,28 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 ))
                 knobs.append(KnobSpec(st.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 knobs.append(KnobSpec(st.node_id, "unroll", [1, 2, 4], default_idx=1, scope=target))
-        # Append v0.3 `rows_per_cta` AFTER all v0.2 Pattern-1 knobs so legacy vector indices 0..k-1 are preserved!
-        if len(outer_pars) == 1:
+        # Append v0.3 extension knobs AFTER all v0.2 Pattern-1 knobs so legacy vector indices 0..k-1 are preserved!
+        is_pure_1d_ew = (
+            len(outer_pars) == 1
+            and not any(isinstance(st, ParStmt) for st in inner_body)
+            and not any(isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) for st in inner_body)
+            and not any(find_contracts_in_stmt(st) for st in inner_body)
+        )
+        if is_pure_1d_ew:
+            p_dts = [p.dtype for p in tp.program.all_params() if p.shape]
+            has_1b_ew = any(dt in ("f8e4m3", "f8e5m2", "i8", "u8") for dt in p_dts)
+            has_2b_ew = any(dt in ("bf16", "f16") for dt in p_dts)
+            ew_vw_dom = [1, 2, 4, 8, 16] if has_1b_ew else ([1, 2, 4, 8] if has_2b_ew else [1, 2, 4])
+            ew_vw_def = 2  # default vec_width=4 (128-bit float4 for f32, 64-bit uint2 for bf16/f16)
+            if p_dts and all(dt in ("bf16", "f16") for dt in p_dts) and 8 in ew_vw_dom:
+                ew_vw_def = ew_vw_dom.index(8)
+            elif p_dts and all(dt in ("f8e4m3", "f8e5m2", "i8", "u8") for dt in p_dts) and 16 in ew_vw_dom:
+                ew_vw_def = ew_vw_dom.index(16)
+            knobs.append(KnobSpec(p0.node_id, "vec_width", ew_vw_dom, default_idx=ew_vw_def, scope=target, is_v03_ext=True, v02_compat_idx=0))
+            knobs.append(KnobSpec(p0.node_id, "elems_per_thread", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+            knobs.append(KnobSpec(p0.node_id, "grid_mode", ["exact", "grid_stride_sm", "grid_stride_2x", "grid_stride_4x"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+            knobs.append(KnobSpec(p0.node_id, "unroll", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+        elif len(outer_pars) == 1:
             knobs.append(KnobSpec(
                 p0.node_id, "rows_per_cta", [1, 4, 8, 16],
                 default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0,
@@ -476,15 +551,11 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
             base_hp[k.key] = 2
         elif k.field == "tile_q" and 16 in k.values:
             base_hp[k.key] = 16
-    probe_bases = (base_default, base_min, base_max, base_hp)
-
-    active_v02: List[KnobSpec] = []
-    active_v03: List[KnobSpec] = []
-    pruned: List[str] = []
-
-    # Probe bases pinned to v0.2 semantics (rows_per_cta=1) to identify knobs that only
-    # became active in v0.3 (e.g. `p1.vec_width` on `rmsnorm_bwd` under `rows_per_cta > 1`,
-    # or `bf16`/`f16` Pattern-1 `vec_width`).
+        elif k.field == "grid_mode" and "grid_stride_sm" in k.values:
+            base_hp[k.key] = "grid_stride_sm"
+    # Probe bases pinned to v0.2 semantics (all v0.3 extension knobs fixed at `v02_compat_idx`,
+    # e.g. `mma_mode="fma"`, `rows_per_cta=1`, `tile_q=1`) so historically active v0.2 coordinates
+    # such as `c0.mma_order` on BF16 FLCE are ALWAYS discovered under legacy FMA configurations!
     v02_bases = []
     for base in (base_default, base_min, base_max):
         b = dict(base)
@@ -492,6 +563,11 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
             if rk.is_v03_ext:
                 b[rk.key] = rk.values[rk.v02_compat_idx]
         v02_bases.append(b)
+    probe_bases = (base_default, base_min, base_max, base_hp, *v02_bases)
+
+    active_v02: List[KnobSpec] = []
+    active_v03: List[KnobSpec] = []
+    pruned: List[str] = []
 
     for k in raw_knobs:
         if k.limit <= 1:

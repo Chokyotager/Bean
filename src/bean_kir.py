@@ -413,6 +413,9 @@ class KTcMmaGrid(KStmt):
     warp_size: int = 32
     warps_m: int = 1
     warps_n: int = 1
+    reg_a_array: Optional[str] = None  # Optional warp-local u32[bk//16][4] packed A fragments (zero SMEM P round-trip!)
+    trans_b: bool = False              # True when smem_b is row-major [bk, bn] (uses ldmatrix.m8n8.x2.trans on sm_80+!)
+    dtype_b: Optional[str] = None      # Optional distinct B dtype for mixed-precision MMA (e.g. f8e4m3 x f8e5m2)
 
 
 @dataclass

@@ -658,7 +658,8 @@ class BeanParser:
                     return SortExpr(name, args[0])
                 if name in (
                     "max", "min", "floordiv", "idiv", "mod", "pow",
-                    "quant_i8", "straight_through",
+                    "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "dequant", "pack_i4x2",
+                    "straight_through",
                     "bit_and", "bit_or", "bit_xor", "shl", "shr",
                 ):
                     if len(args) != 2:

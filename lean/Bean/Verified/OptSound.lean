@@ -494,7 +494,7 @@ theorem evalAlgExpr_unused_F {V : Type} (M : ArithModel V) (nm : String) :
             | fault _ => rfl
             | ok p =>
               exact ihb _ _ (by simp at hszB; omega) hfrB.2 hd hi hs ho hor rfl hsh hti (by rw [htb]) htx htsl htf
-          | f32 | f16 | bf16 | u64 =>
+          | f32 | f16 | bf16 | f8e4m3 | f8e5m2 | i8 | u8 | i4x2 | u32 | u64 =>
             rw [hexEq.1]
             cases evalAlgExprF M s2 bex with
             | fault _ => rfl

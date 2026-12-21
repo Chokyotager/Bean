@@ -48,6 +48,30 @@ static inline float host_f16_to_f32(uint16_t h) {
     float f; std::memcpy(&f, &u, 4); return f;
 }
 
+static inline float host_f8e4m3_to_f32(uint8_t v) {
+    uint32_t s = ((uint32_t)(v & 0x80u)) << 24;
+    uint32_t e = (v >> 3) & 0xFu;
+    uint32_t m = v & 0x7u;
+    uint32_t u;
+    if (e == 15u && m == 7u) { u = s | 0x7FC00000u; }
+    else if (e == 0u) {
+        if (m == 0u) { u = s; }
+        else {
+            uint32_t se = 121u;
+            while ((m & 0x8u) == 0u) { m <<= 1; --se; }
+            m &= 0x7u;
+            u = s | (se << 23) | (m << 20);
+        }
+    } else {
+        u = s | ((e + 120u) << 23) | (m << 20);
+    }
+    float f; std::memcpy(&f, &u, 4); return f;
+}
+
+static inline float host_f8e5m2_to_f32(uint8_t v) {
+    return host_f16_to_f32((uint16_t)(((uint32_t)v) << 8));
+}
+
 using DispatchFn = void(*)(void**);
 
 static bool read_bin(const std::string &path, std::vector<uint8_t> &out) {
@@ -93,15 +117,18 @@ int main(int argc, char **argv) {
             CpuArg e; e.kind = "in_bf16"; e.path = argv[++i]; entries.push_back(e);
         } else if (a == "--in-i32" && i + 1 < argc) {
             CpuArg e; e.kind = "in_i32"; e.path = argv[++i]; entries.push_back(e);
+        } else if ((a == "--in-f8e4m3" || a == "--in-f8e5m2" || a == "--in-i8" || a == "--in-u8" || a == "--in-i4x2") && i + 1 < argc) {
+            CpuArg e; e.kind = "in_" + a.substr(5); e.path = argv[++i]; entries.push_back(e);
         } else if (a == "--in-scalar-f32" && i + 1 < argc) {
             CpuArg e; e.kind = "in_scalar_f32"; e.fval = std::strtof(argv[++i], nullptr); entries.push_back(e);
         } else if (a == "--in-scalar-i32" && i + 1 < argc) {
             CpuArg e; e.kind = "in_scalar_i32"; e.ival = std::atoi(argv[++i]); entries.push_back(e);
-        } else if ((a == "--out-f32" || a == "--out-f32-atomic" || a == "--out-f16" || a == "--out-bf16") && i + 1 < argc) {
+        } else if ((a == "--out-f32" || a == "--out-f32-atomic" || a == "--out-f16" || a == "--out-bf16" ||
+                    a == "--out-f8e4m3" || a == "--out-f8e5m2" || a == "--out-i8" || a == "--out-u8" || a == "--out-i4x2" || a == "--out-i32") && i + 1 < argc) {
             std::string s = argv[++i];
             size_t col = s.find(':');
             CpuArg e;
-            e.kind = (a == "--out-f16") ? "out_f16" : (a == "--out-bf16" ? "out_bf16" : "out_f32");
+            e.kind = (a == "--out-f32-atomic") ? "out_f32" : ("out_" + a.substr(6));
             e.is_atomic_out = (a == "--out-f32-atomic");
             e.count = (size_t)std::strtoull(s.substr(0, col).c_str(), nullptr, 10);
             e.ref_path = (col == std::string::npos) ? "-" : s.substr(col + 1);
@@ -121,9 +148,20 @@ int main(int argc, char **argv) {
     auto fn = reinterpret_cast<DispatchFn>(dlsym(handle, (sym + "_dispatch").c_str()));
     if (!fn) { std::printf("{\"passed\":false,\"reason\":\"DLSYM_FAIL\"}\n"); dlclose(handle); return 1; }
 
+    auto is_in_buf = [](const std::string &k) {
+        return k == "in_f32" || k == "in_f16" || k == "in_bf16" || k == "in_i32" ||
+               k == "in_f8e4m3" || k == "in_f8e5m2" || k == "in_i8" || k == "in_u8" || k == "in_i4x2";
+    };
+    auto is_out_buf = [](const std::string &k) {
+        return k == "out_f32" || k == "out_f16" || k == "out_bf16" || k == "out_i32" ||
+               k == "out_f8e4m3" || k == "out_f8e5m2" || k == "out_i8" || k == "out_u8" || k == "out_i4x2";
+    };
+    auto is_out_1b = [](const std::string &k) {
+        return k == "out_f8e4m3" || k == "out_f8e5m2" || k == "out_i8" || k == "out_u8" || k == "out_i4x2";
+    };
     std::vector<void*> args;
     for (auto &e : entries) {
-        if (e.kind == "in_f32" || e.kind == "in_f16" || e.kind == "in_bf16" || e.kind == "in_i32") {
+        if (is_in_buf(e.kind)) {
             std::vector<uint8_t> raw;
             if (!read_bin(e.path, raw)) {
                 std::printf("{\"passed\":false,\"reason\":\"READ_IN_FAIL\"}\n"); return 1;
@@ -135,12 +173,17 @@ int main(int argc, char **argv) {
             args.push_back(&e.fval);
         } else if (e.kind == "in_scalar_i32") {
             args.push_back(&e.ival);
-        } else if (e.kind == "out_f32" || e.kind == "out_f16" || e.kind == "out_bf16") {
+        } else if (is_out_buf(e.kind)) {
             bool is_16 = (e.kind == "out_f16" || e.kind == "out_bf16");
-            e.payload_u32 = is_16 ? ((e.count + 1) / 2) : e.count;
+            bool is_8 = is_out_1b(e.kind);
+            e.payload_u32 = is_8 ? ((e.count + 3) / 4) : (is_16 ? ((e.count + 1) / 2) : e.count);
             e.out_raw.assign(e.payload_u32 + 2 * kCanaryU32, kCanaryPat);
             bool zero_init = e.is_atomic_out || (is_atomic != 0);
-            if (is_16) {
+            if (is_8) {
+                uint8_t pat8 = zero_init ? 0u : ((e.kind == "out_f8e4m3" || e.kind == "out_f8e5m2") ? 0x7Fu : 0xAAu);
+                uint8_t *p8 = reinterpret_cast<uint8_t *>(e.out_raw.data() + kCanaryU32);
+                for (size_t i = 0; i < e.count; ++i) p8[i] = pat8;
+            } else if (is_16) {
                 uint16_t pat16 = zero_init ? 0u : (e.kind == "out_f16" ? kPoisonF16 : kPoisonBF16);
                 uint16_t *p16 = reinterpret_cast<uint16_t *>(e.out_raw.data() + kCanaryU32);
                 for (size_t i = 0; i < e.count; ++i) p16[i] = pat16;
@@ -158,7 +201,7 @@ int main(int argc, char **argv) {
 
     double max_abs = 0.0;
     for (auto &e : entries) {
-        if (e.kind != "out_f32" && e.kind != "out_f16" && e.kind != "out_bf16") continue;
+        if (!is_out_buf(e.kind)) continue;
         for (size_t i = 0; i < kCanaryU32; ++i) {
             if (e.out_raw[i] != kCanaryPat || e.out_raw[kCanaryU32 + e.payload_u32 + i] != kCanaryPat) {
                 std::printf("{\"passed\":false,\"reason\":\"CANARY_CORRUPT\"}\n"); std::fflush(stdout); return 1;
@@ -171,11 +214,19 @@ int main(int argc, char **argv) {
         }
         const float *ref = has_ref ? reinterpret_cast<const float *>(ref_bytes.data()) : nullptr;
         const uint16_t *h16 = reinterpret_cast<const uint16_t *>(e.out_raw.data() + kCanaryU32);
+        const uint8_t *h8 = reinterpret_cast<const uint8_t *>(e.out_raw.data() + kCanaryU32);
+        const int8_t *hs8 = reinterpret_cast<const int8_t *>(e.out_raw.data() + kCanaryU32);
+        const int32_t *hi32 = reinterpret_cast<const int32_t *>(e.out_raw.data() + kCanaryU32);
         for (size_t i = 0; i < e.count; ++i) {
-            float v = 0.0f;
-            if (e.kind == "out_f32") std::memcpy(&v, &e.out_raw[kCanaryU32 + i], 4);
-            else if (e.kind == "out_f16") v = host_f16_to_f32(h16[i]);
-            else v = host_bf16_to_f32(h16[i]);
+            double v = 0.0;
+            if (e.kind == "out_f32") { float vf; std::memcpy(&vf, &e.out_raw[kCanaryU32 + i], 4); v = (double)vf; }
+            else if (e.kind == "out_f16") v = (double)host_f16_to_f32(h16[i]);
+            else if (e.kind == "out_bf16") v = (double)host_bf16_to_f32(h16[i]);
+            else if (e.kind == "out_f8e4m3") v = (double)host_f8e4m3_to_f32(h8[i]);
+            else if (e.kind == "out_f8e5m2") v = (double)host_f8e5m2_to_f32(h8[i]);
+            else if (e.kind == "out_i8") v = (double)hs8[i];
+            else if (e.kind == "out_u8" || e.kind == "out_i4x2") v = (double)h8[i];
+            else if (e.kind == "out_i32") v = (double)hi32[i];
             if (!std::isfinite(v)) {
                 std::printf("{\"passed\":false,\"reason\":\"NAN_OR_UNWRITTEN\"}\n"); std::fflush(stdout); return 1;
             }

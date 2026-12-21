@@ -1303,6 +1303,8 @@ def evalMLMonoidStep {V : Type} (M : ArithModel V) (mk : MonoidKind)
         | none    => .fault .domainFault
       | _ => .fault .domainFault
     | _ => .fault .domainFault
+  | .entropy | .welford | .argMin | .argMax | .product _ =>
+    .fault .domainFault
 
 def evalMLMonoidEmpty {V : Type} (M : ArithModel V) (dims : DimEnv) : MonoidKind → List (MLVal V)
   | .sum             => [.scalar M.zero]
@@ -1312,6 +1314,11 @@ def evalMLMonoidEmpty {V : Type} (M : ArithModel V) (dims : DimEnv) : MonoidKind
   | .productLSESum   => [.scalar M.zero, .scalar M.zero, .scalar M.zero]
   | .onlineSoftmax d => [.scalar M.zero, .scalar M.zero, .vecVal (Array.replicate (dims.lookup d) M.zero)]
   | .sumVec d        => [.vecVal (Array.replicate (dims.lookup d) M.zero)]
+  | .entropy         => [.scalar M.zero, .scalar M.zero, .scalar M.zero]
+  | .welford         => [.scalar M.zero, .scalar M.zero, .scalar M.zero]
+  | .argMin          => [.scalar M.zero, .intVal 0]
+  | .argMax          => [.scalar M.zero, .intVal 0]
+  | .product comps   => comps.foldl (fun acc c => acc ++ evalMLMonoidEmpty M dims c) []
 
 mutual
 def evalMLStmt {V : Type} (M : ArithModel V) (st : MLExecState V) (s : SrcMLStmt) :

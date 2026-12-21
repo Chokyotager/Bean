@@ -198,6 +198,8 @@ def test_suite_1_lean_axiom_audit():
         "Bean.Verified.unpack_pack_jumpPC",
         "Bean.Verified.tcMmaGrid_bijective_coverage",
         "Bean.Verified.xor_swizzle_chunk_involution",
+        "Bean.Verified.splitK_partition_disjoint_cover",
+        "Bean.Verified.splitKStoreAtomicMatch_sound",
     ]
     script = "import Bean.Verified\n" + "\n".join(f"#print axioms {t}" for t in theorems) + "\n"
     proc = subprocess.run(
@@ -1568,16 +1570,18 @@ def test_suite_10_v03_multiwarp_tc_async_and_search_space():
         "M36 FAILED: accepted KIR async WAR race"
     )
 
-    # Unsupported high-level patterns must fail closed cleanly (never false-positive!)
+    # Proven smem_vec epilogue passes strict_v1 and rejects adversarial epilogue corruption
     km_epi, code_epi = _compile_opts(gelu, "cuda", {
         "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
         "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native",
         "c0.pipe_stages": 2, "p1.epilogue_mode": "smem_vec",
     })
-    assert not verify_ml_strict(gelu, km_epi, code_epi, kernel_name=gelu.name).ok, (
-        "M36 FAILED: smem_vec epilogue must fail closed until SMEM epilogue value tracking is proven"
+    res_epi = verify_ml_strict(gelu, km_epi, code_epi, kernel_name=gelu.name)
+    assert res_epi.ok, f"M36 FAILED: smem_vec epilogue should now pass strict_v1: {res_epi.error}"
+    assert not verify_ml_strict(gelu, km_epi, code_epi.replace("erff(", "sinf(", 1), kernel_name=gelu.name).ok, (
+        "M36 FAILED: accepted corrupted smem_vec epilogue"
     )
-    print("  [M36 PASS] 12 multi-warp TC/async adversarial mutations + SMEM contract + fail-closed checks REJECTED")
+    print("  [M36 PASS] 12 multi-warp TC/async adversarial mutations + SMEM contract + smem_vec checks VERIFIED")
 
     # M37: Search-space hygiene (diversity audit, KIR dedup, v0.2 migration, HW resource gating)
     tp_g = typecheck_program(gelu)
@@ -1631,6 +1635,248 @@ def test_suite_10_v03_multiwarp_tc_async_and_search_space():
     print(f"  [M37 PASS] Search-space hygiene verified (v0.2 migration, sm_61 vs sm_86 gating, {audit['distinct_emitted_kernels']}/{audit['valid_samples']} 1:1 distinct kernels)")
 
 
+# ---------------------------------------------------------------------------
+# Suite 11: Bean v0.3 Release Blockers #1–#5 Permanent Regressions
+# ---------------------------------------------------------------------------
+
+def test_suite_11_v03_release_blockers_1_through_5():
+    print("[Suite 11] Bean v0.3 Release Blockers #1-#5 (Exhaustive KTcMmaGrid, Bundle Tampering, FLCE v0.2, >48KiB SMEM, Split-K/P2/P4 strict_v1)...")
+    from bean_ast import BeanCompileError, parse_bean_source
+    from bean_bundle import ParetoArchive, WorkloadRule, build_pareto_variant, export_cuh_bundle, export_so_bundle
+
+    def _compile_opts(prog, target, opts):
+        tp = typecheck_program(prog)
+        sc = derive_schedule_schema(tp, target=target)
+        sd = sc.unpack(sc.default_vector())
+        sd.update(opts)
+        q = sc.pack(sd)
+        km = lower_typed_program(tp, target, sc.unpack(q), q)
+        return km, EMITTERS[target](km, prog.name)
+
+    gelu = parse_bean_file(EXAMPLES / "bf16_linear_gelu.bean")
+
+    # Blocker #1: Exhaustive fail-closed KTcMmaGrid target verification (CUDA ldmatrix, CUDA pack, CUDA FMA, ROCm FMA)
+    km_ldm, code_ldm = _compile_opts(gelu, "cuda", {
+        "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+        "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native", "c0.pipe_stages": 3,
+    })
+    assert verify_ml_strict(gelu, km_ldm, code_ldm, kernel_name=gelu.name, hw_contract="cuda").ok
+    pre_l, mk_l, body_l = code_ldm.rpartition('extern "C" __global__')
+    for lbl, old, new in [
+        ("ldm_a_lane_15_to_7", "(lane & 15)", "(lane & 7)"),
+        ("ldm_b_lane_7_to_3", "(lane & 7)", "(lane & 3)"),
+        ("ldm_k_sel_1_to_0", "((lane >> 4) & 1)", "((lane >> 4) & 0)"),
+        ("ldm_short_a_loop", "for (int __tm = 0; __tm < 2; ++__tm)", "for (int __tm = 0; __tm < 1; ++__tm)"),
+        ("ldm_insert_acc_reset",
+         'asm volatile("mma.sync.aligned.m16n8k16',
+         'acc_c0[__tm][__tn][0] = 0.0f;\nasm volatile("mma.sync.aligned.m16n8k16'),
+        ("fma_k_cur_0", "int __k_cur = __ks + __kk;", "int __k_cur = __ks + 0;"),
+        ("fma_r1_0", ", __r1 = __r0 + 8;", ", __r1 = __r0 + 0;"),
+        ("fma_bf16_to_f16", "bean_bf16_to_f32(sA_c0[", "bean_f16_to_f32(sA_c0["),
+        ("fma_short_kk_loop", "for (int __kk = 0; __kk < 16; ++__kk)", "for (int __kk = 0; __kk < 8; ++__kk)"),
+    ]:
+        assert old in body_l, f"B1 missing {old!r} in CUDA ldmatrix"
+        bad = pre_l + mk_l + body_l.replace(old, new, 1)
+        assert not verify_ml_strict(gelu, km_ldm, bad, kernel_name=gelu.name, hw_contract="cuda").ok, (
+            f"B1 FAILED: accepted CUDA ldmatrix mutation {lbl}"
+        )
+
+    # CUDA pack branch (f32 SMEM -> explicit bean_pack_bf16x2)
+    km_pk, code_pk = _compile_opts(gelu, "cuda", {
+        "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+        "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "f32", "c0.pipe_stages": 2,
+    })
+    assert verify_ml_strict(gelu, km_pk, code_pk, kernel_name=gelu.name, hw_contract="cuda").ok
+    pre_p, mk_p, body_p = code_pk.rpartition('extern "C" __global__')
+    for lbl, old, new in [
+        ("pack_bf16_to_f16", "bean_pack_bf16x2(", "bean_pack_f16x2("),
+        ("pack_r1_0", ", __r1 = __r0 + 8;", ", __r1 = __r0 + 0;"),
+    ]:
+        assert old in body_p, f"B1 missing {old!r} in CUDA pack"
+        bad = pre_p + mk_p + body_p.replace(old, new, 1)
+        assert not verify_ml_strict(gelu, km_pk, bad, kernel_name=gelu.name, hw_contract="cuda").ok, (
+            f"B1 FAILED: accepted CUDA pack mutation {lbl}"
+        )
+
+    # ROCm KTcMmaGrid FMA branch
+    km_rc, code_rc = _compile_opts(gelu, "rocm", {
+        "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+        "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native", "c0.pipe_stages": 2,
+    })
+    assert verify_ml_strict(gelu, km_rc, code_rc, kernel_name=gelu.name, hw_contract="rocm").ok
+    pre_r, mk_r, body_r = code_rc.rpartition('extern "C" __global__')
+    for lbl, old, new in [
+        ("rocm_k_cur_0", "int __k_cur = __ks + __kk;", "int __k_cur = __ks + 0;"),
+        ("rocm_r1_0", ", __r1 = __r0 + 8;", ", __r1 = __r0 + 0;"),
+        ("rocm_bf16_to_f16", "bean_bf16_to_f32(sA_c0[", "bean_f16_to_f32(sA_c0["),
+        ("rocm_short_b_loop", "for (int __tn = 0; __tn < 4; ++__tn)", "for (int __tn = 0; __tn < 2; ++__tn)"),
+        ("rocm_insert_acc_reset",
+         "acc_c0[__tm][__tn][0] = fmaf(__va0[__tm], __vb0[__tn], acc_c0[__tm][__tn][0]);",
+         "acc_c0[__tm][__tn][0] = 0.0f;\nacc_c0[__tm][__tn][0] = fmaf(__va0[__tm], __vb0[__tn], acc_c0[__tm][__tn][0]);"),
+    ]:
+        assert old in body_r, f"B1 missing {old!r} in ROCm"
+        bad = pre_r + mk_r + body_r.replace(old, new, 1)
+        assert not verify_ml_strict(gelu, km_rc, bad, kernel_name=gelu.name, hw_contract="rocm").ok, (
+            f"B1 FAILED: accepted ROCm mutation {lbl}"
+        )
+    print("  [B1 PASS] 16/16 exhaustive KTcMmaGrid mutations (CUDA ldmatrix/pack/FMA + ROCm FMA) REJECTED")
+
+    # Blocker #2: Tamper-evident strict bundle verification (.cuh AND .so)
+    with tempfile.TemporaryDirectory(prefix="bean_b2_") as td:
+        tdp = Path(td)
+        v_cu = build_pareto_variant(
+            gelu, variant_id="tc_64_s3", target="cuda", dtype="bf16",
+            schedule_overrides={
+                "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+                "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native", "c0.pipe_stages": 3,
+            },
+            rule=WorkloadRule(dtype="bf16", is_default=True),
+        )
+        arc_cu = ParetoArchive(gelu, "cuda", [v_cu])
+        rep_cu = arc_cu.verify_all_strict()
+        assert rep_cu["all_strict_verified"], f"B2 .cuh baseline strict failed: {rep_cu}"
+        # Unmutated strict export succeeds
+        art_ok = export_cuh_bundle(arc_cu, tdp / "ok.cuh", require_strict=True)
+        assert art_ok.is_file()
+        # Mutate cp_async_wait<2> -> <3> AFTER verify_all_strict() -> export MUST FAIL CLOSED!
+        assert "bean_cp_async_wait<2>();" in v_cu.emitted_code
+        v_cu.emitted_code = v_cu.emitted_code.replace("bean_cp_async_wait<2>();", "bean_cp_async_wait<3>();", 1)
+        try:
+            export_cuh_bundle(arc_cu, tdp / "bad.cuh", require_strict=True)
+            raise AssertionError("B2 FAILED: exported .cuh after mutating cp_async_wait<2> -> <3>!")
+        except BeanCompileError as exc:
+            assert "stale" in str(exc).lower() or "binding" in str(exc).lower()
+
+        # .so CPU bundle tamper check
+        p_twice = parse_bean_source("bean twice(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := X[i] + X[i] } }")
+        v_cpu = build_pareto_variant(p_twice, variant_id="cpu_def", target="cpu",
+                                     rule=WorkloadRule(dtype="f32", is_default=True))
+        arc_cpu = ParetoArchive(p_twice, "cpu", [v_cpu])
+        rep_cpu = arc_cpu.verify_all_strict()
+        assert rep_cpu["all_strict_verified"], f"B2 .so baseline strict failed: {rep_cpu}"
+        art_so_ok = export_so_bundle(arc_cpu, tdp / "ok_so", require_strict=True)
+        assert art_so_ok.binary_path.is_file()
+        assert " + " in v_cpu.emitted_code
+        v_cpu.emitted_code = v_cpu.emitted_code.replace(" + ", " - ", 1)
+        try:
+            export_so_bundle(arc_cpu, tdp / "bad_so", require_strict=True)
+            raise AssertionError("B2 FAILED: exported .so after mutating CPU source!")
+        except BeanCompileError as exc:
+            assert "stale" in str(exc).lower() or "binding" in str(exc).lower()
+    print("  [B2 PASS] Tamper-evident strict_v1 bundle certificates verified for both .cuh and .so")
+
+    # Blocker #3: Genuine v0.2 BF16 FLCE schedule migration (CUDA & ROCm preserve c0.mma_order)
+    p_flce = parse_bean_source("""
+bean bf16_flce(H: bf16[BT, D], W: bf16[V, D], target: i32[BT]) -> (loss: f32[BT], lse: f32[BT]) {
+  par t in 0..BT {
+    let (m, l, z_tgt) = tile_fold v in 0..V using Product(OnlineLSE, Sum) {
+      let z = contract(H[t, :], W[v, :]^T)
+      let lse_v = lift_lse(z)
+      let hit = mask(v == target[t], z, 0.0)
+      (lse_v, hit)
+    }
+    let lse_val = m + log(l)
+    lse[t] := lse_val
+    loss[t] := lse_val - z_tgt
+  }
+}
+""")
+    tp_flce = typecheck_program(p_flce)
+    for tgt_name, q_v02 in [("cuda", [1, 1, 1, 1, 0, 1, 4, 0, 2]), ("rocm", [0, 1, 1, 1, 1, 0, 1, 4, 0, 2])]:
+        sc_f = derive_schedule_schema(tp_flce, target=tgt_name)
+        assert "c0.mma_order" in [k.key for k in sc_f.knobs], f"B3 FAILED: c0.mma_order pruned on {tgt_name}"
+        q_mig = sc_f.migrate_vector(q_v02)
+        assert len(q_mig) == len(sc_f.knobs) and q_mig[:len(q_v02)] == q_v02
+        km_f = lower_typed_program(tp_flce, tgt_name, sc_f.unpack(q_mig), q_mig)
+        assert km_f.launch.threads_per_cta > 0
+    print("  [B3 PASS] Historical v0.2 BF16 FLCE schedules migrate cleanly on CUDA (9D) and ROCm (10D)")
+
+    # Blocker #4: Exported CUDA .cuh launchers opt into dynamic SMEM > 48 KiB and propagate errors
+    p_gemm = parse_bean_source("""
+bean bf16_gemm(A: bf16[M, K], B: bf16[N, K]) -> (C: f32[M, N]) {
+  par m in 0..M { par n in 0..N { C[m, n] := contract(A[m, :], B[n, :]^T) } }
+}
+""")
+    v64 = build_pareto_variant(
+        p_gemm, variant_id="tc_64k", target="cuda", dtype="bf16",
+        schedule_overrides={"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 4},
+        rule=WorkloadRule(dtype="bf16", dim_bounds={"M": (128, None)}),
+    )
+    v96 = build_pareto_variant(
+        p_gemm, variant_id="tc_96k", target="cuda", dtype="bf16",
+        schedule_overrides={"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 64, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3},
+        rule=WorkloadRule(dtype="bf16", is_default=True),
+    )
+    assert v64.kernel_module.launch.dynamic_smem_bytes == 65536 and v96.kernel_module.launch.dynamic_smem_bytes == 98304
+    with tempfile.TemporaryDirectory(prefix="bean_b4_") as td:
+        art4 = export_cuh_bundle(ParetoArchive(p_gemm, "cuda", [v64, v96]), Path(td) / "b4.cuh", require_strict=False)
+        hdr = art4.read_text()
+        for tok in (
+            "cudaDevAttrMaxSharedMemoryPerBlockOptin",
+            "cudaFuncAttributeMaxDynamicSharedMemorySize",
+            "cudaFuncSetAttribute",
+            "cudaFuncGetAttributes",
+            "cudaGetLastError",
+            "65536",
+            "98304",
+        ):
+            assert tok in hdr, f"B4 FAILED: exported .cuh missing {tok!r}"
+    print("  [B4 PASS] Exported >48 KiB (64/96 KiB) CUDA .cuh launchers validate limits, opt-in SMEM & propagate errors")
+
+    # Blocker #5: Complete strict_v1 symbolic verification for Split-K, P2 TC FLCE, and P4 dual-TC Attention
+    km_sk2, code_sk2 = _compile_opts(p_gemm, "cuda", {
+        "p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32,
+        "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native", "c0.pipe_stages": 2, "c0.split_k": 2,
+    })
+    assert verify_ml_strict(p_gemm, km_sk2, code_sk2, kernel_name=p_gemm.name).ok
+    km_sk_bad = copy.deepcopy(km_sk2)
+    km_sk_bad.launch.grid_expr = (km_sk_bad.launch.grid_expr[0], km_sk_bad.launch.grid_expr[1], "1")
+    assert not verify_ml_strict(p_gemm, km_sk_bad, code_sk2, kernel_name=p_gemm.name).ok
+    p_gemm_nonlin = parse_bean_source("""
+bean bf16_gemm(A: bf16[M, K], B: bf16[N, K]) -> (C: f32[M, N]) {
+  par m in 0..M { par n in 0..N { C[m, n] := contract(A[m, :], B[n, :]^T) + 1.0 } }
+}
+""")
+    assert not verify_ml_strict(p_gemm_nonlin, km_sk2, code_sk2, kernel_name=p_gemm.name).ok
+
+    km_p2, code_p2 = _compile_opts(p_flce, "cuda", {
+        "c0.mma_mode": "tc_mma", "c0.smem_prec": "native", "f0.pipe_stages": 3,
+    })
+    assert verify_ml_strict(p_flce, km_p2, code_p2, kernel_name=p_flce.name).ok
+    assert not verify_ml_strict(p_flce, km_p2, code_p2.replace("lse_val) - (run_z_tgt", "lse_val) + (run_z_tgt", 1), kernel_name=p_flce.name).ok
+
+    gqa_txt = (EXAMPLES / "gqa_flash_attn.bean").read_text()
+    p_gqa = parse_bean_source(
+        gqa_txt.replace("f32[", "bf16[").replace("lse: bf16[", "lse: f32[").replace("head_scale: bf16[", "head_scale: f32[")
+    )
+    km_p4a, code_p4a = _compile_opts(p_gqa, "cuda", {
+        "p0.tile_q": 32, "f0.mma_mode": "tc_mma", "f0.smem_prec": "native", "f0.pipe_stages": 2,
+    })
+    assert verify_ml_strict(p_gqa, km_p4a, code_p4a, kernel_name=p_gqa.name).ok
+    assert not verify_ml_strict(p_gqa, km_p4a, code_p4a.replace("<= (_gq_h)", ">= (_gq_h)", 1), kernel_name=p_gqa.name).ok
+
+    p_bwd = parse_bean_source("""
+bean bf16_bwd_dq(Q: bf16[N, D], K: bf16[M, D], V: bf16[M, D], dO: bf16[N, D], lse: f32[N], delta: f32[N]) -> (dQ: f32[N, D]) {
+  par q in 0..N {
+    let acc = tile_fold kv in 0..M using SumVec(D) {
+      let s = contract(Q[q, :], K[kv, :]^T) * 0.125
+      let p = exp(s - lse[q])
+      let dp = contract(dO[q, :], V[kv, :]^T)
+      let ds = p * (dp - delta[q]) * 0.125
+      K[kv, :] * ds
+    }
+    par d in 0..D { dQ[q, d] := acc[d] }
+  }
+}
+""")
+    km_p4b, code_p4b = _compile_opts(p_bwd, "cuda", {
+        "p0.tile_q": 32, "f0.mma_mode": "tc_mma", "f0.smem_prec": "native", "f0.pipe_stages": 2,
+    })
+    assert verify_ml_strict(p_bwd, km_p4b, code_p4b, kernel_name=p_bwd.name).ok
+    assert not verify_ml_strict(p_bwd, km_p4b, code_p4b.replace("0.125f", "0.25f", 1), kernel_name=p_bwd.name).ok
+    print("  [B5 PASS] Split-K, smem_vec, Pattern-2 TC FLCE & Pattern-4 dual-TC Attention (OnlineSoftmax/SumVec) strict_v1 + adversarial checks PASSED")
+
+
 def main() -> int:
     test_suite_1_lean_axiom_audit()
     test_suite_2_positive_flagship_ml()
@@ -1642,7 +1888,8 @@ def main() -> int:
     test_suite_8_v03_abi_precision_reduction_and_sched_compat()
     test_suite_9_v03_exact_floats_tc_mma_and_boundary_audit()
     test_suite_10_v03_multiwarp_tc_async_and_search_space()
-    print("\nALL 10 FORMAL VERIFICATION & ADVERSARIAL MUTATION SUITES PASSED (0 sorry, standard axioms only)!")
+    test_suite_11_v03_release_blockers_1_through_5()
+    print("\nALL 11 FORMAL VERIFICATION & ADVERSARIAL MUTATION SUITES PASSED (0 sorry, standard axioms only)!")
     return 0
 
 

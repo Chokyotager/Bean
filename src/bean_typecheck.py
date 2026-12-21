@@ -17,8 +17,43 @@ from bean_ast import (
     ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
 
-SUPPORTED_DTYPES = {"f32", "f16", "bf16", "i32"}
-FLOAT_DTYPES = {"f32", "f16", "bf16"}
+@dataclass(frozen=True)
+class DTypeSpec:
+    """Explicit separation of storage, arithmetic, accumulator, and packing semantics.
+
+    Designed to be extensible to future packed sub-byte formats (e.g. FP4 `f4x2` / E2M1)
+    without breaking existing dtypes or schedules.
+    """
+    name: str
+    byte_size: int
+    is_float: bool
+    is_signed: bool
+    is_packed: bool
+    lanes_per_elem: int
+    arith_dtype: str            # scalar type after load ('f32' | 'i32')
+    default_accum_dtype: str    # default contraction accumulator ('f32' | 'i32')
+    max_finite: float
+    min_finite: float
+    c_storage_type: str
+    ptx_mma_type: Optional[str] = None
+
+
+DTYPE_SPECS: Dict[str, DTypeSpec] = {
+    "f32":    DTypeSpec("f32",    4, True,  True,  False, 1, "f32", "f32", 3.4028235e38, -3.4028235e38, "float",          None),
+    "f16":    DTypeSpec("f16",    2, True,  True,  False, 1, "f32", "f32", 65504.0,      -65504.0,      "unsigned short", "f16"),
+    "bf16":   DTypeSpec("bf16",   2, True,  True,  False, 1, "f32", "f32", 3.3895314e38, -3.3895314e38, "unsigned short", "bf16"),
+    "f8e4m3": DTypeSpec("f8e4m3", 1, True,  True,  False, 1, "f32", "f32", 448.0,        -448.0,        "unsigned char",  "e4m3"),
+    "f8e5m2": DTypeSpec("f8e5m2", 1, True,  True,  False, 1, "f32", "f32", 57344.0,      -57344.0,      "unsigned char",  "e5m2"),
+    "i8":     DTypeSpec("i8",     1, False, True,  False, 1, "i32", "i32", 127.0,        -128.0,        "signed char",    "s8"),
+    "u8":     DTypeSpec("u8",     1, False, False, False, 1, "i32", "i32", 255.0,        0.0,           "unsigned char",  None),
+    "i4x2":   DTypeSpec("i4x2",   1, False, True,  True,  2, "i32", "i32", 7.0,          -8.0,          "unsigned char",  None),
+    "i32":    DTypeSpec("i32",    4, False, True,  False, 1, "i32", "i32", 2147483647.0, -2147483648.0, "int",            None),
+}
+
+SUPPORTED_DTYPES = set(DTYPE_SPECS.keys())
+FLOAT_DTYPES = {k for k, v in DTYPE_SPECS.items() if v.is_float}
+LOW_PREC_DTYPES = {"f8e4m3", "f8e5m2", "i8", "u8", "i4x2"}
+CONTRACT_DTYPES = {"f32", "f16", "bf16", "f8e4m3", "f8e5m2", "i8"}
 SUPPORTED_UNARY_OPS = {
     "-", "!", "bit_not",
     "exp", "log", "log1p", "expm1", "sqrt", "rsqrt",
@@ -26,16 +61,24 @@ SUPPORTED_UNARY_OPS = {
     "abs", "erf", "sin", "cos",
     "floor", "ceil", "round", "trunc",
     "isfinite", "isnan", "isinf",
-    "f32", "f16", "bf16", "i32", "lift_lse", "stop_grad",
+    "f32", "f16", "bf16", "f8e4m3", "f8e5m2", "i8", "u8", "i32",
+    "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi",
+    "lift_lse", "stop_grad",
 }
 SUPPORTED_BIN_OPS = {
     "+", "-", "*", "/", "floordiv", "mod", "pow",
-    "quant_i8", "straight_through",
+    "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "dequant", "pack_i4x2",
+    "straight_through",
     "bit_and", "bit_or", "bit_xor", "shl", "shr",
     "==", "!=", "<", "<=", ">", ">=", "&&", "||", "max", "min",
 }
 BOOL_UNARY_OPS = {"!", "isfinite", "isnan", "isinf"}
 BITWISE_BIN_OPS = {"bit_and", "bit_or", "bit_xor", "shl", "shr"}
+
+
+def _loaded_scalar_type(dtype: str) -> str:
+    spec = DTYPE_SPECS.get(dtype)
+    return spec.arith_dtype if spec is not None else dtype
 
 
 def _is_int_type(t: str) -> bool:
@@ -241,7 +284,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
     base_env: Dict[str, str] = {}
     for p in prog.inputs:
         if not p.shape:
-            base_env[p.name] = "f32" if p.dtype in FLOAT_DTYPES else p.dtype
+            base_env[p.name] = _loaded_scalar_type(p.dtype)
     for d in dims:
         base_env[d] = "i32"
 
@@ -319,7 +362,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 for axis, (idx, expected_dim) in enumerate(zip(e.indices, perm_shape)):
                     assert idx is not None
                     check_dim_index(idx, expected_dim, e.tensor, axis, env)
-                return "f32" if base_p.dtype in FLOAT_DTYPES else base_p.dtype
+                return _loaded_scalar_type(base_p.dtype)
             if e.tensor in out_map:
                 raise BeanCompileError(f"Capability violation: cannot read write-only output {e.tensor!r}")
             if e.tensor not in read_map:
@@ -335,8 +378,8 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(f"Transpose `^T` on {e.tensor!r} is only valid inside contract()")
             # Allow trailing row slice `T[i0, ..., :]` as a `vec:<last_dim>` value (including 1D `T[:]`)!
             if e.indices[-1] is None and all(ix is not None for ix in e.indices[:-1]):
-                if param.dtype not in FLOAT_DTYPES:
-                    raise BeanCompileError(f"Row slice `:` requires float tensor, got {param.dtype}")
+                if param.dtype not in CONTRACT_DTYPES and param.dtype != "u8":
+                    raise BeanCompileError(f"Row slice `:` requires numeric tensor, got {param.dtype}")
                 for axis, (idx, expected_dim) in enumerate(zip(e.indices[:-1], param.shape[:-1])):
                     assert idx is not None
                     check_dim_index(idx, expected_dim, e.tensor, axis, env)
@@ -348,7 +391,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             for axis, (idx, expected_dim) in enumerate(zip(e.indices, param.shape)):
                 assert idx is not None
                 check_dim_index(idx, expected_dim, e.tensor, axis, env)
-            return "f32" if param.dtype in FLOAT_DTYPES else param.dtype
+            return _loaded_scalar_type(param.dtype)
         if isinstance(e, GatherExpr):
             if e.tensor in out_map:
                 raise BeanCompileError(f"Capability violation: cannot gather from write-only output {e.tensor!r}")
@@ -361,7 +404,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 )
             for axis, (idx, expected_dim) in enumerate(zip(e.indices, param.shape)):
                 check_dim_index(idx, expected_dim, e.tensor, axis, env)
-            return "f32" if param.dtype in FLOAT_DTYPES else param.dtype
+            return _loaded_scalar_type(param.dtype)
         if isinstance(e, RandExpr):
             for sub in (e.seed, e.stream, e.step):
                 st_t = check_expr(sub, env, allow_fold=False)
@@ -429,18 +472,18 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 if not _is_numeric_type(arg_t):
                     raise BeanCompileError(f"lift_lse() expects scalar numeric arg, got {arg_t}")
                 return "lse_item"
-            if e.op == "i32":
+            if e.op in ("i32", "i8", "u8", "unpack_i4_lo", "unpack_i4_hi"):
                 if not _is_numeric_type(arg_t):
-                    raise BeanCompileError(f"i32() expects numeric arg, got {arg_t}")
+                    raise BeanCompileError(f"{e.op}() expects numeric arg, got {arg_t}")
                 return "i32"
             if e.op == "stop_grad":
                 if _is_numeric_type(arg_t) or arg_t.startswith("vec:"):
                     return "f32" if _is_numeric_type(arg_t) else arg_t
                 raise BeanCompileError(f"stop_grad() expects numeric or vec arg, got {arg_t}")
             # Elementwise unary ops on vec:D
-            if arg_t.startswith("vec:") and e.op not in ("lift_lse", "i32", "!", "bit_not", "isfinite", "isnan", "isinf"):
+            if arg_t.startswith("vec:") and e.op not in ("lift_lse", "i32", "i8", "u8", "unpack_i4_lo", "unpack_i4_hi", "!", "bit_not", "isfinite", "isnan", "isinf"):
                 return arg_t
-            if e.op in ("f32", "f16", "bf16"):
+            if e.op in ("f32", "f16", "bf16", "f8e4m3", "f8e5m2", "e8m0_scale"):
                 if not _is_numeric_type(arg_t):
                     raise BeanCompileError(f"{e.op}() expects numeric arg, got {arg_t}")
                 return "f32"
@@ -494,7 +537,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 return "i32"
             # Full elementwise vector arithmetic & vector-scalar broadcasting
             if lt.startswith("vec:") or rt.startswith("vec:"):
-                if e.op in ("+", "-", "*", "/", "max", "min", "pow", "quant_i8", "straight_through"):
+                if e.op in ("+", "-", "*", "/", "max", "min", "pow", "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "dequant", "straight_through"):
                     if lt.startswith("vec:") and rt == lt:
                         return lt
                     if lt.startswith("vec:") and _is_numeric_type(rt):
@@ -504,6 +547,8 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(f"Invalid vector binary op {e.op!r} on ({lt}, {rt})")
             if not _is_numeric_type(lt) or not _is_numeric_type(rt):
                 raise BeanCompileError(f"Binary op {e.op!r} requires numeric operands, got ({lt}, {rt})")
+            if e.op == "pack_i4x2":
+                return "i32"
             if e.op in ("==", "!=", "<", "<=", ">", ">="):
                 return "bool"
             if e.op == "floordiv":
@@ -546,8 +591,8 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 if idx_e.tensor not in in_map:
                     raise BeanCompileError(f"Unknown tensor {idx_e.tensor!r} in contract() {side}")
                 tp = in_map[idx_e.tensor]
-                if tp.dtype not in FLOAT_DTYPES:
-                    raise BeanCompileError(f"contract() {side} tensor {idx_e.tensor!r} must be float, got {tp.dtype}")
+                if tp.dtype not in CONTRACT_DTYPES:
+                    raise BeanCompileError(f"contract() {side} tensor {idx_e.tensor!r} must be contract-capable ({sorted(CONTRACT_DTYPES)}), got {tp.dtype}")
                 if len(tp.shape) < 2 or len(idx_e.indices) != len(tp.shape):
                     raise BeanCompileError(
                         f"contract() {side} tensor {idx_e.tensor!r} must have rank >= 2 and {len(tp.shape)} indices, "
@@ -560,10 +605,16 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 for axis, (ix, expected_dim) in enumerate(zip(idx_e.indices[:-1], tp.shape[:-1])):
                     assert ix is not None
                     check_dim_index(ix, expected_dim, idx_e.tensor, axis, env)
-            if in_map[e.lhs.tensor].dtype != in_map[e.rhs.tensor].dtype:
+            l_dt = in_map[e.lhs.tensor].dtype
+            r_dt = in_map[e.rhs.tensor].dtype
+            if l_dt != r_dt and not (
+                {l_dt, r_dt} <= {"f8e4m3", "f8e5m2"}
+                or (l_dt in CONTRACT_DTYPES and r_dt in LOW_PREC_DTYPES)
+                or (r_dt in CONTRACT_DTYPES and l_dt in LOW_PREC_DTYPES)
+            ):
                 raise BeanCompileError(
-                    f"contract() operand dtype mismatch: {e.lhs.tensor}:{in_map[e.lhs.tensor].dtype} vs "
-                    f"{e.rhs.tensor}:{in_map[e.rhs.tensor].dtype}"
+                    f"contract() operand dtype mismatch: {e.lhs.tensor}:{l_dt} vs "
+                    f"{e.rhs.tensor}:{r_dt}"
                 )
             lhs_k = in_map[e.lhs.tensor].shape[-1]
             rhs_k = in_map[e.rhs.tensor].shape[-1]

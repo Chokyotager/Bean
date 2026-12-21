@@ -56,7 +56,9 @@ DEFAULT_V2_I_CONSTS: Tuple[int, ...] = (
     0, 1, 2, -1, 4, 8, 16, 32,
 )
 
-FLOAT_DTYPES = ("f32", "f16", "bf16")
+FLOAT_DTYPES = ("f32", "f16", "bf16", "f8e4m3", "f8e5m2")
+CONTRACT_DTYPES_V2 = ("f32", "f16", "bf16", "f8e4m3", "f8e5m2", "i8")
+LOW_PREC_DTYPES_V2 = ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2")
 
 CMP_OPS: Tuple[str, ...] = ("<", "<=", ">", ">=", "==", "!=")
 POP_OPS: Tuple[str, ...] = ("argmin", "argmax", "reduce_min", "reduce_max", "reduce_mean", "reduce_sum", "rank_of")
@@ -94,6 +96,7 @@ class ISAOpSpec:
     category: str
     default_id: int
     default_weight: float = 1.0
+    optional_family: Optional[str] = None
 
 
 # Canonical Universal ISA v2 catalog (68 composable, kernel-agnostic primitives)
@@ -208,10 +211,26 @@ _ISA_SPECS_LIST: Tuple[ISAOpSpec, ...] = (
     ISAOpSpec("vec_clamp",        "vector_tensor",   93, 0.5),
     # Lazy-expression scope delimiters for exact mask / && / || short-circuit semantics
     ISAOpSpec("lazy_expr",        "control_flow",    94, 0.4),
+    # Optional v0.3 low-precision & packed quantisation family (opted-in via `low_prec_ext` or auto-encoded)
+    ISAOpSpec("cast_f8e4m3",      "low_prec_ext",    95, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("cast_f8e5m2",      "low_prec_ext",    96, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("cast_i8",          "low_prec_ext",    97, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("cast_u8",          "low_prec_ext",    98, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("e8m0_scale",       "low_prec_ext",    99, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("unpack_i4_lo",     "low_prec_ext",   100, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("unpack_i4_hi",     "low_prec_ext",   101, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("dequant",          "low_prec_ext",   102, 0.6, optional_family="low_prec_ext"),
+    ISAOpSpec("quant_f8e4m3",     "low_prec_ext",   103, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("quant_f8e5m2",     "low_prec_ext",   104, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("pack_i4x2",        "low_prec_ext",   105, 0.5, optional_family="low_prec_ext"),
 )
 
 UNIVERSAL_ISA_V2: Dict[str, ISAOpSpec] = {sp.name: sp for sp in _ISA_SPECS_LIST}
 UNIVERSAL_ISA_BY_DEFAULT_ID: Dict[int, ISAOpSpec] = {sp.default_id: sp for sp in _ISA_SPECS_LIST}
+OPTIONAL_ISA_FAMILIES: Dict[str, Tuple[str, ...]] = {}
+for _sp in _ISA_SPECS_LIST:
+    if _sp.optional_family is not None:
+        OPTIONAL_ISA_FAMILIES[_sp.optional_family] = OPTIONAL_ISA_FAMILIES.get(_sp.optional_family, ()) + (_sp.name,)
 ISA_CATEGORIES: Dict[str, Tuple[str, ...]] = {}
 for _sp in _ISA_SPECS_LIST:
     ISA_CATEGORIES[_sp.category] = ISA_CATEGORIES.get(_sp.category, ()) + (_sp.name,)
@@ -251,12 +270,24 @@ class ISADictionary:
     tombstones: Set[int] = field(default_factory=set)
 
     @classmethod
-    def full_universal(cls) -> ISADictionary:
-        """Unrestricted v2 dictionary activating every instruction in UNIVERSAL_ISA_V2."""
+    def full_universal(cls, include_families: Sequence[str] = ()) -> ISADictionary:
+        """Unrestricted v2 dictionary activating core ISA ops plus any opted-in optional families."""
+        inc = set(include_families)
         return cls({
             sp.default_id: ISADictEntry(sp.default_id, sp.name, active=True, weight=sp.default_weight)
             for sp in _ISA_SPECS_LIST
+            if sp.optional_family is None or sp.optional_family in inc
         })
+
+    def enable_family(self, family: str) -> List[int]:
+        """Add every instruction in an optional ISA family (e.g. `low_prec_ext`) using stable unused IDs."""
+        if family not in OPTIONAL_ISA_FAMILIES:
+            raise BeanCompileError(f"Unknown optional ISA family {family!r} (available: {sorted(OPTIONAL_ISA_FAMILIES)})")
+        added: List[int] = []
+        for op_name in OPTIONAL_ISA_FAMILIES[family]:
+            if self.find_local_id(op_name) is None:
+                added.append(self.add_entry(op_name))
+        return added
 
     @classmethod
     def minimal_for_ops(cls, op_names: Sequence[str], *, weights: Optional[Dict[str, float]] = None) -> ISADictionary:
@@ -455,13 +486,19 @@ def _decode_inline_int(subop: int, a: int, b: int, c: int) -> int:
 
 
 def _discover_contract_pairs_nd(inputs: List[Param]) -> List[Tuple[str, str, str]]:
-    """Structurally discover ALL legal rank >= 2 float contraction pairs `(A, B, k_dim)`."""
+    """Structurally discover ALL legal rank >= 2 contraction pairs `(A, B, k_dim)`."""
     pairs: List[Tuple[str, str, str]] = []
-    fl_nd = [p for p in inputs if len(p.shape) >= 2 and p.dtype in FLOAT_DTYPES]
-    for a in fl_nd:
+    c_nd = [p for p in inputs if len(p.shape) >= 2 and p.dtype in CONTRACT_DTYPES_V2]
+    for a in c_nd:
         k_a = a.shape[-1]
-        for b in fl_nd:
-            if b.dtype == a.dtype and b.shape[-1] == k_a:
+        for b in c_nd:
+            compat = (
+                b.dtype == a.dtype
+                or {a.dtype, b.dtype} <= {"f8e4m3", "f8e5m2"}
+                or (a.dtype in CONTRACT_DTYPES_V2 and b.dtype in LOW_PREC_DTYPES_V2)
+                or (b.dtype in CONTRACT_DTYPES_V2 and a.dtype in LOW_PREC_DTYPES_V2)
+            )
+            if compat and b.shape[-1] == k_a:
                 if (a.name, b.name, k_a) not in pairs:
                     pairs.append((a.name, b.name, k_a))
     return pairs
@@ -1565,7 +1602,8 @@ def decode_gbean_v2(
             "softplus_f": "softplus", "logsigmoid_f": "logsigmoid", "erf_f": "erf",
             "sin_f": "sin", "cos_f": "cos", "floor_f": "floor", "ceil_f": "ceil",
             "round_f": "round", "trunc_f": "trunc",
-            "cast_f16": "f16", "cast_bf16": "bf16", "stop_grad": "stop_grad",
+            "cast_f16": "f16", "cast_bf16": "bf16", "cast_f8e4m3": "f8e4m3", "cast_f8e5m2": "f8e5m2",
+            "stop_grad": "stop_grad",
         }
         if op in _UNARY_MAP:
             emit_let(UnaryOp(_UNARY_MAP[op], regs.get_f(a)), "f", dst); continue
@@ -1575,8 +1613,22 @@ def decode_gbean_v2(
             emit_let(UnaryOp("f32", src_e), "f", dst); continue
         if op == "cast_i32":
             emit_let(UnaryOp("i32", regs.get_f(a)), "i", dst); continue
+        if op in ("cast_i8", "cast_u8"):
+            src_e = regs.get_i(a) if (subop % 2 == 1) else regs.get_f(a)
+            emit_let(UnaryOp("i8" if op == "cast_i8" else "u8", src_e), "i", dst); continue
+        if op == "e8m0_scale":
+            emit_let(UnaryOp("e8m0_scale", regs.get_i(a)), "f", dst); continue
+        if op in ("unpack_i4_lo", "unpack_i4_hi"):
+            emit_let(UnaryOp(op, regs.get_i(a)), "i", dst); continue
         if op == "quant_i8":
             emit_let(BinOp("quant_i8", regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op in ("quant_f8e4m3", "quant_f8e5m2"):
+            emit_let(BinOp(op, regs.get_f(a), regs.get_f(b)), "f", dst); continue
+        if op == "dequant":
+            lhs_dq = regs.get_i(a) if (subop % 2 == 1) else regs.get_f(a)
+            emit_let(BinOp("dequant", lhs_dq, regs.get_f(b)), "f", dst); continue
+        if op == "pack_i4x2":
+            emit_let(BinOp("pack_i4x2", regs.get_f(a), regs.get_f(b)), "i", dst); continue
         if op == "straight_through":
             emit_let(BinOp("straight_through", regs.get_f(a), regs.get_f(b)), "f", dst); continue
 
@@ -2472,12 +2524,14 @@ def encode_bean_to_gbean_v2(
         "sigmoid": "sigmoid_f", "softplus": "softplus_f", "logsigmoid": "logsigmoid_f",
         "erf": "erf_f", "sin": "sin_f", "cos": "cos_f", "floor": "floor_f",
         "ceil": "ceil_f", "round": "round_f", "trunc": "trunc_f",
-        "f16": "cast_f16", "bf16": "cast_bf16", "stop_grad": "stop_grad",
+        "f16": "cast_f16", "bf16": "cast_bf16", "f8e4m3": "cast_f8e4m3", "f8e5m2": "cast_f8e5m2",
+        "stop_grad": "stop_grad",
     }
     _BINOP_F_TO_V2 = {
         "+": "add_f", "-": "sub_f", "*": "mul_f", "/": "div_f",
         "max": "max_f", "min": "min_f", "pow": "pow_f",
-        "quant_i8": "quant_i8", "straight_through": "straight_through",
+        "quant_i8": "quant_i8", "quant_f8e4m3": "quant_f8e4m3", "quant_f8e5m2": "quant_f8e5m2",
+        "straight_through": "straight_through",
     }
     _BINOP_I_TO_V2 = {
         "+": "add_i", "-": "sub_i", "*": "mul_i", "floordiv": "floordiv_i",
@@ -2585,6 +2639,24 @@ def encode_bean_to_gbean_v2(
                 sa = encode_as_f(e.arg, cur_env)
                 dst = alloc_i()
                 emit_word("cast_i32", 0, dst, sa, 0, 0)
+                return ("i", dst, None)
+            if e.op in ("i8", "u8"):
+                bk_u, sa_u, ex_u = encode_expr(e.arg, cur_env)
+                dst = alloc_i()
+                if bk_u in ("i", "idx"):
+                    emit_word("cast_i8" if e.op == "i8" else "cast_u8", 1, dst, _to_i_slot(bk_u, sa_u, ex_u), 0, 0)
+                else:
+                    emit_word("cast_i8" if e.op == "i8" else "cast_u8", 0, dst, sa_u, 0, 0)
+                return ("i", dst, None)
+            if e.op == "e8m0_scale":
+                sa_e = encode_as_i(e.arg, cur_env, allow_float_trunc=True)
+                dst = alloc_f()
+                emit_word("e8m0_scale", 0, dst, sa_e, 0, 0)
+                return ("f", dst, None)
+            if e.op in ("unpack_i4_lo", "unpack_i4_hi"):
+                sa_p = encode_as_i(e.arg, cur_env, allow_float_trunc=True)
+                dst = alloc_i()
+                emit_word(e.op, 0, dst, sa_p, 0, 0)
                 return ("i", dst, None)
             if e.op == "lift_lse":
                 bk, sa, ex = encode_expr(e.arg, cur_env)
@@ -2867,6 +2939,23 @@ def encode_bean_to_gbean_v2(
                     idx_d = alloc_idx_for_dim(fdiv_idx_dim)
                     emit_word("safe_idx", 0, idx_d, dst, dims.index(fdiv_idx_dim), 0)
                     return ("idx", idx_d, fdiv_idx_dim)
+                return ("i", dst, None)
+            if e.op == "dequant":
+                bk_dq, sl_dq, ex_dq = encode_expr(e.lhs, cur_env)
+                sr_dq = encode_as_f(e.rhs, cur_env)
+                dst = alloc_f()
+                if bk_dq in ("i", "idx"):
+                    emit_word("dequant", 1, dst, _to_i_slot(bk_dq, sl_dq, ex_dq), sr_dq, 0)
+                elif bk_dq == "f":
+                    emit_word("dequant", 0, dst, sl_dq, sr_dq, 0)
+                else:
+                    raise BeanCompileError(f"v2 encoder: dequant unsupported lhs bank {bk_dq!r}")
+                return ("f", dst, None)
+            if e.op == "pack_i4x2":
+                sl_p = encode_as_f(e.lhs, cur_env)
+                sr_p = encode_as_f(e.rhs, cur_env)
+                dst = alloc_i()
+                emit_word("pack_i4x2", 0, dst, sl_p, sr_p, 0)
                 return ("i", dst, None)
             # Check vector ops / vector-scalar broadcasting (preserving BOTH operand orders!)
             bl, sl, exl = encode_expr(e.lhs, cur_env)

@@ -30,6 +30,11 @@ _TORCH_DTYPE = {
     "f32": "torch.float32",
     "f16": "torch.float16",
     "bf16": "torch.bfloat16",
+    "f8e4m3": "torch.float8_e4m3fn",
+    "f8e5m2": "torch.float8_e5m2",
+    "i8": "torch.int8",
+    "u8": "torch.uint8",
+    "i4x2": "torch.uint8",
     "i32": "torch.int32",
 }
 
@@ -47,7 +52,7 @@ def _shape_tuple_str(shape: Sequence[str]) -> str:
 def _expr_may_fault(e: Expr) -> bool:
     """Return True if `e` contains any division, modulo, domain-restricted unary op, or nested lazy guard."""
     if isinstance(e, BinOp):
-        if e.op in ("/", "floordiv", "mod", "pow", "quant_i8"):
+        if e.op in ("/", "floordiv", "mod", "pow", "quant_i8", "quant_f8e4m3", "quant_f8e5m2"):
             return True
         return _expr_may_fault(e.lhs) or _expr_may_fault(e.rhs)
     if isinstance(e, UnaryOp):
@@ -252,7 +257,7 @@ class _ParallelPyTorchEmitter:
             if name in self.var_axes and self.var_kind.get(name) in ("f32", "vec", "mat", "view"):
                 seen.add(name)
                 found.append(name)
-            elif name in self.tp.input_map and self.tp.input_map[name].dtype in ("f32", "f16", "bf16"):
+            elif name in self.tp.input_map and self.tp.input_map[name].dtype in ("f32", "f16", "bf16", "f8e4m3", "f8e5m2"):
                 seen.add(name)
                 found.append(name)
 
@@ -340,8 +345,8 @@ class _ParallelPyTorchEmitter:
             param = None
         else:
             param = self.tp.input_map[e.tensor]
-            base = f"{e.tensor}.float()" if param.dtype in ("f16", "bf16", "f32") else f"{e.tensor}.to(torch.int64)"
-            kind = "i32" if param.dtype == "i32" else "f32"
+            base = f"{e.tensor}.float()" if param.dtype in ("f16", "bf16", "f32", "f8e4m3", "f8e5m2") else f"{e.tensor}.to(torch.int64)"
+            kind = "i32" if param.dtype in ("i32", "i8", "u8", "i4x2") else "f32"
 
         # Fast path: all indices are distinct active loop variables, static ints, or trailing `:` slice
         simple_axes: List[str] = []
@@ -455,6 +460,10 @@ class _ParallelPyTorchEmitter:
             l_ord = self._permute_to(lc, la, l_tgt)
             r_ord = self._permute_to(rc, ra, r_tgt)
             out_ax = tuple(batch + l_free + r_free)
+            if batch and not l_free:
+                return (f"torch.matmul(({l_ord}).unsqueeze(-2), {r_ord}).squeeze(-2)", out_ax)
+            if batch and not r_free:
+                return (f"torch.matmul({l_ord}, ({r_ord}).unsqueeze(-1)).squeeze(-1)", out_ax)
             return (f"torch.matmul({l_ord}, {r_ord})", out_ax)
 
         # General `torch.einsum` contraction (also zero broadcast intermediate!)
@@ -478,8 +487,12 @@ class _ParallelPyTorchEmitter:
 
     def _emit_contract(self, e: ContractExpr, active: Tuple[str, ...]) -> Tuple[str, Tuple[str, ...], str]:
         assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
-        lc, la, _ = self._emit_index_expr(e.lhs, active)
-        rc, ra, _ = self._emit_index_expr(e.rhs, active)
+        lc, la, lk = self._emit_index_expr(e.lhs, active)
+        rc, ra, rk = self._emit_index_expr(e.rhs, active)
+        if lk != "f32":
+            lc = f"({lc}).float()"
+        if rk != "f32":
+            rc = f"({rc}).float()"
         assert la and la[-1] == "__slice__" and ra and ra[-1] == "__slice__"
         code, out_ax = self._emit_contract_pair(lc, la, rc, ra, "__slice__", active)
         return (code, out_ax, "f32")
@@ -538,6 +551,27 @@ class _ParallelPyTorchEmitter:
             if e.op == "bf16":
                 t = self._to_tensor(ac, aa, ak)
                 return (f"({t}).to(torch.bfloat16).float()", aa, "f32")
+            if e.op == "f8e4m3":
+                t = self._to_tensor(ac, aa, ak)
+                return (f"torch.clamp(({t}).float(), -448.0, 448.0).to(torch.float8_e4m3fn).float()", aa, "f32")
+            if e.op == "f8e5m2":
+                t = self._to_tensor(ac, aa, ak)
+                return (f"torch.clamp(({t}).float(), -57344.0, 57344.0).to(torch.float8_e5m2).float()", aa, "f32")
+            if e.op == "i8":
+                t = self._to_tensor(ac, aa, ak)
+                return (f"torch.clamp(torch.round(({t}).float()), -128.0, 127.0).to(torch.int32)", aa, "i32")
+            if e.op == "u8":
+                t = self._to_tensor(ac, aa, ak)
+                return (f"torch.clamp(torch.round(({t}).float()), 0.0, 255.0).to(torch.int32)", aa, "i32")
+            if e.op == "e8m0_scale":
+                t = self._to_tensor(ac, aa, ak)
+                return (f"torch.pow(2.0, (({t}).to(torch.int64) & 0xFF).float() - 127.0)", aa, "f32")
+            if e.op == "unpack_i4_lo":
+                t = self._to_tensor(ac, aa, ak)
+                return (f"(((({t}).to(torch.int32) & 0xF) ^ 8) - 8)", aa, "i32")
+            if e.op == "unpack_i4_hi":
+                t = self._to_tensor(ac, aa, ak)
+                return (f"((((({t}).to(torch.int32) >> 4) & 0xF) ^ 8) - 8)", aa, "i32")
             if e.op in ("isfinite", "isnan", "isinf"):
                 t = self._to_tensor(ac, aa, ak) if not aa else ac
                 return (f"torch.{e.op}({t})", aa, "bool")
@@ -676,6 +710,22 @@ class _ParallelPyTorchEmitter:
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
                 return (f"(torch.clamp(torch.round({lt} / {rt}), -127.0, 127.0) * {rt})", out_ax, "f32")
+            if e.op == "quant_f8e4m3":
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"torch.clamp(({lt}).float() / ({rt}).float(), -448.0, 448.0).to(torch.float8_e4m3fn).float()", out_ax, "f32")
+            if e.op == "quant_f8e5m2":
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"torch.clamp(({lt}).float() / ({rt}).float(), -57344.0, 57344.0).to(torch.float8_e5m2).float()", out_ax, "f32")
+            if e.op == "dequant":
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"(({lt}).float() * ({rt}).float())", out_ax, "f32")
+            if e.op == "pack_i4x2":
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"((torch.clamp(torch.round(({lt}).float()), -8.0, 7.0).to(torch.int32) & 0xF) | ((torch.clamp(torch.round(({rt}).float()), -8.0, 7.0).to(torch.int32) & 0xF) << 4))", out_ax, "i32")
             if e.op == "straight_through":
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
@@ -1515,6 +1565,7 @@ class _ParallelPyTorchEmitter:
         slice_parts: List[str] = []
         idx_axes: List[str] = []
         has_static = False
+        has_indirect = False
         for ix in st.indices:
             if isinstance(ix, VarRef) and ix.name in active:
                 slice_parts.append(":")
@@ -1523,7 +1574,30 @@ class _ParallelPyTorchEmitter:
                 has_static = True
                 slice_parts.append(str(int(ix.value)))
             else:
-                raise BeanCompileError(f"PyTorch emitter unsupported store index {ix} on {st.target}")
+                has_indirect = True
+
+        if has_indirect:
+            self.needs_tensor_helpers = True
+            full_shape = _shape_tuple_str([self.var_dim[ax] for ax in active]) if active else "()"
+            idx_exprs: List[str] = []
+            for ix in st.indices:
+                ic, ia, _ = self._emit_expr(ix, active)
+                if not ia:
+                    ic_b = f"_bean_fill({ic}, {full_shape}, _dev, torch.long)"
+                else:
+                    ic_a = self._align(ic, ia, active)
+                    ic_b = f"({ic_a}).expand({full_shape}).to(torch.long)"
+                idx_exprs.append(f"({ic_b}).reshape(-1)")
+            if not ra:
+                vc_b = f"_bean_fill({rc}, {full_shape}, _dev, {dt})"
+            else:
+                vc_a = self._align(rc, ra, active)
+                vc_b = f"({vc_a}).expand({full_shape}).to({dt})"
+            idx_tup = "(" + ", ".join(idx_exprs) + (",)" if len(idx_exprs) == 1 else ")")
+            self.lines.append(
+                f"    {st.target} = {st.target}.index_put({idx_tup}, ({vc_b}).reshape(-1), accumulate={'True' if st.is_atomic else 'False'})"
+            )
+            return
 
         idx_axes_t = tuple(idx_axes)
 
@@ -1561,17 +1635,30 @@ class _ParallelPyTorchEmitter:
             return
 
         # Non-atomic store
+        def _cast_out(expr_s: str) -> str:
+            if out_p.dtype == "f8e4m3":
+                return f"torch.clamp(({expr_s}).float(), -448.0, 448.0).to({dt})"
+            if out_p.dtype == "f8e5m2":
+                return f"torch.clamp(({expr_s}).float(), -57344.0, 57344.0).to({dt})"
+            if out_p.dtype == "i8":
+                return f"torch.clamp(torch.round(({expr_s}).float()), -128.0, 127.0).to({dt})"
+            if out_p.dtype == "u8":
+                return f"torch.clamp(torch.round(({expr_s}).float()), 0.0, 255.0).to({dt})"
+            if out_p.dtype == "i4x2":
+                return f"(({expr_s}).to(torch.int32) & 0xFF).to({dt})"
+            return f"({expr_s}).to({dt})"
+
         if not ra:
             self.needs_tensor_helpers = True
             slice_shape = _shape_tuple_str([self.var_dim[ax] for ax in idx_axes_t]) if idx_axes_t else "()"
-            val_expr = f"_bean_fill({rc}, {slice_shape}, _dev, {dt})"
+            val_expr = _cast_out(f"_bean_fill({rc}, {slice_shape}, _dev, torch.float32)")
         else:
             aligned = self._align(rc, ra, idx_axes_t)
             if len(ra) < len(idx_axes_t):
                 slice_shape = _shape_tuple_str([self.var_dim[ax] for ax in idx_axes_t])
-                val_expr = f"({aligned}).expand({slice_shape}).to({dt}).clone()"
+                val_expr = _cast_out(f"({aligned}).expand({slice_shape})") + ".clone()"
             else:
-                val_expr = f"({aligned}).to({dt})"
+                val_expr = _cast_out(aligned)
 
         if st.target in self.prealloc_outs:
             if has_static:
@@ -1672,9 +1759,6 @@ class _ParallelPyTorchEmitter:
             else:
                 ann = "int" if p.dtype == "i32" else "float"
                 sig_args.append(f"{p.name}: {ann}")
-        if self.has_chunkable_fold:
-            sig_args.append("*, chunk_size: int | None = None")
-
         dim_lines: List[str] = []
         bound_dims: Set[str] = set()
         first_tensor: Optional[str] = None
@@ -1698,6 +1782,15 @@ class _ParallelPyTorchEmitter:
                     dim_lines.append(f"    {d} = {p.name}.shape[{i}]")
             for _, d in unseen:
                 bound_dims.add(d)
+
+        out_only_dims: List[str] = [d for d in self.tp.dims if not d.isdigit() and d not in bound_dims]
+        kw_only_args: List[str] = []
+        if self.has_chunkable_fold:
+            kw_only_args.append("chunk_size: int | None = None")
+        for d in out_only_dims:
+            kw_only_args.append(f"{d}: int = 1")
+        if kw_only_args:
+            sig_args.append("*, " + ", ".join(kw_only_args))
 
         prealloc_lines: List[str] = []
         for p in self.prog.outputs:

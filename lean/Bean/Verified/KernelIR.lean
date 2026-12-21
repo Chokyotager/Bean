@@ -172,6 +172,7 @@ inductive KStmt where
                   (bm bn bk wmTiles wnTiles : Nat) (warpMOff warpNOff : KExpr)
                   (slotA slotB : Option KExpr) (mmaM mmaN mmaK swzMaskA swzMaskB : Nat)
                   (useLdmatrix : Bool) (fragReuse : String) (unrollK warpSize warpsM warpsN : Nat)
+                  (regAArray : String := "") (transB : Bool := false) (dtypeB : Option DType := none)
   deriving Repr
 
 structure KLaunch where
@@ -184,6 +185,7 @@ structure KLaunch where
   usesAtomic       : Bool := false
   atomicOutputs    : List String := []
   warpSize         : Nat := 32
+  gridZExpr        : String := "1"
   deriving DecidableEq, Repr
 
 /-- Executable KernelIR module — NO `output_ast_exprs` and NO self-attesting safety flags! -/
@@ -251,7 +253,7 @@ def deriveSyncStmt : KStmt → List Bean.SyncOp
       [.ctaBarrier, .ctaBarrier, .ctaBarrier]
   | .tcMmaTile _ _ _ _ _ _ _ ws =>
     [.warpShuffle (expectedWaveMask ws)]
-  | .tcMmaGrid _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ws _ _ =>
+  | .tcMmaGrid _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ws _ _ _ _ _ =>
     [.warpShuffle (expectedWaveMask ws)]
   | _ => []
 
@@ -276,10 +278,22 @@ def derivePrecExpr : KExpr → List PrecisionTag
       if ptag != .exact then [ptag]
       else if op == "f16" then [.castF16]
       else if op == "bf16" then [.castBF16]
+      else if op == "f8e4m3" then [.castF8E4M3]
+      else if op == "f8e5m2" then [.castF8E5M2]
+      else if op == "i8" then [.castI8]
+      else if op == "u8" then [.castU8]
+      else if op == "e8m0_scale" then [.mxBlockScale]
+      else if op == "unpack_i4_lo" || op == "unpack_i4_hi" then [.loadI4]
       else []
     own ++ derivePrecExpr arg
-  | .binop _ l r ptag =>
-    let own := if ptag != .exact then [ptag] else []
+  | .binop op l r ptag =>
+    let own :=
+      if ptag != .exact then [ptag]
+      else if op == "quant_f8e4m3" then [.castF8E4M3]
+      else if op == "quant_f8e5m2" then [.castF8E5M2]
+      else if op == "dequant" then [.dequantOp]
+      else if op == "pack_i4x2" then [.storeI4]
+      else []
     own ++ derivePrecExpr l ++ derivePrecExpr r
   | .fma a b c ptag =>
     let own := if ptag != .exact then [ptag] else []
@@ -287,7 +301,15 @@ def derivePrecExpr : KExpr → List PrecisionTag
   | .select c t f => derivePrecExpr c ++ derivePrecExpr t ++ derivePrecExpr f
   | .letExpr _ binds res => derivePrecBinds binds ++ derivePrecExpr res
   | .loadGmem _ off dt _ _ =>
-    let own := match dt with | .f16 => [.loadF16] | .bf16 => [.loadBF16] | _ => []
+    let own := match dt with
+      | .f16    => [.loadF16]
+      | .bf16   => [.loadBF16]
+      | .f8e4m3 => [.loadF8E4M3]
+      | .f8e5m2 => [.loadF8E5M2]
+      | .i8     => [.loadI8]
+      | .u8     => [.loadU8]
+      | .i4x2   => [.loadI4]
+      | _       => []
     own ++ derivePrecExpr off
   | .loadSmem _ slot idx _ _ _ =>
     let sTags := match slot with | some se => derivePrecExpr se | none => []
@@ -323,14 +345,30 @@ def derivePrecStmt : KStmt → List PrecisionTag
   | .loop _ st en sp body _ _ _ _ _ =>
     derivePrecExpr st ++ derivePrecExpr en ++ derivePrecExpr sp ++ derivePrecStmts body
   | .storeGmem _ off v dt isAt _ _ =>
-    let dtTag := match dt with | .f16 => [.storeF16] | .bf16 => [.storeBF16] | _ => []
+    let dtTag := match dt with
+      | .f16    => [.storeF16]
+      | .bf16   => [.storeBF16]
+      | .f8e4m3 => [.storeF8E4M3]
+      | .f8e5m2 => [.storeF8E5M2]
+      | .i8     => [.storeI8]
+      | .u8     => [.storeU8]
+      | .i4x2   => [.storeI4]
+      | _       => []
     let atTag := if isAt then [.atomicF32Add] else []
     dtTag ++ atTag ++ derivePrecExpr off ++ derivePrecExpr v
   | .storeSmem _ slot idx v _ _ _ _ =>
     let sTags := match slot with | some se => derivePrecExpr se | none => []
     sTags ++ derivePrecExpr idx ++ derivePrecExpr v
   | .asyncCopyG2S _ slot row vc _ goff rv cb cbd dt _ _ _ _ _ =>
-    let dtTag := match dt with | .f16 => [.loadF16] | .bf16 => [.loadBF16] | _ => []
+    let dtTag := match dt with
+      | .f16    => [.loadF16]
+      | .bf16   => [.loadBF16]
+      | .f8e4m3 => [.loadF8E4M3]
+      | .f8e5m2 => [.loadF8E5M2]
+      | .i8     => [.loadI8]
+      | .u8     => [.loadU8]
+      | .i4x2   => [.loadI4]
+      | _       => []
     let sTags := match slot with | some se => derivePrecExpr se | none => []
     dtTag ++ sTags ++ derivePrecExpr row ++ derivePrecExpr vc ++
       derivePrecExpr goff ++ derivePrecExpr rv ++ derivePrecExpr cb ++ derivePrecExpr cbd
@@ -348,20 +386,49 @@ def derivePrecStmt : KStmt → List PrecisionTag
     let fmTag := if fm && m.components.any (· == .onlineLSE) then [.fastExp] else []
     fmTag ++ derivePrecExprs sv
   | .vecLoadPack _ bo vi _ _ dt =>
-    let dtTag := match dt with | .f16 => [.loadF16] | .bf16 => [.loadBF16] | _ => []
+    let dtTag := match dt with
+      | .f16    => [.loadF16]
+      | .bf16   => [.loadBF16]
+      | .f8e4m3 => [.loadF8E4M3]
+      | .f8e5m2 => [.loadF8E5M2]
+      | .i8     => [.loadI8]
+      | .u8     => [.loadU8]
+      | .i4x2   => [.loadI4]
+      | _       => []
     dtTag ++ derivePrecExpr bo ++ derivePrecExpr vi
   | .vecStorePack _ bo vi _ vals _ dt =>
-    let dtTag := match dt with | .f16 => [.storeF16] | .bf16 => [.storeBF16] | _ => []
+    let dtTag := match dt with
+      | .f16    => [.storeF16]
+      | .bf16   => [.storeBF16]
+      | .f8e4m3 => [.storeF8E4M3]
+      | .f8e5m2 => [.storeF8E5M2]
+      | .i8     => [.storeI8]
+      | .u8     => [.storeU8]
+      | .i4x2   => [.storeI4]
+      | _       => []
     dtTag ++ derivePrecExpr bo ++ derivePrecExpr vi ++ derivePrecExprs vals
   | .avx2DotAccum acc _ lo _ ro kl _ ldt rdt =>
-    let lTag := match ldt with | .f16 => [.dotMixedF16] | .bf16 => [.dotMixedBF16] | _ => []
-    let rTag := match rdt with | .f16 => [.dotMixedF16] | .bf16 => [.dotMixedBF16] | _ => []
+    let lTag := match ldt with
+      | .f16 => [.dotMixedF16] | .bf16 => [.dotMixedBF16]
+      | .f8e4m3 => [.loadF8E4M3] | .f8e5m2 => [.loadF8E5M2]
+      | .i8 => [.loadI8] | .u8 => [.loadU8] | _ => []
+    let rTag := match rdt with
+      | .f16 => [.dotMixedF16] | .bf16 => [.dotMixedBF16]
+      | .f8e4m3 => [.loadF8E4M3] | .f8e5m2 => [.loadF8E5M2]
+      | .i8 => [.loadI8] | .u8 => [.loadU8] | _ => []
     lTag ++ rTag ++ derivePrecExpr acc ++ derivePrecExpr lo ++ derivePrecExpr ro ++ derivePrecExpr kl
   | .tcMmaTile _ _ _ dt _ wm wn _ =>
     let tcTag := match dt with | .f16 => [.tcMmaF16] | .bf16 => [.tcMmaBF16] | _ => []
     tcTag ++ derivePrecExpr wm ++ derivePrecExpr wn
-  | .tcMmaGrid _ _ _ dt _ _ _ _ _ _ wm wn slA slB _ _ _ _ _ _ _ _ _ _ _ =>
-    let tcTag := match dt with | .f16 => [.tcMmaF16] | .bf16 => [.tcMmaBF16] | _ => []
+  | .tcMmaGrid _ _ _ dt _ _ _ _ _ _ wm wn slA slB _ _ _ _ _ _ _ _ _ _ _ _ _ dtBOpt =>
+    let dtTag (d : DType) : List PrecisionTag := match d with
+      | .f16    => [.tcMmaF16]
+      | .bf16   => [.tcMmaBF16]
+      | .i8     => [.tcMmaI8]
+      | .f8e4m3 => [.tcMmaF8E4M3]
+      | .f8e5m2 => [.tcMmaF8E5M2]
+      | _       => []
+    let tcTag := dtTag dt ++ match dtBOpt with | some d2 => dtTag d2 | none => []
     let sATags := match slA with | some e => derivePrecExpr e | none => []
     let sBTags := match slB with | some e => derivePrecExpr e | none => []
     tcTag ++ derivePrecExpr wm ++ derivePrecExpr wn ++ sATags ++ sBTags
@@ -400,55 +467,53 @@ theorem checkKSwizzleValid_aligned (sw : KSwizzle) (h : checkKSwizzleValid sw = 
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
   exact ⟨h.1.1.1.1.1.1, h.2⟩
 
-mutual
-def collectSmemDeclStmt : KStmt → List (String × Nat × Nat × Option KSwizzle)
+def collectSmemDeclStmtD (rec : List KStmt → List (String × Nat × Nat × Option KSwizzle)) :
+    KStmt → List (String × Nat × Nat × Option KSwizzle)
   | .declSmem nm _ eps stg sw _ => [(nm, eps, stg, sw)]
-  | .ifStmt _ _ tb eb => collectSmemDecls tb ++ collectSmemDecls eb
-  | .loop _ _ _ _ body _ _ _ _ _ => collectSmemDecls body
+  | .ifStmt _ _ tb eb => rec tb ++ rec eb
+  | .loop _ _ _ _ body _ _ _ _ _ => rec body
   | _ => []
 
-def collectSmemDecls : List KStmt → List (String × Nat × Nat × Option KSwizzle)
-  | [] => []
-  | s :: rest => collectSmemDeclStmt s ++ collectSmemDecls rest
-end
+def collectSmemDeclsD : Nat → List KStmt → List (String × Nat × Nat × Option KSwizzle)
+  | 0, _ => []
+  | d + 1, stmts => stmts.foldl (fun acc s => acc ++ collectSmemDeclStmtD (collectSmemDeclsD d) s) []
 
-mutual
-def checkSmemExpr (decls : List (String × Nat × Nat × Option KSwizzle)) : KExpr → Bool
-  | .litF _ | .litI _ | .litB _ | .var _ => true
-  | .arrayRef _ idxs => checkSmemExprs decls idxs
-  | .unop _ a _ => checkSmemExpr decls a
-  | .binop _ l r _ => checkSmemExpr decls l && checkSmemExpr decls r
-  | .fma a b c _ => checkSmemExpr decls a && checkSmemExpr decls b && checkSmemExpr decls c
-  | .select c t f => checkSmemExpr decls c && checkSmemExpr decls t && checkSmemExpr decls f
-  | .letExpr _ binds res => checkSmemBinds decls binds && checkSmemExpr decls res
-  | .loadGmem _ off _ _ _ => checkSmemExpr decls off
-  | .loadSmem buf slot idx sw wb _ =>
-    let hasDecl := decls.any (fun d => d.1 == buf && d.2.1 > 0 && d.2.2.1 ≥ 1)
-    let swOk := match sw with | none => true | some s => checkKSwizzleValid s
-    let wbOk := wb == 4 || wb == 8 || wb == 16
-    let slOk := match slot with | none => true | some se => checkSmemExpr decls se
-    hasDecl && swOk && wbOk && slOk && checkSmemExpr decls idx
-  | .rand _ sd sm sp bd =>
-    let bdOk := match bd with | none => true | some b => checkSmemExpr decls b
-    checkSmemExpr decls sd && checkSmemExpr decls sm && checkSmemExpr decls sp && bdOk
-  | .safeIdx _ e b => checkSmemExpr decls e && checkSmemExpr decls b
-  | .popOp _ _ l a =>
-    let aOk := match a with | none => true | some ae => checkSmemExpr decls ae
-    checkSmemExpr decls l && aOk
-  | .oracleCall _ _ bo vl _ => checkSmemExpr decls bo && checkSmemExpr decls vl
+def collectSmemDecls (stmts : List KStmt) : List (String × Nat × Nat × Option KSwizzle) :=
+  collectSmemDeclsD 32 stmts
 
-def checkSmemExprs (decls : List (String × Nat × Nat × Option KSwizzle)) : List KExpr → Bool
-  | [] => true
-  | e :: es => checkSmemExpr decls e && checkSmemExprs decls es
+def checkSmemExprD (decls : List (String × Nat × Nat × Option KSwizzle)) : Nat → KExpr → Bool
+  | 0, _ => false
+  | d + 1, e =>
+    match e with
+    | .litF _ | .litI _ | .litB _ | .var _ => true
+    | .arrayRef _ idxs => idxs.all (checkSmemExprD decls d)
+    | .unop _ a _ => checkSmemExprD decls d a
+    | .binop _ l r _ => checkSmemExprD decls d l && checkSmemExprD decls d r
+    | .fma a b c _ => checkSmemExprD decls d a && checkSmemExprD decls d b && checkSmemExprD decls d c
+    | .select c t f => checkSmemExprD decls d c && checkSmemExprD decls d t && checkSmemExprD decls d f
+    | .letExpr _ binds res =>
+      binds.all (fun b => checkSmemExprD decls d b.2.2) && checkSmemExprD decls d res
+    | .loadGmem _ off _ _ _ => checkSmemExprD decls d off
+    | .loadSmem buf slot idx sw wb _ =>
+      let hasDecl := decls.any (fun dd => dd.1 == buf && dd.2.1 > 0 && dd.2.2.1 ≥ 1)
+      let swOk := match sw with | none => true | some s => checkKSwizzleValid s
+      let wbOk := wb == 4 || wb == 8 || wb == 16
+      let slOk := match slot with | none => true | some se => checkSmemExprD decls d se
+      hasDecl && swOk && wbOk && slOk && checkSmemExprD decls d idx
+    | .rand _ sd sm sp bd =>
+      let bdOk := match bd with | none => true | some b => checkSmemExprD decls d b
+      checkSmemExprD decls d sd && checkSmemExprD decls d sm && checkSmemExprD decls d sp && bdOk
+    | .safeIdx _ a b => checkSmemExprD decls d a && checkSmemExprD decls d b
+    | .popOp _ _ l a =>
+      let aOk := match a with | none => true | some ae => checkSmemExprD decls d ae
+      checkSmemExprD decls d l && aOk
+    | .oracleCall _ _ bo vl _ => checkSmemExprD decls d bo && checkSmemExprD decls d vl
 
-def checkSmemBinds (decls : List (String × Nat × Nat × Option KSwizzle)) :
-    List (String × DType × KExpr) → Bool
-  | [] => true
-  | (_, _, e) :: rest => checkSmemExpr decls e && checkSmemBinds decls rest
-end
+def checkSmemExpr (decls : List (String × Nat × Nat × Option KSwizzle)) (e : KExpr) : Bool :=
+  checkSmemExprD decls 64 e
 
-mutual
-def checkSmemStmt (decls : List (String × Nat × Nat × Option KSwizzle)) : KStmt → Bool
+def checkSmemStmtD (decls : List (String × Nat × Nat × Option KSwizzle))
+    (rec : List KStmt → Bool) : KStmt → Bool
   | .declScalar _ _ (some e) => checkSmemExpr decls e
   | .declScalar _ _ none => true
   | .declArray _ _ _ (some e) => checkSmemExpr decls e
@@ -457,9 +522,9 @@ def checkSmemStmt (decls : List (String × Nat × Nat × Option KSwizzle)) : KSt
     eps > 0 && stg ≥ 1 && match sw with | none => true | some s => checkKSwizzleValid s
   | .assign l r => checkSmemExpr decls l && checkSmemExpr decls r
   | .earlyReturn c _ => checkSmemExpr decls c
-  | .ifStmt c _ tb eb => checkSmemExpr decls c && checkSmemStmts decls tb && checkSmemStmts decls eb
+  | .ifStmt c _ tb eb => checkSmemExpr decls c && rec tb && rec eb
   | .loop _ st en sp body _ _ _ _ _ =>
-    checkSmemExpr decls st && checkSmemExpr decls en && checkSmemExpr decls sp && checkSmemStmts decls body
+    checkSmemExpr decls st && checkSmemExpr decls en && checkSmemExpr decls sp && rec body
   | .storeGmem _ off v _ _ _ _ => checkSmemExpr decls off && checkSmemExpr decls v
   | .storeSmem buf slot idx v sw ct ce _ =>
     let hasDecl := decls.any (fun d => d.1 == buf && d.2.1 > 0 && d.2.2.1 ≥ 1)
@@ -469,7 +534,10 @@ def checkSmemStmt (decls : List (String × Nat × Nat × Option KSwizzle)) : KSt
     hasDecl && swOk && coopOk && slOk && checkSmemExpr decls idx && checkSmemExpr decls v
   | .asyncCopyG2S buf slot row vc _ goff rv cb cbd dt stride swz _ ct ce =>
     let hasDecl := decls.any (fun d => d.1 == buf && d.2.1 > 0 && d.2.2.1 ≥ 1)
-    let elems16 := if dt == .f16 || dt == .bf16 then 8 else 4
+    let elems16 :=
+      if dt == .f8e4m3 || dt == .f8e5m2 || dt == .i8 || dt == .u8 || dt == .i4x2 then 16
+      else if dt == .f16 || dt == .bf16 then 8
+      else 4
     let strideOk := stride > 0 && stride % elems16 == 0 && swz < stride / elems16
     let coopOk := (ct == 0 && ce == 0) || (ct > 0 && ce > 0)
     let slOk := match slot with | none => true | some se => checkSmemExpr decls se
@@ -480,39 +548,53 @@ def checkSmemStmt (decls : List (String × Nat × Nat × Option KSwizzle)) : KSt
   | .asyncCommit => true
   | .asyncWait _ => true
   | .ctaBarrier => true
-  | .monoidInit _ sv => checkSmemExprs decls sv
-  | .monoidCombine _ dv sv _ => checkSmemExprs decls dv && checkSmemExprs decls sv
-  | .warpReduce _ sv _ _ _ => checkSmemExprs decls sv
+  | .monoidInit _ sv => sv.all (checkSmemExpr decls)
+  | .monoidCombine _ dv sv _ => dv.all (checkSmemExpr decls) && sv.all (checkSmemExpr decls)
+  | .warpReduce _ sv _ _ _ => sv.all (checkSmemExpr decls)
   | .blockReduce _ sv buf blk _ _ _ =>
     let hasDecl := decls.any (fun d => d.1 == buf && d.2.1 > 0 && d.2.2.1 ≥ 1)
-    hasDecl && blk > 0 && checkSmemExprs decls sv
+    hasDecl && blk > 0 && sv.all (checkSmemExpr decls)
   | .vecLoadPack _ bo vi _ _ _ => checkSmemExpr decls bo && checkSmemExpr decls vi
-  | .vecStorePack _ bo vi _ vals _ _ => checkSmemExpr decls bo && checkSmemExpr decls vi && checkSmemExprs decls vals
+  | .vecStorePack _ bo vi _ vals _ _ => checkSmemExpr decls bo && checkSmemExpr decls vi && vals.all (checkSmemExpr decls)
   | .avx2DotAccum acc _ lo _ ro kl _ _ _ =>
     checkSmemExpr decls acc && checkSmemExpr decls lo && checkSmemExpr decls ro && checkSmemExpr decls kl
   | .tcMmaTile _ sA sB _ bk wm wn _ =>
     let okA := decls.any (fun d => d.1 == sA && d.2.1 > 0 && d.2.2.1 ≥ 1)
     let okB := decls.any (fun d => d.1 == sB && d.2.1 > 0 && d.2.2.1 ≥ 1)
     okA && okB && bk > 0 && bk % 16 == 0 && checkSmemExpr decls wm && checkSmemExpr decls wn
-  | .tcMmaGrid _ sA sB _ _ bm bn bk _ _ wm wn slA slB _ _ mK swzA swzB _ _ _ _ _ _ =>
-    let okA := decls.any (fun d => d.1 == sA && d.2.1 ≥ bm * bk && d.2.2.1 ≥ 1)
-    let okB := decls.any (fun d => d.1 == sB && d.2.1 ≥ bn * bk && d.2.2.1 ≥ 1)
+  | .tcMmaGrid _ sA sB dt _ bm bn bk _ _ wm wn slA slB _ _ mK swzA swzB _ _ _ _ _ _ regA transB _ =>
+    let okA := if !regA.isEmpty then true
+      else decls.any (fun d => d.1 == sA && d.2.1 ≥ bm * bk && d.2.2.1 ≥ 1)
+    let bMinElems := if transB then bk * bn else bn * bk
+    let okB := decls.any (fun d => d.1 == sB && d.2.1 ≥ bMinElems && d.2.2.1 ≥ 1)
+    let is1B := dt == .i8 || dt == .f8e4m3 || dt == .f8e5m2
+    let chunkElems := if is1B then 16 else 8
+    let bSwzLim := if transB then bn / chunkElems else bk / chunkElems
+    let swzAOk := if !regA.isEmpty then swzA == 0 else swzA < bk / chunkElems
+    let swzBOk := swzB < bSwzLim
     let slAOk := match slA with | none => true | some e => checkSmemExpr decls e
     let slBOk := match slB with | none => true | some e => checkSmemExpr decls e
     okA && okB && bk > 0 && mK > 0 && bk % mK == 0 &&
-      swzA < bk / 8 && swzB < bk / 8 &&
+      swzAOk && swzBOk &&
       slAOk && slBOk && checkSmemExpr decls wm && checkSmemExpr decls wn
 
-def checkSmemStmts (decls : List (String × Nat × Nat × Option KSwizzle)) : List KStmt → Bool
-  | [] => true
-  | s :: rest => checkSmemStmt decls s && checkSmemStmts decls rest
-end
+def checkSmemStmtsD (decls : List (String × Nat × Nat × Option KSwizzle)) : Nat → List KStmt → Bool
+  | 0, _ => false
+  | d + 1, stmts => stmts.all (checkSmemStmtD decls (checkSmemStmtsD decls d))
+
+def checkSmemStmts (decls : List (String × Nat × Nat × Option KSwizzle)) (stmts : List KStmt) : Bool :=
+  checkSmemStmtsD decls 32 stmts
 
 /-- Compute exact dynamic shared-memory byte footprint from top-level `KDeclSmem`s,
     matching both legacy `f32` (`4 * elems * stages`) and 16-byte aligned low-precision slabs. -/
 def smemDTypeBytes : DType → Nat
   | .f16 | .bf16 => 2
+  | .f8e4m3 | .f8e5m2 | .i8 | .u8 | .i4x2 => 1
   | _ => 4
+
+def isSubWordDType : DType → Bool
+  | .f16 | .bf16 | .f8e4m3 | .f8e5m2 | .i8 | .u8 | .i4x2 => true
+  | _ => false
 
 def computeDynSmemBytesKIR (stmts : List KStmt) : Nat :=
   let dynDecls := stmts.filterMap fun s =>
@@ -521,7 +603,7 @@ def computeDynSmemBytesKIR (stmts : List KStmt) : Nat :=
     | _ => none
   if dynDecls.isEmpty then 0
   else
-    let usesTyped := dynDecls.any fun (dt, _, _) => dt == .f16 || dt == .bf16
+    let usesTyped := dynDecls.any fun (dt, _, _) => isSubWordDType dt
     if !usesTyped then
       dynDecls.foldl (fun acc (_, eps, stg) => acc + eps * stg * 4) 0
     else
@@ -538,8 +620,9 @@ def computeDynSmemBytesKIR (stmts : List KStmt) : Nat :=
       4. Every loop preserves `inFlight` invariantly AND separates `tcMmaGrid` from next-iteration
          overwrite by a trailing `ctaBarrier` (WAR safety).
       5. At kernel exit, `inFlight == 0` (all committed async groups drained). -/
-mutual
-def checkAsyncPipeStmt (inLV : Bool) (f : Nat) (r w : Bool) : KStmt → Option (Nat × Bool × Bool)
+def checkAsyncPipeStmtD
+    (rec : Bool → Nat → Bool → Bool → List KStmt → Option (Nat × Bool × Bool))
+    (inLV : Bool) (f : Nat) (r w : Bool) : KStmt → Option (Nat × Bool × Bool)
   | .asyncCopyG2S _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
     some (f, true, w)
   | .asyncCommit =>
@@ -551,40 +634,41 @@ def checkAsyncPipeStmt (inLV : Bool) (f : Nat) (r w : Bool) : KStmt → Option (
     else none
   | .ctaBarrier =>
     some (f, false, false)
-  | .tcMmaGrid _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+  | .tcMmaGrid _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
     if r then none else some (f, false, true)
   | .ifStmt _ u tb eb =>
     let lv' := inLV || (u == .laneVarying)
-    match checkAsyncPipeStmts lv' f r w tb with
+    match rec lv' f r w tb with
     | none => none
     | some (fT, rT, wT) =>
       if eb.isEmpty then
         if fT == f then some (f, r || rT, w || wT)
         else none
       else
-        match checkAsyncPipeStmts lv' f r w eb with
+        match rec lv' f r w eb with
         | none => none
         | some (fE, rE, wE) =>
           if fT == fE then some (fT, rT || rE, wT || wE)
           else none
   | .loop _ _ _ _ body _ _ _ _ _ =>
-    match checkAsyncPipeStmts inLV f r w body with
+    match rec inLV f r w body with
     | none => none
     | some (fB, rB, wB) =>
       if fB == f && !wB then some (f, r || rB, false)
       else none
   | _ => some (f, r, w)
 
-def checkAsyncPipeStmts (inLV : Bool) (f : Nat) (r w : Bool) : List KStmt → Option (Nat × Bool × Bool)
-  | [] => some (f, r, w)
-  | s :: rest =>
-    match checkAsyncPipeStmt inLV f r w s with
-    | none => none
-    | some (f', r', w') => checkAsyncPipeStmts inLV f' r' w' rest
-end
+def checkAsyncPipeStmtsD : Nat → Bool → Nat → Bool → Bool → List KStmt → Option (Nat × Bool × Bool)
+  | 0, _, _, _, _, _ => none
+  | d + 1, inLV, f, r, w, stmts =>
+    stmts.foldl (fun acc s =>
+      match acc with
+      | none => none
+      | some (f', r', w') => checkAsyncPipeStmtD (checkAsyncPipeStmtsD d) inLV f' r' w' s)
+      (some (f, r, w))
 
 def checkAsyncPipelineKIR (kir : KProgram) : Bool :=
-  match checkAsyncPipeStmts false 0 false false kir.body with
+  match checkAsyncPipeStmtsD 32 false 0 false false kir.body with
   | some (0, _, _) => true
   | _ => false
 
@@ -596,13 +680,14 @@ def checkSmemSwizzleKIR (kir : KProgram) (hw : HWContract) : Bool :=
   kir.launch.dynamicSmemBytes ≤ hw.maxSmemBytes
 
 /-- 3D. Bounds, Read-Only Input Protection, Vector Width, Ownership, Loop Bounds & Wave-Mask Checker! -/
-def validVecWidth (w : Nat) : Bool := w == 1 || w == 2 || w == 4 || w == 8
+def validVecWidth (w : Nat) : Bool := w == 1 || w == 2 || w == 4 || w == 8 || w == 16
 
 def validVecWidthForDType (dt : DType) (w : Nat) : Bool :=
   match dt with
   | .f32  => w == 2 || w == 4
   | .f16  => w == 2 || w == 4 || w == 8
   | .bf16 => w == 2 || w == 4 || w == 8
+  | .f8e4m3 | .f8e5m2 | .i8 | .u8 | .i4x2 => w == 4 || w == 8 || w == 16
   | _     => false
 
 def checkOwnershipValid (o : KOutputOwnership) : Bool :=
@@ -621,7 +706,8 @@ def checkOwnershipForLaunch (kir : KProgram) (hw : HWContract) (isAt : Bool) (o 
     (rejects silently skipped loops such as `end = litI 0` or `step ≤ 0`!). -/
 def checkKLoopStepPositive : KExpr → Bool
   | .litI k => k > 0
-  | .var "gridDim.x" => true
+  | .var "gridDim.x" | .var "blockDim.x" | .var "_grid_stride" | .var "_gs_elem" => true
+  | .binop "*" l r _ => checkKLoopStepPositive l && checkKLoopStepPositive r
   | _       => false
 
 def checkKLoopBoundNonZero : KExpr → Bool
@@ -751,6 +837,30 @@ theorem vecPartition_bijective (W D i : Nat) (hW : 0 < W) (hdvd : D % W = 0) (hi
       by omega
   exact ⟨hlt, hmod, by omega⟩
 
+/-- **1D Vectorised + Scalar Tail Bijection Theorem**: for ANY vector width `W > 0`,
+    total length `N` (even arbitrary odd/prime `N`), and index `i < N`, EITHER:
+    1. `i < (N / W) * W` and `i` maps bijectively to vector chunk `vi = i / W < N / W`
+       and lane `l = i % W < W` with `vi * W + l = i`, OR
+    2. `(N / W) * W ≤ i < N` and `i` is visited uniquely by the scalar tail loop!
+    Establishes complete `[0, N)` coverage with zero overlap and zero out-of-bounds access. -/
+theorem vecTailPartition_bijective (W N i : Nat) (hW : 0 < W) (hi : i < N) :
+    (i < (N / W) * W ∧ i / W < N / W ∧ i % W < W ∧ (i / W) * W + i % W = i) ∨
+    ((N / W) * W ≤ i ∧ i < N) := by
+  by_cases h : i < (N / W) * W
+  · left
+    have hdiv := Nat.div_add_mod i W
+    have hmod := Nat.mod_lt i hW
+    have hmul := Nat.mul_comm (i / W) W
+    have hlt : i / W < N / W :=
+      match Nat.lt_or_ge (i / W) (N / W) with
+      | Or.inl hlt => hlt
+      | Or.inr hge =>
+        have h2 : (N / W) * W ≤ (i / W) * W := Nat.mul_le_mul_right W hge
+        by omega
+    exact ⟨h, hlt, hmod, by omega⟩
+  · right
+    exact ⟨by omega, hi⟩
+
 /-- **Multi-Warp Tensor Core Grid Coverage Bijection Theorem**:
     when `warpsM * wmT * 16 = bm` and `warpsN * wnT * 8 = bn`, the total owned fragment
     count `(warpsM * warpsN * 32) * (wmT * wnT * 4)` equals `bm * bn` identically! -/
@@ -807,16 +917,26 @@ def checkBoundsStmt (kir : KProgram) (hw : HWContract) : KStmt → Bool
   | .tcMmaTile accs _ _ dt bk _ _ ws =>
     accs.length == 4 && (dt == .f16 || dt == .bf16) && bk > 0 && bk % 16 == 0 &&
     (hw.arch == .cpu || hw.supportedWaveSizes.contains ws)
-  | .tcMmaGrid _ _ _ dt sdt bm bn bk wmT wnT _ _ _ _ mM mN mK swzA swzB _ fragR _ ws wM wN =>
-    (dt == .f16 || dt == .bf16) &&
+  | .tcMmaGrid _ _ _ dt sdt bm bn bk wmT wnT _ _ _ _ mM mN mK swzA swzB _ fragR _ ws wM wN regA transB dtBOpt =>
+    let is1B := dt == .i8 || dt == .f8e4m3 || dt == .f8e5m2
+    let dtValid := dt == .f16 || dt == .bf16 || is1B
+    let dtBValid := match dtBOpt with
+      | none => true
+      | some d2 => (dt == .f8e4m3 || dt == .f8e5m2) && (d2 == .f8e4m3 || d2 == .f8e5m2)
+    let mKValid := if is1B then mK == 32 else (mK == 16 || mK == 8)
+    let chunkElems := if is1B then 16 else 8
+    let bSwzLim := if transB then bn / chunkElems else bk / chunkElems
+    let swzAOk := if !regA.isEmpty then swzA == 0 else swzA < bk / chunkElems
+    let swzBOk := swzB < bSwzLim
+    dtValid && dtBValid &&
     (sdt == dt || sdt == .f32) &&
-    mM == 16 && mN == 8 && (mK == 16 || mK == 8) &&
+    mM == 16 && mN == 8 && mKValid &&
     bk > 0 && bk % mK == 0 &&
     wM > 0 && wN > 0 && wmT > 0 && wnT > 0 &&
     wM * wmT * mM == bm &&
     wN * wnT * mN == bn &&
     wM * wN * 32 == kir.launch.threadsPerCta &&
-    swzA < bk / 8 && swzB < bk / 8 &&
+    swzAOk && swzBOk &&
     (fragR == "mn" || fragR == "nm") &&
     (ws == 32) &&
     (hw.arch == .cpu || hw.supportedWaveSizes.contains kir.launch.warpSize)
@@ -909,6 +1029,13 @@ def parseKUnOp : String → Option UnOp
   | "round"      => some .round
   | "trunc"      => some .trunc
   | "stop_grad"  => some .stopGrad
+  | "f8e4m3"     => some .toF8E4M3
+  | "f8e5m2"     => some .toF8E5M2
+  | "i8"         => some .toI8
+  | "u8"         => some .toU8
+  | "e8m0_scale" => some .e8m0Scale
+  | "unpack_i4_lo" => some .unpackI4Lo
+  | "unpack_i4_hi" => some .unpackI4Hi
   | _            => none
 
 def parseKBinOp : String → Option BinOp
@@ -923,6 +1050,10 @@ def parseKBinOp : String → Option BinOp
   | "pow"              => some .pow
   | "quant_i8"         => some .quantI8
   | "straight_through" => some .straightThrough
+  | "quant_f8e4m3"     => some .quantF8E4M3
+  | "quant_f8e5m2"     => some .quantF8E5M2
+  | "dequant"          => some .dequant
+  | "pack_i4x2"        => some .packI4x2
   | _                  => none
 
 def parseKCmpOp : String → Option CmpOp
@@ -1861,5 +1992,52 @@ theorem runTiledRangeM_eq_runRangeM {σ : Type} (f : σ → Nat → ExecResult �
             rw [h0]; simp only [runRangeM]
             exact ihk (bb + B) s0 (by omega)
         exact hRemZero t (base + B) st' (by omega)
+
+/-- **Split-K Disjoint Partition Coverage Theorem**:
+    For any K-tile count `nk` and Split-K factor `sk > 0`, partitioning `[0, nk)` into
+    `per = (nk + sk - 1) / sk` tiles per `blockIdx.z ∈ [0, sk)` assigns EVERY tile index
+    `k < nk` to a UNIQUE Split-K partition `z < sk` (`beg ≤ k < min (beg + per) nk`).
+    Establishes that summing partial dot products across `blockIdx.z` via `atomicAdd`
+    covers every K-tile once and only once with zero duplicates and zero omissions! -/
+theorem splitK_partition_disjoint_cover (nk sk : Nat) (hsk : sk > 0) (k : Nat) (hk : k < nk) :
+    let per := (nk + sk - 1) / sk
+    ∃ z : Nat,
+      (z < sk ∧ z * per ≤ k ∧ k < min (z * per + per) nk) ∧
+      (∀ z' : Nat, (z' < sk ∧ z' * per ≤ k ∧ k < min (z' * per + per) nk) → z' = z) := by
+  dsimp only
+  have hperPos : (nk + sk - 1) / sk > 0 := Nat.div_pos (by omega) hsk
+  have hCover : nk ≤ sk * ((nk + sk - 1) / sk) := by
+    have hmod := Nat.div_add_mod (nk + sk - 1) sk
+    have hlt := Nat.mod_lt (nk + sk - 1) hsk
+    omega
+  generalize hperDef : (nk + sk - 1) / sk = per at hperPos hCover ⊢
+  refine ⟨k / per, ?_, ?_⟩
+  · refine ⟨?_, ?_, ?_⟩
+    · exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
+    · have := Nat.div_add_mod k per
+      rw [Nat.mul_comm] at this
+      omega
+    · have hlt := Nat.mod_lt k hperPos
+      have := Nat.div_add_mod k per
+      rw [Nat.mul_comm] at this
+      omega
+  · intro z ⟨_, hlo, hhi⟩
+    have hhi' : k < z * per + per := by omega
+    have hdiv := Nat.div_add_mod k per
+    have hmod := Nat.mod_lt k hperPos
+    rw [Nat.mul_comm] at hdiv
+    have hq1 : z ≤ k / per := by
+      apply Nat.le_of_not_lt; intro hlt
+      have hle : k / per + 1 ≤ z := by omega
+      have hmul : (k / per + 1) * per ≤ z * per := Nat.mul_le_mul_right per hle
+      rw [Nat.add_mul, Nat.one_mul] at hmul
+      omega
+    have hq2 : k / per ≤ z := by
+      apply Nat.le_of_not_lt; intro hlt
+      have hle : z + 1 ≤ k / per := by omega
+      have hmul : (z + 1) * per ≤ (k / per) * per := Nat.mul_le_mul_right per hle
+      rw [Nat.add_mul, Nat.one_mul] at hmul
+      omega
+    omega
 
 end Bean.Verified

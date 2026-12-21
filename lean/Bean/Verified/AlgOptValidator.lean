@@ -752,7 +752,7 @@ theorem algExprNoOracle_preserves_budget {V : Type} (M : ArithModel V) :
             simp only [hr] at h
             have hb1 := (hE rhs st (by simp at hsz; omega) hNo.1).2.2.1 p1.1 p1.2 hr
             exact (ihB rest _ (by simp at hsz; omega) hNo.2 st' h).trans hb1
-        | f32 | f16 | bf16 | u64 =>
+        | f32 | f16 | bf16 | f8e4m3 | f8e5m2 | i8 | u8 | i4x2 | u32 | u64 =>
           cases hr : evalAlgExprF M st rhs with
           | fault _ => simp [hr] at h
           | ok p1 =>
@@ -1717,7 +1717,7 @@ private theorem evalAlgExpr_same_rel {V : Type} (M : ArithModel V) :
                 { stOpt with envB := (nm, p1.1) :: stOpt.envB, budget := b2 } :=
               ⟨hD, hInM, hSt, hOut, hOr, hSh, hI, by simp [hB], hX, hSl, hle1, hSc', hF⟩
             exact ihB (sc.addB nm) rest r _ _ (by simp at hsz; omega) hIn.2 hRel' st1 h
-        | f32 | f16 | bf16 | u64 =>
+        | f32 | f16 | bf16 | f8e4m3 | f8e5m2 | i8 | u8 | i4x2 | u32 | u64 =>
           cases hr : evalAlgExprF M stOrig rhs with
           | fault _ => simp [hr] at h
           | ok p1 =>
@@ -2747,7 +2747,7 @@ private theorem checkAlgOptExpr_sound {V : Type} (M : ArithModel V) (hLaw : AlgO
                       { s1 with envB := (n1, p1.1) :: s1.envB, budget := p1.2 }
                       { s2 with envB := (n1, p1.1) :: s2.envB, budget := b2' } hRest
                       ⟨a1, a2, a3, a4, a5, a6, a7, by simp [a8], a9, a10, hle1, hSc', a13⟩ s1' hEv
-                | f32 | f16 | bf16 | u64 =>
+                | f32 | f16 | bf16 | f8e4m3 | f8e5m2 | i8 | u8 | i4x2 | u32 | u64 =>
                   cases hr : evalAlgExprF M s1 x1 with
                   | fault _ => simp [hr] at hEv
                   | ok p1 =>

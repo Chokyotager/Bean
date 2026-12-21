@@ -638,7 +638,8 @@ private theorem checkMLDirectExprFuel_sound {V : Type} (M : ArithModel V) (kir :
               | liftLSE => exact absurd rfl hL
               | neg | exp | log | log1p | expm1 | sqrt | rsqrt | tanh
               | sigmoid | softplus | logsigmoid | abs | sin | cos | erf
-              | floor | ceil | round | trunc =>
+              | floor | ceil | round | trunc
+              | toF8E4M3 | toF8E5M2 | toI8 | toU8 | e8m0Scale | unpackI4Lo | unpackI4Hi =>
                 dsimp only at hEval
                 split at hEval
                 · rename_i vr hU
@@ -703,7 +704,8 @@ private theorem checkMLDirectExprFuel_sound {V : Type} (M : ArithModel V) (kir :
                   | bitXor => exact absurd rfl hBX
                   | shl => exact absurd rfl hSL
                   | shr => exact absurd rfl hSR
-                  | add | sub | mul | div | floorDiv | mod | max | min | pow | quantI8 | straightThrough =>
+                  | add | sub | mul | div | floorDiv | mod | max | min | pow | quantI8 | straightThrough
+                  | quantF8E4M3 | quantF8E5M2 | dequant | packI4x2 =>
                     exact ⟨.vF res, by unfold evalMLKExpr; rw [hKvl, hKvr]; simp [binOpToKStr, parseKCmpOp, parseKBinOp, hB], rfl⟩
               | vecVal _ => cases kvr <;> simp [mlValEqKVal] at hEqR
               | _ => simp at hEval
@@ -1932,7 +1934,8 @@ private theorem checkAlgDirectExprFuel_sound {V : Type} (M : ArithModel V) (kir 
             | toBF16 => exact absurd rfl hBF16
             | liftLSE => exact absurd rfl hLSE
             | neg | exp | log | log1p | expm1 | sqrt | rsqrt | tanh | sigmoid | softplus
-            | logsigmoid | abs | sin | cos | erf | floor | ceil | round | trunc | stopGrad =>
+            | logsigmoid | abs | sin | cos | erf | floor | ceil | round | trunc | stopGrad
+            | toF8E4M3 | toF8E5M2 | toI8 | toU8 | e8m0Scale | unpackI4Lo | unpackI4Hi =>
               unfold evalAlgKExpr; rw [hka]; simp [unOpToKStr, parseKUnOp, hU]
       | _ => simp [checkAlgDirectExprFuel] at hChk
     | binopF op l r =>
@@ -1964,7 +1967,8 @@ private theorem checkAlgDirectExprFuel_sound {V : Type} (M : ArithModel V) (kir 
               | bitXor => exact absurd rfl hBX
               | shl => exact absurd rfl hSL
               | shr => exact absurd rfl hSR
-              | add | sub | mul | div | floorDiv | mod | max | min | pow | quantI8 | straightThrough =>
+              | add | sub | mul | div | floorDiv | mod | max | min | pow | quantI8 | straightThrough
+                  | quantF8E4M3 | quantF8E5M2 | dequant | packI4x2 =>
                 unfold evalAlgKExpr; rw [hkl]; simp [hkr, binOpToKStr, parseKCmpOp, parseKBinOp, hB]
       | _ => simp [checkAlgDirectExprFuel] at hChk
     | cmpB op l r =>

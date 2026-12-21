@@ -466,9 +466,11 @@ inductive NeutralKind where
 def isMonoidNeutral (mk : MonoidKind) (nk : NeutralKind) : Bool :=
   match mk, nk with
   | .productLSESum, _ => false
+  | .product _, _ => false
   | _, .absent => true
   | .sum, .lit r | .sumVec _, .lit r => r.num == 0 && r.denom > 0
-  | .max, .lit _ | .min, .lit _ | .onlineLSE, .lit _ | .onlineSoftmax _, .lit _ => false
+  | .max, .lit _ | .min, .lit _ | .onlineLSE, .lit _ | .onlineSoftmax _, .lit _
+  | .entropy, .lit _ | .welford, .lit _ | .argMin, .lit _ | .argMax, .lit _ => false
 
 def checkMonoidNeutrals (mk : MonoidKind) (neutrals : List NeutralKind) : Bool :=
   match mk, neutrals with
@@ -478,8 +480,15 @@ def checkMonoidNeutrals (mk : MonoidKind) (neutrals : List NeutralKind) : Bool :
   | .min, [n]             => isMonoidNeutral .min n
   | .onlineLSE, [n]       => isMonoidNeutral .onlineLSE n
   | .onlineSoftmax _, [n] => isMonoidNeutral (.onlineSoftmax "") n
+  | .entropy, [n]         => isMonoidNeutral .entropy n
+  | .welford, [n]         => isMonoidNeutral .welford n
+  | .argMin, [n]          => isMonoidNeutral .argMin n
+  | .argMax, [n]          => isMonoidNeutral .argMax n
   | .productLSESum, [nLse, nSum] =>
     isMonoidNeutral .onlineLSE nLse && isMonoidNeutral .sum nSum
+  | .product comps, ns =>
+    comps.length == ns.length &&
+    (comps.zip ns).all (fun p => isMonoidNeutral p.1 p.2)
   | _, _ => false
 
 def SymBound.size : SymBound → Nat

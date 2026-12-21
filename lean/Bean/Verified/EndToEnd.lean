@@ -196,7 +196,8 @@ theorem end_to_end_ml_sound
     (∀ outP ∈ src.outputs, ∃ ks ∈ (extractKIRMLSummary kir).stores, ks.1 = outP.name) ∧
     (∀ ks ∈ (extractKIRMLSummary kir).stores,
       ∃ ss ∈ (extractSrcMLSummary src).stores,
-        ks.1 = ss.1 ∧ ks.2.1 = ss.2.1 ∧
+        ks.1 = ss.1 ∧
+        (ks.2.1 = ss.2.1 ∨ (ss.2.1 = false ∧ ks.2.1 = true ∧ isPureLinearContract (normCanonExpr ss.2.2.2) = true)) ∧
         (∀ aenv, evalAddr aenv ss.2.2.1 = evalAddr aenv ks.2.2.1) ∧
         (∀ (V : Type) (M : ArithModel V) (aenv : AddrValEnv) (env : CanonValEnv V),
           SymContractLaw env → evalCanonML M aenv env ss.2.2.2 = evalCanonML M aenv env ks.2.2.2)) ∧
@@ -286,14 +287,19 @@ theorem end_to_end_ml_opt_sound
     origSrc.outputs = kir.outputs ∧
     (∀ ks ∈ (extractKIRMLSummary kir).stores,
       ∃ os ∈ (extractSrcMLSummary origSrc).stores,
-        ks.1 = os.1 ∧ ks.2.1 = os.2.1 ∧
+        ks.1 = os.1 ∧
+        (ks.2.1 = os.2.1 ∨ (os.2.1 = false ∧ ks.2.1 = true ∧
+          ∃ ps ∈ (extractSrcMLSummary optSrc).stores,
+            isPureLinearContract (normCanonExpr ps.2.2.2) = true ∧
+            (∀ (V : Type) (M : ArithModel V), OptArithLaw M → ∀ (aenv : AddrValEnv) (env : CanonValEnv V),
+              SymContractLaw env → evalCanonML M aenv env os.2.2.2 = evalCanonML M aenv env ps.2.2.2))) ∧
         (∀ aenv, evalAddr aenv os.2.2.1 = evalAddr aenv ks.2.2.1) ∧
-        (∀ (V : Type) (M : ArithModel V), CommArithLaw M → ∀ (aenv : AddrValEnv) (env : CanonValEnv V),
+        (∀ (V : Type) (M : ArithModel V), OptArithLaw M → ∀ (aenv : AddrValEnv) (env : CanonValEnv V),
           SymContractLaw env → evalCanonML M aenv env os.2.2.2 = evalCanonML M aenv env ks.2.2.2)) ∧
     (∀ sf ∈ (extractSrcMLSummary origSrc).folds,
       ∃ kf ∈ (extractKIRMLSummary kir).folds,
         kf.1 = sf.1 ∧ kf.2.1 = sf.2.1 ∧
-        (∀ (V : Type) (M : ArithModel V), CommArithLaw M → ∀ (aenv : AddrValEnv) (env : CanonValEnv V),
+        (∀ (V : Type) (M : ArithModel V), OptArithLaw M → ∀ (aenv : AddrValEnv) (env : CanonValEnv V),
           SymContractLaw env → sf.2.2.map (evalCanonML M aenv env) = kf.2.2.map (evalCanonML M aenv env))) ∧
     (∀ sc ∈ (extractSrcMLSummary origSrc).contracts,
       ∃ kc ∈ (extractKIRMLSummary kir).contracts,
@@ -328,7 +334,10 @@ theorem end_to_end_ml_opt_sound
   · intro ks hks
     rcases hE.2.2.2.1 ks hks with ⟨ps, hpsMem, h1, h2, hAddr1, hVal1⟩
     rcases hO.2.2.1 ps hpsMem with ⟨os, hosMem, h3, h4, hAddr2, hVal2⟩
-    refine ⟨os, hosMem, h1.trans h3, h2.trans h4, ?_, ?_⟩
+    refine ⟨os, hosMem, h1.trans h3, ?_, ?_, ?_⟩
+    · rcases h2 with hAtEq | ⟨hpf, hkt, hlin⟩
+      · exact Or.inl (hAtEq.trans h4)
+      · exact Or.inr ⟨h4.symm.trans hpf, hkt, ps, hpsMem, hlin, hVal2⟩
     · intro aenv; exact (hAddr2 aenv).trans (hAddr1 aenv)
     · intro V M hComm aenv env hSym
       exact (hVal2 V M hComm aenv env hSym).trans (hVal1 V M aenv env hSym)

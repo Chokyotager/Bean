@@ -28,8 +28,8 @@ from bean_ast import BeanCompileError, parse_bean_file
 from bean_gbean import parse_gbean_file
 from bean_typecheck import TypedProgram, check_signature_match, typecheck_program
 from bean_interp import (
-    IntDomain, f32_to_bf16_u16, f32_to_f16_u16, generate_inputs,
-    interpret_bean_safe, tensor_size,
+    IntDomain, f32_to_bf16_u16, f32_to_f16_u16, f32_to_f8e4m3_u8, f32_to_f8e5m2_u8,
+    generate_inputs, interpret_bean_safe, quantize_i8_int, quantize_u8_int, tensor_size,
 )
 from bean_hw import detect_gpu_hardware, validate_wave_size_compat
 
@@ -56,6 +56,23 @@ def write_bin_f16(path: Path, vals: List[float]) -> None:
 def write_bin_bf16(path: Path, vals: List[float]) -> None:
     a = array.array("H", (f32_to_bf16_u16(v) for v in vals))
     path.write_bytes(a.tobytes())
+
+
+def write_bin_f8e4m3(path: Path, vals: List[float]) -> None:
+    path.write_bytes(bytes(f32_to_f8e4m3_u8(v) for v in vals))
+
+
+def write_bin_f8e5m2(path: Path, vals: List[float]) -> None:
+    path.write_bytes(bytes(f32_to_f8e5m2_u8(v) for v in vals))
+
+
+def write_bin_i8(path: Path, vals: List[int]) -> None:
+    a = array.array("b", (quantize_i8_int(v) for v in vals))
+    path.write_bytes(a.tobytes())
+
+
+def write_bin_u8(path: Path, vals: List[int]) -> None:
+    path.write_bytes(bytes(int(v) & 0xFF for v in vals))
 
 
 def _per_output_max_err(
@@ -227,6 +244,14 @@ def _verify_core(
                         write_bin_f16(fpath, inputs[p.name])
                     elif p.dtype == "bf16":
                         write_bin_bf16(fpath, inputs[p.name])
+                    elif p.dtype == "f8e4m3":
+                        write_bin_f8e4m3(fpath, inputs[p.name])
+                    elif p.dtype == "f8e5m2":
+                        write_bin_f8e5m2(fpath, inputs[p.name])
+                    elif p.dtype == "i8":
+                        write_bin_i8(fpath, inputs[p.name])
+                    elif p.dtype in ("u8", "i4x2"):
+                        write_bin_u8(fpath, inputs[p.name])
                     else:
                         write_bin_f32(fpath, inputs[p.name])
                     in_files[p.name] = fpath
@@ -292,22 +317,16 @@ def _verify_core(
                             rcmd.extend(["--in-scalar-i32", str(int(inputs[p.name]))])
                         else:
                             rcmd.extend(["--in-scalar-f32", repr(float(inputs[p.name]))])
-                    elif p.dtype == "i32":
-                        rcmd.extend(["--in-i32", str(in_files[p.name])])
-                    elif p.dtype == "f16":
-                        rcmd.extend(["--in-f16", str(in_files[p.name])])
-                    elif p.dtype == "bf16":
-                        rcmd.extend(["--in-bf16", str(in_files[p.name])])
+                    elif p.dtype in ("i32", "f16", "bf16", "f8e4m3", "f8e5m2", "i8", "u8", "i4x2"):
+                        rcmd.extend([f"--in-{p.dtype}", str(in_files[p.name])])
                     else:
                         rcmd.extend(["--in-f32", str(in_files[p.name])])
                 for p in prog.outputs:
                     cnt = tensor_size(p.shape, dims)
                     if p.name in atomic_outs:
                         rcmd.extend(["--out-f32-atomic", f"{cnt}:{ref_files[p.name]}"])
-                    elif p.dtype == "f16":
-                        rcmd.extend(["--out-f16", f"{cnt}:{ref_files[p.name]}"])
-                    elif p.dtype == "bf16":
-                        rcmd.extend(["--out-bf16", f"{cnt}:{ref_files[p.name]}"])
+                    elif p.dtype in ("f16", "bf16", "f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "i32"):
+                        rcmd.extend([f"--out-{p.dtype}", f"{cnt}:{ref_files[p.name]}"])
                     else:
                         rcmd.extend(["--out-f32", f"{cnt}:{ref_files[p.name]}"])
                 for d in cand_tp.dims:

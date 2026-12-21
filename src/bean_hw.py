@@ -41,6 +41,8 @@ class GpuHardwareInfo:
     supports_ldmatrix: bool = False          # sm_75+ ldmatrix.sync
     supports_bf16: bool = False              # sm_80+ or gfx90a/gfx942
     supports_f16: bool = True
+    supports_int8_mma: bool = False          # sm_80+ mma.sync.m16n8k32.s32.s8.s8.s32
+    supports_fp8_mma: bool = False           # sm_89+ mma.sync.m16n8k32.f32.e4m3/e5m2
 
 
 def _cuda_arch_caps(cc: int, name: str = "") -> dict:
@@ -95,6 +97,8 @@ def _cuda_arch_caps(cc: int, name: str = "") -> dict:
         "supports_ldmatrix": cc >= 75,
         "supports_bf16": cc >= 80,
         "supports_f16": cc >= 60,
+        "supports_int8_mma": cc >= 80,
+        "supports_fp8_mma": cc >= 89,
     }
 
 
@@ -212,6 +216,8 @@ def detect_cuda_hardware(root: Optional[Path] = None) -> GpuHardwareInfo:
         supports_ldmatrix=caps["supports_ldmatrix"],
         supports_bf16=caps["supports_bf16"],
         supports_f16=caps["supports_f16"],
+        supports_int8_mma=caps["supports_int8_mma"],
+        supports_fp8_mma=caps["supports_fp8_mma"],
     )
 
 
@@ -269,6 +275,8 @@ def detect_all_cuda_devices(root: Optional[Path] = None) -> list[GpuHardwareInfo
             supports_ldmatrix=caps["supports_ldmatrix"],
             supports_bf16=caps["supports_bf16"],
             supports_f16=caps["supports_f16"],
+            supports_int8_mma=caps["supports_int8_mma"],
+            supports_fp8_mma=caps["supports_fp8_mma"],
         ))
     return out
 

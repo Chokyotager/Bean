@@ -31,6 +31,25 @@ inductive PrecisionTag where
   | castBF16
   | tcMmaF16
   | tcMmaBF16
+  | loadF8E4M3
+  | loadF8E5M2
+  | loadI8
+  | loadU8
+  | loadI4
+  | storeF8E4M3
+  | storeF8E5M2
+  | storeI8
+  | storeU8
+  | storeI4
+  | castF8E4M3
+  | castF8E5M2
+  | castI8
+  | castU8
+  | tcMmaI8
+  | tcMmaF8E4M3
+  | tcMmaF8E5M2
+  | dequantOp
+  | mxBlockScale
   | atomicF32Add
   | dotMixedF16
   | dotMixedBF16
@@ -77,6 +96,24 @@ def FPContract.fastMathStandard : FPContract :=
                     .tcMmaF16, .tcMmaBF16, .dotMixedF16, .dotMixedBF16, .atomicF32Add]
     maxRelErrScale := 4096
     maxAbsErrScale := 4096 }
+
+def FPContract.lowPrecStandard : FPContract :=
+  { mode := .mixedPrecision
+    allowedTags := [.fp32Reassoc, .loadF16, .loadBF16, .storeF16, .storeBF16,
+                    .castF16, .castBF16, .tcMmaF16, .tcMmaBF16,
+                    .loadF8E4M3, .loadF8E5M2, .loadI8, .loadU8, .loadI4,
+                    .storeF8E4M3, .storeF8E5M2, .storeI8, .storeU8, .storeI4,
+                    .castF8E4M3, .castF8E5M2, .castI8, .castU8,
+                    .tcMmaI8, .tcMmaF8E4M3, .tcMmaF8E5M2, .dequantOp, .mxBlockScale,
+                    .dotMixedF16, .dotMixedBF16, .atomicF32Add]
+    maxRelErrScale := 8192
+    maxAbsErrScale := 8192 }
+
+def FPContract.lowPrecFastMath : FPContract :=
+  { mode := .fastMath
+    allowedTags := FPContract.lowPrecStandard.allowedTags ++ [.fastExp, .fastRsqrt]
+    maxRelErrScale := 16384
+    maxAbsErrScale := 16384 }
 
 /-- Decidable check: does a precision tag satisfy `c : FPContract`? -/
 def FPContract.permits (c : FPContract) (tag : PrecisionTag) : Bool :=
@@ -190,6 +227,25 @@ def ErrorBudget.tagCost : PrecisionTag → Nat
   | .castF16      => 8
   | .dotMixedF16  => 16
   | .tcMmaF16     => 16
+  | .loadF8E4M3   => 64
+  | .loadF8E5M2   => 128
+  | .loadI8       => 32
+  | .loadU8       => 32
+  | .loadI4       => 128
+  | .storeF8E4M3  => 64
+  | .storeF8E5M2  => 128
+  | .storeI8      => 32
+  | .storeU8      => 32
+  | .storeI4      => 128
+  | .castF8E4M3   => 64
+  | .castF8E5M2   => 128
+  | .castI8       => 32
+  | .castU8       => 32
+  | .tcMmaI8      => 32
+  | .tcMmaF8E4M3  => 64
+  | .tcMmaF8E5M2  => 128
+  | .dequantOp    => 16
+  | .mxBlockScale => 16
   | .fastExp      => 8
   | .fastRsqrt    => 4
   | .atomicF32Add => 4

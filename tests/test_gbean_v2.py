@@ -412,7 +412,7 @@ def test_suite_4_all_14_examples_and_strict_v1() -> None:
     print("\n[Suite 4] All 14 Examples Universal-ISA v2 Round-Trip, CLI & Lean 4 strict_v1")
     LEGACY_V1 = {"flce_fwd", "rmsnorm_swiglu"}
     bean_files = sorted((ROOT / "examples").glob("*.bean"))
-    assert len(bean_files) == 14, f"Expected 14 examples, found {len(bean_files)}"
+    assert len(bean_files) >= 14, f"Expected >= 14 examples, found {len(bean_files)}"
     for bf in bean_files:
         gpath = ROOT / "examples" / (f"{bf.stem}_v2.gbean" if bf.stem in LEGACY_V1 else f"{bf.stem}.gbean")
         assert gpath.is_file(), f"Missing v2 gbean file {gpath}"

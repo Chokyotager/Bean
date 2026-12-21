@@ -208,6 +208,143 @@ def quantize_bf16(x: float) -> float:
     return _check_finite(bf16_u16_to_f32(f32_to_bf16_u16(x)), f"bf16({x})", fault="nonfinite_overflow")
 
 
+def f32_to_f8e4m3_u8(x: float) -> int:
+    """Exact OCP FP8 E4M3FN conversion (RNE, satfinite to +-448.0, NaN -> 0x7F)."""
+    bits = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    sign = (bits >> 31) & 1
+    abs_bits = bits & 0x7FFFFFFF
+    if abs_bits > 0x7F800000:
+        return (sign << 7) | 0x7F
+    if abs_bits >= 0x43E00000:  # >= 448.0 (including +inf) -> saturate to 448.0
+        return (sign << 7) | 0x7E
+    f_exp = (abs_bits >> 23) & 0xFF
+    f_mant = abs_bits & 0x7FFFFF
+    if f_exp >= 121:  # normal E4M3 (>= 2^-6)
+        e4 = f_exp - 120
+        round_bit = (f_mant >> 19) & 1
+        sticky = 1 if (f_mant & 0x7FFFF) != 0 else 0
+        lsb = (f_mant >> 20) & 1
+        m3 = (f_mant >> 20) + (1 if (round_bit and (sticky or lsb)) else 0)
+        if m3 == 8:
+            m3 = 0
+            e4 += 1
+        if e4 > 15 or (e4 == 15 and m3 >= 7):
+            return (sign << 7) | 0x7E
+        return (sign << 7) | (e4 << 3) | m3
+    if f_exp < 117:  # < 2^-10 -> rounds to +-0
+        return sign << 7
+    full_m = 0x800000 | f_mant
+    sh = 141 - f_exp
+    q = full_m >> sh
+    rem = full_m & ((1 << sh) - 1)
+    half = 1 << (sh - 1)
+    if rem > half or (rem == half and (q & 1)):
+        q += 1
+    if q >= 8:
+        return (sign << 7) | (1 << 3)
+    return (sign << 7) | q
+
+
+def f8e4m3_u8_to_f32(u: int) -> float:
+    """Exact OCP FP8 E4M3FN byte -> IEEE float32."""
+    u = int(u) & 0xFF
+    sign = -1.0 if (u & 0x80) else 1.0
+    exp = (u >> 3) & 0xF
+    mant = u & 0x7
+    if exp == 15 and mant == 7:
+        return float("nan")
+    if exp == 0:
+        if mant == 0:
+            return -0.0 if (u & 0x80) else 0.0
+        return sign * (mant * (2.0 ** -9))
+    return sign * (1.0 + mant / 8.0) * (2.0 ** (exp - 7))
+
+
+def f32_to_f8e5m2_u8(x: float) -> int:
+    """Exact OCP FP8 E5M2 conversion (RNE, satfinite to +-57344.0, NaN -> 0x7F)."""
+    bits = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    sign = (bits >> 31) & 1
+    abs_bits = bits & 0x7FFFFFFF
+    if abs_bits > 0x7F800000:
+        return (sign << 7) | 0x7F
+    if abs_bits >= 0x47600000:  # >= 57344.0 (including +inf) -> saturate to 57344.0
+        return (sign << 7) | 0x7B
+    f_exp = (abs_bits >> 23) & 0xFF
+    f_mant = abs_bits & 0x7FFFFF
+    if f_exp >= 113:  # normal E5M2 (>= 2^-14)
+        e5 = f_exp - 112
+        round_bit = (f_mant >> 20) & 1
+        sticky = 1 if (f_mant & 0xFFFFF) != 0 else 0
+        lsb = (f_mant >> 21) & 1
+        m2 = (f_mant >> 21) + (1 if (round_bit and (sticky or lsb)) else 0)
+        if m2 == 4:
+            m2 = 0
+            e5 += 1
+        if e5 >= 31:
+            return (sign << 7) | 0x7B
+        return (sign << 7) | (e5 << 2) | m2
+    if f_exp < 110:  # < 2^-17 -> rounds to +-0
+        return sign << 7
+    full_m = 0x800000 | f_mant
+    sh = 134 - f_exp
+    q = full_m >> sh
+    rem = full_m & ((1 << sh) - 1)
+    half = 1 << (sh - 1)
+    if rem > half or (rem == half and (q & 1)):
+        q += 1
+    if q >= 4:
+        return (sign << 7) | (1 << 2)
+    return (sign << 7) | q
+
+
+def f8e5m2_u8_to_f32(u: int) -> float:
+    """Exact OCP FP8 E5M2 byte -> IEEE float32 (identical to binary16 high byte)."""
+    return f16_u16_to_f32((int(u) & 0xFF) << 8)
+
+
+def quantize_f8e4m3(x: float) -> float:
+    return _check_finite(f8e4m3_u8_to_f32(f32_to_f8e4m3_u8(x)), f"f8e4m3({x})", fault="nonfinite_overflow")
+
+
+def quantize_f8e5m2(x: float) -> float:
+    return _check_finite(f8e5m2_u8_to_f32(f32_to_f8e5m2_u8(x)), f"f8e5m2({x})", fault="nonfinite_overflow")
+
+
+def quantize_i8_int(x: float) -> int:
+    q = int(_c_round(float(x)))
+    return -128 if q < -128 else (127 if q > 127 else q)
+
+
+def quantize_u8_int(x: float) -> int:
+    q = int(_c_round(float(x)))
+    return 0 if q < 0 else (255 if q > 255 else q)
+
+
+def e8m0_u8_to_f32(u: int) -> float:
+    e = int(u) & 0xFF
+    if e == 255:
+        raise BeanNumericalDomainError("nonfinite_intermediate", "e8m0_scale(255) is OCP MX NaN")
+    if e == 0:
+        return struct.unpack("<f", struct.pack("<I", 0x00400000))[0]
+    return struct.unpack("<f", struct.pack("<I", e << 23))[0]
+
+
+def unpack_i4_lo(b: int) -> int:
+    return ((int(b) & 0xF) ^ 8) - 8
+
+
+def unpack_i4_hi(b: int) -> int:
+    return (((int(b) >> 4) & 0xF) ^ 8) - 8
+
+
+def pack_i4x2(lo: float, hi: float) -> int:
+    lo_i = int(_c_round(float(lo)))
+    hi_i = int(_c_round(float(hi)))
+    lo_i = -8 if lo_i < -8 else (7 if lo_i > 7 else lo_i)
+    hi_i = -8 if hi_i < -8 else (7 if hi_i > 7 else hi_i)
+    return (lo_i & 0xF) | ((hi_i & 0xF) << 4)
+
+
 @dataclass(frozen=True)
 class IntDomain:
     """Explicit task-defined domain [low, high) for an `i32` input tensor."""
@@ -358,6 +495,13 @@ def generate_inputs(
                 for idx_b, bval in enumerate(mandatory[:sz]):
                     vals_i[idx_b] = bval
             inputs[p.name] = vals_i
+        elif p.dtype == "i8":
+            inputs[p.name] = [rng.randint(-12, 12) for _ in range(sz)]
+        elif p.dtype == "u8":
+            # Valid biased E8M0 exponents around 127 (scale ~ 0.25..4.0) by default
+            inputs[p.name] = [rng.randint(125, 129) for _ in range(sz)]
+        elif p.dtype == "i4x2":
+            inputs[p.name] = [pack_i4x2(rng.randint(-7, 7), rng.randint(-7, 7)) for _ in range(sz)]
         else:
             scale = 0.25 if tp.contracts else 1.0
             vals = [rng.gauss(0.0, scale) for _ in range(sz)]
@@ -370,6 +514,10 @@ def generate_inputs(
                 vals = [quantize_f16(v) for v in vals]
             elif p.dtype == "bf16":
                 vals = [quantize_bf16(v) for v in vals]
+            elif p.dtype == "f8e4m3":
+                vals = [quantize_f8e4m3(v) for v in vals]
+            elif p.dtype == "f8e5m2":
+                vals = [quantize_f8e5m2(v) for v in vals]
             inputs[p.name] = vals
     return inputs
 
@@ -743,13 +891,13 @@ def _interpret_core(
             idxs = [int(eval_expr(x, env)) for x in e.indices]  # type: ignore[arg-type]
             flat = _flat_index(param.shape, dims, idxs)
             v = read_bufs[e.tensor][flat]
-            return int(v) if param.dtype == "i32" else float(v)
+            return int(v) if param.dtype in ("i32", "i8", "u8", "i4x2") else float(v)
         if isinstance(e, GatherExpr):
             param = read_params[e.tensor]
             idxs = [int(eval_expr(x, env)) for x in e.indices]
             flat = _flat_index(param.shape, dims, idxs)
             v = read_bufs[e.tensor][flat]
-            return int(v) if param.dtype == "i32" else float(v)
+            return int(v) if param.dtype in ("i32", "i8", "u8", "i4x2") else float(v)
         if isinstance(e, RandExpr):
             sd = int(eval_expr(e.seed, env))
             st_id = int(eval_expr(e.stream, env))
@@ -896,6 +1044,20 @@ def _interpret_core(
                 return quantize_f16(v)
             if op_name == "bf16":
                 return quantize_bf16(v)
+            if op_name == "f8e4m3":
+                return quantize_f8e4m3(v)
+            if op_name == "f8e5m2":
+                return quantize_f8e5m2(v)
+            if op_name == "i8":
+                return quantize_i8_int(v)
+            if op_name == "u8":
+                return quantize_u8_int(v)
+            if op_name == "e8m0_scale":
+                return e8m0_u8_to_f32(int(v))
+            if op_name == "unpack_i4_lo":
+                return unpack_i4_lo(int(v))
+            if op_name == "unpack_i4_hi":
+                return unpack_i4_hi(int(v))
             if op_name in ("f32", "lift_lse", "stop_grad"):
                 return v
             raise BeanCompileError(f"Interpreter unsupported unary op {op_name!r}")
@@ -931,6 +1093,26 @@ def _interpret_core(
                 q = _c_round(lf / sf)
                 q = -127.0 if q < -127.0 else (127.0 if q > 127.0 else q)
                 return _check_finite(q * sf, "quant_i8")
+            if op_name == "quant_f8e4m3":
+                lf, sf = float(l), float(r)
+                _check_finite(lf, "quant_f8e4m3 x"); _check_finite(sf, "quant_f8e4m3 scale")
+                if sf <= 0.0:
+                    raise BeanNumericalDomainError("div_by_zero", f"quant_f8e4m3 scale must be > 0, got {sf}")
+                return quantize_f8e4m3(lf / sf)
+            if op_name == "quant_f8e5m2":
+                lf, sf = float(l), float(r)
+                _check_finite(lf, "quant_f8e5m2 x"); _check_finite(sf, "quant_f8e5m2 scale")
+                if sf <= 0.0:
+                    raise BeanNumericalDomainError("div_by_zero", f"quant_f8e5m2 scale must be > 0, got {sf}")
+                return quantize_f8e5m2(lf / sf)
+            if op_name == "dequant":
+                lf, sf = float(l), float(r)
+                _check_finite(lf, "dequant x"); _check_finite(sf, "dequant scale")
+                return _check_finite(lf * sf, "dequant")
+            if op_name == "pack_i4x2":
+                lf, rf = float(l), float(r)
+                _check_finite(lf, "pack_i4x2 lo"); _check_finite(rf, "pack_i4x2 hi")
+                return pack_i4x2(lf, rf)
             if op_name == "straight_through":
                 return _check_finite(float(l), "straight_through")
             if op_name == "floordiv":
@@ -1140,12 +1322,20 @@ def _interpret_core(
             param = write_params[st.target]
             idxs = [int(eval_expr(x, env)) for x in st.indices]
             flat = _flat_index(param.shape, dims, idxs)
-            if param.dtype == "i32":
-                ival = int(eval_expr(st.rhs, env))
-                if st.is_atomic:
-                    write_bufs[st.target][flat] = int(write_bufs[st.target][flat]) + ival
-                else:
-                    write_bufs[st.target][flat] = ival
+            if param.dtype in ("i32", "i8", "u8", "i4x2"):
+                raw_v = eval_expr(st.rhs, env)
+                if param.dtype == "i32":
+                    ival = int(raw_v)
+                    if st.is_atomic:
+                        write_bufs[st.target][flat] = int(write_bufs[st.target][flat]) + ival
+                    else:
+                        write_bufs[st.target][flat] = ival
+                elif param.dtype == "i8":
+                    write_bufs[st.target][flat] = quantize_i8_int(float(raw_v))
+                elif param.dtype == "u8":
+                    write_bufs[st.target][flat] = quantize_u8_int(float(raw_v))
+                else:  # i4x2 packed byte
+                    write_bufs[st.target][flat] = int(raw_v) & 0xFF
                 return
             val = float(eval_expr(st.rhs, env))
             _check_finite(val, f"store({st.target})", fault="nonfinite_output")
@@ -1159,6 +1349,10 @@ def _interpret_core(
                 nv = quantize_f16(nv)
             elif param.dtype == "bf16":
                 nv = quantize_bf16(nv)
+            elif param.dtype == "f8e4m3":
+                nv = quantize_f8e4m3(nv)
+            elif param.dtype == "f8e5m2":
+                nv = quantize_f8e5m2(nv)
             write_bufs[st.target][flat] = nv
             return
         raise BeanCompileError(f"Interpreter unsupported stmt {type(st).__name__}")

@@ -1,0 +1,29 @@
+// Batched Grouped-Query FlashAttention Forward with Exact `absent` Masking
+// Uses exact monoid-identity `absent` (zero finite -1e30 sentinel bias) so symbolic
+// interval extraction automatically skips provably inactive KV tiles with Lean 4 proofs,
+// and guards fully-masked rows safely (`l > 0.0`).
+bean gqa_flash_attn_absent(
+    Q: bf16[B, H, N, D],
+    K: bf16[B, H_kv, M, D],
+    V: bf16[B, H_kv, M, D],
+    head_scale: f32[H],
+    causal: i32,
+    gqa_groups: i32
+) -> (O: bf16[B, H, N, D], LSE: f32[B, H, N]) {
+  par b in 0..B {
+    par h in 0..H {
+      par q in 0..N {
+        let kv_h = clamp_idx(floordiv(h, gqa_groups), H_kv)
+        let hs = head_scale[h]
+        let (m, l, O_vec) = tile_fold kv in 0..M using OnlineSoftmax(D) {
+          let s = contract(Q[b, h, q, :], K[b, kv_h, kv, :]^T) * hs
+          mask(causal == 0 || kv <= q, (lift_lse(s), V[b, kv_h, kv, :]), absent)
+        }
+        LSE[b, h, q] := mask(l > 0.0, m + log(l), -1e30)
+        par d in 0..D {
+          O[b, h, q, d] := mask(l > 0.0, O_vec[d] / l, 0.0)
+        }
+      }
+    }
+  }
+}

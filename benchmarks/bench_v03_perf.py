@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "runtime")]
 
 from bean_ast import parse_bean_file, parse_bean_source
+from bean_bundle import ParetoArchive, WorkloadRule, build_pareto_variant, export_cuh_bundle
 from bean_emit import emit_cuda
 from bean_evo_api import HardwareLimits, audit_schedule_diversity, check_schedule_validity
 from bean_gbean import GBeanFile
@@ -140,11 +141,14 @@ def run_cuda_kernel(
     cuda_visible_devices: str = "0",
     tol: float = 1e-3,
     iters: int = 0,
+    warmup: int = 10,
     verify_ref: bool = True,
     spike: bool = False,
     seed: int = 101,
     sanitizer_tool: Optional[str] = None,
     int_max: Optional[int] = None,
+    tensor_overrides: Optional[Dict[str, bytes]] = None,
+    ref_overrides: Optional[Dict[str, bytes]] = None,
 ) -> Dict[str, Any]:
     prog = tp.program
     with tempfile.TemporaryDirectory(prefix="bean_v03_gpu_") as td:
@@ -169,6 +173,7 @@ def run_cuda_kernel(
             "--tol", str(tol),
             "--atomic", "0",
             "--iters", str(iters),
+            "--warmup", str(warmup),
         ])
 
         if verify_ref:
@@ -232,15 +237,24 @@ def run_cuda_kernel(
                 else:
                     cnt = tensor_size(p.shape, dims)
                     ip = work / f"in_{p.name}.bin"
-                    imax = int_max if int_max is not None else dims.get("V", 16)
-                    _write_fast_random_bin(ip, p.dtype, cnt, seed=seed + idx, int_max=imax)
+                    if tensor_overrides and p.name in tensor_overrides:
+                        ip.write_bytes(tensor_overrides[p.name])
+                    else:
+                        imax = int_max if int_max is not None else dims.get("V", 16)
+                        _write_fast_random_bin(ip, p.dtype, cnt, seed=seed + idx, int_max=imax)
                     cmd.extend([f"--in-{p.dtype}", str(ip)])
             for p in prog.outputs:
                 cnt = tensor_size(p.shape, dims)
-                if p.name in atomic_outs:
-                    cmd.extend(["--out-f32-atomic", f"{cnt}:-"])
+                if ref_overrides and p.name in ref_overrides:
+                    rp = work / f"ref_{p.name}.bin"
+                    rp.write_bytes(ref_overrides[p.name])
+                    ref_spec = f"{cnt}:{rp}"
                 else:
-                    cmd.extend([f"--out-{p.dtype}", f"{cnt}:-"])
+                    ref_spec = f"{cnt}:-"
+                if p.name in atomic_outs:
+                    cmd.extend(["--out-f32-atomic", ref_spec])
+                else:
+                    cmd.extend([f"--out-{p.dtype}", ref_spec])
 
         for d in tp.dims:
             cmd.extend(["--dim", str(dims[d])])
@@ -284,7 +298,7 @@ PROGS_SRC = {
   par r in 0..M { par c in 0..R { Y[r, c] := contract(X[r, :], A[c, :]^T) * scale[c] } }
 }""",
     "bf16_swiglu_mlp": """bean bf16_swiglu_mlp(
-    X: bf16[M, K], Wg: bf16[N, K], Wu: bf16[N, K], bg: f32[N], bu: f32[N]
+    X: bf16[M, K], Wg: bf16[N, K], Wu: bf16[N, K], bg: bf16[N], bu: bf16[N]
 ) -> (Y: bf16[M, N]) {
   par r in 0..M {
     par c in 0..N {
@@ -441,6 +455,246 @@ def run_differential_suite(progs, devices, rtx_dev: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Phase 1B: Large-Shape Numerical Validation vs PyTorch & Physical >48 KiB Bundle Test
+# ---------------------------------------------------------------------------
+
+def _torch_to_bytes(t, dtype: str) -> bytes:
+    import numpy as np
+    t_cpu = t.detach().contiguous().cpu()
+    if dtype == "f32":
+        return t_cpu.float().numpy().tobytes()
+    if dtype == "i32":
+        return t_cpu.to(t_cpu.dtype if str(t_cpu.dtype) == "torch.int32" else __import__("torch").int32).numpy().tobytes()
+    if dtype == "f16":
+        return t_cpu.half().numpy().tobytes()
+    if dtype == "bf16":
+        return t_cpu.view(__import__("torch").uint16).numpy().tobytes()
+    raise ValueError(dtype)
+
+
+def run_large_shape_validation(progs, devices, rtx_dev: str) -> Dict[str, Any]:
+    print("\n=== PHASE 1B: Large-Shape Numerical Validation vs PyTorch & >48 KiB Bundle Launchers ===", flush=True)
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    os.environ["CUDA_VISIBLE_DEVICES"] = rtx_dev
+    import torch
+    import torch.nn.functional as F
+
+    torch.manual_seed(2026)
+    out: Dict[str, Any] = {"large_shapes": [], "high_smem_bundles": []}
+
+    def _check_large(label, pkey, opts, dims, tensors, refs, tol, iters=0, warmup=3):
+        tp, _, _, km, code = compile_schedule(progs[pkey], "cuda", opts=opts)
+        rep = run_cuda_kernel(
+            tp, km, code, dims, cuda_visible_devices=rtx_dev, tol=tol,
+            iters=iters, warmup=warmup, verify_ref=False,
+            tensor_overrides=tensors, ref_overrides=refs,
+        )
+        ok = bool(rep.get("passed"))
+        print(
+            f"  [large] {label:32s}: {'PASS' if ok else 'FAIL'} "
+            f"max_err={rep.get('max_abs_err', -1):.3e} (tol={tol:.1e}) regs={rep.get('regs')} spill={rep.get('spill_bytes')}B",
+            flush=True,
+        )
+        assert ok, f"Large-shape numerical failure on {label}: {rep}"
+        out["large_shapes"].append({"case": label, "dims": dims, "tol": tol, **rep})
+
+    # 1) BF16 GEMM 1024^3 (128x128 s3 swz4)
+    A = (torch.randn(1024, 1024, device="cuda") * 0.1).to(torch.bfloat16)
+    B = (torch.randn(1024, 1024, device="cuda") * 0.1).to(torch.bfloat16)
+    C_ref = F.linear(A.float(), B.float())
+    _check_large(
+        "bf16_gemm_1024x1024x1024", "bf16_gemm_bf16",
+        {"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "swizzle4"},
+        {"M": 1024, "N": 1024, "K": 1024},
+        {"A": _torch_to_bytes(A, "bf16"), "B": _torch_to_bytes(B, "bf16")},
+        {"C": _torch_to_bytes(C_ref, "f32")},
+        tol=3e-2,
+    )
+    del A, B, C_ref
+
+    # 2) FP16 GEMM 1024^3 (128x128 s3 smem_vec)
+    A16 = (torch.randn(1024, 1024, device="cuda") * 0.1).to(torch.float16)
+    B16 = (torch.randn(1024, 1024, device="cuda") * 0.1).to(torch.float16)
+    C16_ref = F.linear(A16.float(), B16.float())
+    _check_large(
+        "f16_gemm_1024_smemvec", "f16_gemm_f16",
+        {"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "swizzle4", "p1.epilogue_mode": "smem_vec"},
+        {"M": 1024, "N": 1024, "K": 1024},
+        {"A": _torch_to_bytes(A16, "f16"), "B": _torch_to_bytes(B16, "f16")},
+        {"C": _torch_to_bytes(C16_ref, "f32")},
+        tol=5e-3,
+    )
+    del A16, B16, C16_ref
+
+    # 3) BF16 Linear + Exact ERF-GELU 1024^3 (approximate='none')
+    Xg = (torch.randn(1024, 1024, device="cuda") * 0.1).to(torch.bfloat16)
+    Wg = (torch.randn(1024, 1024, device="cuda") * 0.1).to(torch.bfloat16)
+    bg = (torch.randn(1024, device="cuda") * 0.1).to(torch.bfloat16)
+    Yg_ref = F.gelu(F.linear(Xg.float(), Wg.float(), bg.float()), approximate="none")
+    _check_large(
+        "bf16_linear_gelu_1024_exact", "bf16_linear_gelu",
+        {"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "swizzle4"},
+        {"M": 1024, "N": 1024, "K": 1024},
+        {"X": _torch_to_bytes(Xg, "bf16"), "W": _torch_to_bytes(Wg, "bf16"), "Bias": _torch_to_bytes(bg, "bf16")},
+        {"Y": _torch_to_bytes(Yg_ref, "f32")},
+        tol=3e-2,
+    )
+    del Xg, Wg, bg, Yg_ref
+
+    # 4) Split-K=4 256x256x16384 WITH repeated timed launches (proves per-launch atomic output reset!)
+    As = (torch.randn(256, 16384, device="cuda") * 0.05).to(torch.bfloat16)
+    Bs = (torch.randn(256, 16384, device="cuda") * 0.05).to(torch.bfloat16)
+    Cs_ref = F.linear(As.float(), Bs.float())
+    _check_large(
+        "bf16_splitk4_256x256x16K_reset", "bf16_gemm_f32",
+        {"p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native", "c0.pipe_stages": 3, "c0.split_k": 4},
+        {"M": 256, "N": 256, "K": 16384},
+        {"A": _torch_to_bytes(As, "bf16"), "B": _torch_to_bytes(Bs, "bf16")},
+        {"C": _torch_to_bytes(Cs_ref, "f32")},
+        tol=5e-3, iters=5, warmup=3,
+    )
+    del As, Bs, Cs_ref
+
+    # 5) BF16 SwiGLU MLP 1024x2048x2048
+    Xm = (torch.randn(1024, 2048, device="cuda") * 0.05).to(torch.bfloat16)
+    Wmg = (torch.randn(2048, 2048, device="cuda") * 0.05).to(torch.bfloat16)
+    Wmu = (torch.randn(2048, 2048, device="cuda") * 0.05).to(torch.bfloat16)
+    bmg = (torch.randn(2048, device="cuda") * 0.05).to(torch.bfloat16)
+    bmu = (torch.randn(2048, device="cuda") * 0.05).to(torch.bfloat16)
+    Ym_ref = F.silu(F.linear(Xm.float(), Wmg.float(), bmg.float())) * F.linear(Xm.float(), Wmu.float(), bmu.float())
+    _check_large(
+        "bf16_swiglu_1024x2048x2048", "bf16_swiglu_mlp",
+        {"p0.tile_m": 64, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "swizzle4"},
+        {"M": 1024, "N": 2048, "K": 2048},
+        {"X": _torch_to_bytes(Xm, "bf16"), "Wg": _torch_to_bytes(Wmg, "bf16"), "Wu": _torch_to_bytes(Wmu, "bf16"), "bg": _torch_to_bytes(bmg, "bf16"), "bu": _torch_to_bytes(bmu, "bf16")},
+        {"Y": _torch_to_bytes(Ym_ref, "f32")},
+        tol=5e-2,
+    )
+    del Xm, Wmg, Wmu, bmg, bmu, Ym_ref
+
+    # 6) BF16 FLCE 256x512x4096
+    Hf = (torch.randn(256, 512, device="cuda") * 0.1).to(torch.bfloat16)
+    Wf = (torch.randn(4096, 512, device="cuda") * 0.1).to(torch.bfloat16)
+    tgt = torch.randint(0, 4096, (256,), dtype=torch.int32, device="cuda")
+    logits = F.linear(Hf.float(), Wf.float())
+    loss_ref = F.cross_entropy(logits, tgt.long(), reduction="none")
+    lse_ref = torch.logsumexp(logits, dim=-1)
+    _check_large(
+        "bf16_flce_256x512x4096", "bf16_flce",
+        {"c0.mma_mode": "tc_mma", "c0.smem_prec": "native", "f0.pipe_stages": 3},
+        {"BT": 256, "D": 512, "V": 4096},
+        {"H": _torch_to_bytes(Hf, "bf16"), "W": _torch_to_bytes(Wf, "bf16"), "target": _torch_to_bytes(tgt, "i32")},
+        {"loss": _torch_to_bytes(loss_ref, "f32"), "lse": _torch_to_bytes(lse_ref, "f32")},
+        tol=5e-3,
+    )
+    del Hf, Wf, tgt, logits, loss_ref, lse_ref
+
+    # 7) 4D BF16 GQA Causal FlashAttention (B=2, H=16, H_kv=4, N=512, M=512, D=64, scale=1/sqrt(64))
+    Bq, Hq, Hkv, Nq, Mq, Dq = 2, 16, 4, 512, 512, 64
+    Q = (torch.randn(Bq, Hq, Nq, Dq, device="cuda") * 0.5).to(torch.bfloat16)
+    K = (torch.randn(Bq, Hkv, Mq, Dq, device="cuda") * 0.5).to(torch.bfloat16)
+    V = (torch.randn(Bq, Hkv, Mq, Dq, device="cuda") * 0.5).to(torch.bfloat16)
+    hs = torch.full((Hq,), 1.0 / math.sqrt(Dq), dtype=torch.float32, device="cuda")
+    O_ref = F.scaled_dot_product_attention(Q.float(), K.float(), V.float(), is_causal=True, enable_gqa=True)
+    # Exact causal LSE reference
+    K_rep = K.float().repeat_interleave(Hq // Hkv, dim=1)
+    scores = torch.matmul(Q.float(), K_rep.transpose(-2, -1)) * (1.0 / math.sqrt(Dq))
+    cmask = torch.triu(torch.ones(Nq, Mq, dtype=torch.bool, device="cuda"), diagonal=1)
+    scores = scores.masked_fill(cmask, -1e30)
+    lse_a_ref = torch.logsumexp(scores, dim=-1)
+    _check_large(
+        "bf16_gqa_causal_2x16x512x64", "gqa_flash_attn_bf16",
+        {"p0.tile_q": 64, "f0.mma_mode": "tc_mma", "f0.smem_prec": "native", "f0.pipe_stages": 2},
+        {"B": Bq, "H": Hq, "H_kv": Hkv, "N": Nq, "M": Mq, "D": Dq},
+        {"Q": _torch_to_bytes(Q, "bf16"), "K": _torch_to_bytes(K, "bf16"), "V": _torch_to_bytes(V, "bf16"), "head_scale": _torch_to_bytes(hs, "f32")},
+        {"O": _torch_to_bytes(O_ref, "f32"), "LSE": _torch_to_bytes(lse_a_ref, "f32")},
+        tol=3e-2,
+    )
+    del Q, K, V, hs, O_ref, K_rep, scores, cmask, lse_a_ref
+    torch.cuda.empty_cache()
+
+    # 8) Physical >48 KiB dynamic SMEM exported .cuh bundle launchers (64 KiB & 96 KiB)
+    p_gemm = progs["bf16_gemm_bf16"]
+    v64 = build_pareto_variant(
+        p_gemm, variant_id="tc_64k", target="cuda", dtype="bf16",
+        schedule_overrides={"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 4},
+        rule=WorkloadRule(dtype="bf16", dim_bounds={"M": (128, None)}),
+    )
+    v96 = build_pareto_variant(
+        p_gemm, variant_id="tc_96k", target="cuda", dtype="bf16",
+        schedule_overrides={"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 64, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3},
+        rule=WorkloadRule(dtype="bf16", is_default=True),
+    )
+    assert v64.kernel_module.launch.dynamic_smem_bytes == 65536, v64.kernel_module.launch.dynamic_smem_bytes
+    assert v96.kernel_module.launch.dynamic_smem_bytes == 98304, v96.kernel_module.launch.dynamic_smem_bytes
+    arc = ParetoArchive(p_gemm, "cuda", [v64, v96])
+    with tempfile.TemporaryDirectory(prefix="bean_high_smem_") as td:
+        cuh_path = export_cuh_bundle(arc, Path(td) / "bundle.cuh", require_strict=False)
+        driver = Path(td) / "test_high_smem.cu"
+        driver.write_text(f"""
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cmath>
+#include <cstring>
+#include <vector>
+#include <cuda_runtime.h>
+#include "{cuh_path}"
+
+static uint16_t f32_to_bf16(float x) {{
+    uint32_t u; std::memcpy(&u, &x, 4);
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}}
+static float bf16_to_f32(uint16_t h) {{
+    uint32_t u = ((uint32_t)h) << 16; float f; std::memcpy(&f, &u, 4); return f;
+}}
+
+int main(int argc, char** argv) {{
+    int vid = (argc > 1) ? std::atoi(argv[1]) : 0;
+    int M = (vid == 0) ? 128 : 64; // M>=128 -> 64 KiB variant; M<128 -> 96 KiB variant
+    int N = 128, K = 64;
+    std::vector<uint16_t> hA(M * K, f32_to_bf16(1.0f));
+    std::vector<uint16_t> hB(N * K, f32_to_bf16(1.0f));
+    std::vector<uint16_t> hC(M * N, f32_to_bf16(-1.0f));
+    uint16_t *dA = nullptr, *dB = nullptr, *dC = nullptr;
+    cudaMalloc(&dA, hA.size() * 2); cudaMalloc(&dB, hB.size() * 2); cudaMalloc(&dC, hC.size() * 2);
+    cudaMemcpy(dA, hA.data(), hA.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dB, hB.data(), hB.size() * 2, cudaMemcpyHostToDevice);
+    int rc = bean_dispatch_bf16_gemm_bf16(2, dA, dB, dC, M, K, N, 0);
+    cudaError_t se = cudaDeviceSynchronize();
+    if (rc != 0 || se != cudaSuccess) {{
+        std::printf("{{\\"rc\\":%d,\\"sync\\":%d}}\\n", rc, (int)se);
+        return 0;
+    }}
+    cudaMemcpy(hC.data(), dC, hC.size() * 2, cudaMemcpyDeviceToHost);
+    double max_err = 0.0;
+    for (uint16_t v : hC) max_err = std::max(max_err, std::fabs((double)bf16_to_f32(v) - (double)K));
+    std::printf("{{\\"rc\\":0,\\"max_err\\":%.6e}}\\n", max_err);
+    return 0;
+}}
+""")
+        bin_p = Path(td) / "test_high_smem"
+        gencode = ["-gencode=arch=compute_86,code=sm_86"]
+        if any(d.compute_cap == 61 for d in devices):
+            gencode.append("-gencode=arch=compute_61,code=sm_61")
+        subprocess.run(["nvcc", "-O3", "-std=c++17", *gencode, str(driver), "-o", str(bin_p)], check=True)
+        for idx, d in enumerate(devices):
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(idx), CUDA_DEVICE_ORDER="PCI_BUS_ID")
+            for vid, smem_b in [(0, 65536), (1, 98304)]:
+                r = subprocess.run([str(bin_p), str(vid)], env=env, capture_output=True, text=True, check=True)
+                res = json.loads(r.stdout.strip().splitlines()[-1])
+                expect_ok = (d.max_smem_per_block_optin >= smem_b)
+                if expect_ok:
+                    assert res["rc"] == 0 and res["max_err"] == 0.0, f"High-SMEM launch failed on {d.device_name}: {res}"
+                    print(f"  [smem-bundle] {d.device_name} ({smem_b//1024} KiB): PASS (rc=0, max_err=0.0)", flush=True)
+                else:
+                    assert res["rc"] != 0, f"Expected SMEM limit rejection on {d.device_name} for {smem_b}B: {res}"
+                    print(f"  [smem-bundle] {d.device_name} ({smem_b//1024} KiB): PASS (cleanly rejected rc={res['rc']})", flush=True)
+                out["high_smem_bundles"].append({"device": d.device_name, "smem_bytes": smem_b, "expected_ok": expect_ok, **res})
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Phase 2: Compute Sanitizer (memcheck, racecheck, synccheck)
 # ---------------------------------------------------------------------------
 
@@ -469,7 +723,7 @@ def run_sanitizer_suite(progs, rtx_dev: str) -> List[Dict[str, Any]]:
 # Phase 3: Matched Performance Benchmarks on RTX 3090 (sm_86)
 # ---------------------------------------------------------------------------
 
-def _bench_pytorch_ms(fn, iters: int = 25, warmup: int = 8) -> float:
+def _bench_pytorch_ms(fn, iters: int = 25, warmup: int = 10) -> float:
     import torch
     l2_buf = torch.empty((18 * 1024 * 1024 // 4,), dtype=torch.int32, device="cuda")
     for _ in range(warmup):
@@ -560,20 +814,50 @@ int main() {
         return {"error": str(exc)}
 
 
+def _query_gpu_telemetry(rtx_dev: str) -> Dict[str, str]:
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", f"--id={rtx_dev}",
+             "--query-gpu=name,power.limit,clocks.gr,clocks.mem,temperature.gpu",
+             "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=5,
+        )
+        parts = [x.strip() for x in r.stdout.strip().split(",")]
+        if len(parts) >= 5:
+            return {"name": parts[0], "power_limit": parts[1], "clock_gr": parts[2], "clock_mem": parts[3], "temp": parts[4]}
+    except Exception:
+        pass
+    return {}
+
+
 def run_benchmarks(progs, rtx_dev: str) -> Dict[str, Any]:
-    print("\n=== PHASE 3: Matched Performance Benchmarks on RTX 3090 (sm_86, L2-flushed median) ===", flush=True)
+    print("\n=== PHASE 3: Matched Steady-State Benchmarks on RTX 3090 (sm_86, L2-flushed median) ===", flush=True)
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["CUDA_VISIBLE_DEVICES"] = rtx_dev
     import torch
     import torch.nn.functional as F
 
     dev_name = torch.cuda.get_device_name(0)
-    print(f"  Benchmark GPU (PCI[{rtx_dev}]): {dev_name}", flush=True)
-    bench: Dict[str, Any] = {"gpu": dev_name, "workloads": {}}
+    # Thermal/power steady-state pre-warm so every kernel (Bean v0.2, v0.3, PyTorch, CuBeans)
+    # runs at identical steady-state clocks under any host power limit!
+    _wa = torch.randn(4096, 4096, dtype=torch.bfloat16, device="cuda")
+    _wb = torch.randn(4096, 4096, dtype=torch.bfloat16, device="cuda")
+    for _ in range(25):
+        F.linear(_wa, _wb)
+    torch.cuda.synchronize()
+    del _wa, _wb
+    torch.cuda.empty_cache()
 
-    def _run_bean(label, pkey, dims, opts=None, v02_q=None, iters=20):
+    telem = _query_gpu_telemetry(rtx_dev)
+    print(f"  Benchmark GPU (PCI[{rtx_dev}]): {dev_name} | telemetry={telem}", flush=True)
+    bench: Dict[str, Any] = {"gpu": dev_name, "telemetry": telem, "workloads": {}}
+
+    def _run_bean(label, pkey, dims, opts=None, v02_q=None, iters=25, warmup=10, tensor_overrides=None):
         tp, _, _, km, code = compile_schedule(progs[pkey], "cuda", opts=opts, v02_q=v02_q)
-        rep = run_cuda_kernel(tp, km, code, dims, cuda_visible_devices=rtx_dev, iters=iters, verify_ref=False)
+        rep = run_cuda_kernel(
+            tp, km, code, dims, cuda_visible_devices=rtx_dev,
+            iters=iters, warmup=warmup, verify_ref=False, tensor_overrides=tensor_overrides,
+        )
         assert rep.get("passed"), f"Benchmark {label} failed: {rep}"
         return rep
 
@@ -590,14 +874,15 @@ def run_benchmarks(progs, rtx_dev: str) -> Dict[str, Any]:
         ("bean_v03_128x128_s4", {"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 4, "p0.cta_order": "swizzle4"}, None),
         ("bean_v03_128x128_s3_pers", {"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "persistent"}, None),
     ]:
-        iters = 5 if "v02" in label else 20
-        r = _run_bean(label, "bf16_gemm_bf16", {"M": M, "N": N, "K": K}, opts=opts, v02_q=v02_q, iters=iters)
+        iters = 5 if "v02" in label else 25
+        wu = 3 if "v02" in label else 10
+        r = _run_bean(label, "bf16_gemm_bf16", {"M": M, "N": N, "K": K}, opts=opts, v02_q=v02_q, iters=iters, warmup=wu)
         tflops = flops / (r["cand_ms"] * 1e9)
         w1[label] = {"ms": r["cand_ms"], "tflops": round(tflops, 2), "regs": r["regs"], "spill_bytes": r["spill_bytes"], "smem_bytes": r["smem_bytes"]}
         print(f"  [BF16 GEMM 4096^3] {label:26s}: {r['cand_ms']:7.3f} ms | {tflops:6.2f} TFLOPS | regs={r['regs']} spill={r['spill_bytes']}B smem={r['smem_bytes']}B", flush=True)
     A = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
     B = torch.randn(N, K, dtype=torch.bfloat16, device="cuda")
-    pt_ms = _bench_pytorch_ms(lambda: F.linear(A, B))
+    pt_ms = _bench_pytorch_ms(lambda: F.linear(A, B), iters=25, warmup=10)
     pt_tf = flops / (pt_ms * 1e9)
     w1["pytorch_cublas_bf16"] = {"ms": round(pt_ms, 4), "tflops": round(pt_tf, 2)}
     print(f"  [BF16 GEMM 4096^3] {'pytorch_cublas_bf16':26s}: {pt_ms:7.3f} ms | {pt_tf:6.2f} TFLOPS", flush=True)
@@ -611,14 +896,15 @@ def run_benchmarks(progs, rtx_dev: str) -> Dict[str, Any]:
         ("bean_v03_128x128_s3", {"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "swizzle4"}, None),
         ("bean_v03_128x128_s3_smemvec", {"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "swizzle4", "p1.epilogue_mode": "smem_vec"}, None),
     ]:
-        iters = 5 if "v02" in label else 20
-        r = _run_bean(label, "f16_gemm_f16", {"M": M, "N": N, "K": K}, opts=opts, v02_q=v02_q, iters=iters)
+        iters = 5 if "v02" in label else 25
+        wu = 3 if "v02" in label else 10
+        r = _run_bean(label, "f16_gemm_f16", {"M": M, "N": N, "K": K}, opts=opts, v02_q=v02_q, iters=iters, warmup=wu)
         tflops = flops / (r["cand_ms"] * 1e9)
         w2[label] = {"ms": r["cand_ms"], "tflops": round(tflops, 2), "regs": r["regs"], "spill_bytes": r["spill_bytes"], "smem_bytes": r["smem_bytes"]}
         print(f"  [FP16 GEMM 4096^3] {label:26s}: {r['cand_ms']:7.3f} ms | {tflops:6.2f} TFLOPS | regs={r['regs']} spill={r['spill_bytes']}B smem={r['smem_bytes']}B", flush=True)
     A16 = torch.randn(M, K, dtype=torch.float16, device="cuda")
     B16 = torch.randn(N, K, dtype=torch.float16, device="cuda")
-    pt16_ms = _bench_pytorch_ms(lambda: F.linear(A16, B16))
+    pt16_ms = _bench_pytorch_ms(lambda: F.linear(A16, B16), iters=25, warmup=10)
     w2["pytorch_cublas_f16"] = {"ms": round(pt16_ms, 4), "tflops": round(flops / (pt16_ms * 1e9), 2)}
     print(f"  [FP16 GEMM 4096^3] {'pytorch_cublas_f16':26s}: {pt16_ms:7.3f} ms | {flops/(pt16_ms*1e9):6.2f} TFLOPS", flush=True)
     cb = _bench_cubeans_fp16_4096(rtx_dev)
@@ -632,40 +918,41 @@ def run_benchmarks(progs, rtx_dev: str) -> Dict[str, Any]:
     bench["workloads"]["fp16_gemm_4096"] = w2
     del A16, B16; torch.cuda.empty_cache()
 
-    # 3) Fused BF16 Linear+Bias+GELU 4096^3
+    # 3) Fused BF16 Linear+Bias+Exact ERF-GELU 4096^3 (matches examples/bf16_linear_gelu.bean!)
     w3 = {}
     for label, opts, v02_q in [
         ("bean_v02_16x16", None, [1, 1, 1, 1, 4, 2]),
         ("bean_v03_128x128_s3", {"p0.tile_m": 128, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "swizzle4"}, None),
     ]:
-        iters = 5 if "v02" in label else 20
-        r = _run_bean(label, "bf16_linear_gelu", {"M": M, "N": N, "K": K}, opts=opts, v02_q=v02_q, iters=iters)
+        iters = 5 if "v02" in label else 25
+        wu = 3 if "v02" in label else 10
+        r = _run_bean(label, "bf16_linear_gelu", {"M": M, "N": N, "K": K}, opts=opts, v02_q=v02_q, iters=iters, warmup=wu)
         tflops = flops / (r["cand_ms"] * 1e9)
         w3[label] = {"ms": r["cand_ms"], "tflops": round(tflops, 2), "regs": r["regs"], "spill_bytes": r["spill_bytes"], "smem_bytes": r["smem_bytes"]}
         print(f"  [BF16 Linear+GELU] {label:26s}: {r['cand_ms']:7.3f} ms | {tflops:6.2f} TFLOPS | regs={r['regs']} spill={r['spill_bytes']}B", flush=True)
     X = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
     W = torch.randn(N, K, dtype=torch.bfloat16, device="cuda")
     b = torch.randn(N, dtype=torch.bfloat16, device="cuda")
-    pt_g_ms = _bench_pytorch_ms(lambda: F.gelu(F.linear(X, W, b), approximate="tanh"))
-    w3["pytorch_linear_gelu"] = {"ms": round(pt_g_ms, 4), "tflops": round(flops / (pt_g_ms * 1e9), 2)}
-    print(f"  [BF16 Linear+GELU] {'pytorch_linear_gelu':26s}: {pt_g_ms:7.3f} ms | {flops/(pt_g_ms*1e9):6.2f} TFLOPS", flush=True)
+    pt_g_ms = _bench_pytorch_ms(lambda: F.gelu(F.linear(X, W, b), approximate="none"), iters=25, warmup=10)
+    w3["pytorch_linear_gelu_exact"] = {"ms": round(pt_g_ms, 4), "tflops": round(flops / (pt_g_ms * 1e9), 2)}
+    print(f"  [BF16 Linear+GELU] {'pytorch_linear_gelu_exact':26s}: {pt_g_ms:7.3f} ms | {flops/(pt_g_ms*1e9):6.2f} TFLOPS", flush=True)
     bench["workloads"]["bf16_linear_gelu_4096"] = w3
     del X, W, b; torch.cuda.empty_cache()
 
-    # 4) Split-K Tall/Skinny BF16 GEMM (M=256, N=256, K=16384 -> only 4 CTAs at 128x128 without Split-K!)
+    # 4) Split-K Tall/Skinny BF16 GEMM (M=256, N=256, K=16384 — outputs reset via cudaMemsetAsync before every timed launch!)
     Ms, Ns, Ks = 256, 256, 16384
     flops_sk = 2.0 * Ms * Ns * Ks
     w4 = {}
     for sk in (1, 2, 4):
         lbl = f"bean_v03_64x64_splitk{sk}"
         r = _run_bean(lbl, "bf16_gemm_f32", {"M": Ms, "N": Ns, "K": Ks},
-                      opts={"p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native", "c0.pipe_stages": 3, "c0.split_k": sk}, iters=25)
+                      opts={"p0.tile_m": 64, "p1.tile_n": 64, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 2, "c0.smem_prec": "native", "c0.pipe_stages": 3, "c0.split_k": sk}, iters=25, warmup=10)
         tflops = flops_sk / (r["cand_ms"] * 1e9)
         w4[lbl] = {"ms": r["cand_ms"], "tflops": round(tflops, 2), "regs": r["regs"], "spill_bytes": r["spill_bytes"]}
         print(f"  [Split-K 256x256x16K] {lbl:23s}: {r['cand_ms']:7.3f} ms | {tflops:6.2f} TFLOPS | regs={r['regs']}", flush=True)
     As = torch.randn(Ms, Ks, dtype=torch.bfloat16, device="cuda")
     Bs = torch.randn(Ns, Ks, dtype=torch.bfloat16, device="cuda")
-    pt_sk_ms = _bench_pytorch_ms(lambda: F.linear(As, Bs))
+    pt_sk_ms = _bench_pytorch_ms(lambda: F.linear(As, Bs), iters=25, warmup=10)
     w4["pytorch_cublas_bf16"] = {"ms": round(pt_sk_ms, 4), "tflops": round(flops_sk / (pt_sk_ms * 1e9), 2)}
     print(f"  [Split-K 256x256x16K] {'pytorch_cublas_bf16':23s}: {pt_sk_ms:7.3f} ms | {flops_sk/(pt_sk_ms*1e9):6.2f} TFLOPS", flush=True)
     bench["workloads"]["splitk_256x256x16384"] = w4
@@ -676,14 +963,14 @@ def run_benchmarks(progs, rtx_dev: str) -> Dict[str, Any]:
     flops_mlp = 4.0 * Mm * Nm * Km
     w5 = {}
     r_mlp = _run_bean("bean_v03_64x128_s3", "bf16_swiglu_mlp", {"M": Mm, "N": Nm, "K": Km},
-                      opts={"p0.tile_m": 64, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "swizzle4"}, iters=15)
+                      opts={"p0.tile_m": 64, "p1.tile_n": 128, "c0.tile_k": 32, "p0.warps_m": 2, "p1.warps_n": 4, "c0.smem_prec": "native", "c0.pipe_stages": 3, "p0.cta_order": "swizzle4"}, iters=20, warmup=10)
     w5["bean_v03_64x128_s3"] = {"ms": r_mlp["cand_ms"], "tflops": round(flops_mlp / (r_mlp["cand_ms"] * 1e9), 2), "regs": r_mlp["regs"], "spill_bytes": r_mlp["spill_bytes"]}
     Xm = torch.randn(Mm, Km, dtype=torch.bfloat16, device="cuda")
     Wg = torch.randn(Nm, Km, dtype=torch.bfloat16, device="cuda")
     Wu = torch.randn(Nm, Km, dtype=torch.bfloat16, device="cuda")
     bg = torch.randn(Nm, dtype=torch.bfloat16, device="cuda")
     bu = torch.randn(Nm, dtype=torch.bfloat16, device="cuda")
-    pt_mlp_ms = _bench_pytorch_ms(lambda: F.silu(F.linear(Xm, Wg, bg)) * F.linear(Xm, Wu, bu))
+    pt_mlp_ms = _bench_pytorch_ms(lambda: F.silu(F.linear(Xm, Wg, bg)) * F.linear(Xm, Wu, bu), iters=20, warmup=10)
     w5["pytorch_swiglu_eager"] = {"ms": round(pt_mlp_ms, 4), "tflops": round(flops_mlp / (pt_mlp_ms * 1e9), 2)}
     print(f"  [BF16 SwiGLU 2Kx4Kx4K] bean_v03_64x128_s3     : {r_mlp['cand_ms']:7.3f} ms | {w5['bean_v03_64x128_s3']['tflops']:6.2f} TFLOPS | regs={r_mlp['regs']} spill={r_mlp['spill_bytes']}B", flush=True)
     print(f"  [BF16 SwiGLU 2Kx4Kx4K] pytorch_swiglu_eager   : {pt_mlp_ms:7.3f} ms | {w5['pytorch_swiglu_eager']['tflops']:6.2f} TFLOPS", flush=True)
@@ -698,39 +985,44 @@ def run_benchmarks(progs, rtx_dev: str) -> Dict[str, Any]:
         ("bean_v02_fma_s2", {"c0.mma_mode": "fma", "f0.pipe_stages": 2}),
         ("bean_v03_tc_s3", {"c0.mma_mode": "tc_mma", "c0.smem_prec": "native", "f0.pipe_stages": 3}),
     ]:
-        iters = 5 if "v02" in label else 15
-        r = _run_bean(label, "bf16_flce", {"BT": BT, "D": Df, "V": Vf}, opts=opts, iters=iters)
+        iters = 5 if "v02" in label else 20
+        wu = 3 if "v02" in label else 10
+        r = _run_bean(label, "bf16_flce", {"BT": BT, "D": Df, "V": Vf}, opts=opts, iters=iters, warmup=wu)
         tf = flops_flce / (r["cand_ms"] * 1e9)
         w6[label] = {"ms": r["cand_ms"], "tflops": round(tf, 2), "regs": r["regs"], "spill_bytes": r["spill_bytes"], "smem_bytes": r["smem_bytes"]}
         print(f"  [BF16 FLCE 1Kx1Kx16K] {label:23s}: {r['cand_ms']:7.3f} ms | {tf:6.2f} TFLOPS | regs={r['regs']} spill={r['spill_bytes']}B", flush=True)
     H = torch.randn(BT, Df, dtype=torch.bfloat16, device="cuda")
     Wf = torch.randn(Vf, Df, dtype=torch.bfloat16, device="cuda")
     tgt = torch.randint(0, Vf, (BT,), dtype=torch.int64, device="cuda")
-    pt_flce_ms = _bench_pytorch_ms(lambda: F.cross_entropy(F.linear(H, Wf).float(), tgt, reduction="none"))
+    pt_flce_ms = _bench_pytorch_ms(lambda: F.cross_entropy(F.linear(H, Wf).float(), tgt, reduction="none"), iters=20, warmup=10)
     w6["pytorch_linear_ce_eager"] = {"ms": round(pt_flce_ms, 4), "tflops": round(flops_flce / (pt_flce_ms * 1e9), 2)}
     print(f"  [BF16 FLCE 1Kx1Kx16K] {'pytorch_linear_ce_eager':23s}: {pt_flce_ms:7.3f} ms | {flops_flce/(pt_flce_ms*1e9):6.2f} TFLOPS", flush=True)
     bench["workloads"]["bf16_flce_1024x1024x16384"] = w6
     del H, Wf, tgt; torch.cuda.empty_cache()
 
-    # 7) 4D BF16 GQA Causal FlashAttention (B=4, H=16, H_kv=4, N=1024, M=1024, D=64)
+    # 7) 4D BF16 GQA Causal FlashAttention (B=4, H=16, H_kv=4, N=1024, M=1024, D=64, exact head_scale=1/sqrt(64))
     B, Hh, Hkv, Nq, Mkv, Da = 4, 16, 4, 1024, 1024, 64
-    # Causal SDPA FLOPs = 0.5 * 4 * B * H * N * M * D (2 matmuls: QK^T + PV, halved for causal)
     flops_attn = 2.0 * B * Hh * Nq * Mkv * Da
+    head_scale_bytes = struct.pack(f"<{Hh}f", *([1.0 / math.sqrt(Da)] * Hh))
     w7 = {}
     for label, opts in [
         ("bean_v02_tq1_fma", {"p0.tile_q": 1, "f0.mma_mode": "fma"}),
         ("bean_v03_tq32_tc_s2", {"p0.tile_q": 32, "f0.mma_mode": "tc_mma", "f0.smem_prec": "native", "f0.pipe_stages": 2}),
         ("bean_v03_tq64_tc_s2", {"p0.tile_q": 64, "f0.mma_mode": "tc_mma", "f0.smem_prec": "native", "f0.pipe_stages": 2}),
     ]:
-        iters = 5 if "v02" in label else 20
-        r = _run_bean(label, "gqa_flash_attn_bf16", {"B": B, "H": Hh, "H_kv": Hkv, "N": Nq, "M": Mkv, "D": Da}, opts=opts, iters=iters)
+        iters = 5 if "v02" in label else 25
+        wu = 3 if "v02" in label else 10
+        r = _run_bean(
+            label, "gqa_flash_attn_bf16", {"B": B, "H": Hh, "H_kv": Hkv, "N": Nq, "M": Mkv, "D": Da},
+            opts=opts, iters=iters, warmup=wu, tensor_overrides={"head_scale": head_scale_bytes},
+        )
         tf = flops_attn / (r["cand_ms"] * 1e9)
         w7[label] = {"ms": r["cand_ms"], "tflops": round(tf, 2), "regs": r["regs"], "spill_bytes": r["spill_bytes"], "smem_bytes": r["smem_bytes"]}
         print(f"  [BF16 GQA Causal N=1K] {label:22s}: {r['cand_ms']:7.3f} ms | {tf:6.2f} TFLOPS | regs={r['regs']} spill={r['spill_bytes']}B", flush=True)
     Q = torch.randn(B, Hh, Nq, Da, dtype=torch.bfloat16, device="cuda")
     K = torch.randn(B, Hkv, Mkv, Da, dtype=torch.bfloat16, device="cuda")
     V = torch.randn(B, Hkv, Mkv, Da, dtype=torch.bfloat16, device="cuda")
-    pt_sdpa_ms = _bench_pytorch_ms(lambda: F.scaled_dot_product_attention(Q, K, V, is_causal=True, enable_gqa=True))
+    pt_sdpa_ms = _bench_pytorch_ms(lambda: F.scaled_dot_product_attention(Q, K, V, is_causal=True, enable_gqa=True), iters=25, warmup=10)
     w7["pytorch_sdpa_gqa"] = {"ms": round(pt_sdpa_ms, 4), "tflops": round(flops_attn / (pt_sdpa_ms * 1e9), 2)}
     print(f"  [BF16 GQA Causal N=1K] {'pytorch_sdpa_gqa':22s}: {pt_sdpa_ms:7.3f} ms | {flops_attn/(pt_sdpa_ms*1e9):6.2f} TFLOPS", flush=True)
     bench["workloads"]["bf16_gqa_causal_1024_d64"] = w7
@@ -784,6 +1076,7 @@ def main() -> int:
         ]
     }
     report["differential"] = run_differential_suite(progs, devices, rtx_dev)
+    report["large_shape_validation"] = run_large_shape_validation(progs, devices, rtx_dev)
     if not args.skip_sanitizer:
         report["sanitizer"] = run_sanitizer_suite(progs, rtx_dev)
     if not args.skip_bench:
