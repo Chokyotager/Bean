@@ -858,16 +858,16 @@ def _attention_portfolio_catalog(target: str = "cuda") -> List[ScheduleIR]:
             instruction=InstructionStrategy(mma_mode="tc_mma", mma_shape="m16n8k16", fp_contract="fast", fast_exp2=True, lazy_rescale=True, hoisted_mask=True),
             fusion_order=FusionAndOrderStrategy(cta_order="rev_causal", rev_causal=True, gqa_swizzle=True),
         ),
-        # 7. Ampere/Ada TC MMA BR=128 BC=64 BD=128 Q-smem shared s2 (64 KiB opt-in SMEM, low reg pressure for D=128)
+        # 7. Ampere/Ada TC MMA BR=128 BC=32 BD=64 Q-smem s3 (8 warps, 3-stage cp.async, optimal on 66..128-SM Ada/Ampere)
         ScheduleIR(
-            name="attn_tc_br128_bc64_d128_qsmem", workload_family="attention", target=target,
-            tiling=TilingStrategy(BR=128, BC=64, BD=128, BM=128, BN=64, BK=64, tile_m=128, tile_n=64, tile_k=64),
+            name="attn_tc_br128_bc32_d64_s3", workload_family="attention", target=target,
+            tiling=TilingStrategy(BR=128, BC=32, BD=64, BM=128, BN=32, BK=64, tile_m=128, tile_n=32, tile_k=64),
             warp=WarpStrategy(warps_per_cta=8, warp_m=8, warp_n=1, threads_per_cta=8 * ws, wave_size=ws),
             residency=ResidencyStrategy(q_resident="smem", o_resident="reg", smem_prec="native", smem_swizzle=3, kv_buf_mode="shared", buffer_reuse="reg_frag"),
             vectorisation=VectorisationStrategy(vec_width=8, elem_per_thread=1, unroll_factor=2),
-            pipeline=PipelineStrategy(stages=2, cp_async=True, prefetch_regs=True, ldmatrix_mode="x4"),
+            pipeline=PipelineStrategy(stages=3, cp_async=True, prefetch_regs=True, ldmatrix_mode="x4"),
             instruction=InstructionStrategy(mma_mode="tc_mma", mma_shape="m16n8k16", fp_contract="fast", fast_exp2=True, lazy_rescale=True, hoisted_mask=True),
-            fusion_order=FusionAndOrderStrategy(cta_order="rev_causal", rev_causal=True, gqa_swizzle=True, persistent=True),
+            fusion_order=FusionAndOrderStrategy(cta_order="rev_causal", rev_causal=True, gqa_swizzle=True),
         ),
         # 8. Ampere/Ada TC MMA BR=64 BC=32 BD=128 Q-reg s3 (deep pipeline, 32 KiB SMEM, high occupancy)
         ScheduleIR(
@@ -935,16 +935,16 @@ def _attention_portfolio_catalog(target: str = "cuda") -> List[ScheduleIR]:
             instruction=InstructionStrategy(mma_mode="wmma", mma_shape="m16n16k16", fp_contract="fast", fast_exp2=True, lazy_rescale=True, hoisted_mask=True),
             fusion_order=FusionAndOrderStrategy(cta_order="rev_causal", rev_causal=True),
         ),
-        # 14. Ampere/Ada strict IEEE attention (no fast_exp2, exact softmax)
+        # 14. Ampere/Ada TC MMA BR=128 BC=64 BD=128 Q-smem shared s2 (64 KiB opt-in SMEM, low reg pressure for D=128)
         ScheduleIR(
-            name="attn_tc_br64_bc32_ieee", workload_family="attention", target=target,
-            tiling=TilingStrategy(BR=64, BC=32, BD=64, BM=64, BN=32, BK=32, tile_m=64, tile_n=32, tile_k=32),
-            warp=WarpStrategy(warps_per_cta=4, warp_m=4, warp_n=1, threads_per_cta=4 * ws, wave_size=ws),
-            residency=ResidencyStrategy(q_resident="reg", o_resident="reg", smem_prec="native", smem_swizzle=3, kv_buf_mode="ring", buffer_reuse="reg_frag"),
+            name="attn_tc_br128_bc64_d128_qsmem", workload_family="attention", target=target,
+            tiling=TilingStrategy(BR=128, BC=64, BD=128, BM=128, BN=64, BK=64, tile_m=128, tile_n=64, tile_k=64),
+            warp=WarpStrategy(warps_per_cta=8, warp_m=8, warp_n=1, threads_per_cta=8 * ws, wave_size=ws),
+            residency=ResidencyStrategy(q_resident="smem", o_resident="reg", smem_prec="native", smem_swizzle=3, kv_buf_mode="shared", buffer_reuse="reg_frag"),
             vectorisation=VectorisationStrategy(vec_width=8, elem_per_thread=1, unroll_factor=2),
             pipeline=PipelineStrategy(stages=2, cp_async=True, prefetch_regs=True, ldmatrix_mode="x4"),
-            instruction=InstructionStrategy(mma_mode="tc_mma", mma_shape="m16n8k16", fp_contract="ieee", fast_exp2=False, lazy_rescale=False, hoisted_mask=True),
-            fusion_order=FusionAndOrderStrategy(cta_order="rev_causal", rev_causal=True),
+            instruction=InstructionStrategy(mma_mode="tc_mma", mma_shape="m16n8k16", fp_contract="fast", fast_exp2=True, lazy_rescale=True, hoisted_mask=True),
+            fusion_order=FusionAndOrderStrategy(cta_order="rev_causal", rev_causal=True, gqa_swizzle=True, persistent=True),
         ),
         # 15. Hopper/Blackwell WGMMA D=128 BR=64 BC=64 s3 (high CTA parallelism for medium S)
         ScheduleIR(

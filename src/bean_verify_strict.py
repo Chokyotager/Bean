@@ -220,8 +220,20 @@ def _hw_contract_to_lean(hw_contract: str, target: str, warp_size: int = 32) -> 
     m = {
         "cpu": "HWContract.cpuDefault",
         "cuda": "HWContract.cudaDefault",
+        "cuda_sm70": "HWContract.cudaDefault",
+        "cuda_sm75": "HWContract.cudaDefault",
+        "cuda_volta": "HWContract.cudaDefault",
+        "cuda_turing": "HWContract.cudaDefault",
         "cuda_ampere": "HWContract.cudaAmpere",
+        "cuda_sm86": "HWContract.cudaAmpere",
+        "cuda_sm89": "HWContract.cudaAmpere",
+        "cuda_ada": "HWContract.cudaAmpere",
         "cuda_a100": "HWContract.cudaA100",
+        "cuda_sm80": "HWContract.cudaA100",
+        "cuda_sm90": "HWContract.cudaA100",
+        "cuda_hopper": "HWContract.cudaA100",
+        "cuda_sm100": "HWContract.cudaA100",
+        "cuda_blackwell": "HWContract.cudaA100",
         "rocm_cdna": "HWContract.rocmCDNA",
         "rocm": "HWContract.rocmCDNA",
         "rocm_rdna": "HWContract.rocmRDNA",
@@ -244,7 +256,7 @@ def _kir_has_atomic_store(stmts: Sequence[kir_mod.KStmt]) -> bool:
 
 
 def _kir_uses_low_prec_ops(stmts: Sequence[kir_mod.KStmt]) -> bool:
-    _LP_UN = {"f8e4m3", "f8e5m2", "i8", "u8", "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi"}
+    _LP_UN = {"f8e4m3", "f8e5m2", "f8e4m3_u32", "f8e5m2_u32", "i8", "u8", "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi"}
     _LP_BIN = {"quant_f8e4m3", "quant_f8e5m2", "dequant", "pack_i4x2"}
     _LP_DT = {"f8e4m3", "f8e5m2", "i8", "u8", "i4x2"}
 
@@ -1435,11 +1447,18 @@ class _TargetExprParser:
     C++17 branch-local `KLetExpr` lambdas, bitwise ops, and algorithmic runtime calls;
     strips ONLY `(u64)`/`(size_t)`/`(uint64_t)` widening casts inside offset contexts!"""
 
-    def __init__(self, toks: List[Tuple[str, str]], prefer_512: bool = False, in_offset: bool = False):
+    def __init__(
+        self,
+        toks: List[Tuple[str, str]],
+        prefer_512: bool = False,
+        in_offset: bool = False,
+        byte_ptrs: Optional[Set[str]] = None,
+    ):
         self.toks = toks
         self.pos = 0
         self.prefer_512 = prefer_512
         self.in_offset = in_offset
+        self.byte_ptrs: Set[str] = set(byte_ptrs) if byte_ptrs else set()
 
     def peek(self, off: int = 0) -> Optional[Tuple[str, str]]:
         idx = self.pos + off
@@ -1615,7 +1634,8 @@ class _TargetExprParser:
                 self.in_offset = prev_off
             self.eat("OP", "]")
             self.eat("OP", ")")
-            return f'(TargetExpr.cast "u16x2_raw" (TargetExpr.index {_lean_str(ident)} {idx_e}))'
+            raw_tag = "u8x4_raw" if ident in self.byte_ptrs else "u16x2_raw"
+            return f'(TargetExpr.cast "{raw_tag}" (TargetExpr.index {_lean_str(ident)} {idx_e}))'
         if t == ("OP", "+"):
             self.eat("OP", "+")
             return self._parse_unary()
@@ -1737,6 +1757,8 @@ class _TargetExprParser:
                     return f"(TargetExpr.fma {args[0]} {args[1]} {args[2]})"
                 if ident in ("bean_pack_bf16x2", "bean_pack_f16x2") and len(args) == 2:
                     return f"(TargetExpr.call {_lean_str(ident)} {_lean_list(args)})"
+                if ident == "__shfl_sync" and len(args) == 3:
+                    return f"(TargetExpr.call {_lean_str(ident)} {_lean_list(args)})"
                 if ident in _C_ALG_CALL_MAP:
                     canon_fn = _C_ALG_CALL_MAP[ident]
                     # Strip outer `(uint32_t)` wrapper emitted around `(int)(...)` on PRNG seed/stream/step args
@@ -1775,13 +1797,20 @@ class _TargetExprParser:
         raise ValueError(f"Unexpected token in C++ target expression: {t}")
 
 
-def parse_target_expr_to_lean(expr: str, prefer_512: bool = False, in_offset: bool = False) -> str:
+def parse_target_expr_to_lean(
+    expr: str,
+    prefer_512: bool = False,
+    in_offset: bool = False,
+    byte_ptrs: Optional[Set[str]] = None,
+) -> str:
     """Parse a C++/CUDA/HIP expression into ordered Lean `TargetExpr` (fail-closed -> `unknown`)."""
     try:
         toks = _lex_c_expr(expr)
         if not toks or any(k == "BAD" for k, _ in toks):
             return "TargetExpr.unknown"
-        return _TargetExprParser(toks, prefer_512=prefer_512, in_offset=in_offset).parse()
+        return _TargetExprParser(
+            toks, prefer_512=prefer_512, in_offset=in_offset, byte_ptrs=byte_ptrs
+        ).parse()
     except Exception:
         return "TargetExpr.unknown"
 
@@ -2656,11 +2685,14 @@ def _parse_tc_mma_grid_ptx(lines: List[str], arch_min: int = 800) -> Optional[Tu
     reg_a_arr = ""
     reg_a_f32_arr = ""
     reg_a_copies: List[str] = []
+    kt_shift = 4
     trans_b = False
     use_ldm = False
 
     # A fragment loading: `reg_a_array` / `reg_a_from_f32_acc` OR `for (int __tm = ...)`
-    if idx < n and clean[idx] == "int __kt = (__ks >> 4);":
+    m_kt = re.match(r"^int\s+__kt\s*=\s*\(__ks\s*>>\s*(4|5)\)\s*;$", clean[idx]) if idx < n else None
+    if m_kt:
+        kt_shift = int(m_kt.group(1))
         a_loop_s = zero_hdr
         idx += 1
         for _ in range(a_regs):
@@ -2902,6 +2934,30 @@ def _parse_tc_mma_grid_ptx(lines: List[str], arch_min: int = 800) -> Optional[Tu
         if "TargetExpr.unknown" in (rB_l, k8B_l, b_idx_l):
             return None
         idx += 4
+    elif idx + b_regs + 2 < n and clean[idx].startswith("int __cB = "):
+        # 1-byte (FP8) transposed B-fragment 4-byte column pack from row-major sV[bk, bn]
+        m_cb = re.match(r"^int\s+__cB\s*=\s*(.+)\s*;$", clean[idx])
+        m_k0b = re.match(r"^int\s+__k0B\s*=\s*(.+)\s*;$", clean[idx + 1])
+        if not (m_cb and m_k0b):
+            return None
+        trans_b = True
+        rB_l = parse_target_expr_to_lean(m_cb.group(1))
+        k8B_l = parse_target_expr_to_lean(m_k0b.group(1))
+        if "TargetExpr.unknown" in (rB_l, k8B_l):
+            return None
+        idx += 2
+        for _ in range(b_regs):
+            m_pb = re.match(r"^(__fB\[__tn\]\[\d+\])\s*=\s*(.+)\s*;$", clean[idx])
+            if not m_pb:
+                return None
+            pe_l = parse_target_expr_to_lean(m_pb.group(2))
+            if pe_l == "TargetExpr.unknown":
+                return None
+            packB_l.append(f"({_lean_str(m_pb.group(1))}, {pe_l})")
+            idx += 1
+        if idx >= n or clean[idx] != "}":
+            return None
+        idx += 1
     else:
         if idx + b_regs + 1 >= n:
             return None
@@ -2962,7 +3018,7 @@ def _parse_tc_mma_grid_ptx(lines: List[str], arch_min: int = 800) -> Optional[Tu
         f"mmaIns := {_lean_list([_lean_str(x) for x in m_ins])}, "
         f"regAArray := {_lean_str(reg_a_arr)}, regACopies := {_lean_list(reg_a_copies)}, "
         f"transB := {'true' if trans_b else 'false'}, ptxArchMin := {arch_min}, "
-        f"regAFromF32Acc := {_lean_str(reg_a_f32_arr)} }}"
+        f"regAFromF32Acc := {_lean_str(reg_a_f32_arr)}, ktShift := {kt_shift} }}"
     )
 
 
@@ -2991,6 +3047,8 @@ def _parse_tc_mma_grid_fma(lines: List[str]) -> Optional[Tuple[int, int, str]]:
     reg_src_ln_l = zero_e
     reg_shfl0_l = zero_e
     reg_shfl1_l = zero_e
+    reg_kt_shift = 4
+    reg_bsh_l = zero_e
     r0_l = r1_l = zero_e
     idx = 3
 
@@ -2998,18 +3056,23 @@ def _parse_tc_mma_grid_fma(lines: List[str]) -> Optional[Tuple[int, int, str]]:
     if kcur_l == "TargetExpr.unknown":
         return None
 
-    # A fragment load: either `reg_a_array` / `reg_a_from_f32_acc` shuffle (6 lines) OR standard loop (5 lines)
-    if idx < n and clean[idx] == "int __kt = (__ks >> 4);":
-        if idx + 6 > n:
+    # A fragment load: either `reg_a_array` / `reg_a_from_f32_acc` shuffle (6 lines for 2B, 7 lines for 1B FP8) OR standard loop (5 lines)
+    m_fkt = re.match(r"^int\s+__kt\s*=\s*\(__ks\s*>>\s*(4|5)\)\s*;$", clean[idx]) if idx < n else None
+    if m_fkt:
+        reg_kt_shift = int(m_fkt.group(1))
+        is_1b_reg = (reg_kt_shift == 5)
+        kk_half = "16" if is_1b_reg else "8"
+        need_lines = 7 if is_1b_reg else 6
+        if idx + need_lines > n:
             return None
         a_loop_s = zero_hdr
         m_sln = re.match(r"^int\s+__src_ln\s*=\s*(.+)\s*;$", clean[idx + 1])
         m_u0 = re.match(
-            r"^unsigned int\s+__uA0\s*=\s*__shfl(?:_sync)?\((?:0xFFFFFFFFu,\s*)?\(\(__kk < 8\) \? ([A-Za-z_][A-Za-z0-9_]*)\[__kt\]\[0\] : \1\[__kt\]\[2\]\),\s*__src_ln\)\s*;$",
+            r"^unsigned int\s+__uA0\s*=\s*__shfl(?:_sync)?\((?:0xFFFFFFFFu,\s*)?\(\(__kk < " + kk_half + r"\) \? ([A-Za-z_][A-Za-z0-9_]*)\[__kt\]\[0\] : \1\[__kt\]\[2\]\),\s*__src_ln\)\s*;$",
             clean[idx + 2],
         )
         m_u1 = re.match(
-            r"^unsigned int\s+__uA1\s*=\s*__shfl(?:_sync)?\((?:0xFFFFFFFFu,\s*)?\(\(__kk < 8\) \? ([A-Za-z_][A-Za-z0-9_]*)\[__kt\]\[1\] : \1\[__kt\]\[3\]\),\s*__src_ln\)\s*;$",
+            r"^unsigned int\s+__uA1\s*=\s*__shfl(?:_sync)?\((?:0xFFFFFFFFu,\s*)?\(\(__kk < " + kk_half + r"\) \? ([A-Za-z_][A-Za-z0-9_]*)\[__kt\]\[1\] : \1\[__kt\]\[3\]\),\s*__src_ln\)\s*;$",
             clean[idx + 3],
         )
         m_f0 = re.match(
@@ -3020,13 +3083,23 @@ def _parse_tc_mma_grid_fma(lines: List[str]) -> Optional[Tuple[int, int, str]]:
             r"^unsigned int\s+__uA1\s*=\s*__shfl(?:_sync)?\((?:0xFFFFFFFFu,\s*)?\((.+)\),\s*__src_ln\)\s*;$",
             clean[idx + 3],
         )
-        m_va0 = re.match(r"^__va0\[0\]\s*=\s*(.+)\s*;$", clean[idx + 4])
-        m_va1 = re.match(r"^__va1\[0\]\s*=\s*(.+)\s*;$", clean[idx + 5])
+        if is_1b_reg:
+            m_bsh = re.match(r"^int\s+__bsh\s*=\s*(.+)\s*;$", clean[idx + 4])
+            if not m_bsh:
+                return None
+            reg_bsh_l = parse_target_expr_to_lean(m_bsh.group(1))
+            if reg_bsh_l == "TargetExpr.unknown":
+                return None
+            va_off = 5
+        else:
+            va_off = 4
+        m_va0 = re.match(r"^__va0\[0\]\s*=\s*(.+)\s*;$", clean[idx + va_off])
+        m_va1 = re.match(r"^__va1\[0\]\s*=\s*(.+)\s*;$", clean[idx + va_off + 1])
         if not (m_sln and m_va0 and m_va1):
             return None
         if m_u0 and m_u1 and m_u0.group(1) == m_u1.group(1):
             reg_a_arr = m_u0.group(1)
-        elif m_f0 and m_f1:
+        elif (not is_1b_reg) and m_f0 and m_f1:
             mf_nm0 = re.search(r"__float_as_uint\(\s*([A-Za-z_][A-Za-z0-9_]*)\[", m_f0.group(1))
             mf_nm1 = re.search(r"__float_as_uint\(\s*([A-Za-z_][A-Za-z0-9_]*)\[", m_f1.group(1))
             if not (mf_nm0 and mf_nm1 and mf_nm0.group(1) == mf_nm1.group(1)):
@@ -3043,7 +3116,7 @@ def _parse_tc_mma_grid_fma(lines: List[str]) -> Optional[Tuple[int, int, str]]:
         va1_l = parse_target_expr_to_lean(m_va1.group(1))
         if "TargetExpr.unknown" in (reg_src_ln_l, va0_l, va1_l):
             return None
-        idx += 6
+        idx += need_lines
     else:
         if idx + 5 > n:
             return None
@@ -3127,7 +3200,8 @@ def _parse_tc_mma_grid_fma(lines: List[str]) -> Optional[Tuple[int, int, str]]:
         f"accArray := {_lean_str(acc_arr)}, fmas := {_lean_list(fmas_l)}, "
         f"regAArray := {_lean_str(reg_a_arr)}, regASrcLn := {reg_src_ln_l}, "
         f"regAShfl0 := {reg_shfl0_l}, regAShfl1 := {reg_shfl1_l}, "
-        f"isInt8 := {'true' if is_int8 else 'false'}, regAFromF32Acc := {_lean_str(reg_a_f32_arr)} }}"
+        f"isInt8 := {'true' if is_int8 else 'false'}, regAFromF32Acc := {_lean_str(reg_a_f32_arr)}, "
+        f"regAKtShift := {reg_kt_shift}, regABsh := {reg_bsh_l} }}"
     )
 
 
@@ -3204,9 +3278,11 @@ class _TargetStmtParser:
         gmem_names: Set[str],
         launch_wave_size: int,
         prefer_512: bool = False,
+        byte_ptrs: Optional[Set[str]] = None,
     ):
         self.gmem_names = set(gmem_names)
         self.smem_names: Set[str] = set()
+        self.byte_ptrs: Set[str] = set(byte_ptrs) if byte_ptrs else set()
         self.launch_wave_size = launch_wave_size
         self.prefer_512 = prefer_512
 
@@ -3886,8 +3962,10 @@ class _TargetStmtParser:
             tty = re.sub(r"\s+", " ", m_ptr.group(2))
             nm = m_ptr.group(3)
             base_tn = m_ptr.group(4)
-            off_l = parse_target_expr_to_lean(m_ptr.group(5).strip(), in_offset=True)
+            off_l = parse_target_expr_to_lean(m_ptr.group(5).strip(), in_offset=True, byte_ptrs=self.byte_ptrs)
             self.gmem_names.add(nm)
+            if tty in ("unsigned char", "signed char"):
+                self.byte_ptrs.add(nm)
             return (
                 f"(TargetStmt.declPtr {_lean_str(tty)} {'true' if is_const else 'false'} "
                 f"{_lean_str(nm)} {_lean_str(base_tn)} {off_l})"
@@ -3909,7 +3987,7 @@ class _TargetStmtParser:
             is_align_guard = (tty == "bool" and (nm.startswith("al_") or nm.startswith("_al_")))
             rhs_l = parse_target_expr_to_lean(
                 rhs_s, prefer_512=(self.prefer_512 and tty == "float" and is_bare_num),
-                in_offset=is_align_guard,
+                in_offset=is_align_guard, byte_ptrs=self.byte_ptrs,
             )
             return f"(TargetStmt.declScalar {_lean_str(tty)} {_lean_str(nm)} (some {rhs_l}))"
 
@@ -4099,8 +4177,8 @@ class _TargetStmtParser:
             # General local scalar / array assignment
             return (
                 f"(TargetStmt.assign "
-                f"{parse_target_expr_to_lean(lhs_s, in_offset=False)} "
-                f"{parse_target_expr_to_lean(rhs_s, prefer_512=self.prefer_512, in_offset=False)})"
+                f"{parse_target_expr_to_lean(lhs_s, in_offset=False, byte_ptrs=self.byte_ptrs)} "
+                f"{parse_target_expr_to_lean(rhs_s, prefer_512=self.prefer_512, in_offset=False, byte_ptrs=self.byte_ptrs)})"
             )
 
         return f"(TargetStmt.unknownStmt {_lean_str(s[:80])})"
@@ -4111,12 +4189,14 @@ def parse_target_body_to_lean(
     gmem_names: Set[str],
     launch_wave_size: int,
     prefer_512: bool = False,
+    byte_ptrs: Optional[Set[str]] = None,
 ) -> List[str]:
     """Parse an entire C++/CUDA/ROCm kernel body string into a list of Lean `TargetStmt` terms."""
     parser = _TargetStmtParser(
         gmem_names=gmem_names,
         launch_wave_size=launch_wave_size,
         prefer_512=prefer_512,
+        byte_ptrs=byte_ptrs,
     )
     return parser.parse_block(body.splitlines())
 
@@ -4559,11 +4639,16 @@ def scan_target_module(
                     ))
 
     eff_threads = lb_threads if lb_threads > 0 else launch_threads
+    init_byte_ptrs = {
+        nm for ty, nm in abi_params
+        if ty in ("const unsigned char*", "unsigned char*", "const signed char*", "signed char*")
+    }
     body_stmts = parse_target_body_to_lean(
         body,
         gmem_names=set(param_names),
         launch_wave_size=launch_wave_size,
         prefer_512=prefer_512,
+        byte_ptrs=init_byte_ptrs,
     )
     return {
         "arch": _target_arch_to_lean(target),

@@ -2825,7 +2825,11 @@ def _free_vars_expr(e: Expr) -> Set[str]:
 
 
 def _resolve_2axis_contract(
-    ci: ContractInfo, axis0_var: str, axis1_var: str
+    ci: ContractInfo,
+    axis0_var: str,
+    axis1_var: str,
+    local_dep_vars: Optional[Dict[str, Set[str]]] = None,
+    unhoisted_locals: Optional[Set[str]] = None,
 ) -> Tuple[bool, bool, str, List[Expr], str, List[Expr]]:
     """Classify how a typed `ContractInfo` (rank >= 2) maps onto two tiled axes `(axis0_var, axis1_var)`.
 
@@ -2833,13 +2837,24 @@ def _resolve_2axis_contract(
       - `a_*` depends at most on `axis0_var` (and batch vars), tiled along `sA`,
       - `b_*` depends at most on `axis1_var` (and batch vars), tiled along `sB`,
       - `swapped=True` means `a_*` came from `ci.rhs_*` and `b_*` came from `ci.lhs_*`.
+    Expands transitive dependencies of local `let` bindings (e.g., MoE `let e = clamp_idx(expert_ids[t], E)`)
+    and marks any contraction referencing an unhoisted per-element local variable as non-separable!
     """
-    lhs_vars: Set[str] = set()
+    raw_lhs: Set[str] = set()
     for ix in ci.lhs_prefix_exprs:
-        lhs_vars.update(_free_vars_expr(ix))
-    rhs_vars: Set[str] = set()
+        raw_lhs.update(_free_vars_expr(ix))
+    raw_rhs: Set[str] = set()
     for ix in ci.rhs_prefix_exprs:
-        rhs_vars.update(_free_vars_expr(ix))
+        raw_rhs.update(_free_vars_expr(ix))
+    if unhoisted_locals and ((raw_lhs & unhoisted_locals) or (raw_rhs & unhoisted_locals)):
+        return False, False, ci.lhs_tensor, ci.lhs_prefix_exprs, ci.rhs_tensor, ci.rhs_prefix_exprs
+    lhs_vars: Set[str] = set(raw_lhs)
+    rhs_vars: Set[str] = set(raw_rhs)
+    if local_dep_vars:
+        for v in list(raw_lhs):
+            lhs_vars.update(local_dep_vars.get(v, ()))
+        for v in list(raw_rhs):
+            rhs_vars.update(local_dep_vars.get(v, ()))
     lhs_uses_0 = axis0_var in lhs_vars
     lhs_uses_1 = axis1_var in lhs_vars
     rhs_uses_0 = axis0_var in rhs_vars
@@ -4507,15 +4522,32 @@ def _lower_par2d(
     ws_p3 = int(sched.get(f"{sched_p0.node_id}.wave_size", 64)) if target == "rocm" else 32
     ns = init_ns.copy() if init_ns is not None else _NonScalarEnv()
 
-    # Identify batch-only pre-lets (e.g. `let kv_h = clamp_idx(floordiv(h, g), H_kv)`) that can be hoisted before contractions
+    # Identify batch-only pre-lets (e.g. `let kv_h = clamp_idx(floordiv(h, g), H_kv)`) that can be hoisted before contractions,
+    # AND track transitive dependencies + contract-independence of all local `LetStmt`s in `p1.body`!
     hoisted_batch_lets: List[LetStmt] = []
     hoisted_batch_names: Set[str] = set()
+    local_dep_vars: Dict[str, Set[str]] = {}
+    contract_dep_lets: Set[str] = set()
+    pre_contract_lets: List[LetStmt] = []
+    unhoisted_locals: Set[str] = set()
     for st in p1.body:
-        if isinstance(st, LetStmt) and not find_contracts_in_expr(st.rhs):
+        if isinstance(st, LetStmt):
             fv = _free_vars_expr(st.rhs)
-            if m_var not in fv and n_var not in fv and not (fv - set(tp.dims) - set(tp.input_map.keys()) - {bp.var for bp in bpars} - hoisted_batch_names):
+            exp_fv: Set[str] = set(fv)
+            for v in fv:
+                exp_fv.update(local_dep_vars.get(v, ()))
+            for tgt_nm in st.targets:
+                local_dep_vars[tgt_nm] = set(exp_fv)
+            uses_c = bool(find_contracts_in_expr(st.rhs)) or bool(fv & contract_dep_lets)
+            if uses_c:
+                contract_dep_lets.update(st.targets)
+                unhoisted_locals.update(st.targets)
+            elif m_var not in exp_fv and n_var not in exp_fv and not (exp_fv - set(tp.dims) - set(tp.input_map.keys()) - {bp.var for bp in bpars} - hoisted_batch_names):
                 hoisted_batch_lets.append(st)
                 hoisted_batch_names.update(st.targets)
+            else:
+                pre_contract_lets.append(st)
+                unhoisted_locals.update(st.targets)
 
     def _emit_batch_z_prelude() -> str:
         if not bpars:
@@ -4561,7 +4593,10 @@ def _lower_par2d(
             )
             for c in contracts
         )
-        and all(_resolve_2axis_contract(tp.contracts[c.node_id], m_var, n_var)[0] for c in contracts)
+        and all(
+            _resolve_2axis_contract(tp.contracts[c.node_id], m_var, n_var, local_dep_vars, unhoisted_locals)[0]
+            for c in contracts
+        )
         and sched.get(f"{contracts[0].node_id}.mma_mode", "fma") == "tc_mma"
     )
 
@@ -5356,7 +5391,9 @@ def _lower_par2d(
         non_sep_p3: List[ContractExpr] = []
         for c in contracts:
             ci = tp.contracts[c.node_id]
-            sep, swapped, a_t, a_pref, b_t, b_pref = _resolve_2axis_contract(ci, m_var, n_var)
+            sep, swapped, a_t, a_pref, b_t, b_pref = _resolve_2axis_contract(
+                ci, m_var, n_var, local_dep_vars, unhoisted_locals
+            )
             if not sep:
                 non_sep_p3.append(c)
                 continue
@@ -5427,11 +5464,17 @@ def _lower_par2d(
             body.append(KLoop("k0", KLit(0, "i32"), KVar(ci.k_dim), KLit(bk, "i32"), k_body, dot_k_chunk=bk))
 
         epi: List[KStmt] = []
+        epi_ns = ns.copy()
+        for st in pre_contract_lets:
+            if _bind_nonscalar_let(st.targets[0], st.rhs, tp, epi_ns):
+                continue
+            srhs = _resolve_nonscalar_expr(st.rhs, tp, epi_ns)
+            epi.append(KDeclScalar(st.targets[0], _infer_ml_scalar_dtype(srhs, tp), _lower_expr(srhs, tp, {}, cmap, fast_math)))
         for nc in non_sep_p3:
             nci = tp.contracts[nc.node_id]
             acc_nc = f"acc_{nc.node_id}"
-            l_pref = _lower_prefix_kexprs(nci.lhs_prefix_exprs, tp, {}, fast_math)
-            r_pref = _lower_prefix_kexprs(nci.rhs_prefix_exprs, tp, {}, fast_math)
+            l_pref = _lower_prefix_kexprs([_resolve_nonscalar_expr(ix, tp, epi_ns) for ix in nci.lhs_prefix_exprs], tp, {}, fast_math)
+            r_pref = _lower_prefix_kexprs([_resolve_nonscalar_expr(ix, tp, epi_ns) for ix in nci.rhs_prefix_exprs], tp, {}, fast_math)
             epi.append(KDeclScalar(acc_nc, "f32", KLit(0.0, "f32")))
             epi.append(KLoop("kk", KLit(0, "i32"), KVar(nci.k_dim), KLit(1, "i32"), [
                 KAssign(
@@ -5444,9 +5487,8 @@ def _lower_par2d(
                 ),
             ], dot_k_chunk=1))
             cmap[nc.node_id] = KVar(acc_nc)
-        epi_ns = ns.copy()
         for st in p1.body:
-            if st in hoisted_batch_lets:
+            if st in hoisted_batch_lets or st in pre_contract_lets:
                 continue
             if isinstance(st, LetStmt):
                 if _bind_nonscalar_let(st.targets[0], st.rhs, tp, epi_ns):
@@ -5489,14 +5531,20 @@ def _lower_par2d(
         bn = int(sched[f"{p1.node_id}.tile_n"])
 
         cell_body: List[KStmt] = []
+        cell_ns = ns.copy()
         cmap = {}
+        for st in pre_contract_lets:
+            if _bind_nonscalar_let(st.targets[0], st.rhs, tp, cell_ns):
+                continue
+            srhs = _resolve_nonscalar_expr(st.rhs, tp, cell_ns)
+            cell_body.append(KDeclScalar(st.targets[0], _infer_ml_scalar_dtype(srhs, tp), _lower_expr(srhs, tp, {}, cmap, fast_math)))
         for c in contracts:
             ci = tp.contracts[c.node_id]
             bk = int(sched[f"{c.node_id}.tile_k"])
             simd = int(sched[f"{c.node_id}.simd_width"])
             acc_name = f"acc_{c.node_id}"
-            lhs_pref_k = _lower_prefix_kexprs(ci.lhs_prefix_exprs, tp, {}, False)
-            rhs_pref_k = _lower_prefix_kexprs(ci.rhs_prefix_exprs, tp, {}, False)
+            lhs_pref_k = _lower_prefix_kexprs([_resolve_nonscalar_expr(ix, tp, cell_ns) for ix in ci.lhs_prefix_exprs], tp, {}, False)
+            rhs_pref_k = _lower_prefix_kexprs([_resolve_nonscalar_expr(ix, tp, cell_ns) for ix in ci.rhs_prefix_exprs], tp, {}, False)
             cell_body.append(KDeclScalar(acc_name, "f32", KLit(0.0, "f32")))
             cmap[c.node_id] = KVar(acc_name)
             cell_body.append(KLoop("k0", KLit(0, "i32"), KVar(ci.k_dim), KLit(bk, "i32"), [
@@ -5516,9 +5564,8 @@ def _lower_par2d(
                 ),
             ], dot_k_chunk=bk))
 
-        cell_ns = ns.copy()
         for st in p1.body:
-            if st in hoisted_batch_lets:
+            if st in hoisted_batch_lets or st in pre_contract_lets:
                 continue
             if isinstance(st, LetStmt):
                 if _bind_nonscalar_let(st.targets[0], st.rhs, tp, cell_ns):
@@ -5939,6 +5986,11 @@ def _lower_vector_fold(
             )
             use_q_smem_res = use_native_p4 and (q_res_p4 == "smem") and (not use_q_reg_res) and (not is_fp8_p4)
             use_reg_p_frag = use_native_p4 and (p_reuse_p4 == "reg_frag") and (bc_mq % 16 == 0) and (not is_fp8_p4)
+            # The non-`q_resident="reg"` native TC path assumes 2-byte BF16/FP16 elements (`<< 3`, `mma_k=16`).
+            # For FP8 without `use_q_reg_res`, fall back cleanly to exact FP32 warp-tiled FMA.
+            if is_fp8_p4 and not use_q_reg_res:
+                use_tc_p4 = False
+                use_native_p4 = False
             elems16_p4 = 16 if is_fp8_p4 else 8
             if use_q_reg_res:
                 bd_tile = req_hd_tile
@@ -6627,18 +6679,27 @@ def _lower_vector_fold(
                                     else:
                                         h_stmts.append(KAssign(s0_r, KUnOp("u32_as_f32", KBinOp(pack_p_op, KVar("_p0"), KVar("_p1")))))
                                 if is_fp8_p4:
-                                    q_fn = "f8e4m3" if v_dt == "f8e4m3" else "f8e5m2"
+                                    q_op = "f8e4m3_u32" if v_dt == "f8e4m3" else "f8e5m2_u32"
+                                    q_ptag = "cast_f8e4m3" if v_dt == "f8e4m3" else "cast_f8e5m2"
                                     for kg in range(bc_mq // 32):
                                         for hk in range(2):
                                             tn_a = kg * 4 + hk * 2
                                             tn_b = tn_a + 1
                                             p_dst = KArrayRef("_p_frag", [KLit(kg, "i32"), KLit(hk * 2 + half_i, "i32")])
+                                            sa0 = KArrayRef(s_acc_nm, [KLit(0, "i32"), KLit(tn_a, "i32"), KLit(half_i * 2, "i32")])
+                                            sa1 = KArrayRef(s_acc_nm, [KLit(0, "i32"), KLit(tn_a, "i32"), KLit(half_i * 2 + 1, "i32")])
+                                            sb0 = KArrayRef(s_acc_nm, [KLit(0, "i32"), KLit(tn_b, "i32"), KLit(half_i * 2, "i32")])
+                                            sb1 = KArrayRef(s_acc_nm, [KLit(0, "i32"), KLit(tn_b, "i32"), KLit(half_i * 2 + 1, "i32")])
                                             h_stmts.append(KIf(KLit(True, "bool"), uniformity="ctaUniform", then_body=[
-                                                KDeclScalar("_pa2", "u32", KBinOp("|", KVar(f"((unsigned int)bean_f32_to_{q_fn}((float)({s_acc_nm}[0][{tn_a}][{half_i * 2}])))"), KBinOp("<<", KVar(f"((unsigned int)bean_f32_to_{q_fn}((float)({s_acc_nm}[0][{tn_a}][{half_i * 2 + 1}])))"), KLit(8, "i32")))),
-                                                KDeclScalar("_pb2", "u32", KBinOp("|", KVar(f"((unsigned int)bean_f32_to_{q_fn}((float)({s_acc_nm}[0][{tn_b}][{half_i * 2}])))"), KBinOp("<<", KVar(f"((unsigned int)bean_f32_to_{q_fn}((float)({s_acc_nm}[0][{tn_b}][{half_i * 2 + 1}])))"), KLit(8, "i32")))),
+                                                KDeclScalar("_pa2", "u32", KBinOp("|", KUnOp(q_op, sa0, precision_tag=q_ptag), KBinOp("<<", KUnOp(q_op, sa1, precision_tag=q_ptag), KLit(8, "i32")))),
+                                                KDeclScalar("_pb2", "u32", KBinOp("|", KUnOp(q_op, sb0, precision_tag=q_ptag), KBinOp("<<", KUnOp(q_op, sb1, precision_tag=q_ptag), KLit(8, "i32")))),
                                                 KDeclScalar("_l_lo", "i32", KBinOp("|", KBinOp("<<", KVar("mg"), KLit(2, "i32")), KBinOp("<<", KBinOp("&", KVar("mt"), KLit(1, "i32")), KLit(1, "i32")))),
                                                 KDeclScalar("_l_hi", "i32", KBinOp("+", KVar("_l_lo"), KLit(1, "i32"))),
-                                                KAssign(p_dst, KBinOp("|", KVar("((mt < 2) ? __shfl_sync(0xFFFFFFFFu, _pa2, _l_lo) : __shfl_sync(0xFFFFFFFFu, _pb2, _l_lo))"), KBinOp("<<", KVar("((mt < 2) ? __shfl_sync(0xFFFFFFFFu, _pa2, _l_hi) : __shfl_sync(0xFFFFFFFFu, _pb2, _l_hi))"), KLit(16, "i32")))),
+                                                KAssign(p_dst, KBinOp(
+                                                    "|",
+                                                    KSelect(KBinOp("<", KVar("mt"), KLit(2, "i32")), KBinOp("shfl_sync_full", KVar("_pa2"), KVar("_l_lo")), KBinOp("shfl_sync_full", KVar("_pb2"), KVar("_l_lo"))),
+                                                    KBinOp("<<", KSelect(KBinOp("<", KVar("mt"), KLit(2, "i32")), KBinOp("shfl_sync_full", KVar("_pa2"), KVar("_l_hi")), KBinOp("shfl_sync_full", KVar("_pb2"), KVar("_l_hi"))), KLit(16, "i32")),
+                                                )),
                                             ]))
                                 h_stmts.append(KWarpReduce(sum_monoid, [KVar("_l_blk")], active_mask=0xFFFFFFFF, fast_math=False, warp_size=4))
                                 h_stmts.append(KAssign(KArrayRef("l_acc", [KLit(half_i, "i32")]), KBinOp("+", KArrayRef("l_acc", [KLit(half_i, "i32")]), KVar("_l_blk"))))

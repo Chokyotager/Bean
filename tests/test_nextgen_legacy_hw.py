@@ -311,10 +311,20 @@ class TestFP4DifferentialCPUAndPhysicalGPUs(unittest.TestCase):
 
     def test_fp4_physical_rtx3090_and_gtx1070ti_zero_spill(self):
         os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        for target_arch in ("sm_86", "sm_61"):
-            found = find_physical_cuda_device_by_arch(target_arch)
-            self.assertIsNotNone(found, f"Expected physical {target_arch} GPU on host")
-            dev_id, dev_info = found
+        from bean_hw import detect_all_cuda_devices
+        tc = detect_toolchain(probe_python_pkgs=False)
+        phys_devs = detect_all_cuda_devices()
+        runnable = []
+        seen_arches = set()
+        for dev in phys_devs:
+            if dev.available and dev.arch and tc.supports_cuda_arch(dev.arch) and dev.arch not in seen_arches:
+                found = find_physical_cuda_device_by_arch(dev.arch)
+                if found is not None:
+                    seen_arches.add(dev.arch)
+                    runnable.append((dev.arch, found[0], found[1]))
+        if not runnable:
+            self.skipTest("No nvcc-supported physical CUDA GPU detected on host")
+        for target_arch, dev_id, dev_info in runnable:
             for mode in ("mxfp4", "nvfp4"):
                 M, N, K = 48, 48, 64
                 A_p, A_s, B_p, B_s, gs, ref_C = self._make_problem(mode, M, N, K, seed=99)
@@ -346,6 +356,9 @@ class TestFP4DifferentialCPUAndPhysicalGPUs(unittest.TestCase):
 
 class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
     def test_sm70_volta_wmma_sass_hmma_884(self):
+        tc = detect_toolchain(probe_python_pkgs=False)
+        if not tc.supports_cuda_arch("sm_70"):
+            self.skipTest("nvcc toolchain does not support sm_70 (e.g. CUDA 13+)")
         src = emit_volta_wmma_gemm_cuda()
         res = cross_compile_and_audit(
             src,
@@ -458,7 +471,9 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
         self.assertTrue(res_d128["sass_verified"], res_d128)
         self.assertEqual(res_d128["spill_bytes"], 0, res_d128)
 
-        for fb_arch in ("sm_86", "sm_61"):
+        tc = detect_toolchain(probe_python_pkgs=False)
+        fb_arches = [a for a in ("sm_86", "sm_61") if tc.supports_cuda_arch(a)]
+        for fb_arch in fb_arches:
             res_fb = cross_compile_and_audit(
                 emit_hopper_wgmma_attention_cuda(dtype="bf16", ping_pong=True),
                 arch=fb_arch,
@@ -498,8 +513,10 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
             self.assertEqual(res["spill_bytes"], 0, f"gemm dtype={dtype}: {res}")
             self.assertEqual(res["verification_level"], STATUS_CROSS_COMPILED)
 
-        # Portable <sm_90 fallback compiles cleanly on RTX 3090 (sm_86) and GTX 1070 Ti (sm_61)
-        for fb_arch in ("sm_86", "sm_61"):
+        # Portable <sm_90 fallback compiles cleanly on supported pre-Hopper arches (e.g. sm_86, and sm_61 on CUDA <=12)
+        tc = detect_toolchain(probe_python_pkgs=False)
+        fb_arches = [a for a in ("sm_86", "sm_61") if tc.supports_cuda_arch(a)]
+        for fb_arch in fb_arches:
             res_fb = cross_compile_and_audit(
                 emit_hopper_wgmma_gemm_cuda(dtype="bf16"),
                 arch=fb_arch,
@@ -562,10 +579,20 @@ class TestVoltaWMMAPhysicalDualGPUExecution(unittest.TestCase):
         ]
 
         src = emit_volta_wmma_gemm_cuda(kernel_name="phys_wmma", include_host_launcher=True)
-        for arch in ("sm_86", "sm_61"):
-            found = find_physical_cuda_device_by_arch(arch)
-            self.assertIsNotNone(found, f"Expected physical {arch} GPU on host")
-            dev_id, dev_info = found
+        from bean_hw import detect_all_cuda_devices
+        tc = detect_toolchain(probe_python_pkgs=False)
+        phys_devs = detect_all_cuda_devices()
+        runnable = []
+        seen_arches = set()
+        for dev in phys_devs:
+            if dev.available and dev.arch and tc.supports_cuda_arch(dev.arch) and dev.arch not in seen_arches:
+                found = find_physical_cuda_device_by_arch(dev.arch)
+                if found is not None:
+                    seen_arches.add(dev.arch)
+                    runnable.append((dev.arch, found[0], found[1]))
+        if not runnable:
+            self.skipTest("No nvcc-supported physical CUDA GPU detected on host")
+        for arch, dev_id, dev_info in runnable:
             with tempfile.TemporaryDirectory(prefix=f"bean_wmma_{arch}_") as tmp:
                 so_path, metrics = compile_cuda_shared_lib(src, arch=arch, out_dir=Path(tmp))
                 self.assertEqual(metrics["spill_bytes"], 0, f"{arch} WMMA spill: {metrics}")

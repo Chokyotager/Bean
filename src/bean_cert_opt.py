@@ -860,6 +860,7 @@ def is_feasible(hw: HWContract, w: Workload, s: SchedPoint) -> bool:
         and s.p2 <= w.dim3 and (w.dim3 % s.p2 == 0)
         and 1 <= s.p3 <= hw.max_warps_per_cta
         and s.p3 * hw.warp_size <= hw.max_threads_per_cta
+        and s.p0 == s.p3 * 16
         and s.p4 <= 1
         and s.p5 <= 2
         and (s.p5 == 0 or hw.supports_cp_async)
@@ -915,6 +916,7 @@ def box_all_infeasible(hw: HWContract, w: Workload, b: SchedBox) -> bool:
         or b.r2.lo > w.dim3
         or b.r3.hi < 1 or b.r3.lo > hw.max_warps_per_cta
         or b.r3.lo * hw.warp_size > hw.max_threads_per_cta
+        or b.r0.hi < b.r3.lo * 16 or b.r3.hi * 16 < b.r0.lo
         or b.r4.lo > 1
         or b.r5.lo > 2
         or (b.r5.lo >= 1 and not hw.supports_cp_async)
@@ -2016,8 +2018,12 @@ def certify_workload_near_optimal(
         "mi300x": hw_mi300x,
         "gtx1070ti": hw_gtx1070ti,
     }
-    hw_fn = hw_map.get(hw_name.lower(), hw_rtx3090)
-    hw = hw_fn()
+    hw_key = (hw_name or "").strip().lower()
+    if hw_key not in hw_map:
+        raise ValueError(
+            f"Unknown hw_name {hw_name!r}; expected one of {sorted(hw_map)}"
+        )
+    hw = hw_map[hw_key]()
     d = dims or {}
     if workload_kind == "reduction":
         wl = reduction_workload(rows=int(d.get("rows", 1)), cols=int(d.get("cols", 1024 * 1024)))

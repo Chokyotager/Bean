@@ -649,6 +649,14 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
             base_hp[k.key] = 16
         elif k.field == "grid_mode" and "grid_stride_sm" in k.values:
             base_hp[k.key] = "grid_stride_sm"
+    base_hp_reg = dict(base_hp)
+    for k in raw_knobs:
+        if k.field == "q_resident" and "reg" in k.values:
+            base_hp_reg[k.key] = "reg"
+        elif k.field == "head_dim_tile" and 64 in k.values:
+            base_hp_reg[k.key] = 64
+        elif k.field == "tile_chunk" and 32 in k.values:
+            base_hp_reg[k.key] = 32
     # Probe bases pinned to v0.2 semantics (all v0.3 extension knobs fixed at `v02_compat_idx`,
     # e.g. `mma_mode="fma"`, `rows_per_cta=1`, `tile_q=1`) so historically active v0.2 coordinates
     # such as `c0.mma_order` on BF16 FLCE are ALWAYS discovered under legacy FMA configurations!
@@ -659,7 +667,7 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
             if rk.is_v03_ext:
                 b[rk.key] = rk.values[rk.v02_compat_idx]
         v02_bases.append(b)
-    probe_bases = (base_default, base_min, base_max, base_hp, *v02_bases)
+    probe_bases = (base_default, base_min, base_max, base_hp, base_hp_reg, *v02_bases)
 
     active_v02: List[KnobSpec] = []
     active_v03: List[KnobSpec] = []

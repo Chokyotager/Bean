@@ -502,6 +502,7 @@ def isFeasible (hw : HWContract) (w : Workload) (s : SchedPoint) : Bool :=
       decide (s.p2 ≤ w.dim3) && decide (w.dim3 % s.p2 == 0) &&
       decide (1 ≤ s.p3) && decide (s.p3 ≤ hw.maxWarpsPerCta) &&
       decide (s.p3 * hw.warpSize ≤ hw.maxThreadsPerCta) &&
+      decide (s.p0 == s.p3 * 16) &&
       decide (s.p4 ≤ 1) &&
       decide (s.p5 ≤ 2) &&
       (decide (s.p5 == 0) || hw.supportsCpAsync)
@@ -629,7 +630,7 @@ theorem minCtasLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : Sch
     simp only [minCtasLB, numCtas, hk]
     exact mul_le_mul_both (mul_le_mul_both hm hn) h5l
   · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
-    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
     simp only [isLegalAttnBR, Bool.or_eq_true, beq_iff_eq] at hBR
     have hp0Pos : 0 < s.p0 := by omega
     simp only [minCtasLB, numCtas, hk]
@@ -703,6 +704,7 @@ def boxAllInfeasible (hw : HWContract) (w : Workload) (b : SchedBox) : Bool :=
       decide (w.dim3 < b.r2.lo) ||
       decide (b.r3.hi < 1) || decide (hw.maxWarpsPerCta < b.r3.lo) ||
       decide (hw.maxThreadsPerCta < b.r3.lo * hw.warpSize) ||
+      decide (b.r0.hi < b.r3.lo * 16) || decide (b.r3.hi * 16 < b.r0.lo) ||
       decide (1 < b.r4.lo) ||
       decide (2 < b.r5.lo) ||
       (decide (1 ≤ b.r5.lo) && !hw.supportsCpAsync)
@@ -808,7 +810,7 @@ theorem boxAllInfeasible_sound (hw : HWContract) (w : Workload) (b : SchedBox)
         · omega
       · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
         simp only [hk, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hKindInf
-        rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, hBC⟩, h2ge⟩, h2m⟩, h2leD⟩, _⟩, h3ge⟩, h3le⟩, h3thr⟩, h4le⟩, h5le⟩, h5as⟩
+        rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, hBC⟩, h2ge⟩, h2m⟩, h2leD⟩, _⟩, h3ge⟩, h3le⟩, h3thr⟩, h0eq3⟩, h4le⟩, h5le⟩, h5as⟩
         have hR0 : rangeHasAttnBR b.r0 = true :=
           rangeHasAttnBR_sound (by simp [inRange, h0l, h0h]) hBR
         have hR1 : rangeHasAttnBC b.r1 = true :=
@@ -818,7 +820,7 @@ theorem boxAllInfeasible_sound (hw : HWContract) (w : Workload) (b : SchedBox)
         simp only [isLegalAttnBR, Bool.or_eq_true, beq_iff_eq] at hBR
         simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
         have hThrM : b.r3.lo * hw.warpSize ≤ s.p3 * hw.warpSize := Nat.mul_le_mul_right hw.warpSize h3l
-        rcases hKindInf with (((((((((((((h|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h
+        rcases hKindInf with (((((((((((((((h|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h
         · rw [hR0] at h; cases h
         · omega
         · omega
@@ -826,6 +828,8 @@ theorem boxAllInfeasible_sound (hw : HWContract) (w : Workload) (b : SchedBox)
         · omega
         · omega
         · rw [hM2] at h; cases h
+        · omega
+        · omega
         · omega
         · omega
         · omega
@@ -1198,7 +1202,7 @@ theorem commCostLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : Sc
     simp only [commCostLB, commCost, hk]
     exact ceilDiv_mono_left (Nat.mul_le_mul_right 1000 (Nat.add_le_add_left hTr _))
   · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
-    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
     simp only [isLegalAttnBR, Bool.or_eq_true, beq_iff_eq] at hBR
     simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
     have hp0Pos : 0 < s.p0 := by omega
@@ -1254,7 +1258,7 @@ theorem computeCostLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s :
     exact ceilDiv_mono_left (Nat.mul_le_mul_right 1000
       (Nat.add_le_add (Nat.add_le_add (Nat.add_le_add_left hK _) hTile) hPipe))
   · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
-    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
     simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
     have hp1Pos : 0 < s.p1 := by omega
     have hp2Pos : 0 < s.p2 := by omega
@@ -1308,7 +1312,7 @@ theorem critPathCostLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s 
     simp only [critPathCostLB, critPathCost, hk]
     exact Nat.add_le_add hK hSk
   · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
-    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
     simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
     have hp1Pos : 0 < s.p1 := by omega
     have hp2Pos : 0 < s.p2 := by omega
@@ -1393,7 +1397,7 @@ theorem occPenaltyLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : 
     simp only [occPenaltyLB, occPenalty, hk]
     omega
   · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
-    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
     simp only [isLegalAttnBR, Bool.or_eq_true, beq_iff_eq] at hBR
     simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
     have hm0Pos : 0 < max 1 b.r0.lo := by omega

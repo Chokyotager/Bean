@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from bean_ast import parse_bean_file, parse_bean_source
 from bean_emit import emit_cuda, emit_rocm
 from bean_emit_triton import emit_triton
+from bean_hw import detect_toolchain
 from bean_interp import interpret_bean
 from bean_lower import lower_typed_program
 from bean_sched import derive_schedule_schema
@@ -42,6 +43,12 @@ def _has_torch_cuda() -> bool:
         return torch.cuda.is_available()
     except Exception:
         return False
+
+
+def _active_cuda_arch() -> str:
+    import torch
+    maj, mn = torch.cuda.get_device_capability(0)
+    return f"sm_{maj}{mn}"
 
 
 def _compile_cuda_so(cu_src: str, arch: str, workdir: pathlib.Path, stem: str) -> tuple[pathlib.Path, str]:
@@ -348,9 +355,13 @@ class TestPattern4SixLeversAuditAndGPU(unittest.TestCase):
 
         if not _has_nvcc():
             self.skipTest("nvcc unavailable for PTXAS audit")
+        tc = detect_toolchain(probe_python_pkgs=False)
+        audit_arches = [a for a in ("sm_86", "sm_89", "sm_61") if tc.supports_cuda_arch(a)]
+        if not audit_arches:
+            self.skipTest("No supported CUDA architectures available in nvcc toolchain")
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
-            for arch in ("sm_86", "sm_89", "sm_61"):
+            for arch in audit_arches:
                 _, stderr64 = _compile_cuda_so(cu64, arch, tdp, f"d64_{arch}")
                 regs64 = int(re.search(r"Used (\d+) registers", stderr64).group(1))
                 sp64 = re.search(r"(\d+) bytes spill stores", stderr64)
@@ -367,6 +378,10 @@ class TestPattern4SixLeversAuditAndGPU(unittest.TestCase):
         if not (_has_nvcc() and _has_torch_cuda()):
             self.skipTest("CUDA + PyTorch required")
         import torch
+        arch = _active_cuda_arch()
+        tc = detect_toolchain(probe_python_pkgs=False)
+        if not tc.supports_cuda_arch(arch):
+            self.skipTest(f"Active CUDA arch {arch} not supported by nvcc")
 
         prog = parse_bean_file(ROOT / "examples/gqa_flash_attn_absent.bean")
         tp = typecheck_program(prog)
@@ -393,7 +408,7 @@ class TestPattern4SixLeversAuditAndGPU(unittest.TestCase):
                     q = schema.pack(s)
                     km = lower_typed_program(tp, "cuda", schema.unpack(q), q)
                     cu = emit_cuda(km, f"k_{label}")
-                    so_p, _ = _compile_cuda_so(_build_gqa_launcher(km, cu, f"k_{label}"), "sm_86", tdp, label)
+                    so_p, _ = _compile_cuda_so(_build_gqa_launcher(km, cu, f"k_{label}"), arch, tdp, label)
                     lib = ctypes.CDLL(str(so_p))
                     fn = getattr(lib, f"launch_k_{label}")
                     fn.restype = ctypes.c_int
@@ -438,6 +453,10 @@ class TestPattern4SixLeversAuditAndGPU(unittest.TestCase):
         if not (_has_nvcc() and _has_torch_cuda()):
             self.skipTest("CUDA + PyTorch required")
         import torch
+        arch = _active_cuda_arch()
+        tc = detect_toolchain(probe_python_pkgs=False)
+        if not tc.supports_cuda_arch(arch):
+            self.skipTest(f"Active CUDA arch {arch} not supported by nvcc")
 
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
@@ -451,7 +470,7 @@ class TestPattern4SixLeversAuditAndGPU(unittest.TestCase):
             q = sc_sh.pack(s)
             km = lower_typed_program(tp_sh, "cuda", sc_sh.unpack(q), q)
             cu = emit_cuda(km, "k_shifted")
-            so_p, _ = _compile_cuda_so(_build_gqa_launcher(km, cu, "k_shifted"), "sm_86", tdp, "shifted")
+            so_p, _ = _compile_cuda_so(_build_gqa_launcher(km, cu, "k_shifted"), arch, tdp, "shifted")
             lib = ctypes.CDLL(str(so_p))
             lib.launch_k_shifted.restype = ctypes.c_int
             lib.launch_k_shifted.argtypes = [ctypes.c_void_p]*4 + [ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p]*2 + [ctypes.c_int]*6
@@ -495,7 +514,7 @@ extern "C" int launch_k_flex(
   return (int)cudaGetLastError();
 }}
 """
-            so_f, _ = _compile_cuda_so(wrap, "sm_86", tdp, "flex")
+            so_f, _ = _compile_cuda_so(wrap, arch, tdp, "flex")
             libf = ctypes.CDLL(str(so_f))
             libf.launch_k_flex.restype = ctypes.c_int
             libf.launch_k_flex.argtypes = [ctypes.c_void_p]*4 + [ctypes.c_int]*3 + [ctypes.c_void_p]*2 + [ctypes.c_int]*6
@@ -525,6 +544,9 @@ extern "C" int launch_k_flex(
         """Physically execute the sm_61 shuffle-FMA fallback on GTX 1070 Ti (PCI 0) if present."""
         if not _has_nvcc():
             self.skipTest("nvcc unavailable")
+        tc = detect_toolchain(probe_python_pkgs=False)
+        if not tc.supports_cuda_arch("sm_61"):
+            self.skipTest("nvcc toolchain does not support sm_61 (e.g. CUDA 13+)")
         smi = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True)
         if smi.returncode != 0 or "1070" not in smi.stdout:
             self.skipTest("GTX 1070 Ti (sm_61) not attached")

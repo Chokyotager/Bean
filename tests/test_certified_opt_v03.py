@@ -588,6 +588,39 @@ class TestAdversarialNegativeCertificates(unittest.TestCase):
         self.assertFalse(lv.ok, f"Lean unexpectedly accepted illegal BC=48!\n{lv.stdout}\n{lv.stderr}")
         print(f"  [PASS-REJECTED] neg7_illegal_bc48: Lean rejected (rc={lv.returncode}, {lv.elapsed_s:.3f}s)")
 
+    def test_neg8_illegal_attention_warps5_rejected_by_python_and_lean(self):
+        """Adversarial #8: Attention schedule with BR=128 and W=5 (violates BR == warps * 16) -> Lean rejects."""
+        from bean_cert_opt import certify_workload_near_optimal, hw_h100
+
+        hw = hw_h100()
+        wl = attention_workload(
+            batch_heads=16, seq_q=2048, seq_kv=2048, head_dim=64, elem_bytes=2, require_tc=True
+        )
+        dom = default_attention_domain(head_dim=64)
+        res = certify_near_optimal(hw, wl, dom)
+        self.assertTrue(res.certified and res.cert_tree is not None)
+        best = res.best_schedule
+        # Certified schedule MUST match BR == warps * 16 (warps in {1, 2, 4, 8}, never 5)
+        self.assertEqual(best.p0, best.p3 * 16, f"Expected BR == warps * 16, got {best}")
+        self.assertIn(best.p3, (1, 2, 4, 8))
+
+        # Corrupt best to BR=128, warps=5 -> both Python mirror and Lean 4 kernel MUST reject
+        bad_best = SchedPoint(128, 64, 64, 5, 1, 1)
+        self.assertTrue(in_box(bad_best, dom))
+        self.assertFalse(is_feasible(hw, wl, bad_best))
+        self.assertFalse(verify_cert(hw, wl, dom, bad_best, res.lower_bound_L, 101, 100, res.cert_tree))
+        src = export_lean_certificate_from_parts(
+            hw, wl, dom, bad_best, res.lower_bound_L, 101, 100, res.cert_tree, "neg8_illegal_warps5"
+        )
+        lv = verify_lean_source(src, lean_dir=LEAN_DIR)
+        self.assertFalse(lv.ok, f"Lean unexpectedly accepted BR=128, W=5!\n{lv.stdout}\n{lv.stderr}")
+        print(f"  [PASS-REJECTED] neg8_illegal_warps5: Lean rejected (rc={lv.returncode}, {lv.elapsed_s:.3f}s)")
+
+        # Unknown hw_name must raise ValueError instead of silently falling back to rtx3090
+        for bad_hw in ("rtx4080_super", "rtx_3090", "unknown_gpu", ""):
+            with self.assertRaises(ValueError):
+                certify_workload_near_optimal("attention", hw_name=bad_hw)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -855,6 +855,10 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
                 return f"__uint_as_float({a})"
             if e.op == "f32_as_u32":
                 return f"__float_as_uint({a})"
+            if e.op == "f8e4m3_u32":
+                return f"((unsigned int)bean_f32_to_f8e4m3((float)({a})))"
+            if e.op == "f8e5m2_u32":
+                return f"((unsigned int)bean_f32_to_f8e5m2((float)({a})))"
             if e.op == "expm1":
                 return f"expm1f({a})"
             if e.op == "rsqrt":
@@ -934,6 +938,8 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"bean_pack_bf16x2({l}, {r})"
         if e.op == "pack_f16x2":
             return f"bean_pack_f16x2({l}, {r})"
+        if e.op == "shfl_sync_full":
+            return f"__shfl_sync(0xFFFFFFFFu, {l}, {r})"
         if e.op == "max":
             return f"fmaxf({l}, {r})" if is_cuda else f"(({l}) > ({r}) ? ({l}) : ({r}))"
         if e.op == "min":

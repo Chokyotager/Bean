@@ -27,7 +27,12 @@ from pathlib import Path
 import random
 import sys
 import tempfile
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+try:
+    import pytest as _pytest
+except ImportError:
+    _pytest = None
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -393,11 +398,29 @@ def test_4_live_gpu_discovery_and_calibration() -> Dict[str, HardwareSpec]:
     return out_map
 
 
+_CACHED_HW_MAP: Optional[Dict[str, HardwareSpec]] = None
+
+
+def _get_or_build_hw_map() -> Dict[str, HardwareSpec]:
+    global _CACHED_HW_MAP
+    if _CACHED_HW_MAP is None:
+        _CACHED_HW_MAP = test_4_live_gpu_discovery_and_calibration()
+    return _CACHED_HW_MAP
+
+
+if _pytest is not None:
+    @_pytest.fixture(scope="module")
+    def hw_map() -> Dict[str, HardwareSpec]:
+        return _get_or_build_hw_map()
+
+
 # ============================================================================
 # Test 5: Analytical Performance Model Physics & Bottleneck Regimes
 # ============================================================================
 
-def test_5_analytical_perf_model(hw_map: Dict[str, HardwareSpec]) -> None:
+def test_5_analytical_perf_model(hw_map: Optional[Dict[str, HardwareSpec]] = None) -> None:
+    if hw_map is None:
+        hw_map = _get_or_build_hw_map()
     print("[S2-5] Testing AnalyticalPerfModel predictions, bottlenecks, and schedule selection...", flush=True)
 
     model = AnalyticalPerfModel()
@@ -469,7 +492,9 @@ def test_5_analytical_perf_model(hw_map: Dict[str, HardwareSpec]) -> None:
 # Test 6: Persistent Disk Cache, Autotuner, Live GPU Timing Callback & Replay
 # ============================================================================
 
-def test_6_cache_autotuner_and_replay(hw_map: Dict[str, HardwareSpec]) -> None:
+def test_6_cache_autotuner_and_replay(hw_map: Optional[Dict[str, HardwareSpec]] = None) -> None:
+    if hw_map is None:
+        hw_map = _get_or_build_hw_map()
     print("[S2-6] Testing persistent JSON ScheduleCache, autotuner, live timing callback, and replay...", flush=True)
 
     hw_86 = hw_map["sm_86"]
@@ -549,7 +574,9 @@ def test_6_cache_autotuner_and_replay(hw_map: Dict[str, HardwareSpec]) -> None:
 # Test 7: Compact 8–16 Schedule Portfolios & Zero-Shot Cross-GPU Transfer
 # ============================================================================
 
-def test_7_portfolio_transfer_evaluation(hw_map: Dict[str, HardwareSpec]) -> Dict[str, PortfolioTransferReport]:
+def test_7_portfolio_transfer_evaluation(hw_map: Optional[Dict[str, HardwareSpec]] = None) -> Dict[str, PortfolioTransferReport]:
+    if hw_map is None:
+        hw_map = _get_or_build_hw_map()
     print("[S2-7] Testing 8–16 schedule portfolios & cross-GPU / synthetic target transfer...", flush=True)
 
     # Validate portfolio sizes & bounds enforcement
@@ -633,6 +660,19 @@ def test_7_portfolio_transfer_evaluation(hw_map: Dict[str, HardwareSpec]) -> Dic
             assert rep.train_hw_measured == tr_hw.measured
             assert rep.target_hw_measured == tg_hw.measured
             assert rep.target_hw_synthetic == tg_hw.synthetic
+
+    # Also verify non-4090 Ada profiles (e.g. 80-SM RTX 4080 SUPER, 66-SM RTX 4070 Ti SUPER)
+    from dataclasses import replace as _dc_replace
+    attn_port = build_schedule_portfolio("attention", size=12)
+    for ada_label, ada_sms, ada_bw, ada_tflops in (
+        ("sm_89_80sm", 80, 736.0, 208.0),
+        ("sm_89_66sm", 66, 672.0, 176.0),
+    ):
+        hw_ada = _dc_replace(hw_89, sm_count=ada_sms, hbm_bandwidth_gbps=ada_bw, fp16_tflops=ada_tflops, bf16_tflops=ada_tflops)
+        rep_ada = evaluate_portfolio_transfer(attn_port, hw_86, hw_ada, attn_workloads)
+        assert rep_ada.legal_coverage == 1.0, f"attention:sm_86->{ada_label}: coverage={rep_ada.legal_coverage}"
+        assert rep_ada.mean_regret_pct <= 12.0, f"attention:sm_86->{ada_label}: mean regret too high ({rep_ada.mean_regret_pct:.2f}%)"
+        assert rep_ada.geomean_retention >= 0.88, f"attention:sm_86->{ada_label}: geomean retention too low ({rep_ada.geomean_retention:.4f})"
 
     # Highlight key cross-GPU transfer advantages:
     # 1) RTX 3090 -> GTX 1070 Ti GEMM: naive transfer is 0% legal (TC MMA illegal on sm_61), portfolio is 100% legal!
