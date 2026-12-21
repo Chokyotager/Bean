@@ -276,30 +276,166 @@ end
 def deriveSyncFromKIR (kir : KProgram) : List Bean.SyncOp :=
   deriveSyncStmts kir.body
 
-/-- Detect lane-varying condition expressions (`lane`, `mt`, `mg`, `tid`, `threadIdx.*`) so
-    even a mis-tagged `KIf` cannot smuggle full-mask warp collectives into divergent control flow. -/
-def kExprMentionsLaneVarD : Nat → KExpr → Bool
-  | 0, _ => false
-  | d + 1, e =>
-    match e with
-    | .var nm =>
-      nm == "lane" || nm == "mt" || nm == "mg" || nm == "tid" ||
-      nm == "threadIdx.x" || nm == "threadIdx.y" || nm == "threadIdx.z"
-    | .arrayRef _ ixs => ixs.any (kExprMentionsLaneVarD d)
-    | .unop _ a _ => kExprMentionsLaneVarD d a
-    | .binop _ l r _ => kExprMentionsLaneVarD d l || kExprMentionsLaneVarD d r
-    | .fma a b c _ => kExprMentionsLaneVarD d a || kExprMentionsLaneVarD d b || kExprMentionsLaneVarD d c
-    | .select c t f => kExprMentionsLaneVarD d c || kExprMentionsLaneVarD d t || kExprMentionsLaneVarD d f
-    | .letExpr _ bs res =>
-      bs.any (fun b => kExprMentionsLaneVarD d b.2.2) || kExprMentionsLaneVarD d res
-    | .loadGmem _ off _ _ _ | .loadGmemRaw _ off _ _ _ => kExprMentionsLaneVarD d off
-    | .loadSmem _ sl ix _ _ _ =>
-      (match sl with | some s => kExprMentionsLaneVarD d s | none => false) || kExprMentionsLaneVarD d ix
-    | .safeIdx _ a b => kExprMentionsLaneVarD d a || kExprMentionsLaneVarD d b
-    | _ => false
+/-- 3-level transitive divergence lattice (direct inductive for zero-overhead kernel reduction):
+    `unif` < `cta` (warp-uniform, CTA-varying) < `warp` (lane-varying within a warp). -/
+inductive DivLv where
+  | unif
+  | cta
+  | warp
+  deriving DecidableEq, Repr
 
-def kExprMentionsLaneVar (e : KExpr) : Bool :=
-  kExprMentionsLaneVarD 32 e
+def DivLv.join : DivLv → DivLv → DivLv
+  | .warp, _ | _, .warp => .warp
+  | .cta, _  | _, .cta  => .cta
+  | .unif, .unif        => .unif
+
+/-- Pure kernel-reducible `(u64)` prefix stripper (zero `@[extern]` calls). -/
+def stripU64PrefixK (s : String) : String :=
+  match s.toList with
+  | '(' :: 'u' :: '6' :: '4' :: ')' :: rest => String.ofList rest
+  | _ => s
+
+private def addUniqueStrK (nm : String) (xs : List String) : List String :=
+  if xs.contains nm then xs else nm :: xs
+
+private def mergeStrsK (dst src : List String) : List String :=
+  src.foldl (fun acc x => addUniqueStrK x acc) dst
+
+private def removeStrK (nm : String) (xs : List String) : List String :=
+  if xs.contains nm then xs.filter (· != nm) else xs
+
+private def isWarpUniformDivisorK (ws : Nat) (d : Int) : Bool :=
+  if ws == 32 then d == 32 || d == 64 || (d > 0 && d % 32 == 0)
+  else if ws == 64 then d == 64 || (d > 0 && d % 64 == 0)
+  else ws > 0 && d >= Int.ofNat ws && d % Int.ofNat ws == 0
+
+private def isWarpUniformShiftK (ws : Nat) (sh : Int) : Bool :=
+  if ws == 32 then sh >= 5
+  else if ws == 64 then sh >= 6
+  else if ws == 16 then sh >= 4
+  else if ws == 8 then sh >= 3
+  else if ws == 4 then sh >= 2
+  else if ws == 2 then sh >= 1
+  else false
+
+private def isTidAliasKExpr (tidAliases : List String) : KExpr → Bool
+  | .var nm => tidAliases.contains nm || tidAliases.contains (stripU64PrefixK nm)
+  | .unop "i32" (.var nm) _ => tidAliases.contains nm || tidAliases.contains (stripU64PrefixK nm)
+  | _ => false
+
+/-- Recognize warp-uniform linear thread-ID quotients (`tid / ws`, `tid >> log2(ws)`,
+    `threadIdx.x / ws`, `threadIdx.x >> log2(ws)`, or multiples thereof): all lanes
+    in a warp agree on the quotient, so it is CTA-divergent (`.cta`) but NOT warp-divergent (`.warp`). -/
+def isWarpUniformQuotientK (ws : Nat) (tidAliases : List String) : KExpr → Bool
+  | .binop "/" lhs (.litI d) _ | .binop "floordiv" lhs (.litI d) _ =>
+    isTidAliasKExpr tidAliases lhs && isWarpUniformDivisorK ws d
+  | .binop ">>" lhs (.litI sh) _ | .binop "shr" lhs (.litI sh) _ =>
+    isTidAliasKExpr tidAliases lhs && isWarpUniformShiftK ws sh
+  | _ => false
+
+private def lookupDivVarK (warpDiv ctaOnly : List String) (nm : String) : DivLv :=
+  if warpDiv.contains nm then .warp
+  else if ctaOnly.contains nm then .cta
+  else
+    let clean := stripU64PrefixK nm
+    if clean == nm then .unif
+    else if warpDiv.contains clean then .warp
+    else if ctaOnly.contains clean then .cta
+    else .unif
+
+/-- Single-pass 3-level transitive divergence lattice on `KExpr`.
+    Short-circuits immediately at `.warp` and fails closed (`.warp`) on fuel exhaustion. -/
+def kExprDivLevelD (ws : Nat) (tidAliases : List String) :
+    Nat → List String → List String → KExpr → DivLv
+  | 0, _, _, _ => .warp
+  | d + 1, warpDiv, ctaOnly, e =>
+    match e with
+    | .litF _ | .litI _ | .litB _ => .unif
+    | .var nm => lookupDivVarK warpDiv ctaOnly nm
+    | .arrayRef arr ixs =>
+      if warpDiv.contains arr then .warp
+      else
+        let baseLv := if ctaOnly.contains arr then DivLv.cta else .unif
+        ixs.foldl (fun lv ix =>
+          match lv with
+          | .warp => .warp
+          | _ => lv.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly ix)) baseLv
+    | .unop _ a _ => kExprDivLevelD ws tidAliases d warpDiv ctaOnly a
+    | .binop op l r _ =>
+      if (op == "/" || op == "floordiv" || op == ">>" || op == "shr") &&
+         isWarpUniformQuotientK ws tidAliases e then .cta
+      else
+        match kExprDivLevelD ws tidAliases d warpDiv ctaOnly l with
+        | .warp => .warp
+        | ll => ll.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly r)
+    | .fma a b c _ =>
+      match kExprDivLevelD ws tidAliases d warpDiv ctaOnly a with
+      | .warp => .warp
+      | la =>
+        match la.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly b) with
+        | .warp => .warp
+        | lb => lb.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly c)
+    | .select c t f =>
+      match kExprDivLevelD ws tidAliases d warpDiv ctaOnly c with
+      | .warp => .warp
+      | lc =>
+        match lc.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly t) with
+        | .warp => .warp
+        | lt => lt.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly f)
+    | .letExpr _ bs res =>
+      let (w', c') := bs.foldl (fun (w, c) b =>
+        match kExprDivLevelD ws tidAliases d w c b.2.2 with
+        | .warp => (addUniqueStrK b.1 w, c)
+        | .cta  => (w, addUniqueStrK b.1 c)
+        | .unif => (w, c)) (warpDiv, ctaOnly)
+      kExprDivLevelD ws tidAliases d w' c' res
+    | .loadGmem tn off _ _ _ | .loadGmemRaw tn off _ _ _ =>
+      if warpDiv.contains tn then .warp
+      else
+        let baseLv := if ctaOnly.contains tn then DivLv.cta else .unif
+        baseLv.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly off)
+    | .loadSmem buf sl ix _ _ _ =>
+      if warpDiv.contains buf then .warp
+      else
+        let b0 := if ctaOnly.contains buf then DivLv.cta else .unif
+        let b1 := match sl with
+          | some s => b0.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly s)
+          | none => b0
+        match b1 with
+        | .warp => .warp
+        | _ => b1.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly ix)
+    | .rand _ sd sm sp bd =>
+      match kExprDivLevelD ws tidAliases d warpDiv ctaOnly sd with
+      | .warp => .warp
+      | l1 =>
+        match l1.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly sm) with
+        | .warp => .warp
+        | l2 =>
+          match l2.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly sp) with
+          | .warp => .warp
+          | l3 => match bd with
+            | some b => l3.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly b)
+            | none => l3
+    | .safeIdx _ a b =>
+      match kExprDivLevelD ws tidAliases d warpDiv ctaOnly a with
+      | .warp => .warp
+      | la => la.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly b)
+    | .popOp _ tn ln ag =>
+      if warpDiv.contains tn then .warp
+      else
+        let b0 := if ctaOnly.contains tn then DivLv.cta else .unif
+        match b0.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly ln) with
+        | .warp => .warp
+        | b1 => match ag with
+          | some a => b1.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly a)
+          | none => b1
+    | .oracleCall _ tn bo vl _ =>
+      if warpDiv.contains tn then .warp
+      else
+        let b0 := if ctaOnly.contains tn then DivLv.cta else .unif
+        match b0.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly bo) with
+        | .warp => .warp
+        | b1 => b1.join (kExprDivLevelD ws tidAliases d warpDiv ctaOnly vl)
 
 /-- Enforce uniform warp participation for full-mask collectives (`shfl_sync_full` and
     full-mask `KWarpReduce`): REJECTS any `shfl_sync_full` inside a `KSelect` branch,
@@ -344,58 +480,309 @@ def kExprUniformCollectivesD : Nat → Bool → KExpr → Bool
 def kExprUniformCollectives (inDiv : Bool) (e : KExpr) : Bool :=
   kExprUniformCollectivesD 64 inDiv e
 
-def kStmtUniformCollectivesD (rec : Bool → List KStmt → Bool) (inLV : Bool) : KStmt → Bool
-  | .declScalar _ _ (some e) => kExprUniformCollectives inLV e
-  | .declScalar _ _ none => true
-  | .declPtr _ _ off _ _ => kExprUniformCollectives inLV off
-  | .declArray _ _ _ (some e) => kExprUniformCollectives inLV e
-  | .declArray _ _ _ none => true
-  | .declSmem _ _ _ _ _ _ => true
-  | .assign l r => kExprUniformCollectives inLV l && kExprUniformCollectives inLV r
-  | .earlyReturn c _ => kExprUniformCollectives inLV c
-  | .ifStmt c u tb eb =>
-    let lv' := inLV || (u == .laneVarying) || kExprMentionsLaneVar c
-    kExprUniformCollectives inLV c && rec lv' tb && rec lv' eb
-  | .loop _ s e stp body _ _ _ _ _ =>
-    kExprUniformCollectives inLV s && kExprUniformCollectives inLV e &&
-    kExprUniformCollectives inLV stp && rec inLV body
-  | .storeGmem _ off v _ _ _ _ | .storeGmemPtr _ off v _ _ _ _ =>
-    kExprUniformCollectives inLV off && kExprUniformCollectives inLV v
-  | .storeSmem _ sl ix v _ _ _ _ =>
-    (match sl with | some s => kExprUniformCollectives inLV s | none => true) &&
-    kExprUniformCollectives inLV ix && kExprUniformCollectives inLV v
-  | .asyncCopyG2S _ sl r vc _ off rv cb cbd _ _ _ _ _ _ _ _ =>
-    (match sl with | some s => kExprUniformCollectives inLV s | none => true) &&
-    kExprUniformCollectives inLV r && kExprUniformCollectives inLV vc &&
-    kExprUniformCollectives inLV off && kExprUniformCollectives inLV rv &&
-    kExprUniformCollectives inLV cb && kExprUniformCollectives inLV cbd
-  | .asyncCommit | .asyncWait _ | .ctaBarrier => true
-  | .monoidInit _ sv => sv.all (kExprUniformCollectives inLV)
-  | .monoidCombine _ dv sv _ => dv.all (kExprUniformCollectives inLV) && sv.all (kExprUniformCollectives inLV)
-  | .warpReduce _ sv activeMask _ ws =>
-    let fullMask := activeMask == 0xFFFFFFFF || activeMask == expectedWaveMask ws
-    (!inLV || !fullMask) && sv.all (kExprUniformCollectives inLV)
-  | .blockReduce _ sv _ _ _ _ _ => sv.all (kExprUniformCollectives inLV)
-  | .vecLoadPack _ bo vi _ _ _ => kExprUniformCollectives inLV bo && kExprUniformCollectives inLV vi
-  | .vecStorePack _ bo vi _ vals _ _ _ =>
-    kExprUniformCollectives inLV bo && kExprUniformCollectives inLV vi &&
-    vals.all (kExprUniformCollectives inLV)
-  | .avx2DotAccum acc _ lo _ ro kl _ _ _ =>
-    kExprUniformCollectives inLV acc && kExprUniformCollectives inLV lo &&
-    kExprUniformCollectives inLV ro && kExprUniformCollectives inLV kl
-  | .tcMmaTile _ _ _ _ _ wm wn _ =>
-    kExprUniformCollectives inLV wm && kExprUniformCollectives inLV wn
-  | .tcMmaGrid _ _ _ _ _ _ _ _ _ _ wm wn sa sb _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
-    kExprUniformCollectives inLV wm && kExprUniformCollectives inLV wn &&
-    (match sa with | some s => kExprUniformCollectives inLV s | none => true) &&
-    (match sb with | some s => kExprUniformCollectives inLV s | none => true)
+/-- Block-scoped state for fast transitive warp- and CTA-level divergence dataflow analysis on `KernelIR`.
+    `warpDiv` holds lane-varying names (implicitly CTA-varying); `ctaOnly` holds warp-uniform CTA-varying
+    names (`wid`, `_wseg_hi`, ...). `locals` tracks block-local declarations so dead temporaries are
+    dropped on block exit while mutations (`assign`, `storeSmem`, `monoidCombine`) to outer variables
+    are recorded in `mutW` / `mutC` and joined cleanly across branches and loop back-edges. -/
+structure KDivState where
+  warpDiv     : List String
+  ctaOnly     : List String
+  tidAliases  : List String
+  locals      : List String := []
+  mutW        : List String := []
+  mutC        : List String := []
+  inWarpDiv   : Bool := false
+  inCtaDiv    : Bool := false
+  hasEarlyRet : Bool := false
+  ok          : Bool := true
+  deriving Repr
 
-def kStmtsUniformCollectivesD : Nat → Bool → List KStmt → Bool
-  | 0, _, _ => false
-  | d + 1, inLV, stmts => stmts.all (kStmtUniformCollectivesD (kStmtsUniformCollectivesD d) inLV)
+def initKDivState : KDivState :=
+  { warpDiv    := ["threadIdx.x", "threadIdx.y", "threadIdx.z", "tid", "lane", "mt", "mg"]
+    ctaOnly    := ["wid", "warp_id", "warp_m", "warp_n"]
+    tidAliases := ["threadIdx.x", "tid"] }
+
+private def kRecordMut (st : KDivState) (nm : String) (lv : DivLv) : KDivState :=
+  match lv with
+  | .warp =>
+    let w' := addUniqueStrK nm st.warpDiv
+    let mw' := if st.locals.contains nm then st.mutW else addUniqueStrK nm st.mutW
+    { st with warpDiv := w', mutW := mw' }
+  | .cta =>
+    if st.warpDiv.contains nm then st
+    else
+      let c' := addUniqueStrK nm st.ctaOnly
+      let mc' := if st.locals.contains nm then st.mutC else addUniqueStrK nm st.mutC
+      { st with ctaOnly := c', mutC := mc' }
+  | .unif => st
+
+private def kRecordDecl (st : KDivState) (nm : String) (lv : DivLv) (isTidA : Bool) : KDivState :=
+  let ta' := if isTidA then addUniqueStrK nm st.tidAliases else removeStrK nm st.tidAliases
+  let loc' := nm :: st.locals
+  match lv with
+  | .warp => { st with warpDiv := addUniqueStrK nm st.warpDiv, locals := loc', tidAliases := ta' }
+  | .cta  => { st with ctaOnly := addUniqueStrK nm st.ctaOnly, locals := loc', tidAliases := ta' }
+  | .unif => { st with locals := loc', tidAliases := ta' }
+
+private def kApplyOuterMuts (st : KDivState) (mW mC : List String) : KDivState :=
+  let st1 := mW.foldl (fun acc nm => kRecordMut acc nm .warp) st
+  mC.foldl (fun acc nm => kRecordMut acc nm .cta) st1
+
+private def kCurDivLv (st : KDivState) : DivLv :=
+  if st.inWarpDiv then .warp else if st.inCtaDiv then .cta else .unif
+
+private def kAlreadyTopMut (st : KDivState) (nm : String) : Bool :=
+  st.warpDiv.contains nm && (st.locals.contains nm || st.mutW.contains nm)
+
+private def kTaintAssign (ws : Nat) (st : KDivState) (lhs rhs : KExpr) : KDivState :=
+  match lhs with
+  | .var nm =>
+    let clean := stripU64PrefixK nm
+    if kAlreadyTopMut st clean && !st.tidAliases.contains clean then st
+    else
+      let baseLv := kCurDivLv st
+      let rhsLv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly rhs)
+      let isTidA := (!st.inWarpDiv) && (!st.inCtaDiv) && isTidAliasKExpr st.tidAliases rhs
+      let st1 := kRecordMut st clean rhsLv
+      { st1 with tidAliases := if isTidA then addUniqueStrK clean st1.tidAliases else removeStrK clean st1.tidAliases }
+  | .arrayRef arr idxs =>
+    if kAlreadyTopMut st arr then st
+    else
+      let baseLv := kCurDivLv st
+      let rhsLv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly rhs)
+      let lv : DivLv := match rhsLv with
+        | .warp => .warp
+        | _ => idxs.foldl (fun acc ix =>
+            match acc with
+            | .warp => .warp
+            | _ => acc.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly ix)) rhsLv
+      kRecordMut st arr lv
+  | _ => st
+
+def kStmtDivCheckD (ws : Nat) (rec : KDivState → List KStmt → KDivState)
+    (st : KDivState) (stmt : KStmt) : KDivState :=
+  if !st.ok then st
+  else
+    match stmt with
+    | .declScalar nm _ (some e) =>
+      let eOk := kExprUniformCollectives st.inWarpDiv e
+      let clean := stripU64PrefixK nm
+      let baseLv := kCurDivLv st
+      let lv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly e)
+      let isTidA := (!st.inWarpDiv) && (!st.inCtaDiv) && isTidAliasKExpr st.tidAliases e
+      let st1 := kRecordDecl st clean lv isTidA
+      { st1 with ok := st.ok && eOk }
+    | .declScalar nm _ none =>
+      kRecordDecl st (stripU64PrefixK nm) (kCurDivLv st) false
+    | .declPtr nm base off _ _ =>
+      let eOk := kExprUniformCollectives st.inWarpDiv off
+      let baseLv : DivLv :=
+        if st.inWarpDiv || st.warpDiv.contains base then .warp
+        else if st.inCtaDiv || st.ctaOnly.contains base then .cta
+        else .unif
+      let lv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly off)
+      let st1 := kRecordDecl st nm lv false
+      { st1 with ok := st.ok && eOk }
+    | .declArray nm _ _ (some e) =>
+      let eOk := kExprUniformCollectives st.inWarpDiv e
+      let baseLv := kCurDivLv st
+      let lv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly e)
+      let st1 := kRecordDecl st nm lv false
+      { st1 with ok := st.ok && eOk }
+    | .declArray nm _ _ none =>
+      kRecordDecl st nm (kCurDivLv st) false
+    | .declSmem _ _ _ _ _ _ => st
+    | .assign l r =>
+      let eOk := kExprUniformCollectives st.inWarpDiv l && kExprUniformCollectives st.inWarpDiv r
+      let st1 := kTaintAssign ws st l r
+      { st1 with ok := st.ok && eOk }
+    | .earlyReturn c u =>
+      let eOk := kExprUniformCollectives st.inWarpDiv c
+      let cLv := if st.inWarpDiv || (u == .laneVarying) then DivLv.warp
+                 else kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly c
+      let wDiv' := st.inWarpDiv || (u == .laneVarying) || (cLv == .warp)
+      let cDiv' := st.inCtaDiv || wDiv' || (u == .warpUniform) || (cLv != .unif)
+      { st with inWarpDiv := wDiv', inCtaDiv := cDiv', hasEarlyRet := true, ok := st.ok && eOk }
+    | .ifStmt c u tb eb =>
+      let condOk := kExprUniformCollectives st.inWarpDiv c
+      let cLv := if st.inWarpDiv || (u == .laneVarying) then DivLv.warp
+                 else kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly c
+      let wDiv' := st.inWarpDiv || (u == .laneVarying) || (cLv == .warp)
+      let cDiv' := st.inCtaDiv || wDiv' || (u == .warpUniform) || (cLv != .unif)
+      let stIn : KDivState := {
+        warpDiv     := st.warpDiv
+        ctaOnly     := st.ctaOnly
+        tidAliases  := st.tidAliases
+        locals      := []
+        mutW        := []
+        mutC        := []
+        inWarpDiv   := wDiv'
+        inCtaDiv    := cDiv'
+        hasEarlyRet := false
+        ok          := st.ok && condOk }
+      let stT := rec stIn tb
+      if eb.isEmpty then
+        let stOut := kApplyOuterMuts st stT.mutW stT.mutC
+        { stOut with
+          inWarpDiv   := st.inWarpDiv || (wDiv' && stT.hasEarlyRet)
+          inCtaDiv    := st.inCtaDiv || (cDiv' && stT.hasEarlyRet)
+          hasEarlyRet := st.hasEarlyRet || stT.hasEarlyRet
+          ok          := stT.ok }
+      else
+        let stE := rec { stIn with ok := stT.ok } eb
+        let anyRet := stT.hasEarlyRet || stE.hasEarlyRet
+        let stOut := kApplyOuterMuts (kApplyOuterMuts st stT.mutW stT.mutC) stE.mutW stE.mutC
+        { stOut with
+          inWarpDiv   := st.inWarpDiv || (wDiv' && anyRet)
+          inCtaDiv    := st.inCtaDiv || (cDiv' && anyRet)
+          hasEarlyRet := st.hasEarlyRet || anyRet
+          ok          := stE.ok }
+    | .loop lvar s e stp body _ _ _ _ _ =>
+      let hdrExprOk :=
+        kExprUniformCollectives st.inWarpDiv s &&
+        kExprUniformCollectives st.inWarpDiv e &&
+        kExprUniformCollectives st.inWarpDiv stp
+      let baseLv := kCurDivLv st
+      let hdrLv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ =>
+          match baseLv.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly s) with
+          | .warp => .warp
+          | l1 =>
+            match l1.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly e) with
+            | .warp => .warp
+            | l2 => l2.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly stp)
+      let hdrW := hdrLv == .warp
+      let hdrC := hdrLv != .unif
+      let mkPass (w c : List String) (okIn : Bool) : KDivState := {
+        warpDiv     := if hdrW then addUniqueStrK lvar w else w
+        ctaOnly     := if !hdrW && hdrC then addUniqueStrK lvar c else c
+        tidAliases  := removeStrK lvar st.tidAliases
+        locals      := [lvar]
+        mutW        := []
+        mutC        := []
+        inWarpDiv   := hdrW
+        inCtaDiv    := hdrC
+        hasEarlyRet := false
+        ok          := okIn }
+      let st1 := rec (mkPass st.warpDiv st.ctaOnly (st.ok && hdrExprOk)) body
+      let w1 := mergeStrsK st.warpDiv st1.mutW
+      let c1 := mergeStrsK st.ctaOnly st1.mutC
+      let grew1 := w1.length != st.warpDiv.length || c1.length != st.ctaOnly.length
+      let (w2, c2, ok2, mutW2, mutC2, grew2) :=
+        if st1.ok && grew1 then
+          let st2 := rec (mkPass w1 c1 true) body
+          let wn := mergeStrsK w1 st2.mutW
+          let cn := mergeStrsK c1 st2.mutC
+          (wn, cn, st2.ok, mergeStrsK st1.mutW st2.mutW, mergeStrsK st1.mutC st2.mutC,
+           wn.length != w1.length || cn.length != c1.length)
+        else (w1, c1, st1.ok, st1.mutW, st1.mutC, false)
+      let (ok3, mutW3, mutC3) :=
+        if ok2 && grew2 then
+          let st3 := rec (mkPass w2 c2 true) body
+          (st3.ok, mergeStrsK mutW2 st3.mutW, mergeStrsK mutC2 st3.mutC)
+        else (ok2, mutW2, mutC2)
+      let stOut := kApplyOuterMuts st mutW3 mutC3
+      { stOut with ok := ok3 }
+    | .storeGmem _ off v _ _ _ _ | .storeGmemPtr _ off v _ _ _ _ =>
+      { st with ok := st.ok && kExprUniformCollectives st.inWarpDiv off && kExprUniformCollectives st.inWarpDiv v }
+    | .storeSmem buf sl ix v _ _ _ _ =>
+      let eOk :=
+        (match sl with | some s => kExprUniformCollectives st.inWarpDiv s | none => true) &&
+        kExprUniformCollectives st.inWarpDiv ix && kExprUniformCollectives st.inWarpDiv v
+      let st1 := if kAlreadyTopMut st buf then st else kRecordMut st buf (kCurDivLv st)
+      { st1 with ok := st.ok && eOk }
+    | .asyncCopyG2S buf sl r vc _ off rv cb cbd _ _ _ _ _ _ _ _ =>
+      let eOk :=
+        (match sl with | some s => kExprUniformCollectives st.inWarpDiv s | none => true) &&
+        kExprUniformCollectives st.inWarpDiv r && kExprUniformCollectives st.inWarpDiv vc &&
+        kExprUniformCollectives st.inWarpDiv off && kExprUniformCollectives st.inWarpDiv rv &&
+        kExprUniformCollectives st.inWarpDiv cb && kExprUniformCollectives st.inWarpDiv cbd
+      let st1 := if kAlreadyTopMut st buf then st else kRecordMut st buf (kCurDivLv st)
+      { st1 with ok := st.ok && eOk }
+    | .asyncCommit | .asyncWait _ | .ctaBarrier =>
+      { st with ok := st.ok && !st.inCtaDiv }
+    | .monoidInit _ sv =>
+      { st with ok := st.ok && sv.all (kExprUniformCollectives st.inWarpDiv) }
+    | .monoidCombine _ dv sv _ =>
+      let eOk := dv.all (kExprUniformCollectives st.inWarpDiv) && sv.all (kExprUniformCollectives st.inWarpDiv)
+      let baseLv := kCurDivLv st
+      let srcLv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => sv.foldl (fun acc s =>
+            match acc with
+            | .warp => .warp
+            | _ => acc.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly s)) baseLv
+      let st1 := dv.foldl (fun acc d =>
+        match d with
+        | .var nm =>
+          let clean := stripU64PrefixK nm
+          let a1 := kRecordMut acc clean srcLv
+          { a1 with tidAliases := removeStrK clean a1.tidAliases }
+        | .arrayRef arr _ => kRecordMut acc arr srcLv
+        | _ => acc) st
+      { st1 with ok := st.ok && eOk }
+    | .warpReduce _ sv activeMask _ rws =>
+      let fullMask := activeMask == 0xFFFFFFFF || activeMask == expectedWaveMask rws || activeMask == expectedWaveMask ws
+      { st with ok := st.ok && (!st.inWarpDiv || !fullMask) && sv.all (kExprUniformCollectives st.inWarpDiv) }
+    | .blockReduce _ sv _ _ _ _ _ =>
+      { st with ok := st.ok && !st.inCtaDiv && sv.all (kExprUniformCollectives st.inWarpDiv) }
+    | .vecLoadPack tn bo vi _ dsts _ =>
+      let eOk := kExprUniformCollectives st.inWarpDiv bo && kExprUniformCollectives st.inWarpDiv vi
+      let baseLv : DivLv :=
+        if st.inWarpDiv || st.warpDiv.contains tn then .warp
+        else if st.inCtaDiv || st.ctaOnly.contains tn then .cta
+        else .unif
+      let lv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ =>
+          match baseLv.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly bo) with
+          | .warp => .warp
+          | l1 => l1.join (kExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly vi)
+      let st1 := dsts.foldl (fun acc nm => kRecordDecl acc nm lv false) st
+      { st1 with ok := st.ok && eOk }
+    | .vecStorePack _ bo vi _ vals _ _ _ =>
+      let eOk :=
+        kExprUniformCollectives st.inWarpDiv bo && kExprUniformCollectives st.inWarpDiv vi &&
+        vals.all (kExprUniformCollectives st.inWarpDiv)
+      { st with ok := st.ok && eOk }
+    | .avx2DotAccum acc _ lo _ ro kl _ _ _ =>
+      let eOk :=
+        kExprUniformCollectives st.inWarpDiv acc && kExprUniformCollectives st.inWarpDiv lo &&
+        kExprUniformCollectives st.inWarpDiv ro && kExprUniformCollectives st.inWarpDiv kl
+      { st with ok := st.ok && eOk }
+    | .tcMmaTile _ _ _ _ _ wm wn _ =>
+      let eOk :=
+        (!st.inWarpDiv) &&
+        kExprUniformCollectives st.inWarpDiv wm && kExprUniformCollectives st.inWarpDiv wn
+      { st with ok := st.ok && eOk }
+    | .tcMmaGrid _ _ _ _ _ _ _ _ _ _ wm wn sa sb _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+      let eOk :=
+        (!st.inWarpDiv) &&
+        kExprUniformCollectives st.inWarpDiv wm && kExprUniformCollectives st.inWarpDiv wn &&
+        (match sa with | some s => kExprUniformCollectives st.inWarpDiv s | none => true) &&
+        (match sb with | some s => kExprUniformCollectives st.inWarpDiv s | none => true)
+      { st with ok := st.ok && eOk }
+
+def kStmtsDivCheckD (ws : Nat) : Nat → KDivState → List KStmt → KDivState
+  | 0, st, _ => { st with ok := false }
+  | d + 1, st, stmts => stmts.foldl (kStmtDivCheckD ws (kStmtsDivCheckD ws d)) st
 
 def checkUniformCollectivesKIR (kir : KProgram) : Bool :=
-  kStmtsUniformCollectivesD 32 false kir.body
+  match kir.launch.target with
+  | .cpu => true
+  | _    => (kStmtsDivCheckD kir.launch.warpSize 32 initKDivState kir.body).ok
 
 def checkDeadlockFreeKIR (kir : KProgram) : Bool :=
   Bean.checkDeadlockFree (deriveSyncFromKIR kir) &&

@@ -672,12 +672,15 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
     active_v02: List[KnobSpec] = []
     active_v03: List[KnobSpec] = []
     pruned: List[str] = []
+    any_lower_succeeded = False
+    first_compile_err: Optional[BeanCompileError] = None
 
     for k in raw_knobs:
         if k.limit <= 1:
             pruned.append(k.key)
             continue
         is_active = False
+        knob_lower_ok = False
         for base in probe_bases:
             fps = set()
             for v in k.values:
@@ -685,13 +688,26 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
                 s[k.key] = v
                 try:
                     km = lower_typed_program(tp, target, s, [0] * len(raw_knobs))
-                except BeanCompileError:
+                except BeanCompileError as exc:
+                    if first_compile_err is None:
+                        first_compile_err = exc
                     continue
+                knob_lower_ok = True
+                any_lower_succeeded = True
                 fps.add(kernel_ir_fingerprint(km))
             if len(fps) > 1:
                 is_active = True
                 break
         if not is_active:
+            # Never prune mandatory structural knobs (e.g. `p0.threads`, `p0.block_size`) when
+            # lowering failed on every value due to an unsupported native op; otherwise downstream
+            # callers unpacking the schema hit KeyError instead of a structured BeanCompileError.
+            if not knob_lower_ok and k.field in ("threads", "block_size", "wave_size"):
+                if k.is_v03_ext:
+                    active_v03.append(k)
+                else:
+                    active_v02.append(k)
+                continue
             pruned.append(k.key)
             continue
         if k.is_v03_ext:
@@ -706,7 +722,10 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
                 for v in v02_vals:
                     s = dict(b)
                     s[k.key] = v
-                    km_v = lower_typed_program(tp, target, s, [0] * len(raw_knobs))
+                    try:
+                        km_v = lower_typed_program(tp, target, s, [0] * len(raw_knobs))
+                    except BeanCompileError:
+                        continue
                     fps_v02.add(kernel_ir_fingerprint(km_v))
                     if v > 1 and _kir_has_lowp_vec_pack(km_v.body):
                         has_lowp_vec = True
@@ -719,6 +738,12 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
                 active_v03.append(k)
         else:
             active_v02.append(k)
+
+    # If NO probe point lowered cleanly (e.g. unsupported native op on this target),
+    # preserve the full unpruned schema defaults so downstream lowering raises the real
+    # structured `BeanCompileError` rather than `KeyError: 'p0.threads'` / `'p0.block_size'`.
+    if not any_lower_succeeded and raw_knobs:
+        return ScheduleSchema(tp.program.name, target, raw_knobs, pruned_knobs=[])
 
     active = active_v02 + active_v03
     legacy_dim = len(active_v02) if active_v03 else None

@@ -2390,24 +2390,103 @@ def expectedTargetAbiParams (kir : KProgram) : List (String × String) :=
   kir.outputs.map (fun p => (expectedParamAbiType true p, p.name)) ++
   kir.dimArgs.map (fun d => ("int", d))
 
-/-- Detect lane-varying condition expressions in emitted target code (`lane`, `mt`, `mg`, `tid`, `threadIdx.*`). -/
-def targetExprMentionsLaneVarD : Nat → TargetExpr → Bool
-  | 0, _ => false
-  | d + 1, e =>
+private def addUniqueStrT (nm : String) (xs : List String) : List String :=
+  if xs.contains nm then xs else nm :: xs
+
+private def mergeStrsT (dst src : List String) : List String :=
+  src.foldl (fun acc x => addUniqueStrT x acc) dst
+
+private def removeStrT (nm : String) (xs : List String) : List String :=
+  if xs.contains nm then xs.filter (· != nm) else xs
+
+private def isWarpUniformDivisorT (ws : Nat) (d : Int) : Bool :=
+  if ws == 32 then d == 32 || d == 64 || (d > 0 && d % 32 == 0)
+  else if ws == 64 then d == 64 || (d > 0 && d % 64 == 0)
+  else ws > 0 && d >= Int.ofNat ws && d % Int.ofNat ws == 0
+
+private def isWarpUniformShiftT (ws : Nat) (sh : Int) : Bool :=
+  if ws == 32 then sh >= 5
+  else if ws == 64 then sh >= 6
+  else if ws == 16 then sh >= 4
+  else if ws == 8 then sh >= 3
+  else if ws == 4 then sh >= 2
+  else if ws == 2 then sh >= 1
+  else false
+
+private def isTidAliasTargetExpr (tidAliases : List String) : TargetExpr → Bool
+  | .var nm => tidAliases.contains nm
+  | .cast _ (.var nm) => tidAliases.contains nm
+  | .cast _ (.cast _ (.var nm)) => tidAliases.contains nm
+  | _ => false
+
+/-- Recognize warp-uniform linear thread-ID quotients (`tid / ws`, `tid >> log2(ws)`,
+    `threadIdx.x / ws`, `threadIdx.x >> log2(ws)`, or multiples thereof) in emitted
+    target expressions: CTA-divergent (`.cta`) but NOT warp-divergent (`.warp`). -/
+def isWarpUniformQuotientTarget (ws : Nat) (tidAliases : List String) : TargetExpr → Bool
+  | .binop "/" lhs (.litI d) | .binop "floordiv" lhs (.litI d) =>
+    isTidAliasTargetExpr tidAliases lhs && isWarpUniformDivisorT ws d
+  | .binop ">>" lhs (.litI sh) | .binop "shr" lhs (.litI sh) =>
+    isTidAliasTargetExpr tidAliases lhs && isWarpUniformShiftT ws sh
+  | _ => false
+
+/-- Single-pass 3-level transitive divergence lattice on `TargetExpr`.
+    Short-circuits immediately at `.warp` and fails closed (`.warp`) on fuel exhaustion. -/
+def targetExprDivLevelD (ws : Nat) (tidAliases : List String) :
+    Nat → List String → List String → TargetExpr → DivLv
+  | 0, _, _, _ => .warp
+  | d + 1, warpDiv, ctaOnly, e =>
     match e with
+    | .litF _ | .litI _ | .litB _ | .unknown => .unif
     | .var nm =>
-      nm == "lane" || nm == "mt" || nm == "mg" || nm == "tid" ||
-      nm == "threadIdx.x" || nm == "threadIdx.y" || nm == "threadIdx.z"
-    | .index _ i => targetExprMentionsLaneVarD d i
-    | .index2 _ i j => targetExprMentionsLaneVarD d i || targetExprMentionsLaneVarD d j
-    | .cast _ a | .unop _ a => targetExprMentionsLaneVarD d a
-    | .binop _ l r => targetExprMentionsLaneVarD d l || targetExprMentionsLaneVarD d r
-    | .fma a b c => targetExprMentionsLaneVarD d a || targetExprMentionsLaneVarD d b || targetExprMentionsLaneVarD d c
-    | .select c t f => targetExprMentionsLaneVarD d c || targetExprMentionsLaneVarD d t || targetExprMentionsLaneVarD d f
+      if warpDiv.contains nm then .warp
+      else if ctaOnly.contains nm then .cta
+      else .unif
+    | .index base idx =>
+      if warpDiv.contains base then .warp
+      else
+        let baseLv := if ctaOnly.contains base then DivLv.cta else .unif
+        baseLv.join (targetExprDivLevelD ws tidAliases d warpDiv ctaOnly idx)
+    | .index2 base i0 i1 =>
+      if warpDiv.contains base then .warp
+      else
+        let b0 := if ctaOnly.contains base then DivLv.cta else .unif
+        match b0.join (targetExprDivLevelD ws tidAliases d warpDiv ctaOnly i0) with
+        | .warp => .warp
+        | b1 => b1.join (targetExprDivLevelD ws tidAliases d warpDiv ctaOnly i1)
+    | .cast _ a | .unop _ a => targetExprDivLevelD ws tidAliases d warpDiv ctaOnly a
+    | .binop op l r =>
+      if (op == "/" || op == "floordiv" || op == ">>" || op == "shr") &&
+         isWarpUniformQuotientTarget ws tidAliases e then .cta
+      else
+        match targetExprDivLevelD ws tidAliases d warpDiv ctaOnly l with
+        | .warp => .warp
+        | ll => ll.join (targetExprDivLevelD ws tidAliases d warpDiv ctaOnly r)
+    | .fma a b c =>
+      match targetExprDivLevelD ws tidAliases d warpDiv ctaOnly a with
+      | .warp => .warp
+      | la =>
+        match la.join (targetExprDivLevelD ws tidAliases d warpDiv ctaOnly b) with
+        | .warp => .warp
+        | lb => lb.join (targetExprDivLevelD ws tidAliases d warpDiv ctaOnly c)
+    | .select c t f =>
+      match targetExprDivLevelD ws tidAliases d warpDiv ctaOnly c with
+      | .warp => .warp
+      | lc =>
+        match lc.join (targetExprDivLevelD ws tidAliases d warpDiv ctaOnly t) with
+        | .warp => .warp
+        | lt => lt.join (targetExprDivLevelD ws tidAliases d warpDiv ctaOnly f)
     | .letExpr _ bs res =>
-      bs.any (fun b => targetExprMentionsLaneVarD d b.2.2) || targetExprMentionsLaneVarD d res
-    | .call _ args => args.any (targetExprMentionsLaneVarD d)
-    | _ => false
+      let (w', c') := bs.foldl (fun (w, c) b =>
+        match targetExprDivLevelD ws tidAliases d w c b.2.2 with
+        | .warp => (addUniqueStrT b.2.1 w, c)
+        | .cta  => (w, addUniqueStrT b.2.1 c)
+        | .unif => (w, c)) (warpDiv, ctaOnly)
+      targetExprDivLevelD ws tidAliases d w' c' res
+    | .call _ args =>
+      args.foldl (fun lv a =>
+        match lv with
+        | .warp => .warp
+        | _ => lv.join (targetExprDivLevelD ws tidAliases d warpDiv ctaOnly a)) .unif
 
 def isWarpCollectiveCallName (fn : String) : Bool :=
   fn == "__shfl_sync" || fn == "__shfl_down_sync" || fn == "__shfl_xor_sync" ||
@@ -2448,37 +2527,274 @@ def targetExprUniformCollectivesD : Nat → Bool → TargetExpr → Bool
 def targetExprUniformCollectives (inDiv : Bool) (e : TargetExpr) : Bool :=
   targetExprUniformCollectivesD 64 inDiv e
 
-def targetStmtUniformCollectivesD (rec : Bool → List TargetStmt → Bool) (inLV : Bool) : TargetStmt → Bool
-  | .declScalar _ _ (some e) => targetExprUniformCollectives inLV e
-  | .declScalar _ _ none => true
-  | .declPtr _ _ _ _ off => targetExprUniformCollectives inLV off
-  | .declArray _ _ _ (some e) => targetExprUniformCollectives inLV e
-  | .declArray _ _ _ none => true
-  | .declSmem _ _ _ => true
-  | .assign l r => targetExprUniformCollectives inLV l && targetExprUniformCollectives inLV r
-  | .earlyReturn c => targetExprUniformCollectives inLV c
-  | .ifStmt c tb eb =>
-    let lv' := inLV || targetExprMentionsLaneVarD 32 c
-    targetExprUniformCollectives inLV c && rec lv' tb && rec lv' eb
-  | .forLoop _ s e stp _ body =>
-    targetExprUniformCollectives inLV s && targetExprUniformCollectives inLV e &&
-    targetExprUniformCollectives inLV stp && rec inLV body
-  | .storeGmem _ _ off v => targetExprUniformCollectives inLV off && targetExprUniformCollectives inLV v
-  | .storeSmem _ ix v => targetExprUniformCollectives inLV ix && targetExprUniformCollectives inLV v
-  | .vecLoad _ bo vi _ _ => targetExprUniformCollectives inLV bo && targetExprUniformCollectives inLV vi
-  | .vecStore _ bo vi vals _ =>
-    targetExprUniformCollectives inLV bo && targetExprUniformCollectives inLV vi &&
-    vals.all (targetExprUniformCollectives inLV)
-  | .accum _ d s => targetExprUniformCollectives inLV d && targetExprUniformCollectives inLV s
-  | .warpReduce _ => !inLV
-  | _ => true
+/-- Block-scoped state for fast transitive warp- and CTA-level divergence dataflow analysis on `TargetModule`. -/
+structure TargetDivState where
+  warpDiv     : List String
+  ctaOnly     : List String
+  tidAliases  : List String
+  locals      : List String := []
+  mutW        : List String := []
+  mutC        : List String := []
+  inWarpDiv   : Bool := false
+  inCtaDiv    : Bool := false
+  hasEarlyRet : Bool := false
+  ok          : Bool := true
+  deriving Repr
 
-def targetStmtsUniformCollectivesD : Nat → Bool → List TargetStmt → Bool
-  | 0, _, _ => false
-  | d + 1, inLV, stmts => stmts.all (targetStmtUniformCollectivesD (targetStmtsUniformCollectivesD d) inLV)
+def initTargetDivState : TargetDivState :=
+  { warpDiv    := ["threadIdx.x", "threadIdx.y", "threadIdx.z", "tid", "lane", "mt", "mg"]
+    ctaOnly    := ["wid", "warp_id", "warp_m", "warp_n"]
+    tidAliases := ["threadIdx.x", "tid"] }
+
+private def tRecordMut (st : TargetDivState) (nm : String) (lv : DivLv) : TargetDivState :=
+  match lv with
+  | .warp =>
+    let w' := addUniqueStrT nm st.warpDiv
+    let mw' := if st.locals.contains nm then st.mutW else addUniqueStrT nm st.mutW
+    { st with warpDiv := w', mutW := mw' }
+  | .cta =>
+    if st.warpDiv.contains nm then st
+    else
+      let c' := addUniqueStrT nm st.ctaOnly
+      let mc' := if st.locals.contains nm then st.mutC else addUniqueStrT nm st.mutC
+      { st with ctaOnly := c', mutC := mc' }
+  | .unif => st
+
+private def tRecordDecl (st : TargetDivState) (nm : String) (lv : DivLv) (isTidA : Bool) : TargetDivState :=
+  let ta' := if isTidA then addUniqueStrT nm st.tidAliases else removeStrT nm st.tidAliases
+  let loc' := nm :: st.locals
+  match lv with
+  | .warp => { st with warpDiv := addUniqueStrT nm st.warpDiv, locals := loc', tidAliases := ta' }
+  | .cta  => { st with ctaOnly := addUniqueStrT nm st.ctaOnly, locals := loc', tidAliases := ta' }
+  | .unif => { st with locals := loc', tidAliases := ta' }
+
+private def tApplyOuterMuts (st : TargetDivState) (mW mC : List String) : TargetDivState :=
+  let st1 := mW.foldl (fun acc nm => tRecordMut acc nm .warp) st
+  mC.foldl (fun acc nm => tRecordMut acc nm .cta) st1
+
+private def tCurDivLv (st : TargetDivState) : DivLv :=
+  if st.inWarpDiv then .warp else if st.inCtaDiv then .cta else .unif
+
+private def tAlreadyTopMut (st : TargetDivState) (nm : String) : Bool :=
+  st.warpDiv.contains nm && (st.locals.contains nm || st.mutW.contains nm)
+
+private def targetTaintAssign (ws : Nat) (st : TargetDivState) (lhs rhs : TargetExpr) : TargetDivState :=
+  match lhs with
+  | .var nm =>
+    if tAlreadyTopMut st nm && !st.tidAliases.contains nm then st
+    else
+      let baseLv := tCurDivLv st
+      let rhsLv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly rhs)
+      let isTidA := (!st.inWarpDiv) && (!st.inCtaDiv) && isTidAliasTargetExpr st.tidAliases rhs
+      let st1 := tRecordMut st nm rhsLv
+      { st1 with tidAliases := if isTidA then addUniqueStrT nm st1.tidAliases else removeStrT nm st1.tidAliases }
+  | .index arr idx =>
+    if tAlreadyTopMut st arr then st
+    else
+      let baseLv := tCurDivLv st
+      let rhsLv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly rhs)
+      let lv : DivLv := match rhsLv with
+        | .warp => .warp
+        | _ => rhsLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly idx)
+      tRecordMut st arr lv
+  | .index2 arr i0 i1 =>
+    if tAlreadyTopMut st arr then st
+    else
+      let baseLv := tCurDivLv st
+      let rhsLv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly rhs)
+      let lv : DivLv := match rhsLv with
+        | .warp => .warp
+        | _ =>
+          match rhsLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly i0) with
+          | .warp => .warp
+          | l1 => l1.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly i1)
+      tRecordMut st arr lv
+  | .binop "," l r =>
+    let st1 := targetTaintAssign ws st l rhs
+    targetTaintAssign ws st1 r rhs
+  | _ => st
+
+def targetStmtDivCheckD (ws : Nat) (rec : TargetDivState → List TargetStmt → TargetDivState)
+    (st : TargetDivState) (stmt : TargetStmt) : TargetDivState :=
+  if !st.ok then st
+  else
+    match stmt with
+    | .declScalar _ nm (some e) =>
+      let eOk := targetExprUniformCollectives st.inWarpDiv e
+      let baseLv := tCurDivLv st
+      let lv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly e)
+      let isTidA := (!st.inWarpDiv) && (!st.inCtaDiv) && isTidAliasTargetExpr st.tidAliases e
+      let st1 := tRecordDecl st nm lv isTidA
+      { st1 with ok := st.ok && eOk }
+    | .declScalar _ nm none =>
+      tRecordDecl st nm (tCurDivLv st) false
+    | .declPtr _ _ nm base off =>
+      let eOk := targetExprUniformCollectives st.inWarpDiv off
+      let baseLv : DivLv :=
+        if st.inWarpDiv || st.warpDiv.contains base then .warp
+        else if st.inCtaDiv || st.ctaOnly.contains base then .cta
+        else .unif
+      let lv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly off)
+      let st1 := tRecordDecl st nm lv false
+      { st1 with ok := st.ok && eOk }
+    | .declArray _ nm _ (some e) =>
+      let eOk := targetExprUniformCollectives st.inWarpDiv e
+      let baseLv := tCurDivLv st
+      let lv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ => baseLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly e)
+      let st1 := tRecordDecl st nm lv false
+      { st1 with ok := st.ok && eOk }
+    | .declArray _ nm _ none =>
+      tRecordDecl st nm (tCurDivLv st) false
+    | .declSmem _ _ _ => st
+    | .assign l r =>
+      let eOk := targetExprUniformCollectives st.inWarpDiv l && targetExprUniformCollectives st.inWarpDiv r
+      let st1 := targetTaintAssign ws st l r
+      { st1 with ok := st.ok && eOk }
+    | .accum _ d s =>
+      let eOk := targetExprUniformCollectives st.inWarpDiv d && targetExprUniformCollectives st.inWarpDiv s
+      let st1 := targetTaintAssign ws st d s
+      { st1 with ok := st.ok && eOk }
+    | .earlyReturn c =>
+      let eOk := targetExprUniformCollectives st.inWarpDiv c
+      let cLv := if st.inWarpDiv then DivLv.warp
+                 else targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly c
+      let wDiv' := st.inWarpDiv || (cLv == .warp)
+      let cDiv' := st.inCtaDiv || wDiv' || (cLv != .unif)
+      { st with inWarpDiv := wDiv', inCtaDiv := cDiv', hasEarlyRet := true, ok := st.ok && eOk }
+    | .ifStmt c tb eb =>
+      let condOk := targetExprUniformCollectives st.inWarpDiv c
+      let cLv := if st.inWarpDiv then DivLv.warp
+                 else targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly c
+      let wDiv' := st.inWarpDiv || (cLv == .warp)
+      let cDiv' := st.inCtaDiv || wDiv' || (cLv != .unif)
+      let stIn : TargetDivState := {
+        warpDiv     := st.warpDiv
+        ctaOnly     := st.ctaOnly
+        tidAliases  := st.tidAliases
+        locals      := []
+        mutW        := []
+        mutC        := []
+        inWarpDiv   := wDiv'
+        inCtaDiv    := cDiv'
+        hasEarlyRet := false
+        ok          := st.ok && condOk }
+      let stT := rec stIn tb
+      if eb.isEmpty then
+        let stOut := tApplyOuterMuts st stT.mutW stT.mutC
+        { stOut with
+          inWarpDiv   := st.inWarpDiv || (wDiv' && stT.hasEarlyRet)
+          inCtaDiv    := st.inCtaDiv || (cDiv' && stT.hasEarlyRet)
+          hasEarlyRet := st.hasEarlyRet || stT.hasEarlyRet
+          ok          := stT.ok }
+      else
+        let stE := rec { stIn with ok := stT.ok } eb
+        let anyRet := stT.hasEarlyRet || stE.hasEarlyRet
+        let stOut := tApplyOuterMuts (tApplyOuterMuts st stT.mutW stT.mutC) stE.mutW stE.mutC
+        { stOut with
+          inWarpDiv   := st.inWarpDiv || (wDiv' && anyRet)
+          inCtaDiv    := st.inCtaDiv || (cDiv' && anyRet)
+          hasEarlyRet := st.hasEarlyRet || anyRet
+          ok          := stE.ok }
+    | .forLoop lvar s e stp _ body =>
+      let hdrExprOk :=
+        targetExprUniformCollectives st.inWarpDiv s &&
+        targetExprUniformCollectives st.inWarpDiv e &&
+        targetExprUniformCollectives st.inWarpDiv stp
+      let baseLv := tCurDivLv st
+      let hdrLv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ =>
+          match baseLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly s) with
+          | .warp => .warp
+          | l1 =>
+            match l1.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly e) with
+            | .warp => .warp
+            | l2 => l2.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly stp)
+      let hdrW := hdrLv == .warp
+      let hdrC := hdrLv != .unif
+      let mkPass (w c : List String) (okIn : Bool) : TargetDivState := {
+        warpDiv     := if hdrW then addUniqueStrT lvar w else w
+        ctaOnly     := if !hdrW && hdrC then addUniqueStrT lvar c else c
+        tidAliases  := removeStrT lvar st.tidAliases
+        locals      := [lvar]
+        mutW        := []
+        mutC        := []
+        inWarpDiv   := hdrW
+        inCtaDiv    := hdrC
+        hasEarlyRet := false
+        ok          := okIn }
+      let st1 := rec (mkPass st.warpDiv st.ctaOnly (st.ok && hdrExprOk)) body
+      let w1 := mergeStrsT st.warpDiv st1.mutW
+      let c1 := mergeStrsT st.ctaOnly st1.mutC
+      let grew1 := w1.length != st.warpDiv.length || c1.length != st.ctaOnly.length
+      let (w2, c2, ok2, mutW2, mutC2, grew2) :=
+        if st1.ok && grew1 then
+          let st2 := rec (mkPass w1 c1 true) body
+          let wn := mergeStrsT w1 st2.mutW
+          let cn := mergeStrsT c1 st2.mutC
+          (wn, cn, st2.ok, mergeStrsT st1.mutW st2.mutW, mergeStrsT st1.mutC st2.mutC,
+           wn.length != w1.length || cn.length != c1.length)
+        else (w1, c1, st1.ok, st1.mutW, st1.mutC, false)
+      let (ok3, mutW3, mutC3) :=
+        if ok2 && grew2 then
+          let st3 := rec (mkPass w2 c2 true) body
+          (st3.ok, mergeStrsT mutW2 st3.mutW, mergeStrsT mutC2 st3.mutC)
+        else (ok2, mutW2, mutC2)
+      let stOut := tApplyOuterMuts st mutW3 mutC3
+      { stOut with ok := ok3 }
+    | .storeGmem _ _ off v =>
+      { st with ok := st.ok && targetExprUniformCollectives st.inWarpDiv off && targetExprUniformCollectives st.inWarpDiv v }
+    | .storeSmem buf ix v =>
+      let eOk := targetExprUniformCollectives st.inWarpDiv ix && targetExprUniformCollectives st.inWarpDiv v
+      let st1 := if tAlreadyTopMut st buf then st else tRecordMut st buf (tCurDivLv st)
+      { st1 with ok := st.ok && eOk }
+    | .asyncCopyG2S spec =>
+      if tAlreadyTopMut st spec.bufName then st else tRecordMut st spec.bufName (tCurDivLv st)
+    | .vecLoad tn bo vi dsts _ =>
+      let eOk := targetExprUniformCollectives st.inWarpDiv bo && targetExprUniformCollectives st.inWarpDiv vi
+      let baseLv : DivLv :=
+        if st.inWarpDiv || st.warpDiv.contains tn then .warp
+        else if st.inCtaDiv || st.ctaOnly.contains tn then .cta
+        else .unif
+      let lv : DivLv := match baseLv with
+        | .warp => .warp
+        | _ =>
+          match baseLv.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly bo) with
+          | .warp => .warp
+          | l1 => l1.join (targetExprDivLevelD ws st.tidAliases 32 st.warpDiv st.ctaOnly vi)
+      let st1 := dsts.foldl (fun acc nm => tRecordDecl acc nm lv false) st
+      { st1 with ok := st.ok && eOk }
+    | .vecStore _ bo vi vals _ =>
+      let eOk :=
+        targetExprUniformCollectives st.inWarpDiv bo && targetExprUniformCollectives st.inWarpDiv vi &&
+        vals.all (targetExprUniformCollectives st.inWarpDiv)
+      { st with ok := st.ok && eOk }
+    | .ctaBarrier | .asyncCommit | .asyncWait _ | .blockReduce _ _ _ _ =>
+      { st with ok := st.ok && !st.inCtaDiv }
+    | .warpReduce _ | .tcMmaLoop _ | .tcMmaGridLoop _ =>
+      { st with ok := st.ok && !st.inWarpDiv }
+    | .unknownStmt _ => st
+
+def targetStmtsDivCheckD (ws : Nat) : Nat → TargetDivState → List TargetStmt → TargetDivState
+  | 0, st, _ => { st with ok := false }
+  | d + 1, st, stmts => stmts.foldl (targetStmtDivCheckD ws (targetStmtsDivCheckD ws d)) st
 
 def checkTargetUniformCollectives (tgt : TargetModule) : Bool :=
-  targetStmtsUniformCollectivesD 32 false tgt.body
+  match tgt.arch with
+  | .cpu => true
+  | _    => (targetStmtsDivCheckD tgt.launchWaveSize 32 initTargetDivState tgt.body).ok
 
 /-- Master decidable translation validator for emitted CPU C++ / CUDA `.cu` / ROCm `.hip`
     target source modules (enforcing FULL lockstep control-flow, loop bounds/strides,

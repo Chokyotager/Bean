@@ -57,14 +57,21 @@ test: runtime lean_core
 	python3 tests/test_nextgen_legacy_hw.py
 	python3 tests/test_bean_grad.py
 	python3 tests/test_bean_scans.py
-	python3 tests/test_torch_ops_and_triton.py
+	python3 tests/test_triton_emitter.py
 	python3 tests/test_bean_fuzz.py
 	python3 tests/test_section1_correctness_v03.py
 	python3 tests/test_tile_scan_and_fp4_v03.py
 	python3 tests/test_sched_ir_and_perf_v03.py
 	python3 tests/test_certified_opt_v03.py
 	python3 tests/test_adversarial_v03.py
+	python3 tests/test_strict_v1_batched_moe_fp8.py
+	python3 tests/test_strict_v1_exec_coverage.py
+	python3 tests/test_vjp_soundness_v03.py
+	python3 tests/test_universal_perf_and_backends_v03.py
 	python3 tests/test_release_gate_v03.py
+
+test_fast: runtime lean_core
+	python3 scripts/run_tests_parallel.py
 
 clean:
 	rm -rf $(BUILD) out src/__pycache__ runtime/__pycache__

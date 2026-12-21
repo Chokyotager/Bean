@@ -2537,7 +2537,7 @@ def _lower_row_block(
 
     else:
         # CPU: OpenMP parallel over outer `par` loop(s)
-        threads = int(sched[f"{p0.node_id}.threads"])
+        threads = int(sched.get(f"{p0.node_id}.threads", 16))
         row_body: List[KStmt] = []
         local_arr_subst: Dict[Tuple[str, Tuple[str, ...]], KExpr] = {}
         for st in inner_body:
@@ -4226,9 +4226,9 @@ def _lower_tiled_contract_fold(
 
     else:
         # CPU: OpenMP parallel over token blocks t0 += bt, streaming v0 += bv, AVX2 FMA cache-blocked K
-        threads = int(sched[f"{p0.node_id}.threads"])
-        bt = int(sched[f"{p0.node_id}.tile_m"])
-        bv = int(sched[f"{fold.node_id}.tile_chunk"])
+        threads = int(sched.get(f"{p0.node_id}.threads", 16))
+        bt = int(sched.get(f"{p0.node_id}.tile_m", 16))
+        bv = int(sched.get(f"{fold.node_id}.tile_chunk", 64))
         fast_math = False  # CPU uses exact std::exp / std::sqrt
 
         t_body: List[KStmt] = [
@@ -5526,9 +5526,9 @@ def _lower_par2d(
         )
 
     else:
-        threads = int(sched[f"{sched_p0.node_id}.threads"])
-        bm = int(sched[f"{p0.node_id}.tile_m"])
-        bn = int(sched[f"{p1.node_id}.tile_n"])
+        threads = int(sched.get(f"{sched_p0.node_id}.threads", 16))
+        bm = int(sched.get(f"{p0.node_id}.tile_m", 16))
+        bn = int(sched.get(f"{p1.node_id}.tile_n", 16))
 
         cell_body: List[KStmt] = []
         cell_ns = ns.copy()
@@ -8138,8 +8138,8 @@ def _lower_vector_fold(
 
     else:
         # CPU: OpenMP parallel over outer `par` loop(s) with stack-tiled vector accumulators
-        threads = int(sched[f"{p0.node_id}.threads"])
-        bc = int(sched[f"{fold.node_id}.tile_chunk"])
+        threads = int(sched.get(f"{p0.node_id}.threads", 16))
+        bc = int(sched.get(f"{fold.node_id}.tile_chunk", 64))
         d_tile = 64
 
         scalar_slots = []
