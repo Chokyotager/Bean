@@ -32,6 +32,46 @@ from bean_kir import (
 )
 
 
+from bean_hw import (
+    GpuHardwareInfo,
+    detect_cuda_hardware,
+    detect_rocm_hardware,
+    get_hardware_profile,
+    hardware_grid_stride_ctas,
+)
+
+
+def _resolve_grid_stride_ctas(
+    target: str,
+    hw_info: Optional[GpuHardwareInfo],
+    threads_per_cta: int,
+    *,
+    regs_per_thread: int = 64,
+    smem_bytes: int = 0,
+    wave_mult: int = 2,
+) -> int:
+    """Derive a hardware-aware grid-stride / persistent CTA count from `bean_hw`.
+
+    When an explicit `hw_info` is passed (e.g. cross-compiling for `sm_61` or `sm_90`),
+    its exact SM/CU count and occupancy limits are honoured without probing the host GPU.
+    """
+    hw = hw_info
+    if hw is None:
+        if target == "cuda":
+            hw = detect_cuda_hardware() or get_hardware_profile("sm_86")
+        elif target == "rocm":
+            hw = detect_rocm_hardware() or get_hardware_profile("gfx942")
+        else:
+            return 1
+    return hardware_grid_stride_ctas(
+        hw,
+        threads_per_cta=max(32, int(threads_per_cta)),
+        regs_per_thread=regs_per_thread,
+        smem_bytes=smem_bytes,
+        wave_mult=wave_mult,
+    )
+
+
 # ============================================================================
 # AST Introspection Helpers (Strictly Structural — Zero Operator Names!)
 # ============================================================================
@@ -752,6 +792,8 @@ def _infer_ml_scalar_dtype(
             return "bool"
         if e.op in ("floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr"):
             return "i32"
+        if e.op in ("+", "-", "*", "max", "min") and _is_int_expr(e.lhs, tp, ivs) and _is_int_expr(e.rhs, tp, ivs):
+            return "i32"
         return "f32"
     if isinstance(e, MaskExpr):
         if _is_int_expr(e, tp, ivs):
@@ -1447,6 +1489,7 @@ def lower_typed_program(
     target: str,
     sched: Dict[str, Any],
     q_vec: List[int],
+    hw_info: Optional[GpuHardwareInfo] = None,
 ) -> KernelModule:
     """Lower ANY valid TypedProgram -> Executable KernelModule without operator-name dispatch."""
     orig_prog = tp.program
@@ -1483,7 +1526,7 @@ def lower_typed_program(
     leaf_chain = _unwrap_leaf_pars(p0)
     if leaf_chain is not None and len(leaf_chain) >= 2:
         if len(leaf_chain) == 2 or find_contracts_in_stmt(leaf_chain[-1]):
-            km = _lower_par2d(tp, leaf_chain[-2], leaf_chain[-1], target, sched, q_vec, batch_pars=leaf_chain[:-2], init_ns=init_ns)
+            km = _lower_par2d(tp, leaf_chain[-2], leaf_chain[-1], target, sched, q_vec, batch_pars=leaf_chain[:-2], init_ns=init_ns, hw_info=hw_info)
             if leading_kstmts:
                 km.body = leading_kstmts + km.body
             km.program = orig_prog
@@ -1499,7 +1542,7 @@ def lower_typed_program(
     if vec_fold_lets:
         if len(vec_fold_lets) != 1:
             raise BeanCompileError(f"Expected 1 vector-valued tile_fold per block, found {len(vec_fold_lets)}")
-        km = _lower_vector_fold(tp, outer_pars, inner_body, vec_fold_lets[0], target, sched, q_vec)
+        km = _lower_vector_fold(tp, outer_pars, inner_body, vec_fold_lets[0], target, sched, q_vec, hw_info=hw_info)
         if leading_kstmts:
             km.body = leading_kstmts + km.body
         km.program = orig_prog
@@ -1507,25 +1550,28 @@ def lower_typed_program(
 
     contracts_all = find_contracts_in_stmt(p0)
 
-    # Pattern 2: 1+ outer `par` with a scalar `tile_fold` containing >= 1 `contract`
+    # Pattern 2 / Pattern 2B: 1+ outer `par` with contracting `tile_fold`(s) and optional inner `par` epilogue
     if contracts_all:
         contract_folds = [
             st.rhs for st in inner_body
             if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and find_contracts_in_expr(st.rhs)
         ]
+        has_inner_par_in_row = any(isinstance(st, ParStmt) for st in inner_body)
+        if contract_folds and (len(contract_folds) >= 2 or has_inner_par_in_row):
+            km = _lower_fused_gemm_row_epilogue(tp, outer_pars, inner_body, target, sched, q_vec, init_ns=init_ns, hw_info=hw_info)
+            if leading_kstmts:
+                km.body = leading_kstmts + km.body
+            km.program = orig_prog
+            return km
         if contract_folds:
-            if len(contract_folds) != 1:
-                raise BeanCompileError(
-                    f"Par with contractions requires exactly 1 contracting tile_fold, found {len(contract_folds)}"
-                )
-            km = _lower_tiled_contract_fold(tp, outer_pars, contract_folds[0], target, sched, q_vec)
+            km = _lower_tiled_contract_fold(tp, outer_pars, contract_folds[0], target, sched, q_vec, hw_info=hw_info)
             if leading_kstmts:
                 km.body = leading_kstmts + km.body
             km.program = orig_prog
             return km
 
     # Pattern 1: N-D Row-Block (1+ outer `par`, 0+ scalar `tile_fold`s, 0+ inner `par`/stores)
-    km = _lower_row_block(tp, outer_pars, inner_body, target, sched, q_vec, init_ns=init_ns)
+    km = _lower_row_block(tp, outer_pars, inner_body, target, sched, q_vec, init_ns=init_ns, hw_info=hw_info)
     if leading_kstmts:
         km.body = leading_kstmts + km.body
     km.program = orig_prog
@@ -1544,6 +1590,7 @@ def _lower_row_block(
     sched: Dict[str, Any],
     q_vec: List[int],
     init_ns: Optional[_NonScalarEnv] = None,
+    hw_info: Optional[GpuHardwareInfo] = None,
 ) -> KernelModule:
     prog = tp.program
     p0 = outer_pars[0]
@@ -1806,11 +1853,11 @@ def _lower_row_block(
                     body.extend(_build_scalar_path("sc"))
 
             if ew_grid_mode == "grid_stride_sm":
-                ew_grid_x = "164"
+                ew_grid_x = str(_resolve_grid_stride_ctas(target, hw_info, blk, regs_per_thread=48, wave_mult=1))
             elif ew_grid_mode == "grid_stride_2x":
-                ew_grid_x = "328"
+                ew_grid_x = str(_resolve_grid_stride_ctas(target, hw_info, blk, regs_per_thread=48, wave_mult=2))
             elif ew_grid_mode == "grid_stride_4x":
-                ew_grid_x = "656"
+                ew_grid_x = str(_resolve_grid_stride_ctas(target, hw_info, blk, regs_per_thread=48, wave_mult=4))
             else:
                 elems_per_cta = blk * eff_vw * ew_ept
                 ew_grid_x = f"({row_bound} + {elems_per_cta - 1}) / {elems_per_cta}"
@@ -2831,6 +2878,412 @@ def _collect_row_invariant_1d_loads(stmts: List[Stmt], result: Expr, row_var: st
     return found
 
 
+def _canonical_contract_key(
+    c: ContractExpr, ci: ContractInfo, col_var: str
+) -> Tuple[str, Tuple[str, ...], str, Tuple[str, ...], str]:
+    """Canonical key for deduplicating identical `contract(A[...], B[...]^T)` across folds & inner `par`s."""
+    def _norm_idx(ix: Optional[Expr]) -> str:
+        if ix is None:
+            return ":"
+        if isinstance(ix, VarRef):
+            return "__COL__" if ix.name == col_var else f"v:{ix.name}"
+        return repr(ix)
+    return (
+        ci.lhs_tensor,
+        tuple(_norm_idx(ix) for ix in c.lhs.indices),
+        ci.rhs_tensor,
+        tuple(_norm_idx(ix) for ix in c.rhs.indices),
+        ci.k_dim,
+    )
+
+
+def _emit_inline_contract_stmts(
+    c: ContractExpr,
+    ci: ContractInfo,
+    tp: TypedProgram,
+    vmap: Dict[str, KExpr],
+    target: str,
+    acc_name: str,
+    fast_math: bool,
+    simd_w: int = 8,
+    unroll_k: int = 4,
+) -> List[KStmt]:
+    """Lower a single `contract(A[..., :], B[..., :]^T)` into `acc_name` (f32 scalar)."""
+    lhs_p = tp.input_map[ci.lhs_tensor]
+    rhs_p = tp.input_map[ci.rhs_tensor]
+    lhs_pref = [_lower_index_expr(ix, tp, vmap, {}, fast_math) for ix in c.lhs.indices if ix is not None]
+    rhs_pref = [_lower_index_expr(ix, tp, vmap, {}, fast_math) for ix in c.rhs.indices if ix is not None]
+    k_dim = ci.k_dim
+    stmts: List[KStmt] = [KDeclScalar(acc_name, "f32", KLit(0.0, "f32"))]
+    if target == "cpu":
+        lhs_off = _u64_offset(lhs_p.shape, lhs_pref + [KLit(0, "i32")])
+        rhs_off = _u64_offset(rhs_p.shape, rhs_pref + [KLit(0, "i32")])
+        stmts.append(KAvx2DotAccum(
+            acc_var=KVar(acc_name),
+            lhs_tensor=ci.lhs_tensor, lhs_offset_u64=lhs_off,
+            rhs_tensor=ci.rhs_tensor, rhs_offset_u64=rhs_off,
+            k_len=KVar(k_dim), simd_width=simd_w,
+            lhs_dtype=lhs_p.dtype, rhs_dtype=rhs_p.dtype,
+        ))
+    else:
+        kv = f"_ck_{acc_name}"
+        la_off = _u64_offset(lhs_p.shape, lhs_pref + [KVar(kv)])
+        rb_off = _u64_offset(rhs_p.shape, rhs_pref + [KVar(kv)])
+        stmts.append(KLoop(
+            var=kv, start=KLit(0, "i32"), end=KVar(k_dim), step=KLit(1, "i32"),
+            body=[KAssign(
+                KVar(acc_name),
+                KFma(
+                    KLoadGmem(ci.lhs_tensor, la_off, dtype=lhs_p.dtype),
+                    KLoadGmem(ci.rhs_tensor, rb_off, dtype=rhs_p.dtype),
+                    KVar(acc_name),
+                ),
+            )],
+            unroll=unroll_k,
+        ))
+    return stmts
+
+
+def _lower_fused_gemm_row_epilogue(
+    tp: TypedProgram,
+    outer_pars: List[ParStmt],
+    inner_body: List[Stmt],
+    target: str,
+    sched: Dict[str, Any],
+    q_vec: List[int],
+    init_ns: Optional[_NonScalarEnv] = None,
+    hw_info: Optional[GpuHardwareInfo] = None,
+) -> KernelModule:
+    """Pattern 2B: Generic Fused GEMM + Row-Reduction & Quantisation Epilogue.
+
+    Supports any AST with 1+ outer `par` loops containing 1+ contracting `tile_fold`s
+    (e.g. RMSNorm `Sum`, LayerNorm `Welford`/`Product`, per-token FP8/INT8 `Max` absmax
+    scale, or combinations thereof) plus scalar epilogue stores (`Scale[m]`, `Rstd[m]`)
+    and 0+ inner `par` epilogue loops (`Y[m, n] := ...`) over the same column dimension.
+
+    Deduplicates identical contractions and uses a single-pass SMEM/stack row cache when
+    `N <= cache_max_n` (1× GEMM FLOPs, zero global `[M, N]` intermediate), with automatic
+    arbitrary-`N` streaming fallback and single-CTA row ownership (zero cross-CTA races).
+    """
+    prog = tp.program
+    p0 = outer_pars[0]
+    row_var = outer_pars[-1].var
+    fast_math = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+    cache_max_n = int(sched.get(f"{p0.node_id}.cache_max_n", 4096))
+    uses_atomic = any(
+        isinstance(st, StoreStmt) and st.is_atomic
+        for st in inner_body
+    ) or any(
+        isinstance(ist, StoreStmt) and ist.is_atomic
+        for st in inner_body if isinstance(st, ParStmt) for ist in st.body
+    )
+    atomic_outputs = _collect_atomic_outputs(p0)
+
+    # Identify the primary column dimension shared by contracting folds / inner `par`s
+    col_bound: Optional[str] = None
+    col_var_canon: str = "__col"
+    for st in inner_body:
+        if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and find_contracts_in_expr(st.rhs):
+            col_bound = st.rhs.bound
+            col_var_canon = st.rhs.var
+            break
+    if col_bound is None:
+        raise BeanCompileError("Fused GEMM row-epilogue lowering requires at least one contracting tile_fold")
+
+    # Collect unique canonical contractions whose column axis matches `col_bound`
+    canon_contracts: List[Tuple[Tuple[str, Tuple[str, ...], str, Tuple[str, ...], str], ContractExpr, str]] = []
+    canon_key_to_slot: Dict[Tuple[str, Tuple[str, ...], str, Tuple[str, ...], str], int] = {}
+    contract_id_to_slot: Dict[str, int] = {}
+
+    def _register_contracts_in(expr: Expr, cvar: str, cbound: str) -> None:
+        if cbound != col_bound:
+            return
+        for c in find_contracts_in_expr(expr):
+            ci = tp.contracts[c.node_id]
+            key = _canonical_contract_key(c, ci, cvar)
+            if key not in canon_key_to_slot:
+                slot = len(canon_contracts)
+                canon_key_to_slot[key] = slot
+                canon_contracts.append((key, c, cvar))
+            contract_id_to_slot[c.node_id] = canon_key_to_slot[key]
+
+    for st in inner_body:
+        if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+            _register_contracts_in(st.rhs, st.rhs.var, st.rhs.bound)
+        elif isinstance(st, ParStmt):
+            for ist in st.body:
+                if isinstance(ist, (LetStmt, StoreStmt)):
+                    _register_contracts_in(ist.rhs, st.var, st.bound)
+
+    n_unique_c = len(canon_contracts)
+    # Cap per-contract SMEM cache so total dynamic SMEM stays well within hardware limits (<= 32 KiB)
+    eff_cache_n = cache_max_n
+    if target in ("cuda", "rocm") and eff_cache_n > 0 and n_unique_c > 0:
+        max_elems_total = 8192  # 32 KiB f32 fits comfortably even on 48 KiB sm_61 Pascal!
+        eff_cache_n = min(eff_cache_n, max_elems_total // n_unique_c)
+
+    def _build_inner_stmts(
+        use_cache: bool,
+        is_gpu: bool,
+        blk: int,
+        ws: int,
+        unroll: int,
+        simd_w: int,
+        tag: str,
+    ) -> List[KStmt]:
+        out: List[KStmt] = []
+        # Step 0: If cached, cooperatively compute each unique contract ONCE across 0..col_bound
+        if use_cache and eff_cache_n > 0:
+            for slot, (_, c_rep, c_var_rep) in enumerate(canon_contracts):
+                ci = tp.contracts[c_rep.node_id]
+                nv = f"_cn_{slot}_{tag}"
+                acc_nm = f"_cg_{slot}_{tag}"
+                vmap_c = {c_var_rep: KVar(nv)}
+                c_body = _emit_inline_contract_stmts(
+                    c_rep, ci, tp, vmap_c, target, acc_nm, fast_math, simd_w=simd_w, unroll_k=unroll,
+                )
+                if is_gpu:
+                    c_body.append(KStoreSmem(
+                        f"sGemm_{slot}", None, KVar(nv), KVar(acc_nm),
+                        coop_threads=blk, coop_elems=eff_cache_n, dtype="f32",
+                    ))
+                    out.append(KLoop(nv, KVar("tid"), KVar(col_bound), KLit(blk, "i32"), c_body, unroll=1))
+                else:
+                    c_body.append(KAssign(KArrayRef(f"_ybuf_{slot}", [KVar(nv)]), KVar(acc_nm)))
+                    out.append(KLoop(nv, KLit(0, "i32"), KVar(col_bound), KLit(1, "i32"), c_body, unroll=1))
+            if is_gpu:
+                out.append(KCtaBarrier())
+
+        # Step 1: Execute `inner_body` in exact program order
+        for st_idx, st in enumerate(inner_body):
+            if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+                f = st.rhs
+                minfo = tp.monoids[f.node_id]
+                lse_fast = fast_math and ("OnlineLSE" in minfo.components)
+                state_vars = [KVar(t) for t in st.targets]
+                for i_t, tnm in enumerate(st.targets):
+                    sdt = "i32" if (i_t < len(minfo.state_types) and minfo.state_types[i_t] == "i32") else "f32"
+                    out.append(KDeclScalar(tnm, sdt, None))
+                out.append(KMonoidInit(minfo, state_vars))
+
+                # Build fold iteration body
+                f_body: List[KStmt] = []
+                cmap_f: Dict[str, KExpr] = {}
+                f_contracts = find_contracts_in_expr(f)
+                for ci_idx, fc in enumerate(f_contracts):
+                    if use_cache and fc.node_id in contract_id_to_slot:
+                        sl = contract_id_to_slot[fc.node_id]
+                        cmap_f[fc.node_id] = (
+                            KLoadSmem(f"sGemm_{sl}", None, KVar(f.var), dtype="f32")
+                            if is_gpu else KArrayRef(f"_ybuf_{sl}", [KVar(f.var)])
+                        )
+                    else:
+                        acc_nm = f"_fc_{st_idx}_{ci_idx}_{tag}"
+                        f_body.extend(_emit_inline_contract_stmts(
+                            fc, tp.contracts[fc.node_id], tp, {}, target, acc_nm, fast_math, simd_w=simd_w, unroll_k=unroll,
+                        ))
+                        cmap_f[fc.node_id] = KVar(acc_nm)
+
+                absent_lets_f = _collect_absent_lets(f.body_stmts)
+                for bst in f.body_stmts:
+                    assert isinstance(bst, LetStmt)
+                    if bst.targets[0] in absent_lets_f:
+                        continue
+                    f_body.append(KDeclScalar(
+                        bst.targets[0],
+                        _infer_ml_scalar_dtype(bst.rhs, tp),
+                        _lower_expr(bst.rhs, tp, {}, cmap_f, fast_math),
+                    ))
+                whole_act, res_unwrapped = _unwrap_absent_mask(f.result, absent_lets_f)
+                comp_exprs = _monoid_component_inputs(res_unwrapped, minfo)
+                comp_guards = [_unwrap_absent_mask(ce, absent_lets_f) for ce in comp_exprs]
+                if whole_act is None and all(cg is None for cg, _ in comp_guards):
+                    src_vars: List[KExpr] = []
+                    for comp, (_, ce_in) in zip(minfo.components, comp_guards):
+                        kv = _lower_expr(ce_in, tp, {}, cmap_f, fast_math)
+                        src_vars.extend(_monoid_comp_src_kexprs(comp, kv, KVar(f.var)))
+                    f_body.append(KMonoidCombine(minfo, state_vars, src_vars, fast_math=lse_fast))
+                else:
+                    pos_s = 0
+                    for comp, (cg, ce_in) in zip(minfo.components, comp_guards):
+                        eff_c = whole_act if cg is None else (cg if whole_act is None else BinOp("&&", whole_act, cg))
+                        c_ar = _monoid_comp_state_arity(comp)
+                        c_minfo = MonoidInfo(comp, (comp,), c_ar, 1)
+                        c_sv = state_vars[pos_s : pos_s + c_ar]
+                        pos_s += c_ar
+                        kv = _lower_expr(ce_in, tp, {}, cmap_f, fast_math)
+                        c_src = _monoid_comp_src_kexprs(comp, kv, KVar(f.var))
+                        comb_st = KMonoidCombine(c_minfo, c_sv, c_src, fast_math=lse_fast)
+                        if eff_c is not None:
+                            f_body.append(KIf(_lower_expr(eff_c, tp, {}, cmap_f, fast_math), uniformity="laneVarying", then_body=[comb_st]))
+                        else:
+                            f_body.append(comb_st)
+
+                if is_gpu:
+                    out.append(KLoop(
+                        var=f.var, start=KVar("tid"), end=KVar(f.bound), step=KLit(blk, "i32"),
+                        body=f_body, unroll=1, fold_monoid=minfo.name, fold_chunk_size=blk,
+                    ))
+                    out.append(KBlockReduce(
+                        monoid=minfo, state_vars=state_vars, smem_buf="sm_red",
+                        blk_size=blk, reduce_mode="smem_tree", fast_math=lse_fast, warp_size=ws,
+                    ))
+                else:
+                    out.append(KLoop(
+                        var=f.var, start=KLit(0, "i32"), end=KVar(f.bound), step=KLit(1, "i32"),
+                        body=f_body, unroll=1, fold_monoid=minfo.name, fold_chunk_size=1,
+                    ))
+            elif isinstance(st, LetStmt):
+                out.append(KDeclScalar(
+                    st.targets[0],
+                    _infer_ml_scalar_dtype(st.rhs, tp),
+                    _lower_expr(st.rhs, tp, {}, {}, fast_math),
+                ))
+            elif isinstance(st, StoreStmt):
+                op = tp.output_map[st.target]
+                kidxs = [_lower_index_expr(ix, tp, {}, {}, fast_math) for ix in st.indices]
+                st_k = KStoreGmem(
+                    tensor=st.target, offset_u64=_u64_offset(op.shape, kidxs),
+                    val=_lower_expr(st.rhs, tp, {}, {}, fast_math),
+                    dtype=op.dtype, is_atomic=st.is_atomic,
+                    ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
+                )
+                if is_gpu:
+                    out.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=[st_k]))
+                else:
+                    out.append(st_k)
+            elif isinstance(st, ParStmt):
+                p_body: List[KStmt] = []
+                cmap_p: Dict[str, KExpr] = {}
+                p_contracts: List[ContractExpr] = []
+                for ist in st.body:
+                    if isinstance(ist, (LetStmt, StoreStmt)):
+                        p_contracts.extend(find_contracts_in_expr(ist.rhs))
+                for ci_idx, pc in enumerate(p_contracts):
+                    if pc.node_id in cmap_p:
+                        continue
+                    if use_cache and pc.node_id in contract_id_to_slot:
+                        sl = contract_id_to_slot[pc.node_id]
+                        cmap_p[pc.node_id] = (
+                            KLoadSmem(f"sGemm_{sl}", None, KVar(st.var), dtype="f32")
+                            if is_gpu else KArrayRef(f"_ybuf_{sl}", [KVar(st.var)])
+                        )
+                    else:
+                        acc_nm = f"_pc_{st_idx}_{ci_idx}_{tag}"
+                        p_body.extend(_emit_inline_contract_stmts(
+                            pc, tp.contracts[pc.node_id], tp, {}, target, acc_nm, fast_math, simd_w=simd_w, unroll_k=unroll,
+                        ))
+                        cmap_p[pc.node_id] = KVar(acc_nm)
+                for ist in st.body:
+                    if isinstance(ist, LetStmt):
+                        p_body.append(KDeclScalar(
+                            ist.targets[0],
+                            _infer_ml_scalar_dtype(ist.rhs, tp),
+                            _lower_expr(ist.rhs, tp, {}, cmap_p, fast_math),
+                        ))
+                    elif isinstance(ist, StoreStmt):
+                        op = tp.output_map[ist.target]
+                        kidxs = [_lower_index_expr(ix, tp, {}, cmap_p, fast_math) for ix in ist.indices]
+                        p_body.append(KStoreGmem(
+                            tensor=ist.target, offset_u64=_u64_offset(op.shape, kidxs),
+                            val=_lower_expr(ist.rhs, tp, {}, cmap_p, fast_math),
+                            dtype=op.dtype, is_atomic=ist.is_atomic,
+                            ownership=OutputOwnership("row_block_cols", blk if is_gpu else 1, 1, 1, blk if is_gpu else 1, ist.is_atomic),
+                        ))
+                if is_gpu:
+                    out.append(KLoop(
+                        var=st.var, start=KVar("tid"), end=KVar(st.bound), step=KLit(blk, "i32"),
+                        body=p_body, unroll=1,
+                    ))
+                else:
+                    out.append(KLoop(
+                        var=st.var, start=KLit(0, "i32"), end=KVar(st.bound), step=KLit(1, "i32"),
+                        body=p_body, unroll=1,
+                    ))
+        return out
+
+    body: List[KStmt] = []
+    if target in ("cuda", "rocm"):
+        ws = int(sched.get(f"{p0.node_id}.wave_size", 64)) if target == "rocm" else 32
+        blk = int(sched.get(f"{p0.node_id}.block_size", 256))
+        unroll = int(sched.get(f"{p0.node_id}.unroll", 4))
+        max_ar = max(
+            (tp.monoids[st.rhs.node_id].state_arity for st in inner_body if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr)),
+            default=1,
+        )
+        body.append(KDeclScalar("tid", "i32", KVar("threadIdx.x")))
+        body.append(KDeclSmem("sm_red", "f32", elems_per_stage=max(1, max_ar * max(1, blk)), stages=1, dynamic=False))
+        if eff_cache_n > 0:
+            for slot in range(n_unique_c):
+                body.append(KDeclSmem(f"sGemm_{slot}", "f32", elems_per_stage=eff_cache_n, stages=1, dynamic=True))
+
+        if len(outer_pars) == 1:
+            body.append(KDeclScalar(outer_pars[0].var, "i32", KVar("blockIdx.x")))
+            body.append(KEarlyReturn(KBinOp(">=", KVar(outer_pars[0].var), KVar(outer_pars[0].bound)), uniformity="ctaUniform"))
+            grid_x_expr = outer_pars[0].bound
+        else:
+            tot_kexpr: KExpr = KVar(outer_pars[0].bound)
+            for opar in outer_pars[1:]:
+                tot_kexpr = KBinOp("*", tot_kexpr, KVar(opar.bound))
+            body.append(KDeclScalar("_flat_bid", "i32", KVar("blockIdx.x")))
+            body.append(KDeclScalar("_total_blks", "i32", tot_kexpr))
+            body.append(KEarlyReturn(KBinOp(">=", KVar("_flat_bid"), KVar("_total_blks")), uniformity="ctaUniform"))
+            body.append(KDeclScalar("_rem", "i32", KVar("_flat_bid")))
+            for opar in reversed(outer_pars[1:]):
+                body.append(KDeclScalar(opar.var, "i32", KBinOp("%", KVar("_rem"), KVar(opar.bound))))
+                body.append(KAssign(KVar("_rem"), KBinOp("/", KVar("_rem"), KVar(opar.bound))))
+            body.append(KDeclScalar(outer_pars[0].var, "i32", KVar("_rem")))
+            grid_x_expr = " * ".join(opar.bound for opar in outer_pars)
+
+        if eff_cache_n > 0:
+            body.append(KIf(
+                KBinOp("<=", KVar(col_bound), KLit(eff_cache_n, "i32")),
+                uniformity="ctaUniform",
+                then_body=_build_inner_stmts(True, True, blk, ws, unroll, 1, "c"),
+                else_body=_build_inner_stmts(False, True, blk, ws, unroll, 1, "s"),
+            ))
+        else:
+            body.extend(_build_inner_stmts(False, True, blk, ws, unroll, 1, "s"))
+
+        launch = LaunchMeta(
+            target=target, grid_expr=(grid_x_expr, "1", "1"), block_dims=(blk, 1, 1),
+            dynamic_smem_bytes=_compute_dyn_smem_bytes(body), threads_per_cta=blk,
+            uses_atomic=uses_atomic, atomic_outputs=atomic_outputs, warp_size=ws,
+        )
+    else:
+        threads = int(sched.get(f"{p0.node_id}.threads", 16))
+        simd_w = int(sched.get(f"{p0.node_id}.simd_width", 8))
+        row_body: List[KStmt] = []
+        if eff_cache_n > 0:
+            for slot in range(n_unique_c):
+                row_body.append(KDeclArray(f"_ybuf_{slot}", "f32", [eff_cache_n]))
+            row_body.append(KIf(
+                KBinOp("<=", KVar(col_bound), KLit(eff_cache_n, "i32")),
+                uniformity="ctaUniform",
+                then_body=_build_inner_stmts(True, False, 1, 32, 1, simd_w, "c"),
+                else_body=_build_inner_stmts(False, False, 1, 32, 1, simd_w, "s"),
+            ))
+        else:
+            row_body.extend(_build_inner_stmts(False, False, 1, 32, 1, simd_w, "s"))
+        cur = row_body
+        for idx_o, opar in enumerate(reversed(outer_pars)):
+            is_outermost = (idx_o == len(outer_pars) - 1)
+            cur = [KLoop(opar.var, KLit(0, "i32"), KVar(opar.bound), KLit(1, "i32"), cur, is_omp=is_outermost, omp_threads=threads if is_outermost else 1)]
+        body.extend(cur)
+        launch = LaunchMeta(
+            target="cpu", grid_expr=("1", "1", "1"), block_dims=(1, 1, 1),
+            dynamic_smem_bytes=0, threads_per_cta=threads,
+            uses_atomic=uses_atomic, atomic_outputs=atomic_outputs, warp_size=32,
+        )
+
+    return KernelModule(
+        name=prog.name, target=target, program=prog,
+        params=prog.all_params(), dim_args=tp.dims, launch=launch,
+        body=body, sched_dict=sched, q_vec=list(q_vec),
+        output_ast_exprs=_collect_output_ast_exprs(tp),
+    )
+
+
 def _lower_tiled_contract_fold(
     tp: TypedProgram,
     outer_pars: List[ParStmt],
@@ -2838,6 +3291,7 @@ def _lower_tiled_contract_fold(
     target: str,
     sched: Dict[str, Any],
     q_vec: List[int],
+    hw_info: Optional[GpuHardwareInfo] = None,
 ) -> KernelModule:
     prog = tp.program
     p0 = outer_pars[0]
@@ -3275,7 +3729,10 @@ def _lower_tiled_contract_fold(
                 p_body: List[KStmt] = [KDeclScalar("t_base", "i32", KBinOp("*", KVar("_ptile"), KLit(bt_tc, "i32")))]
                 p_body.extend(_build_p2_tc_block())
                 body.append(KLoop("_ptile", KVar("blockIdx.x"), KVar("_total_m_tiles"), KVar("gridDim.x"), p_body))
-                grid_x_p2 = "164"
+                grid_x_p2 = str(_resolve_grid_stride_ctas(
+                    target, hw_info, thr_tc, regs_per_thread=96,
+                    smem_bytes=_compute_dyn_smem_bytes(body), wave_mult=2,
+                ))
             else:
                 body.append(KDeclScalar("t_base", "i32", KBinOp("*", KVar("blockIdx.x"), KLit(bt_tc, "i32"))))
                 body.append(KEarlyReturn(KBinOp(">=", KVar("t_base"), KVar(row_bound)), uniformity="ctaUniform"))
@@ -3958,6 +4415,7 @@ def _lower_par2d(
     q_vec: List[int],
     batch_pars: Optional[List[ParStmt]] = None,
     init_ns: Optional[_NonScalarEnv] = None,
+    hw_info: Optional[GpuHardwareInfo] = None,
 ) -> KernelModule:
     prog = tp.program
     bpars = list(batch_pars or [])
@@ -4639,7 +5097,10 @@ def _lower_par2d(
                 ]
                 ptile_body.extend(_build_tile_exec())
                 body.append(KLoop("_ptile", KVar("blockIdx.x"), KVar("_total_tiles"), KVar("gridDim.x"), ptile_body))
-                grid_xy = ("164", "1")
+                grid_xy = (str(_resolve_grid_stride_ctas(
+                    target, hw_info, thr, regs_per_thread=96,
+                    smem_bytes=_compute_dyn_smem_bytes(body), wave_mult=2,
+                )), "1")
             elif cta_order in ("swizzle2", "swizzle4", "swizzle8"):
                 grp_w = int(cta_order.replace("swizzle", ""))
                 body.append(KDeclScalar("_grid_m", "i32", KBinOp("/", KBinOp("+", KVar(m_bound), KLit(bm - 1, "i32")), KLit(bm, "i32"))))
@@ -5166,6 +5627,7 @@ def _lower_vector_fold(
     target: str,
     sched: Dict[str, Any],
     q_vec: List[int],
+    hw_info: Optional[GpuHardwareInfo] = None,
 ) -> KernelModule:
     prog = tp.program
     p0 = outer_pars[0]
@@ -5936,7 +6398,10 @@ def _lower_vector_fold(
                 pq_b: List[KStmt] = [KDeclScalar("q_base", "i32", KBinOp("*", KVar("_ptile"), KLit(bq, "i32")))]
                 pq_b.extend(_build_p4_mq_block())
                 body.append(KLoop("_ptile", KVar("blockIdx.x"), KVar("_total_q_tiles"), KVar("gridDim.x"), pq_b))
-                grid_x_p4 = "164"
+                grid_x_p4 = str(_resolve_grid_stride_ctas(
+                    target, hw_info, thr_mq, regs_per_thread=96,
+                    smem_bytes=_compute_dyn_smem_bytes(body), wave_mult=2,
+                ))
             else:
                 body.append(KDeclScalar("q_base", "i32", KBinOp("*", KVar("blockIdx.x"), KLit(bq, "i32"))))
                 body.append(KEarlyReturn(KBinOp(">=", KVar("q_base"), KVar(q_bound)), uniformity="ctaUniform"))
@@ -6510,6 +6975,8 @@ def _infer_alg_scalar_dtype(e: Expr, tp: TypedProgram, int_vars: Set[str], bool_
         if e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
             return "bool"
         if e.op in ("floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr"):
+            return "i32"
+        if e.op in ("+", "-", "*", "max", "min") and _is_int_expr(e.lhs, tp, int_vars) and _is_int_expr(e.rhs, tp, int_vars):
             return "i32"
         return "f32"
     if isinstance(e, MaskExpr):

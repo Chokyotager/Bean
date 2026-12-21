@@ -185,6 +185,8 @@ structure KLaunch where
   usesAtomic       : Bool := false
   atomicOutputs    : List String := []
   warpSize         : Nat := 32
+  gridXExpr        : String := "1"
+  gridYExpr        : String := "1"
   gridZExpr        : String := "1"
   deriving DecidableEq, Repr
 
@@ -950,8 +952,34 @@ end
 def checkBoundsOwnershipKIR (kir : KProgram) (hw : HWContract) : Bool :=
   checkBoundsStmts kir hw kir.body
 
+/-- Pure kernel-reducible check that a launch grid expression is non-empty and not
+    statically zero or negative (rejects `grid = (0, 1, 1)` or `(-1, 1, 1)`). -/
+def checkGridExprPositive (s : String) : Bool :=
+  match s.toList.dropWhile (fun c => c == ' ' || c == '\t' || c == '\n') with
+  | [] => false
+  | '-' :: _ => false
+  | ['0'] => false
+  | '0' :: ' ' :: _ => false
+  | _ => true
+
 def checkLaunchKIR (kir : KProgram) (hw : HWContract) : Bool :=
-  hw.checkLaunch kir.launch.target kir.launch.warpSize kir.launch.threadsPerCta kir.launch.dynamicSmemBytes
+  hw.checkLaunch kir.launch.target kir.launch.warpSize kir.launch.threadsPerCta kir.launch.dynamicSmemBytes &&
+  (kir.launch.blockX > 0 && kir.launch.blockY > 0 && kir.launch.blockZ > 0 &&
+   (decide (kir.launch.target = .cpu) || kir.launch.blockX * kir.launch.blockY * kir.launch.blockZ == kir.launch.threadsPerCta)) &&
+  checkGridExprPositive kir.launch.gridXExpr &&
+  checkGridExprPositive kir.launch.gridYExpr &&
+  checkGridExprPositive kir.launch.gridZExpr
+
+theorem checkLaunchKIR_sound (kir : KProgram) (hw : HWContract) (h : checkLaunchKIR kir hw = true) :
+    hw.checkLaunch kir.launch.target kir.launch.warpSize kir.launch.threadsPerCta kir.launch.dynamicSmemBytes = true ∧
+    kir.launch.blockX > 0 ∧ kir.launch.blockY > 0 ∧ kir.launch.blockZ > 0 ∧
+    (kir.launch.target = .cpu ∨ kir.launch.blockX * kir.launch.blockY * kir.launch.blockZ = kir.launch.threadsPerCta) ∧
+    checkGridExprPositive kir.launch.gridXExpr = true ∧
+    checkGridExprPositive kir.launch.gridYExpr = true ∧
+    checkGridExprPositive kir.launch.gridZExpr = true := by
+  unfold checkLaunchKIR at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  exact ⟨h.1.1.1.1, h.1.1.1.2.1.1.1, h.1.1.1.2.1.1.2, h.1.1.1.2.1.2, h.1.1.1.2.2, h.1.1.2, h.1.2, h.2⟩
 
 /-- Master IR-derived safety bundle (ALL 5 safety checks derived purely from executable `KProgram`). -/
 def checkKIRSafety (kir : KProgram) (fp : FPContract) (hw : HWContract) : Bool :=
@@ -970,9 +998,9 @@ theorem checkKIRSafety_sound (kir : KProgram) (fp : FPContract) (hw : HWContract
     checkSmemSwizzleKIR kir hw = true ∧
     checkBoundsOwnershipKIR kir hw = true ∧
     hw.checkLaunch kir.launch.target kir.launch.warpSize kir.launch.threadsPerCta kir.launch.dynamicSmemBytes = true := by
-  unfold checkKIRSafety checkDeadlockFreeKIR checkPrecisionKIR checkLaunchKIR at h
+  unfold checkKIRSafety checkDeadlockFreeKIR checkPrecisionKIR at h
   simp only [Bool.and_eq_true] at h
-  exact ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
+  exact ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, (checkLaunchKIR_sound kir hw h.2).1⟩
 
 /-! ### 4. Authoritative Executable Semantics for Algorithmic KernelIR (Pattern 5) -/
 

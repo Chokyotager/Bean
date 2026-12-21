@@ -311,12 +311,14 @@ def quantize_f8e5m2(x: float) -> float:
 
 
 def quantize_i8_int(x: float) -> int:
-    q = int(_c_round(float(x)))
+    xf = _check_finite(float(x), f"i8({x})", fault="nonfinite_intermediate")
+    q = int(_c_round(xf))
     return -128 if q < -128 else (127 if q > 127 else q)
 
 
 def quantize_u8_int(x: float) -> int:
-    q = int(_c_round(float(x)))
+    xf = _check_finite(float(x), f"u8({x})", fault="nonfinite_intermediate")
+    q = int(_c_round(xf))
     return 0 if q < 0 else (255 if q > 255 else q)
 
 
@@ -338,8 +340,10 @@ def unpack_i4_hi(b: int) -> int:
 
 
 def pack_i4x2(lo: float, hi: float) -> int:
-    lo_i = int(_c_round(float(lo)))
-    hi_i = int(_c_round(float(hi)))
+    lo_f = _check_finite(float(lo), f"pack_i4x2 lo({lo})", fault="nonfinite_intermediate")
+    hi_f = _check_finite(float(hi), f"pack_i4x2 hi({hi})", fault="nonfinite_intermediate")
+    lo_i = int(_c_round(lo_f))
+    hi_i = int(_c_round(hi_f))
     lo_i = -8 if lo_i < -8 else (7 if lo_i > 7 else lo_i)
     hi_i = -8 if hi_i < -8 else (7 if hi_i > 7 else hi_i)
     return (lo_i & 0xF) | ((hi_i & 0xF) << 4)
@@ -1116,15 +1120,19 @@ def _interpret_core(
             if op_name == "straight_through":
                 return _check_finite(float(l), "straight_through")
             if op_name == "floordiv":
-                ri = int(r)
+                li, ri = int(l), int(r)
                 if ri == 0:
                     raise BeanNumericalDomainError("div_by_zero", f"integer floor division by zero ({l} floordiv 0)")
-                return int(int(l) // ri)
+                if li == -2147483648 and ri == -1:
+                    raise BeanNumericalDomainError("int32_overflow", "integer floor division INT_MIN // -1 overflow")
+                return int(li // ri)
             if op_name == "mod":
-                ri = int(r)
+                li, ri = int(l), int(r)
                 if ri == 0:
                     raise BeanNumericalDomainError("div_by_zero", f"integer modulo by zero ({l} mod 0)")
-                return int(int(l) % ri)
+                if li == -2147483648 and ri == -1:
+                    raise BeanNumericalDomainError("int32_overflow", "integer modulo INT_MIN mod -1 overflow")
+                return int(li % ri)
             if op_name == "bit_and":
                 return _to_i32(int(l) & int(r))
             if op_name == "bit_or":

@@ -1,13 +1,16 @@
 """Compile-Time Dtype/Mode Specialisation, Multi-Schedule Pareto Archive Export (`.cuh` / `.so`),
-Verified Workload-Aware Dispatch, and PyTorch Integration for Bean.
+Verified Workload-Aware & Per-Parameter ABI Dispatch, and PyTorch Integration for Bean.
 
 Design invariants:
   - Strictly non-destructive: original `.bean` ASTs, `.gbean` byte genomes, and schedules are
     NEVER mutated.
-  - Zero operator-specific hardcoding: works for ANY typed ML `BeanProgram` across `f32`,
-    `f16`, and `bf16` tensor dtypes and arbitrary `i32`/scalar compile-time mode constants.
-  - Fail-closed dispatch & verification: rejects unknown dtypes, invalid rules, missing default
-    fallbacks, and (under `require_strict=True`) any variant failing Lean 4 `strict_v1` checks.
+  - Zero operator-specific hardcoding: works for ANY typed ML `BeanProgram` across all
+    supported tensor dtypes (`f32`, `f16`, `bf16`, `f8e4m3`, `f8e5m2`, `i8`, `u8`, `i4x2`,
+    `i32`) and arbitrary `i32`/scalar compile-time mode constants.
+  - Fail-closed dispatch & verification: rejects unknown dtypes, invalid rules, duplicate or
+    ambiguous dispatch rules, missing default fallbacks, undersized tensor buffers (`rc == -4`),
+    and (under `require_strict=True`) any variant failing Lean 4 `strict_v1` checks or holding
+    a stale certificate after post-verification mutation.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from bean_ast import (
     Param, ParStmt, PopOpExpr, RandExpr, SafeIdxExpr, Stmt, StoreStmt,
     TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
-from bean_typecheck import FLOAT_DTYPES, SUPPORTED_DTYPES, TypedProgram, typecheck_program
+from bean_typecheck import DTYPE_SPECS, FLOAT_DTYPES, SUPPORTED_DTYPES, TypedProgram, typecheck_program
 from bean_opt import OptConfig, optimize_program
 from bean_sched import ScheduleSchema, derive_schedule_schema
 from bean_lower import lower_typed_program
@@ -49,6 +52,25 @@ DTYPE_CODE: Dict[str, int] = {
     "f8e4m3": 3, "f8e5m2": 4, "i8": 5, "u8": 6, "i4x2": 7, "i32": 8,
 }
 CODE_TO_DTYPE: Dict[int, str] = {v: k for k, v in DTYPE_CODE.items()}
+DTYPE_ITEMSIZE: Dict[str, int] = {
+    k: int(DTYPE_SPECS[k].byte_size) for k in DTYPE_CODE
+}
+
+
+def canonical_abi_signature_key(
+    param_dtypes: Union[Dict[str, str], Sequence[Tuple[str, str]]],
+) -> str:
+    """Return a canonical, order-preserving ABI signature string for a parameter dtype mapping."""
+    items = list(param_dtypes.items()) if isinstance(param_dtypes, dict) else list(param_dtypes)
+    return ",".join(f"{name}:{dt}" for name, dt in items)
+
+
+def ordered_param_dtypes_for_program(
+    prog: BeanProgram,
+    dtype_map: Dict[str, str],
+) -> Dict[str, str]:
+    """Return an ordered `{param_name: dtype}` dict covering EVERY input/output/state of `prog`."""
+    return {p.name: dtype_map[p.name] for p in prog.all_params()}
 
 
 # ============================================================================
@@ -157,6 +179,10 @@ class SpecializedProgram:
     source_hash: str
     specialized_hash: str
 
+    @property
+    def abi_signature_key(self) -> str:
+        return canonical_abi_signature_key(self.dtype_map)
+
 
 def specialize_program(
     prog: BeanProgram,
@@ -168,7 +194,7 @@ def specialize_program(
     optimize: bool = True,
     variant_suffix: str = "",
 ) -> SpecializedProgram:
-    """Specialize `prog` for concrete tensor dtypes (`f32`/`f16`/`bf16`) and compile-time scalar modes.
+    """Specialize `prog` for concrete tensor dtypes (`f32`/`f16`/`bf16`/etc.) and compile-time scalar modes.
 
     Strictly non-destructive: `prog` is never mutated. When `optimize=True`, folds constant
     mode guards (e.g., `causal=1` folds `causal == 0 || kv <= q` -> `kv <= q`, unlocking
@@ -235,12 +261,13 @@ def specialize_program(
     plans = tuple(collect_program_skip_plans(tp))
     eff_fdt = uniform_float_dtype or next((p.dtype for p in new_inputs if p.shape and p.dtype in FLOAT_DTYPES), "f32")
     spec_hash = hashlib.sha256(format_bean(spec_prog).encode("utf-8")).hexdigest()[:16]
+    ordered_dmap = {p.name: p.dtype for p in new_inputs + new_outputs + new_states}
     return SpecializedProgram(
         original_program=prog,
         specialized_program=spec_prog,
         typed_program=tp,
         float_dtype=eff_fdt,
-        dtype_map={p.name: p.dtype for p in new_inputs + new_outputs},
+        dtype_map=ordered_dmap,
         mode_consts=mconsts,
         preserve_abi=preserve_abi,
         skip_plans=plans,
@@ -250,19 +277,28 @@ def specialize_program(
 
 
 # ============================================================================
-# 2. Workload-Aware Dispatch Rules & Multi-Schedule Pareto Archive
+# 2. Workload-Aware & Per-Parameter ABI Dispatch Rules + Pareto Archive
 # ============================================================================
 
 @dataclass(frozen=True)
 class WorkloadRule:
-    """Declarative workload dispatch predicate over tensor dtype, optional per-parameter dtypes,
-    `i32` scalars, and dim ranges."""
+    """Declarative workload dispatch predicate over tensor dtype, complete ordered per-parameter
+    ABI dtypes, `i32` scalars, and dim ranges."""
 
     dtype: str = "f32"
     mode_eq: Dict[str, int] = field(default_factory=dict)
     dim_bounds: Dict[str, Tuple[Optional[int], Optional[int]]] = field(default_factory=dict)
     is_default: bool = False
     param_dtypes: Dict[str, str] = field(default_factory=dict)
+    explicit_param_dtypes: Optional[bool] = None
+
+    def __post_init__(self) -> None:
+        if self.explicit_param_dtypes is None:
+            object.__setattr__(self, "explicit_param_dtypes", bool(self.param_dtypes))
+
+    @property
+    def abi_signature_key(self) -> str:
+        return canonical_abi_signature_key(self.param_dtypes)
 
     def validate(
         self,
@@ -318,14 +354,21 @@ class WorkloadRule:
         self,
         dims: Dict[str, int],
         scalars: Optional[Dict[str, Any]] = None,
-        dtype: str = "f32",
-        param_dtypes: Optional[Dict[str, str]] = None,
+        dtype: Optional[str] = "f32",
+        param_dtypes: Optional[Union[Dict[str, str], Sequence[str]]] = None,
     ) -> bool:
-        if dtype != self.dtype:
+        if dtype is not None and dtype != self.dtype:
             return False
         if param_dtypes is not None and self.param_dtypes:
-            for pk, pdt in self.param_dtypes.items():
-                if pk in param_dtypes and param_dtypes[pk] != pdt:
+            if isinstance(param_dtypes, dict):
+                for pk, pdt in param_dtypes.items():
+                    if pk not in self.param_dtypes or self.param_dtypes[pk] != pdt:
+                        return False
+            else:
+                expected_seq = list(self.param_dtypes.values())
+                if len(param_dtypes) != len(expected_seq):
+                    return False
+                if any(a != b for a, b in zip(param_dtypes, expected_seq)):
                     return False
         sc = scalars or {}
         for k, v in self.mode_eq.items():
@@ -352,16 +395,62 @@ class WorkloadRule:
                 parts.append(f"({d} <= {int(hi)})")
         return " && ".join(parts)
 
+    def to_c_abi_cond(self, param_order: Sequence[str]) -> str:
+        parts = [
+            f"(param_dtypes[{idx}] == {DTYPE_CODE[self.param_dtypes[pname]]})"
+            for idx, pname in enumerate(param_order)
+        ]
+        for k, v in sorted(self.mode_eq.items()):
+            parts.append(f"({k} == {int(v)})")
+        for d, (lo, hi) in sorted(self.dim_bounds.items()):
+            if lo is not None:
+                parts.append(f"({d} >= {int(lo)})")
+            if hi is not None:
+                parts.append(f"({d} <= {int(hi)})")
+        return " && ".join(parts) if parts else "true"
+
     def to_dict(self) -> Dict[str, Any]:
-        d = {
+        d: Dict[str, Any] = {
             "dtype": self.dtype,
             "mode_eq": dict(self.mode_eq),
             "dim_bounds": {k: [lo, hi] for k, (lo, hi) in self.dim_bounds.items()},
             "is_default": self.is_default,
         }
         if self.param_dtypes:
-            d["param_dtypes"] = dict(sorted(self.param_dtypes.items()))
+            d["param_dtypes"] = dict(self.param_dtypes)
+            d["abi_signature_key"] = self.abi_signature_key
         return d
+
+
+def _rules_can_overlap(
+    r1: WorkloadRule,
+    r2: WorkloadRule,
+    *,
+    check_param_dtypes: bool = True,
+) -> bool:
+    """Return True iff there exists a runtime `(param_dtypes/dtype, scalars, dims)` matching BOTH `r1` and `r2`."""
+    if check_param_dtypes:
+        if r1.param_dtypes != r2.param_dtypes:
+            return False
+    else:
+        if r1.dtype != r2.dtype:
+            return False
+
+    for k in (r1.mode_eq.keys() & r2.mode_eq.keys()):
+        if int(r1.mode_eq[k]) != int(r2.mode_eq[k]):
+            return False
+
+    for d in (r1.dim_bounds.keys() & r2.dim_bounds.keys()):
+        lo1, hi1 = r1.dim_bounds[d]
+        lo2, hi2 = r2.dim_bounds[d]
+        lo_vals = [x for x in (lo1, lo2) if x is not None]
+        hi_vals = [x for x in (hi1, hi2) if x is not None]
+        eff_lo = max(lo_vals) if lo_vals else 0
+        eff_hi = min(hi_vals) if hi_vals else None
+        if eff_hi is not None and eff_lo > eff_hi:
+            return False
+
+    return True
 
 
 @dataclass
@@ -386,9 +475,18 @@ class ParetoVariant:
     strict_fp_contract: str = ""
     strict_hw_contract: str = ""
     dtype_map: Dict[str, str] = field(default_factory=dict)
+    param_dtypes: Dict[str, str] = field(default_factory=dict)
+    abi_signature_key: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.param_dtypes and self.specialized is not None:
+            self.param_dtypes = dict(self.specialized.dtype_map)
+        if not self.abi_signature_key and self.param_dtypes:
+            self.abi_signature_key = canonical_abi_signature_key(self.param_dtypes)
 
     def to_manifest_entry(self, idx: int, base_name: str) -> Dict[str, Any]:
         km = self.kernel_module
+        ordered_pdt = dict(self.param_dtypes or self.specialized.dtype_map)
         return {
             "index": idx,
             "variant_id": self.variant_id,
@@ -396,7 +494,9 @@ class ParetoVariant:
             "target": self.target,
             "dtype": self.dtype,
             "dtype_map": dict(sorted(self.dtype_map.items())),
-            "param_dtypes": dict(sorted(self.specialized.dtype_map.items())),
+            "param_dtypes": ordered_pdt,
+            "param_itemsize_bytes": {k: DTYPE_ITEMSIZE[v] for k, v in ordered_pdt.items()},
+            "abi_signature_key": self.abi_signature_key or canonical_abi_signature_key(ordered_pdt),
             "atomic_outputs": list(km.launch.atomic_outputs),
             "mode_consts": dict(self.mode_consts),
             "schedule_q": list(self.schedule_q),
@@ -424,8 +524,9 @@ def _variant_strict_binding_digest(
     hw_contract: str,
 ) -> str:
     """Compute a tamper-evident SHA-256 digest binding a strict certificate to the EXACT
-    base program, specialized AST, per-parameter dtype map, KIR fingerprint & launch geometry,
-    emitted target source, configuration, hardware/FP contracts, and dispatch rule."""
+    base program, specialized AST, complete ordered per-parameter ABI dtype map, KIR
+    fingerprint & launch geometry, emitted target source, schedule, hardware/FP contracts,
+    and dispatch rule."""
     km = v.kernel_module
     payload = {
         "base_program": format_bean(base_prog),
@@ -433,11 +534,14 @@ def _variant_strict_binding_digest(
         "target": v.target,
         "dtype": v.dtype,
         "dtype_map": dict(sorted(v.dtype_map.items())),
-        "spec_dtype_map": dict(sorted(v.specialized.dtype_map.items())),
+        "param_dtypes": list(v.param_dtypes.items()),
+        "abi_signature_key": v.abi_signature_key,
+        "spec_dtype_map": list(v.specialized.dtype_map.items()),
         "mode_consts": dict(sorted(v.mode_consts.items())),
         "schedule_q": list(v.schedule_q),
         "schedule_dict": dict(sorted((k, str(val)) for k, val in v.schedule_dict.items())),
         "rule": v.rule.to_dict(),
+        "rule_explicit_param_dtypes": bool(v.rule.explicit_param_dtypes),
         "spec_program": format_bean(v.specialized.specialized_program),
         "spec_float_dtype": v.specialized.float_dtype,
         "spec_mode_consts": dict(sorted(v.specialized.mode_consts.items())),
@@ -469,7 +573,9 @@ def _archive_strict_binding_digest(archive: "ParetoArchive") -> str:
             "rule": v.rule.to_dict(),
             "dtype": v.dtype,
             "dtype_map": dict(sorted(v.dtype_map.items())),
-            "param_dtypes": dict(sorted(v.specialized.dtype_map.items())),
+            "param_dtypes": list(v.param_dtypes.items()),
+            "spec_param_dtypes": list(v.specialized.dtype_map.items()),
+            "abi_signature_key": v.abi_signature_key,
             "mode_consts": dict(sorted(v.mode_consts.items())),
         })
     payload = {
@@ -504,7 +610,8 @@ def build_pareto_variant(
 
     Optional `dtype_map` overrides individual parameter dtypes on top of the uniform `dtype`
     default (e.g., `dtype='bf16', dtype_map={'Rstd': 'f32', 'dW': 'f32'}` for mixed-precision
-    backward kernels with FP32 saved stats and FP32 atomic gradients).
+    backward kernels with FP32 saved stats and FP32 atomic gradients). Every built variant and
+    its `WorkloadRule` record the COMPLETE ordered per-parameter ABI dtype signature.
     """
     if target not in ("cpu", "cuda", "rocm"):
         raise BeanCompileError(f"Unsupported bundle target {target!r}")
@@ -531,7 +638,6 @@ def build_pareto_variant(
                 if k in sdict:
                     sdict[k] = v
                 else:
-                    # Match by suffix `.field` across schema knobs
                     matched = [kn.key for kn in schema.knobs if kn.key.endswith(f".{k}") or kn.field == k]
                     if not matched:
                         raise BeanCompileError(f"Unknown schedule override {k!r} for variant {vid!r}")
@@ -549,18 +655,42 @@ def build_pareto_variant(
     else:
         code = emit_rocm(km, sym)
 
-    eff_rule = (
-        rule if rule is not None
-        else WorkloadRule(dtype=dtype, mode_eq=mc, is_default=(not mc), param_dtypes=dict(dmap))
-    )
+    full_param_dtypes = ordered_param_dtypes_for_program(prog, spec.dtype_map)
+    abi_key = canonical_abi_signature_key(full_param_dtypes)
+
+    if rule is None:
+        eff_rule = WorkloadRule(
+            dtype=dtype,
+            mode_eq=mc,
+            is_default=(not mc),
+            param_dtypes=dict(full_param_dtypes),
+            explicit_param_dtypes=False,
+        )
+    else:
+        # Validate any user-supplied param_dtypes against specialized dtype_map before normalizing
+        valid_pnames = set(full_param_dtypes.keys())
+        for pk, pdt in rule.param_dtypes.items():
+            if pk not in valid_pnames:
+                raise BeanCompileError(
+                    f"Variant {vid!r}: rule param_dtypes references unknown parameter {pk!r}"
+                )
+            if full_param_dtypes[pk] != pdt:
+                raise BeanCompileError(
+                    f"Variant {vid!r}: rule param_dtypes[{pk!r}]={pdt!r} contradicts specialized dtype {full_param_dtypes[pk]!r}"
+                )
+        eff_rule = WorkloadRule(
+            dtype=rule.dtype,
+            mode_eq=dict(rule.mode_eq),
+            dim_bounds=dict(rule.dim_bounds),
+            is_default=rule.is_default,
+            param_dtypes=dict(full_param_dtypes),
+            explicit_param_dtypes=bool(rule.explicit_param_dtypes),
+        )
+
     ok_imp, imp_err = eff_rule.implies_mode_consts(mc)
     if not ok_imp:
         raise BeanCompileError(f"Variant {vid!r}: {imp_err}")
-    for pk, pdt in eff_rule.param_dtypes.items():
-        if pk in spec.dtype_map and spec.dtype_map[pk] != pdt:
-            raise BeanCompileError(
-                f"Variant {vid!r}: rule param_dtypes[{pk!r}]={pdt!r} contradicts specialized dtype {spec.dtype_map[pk]!r}"
-            )
+
     return ParetoVariant(
         variant_id=vid,
         target=target,
@@ -574,6 +704,8 @@ def build_pareto_variant(
         emitted_code=code,
         metrics=dict(metrics or {}),
         dtype_map=dmap,
+        param_dtypes=dict(full_param_dtypes),
+        abi_signature_key=abi_key,
     )
 
 
@@ -595,7 +727,7 @@ class ParetoArchive:
         self,
         objectives: Sequence[str] = ("latency_ms", "max_abs_err"),
     ) -> ParetoArchive:
-        """Non-destructively prune strictly Pareto-dominated variants within identical `(dtype, rule)` regimes.
+        """Non-destructively prune strictly Pareto-dominated variants within identical `(param_dtypes, rule)` regimes.
 
         A variant `A` strictly dominates `B` iff `A.metrics[obj] <= B.metrics[obj]` for all
         objectives and strictly `<` for at least one objective (lower is better).
@@ -637,16 +769,20 @@ class ParetoArchive:
         self,
         required_dtypes: Optional[Sequence[str]] = None,
     ) -> Tuple[bool, str]:
-        """Verify dispatch table soundness & totality (fail-closed on any gap or invalid rule)."""
+        """Verify dispatch table soundness, non-ambiguity & totality (fail-closed on any gap,
+        per-parameter ABI mismatch, duplicate/overlapping equal-specificity rule, or un-disambiguated
+        legacy single-`dtype_code` conflict across incompatible `param_dtypes`)."""
         if not self.variants:
             return False, "ParetoArchive is empty"
         base_tp = typecheck_program(self.base_program)
         valid_dims = set(base_tp.dims)
         valid_i32 = {p.name for p in self.base_program.inputs if not p.shape and p.dtype == "i32"}
-        valid_params = {p.name for p in self.base_program.all_params()}
+        expected_param_order = [p.name for p in self.base_program.all_params()]
+        valid_params = set(expected_param_order)
         seen_ids: Set[str] = set()
         present_dtypes: Set[str] = set()
-        defaults_by_dtype: Dict[str, int] = {}
+        present_abis_by_dtype: Dict[str, Set[str]] = {}
+        defaults_by_abi: Dict[Tuple[str, str], int] = {}
 
         for v in self.variants:
             if v.target != self.target:
@@ -665,37 +801,101 @@ class ParetoArchive:
                     f"Variant {v.variant_id!r} specialized float dtype {v.specialized.float_dtype!r} "
                     f"!= rule dtype {v.rule.dtype!r}"
                 )
-            for pk, pdt in v.rule.param_dtypes.items():
-                if pk in v.specialized.dtype_map and v.specialized.dtype_map[pk] != pdt:
+
+            # Complete per-parameter ABI consistency: rule.param_dtypes & v.param_dtypes MUST match
+            # variant.specialized.dtype_map on EVERY parameter of the program!
+            spec_dmap = v.specialized.dtype_map
+            if set(spec_dmap.keys()) != valid_params:
+                return False, (
+                    f"Variant {v.variant_id!r} specialized.dtype_map keys {sorted(spec_dmap.keys())} "
+                    f"!= program params {sorted(valid_params)}"
+                )
+            if set(v.rule.param_dtypes.keys()) != valid_params:
+                missing = sorted(valid_params - set(v.rule.param_dtypes.keys()))
+                extra = sorted(set(v.rule.param_dtypes.keys()) - valid_params)
+                return False, (
+                    f"Variant {v.variant_id!r} rule.param_dtypes must cover every parameter "
+                    f"(missing={missing}, extra={extra})"
+                )
+            for pname in expected_param_order:
+                if v.rule.param_dtypes[pname] != spec_dmap[pname]:
                     return False, (
-                        f"Variant {v.variant_id!r} rule param_dtypes[{pk!r}]={pdt!r} "
-                        f"!= specialized dtype {v.specialized.dtype_map[pk]!r}"
+                        f"Variant {v.variant_id!r} rule.param_dtypes[{pname!r}]={v.rule.param_dtypes[pname]!r} "
+                        f"!= specialized.dtype_map[{pname!r}]={spec_dmap[pname]!r}"
                     )
-            for p_base in self.base_program.all_params():
-                if p_base.name in v.dtype_map and v.specialized.dtype_map.get(p_base.name) != v.dtype_map[p_base.name]:
+                if pname in v.param_dtypes and v.param_dtypes[pname] != spec_dmap[pname]:
                     return False, (
-                        f"Variant {v.variant_id!r} dtype_map[{p_base.name!r}]={v.dtype_map[p_base.name]!r} "
-                        f"!= specialized dtype {v.specialized.dtype_map.get(p_base.name)!r}"
+                        f"Variant {v.variant_id!r} param_dtypes[{pname!r}]={v.param_dtypes[pname]!r} "
+                        f"!= specialized.dtype_map[{pname!r}]={spec_dmap[pname]!r}"
                     )
+                if pname in v.dtype_map and spec_dmap[pname] != v.dtype_map[pname]:
+                    return False, (
+                        f"Variant {v.variant_id!r} dtype_map[{pname!r}]={v.dtype_map[pname]!r} "
+                        f"!= specialized.dtype_map[{pname!r}]={spec_dmap[pname]!r}"
+                    )
+            expected_abi_key = canonical_abi_signature_key([(p, spec_dmap[p]) for p in expected_param_order])
+            if v.abi_signature_key and v.abi_signature_key != expected_abi_key:
+                return False, (
+                    f"Variant {v.variant_id!r} abi_signature_key {v.abi_signature_key!r} "
+                    f"!= expected {expected_abi_key!r}"
+                )
+
             for mc_src, mc_label in ((v.mode_consts, "mode_consts"), (v.specialized.mode_consts, "specialized.mode_consts")):
                 ok_imp, imp_err = v.rule.implies_mode_consts(mc_src)
                 if not ok_imp:
                     return False, f"Variant {v.variant_id!r} ({mc_label}): {imp_err}"
             if v.kernel_module.dim_args != base_tp.dims:
                 return False, f"Variant {v.variant_id!r} dim_args {v.kernel_module.dim_args} != base {base_tp.dims}"
-            if len(v.kernel_module.params) != len(self.base_program.all_params()):
+            if len(v.kernel_module.params) != len(expected_param_order):
                 return False, f"Variant {v.variant_id!r} ABI param count mismatch (preserve_abi must be True)"
+
             present_dtypes.add(v.dtype)
+            present_abis_by_dtype.setdefault(v.dtype, set()).add(expected_abi_key)
             if v.rule.is_default:
-                defaults_by_dtype[v.dtype] = defaults_by_dtype.get(v.dtype, 0) + 1
+                key = (v.dtype, expected_abi_key)
+                defaults_by_abi[key] = defaults_by_abi.get(key, 0) + 1
+
+        # Pairwise duplicate & ambiguity checks
+        n_vars = len(self.variants)
+        for i in range(n_vars):
+            vi = self.variants[i]
+            for j in range(i + 1, n_vars):
+                vj = self.variants[j]
+                if vi.rule.param_dtypes == vj.rule.param_dtypes:
+                    if vi.rule.specificity == vj.rule.specificity and _rules_can_overlap(
+                        vi.rule, vj.rule, check_param_dtypes=True
+                    ):
+                        return False, (
+                            f"Ambiguous/duplicate dispatch rules at equal specificity ({vi.rule.specificity}): "
+                            f"variants {vi.variant_id!r} and {vj.variant_id!r} can both match the same "
+                            f"runtime (param_dtypes, mode_eq, dims)"
+                        )
+                elif vi.dtype == vj.dtype and _rules_can_overlap(
+                    vi.rule, vj.rule, check_param_dtypes=False
+                ):
+                    if not (bool(vi.rule.explicit_param_dtypes) and bool(vj.rule.explicit_param_dtypes)):
+                        return False, (
+                            f"Ambiguous legacy single-dtype_code dispatch for dtype {vi.dtype!r}: "
+                            f"variants {vi.variant_id!r} ({vi.abi_signature_key}) and "
+                            f"{vj.variant_id!r} ({vj.abi_signature_key}) have incompatible param_dtypes "
+                            f"without disjoint mode/dim predicates or explicit param_dtypes disambiguation"
+                        )
 
         check_dtypes = set(required_dtypes) if required_dtypes is not None else present_dtypes
         for dt in sorted(check_dtypes):
-            if defaults_by_dtype.get(dt, 0) != 1:
+            abis = sorted(present_abis_by_dtype.get(dt, set()))
+            if not abis:
                 return False, (
                     f"Dispatch totality violation for dtype {dt!r}: expected exactly 1 default fallback "
-                    f"rule (is_default=True), found {defaults_by_dtype.get(dt, 0)}"
+                    f"rule (is_default=True), found 0"
                 )
+            for abi_k in abis:
+                cnt = defaults_by_abi.get((dt, abi_k), 0)
+                if cnt != 1:
+                    return False, (
+                        f"Dispatch totality violation for dtype {dt!r} (ABI {abi_k!r}): "
+                        f"expected exactly 1 default fallback rule (is_default=True), found {cnt}"
+                    )
         return True, "ok"
 
     def select_variant(
@@ -703,16 +903,65 @@ class ParetoArchive:
         dims: Dict[str, int],
         scalars: Optional[Dict[str, Any]] = None,
         dtype: str = "f32",
-        param_dtypes: Optional[Dict[str, str]] = None,
+        param_dtypes: Optional[Union[Dict[str, str], Sequence[str]]] = None,
     ) -> ParetoVariant:
-        """Select the highest-priority matching variant or fail closed with `BeanCompileError`."""
+        """Select the highest-priority matching variant or fail closed with `BeanCompileError`.
+
+        When `param_dtypes` is omitted (legacy single-`dtype` dispatch), fails closed if
+        multiple incompatible `param_dtypes` ABIs match the runtime `(dtype, scalars, dims)`.
+        """
         if dtype not in DTYPE_CODE:
             raise BeanCompileError(f"Unsupported dispatch dtype {dtype!r}")
+        if param_dtypes is not None:
+            return self.select_variant_abi(dims, scalars=scalars, param_dtypes=param_dtypes, dtype=dtype)
+        matched: List[ParetoVariant] = [
+            v for v in self.ordered_variants()
+            if v.rule.matches(dims, scalars, dtype, param_dtypes=None)
+        ]
+        if not matched:
+            raise BeanCompileError(
+                f"No matching variant in archive for dtype={dtype!r}, dims={dims}, scalars={scalars}"
+            )
+        distinct_abis = {v.abi_signature_key for v in matched}
+        if len(distinct_abis) > 1:
+            raise BeanCompileError(
+                f"Ambiguous legacy single-dtype dispatch for dtype={dtype!r} across mixed param_dtypes "
+                f"{sorted(distinct_abis)}; use select_variant_abi() with explicit param_dtypes"
+            )
+        return matched[0]
+
+    def select_variant_abi(
+        self,
+        dims: Dict[str, int],
+        scalars: Optional[Dict[str, Any]] = None,
+        *,
+        param_dtypes: Union[Dict[str, str], Sequence[str]],
+        dtype: Optional[str] = None,
+    ) -> ParetoVariant:
+        """Select a unique variant matching the COMPLETE per-parameter ABI `param_dtypes`."""
+        expected_order = [p.name for p in self.base_program.all_params()]
+        if isinstance(param_dtypes, dict):
+            if set(param_dtypes.keys()) != set(expected_order):
+                raise BeanCompileError(
+                    f"param_dtypes keys {sorted(param_dtypes.keys())} != expected program params {expected_order}"
+                )
+            pdt_map = {k: param_dtypes[k] for k in expected_order}
+        else:
+            if len(param_dtypes) != len(expected_order):
+                raise BeanCompileError(
+                    f"param_dtypes length {len(param_dtypes)} != expected n_params {len(expected_order)}"
+                )
+            pdt_map = dict(zip(expected_order, param_dtypes))
+
+        for pk, pdt in pdt_map.items():
+            if pdt not in DTYPE_CODE:
+                raise BeanCompileError(f"Unsupported dispatch dtype {pdt!r} for parameter {pk!r}")
+
         for v in self.ordered_variants():
-            if v.rule.matches(dims, scalars, dtype, param_dtypes=param_dtypes):
+            if v.rule.matches(dims, scalars, dtype=dtype, param_dtypes=pdt_map):
                 return v
         raise BeanCompileError(
-            f"No matching variant in archive for dtype={dtype!r}, dims={dims}, scalars={scalars}, param_dtypes={param_dtypes}"
+            f"No matching variant in archive for param_dtypes={pdt_map}, dims={dims}, scalars={scalars}"
         )
 
     def verify_all_strict(
@@ -803,7 +1052,8 @@ class ParetoArchive:
 
     def check_strict_certificates_fresh(self) -> Tuple[bool, str]:
         """Fail-closed freshness check verifying that NO variant source, KIR, schedule, rule,
-        mode constant, contract, or archive membership was mutated after `verify_all_strict()`."""
+        `dtype_map`, `param_dtypes`, mode constant, contract, or archive membership was mutated
+        after `verify_all_strict()`."""
         if not self._strict_archive_digest:
             return False, "Archive has no active strict_v1 certificate (run archive.verify_all_strict() first)"
         for v in self.variants:
@@ -818,20 +1068,39 @@ class ParetoArchive:
             if cur != v.strict_binding_digest:
                 return False, (
                     f"Stale strict_v1 certificate on variant {v.variant_id!r}: emitted source, KIR, "
-                    f"schedule, dispatch rule, or contract was mutated after verify_all_strict()"
+                    f"schedule, dispatch rule, dtype_map, or contract was mutated after verify_all_strict()"
                 )
         cur_arch = _archive_strict_binding_digest(self)
         if cur_arch != self._strict_archive_digest:
             return False, (
-                "Stale strict_v1 archive certificate: variant set, dispatch rules, or base program "
+                "Stale strict_v1 archive certificate: variant set, dispatch rules, dtype_map, or base program "
                 "changed after verify_all_strict()"
             )
         return True, "ok"
 
 
 # ============================================================================
-# 3. Code Deduplication Helpers for Multi-Variant Bundles
+# 3. Code Deduplication & ABI Emission Helpers for Multi-Variant Bundles
 # ============================================================================
+
+_BEAN_DTYPE_ITEMSIZE_CPP = """#ifndef BEAN_DTYPE_ITEMSIZE_DEFINED
+#define BEAN_DTYPE_ITEMSIZE_DEFINED
+static inline size_t bean_dtype_itemsize(int dtype_code) {
+  switch (dtype_code) {
+    case 0: return 4u; // f32
+    case 1: return 2u; // f16
+    case 2: return 2u; // bf16
+    case 3: return 1u; // f8e4m3
+    case 4: return 1u; // f8e5m2
+    case 5: return 1u; // i8
+    case 6: return 1u; // u8
+    case 7: return 1u; // i4x2
+    case 8: return 4u; // i32
+    default: return 0u;
+  }
+}
+#endif"""
+
 
 def _extract_gpu_kernel_body(code: str) -> Tuple[str, str]:
     """Split a generated CUDA/HIP source into `(header_helpers, kernel_definition)`."""
@@ -845,11 +1114,7 @@ def _select_merged_gpu_headers(ordered: Sequence[ParetoVariant]) -> str:
     """Select the superset GPU helper preamble across all variants (e.g. including sm_80+
     `cp.async` and `ldmatrix` helpers whenever ANY variant in the archive uses them)."""
     headers = [_extract_gpu_kernel_body(v.emitted_code)[0].strip() for v in ordered]
-    # Bean emits a canonical preamble plus an optional `#if defined(__CUDA_ARCH__) >= 800`
-    # async/ldmatrix extension block; picking the richest superset avoids duplicate definitions
-    # while guaranteeing every helper required by any variant is defined.
     best = max(headers, key=len)
-    # Verify any extra helper blocks present in other headers are included
     for h in headers:
         if "bean_cp_async_cg_16" in h and "bean_cp_async_cg_16" not in best:
             best = h
@@ -911,6 +1176,116 @@ def _c_select_sig_params(prog: BeanProgram, dim_args: List[str]) -> List[str]:
     return args
 
 
+def _c_select_abi_sig_params(prog: BeanProgram, dim_args: List[str]) -> List[str]:
+    args = ["const int* param_dtypes", "int n_params"]
+    for p in prog.inputs:
+        if not p.shape and p.dtype == "i32":
+            args.append(f"int {p.name}")
+    for d in dim_args:
+        args.append(f"int {d}")
+    return args
+
+
+def _emit_legacy_selector_body(ordered: Sequence[ParetoVariant]) -> List[str]:
+    """Emit legacy single-`dtype_code` selector body that returns `-3` whenever multiple
+    distinct per-parameter `abi_signature_key`s match the same runtime `(dtype_code, scalars, dims)`."""
+    abi_to_id: Dict[str, int] = {}
+    for v in ordered:
+        k = v.abi_signature_key or canonical_abi_signature_key(v.specialized.dtype_map)
+        if k not in abi_to_id:
+            abi_to_id[k] = len(abi_to_id)
+
+    lines: List[str] = [
+        "  int __matched_vid = -1;",
+        "  int __matched_abi = -1;",
+    ]
+    for idx, v in enumerate(ordered):
+        k = v.abi_signature_key or canonical_abi_signature_key(v.specialized.dtype_map)
+        aid = abi_to_id[k]
+        lines.append(f"  if ({v.rule.to_c_cond()}) {{")
+        lines.append(f"    if (__matched_vid < 0) {{ __matched_vid = {idx}; __matched_abi = {aid}; }}")
+        lines.append(f"    else if (__matched_abi != {aid}) return -3; // Ambiguous across mixed dtype_maps")
+        lines.append("  }")
+    lines.append("  return __matched_vid; // -1 if no match, -3 if ambiguous across mixed dtype_maps")
+    return lines
+
+
+def _emit_abi_selector_body(ordered: Sequence[ParetoVariant], param_order: Sequence[str]) -> List[str]:
+    """Emit exact per-parameter ABI selector body checking EVERY parameter's `DTYPE_CODE`."""
+    n_params = len(param_order)
+    lines: List[str] = [
+        f"  if (!param_dtypes || n_params != {n_params}) return -2;",
+        f"  for (int __pi = 0; __pi < {n_params}; ++__pi) {{",
+        "    if (bean_dtype_itemsize(param_dtypes[__pi]) == 0u) return -1;",
+        "  }",
+    ]
+    for idx, v in enumerate(ordered):
+        lines.append(f"  if ({v.rule.to_c_abi_cond(param_order)}) return {idx};")
+    lines.append("  return -1; // Fail-closed: unsupported per-parameter ABI or workload")
+    return lines
+
+
+def _emit_buffer_size_checks(all_params: Sequence[Param]) -> List[str]:
+    """Emit overflow-safe per-tensor byte-size checks returning `-4` BEFORE kernel launch
+    if any tensor's `param_nbytes[k]` is smaller than `expected_numel_k * itemsize`."""
+    lines: List[str] = []
+    for k, p in enumerate(all_params):
+        if not p.shape:
+            lines.append(f"  if (args[{k}] == nullptr) return -2;")
+            continue
+        lines.append(f"  {{ // Buffer bounds check for tensor param[{k}] `{p.name}`")
+        lines.append(f"    size_t __es = bean_dtype_itemsize(param_dtypes[{k}]);")
+        lines.append("    if (__es == 0u) return -1;")
+        lines.append("    size_t __req = __es;")
+        for s in p.shape:
+            s_str = str(s)
+            if isinstance(s, int) or s_str.isdigit():
+                dim_expr = f"(size_t)({int(s_str)}u)"
+                lines.append(f"    if ({dim_expr} > 0u && __req > (SIZE_MAX / {dim_expr})) return -4;")
+                lines.append(f"    __req *= {dim_expr};")
+            else:
+                lines.append(f"    if ({s_str} < 0) return -2;")
+                lines.append(f"    if ((size_t){s_str} > 0u && __req > (SIZE_MAX / (size_t){s_str})) return -4;")
+                lines.append(f"    __req *= (size_t){s_str};")
+        lines.append(f"    if (param_nbytes[{k}] < __req || (__req > 0u && args[{k}] == nullptr)) return -4;")
+        lines.append("  }")
+    return lines
+
+
+def build_bundle_manifest(
+    archive: ParetoArchive,
+    *,
+    binary_name: str = "",
+    source_name: str = "",
+) -> Dict[str, Any]:
+    """Build the authoritative bundle manifest dict recording complete per-parameter ABI
+    signatures (`param_dtypes`, `param_itemsize_bytes`, `abi_signature_key`) and strict digests."""
+    ordered = archive.ordered_variants()
+    base_prog = archive.base_program
+    base_tp = typecheck_program(base_prog)
+    all_params = base_prog.all_params()
+    return {
+        "bundle_version": "bean_bundle_v2",
+        "kernel_name": base_prog.name,
+        "target": archive.target,
+        "binary": binary_name,
+        "source": source_name,
+        "select_symbol": f"bean_select_variant_{base_prog.name}",
+        "select_alias_symbol": f"bean_select_{base_prog.name}",
+        "select_abi_symbol": f"bean_select_abi_{base_prog.name}",
+        "dispatch_symbol": f"bean_dispatch_{base_prog.name}",
+        "dispatch_abi_symbol": f"bean_dispatch_abi_{base_prog.name}",
+        "expected_n_params": len(all_params),
+        "param_order": [p.name for p in all_params],
+        "inputs": [{"name": p.name, "dtype": p.dtype, "shape": list(p.shape)} for p in base_prog.inputs],
+        "outputs": [{"name": p.name, "dtype": p.dtype, "shape": list(p.shape)} for p in base_prog.outputs],
+        "dims": list(base_tp.dims),
+        "all_strict_verified": all(v.strict_verified for v in ordered),
+        "archive_binding_digest": archive._strict_archive_digest,
+        "variants": [v.to_manifest_entry(i, base_prog.name) for i, v in enumerate(ordered)],
+    }
+
+
 # ============================================================================
 # 4. Self-Contained `.cuh` Header Bundle Export (CUDA / ROCm)
 # ============================================================================
@@ -921,8 +1296,15 @@ def export_cuh_bundle(
     *,
     require_strict: bool = False,
     required_dtypes: Optional[Sequence[str]] = None,
+    manifest_path: Optional[Union[str, Path]] = None,
 ) -> Path:
-    """Export a verified multi-schedule `.cuh` single-header bundle for CUDA or ROCm."""
+    """Export a verified multi-schedule `.cuh` single-header bundle for CUDA or ROCm.
+
+    Emits both backward-compatible `bean_select_variant_<name>` / `bean_select_<name>` /
+    `bean_dispatch_<name>` (returning `-3` if ambiguous across mixed `dtype_map`s) AND
+    full parameter-level ABI dispatchers `bean_select_abi_<name>` and `bean_dispatch_abi_<name>`
+    with pre-launch per-tensor byte-size verification (returning `-4` on undersized buffers).
+    """
     if archive.target not in ("cuda", "rocm"):
         raise BeanCompileError(f"export_cuh_bundle requires target 'cuda' or 'rocm', got {archive.target!r}")
     ok_tot, tot_err = archive.verify_dispatch_totality(required_dtypes=required_dtypes)
@@ -937,6 +1319,8 @@ def export_cuh_bundle(
     base_prog = archive.base_program
     base_tp = typecheck_program(base_prog)
     dim_args = base_tp.dims
+    all_params = base_prog.all_params()
+    param_order = [p.name for p in all_params]
     is_rocm = (archive.target == "rocm")
     stream_ty = "hipStream_t" if is_rocm else "cudaStream_t"
 
@@ -944,51 +1328,115 @@ def export_cuh_bundle(
     lines: List[str] = [
         "#pragma once",
         f"// Auto-generated Bean Multi-Schedule Pareto Bundle ({archive.target.upper()})",
-        f"// Kernel: {base_prog.name} | Variants: {len(ordered)} | Strict-verified: {all(v.strict_verified for v in ordered)}",
+        f"// Kernel: {base_prog.name} | Variants: {len(ordered)} | Params: {param_order} | Strict-verified: {all(v.strict_verified for v in ordered)}",
         "#if !defined(__HIPCC_RTC__) && !defined(__CUDACC_RTC__)",
+        "#include <cstddef>",
+        "#include <cstdint>",
         "#include <hip/hip_runtime.h>" if is_rocm else "#include <cuda_runtime.h>",
         "#endif",
         "",
         header_helpers.strip(),
         "",
+        _BEAN_DTYPE_ITEMSIZE_CPP,
+        "",
     ]
 
     for idx, v in enumerate(ordered):
         _, kdef = _extract_gpu_kernel_body(v.emitted_code)
-        lines.append(f"// Variant [{idx}]: {v.variant_id} | dtype={v.dtype} | modes={v.mode_consts} | rule={v.rule.to_c_cond()}")
+        pdt_str = v.abi_signature_key or canonical_abi_signature_key(v.specialized.dtype_map)
+        itemsize_str = ",".join(f"{k}:{DTYPE_ITEMSIZE[dt]}B" for k, dt in v.specialized.dtype_map.items())
+        lines.append(
+            f"// Variant [{idx}]: {v.variant_id} | dtype={v.dtype} | abi={pdt_str} | "
+            f"itemsize={itemsize_str} | modes={v.mode_consts} | rule={v.rule.to_c_cond()}"
+        )
         lines.append(kdef.strip())
         lines.append("")
 
-    # Deterministic selector function
+    # 1. Backward-compatible legacy selector (`bean_select_variant_<name>` + alias `bean_select_<name>`)
     sel_sig = ", ".join(_c_select_sig_params(base_prog, dim_args))
-    lines.append(f"static inline int bean_select_variant_{base_prog.name}({sel_sig}) {{")
-    for idx, v in enumerate(ordered):
-        lines.append(f"  if ({v.rule.to_c_cond()}) return {idx};")
-    lines.append("  return -1; // Fail-closed: unsupported dtype or workload")
-    lines.append("}")
-    lines.append("")
-
-    # Unified host dispatcher launcher
-    disp_params = _c_void_sig_params(base_prog, dim_args) + [f"{stream_ty} stream = 0"]
     sel_call_args = ["dtype_code"] + [
         p.name for p in base_prog.inputs if not p.shape and p.dtype == "i32"
     ] + list(dim_args)
-    lines.append(f"static inline int bean_dispatch_{base_prog.name}(")
-    lines.append("    " + ",\n    ".join(disp_params) + ") {")
-    lines.append(f"  int __vid = bean_select_variant_{base_prog.name}({', '.join(sel_call_args)});")
-    lines.append("  switch (__vid) {")
-    for idx, v in enumerate(ordered):
+    lines.append(f"static inline int bean_select_variant_{base_prog.name}({sel_sig}) {{")
+    lines.extend(_emit_legacy_selector_body(ordered))
+    lines.append("}")
+    lines.append("")
+    lines.append(f"static inline int bean_select_{base_prog.name}({sel_sig}) {{")
+    lines.append(f"  return bean_select_variant_{base_prog.name}({', '.join(sel_call_args)});")
+    lines.append("}")
+    lines.append("")
+
+    # 2. Full parameter-level ABI selector (`bean_select_abi_<name>`)
+    sel_abi_sig = ", ".join(_c_select_abi_sig_params(base_prog, dim_args))
+    lines.append(f"static inline int bean_select_abi_{base_prog.name}({sel_abi_sig}) {{")
+    lines.extend(_emit_abi_selector_body(ordered, param_order))
+    lines.append("}")
+    lines.append("")
+
+    def _emit_gpu_launch_case(idx: int, v: ParetoVariant, call_args: List[str]) -> List[str]:
         km = v.kernel_module
         sym = f"bean_{base_prog.name}__{v.variant_id}"
         gx, gy, gz = km.launch.grid_expr
         bx, by, bz = km.launch.block_dims
         smem = km.launch.dynamic_smem_bytes
+        clines: List[str] = [
+            f"    case {idx}: {{ // {v.variant_id} ({v.abi_signature_key})",
+            f"      dim3 __grid((unsigned)({gx}), (unsigned)({gy}), (unsigned)({gz}));",
+            f"      dim3 __block({bx}u, {by}u, {bz}u);",
+        ]
+        if is_rocm:
+            clines.extend([
+                "      int __dev = 0;",
+                "      hipError_t __he = hipGetDevice(&__dev);",
+                "      if (__he != hipSuccess) return (int)__he;",
+                "      int __max_lds = 0;",
+                "      __he = hipDeviceGetAttribute(&__max_lds, hipDeviceAttributeMaxSharedMemoryPerBlock, __dev);",
+                "      if (__he != hipSuccess) return (int)__he;",
+                f"      if ((int)({smem}u) > __max_lds) return (int)hipErrorInvalidValue;",
+                f"      hipLaunchKernelGGL({sym}, __grid, __block, {smem}u, stream, {', '.join(call_args)});",
+                "      __he = hipGetLastError();",
+                "      if (__he != hipSuccess) return (int)__he;",
+            ])
+        else:
+            clines.extend([
+                "      int __dev = 0;",
+                "      cudaError_t __ce = cudaGetDevice(&__dev);",
+                "      if (__ce != cudaSuccess) return (int)__ce;",
+                "      int __max_smem = 0;",
+                "      __ce = cudaDeviceGetAttribute(&__max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, __dev);",
+                "      if (__ce != cudaSuccess) return (int)__ce;",
+                f"      if ((int)({smem}u) > __max_smem) return (int)cudaErrorInvalidValue;",
+            ])
+            if smem > 49152:
+                clines.extend([
+                    f"      __ce = cudaFuncSetAttribute((const void*){sym}, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)({smem}u));",
+                    "      if (__ce != cudaSuccess) return (int)__ce;",
+                ])
+            clines.extend([
+                "      cudaFuncAttributes __fa;",
+                f"      __ce = cudaFuncGetAttributes(&__fa, (const void*){sym});",
+                "      if (__ce != cudaSuccess) return (int)__ce;",
+                "      if ((int)(__block.x * __block.y * __block.z) > __fa.maxThreadsPerBlock) return (int)cudaErrorInvalidConfiguration;",
+                f"      {sym}<<<__grid, __block, {smem}u, stream>>>({', '.join(call_args)});",
+                "      __ce = cudaGetLastError();",
+                "      if (__ce != cudaSuccess) return (int)__ce;",
+            ])
+        clines.append("      return 0;")
+        clines.append("    }")
+        return clines
+
+    # 3. Backward-compatible unified host dispatcher (`bean_dispatch_<name>`)
+    disp_params = _c_void_sig_params(base_prog, dim_args) + [f"{stream_ty} stream = 0"]
+    lines.append(f"static inline int bean_dispatch_{base_prog.name}(")
+    lines.append("    " + ",\n    ".join(disp_params) + ") {")
+    lines.append(f"  int __vid = bean_select_variant_{base_prog.name}({', '.join(sel_call_args)});")
+    lines.append("  if (__vid < 0) return __vid;")
+    lines.append("  switch (__vid) {")
+    for idx, v in enumerate(ordered):
         call_args: List[str] = []
         v_pdt = v.specialized.dtype_map
         for p in base_prog.inputs:
-            if not p.shape:
-                call_args.append(p.name)
-            elif p.dtype == "i32":
+            if not p.shape or p.dtype == "i32":
                 call_args.append(p.name)
             else:
                 ct_ty = _c_param_type_for_variant(p, v.dtype, v_pdt)
@@ -1000,40 +1448,52 @@ def export_cuh_bundle(
                 ct_ty = _c_param_type_for_variant(p, v.dtype, v_pdt)
                 call_args.append(f"reinterpret_cast<{ct_ty}*>({p.name})")
         call_args.extend(dim_args)
-        lines.append(f"    case {idx}: {{ // {v.variant_id}")
-        lines.append(f"      dim3 __grid((unsigned)({gx}), (unsigned)({gy}), (unsigned)({gz}));")
-        lines.append(f"      dim3 __block({bx}u, {by}u, {bz}u);")
-        if is_rocm:
-            lines.append("      int __dev = 0;")
-            lines.append("      hipError_t __he = hipGetDevice(&__dev);")
-            lines.append("      if (__he != hipSuccess) return (int)__he;")
-            lines.append("      int __max_lds = 0;")
-            lines.append("      __he = hipDeviceGetAttribute(&__max_lds, hipDeviceAttributeMaxSharedMemoryPerBlock, __dev);")
-            lines.append("      if (__he != hipSuccess) return (int)__he;")
-            lines.append(f"      if ((int)({smem}u) > __max_lds) return (int)hipErrorInvalidValue;")
-            lines.append(f"      hipLaunchKernelGGL({sym}, __grid, __block, {smem}u, stream, {', '.join(call_args)});")
-            lines.append("      __he = hipGetLastError();")
-            lines.append("      if (__he != hipSuccess) return (int)__he;")
-        else:
-            lines.append("      int __dev = 0;")
-            lines.append("      cudaError_t __ce = cudaGetDevice(&__dev);")
-            lines.append("      if (__ce != cudaSuccess) return (int)__ce;")
-            lines.append("      int __max_smem = 0;")
-            lines.append("      __ce = cudaDeviceGetAttribute(&__max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, __dev);")
-            lines.append("      if (__ce != cudaSuccess) return (int)__ce;")
-            lines.append(f"      if ((int)({smem}u) > __max_smem) return (int)cudaErrorInvalidValue;")
-            if smem > 49152:
-                lines.append(f"      __ce = cudaFuncSetAttribute((const void*){sym}, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)({smem}u));")
-                lines.append("      if (__ce != cudaSuccess) return (int)__ce;")
-            lines.append("      cudaFuncAttributes __fa;")
-            lines.append(f"      __ce = cudaFuncGetAttributes(&__fa, (const void*){sym});")
-            lines.append("      if (__ce != cudaSuccess) return (int)__ce;")
-            lines.append("      if ((int)(__block.x * __block.y * __block.z) > __fa.maxThreadsPerBlock) return (int)cudaErrorInvalidConfiguration;")
-            lines.append(f"      {sym}<<<__grid, __block, {smem}u, stream>>>({', '.join(call_args)});")
-            lines.append("      __ce = cudaGetLastError();")
-            lines.append("      if (__ce != cudaSuccess) return (int)__ce;")
-        lines.append("      return 0;")
-        lines.append("    }")
+        lines.extend(_emit_gpu_launch_case(idx, v, call_args))
+    lines.append("    default: return -1;")
+    lines.append("  }")
+    lines.append("}")
+    lines.append("")
+
+    # 4. Full parameter-level ABI dispatcher (`bean_dispatch_abi_<name>`) with pre-launch buffer bounds check
+    abi_disp_params = [
+        "const int* param_dtypes",
+        "int n_params",
+        "const size_t* param_nbytes",
+        "void* const* args",
+    ] + [f"int {d}" for d in dim_args] + [f"{stream_ty} stream = 0"]
+    lines.append(f"static inline int bean_dispatch_abi_{base_prog.name}(")
+    lines.append("    " + ",\n    ".join(abi_disp_params) + ") {")
+    lines.append(f"  if (!param_dtypes || !param_nbytes || !args || n_params != {len(all_params)}) return -2;")
+    for d in dim_args:
+        lines.append(f"  if ({d} < 0) return -2;")
+    # Extract scalar inputs from args[k]
+    for k, p in enumerate(all_params):
+        if not p.shape:
+            ct_sc = "int" if p.dtype == "i32" else "float"
+            lines.append(f"  if (args[{k}] == nullptr) return -2;")
+            lines.append(f"  {ct_sc} {p.name} = *reinterpret_cast<const {ct_sc}*>(args[{k}]);")
+    abi_sel_call = ["param_dtypes", "n_params"] + [
+        p.name for p in base_prog.inputs if not p.shape and p.dtype == "i32"
+    ] + list(dim_args)
+    lines.append(f"  int __vid = bean_select_abi_{base_prog.name}({', '.join(abi_sel_call)});")
+    lines.append("  if (__vid < 0) return __vid;")
+    # Pre-launch per-tensor buffer size check (returns -4 BEFORE kernel launch!)
+    lines.extend(_emit_buffer_size_checks(all_params))
+    lines.append("  switch (__vid) {")
+    for idx, v in enumerate(ordered):
+        call_args_abi: List[str] = []
+        v_pdt = v.specialized.dtype_map
+        for k, p in enumerate(all_params):
+            if not p.shape:
+                call_args_abi.append(p.name)
+            elif p.is_output or p.is_state:
+                ct_ty = _c_param_type_for_variant(p, v.dtype, v_pdt)
+                call_args_abi.append(f"reinterpret_cast<{ct_ty}*>(args[{k}])")
+            else:
+                ct_ty = _c_param_type_for_variant(p, v.dtype, v_pdt)
+                call_args_abi.append(f"reinterpret_cast<const {ct_ty}*>(args[{k}])")
+        call_args_abi.extend(dim_args)
+        lines.extend(_emit_gpu_launch_case(idx, v, call_args_abi))
     lines.append("    default: return -1;")
     lines.append("  }")
     lines.append("}")
@@ -1042,6 +1502,13 @@ def export_cuh_bundle(
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text("\n".join(lines), encoding="utf-8")
+
+    if manifest_path is not None:
+        mp = Path(manifest_path)
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        manifest = build_bundle_manifest(archive, binary_name="", source_name=out_p.name)
+        mp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
     return out_p
 
 
@@ -1083,30 +1550,52 @@ def export_so_bundle(
     base_prog = archive.base_program
     base_tp = typecheck_program(base_prog)
     dim_args = base_tp.dims
+    all_params = base_prog.all_params()
+    param_order = [p.name for p in all_params]
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
     header_helpers = max((_extract_cpu_kernel_body(v.emitted_code)[0].strip() for v in ordered), key=len)
     lines: List[str] = [
         f"// Auto-generated Bean Multi-Schedule Pareto CPU Bundle ({base_prog.name})",
-        f"// Variants: {len(ordered)} | Strict-verified: {all(v.strict_verified for v in ordered)}",
+        f"// Variants: {len(ordered)} | Params: {param_order} | Strict-verified: {all(v.strict_verified for v in ordered)}",
+        "#include <cstddef>",
+        "#include <cstdint>",
         "",
         header_helpers.strip(),
+        "",
+        _BEAN_DTYPE_ITEMSIZE_CPP,
         "",
     ]
 
     for idx, v in enumerate(ordered):
         _, fn_def = _extract_cpu_kernel_body(v.emitted_code)
-        lines.append(f"// Variant [{idx}]: {v.variant_id} | dtype={v.dtype} | modes={v.mode_consts} | rule={v.rule.to_c_cond()}")
+        pdt_str = v.abi_signature_key or canonical_abi_signature_key(v.specialized.dtype_map)
+        lines.append(
+            f"// Variant [{idx}]: {v.variant_id} | dtype={v.dtype} | abi={pdt_str} | "
+            f"modes={v.mode_consts} | rule={v.rule.to_c_cond()}"
+        )
         lines.append(fn_def.strip())
         lines.append("")
 
-    # Selector C ABI: `int bean_select_variant_<name>(int dtype_code, <i32 scalars...>, <dims...>)`
+    # 1. Backward-compatible legacy selector (`bean_select_variant_<name>` + alias `bean_select_<name>`)
     sel_sig = ", ".join(_c_select_sig_params(base_prog, dim_args))
+    sel_call = ["dtype_code"] + [
+        p.name for p in base_prog.inputs if not p.shape and p.dtype == "i32"
+    ] + list(dim_args)
     lines.append(f'extern "C" int bean_select_variant_{base_prog.name}({sel_sig}) {{')
-    for idx, v in enumerate(ordered):
-        lines.append(f"  if ({v.rule.to_c_cond()}) return {idx};")
-    lines.append("  return -1;")
+    lines.extend(_emit_legacy_selector_body(ordered))
+    lines.append("}")
+    lines.append("")
+    lines.append(f'extern "C" int bean_select_{base_prog.name}({sel_sig}) {{')
+    lines.append(f"  return bean_select_variant_{base_prog.name}({', '.join(sel_call)});")
+    lines.append("}")
+    lines.append("")
+
+    # 2. Full parameter-level ABI selector (`bean_select_abi_<name>`)
+    sel_abi_sig = ", ".join(_c_select_abi_sig_params(base_prog, dim_args))
+    lines.append(f'extern "C" int bean_select_abi_{base_prog.name}({sel_abi_sig}) {{')
+    lines.extend(_emit_abi_selector_body(ordered, param_order))
     lines.append("}")
     lines.append("")
 
@@ -1120,24 +1609,46 @@ def export_so_bundle(
     lines.append("}")
     lines.append("")
 
-    # Unified dispatcher C ABI: `int bean_dispatch_<name>(int dtype_code, void** args)`
-    # `args` matches Bean's standard `_dispatch` order: [inputs..., outputs..., dims...]
+    # 3. Backward-compatible legacy dispatcher (`bean_dispatch_<name>`)
     lines.append(f'extern "C" int bean_dispatch_{base_prog.name}(int dtype_code, void** args) {{')
-    # Extract i32 scalars and dims from `args`
+    lines.append("  if (!args) return -2;")
     arg_idx = 0
     for p in base_prog.inputs:
         if not p.shape and p.dtype == "i32":
             lines.append(f"  int {p.name} = *reinterpret_cast<const int*>(args[{arg_idx}]);")
         arg_idx += 1
-    arg_idx += len(base_prog.outputs)
+    arg_idx += len(base_prog.outputs) + len(base_prog.states)
     for d in dim_args:
         lines.append(f"  int {d} = *reinterpret_cast<const int*>(args[{arg_idx}]);")
         arg_idx += 1
-    sel_call = ["dtype_code"] + [
+    lines.append(f"  int __vid = bean_select_variant_{base_prog.name}({', '.join(sel_call)});")
+    lines.append("  if (__vid < 0) return __vid;")
+    lines.append(f"  return bean_dispatch_variant_{base_prog.name}(__vid, args);")
+    lines.append("}")
+    lines.append("")
+
+    # 4. Full parameter-level ABI dispatcher (`bean_dispatch_abi_<name>`) with pre-launch buffer bounds check
+    lines.append(
+        f'extern "C" int bean_dispatch_abi_{base_prog.name}('
+        "const int* param_dtypes, int n_params, const size_t* param_nbytes, void* const* args) {"
+    )
+    lines.append(f"  if (!param_dtypes || !param_nbytes || !args || n_params != {len(all_params)}) return -2;")
+    for k, p in enumerate(all_params):
+        if not p.shape and p.dtype == "i32":
+            lines.append(f"  if (args[{k}] == nullptr) return -2;")
+            lines.append(f"  int {p.name} = *reinterpret_cast<const int*>(args[{k}]);")
+    dim_base_idx = len(all_params)
+    for di, d in enumerate(dim_args):
+        lines.append(f"  if (args[{dim_base_idx + di}] == nullptr) return -2;")
+        lines.append(f"  int {d} = *reinterpret_cast<const int*>(args[{dim_base_idx + di}]);")
+        lines.append(f"  if ({d} < 0) return -2;")
+    abi_sel_call = ["param_dtypes", "n_params"] + [
         p.name for p in base_prog.inputs if not p.shape and p.dtype == "i32"
     ] + list(dim_args)
-    lines.append(f"  int __vid = bean_select_variant_{base_prog.name}({', '.join(sel_call)});")
-    lines.append(f"  return bean_dispatch_variant_{base_prog.name}(__vid, args);")
+    lines.append(f"  int __vid = bean_select_abi_{base_prog.name}({', '.join(abi_sel_call)});")
+    lines.append("  if (__vid < 0) return __vid;")
+    lines.extend(_emit_buffer_size_checks(all_params))
+    lines.append(f"  return bean_dispatch_variant_{base_prog.name}(__vid, const_cast<void**>(args));")
     lines.append("}")
     lines.append("")
 
@@ -1150,20 +1661,7 @@ def export_so_bundle(
     if proc.returncode != 0:
         raise BeanCompileError(f"Failed to compile CPU bundle {cpp_path}: {proc.stderr[:600]}")
 
-    manifest = {
-        "bundle_version": "bean_bundle_v1",
-        "kernel_name": base_prog.name,
-        "target": "cpu",
-        "binary": so_path.name,
-        "source": cpp_path.name,
-        "select_symbol": f"bean_select_variant_{base_prog.name}",
-        "dispatch_symbol": f"bean_dispatch_{base_prog.name}",
-        "inputs": [{"name": p.name, "dtype": p.dtype, "shape": list(p.shape)} for p in base_prog.inputs],
-        "outputs": [{"name": p.name, "dtype": p.dtype, "shape": list(p.shape)} for p in base_prog.outputs],
-        "dims": list(dim_args),
-        "all_strict_verified": all(v.strict_verified for v in ordered),
-        "variants": [v.to_manifest_entry(i, base_prog.name) for i, v in enumerate(ordered)],
-    }
+    manifest = build_bundle_manifest(archive, binary_name=so_path.name, source_name=cpp_path.name)
     manifest_path = out_root / f"{base_prog.name}_bundle_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -1183,7 +1681,7 @@ def export_so_bundle(
 
 
 # ============================================================================
-# 6. PyTorch Bundle Integration (Zero-Copy `.so` Dispatch + PyTorch Fallback)
+# 6. PyTorch Bundle Integration (Zero-Copy ABI `.so` Dispatch + PyTorch Fallback)
 # ============================================================================
 
 def export_pytorch_bundle(
@@ -1196,12 +1694,12 @@ def export_pytorch_bundle(
 ) -> Path:
     """Emit a standalone PyTorch integration module `<name>_torch_bundle.py`.
 
-    - Validates input dtypes (`torch.float32`, `torch.float16`, `torch.bfloat16`), shapes,
-      and `i32` scalars (fail-closed on unsupported dtypes or shape mismatches!).
+    - Validates EVERY input tensor's exact dtype, shape, and `i32` scalars (fail-closed on
+      unsupported dtypes, shape mismatches, or ambiguous mixed-precision output ABIs!).
     - On CPU when `.so` is present: dispatches zero-copy via `ctypes` (`tensor.data_ptr()`)
-      into `bean_dispatch_<name>`, returning the exact selected variant's outputs!
+      into `bean_dispatch_abi_<name>` with full `param_dtypes` and `param_nbytes` verification!
     - On CUDA / autograd fallback: dispatches through the specialized variant's PyTorch
-      implementation with verified workload-aware variant selection.
+      implementation with verified per-parameter output casting.
     """
     ordered = archive.ordered_variants()
     base_prog = archive.base_program
@@ -1209,9 +1707,7 @@ def export_pytorch_bundle(
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    # Emit standalone PyTorch fallback for the base program
     base_py = emit_pytorch(base_tp, fn_name=f"_torch_fallback_{base_prog.name}")
-    # Strip top `import torch` duplicate cleanly
     base_py_body = "\n".join(ln for ln in base_py.splitlines() if ln.strip() != "import torch")
 
     variant_meta_json = json.dumps(
@@ -1246,6 +1742,10 @@ _OUTPUTS_META = json.loads({outputs_meta_json!r})
 _DIMS = json.loads({dims_json!r})
 _VARIANTS = json.loads({variant_meta_json!r})
 
+_DTYPE_CODE = {{
+    "f32": 0, "f16": 1, "bf16": 2,
+    "f8e4m3": 3, "f8e5m2": 4, "i8": 5, "u8": 6, "i4x2": 7, "i32": 8,
+}}
 _TORCH_TO_DTYPE = {{
     torch.float32: ("f32", 0),
     torch.float16: ("f16", 1),
@@ -1277,6 +1777,10 @@ if _SO_FILE is not None and _SO_FILE.is_file():
     _LIB.bean_dispatch_{base_prog.name}.restype = ct.c_int
     _LIB.bean_dispatch_variant_{base_prog.name}.argtypes = [ct.c_int, ct.POINTER(ct.c_void_p)]
     _LIB.bean_dispatch_variant_{base_prog.name}.restype = ct.c_int
+    _LIB.bean_dispatch_abi_{base_prog.name}.argtypes = [
+        ct.POINTER(ct.c_int), ct.c_int, ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_void_p),
+    ]
+    _LIB.bean_dispatch_abi_{base_prog.name}.restype = ct.c_int
 
 
 def _infer_dims_and_dtypes(arg_map: Dict[str, Any]) -> Tuple[Dict[str, int], Dict[str, str], torch.device]:
@@ -1286,6 +1790,7 @@ def _infer_dims_and_dtypes(arg_map: Dict[str, Any]) -> Tuple[Dict[str, int], Dic
     for pm in _INPUTS_META:
         val = arg_map[pm["name"]]
         if not pm["shape"]:
+            in_dtypes[pm["name"]] = pm["dtype"]
             continue
         if not isinstance(val, torch.Tensor):
             raise TypeError(f"Expected torch.Tensor for {{pm['name']!r}}, got {{type(val).__name__}}")
@@ -1316,15 +1821,19 @@ def _infer_dims_and_dtypes(arg_map: Dict[str, Any]) -> Tuple[Dict[str, int], Dic
     return dims, in_dtypes, dev
 
 
-def select_variant({arg_names}) -> Dict[str, Any]:
-    """Return the manifest entry of the workload-dispatched variant (fail-closed if none match)."""
+def select_variant({arg_names}, *, output_dtypes: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Return the manifest entry of the workload-dispatched variant (fail-closed if none match or ambiguous)."""
     arg_map = {{{", ".join(f"{p.name!r}: {p.name}" for p in base_prog.inputs)}}}
     dims, in_dtypes, _ = _infer_dims_and_dtypes(arg_map)
+    matched: List[Dict[str, Any]] = []
     for vm in _VARIANTS:
         rule = vm["rule"]
         pdt = vm.get("param_dtypes") or {{}}
         if any(pdt.get(k, rule["dtype"]) != dt_s for k, dt_s in in_dtypes.items()):
             continue
+        if output_dtypes is not None:
+            if any(pdt.get(k) != dt_s for k, dt_s in output_dtypes.items()):
+                continue
         if any(int(arg_map[k]) != int(v) for k, v in rule["mode_eq"].items()):
             continue
         ok = True
@@ -1334,15 +1843,22 @@ def select_variant({arg_names}) -> Dict[str, Any]:
                 ok = False
                 break
         if ok:
-            return vm
-    raise RuntimeError(f"No matching variant in bundle for input dtypes={{in_dtypes}}, dims={{dims}}")
+            matched.append(vm)
+    if not matched:
+        raise RuntimeError(f"No matching variant in bundle for input dtypes={{in_dtypes}}, output_dtypes={{output_dtypes}}, dims={{dims}}")
+    distinct_abis = {{vm.get("abi_signature_key", "") for vm in matched}}
+    if len(distinct_abis) > 1:
+        raise RuntimeError(
+            f"Ambiguous bundle dispatch across multiple output ABIs {{sorted(distinct_abis)}}; pass explicit output_dtypes"
+        )
+    return matched[0]
 
 
-def run_{base_prog.name}({arg_names}, *, prefer_native: bool = True):
-    """Execute `{base_prog.name}` using the verified multi-schedule bundle (zero-copy CPU `.so` or PyTorch)."""
+def run_{base_prog.name}({arg_names}, *, prefer_native: bool = True, output_dtypes: Optional[Dict[str, str]] = None):
+    """Execute `{base_prog.name}` using the verified multi-schedule bundle (zero-copy CPU ABI `.so` or PyTorch)."""
     arg_map = {{{", ".join(f"{p.name!r}: {p.name}" for p in base_prog.inputs)}}}
     dims, in_dtypes, dev = _infer_dims_and_dtypes(arg_map)
-    vm = select_variant({arg_names})
+    vm = select_variant({arg_names}, output_dtypes=output_dtypes)
     pdt = vm.get("param_dtypes") or {{}}
     atomic_outs = set(vm.get("atomic_outputs") or [])
 
@@ -1355,16 +1871,22 @@ def run_{base_prog.name}({arg_names}, *, prefer_native: bool = True):
     if use_native:
         keepalive = []
         ptrs: List[int] = []
+        param_dt_codes: List[int] = []
+        param_nbytes: List[int] = []
         for pm in _INPUTS_META:
             val = arg_map[pm["name"]]
+            dt_s = in_dtypes[pm["name"]]
+            param_dt_codes.append(_DTYPE_CODE[dt_s])
             if not pm["shape"]:
                 cval = ct.c_int(int(val)) if pm["dtype"] == "i32" else ct.c_float(float(val))
                 keepalive.append(cval)
                 ptrs.append(ct.addressof(cval))
+                param_nbytes.append(ct.sizeof(cval))
             else:
                 t_c = val.contiguous()
                 keepalive.append(t_c)
                 ptrs.append(int(t_c.data_ptr()))
+                param_nbytes.append(int(t_c.numel() * t_c.element_size()))
         outs: List[torch.Tensor] = []
         for pm in _OUTPUTS_META:
             shape = tuple(int(s) if s.isdigit() else dims[s] for s in pm["shape"])
@@ -1373,17 +1895,20 @@ def run_{base_prog.name}({arg_names}, *, prefer_native: bool = True):
             ot = torch.zeros(shape, dtype=out_dt, device=dev) if pm["name"] in atomic_outs else torch.empty(shape, dtype=out_dt, device=dev)
             outs.append(ot)
             ptrs.append(int(ot.data_ptr()))
+            param_dt_codes.append(_DTYPE_CODE[out_dt_s])
+            param_nbytes.append(int(ot.numel() * ot.element_size()))
         for d in _DIMS:
             cd = ct.c_int(int(dims[d]))
             keepalive.append(cd)
             ptrs.append(ct.addressof(cd))
+        dt_arr = (ct.c_int * len(param_dt_codes))(*param_dt_codes)
+        nb_arr = (ct.c_size_t * len(param_nbytes))(*param_nbytes)
         arr = (ct.c_void_p * len(ptrs))(*[ct.c_void_p(p) for p in ptrs])
-        rc = _LIB.bean_dispatch_variant_{base_prog.name}(ct.c_int(int(vm["index"])), arr)
+        rc = _LIB.bean_dispatch_abi_{base_prog.name}(dt_arr, ct.c_int(len(param_dt_codes)), nb_arr, arr)
         if rc != 0:
-            raise RuntimeError(f"Native bundle dispatch failed (rc={{rc}}) for variant {{vm['variant_id']!r}}")
+            raise RuntimeError(f"Native ABI bundle dispatch failed (rc={{rc}}) for variant {{vm['variant_id']!r}}")
         return outs[0] if len(outs) == 1 else tuple(outs)
 
-    # PyTorch / GPU / autograd path (casts each output to its exact per-parameter specialized dtype!)
     res = _torch_fallback_{base_prog.name}({arg_names})
     if isinstance(res, tuple):
         casted = []
@@ -1431,7 +1956,6 @@ def build_default_pareto_archive(
                     mode_consts=ms,
                     rule=WorkloadRule(dtype=dt, mode_eq=dict(ms), is_default=False, param_dtypes=dict(eff_dmap)),
                 ))
-        # Always add a guaranteed total fallback variant for each dtype!
         variants.append(build_pareto_variant(
             prog, variant_id=f"{dt}_default", target=target, dtype=dt,
             dtype_map=eff_dmap,

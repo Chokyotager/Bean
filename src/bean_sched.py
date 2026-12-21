@@ -411,6 +411,26 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
         st.rhs for st in inner_body
         if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and find_contracts_in_expr(st.rhs)
     ] if all_contracts else []
+    has_inner_par_in_row = any(isinstance(st, ParStmt) for st in inner_body)
+    if all_contracts and contract_folds and (len(contract_folds) >= 2 or has_inner_par_in_row):
+        # Pattern 2B: Generic Fused GEMM + Row-Reduction & Quantisation Epilogue
+        # (e.g. GEMM + RMSNorm, GEMM + LayerNorm, GEMM + per-token FP8/INT8 quantisation + scales)
+        if target in ("cuda", "rocm"):
+            if target == "rocm":
+                knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
+                knobs.append(KnobSpec(p0.node_id, "block_size", [128, 256, 512], default_idx=1, scope="rocm"))
+            else:
+                knobs.append(KnobSpec(p0.node_id, "block_size", [128, 256, 512], default_idx=1, scope="cuda"))
+            knobs.append(KnobSpec(p0.node_id, "cache_max_n", [0, 1024, 2048, 4096], default_idx=3, scope=target))
+            knobs.append(KnobSpec(p0.node_id, "unroll", [1, 2, 4], default_idx=2, scope=target))
+            knobs.append(KnobSpec(p0.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
+        else:
+            knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
+            knobs.append(KnobSpec(p0.node_id, "cache_max_n", [0, 1024, 4096], default_idx=2, scope="cpu"))
+            knobs.append(KnobSpec(p0.node_id, "simd_width", [1, 8], default_idx=1, scope="cpu"))
+            knobs.append(KnobSpec(p0.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
+        return knobs
+
     if all_contracts and contract_folds:
         _p2_1b = ("i8", "f8e4m3", "f8e5m2")
         _p2_2b = ("bf16", "f16")
@@ -433,9 +453,9 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 knobs.append(KnobSpec(p0.node_id, "warps", [2, 4], default_idx=1, scope="rocm"))
             else:
                 knobs.append(KnobSpec(p0.node_id, "warps", [2, 4, 8], default_idx=1, scope="cuda"))
-            knobs.append(KnobSpec(p0.node_id, "tile_m", [16, 32, 64], default_idx=1, scope=target))
+            knobs.append(KnobSpec(p0.node_id, "tile_m", [16, 32, 64, 128] if target == "cuda" else [16, 32, 64], default_idx=1, scope=target))
             for f in contract_folds:
-                knobs.append(KnobSpec(f.node_id, "tile_chunk", [32, 64] if target == "rocm" else [16, 32, 64], default_idx=1, scope=target))
+                knobs.append(KnobSpec(f.node_id, "tile_chunk", [32, 64] if target == "rocm" else [16, 32, 64, 128], default_idx=1, scope=target))
                 knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2, 3, 4], default_idx=1, scope=target))
                 knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
             for c in all_contracts:

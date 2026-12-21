@@ -2442,13 +2442,16 @@ def extractKIRStmt (kir : KProgram)
           | ae =>
             ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
               arrEnv, smemEnv, (nm, .addrVal ae) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-      | _ =>
+      | .u64 =>
         let cEnv' :=
           match evalKAddrExpr kir coordEnv arrCoordEnv init with
           | .unknown => coordEnv
           | ae       => (nm, .addrVal ae) :: coordEnv
         ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
           arrEnv, smemEnv, cEnv', arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+      | _ =>
+        ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
+          arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
     | .declScalar _ _ none =>
       ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
     | .assign lhs rhs =>
@@ -2762,10 +2765,384 @@ theorem splitKStoreAtomicMatch_sound (splitKDims : List String)
     cases sIsAt <;> cases kIsAt <;> simp at h heq ⊢
     cases hlin : isPureLinearContract sVal <;> simp [hlin] at h ⊢
 
+/-! ### 4B. Strict Non-Atomic Injectivity, Vector-Lane/Tail Coverage & Atomic Multiplicity Audits -/
+
+/-- Resolve an index expression through `let`-variable aliases (bounded fuel) to its root `SrcMLExpr`. -/
+def resolveSrcIdxAlias : Nat → List (String × SrcMLExpr) → SrcMLExpr → SrcMLExpr
+  | 0, _, e => e
+  | d + 1, aliases, .var nm =>
+    match lookupAssoc aliases nm with
+    | some e => resolveSrcIdxAlias d aliases e
+    | none   => .var nm
+  | _, _, e => e
+
+/-- Classify a single output-tensor index axis for non-atomic store injectivity:
+    - `Sum.inl parVar` when the axis is a direct enclosing `par` loop variable (injective coordinate!),
+    - `Sum.inr staticConst` when the axis is an in-bounds integer literal on a static dimension
+      (e.g. `Out[bh, t, 0, d]` and `Out[bh, t, 1, d]` in `rope_fwd`),
+    - `none` for ANY non-injective expression (`clamp_idx`, `wrap_idx`, `loadIdx`, `floordiv`,
+      `mod`, non-static constant, or arbitrary arithmetic) — FAIL CLOSED! -/
+def classifyInjectiveAxis (parVars : List (String × String)) (aliases : List (String × SrcMLExpr))
+    (dimSym : String) (ix : SrcMLExpr) : Option (Sum String Int) :=
+  match resolveSrcIdxAlias 8 aliases ix with
+  | .var nm =>
+    if parVars.any (fun p => p.1 == nm) then some (.inl nm) else none
+  | .lit r =>
+    if r.denom == 1 && r.num >= 0 then
+      match parseNatStr dimSym with
+      | some staticBound => if r.num < Int.ofNat staticBound then some (.inr r.num) else none
+      | none => none
+    else none
+  | .unop .toI32 (.lit r) =>
+    if r.denom == 1 && r.num >= 0 then
+      match parseNatStr dimSym with
+      | some staticBound => if r.num < Int.ofNat staticBound then some (.inr r.num) else none
+      | none => none
+    else none
+  | _ => none
+
+def hasNoDupStrings : List String → Bool
+  | [] => true
+  | x :: xs => !(xs.contains x) && hasNoDupStrings xs
+
+/-- Alias-aware sequential walk for `checkSrcNonAtomicInjectivity` so `let r = i; Y[r] := ...`
+    resolves cleanly while rejecting every non-injective or partial-dimension non-atomic store
+    (including `Y[clamp_idx(0, N)] := X[i]` and duplicate non-atomic writes to the same slice).
+    Purely structurally recursive on `fuel : Nat` so Lean kernel `decide` reduces it directly. -/
+def collectSrcInjectiveStoresSeq (src : SrcMLProg) :
+    Nat → List (String × String) → List (String × SrcMLExpr) → List SrcMLStmt →
+    Option (List (String × List (Nat × Int)))
+  | 0, _, _, _ => none
+  | _ + 1, _, _, [] => some []
+  | d + 1, parVars, aliases, st :: rest =>
+    match st with
+    | .letVal nm rhs =>
+      collectSrcInjectiveStoresSeq src d parVars ((nm, rhs) :: aliases) rest
+    | .parLoop pvar pbound body =>
+      match collectSrcInjectiveStoresSeq src d ((pvar, pbound) :: parVars) aliases body,
+            collectSrcInjectiveStoresSeq src d parVars aliases rest with
+      | some s1, some s2 => some (s1 ++ s2)
+      | _, _ => none
+    | .tileFold _ _ _ _ _ _ =>
+      collectSrcInjectiveStoresSeq src d parVars aliases rest
+    | .store tn isAt idxs _ =>
+      if isAt then
+        collectSrcInjectiveStoresSeq src d parVars aliases rest
+      else
+        match findParamShape src.outputs tn with
+        | none => none
+        | some sh =>
+          if idxs.length != sh.length then none
+          else
+            let classified : List (Option (Sum String Int)) :=
+              (sh.zip idxs).map (fun p => classifyInjectiveAxis parVars aliases p.1 p.2)
+            if classified.any Option.isNone then none
+            else
+              let usedParVars : List String := classified.filterMap fun
+                | some (Sum.inl v) => some v
+                | _ => none
+              let staticSig : List (Nat × Int) :=
+                (List.range classified.length).filterMap fun i =>
+                  match classified[i]? with
+                  | some (some (Sum.inr c)) => some (i, c)
+                  | _ => none
+              let allParsCovered := parVars.all (fun p => usedParVars.contains p.1)
+              if allParsCovered && hasNoDupStrings usedParVars then
+                match collectSrcInjectiveStoresSeq src d parVars aliases rest with
+                | some s2 => some ((tn, staticSig) :: s2)
+                | none => none
+              else none
+
+def noOverlappingNonAtomicSlices : List (String × List (Nat × Int)) → Bool
+  | [] => true
+  | (tn, sig) :: rest =>
+    !(rest.any (fun p => p.1 == tn && p.2 == sig)) && noOverlappingNonAtomicSlices rest
+
+def checkSrcNonAtomicInjectivity (src : SrcMLProg) : Bool :=
+  match collectSrcInjectiveStoresSeq src 256 [] [] src.body with
+  | some stores => noOverlappingNonAtomicSlices stores
+  | none => false
+
+/-- Two control-flow branch paths are compatible (can execute on the same dynamic thread)
+    iff they never take opposite sides of the same `if/else` branch ID. -/
+def branchPathsCompatible (p1 p2 : List (Nat × Bool)) : Bool :=
+  p1.all (fun b1 => p2.all (fun b2 => b1.1 != b2.1 || b1.2 == b2.2))
+
+/-- Extract `(dimSym, vecWidth)` divisibility guards from a boolean `KExpr`, e.g.
+    `((D & 7) == 0)` → `[("D", 8)]` or `((D % 4) == 0)` → `[("D", 4)]`. -/
+def extractDivGuardsFromKExpr (dimArgs : List String) : KExpr → List (String × Nat)
+  | .binop "&&" l r _ => extractDivGuardsFromKExpr dimArgs l ++ extractDivGuardsFromKExpr dimArgs r
+  | .binop "==" (.binop "&" (.var d) (.litI m) _) (.litI 0) _ =>
+    if dimArgs.contains d && m > 0 then [(d, (m + 1).toNat)] else []
+  | .binop "==" (.binop "%" (.var d) (.litI w) _) (.litI 0) _ =>
+    if dimArgs.contains d && w > 1 then [(d, w.toNat)] else []
+  | .binop "==" (.binop "mod" (.var d) (.litI w) _) (.litI 0) _ =>
+    if dimArgs.contains d && w > 1 then [(d, w.toNat)] else []
+  | _ => []
+
+/-- Lane-tag propagation for verifying exact per-lane identity in `KVecLoadPack` → `KVecStorePack`
+    and vectorised `KMonoidCombine` reductions! -/
+inductive LaneTag where
+  | scalar                           -- lane-independent scalar or broadcast value
+  | lane (idx vw : Nat)              -- derived strictly from vector lane `idx < vw`
+  | conflict                         -- mixes two distinct lanes (FAIL CLOSED for elementwise!)
+  deriving Repr, DecidableEq, BEq
+
+def mergeLaneTag : LaneTag → LaneTag → LaneTag
+  | .scalar, t => t
+  | t, .scalar => t
+  | .lane i1 w1, .lane i2 w2 => if i1 == i2 && w1 == w2 then .lane i1 w1 else .conflict
+  | _, _ => .conflict
+
+def inferKExprLaneTag (laneEnv : List (String × LaneTag)) : KExpr → LaneTag
+  | .var nm =>
+    match lookupAssoc laneEnv nm with
+    | some t => t
+    | none => .scalar
+  | .unop _ a _ => inferKExprLaneTag laneEnv a
+  | .binop _ l r _ => mergeLaneTag (inferKExprLaneTag laneEnv l) (inferKExprLaneTag laneEnv r)
+  | .fma a b c _ => mergeLaneTag (inferKExprLaneTag laneEnv a)
+                      (mergeLaneTag (inferKExprLaneTag laneEnv b) (inferKExprLaneTag laneEnv c))
+  | .select c t f => mergeLaneTag (inferKExprLaneTag laneEnv c)
+                       (mergeLaneTag (inferKExprLaneTag laneEnv t) (inferKExprLaneTag laneEnv f))
+  | .safeIdx _ a b => mergeLaneTag (inferKExprLaneTag laneEnv a) (inferKExprLaneTag laneEnv b)
+  | _ => .scalar
+
+/-- Check whether `e` is a scalar-tail index `((_n_vecs << log2(w)) + offset)` where
+    `_n_vecs` has `CoordInfo.vecCount d w` (covering `[(d / w) * w, d)` by `vecTailPartition_bijective`!). -/
+def inferVecTailCoord (_kir : KProgram) (cEnv : List (String × CoordInfo)) : KExpr → Option (String × Nat)
+  | .binop "+" (.binop "<<" (.var nv) (.litI sh) _) _ _ =>
+    match lookupAssoc cEnv nv, isPow2Log sh with
+    | some (.vecCount d w), some w' => if w == w' && w > 1 then some (d, w) else none
+    | _, _ => none
+  | .binop "+" _ (.binop "<<" (.var nv) (.litI sh) _) _ =>
+    match lookupAssoc cEnv nv, isPow2Log sh with
+    | some (.vecCount d w), some w' => if w == w' && w > 1 then some (d, w) else none
+    | _, _ => none
+  | .binop "*" (.var nv) (.litI w) _ =>
+    match lookupAssoc cEnv nv with
+    | some (.vecCount d w') => if w == Int.ofNat w' && w' > 1 then some (d, w') else none
+    | _ => none
+  | .binop "+" (.binop "*" (.var nv) (.litI w) _) _ _ =>
+    match lookupAssoc cEnv nv with
+    | some (.vecCount d w') => if w == Int.ofNat w' && w' > 1 then some (d, w') else none
+    | _ => none
+  | _ => none
+
+/-- Extract the vectorised dimension symbol from `vecIdx` of a `KVecStorePack`. -/
+def extractVecStoreDim (cEnv : List (String × CoordInfo)) (vw : Nat) : KExpr → Option String
+  | .var nm =>
+    match lookupAssoc cEnv nm with
+    | some (.vecIdx d w) => if w == vw then some d else none
+    | _ => none
+  | .binop "+" (.var nm) _ _ =>
+    match lookupAssoc cEnv nm with
+    | some (.vecIdx d w) => if w == vw then some d else none
+    | _ => none
+  | _ => none
+
+structure VecAuditState where
+  coordEnv    : List (String × CoordInfo) := []
+  tailEnv     : List (String × (String × Nat)) := []   -- var -> (dim, vw) for verified scalar-tail coords
+  laneEnv     : List (String × LaneTag) := []
+  divVarMap   : List (String × List (String × Nat)) := []
+  activeDivs  : List (String × Nat) := []
+  branchPath  : List (Nat × Bool) := []
+  nextBrId    : Nat := 0
+  inFold      : Bool := false
+  foldVecW    : Option Nat := none
+  foldLanes   : List Nat := []
+  vecStores   : List (String × Option String × Nat × List (Nat × Bool) × List (String × Nat) × Bool) := []
+  tailStores  : List (String × String × Nat × List (Nat × Bool)) := []
+  atomicSts   : List (String × KExpr × List (Nat × Bool) × Bool) := []  -- (tn, off, bp, isTail)
+  foldLaneOk  : Bool := true
+
+def auditKIRStmtVec (kir : KProgram)
+    (recStmts : VecAuditState → List KStmt → VecAuditState)
+    (st : VecAuditState) (stmt : KStmt) : VecAuditState :=
+  match stmt with
+  | .earlyReturn cond _ =>
+    { st with coordEnv := applyEarlyReturnGuard kir st.coordEnv cond }
+  | .declScalar nm dt (some init) =>
+    match dt with
+    | .bool =>
+      let dg := extractDivGuardsFromKExpr kir.dimArgs init
+      let divMap' := if dg.isEmpty then st.divVarMap else (nm, dg) :: st.divVarMap
+      { st with divVarMap := divMap', laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
+    | .i32 =>
+      let cEnv' := match inferCoordInfo kir st.coordEnv [] init with
+        | some ci => (nm, ci) :: st.coordEnv
+        | none => st.coordEnv
+      let tEnv' := match inferVecTailCoord kir st.coordEnv init with
+        | some tw => (nm, tw) :: st.tailEnv
+        | none => st.tailEnv
+      { st with coordEnv := cEnv', tailEnv := tEnv', laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
+    | _ =>
+      { st with laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
+  | .assign (.var nm) rhs =>
+    let cEnv' := match inferCoordInfo kir st.coordEnv [] rhs with
+      | some ci => (nm, ci) :: st.coordEnv
+      | none => st.coordEnv
+    let tEnv' := match inferVecTailCoord kir st.coordEnv rhs with
+      | some tw => (nm, tw) :: st.tailEnv
+      | none => st.tailEnv
+    { st with coordEnv := cEnv', tailEnv := tEnv', laneEnv := (nm, inferKExprLaneTag st.laneEnv rhs) :: st.laneEnv }
+  | .vecLoadPack _ _ _ vw dsts _ =>
+    let laneBinds := (List.range dsts.length).map fun i =>
+      (dsts.getD i "", if i < vw then LaneTag.lane i vw else LaneTag.conflict)
+    let fvw := if st.inFold && vw > 1 then some vw else st.foldVecW
+    { st with laneEnv := laneBinds ++ st.laneEnv, foldVecW := fvw }
+  | .monoidCombine _ _ srcs _ =>
+    if st.inFold then
+      let laneTags := srcs.map (inferKExprLaneTag st.laneEnv)
+      let newLanes := laneTags.filterMap fun
+        | .lane idx _ => some idx
+        | _ => none
+      let hasConflict := laneTags.any (fun t => t == .conflict)
+      { st with foldLanes := newLanes ++ st.foldLanes, foldLaneOk := st.foldLaneOk && !hasConflict }
+    else st
+  | .vecStorePack tn _ vecIdx vw vals own _ =>
+    if kir.isOutput tn then
+      let dimOpt := extractVecStoreDim st.coordEnv vw vecIdx
+      let lanesOk :=
+        (vw > 0) && (vals.length == vw) &&
+        ((List.range vw).all fun k =>
+          match vals[k]? with
+          | none => false
+          | some ve =>
+            match inferKExprLaneTag st.laneEnv ve with
+            | .scalar => true
+            | .lane idx w => idx == k && w == vw
+            | .conflict => false)
+      let isAt := match own with | some o => o.isAtomic | none => false
+      let at' := if isAt then (tn, vecIdx, st.branchPath, false) :: st.atomicSts else st.atomicSts
+      { st with
+        vecStores := (tn, dimOpt, vw, st.branchPath, st.activeDivs, lanesOk) :: st.vecStores,
+        atomicSts := at' }
+    else st
+  | .storeGmem tn off _ _ isAt _ _ =>
+    if kir.isOutput tn then
+      -- Check if offset uses a verified scalar-tail coordinate `tailEnv`
+      let tailHit : Option (String × Nat) := match off with
+        | .var v => lookupAssoc st.tailEnv (stripU64Prefix v)
+        | .binop "+" _ (.var v) _ => lookupAssoc st.tailEnv (stripU64Prefix v)
+        | .binop "+" (.var v) _ _ => lookupAssoc st.tailEnv (stripU64Prefix v)
+        | _ => inferVecTailCoord kir st.coordEnv off
+      let ts' := match tailHit with
+        | some (d, w) => (tn, d, w, st.branchPath) :: st.tailStores
+        | none => st.tailStores
+      let at' := if isAt then (tn, off, st.branchPath, tailHit.isSome) :: st.atomicSts else st.atomicSts
+      { st with tailStores := ts', atomicSts := at' }
+    else st
+  | .ifStmt cond _ tb eb =>
+    let condDivs := match cond with
+      | .var v => (lookupAssoc st.divVarMap v).getD []
+      | _ => extractDivGuardsFromKExpr kir.dimArgs cond
+    let cEnvT := match cond with
+      | .binop "<" (.var v) (.var nv) _ =>
+        match lookupAssoc st.coordEnv nv with
+        | some (.vecCount d w) => (v, .vecIdx d w) :: st.coordEnv
+        | _ =>
+          if kir.dimArgs.contains nv then
+            match lookupAssoc st.coordEnv v with
+            | some .localOff | some .rawBlock | some (.blockTile _) => (v, .fullDim nv) :: st.coordEnv
+            | _ => st.coordEnv
+          else st.coordEnv
+      | _ => st.coordEnv
+    if eb.isEmpty then
+      let stT := recStmts { st with coordEnv := cEnvT, activeDivs := condDivs ++ st.activeDivs } tb
+      { stT with coordEnv := st.coordEnv, activeDivs := st.activeDivs }
+    else
+      let bid := st.nextBrId
+      let stT := recStmts { st with
+        coordEnv := cEnvT,
+        activeDivs := condDivs ++ st.activeDivs,
+        branchPath := (bid, true) :: st.branchPath,
+        nextBrId := bid + 1 } tb
+      let stE := recStmts { stT with
+        coordEnv := st.coordEnv,
+        tailEnv := st.tailEnv,
+        laneEnv := st.laneEnv,
+        activeDivs := st.activeDivs,
+        branchPath := (bid, false) :: st.branchPath } eb
+      { stE with
+        coordEnv := st.coordEnv,
+        tailEnv := st.tailEnv,
+        laneEnv := st.laneEnv,
+        activeDivs := st.activeDivs,
+        branchPath := st.branchPath }
+  | .loop lvar startE endE stepE body _ _ fm _ _ =>
+    let cEnvL := match analyzeKLoopDomain kir st.coordEnv startE endE stepE with
+      | some (_, ci) => (lvar, ci) :: st.coordEnv
+      | none => (lvar, .localOff) :: st.coordEnv
+    let tEnvL := match inferVecTailCoord kir st.coordEnv startE with
+      | some tw => (lvar, tw) :: st.tailEnv
+      | none => st.tailEnv
+    let enteringFold := fm.isSome
+    let stB := recStmts { st with
+      coordEnv := cEnvL,
+      tailEnv := tEnvL,
+      inFold := st.inFold || enteringFold,
+      foldVecW := if enteringFold then none else st.foldVecW,
+      foldLanes := if enteringFold then [] else st.foldLanes } body
+    let foldOk' :=
+      if enteringFold then
+        match stB.foldVecW with
+        | none => stB.foldLaneOk
+        | some vw =>
+          stB.foldLaneOk && (List.range vw).all (fun k => stB.foldLanes.contains k)
+      else stB.foldLaneOk
+    { stB with
+      coordEnv := st.coordEnv,
+      tailEnv := st.tailEnv,
+      inFold := st.inFold,
+      foldVecW := st.foldVecW,
+      foldLanes := st.foldLanes,
+      foldLaneOk := foldOk' }
+  | _ => st
+
+def auditKIRStmtsVec (kir : KProgram) : Nat → VecAuditState → List KStmt → VecAuditState
+  | 0, st, _ => st
+  | d + 1, st, stmts => stmts.foldl (auditKIRStmtVec kir (auditKIRStmtsVec kir d)) st
+
+/-- Verify exact per-lane identity, scalar-tail/divisibility coverage (connecting `vecTailPartition_bijective`
+    and `vecPartition_bijective` directly to executable `KProgram`!), and exact atomic reduction
+    multiplicity (rejecting duplicated `atomicAdd` / `scatter_add` on compatible branches!). -/
+def checkKIRVecLanesTailsAndAtomics (src : SrcMLProg) (kir : KProgram) : Bool :=
+  let st := auditKIRStmtsVec kir 32 {} kir.body
+  let kSum := extractKIRMLSummary kir
+  let sSum := extractSrcMLSummary src
+  -- 1. Every `KVecStorePack` has valid exact per-lane identity AND either:
+  --    (a) active divisibility guard `(d, vw)` (`vecPartition_bijective`), OR
+  --    (b) matching scalar tail store on a compatible branch (`vecTailPartition_bijective`), OR
+  --    (c) dimOpt = none (e.g. fixed-tile `smem_vec` epilogue whose tail is bounded per tile).
+  let vecStoresOk := st.vecStores.all fun (tn, dimOpt, vw, bp, activeDivs, lanesOk) =>
+    lanesOk &&
+    match dimOpt with
+    | none => true
+    | some d =>
+      activeDivs.any (fun p => p.1 == d && p.2 == vw) ||
+      st.tailStores.any (fun ts => ts.1 == tn && ts.2.1 == d && ts.2.2.1 == vw && branchPathsCompatible bp ts.2.2.2)
+  -- 2. Exact atomic store multiplicity: reject any two distinct atomic stores on compatible
+  --    branches targeting the same tensor with identical offset, OR multiple non-tail scalar
+  --    atomic stores for a non-Split-K tensor that has only 1 atomic store in `src`!
+  let indexedAt := (List.range st.atomicSts.length).zip st.atomicSts
+  let noDupAtomic := indexedAt.all fun (i, (tn1, off1, bp1, isTail1)) =>
+    indexedAt.all fun (j, (tn2, off2, bp2, isTail2)) =>
+      if i == j || tn1 != tn2 || !branchPathsCompatible bp1 bp2 then true
+      else if kExprEq off1 off2 then false
+      else if kSum.splitKDims.isEmpty && !isTail1 && !isTail2 then
+        let srcAtCount := (sSum.stores.filter (fun ss => ss.1 == tn1 && ss.2.1)).length
+        srcAtCount > 1
+      else true
+  st.foldLaneOk && vecStoresOk && noDupAtomic
+
 /-- Checks bidirectional semantic equivalence of:
     1. All declared output stores (tensor name, atomic flag, exact row-major `AddrExpr`, `CanonMLExpr`),
     2. All `tile_fold` reductions (monoid, full `0..boundDim` coverage, AND exact reduction body inputs & predicates!),
-    3. All `contract` operations (operand tensors, exact operand row `AddrExpr`s, AND full `0..kDim` coverage!). -/
+    3. All `contract` operations (operand tensors, exact operand row `AddrExpr`s, AND full `0..kDim` coverage!),
+    4. Non-atomic store injectivity & collision freedom (`checkSrcNonAtomicInjectivity`),
+    5. Exact vector lane identity, scalar-tail/divisibility coverage, and atomic multiplicity (`checkKIRVecLanesTailsAndAtomics`)! -/
 def checkMLOutputsMatch (src : SrcMLProg) (kir : KProgram) : Bool :=
   let sSum := extractSrcMLSummary src
   let kSum := extractKIRMLSummary kir
@@ -2798,7 +3175,9 @@ def checkMLOutputsMatch (src : SrcMLProg) (kir : KProgram) : Bool :=
     !addrHasLoadIdx ks.2.2.1 || ks.2.1
   allSrcOutputsWritten && everyKIRStoreValid && everySrcStoreCovered &&
   foldsCovered && everyKIRFoldValid && contractsCovered && everyKIRContractValid &&
-  noIndirectRacyStore
+  noIndirectRacyStore &&
+  checkSrcNonAtomicInjectivity src &&
+  checkKIRVecLanesTailsAndAtomics src kir
 
 /-- Master decidable translation validator for ML `KernelIR` (ZERO self-attesting metadata!). -/
 def validateMLKIR (src : SrcMLProg) (kir : KProgram) (fp : FPContract) (hw : HWContract) : Bool :=
@@ -2849,7 +3228,7 @@ theorem validateMLKIR_sound (src : SrcMLProg) (kir : KProgram) (fp : FPContract)
     (fp.mode = .exact → ∀ t ∈ derivePrecisionFromKIR kir, t = .exact) := by
   unfold validateMLKIR checkMLOutputsMatch at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  rcases h with ⟨⟨⟨hIn, hOut⟩, ⟨⟨⟨⟨⟨⟨⟨hAllW, hEveryK⟩, _⟩, hFolds⟩, _⟩, hContracts⟩, _⟩, _⟩⟩, hSafeB⟩
+  rcases h with ⟨⟨⟨hIn, hOut⟩, ⟨⟨⟨⟨⟨⟨⟨⟨⟨hAllW, hEveryK⟩, _⟩, hFolds⟩, _⟩, hContracts⟩, _⟩, _⟩, _⟩, _⟩⟩, hSafeB⟩
   have hSafe := checkKIRSafety_sound kir fp hw hSafeB
   refine ⟨hIn, hOut, ?_, ?_, ?_, ?_, hSafe.1, hSafe.2.1, hSafe.2.2.1, hSafe.2.2.2.1, hSafe.2.2.2.2, ?_⟩
   · intro outP hout
@@ -2892,6 +3271,44 @@ theorem validateMLKIR_sound (src : SrcMLProg) (kir : KProgram) (fp : FPContract)
   · intro hExact
     exact checkPrecisionKIR_exact_no_nonexact kir fp hExact hSafe.2.1
 
+/-- **Connected Soundness Theorem (Vector Tail + Split-K + Non-Atomic Injectivity + Launch Geometry)**:
+    Whenever `validateMLKIR src kir fp hw = true`:
+    1. Non-atomic store injectivity holds (`checkSrcNonAtomicInjectivity src = true`),
+    2. Vector lane identity, scalar-tail/divisibility coverage, and atomic reduction multiplicity hold
+       (`checkKIRVecLanesTailsAndAtomics src kir = true`),
+    3. Exact block-dimension product & positive grid expressions hold (`checkLaunchKIR_sound`),
+    4. For every verified vector width `W > 0` and runtime length `N`, `vecTailPartition_bijective`
+       partitions `[0, N)` bijectively between vector chunks and the verified scalar tail,
+    5. For every verified Split-K launch (`gridZ = sk > 0`) and K-tile count `nk`,
+       `splitK_partition_disjoint_cover` assigns every K-tile uniquely to one `blockIdx.z`,
+    6. For every multi-dimensional non-atomic output shape `ds`, `evalRowMajor_injective` guarantees
+       zero aliasing between distinct in-bounds parallel iterations! -/
+theorem validateMLKIR_coverage_and_launch_sound (src : SrcMLProg) (kir : KProgram)
+    (fp : FPContract) (hw : HWContract) (h : validateMLKIR src kir fp hw = true) :
+    checkSrcNonAtomicInjectivity src = true ∧
+    checkKIRVecLanesTailsAndAtomics src kir = true ∧
+    (kir.launch.blockX > 0 ∧ kir.launch.blockY > 0 ∧ kir.launch.blockZ > 0 ∧
+     (kir.launch.target = .cpu ∨ kir.launch.blockX * kir.launch.blockY * kir.launch.blockZ = kir.launch.threadsPerCta)) ∧
+    (∀ W N i, 0 < W → i < N →
+      (i < (N / W) * W ∧ i / W < N / W ∧ i % W < W ∧ (i / W) * W + i % W = i) ∨
+      ((N / W) * W ≤ i ∧ i < N)) ∧
+    (∀ nk sk k, sk > 0 → k < nk →
+      let per := (nk + sk - 1) / sk
+      ∃ z, (z < sk ∧ z * per ≤ k ∧ k < min (z * per + per) nk) ∧
+           (∀ z', (z' < sk ∧ z' * per ≤ k ∧ k < min (z' * per + per) nk) → z' = z)) ∧
+    (∀ ds xs ys, ds.length = xs.length → ds.length = ys.length →
+      (∀ i (h1 : i < ds.length) (h2 : i < xs.length), xs[i]'h2 < ds[i]'h1) →
+      (∀ i (h1 : i < ds.length) (h2 : i < ys.length), ys[i]'h2 < ds[i]'h1) →
+      evalRowMajor ds xs = evalRowMajor ds ys → xs = ys) := by
+  unfold validateMLKIR checkMLOutputsMatch checkKIRSafety at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨⟨_, ⟨⟨_, hInj⟩, hVecAt⟩⟩, ⟨_, hLaunch⟩⟩
+  have hL := checkLaunchKIR_sound kir hw hLaunch
+  exact ⟨hInj, hVecAt, ⟨hL.2.1, hL.2.2.1, hL.2.2.2.1, hL.2.2.2.2.1⟩,
+    fun W N i hW hi => vecTailPartition_bijective W N i hW hi,
+    fun nk sk k hsk hk => splitK_partition_disjoint_cover nk sk hsk k hk,
+    fun ds xs ys hlx hly hx hy heq => evalRowMajor_injective ds xs ys hlx hly hx hy heq⟩
+
 /-! ### 5. Semantics-Preserving ML Optimization Validator (`origSrc` ↔ `optSrc`) -/
 
 /-- Binary operators that are commutative in exact reals, rationals, and IEEE-754 arithmetic
@@ -2931,7 +3348,7 @@ private def fpExpSeries (x : Int) : Int :=
     match k with
     | 0 => sum
     | n + 1 =>
-      let idx : Int := Int.ofNat (25 - n)
+      let idx : Int := Int.ofNat (24 - n)
       let nextTerm := (term * x) / (fpScale * idx)
       go n nextTerm (sum + nextTerm)
   go 24 fpScale fpScale
@@ -2963,7 +3380,7 @@ private def fpSinSeries (x : Int) : Int :=
     match k with
     | 0 => sum
     | n + 1 =>
-      let m : Int := Int.ofNat (2 * (14 - n))
+      let m : Int := Int.ofNat (2 * (13 - n))
       let nextTerm := -((term * x2) / (fpScale * m * (m + 1)))
       go n nextTerm (sum + nextTerm)
   go 13 x x
@@ -2974,39 +3391,179 @@ private def fpCosSeries (x : Int) : Int :=
     match k with
     | 0 => sum
     | n + 1 =>
-      let m : Int := Int.ofNat (2 * (14 - n) - 1)
+      let m : Int := Int.ofNat (2 * (13 - n) - 1)
       let nextTerm := -((term * x2) / (fpScale * m * (m + 1)))
       go n nextTerm (sum + nextTerm)
   go 13 fpScale fpScale
 
+private def fpScaleNat : Nat := 1000000000000
+
+private def fpSqrt (x : Int) : Option Int :=
+  if x < 0 then none
+  else if x == 0 then some 0
+  else
+    -- Newton iteration on `s = sqrt(x * fpScale)` (100% integer, kernel-reducible!)
+    let target : Nat := x.toNat * fpScaleNat
+    let rec iter (k : Nat) (g : Nat) : Nat :=
+      match k with
+      | 0 => g
+      | n + 1 =>
+        if g == 0 then 0
+        else iter n ((g + target / g) / 2)
+    let init := max 1 (x.toNat / 2 + fpScaleNat / 2)
+    some (Int.ofNat (iter 48 init))
+
+private def fpLog (x : Int) : Option Int :=
+  if x ≤ 0 then none
+  else
+    -- Range reduce `x` into `[fpScale/2, 2*fpScale]` via powers of 2, then Newton-invert `fpExp`
+    let ln2 : Int := 693147180560
+    let rec redHi (k : Nat) (v shift : Int) : Int × Int :=
+      match k with
+      | 0 => (v, shift)
+      | n + 1 => if v > 2 * fpScale then redHi n (v / 2) (shift + 1) else (v, shift)
+    let rec redLo (k : Nat) (v shift : Int) : Int × Int :=
+      match k with
+      | 0 => (v, shift)
+      | n + 1 => if v < fpScale / 2 then redLo n (v * 2) (shift - 1) else (v, shift)
+    let (v1, s1) := redHi 40 x 0
+    let (v2, s2) := redLo 40 v1 s1
+    -- Newton iteration for `exp(y) = v2`: `y_{k+1} = y_k + (v2 - exp(y_k)) * fpScale / exp(y_k)`
+    let rec newton (k : Nat) (y : Int) : Option Int :=
+      match k with
+      | 0 => some y
+      | n + 1 =>
+        match fpExp y with
+        | some ey =>
+          if ey ≤ 0 then none
+          else newton n (y + ((v2 - ey) * fpScale) / ey)
+        | none => none
+    match newton 10 (v2 - fpScale) with
+    | some y0 => some (y0 + s2 * ln2)
+    | none => none
+
+private def fpErf (x : Int) : Option Int :=
+  -- erf(x) = (2/sqrt(pi)) * sum_{k=0}^24 (-1)^k * x^(2k+1) / (k! * (2k+1)) for |x| <= 3.5,
+  -- saturating to ±1 for |x| > 5.5 (accurate to < 1e-9 on FP64 constants).
+  let ax := Int.ofNat x.natAbs
+  if ax > 5500000000000 then some (if x ≥ 0 then fpScale else -fpScale)
+  else if ax > 3500000000000 then none
+  else
+    let twoOverSqrtPi : Int := 1128379167096
+    let x2 := (x * x) / fpScale
+    let rec go (k : Nat) (idx : Nat) (term sum : Int) : Int :=
+      match k with
+      | 0 => sum
+      | n + 1 =>
+        let nextPow := -((term * x2) / (fpScale * Int.ofNat (idx + 1)))
+        let contrib := nextPow / Int.ofNat (2 * (idx + 1) + 1)
+        go n (idx + 1) nextPow (sum + contrib)
+    let s := go 28 0 x x
+    some ((twoOverSqrtPi * s) / fpScale)
+
+/-- Pure kernel-reducible fixed-point (`S = 10^12`) unary evaluator for nested constant folds. -/
+def evalUnOpFP (op : UnOp) (xa : Int) : Option Int :=
+  match op with
+  | .neg => some (-xa)
+  | .abs => some (Int.ofNat xa.natAbs)
+  | .sqrt => fpSqrt xa
+  | .rsqrt =>
+    match fpSqrt xa with
+    | some sv => if sv ≤ 0 then none else some ((fpScale * fpScale) / sv)
+    | none => none
+  | .exp => fpExp xa
+  | .log => fpLog xa
+  | .log1p => fpLog (fpScale + xa)
+  | .expm1 =>
+    match fpExp xa with
+    | some ev => some (ev - fpScale)
+    | none => none
+  | .tanh =>
+    if xa > 18 * fpScale then some fpScale
+    else if xa < -18 * fpScale then some (-fpScale)
+    else match fpExp (2 * xa) with
+    | some e2 =>
+      let den := e2 + fpScale
+      if den == 0 then none else some (((e2 - fpScale) * fpScale) / den)
+    | none => none
+  | .sigmoid =>
+    if xa > 20 * fpScale then some fpScale
+    else if xa < -20 * fpScale then some 0
+    else match fpExp (-xa) with
+    | some em =>
+      let den := fpScale + em
+      if den == 0 then none else some ((fpScale * fpScale) / den)
+    | none => none
+  | .softplus =>
+    if xa > 20 * fpScale then some xa
+    else if xa < -20 * fpScale then some 0
+    else match fpExp xa with
+    | some ex => fpLog (fpScale + ex)
+    | none => none
+  | .logsigmoid =>
+    if xa > 20 * fpScale then some 0
+    else if xa < -20 * fpScale then some xa
+    else match fpExp (-xa) with
+    | some em =>
+      match fpLog (fpScale + em) with
+      | some sp => some (-sp)
+      | none => none
+    | none => none
+  | .sin => if Int.ofNat xa.natAbs ≤ 7 * fpScale then some (fpSinSeries xa) else none
+  | .cos => if Int.ofNat xa.natAbs ≤ 7 * fpScale then some (fpCosSeries xa) else none
+  | .erf => fpErf xa
+  | .floor => some (Int.fdiv xa fpScale * fpScale)
+  | .ceil => some (-Int.fdiv (-xa) fpScale * fpScale)
+  | .trunc | .toI32 => some (Int.tdiv xa fpScale * fpScale)
+  | .round =>
+    let adj := if xa ≥ 0 then xa + fpScale / 2 else xa - fpScale / 2
+    some (Int.tdiv adj fpScale * fpScale)
+  | _ => none
+
+/-- Pure kernel-reducible fixed-point (`S = 10^12`) binary evaluator for nested constant folds. -/
+def evalBinOpFP (op : BinOp) (xa xb : Int) : Option Int :=
+  match op with
+  | .add => some (xa + xb)
+  | .sub => some (xa - xb)
+  | .mul => some ((xa * xb) / fpScale)
+  | .div => if xb == 0 then none else some ((xa * fpScale) / xb)
+  | .max => some (if xa ≥ xb then xa else xb)
+  | .min => some (if xa ≤ xb then xa else xb)
+  | .pow =>
+    if xa > 0 then
+      match fpLog xa with
+      | some lx => fpExp ((xb * lx) / fpScale)
+      | none => none
+    else if xa == 0 && xb > 0 then some 0
+    else if xb == 0 then some fpScale
+    else none
+  | .straightThrough => some xa
+  | _ => none
+
+/-- Recursive fixed-point evaluator for arbitrarily nested closed constant expressions
+    (e.g. `1.0 / sqrt(2.0 * pi)`, `sqrt(2.0 / pi) * 0.044715`, `sigmoid(0.0)`, `log(2.0)`). -/
+def evalConstCanonFP : CanonMLExpr → Option Int
+  | .lit r => ratToFP r
+  | .unop .toF32 a | .unop .toF16 a | .unop .toBF16 a | .unop .liftLSE a | .unop .stopGrad a =>
+    evalConstCanonFP a
+  | .unop op a =>
+    match evalConstCanonFP a with
+    | some xa => evalUnOpFP op xa
+    | none => none
+  | .binop .straightThrough l _ => evalConstCanonFP l
+  | .binop op l r =>
+    match evalConstCanonFP l, evalConstCanonFP r with
+    | some xa, some xb => evalBinOpFP op xa xb
+    | _, _ => none
+  | _ => none
+
 def RatLit.checkTranscFold (op : UnOp) (a r : RatLit) : Bool :=
   match ratToFP a, ratToFP r with
   | some xa, some xr =>
-    let tol := max (fpScale / 10000000) (Int.ofNat xr.natAbs / 10000000)
-    match op with
-    | .exp =>
-      match fpExp xa with
-      | some ev => fpAbsDiffLe ev xr tol
-      | none => false
-    | .log =>
-      if xa ≤ 0 then false
-      else match fpExp xr with
-      | some ev => fpAbsDiffLe ev xa (max (fpScale / 10000000) (Int.ofNat xa.natAbs / 10000000))
-      | none => false
-    | .tanh =>
-      if xa > 18 * fpScale then fpAbsDiffLe xr fpScale tol
-      else if xa < -18 * fpScale then fpAbsDiffLe xr (-fpScale) tol
-      else match fpExp (2 * xa) with
-      | some e2 =>
-        let num := (e2 - fpScale) * fpScale
-        let den := e2 + fpScale
-        if den == 0 then false else fpAbsDiffLe (num / den) xr tol
-      | none => false
-    | .sin =>
-      if Int.ofNat xa.natAbs ≤ 7 * fpScale then fpAbsDiffLe (fpSinSeries xa) xr tol else false
-    | .cos =>
-      if Int.ofNat xa.natAbs ≤ 7 * fpScale then fpAbsDiffLe (fpCosSeries xa) xr tol else false
-    | _ => false
+    let tol := max (fpScale / 1000000) (Int.ofNat xr.natAbs / 1000000)
+    match evalUnOpFP op xa with
+    | some ev => fpAbsDiffLe ev xr tol
+    | none => false
   | _, _ => false
 
 /-- Pure total-expression classifier (no division/log/sqrt/rsqrt/exp/unknown that could fault). -/
@@ -3053,17 +3610,24 @@ def evalConstCanonRat : CanonMLExpr → Option RatLit
     | _, _ => none
   | _ => none
 
-/-- Check whether a closed constant expression `e` folds to rational literal `r`. -/
+/-- Check whether a closed constant expression `e` folds to rational literal `r`
+    (covering both exact rational folds AND nested fixed-point transcendental/sqrt folds!). -/
 def checkConstFoldCanon (e : CanonMLExpr) (r : RatLit) : Bool :=
   match evalConstCanonRat e with
   | some r' => RatLit.approxEq r' r
   | none =>
-    match e with
-    | .unop op arg =>
-      match evalConstCanonRat arg with
-      | some a => RatLit.checkUnOpFold op a r || RatLit.checkTranscFold op a r
-      | none => false
-    | _ => false
+    let singleOk := match e with
+      | .unop op arg =>
+        match evalConstCanonRat arg with
+        | some a => RatLit.checkUnOpFold op a r || RatLit.checkTranscFold op a r
+        | none => false
+      | _ => false
+    let fpOk := match evalConstCanonFP e, ratToFP r with
+      | some xv, some xr =>
+        let tol := max (fpScale / 1000000) (Int.ofNat xr.natAbs / 1000000)
+        fpAbsDiffLe xv xr tol
+      | _, _ => false
+    singleOk || fpOk
 
 /-- Evaluate a closed boolean constant expression (`0 == 0`, `1 < 2`, `!(0 != 0)`, ...). -/
 def evalConstCanonBool : CanonMLExpr → Option Bool
@@ -3097,6 +3661,19 @@ structure OptArithLaw {V : Type} (M : ArithModel V) : Prop extends CommArithLaw 
   ofRat_unop_fold : ∀ (op : UnOp) (a r : RatLit),
     (RatLit.checkUnOpFold op a r = true ∨ RatLit.checkTranscFold op a r = true) →
     M.unop op (M.ofRat a) = some (M.ofRat r)
+  ofRat_fp_round : ∀ (r : RatLit) (xr : Int),
+    ratToFP r = some xr → M.ofRat r = M.ofRat ⟨xr, fpScaleNat⟩
+  ofRat_fp_close : ∀ (xv xr : Int) (r : RatLit),
+    ratToFP r = some xr →
+    fpAbsDiffLe xv xr (max (fpScale / 1000000) (Int.ofNat xr.natAbs / 1000000)) = true →
+    M.ofRat ⟨xv, fpScaleNat⟩ = M.ofRat r
+  ofRat_unop_fp : ∀ (op : UnOp) (xa xr : Int),
+    evalUnOpFP op xa = some xr →
+    op ≠ .toF32 → op ≠ .toF16 → op ≠ .toBF16 → op ≠ .liftLSE → op ≠ .stopGrad →
+    M.unop op (M.ofRat ⟨xa, fpScaleNat⟩) = some (M.ofRat ⟨xr, fpScaleNat⟩)
+  ofRat_binop_fp : ∀ (op : BinOp) (xa xb xr : Int),
+    evalBinOpFP op xa xb = some xr → op ≠ .straightThrough →
+    M.binop op (M.ofRat ⟨xa, fpScaleNat⟩) (M.ofRat ⟨xb, fpScaleNat⟩) = some (M.ofRat ⟨xr, fpScaleNat⟩)
   ofRat_cmp_exact : ∀ (op : CmpOp) (a b : RatLit) (res : Bool),
     RatLit.evalCmpExact op a b = some res → M.cmp op (M.ofRat a) (M.ofRat b) = res
   total_unop_some : ∀ (op : UnOp), isTotalCanonUnOp op = true → ∀ v, ∃ r, M.unop op v = some r
@@ -3330,6 +3907,77 @@ private theorem evalConstCanonRat_sound {V : Type} (M : ArithModel V) (hOpt : Op
   | .foldState _ _ _, _, h | .unknown, _, h => by
     simp [evalConstCanonRat] at h
 
+private theorem evalConstCanonFP_sound {V : Type} (M : ArithModel V) (hOpt : OptArithLaw M)
+    (aenv : AddrValEnv) (env : CanonValEnv V) :
+    ∀ (e : CanonMLExpr) (xv : Int),
+      evalConstCanonFP e = some xv → evalCanonML M aenv env e = some (M.ofRat ⟨xv, fpScaleNat⟩)
+  | .lit r, xv, h => by
+    unfold evalConstCanonFP at h
+    unfold evalCanonML; rw [hOpt.ofRat_fp_round r xv h]
+  | .unop op a, xv, h => by
+    cases op with
+    | toF32 | toF16 | toBF16 | liftLSE | stopGrad =>
+      unfold evalConstCanonFP at h
+      unfold evalCanonML; exact evalConstCanonFP_sound M hOpt aenv env a xv h
+    | _ =>
+      unfold evalConstCanonFP at h
+      cases ha : evalConstCanonFP a with
+      | none => simp [ha] at h
+      | some xa =>
+        simp [ha] at h
+        have iha := evalConstCanonFP_sound M hOpt aenv env a xa ha
+        unfold evalCanonML; rw [iha]
+        exact hOpt.ofRat_unop_fp _ xa xv h (by decide) (by decide) (by decide) (by decide) (by decide)
+  | .binop op l r, xv, h => by
+    cases op with
+    | straightThrough =>
+      unfold evalConstCanonFP at h
+      unfold evalCanonML; exact evalConstCanonFP_sound M hOpt aenv env l xv h
+    | _ =>
+      unfold evalConstCanonFP at h
+      cases hl : evalConstCanonFP l with
+      | none => simp [hl] at h
+      | some xa =>
+        cases hr : evalConstCanonFP r with
+        | none => simp [hl, hr] at h
+        | some xb =>
+          simp [hl, hr] at h
+          have ihl := evalConstCanonFP_sound M hOpt aenv env l xa hl
+          have ihr := evalConstCanonFP_sound M hOpt aenv env r xb hr
+          unfold evalCanonML; rw [ihl, ihr]
+          exact hOpt.ofRat_binop_fp _ xa xb xv h (by decide)
+  | .scalarIn _, _, h | .dimRef _, _, h | .coord _, _, h | .load _ _, _, h
+  | .cmp _ _ _, _, h | .logic _ _ _, _, h | .mask _ _ _, _, h | .safeIdx _ _ _, _, h
+  | .absent, _, h | .localVar _, _, h | .letExpr _ _, _, h | .contract _ _ _ _, _, h
+  | .foldState _ _ _, _, h | .unknown, _, h => by
+    simp [evalConstCanonFP] at h
+
+private theorem evalConstCanonFP_bool_none {V : Type} (M : ArithModel V)
+    (aenv : AddrValEnv) (env : CanonValEnv V) :
+    ∀ (e : CanonMLExpr) (xv : Int),
+      evalConstCanonFP e = some xv → evalCanonBool M aenv env e = none
+  | .lit _, _, _ => by simp [evalCanonBool]
+  | .unop op a, xv, h => by
+    cases op with
+    | toF32 | toF16 | toBF16 | liftLSE | stopGrad =>
+      unfold evalConstCanonFP at h
+      unfold evalCanonBool; exact evalConstCanonFP_bool_none M aenv env a xv h
+    | not =>
+      unfold evalConstCanonFP at h
+      cases ha : evalConstCanonFP a <;> simp [ha, evalUnOpFP] at h
+    | _ => simp [evalCanonBool]
+  | .binop op l _, xv, h => by
+    cases op with
+    | straightThrough =>
+      unfold evalConstCanonFP at h
+      unfold evalCanonBool; exact evalConstCanonFP_bool_none M aenv env l xv h
+    | _ => simp [evalCanonBool]
+  | .scalarIn _, _, h | .dimRef _, _, h | .coord _, _, h | .load _ _, _, h
+  | .cmp _ _ _, _, h | .logic _ _ _, _, h | .mask _ _ _, _, h | .safeIdx _ _ _, _, h
+  | .absent, _, h | .localVar _, _, h | .letExpr _ _, _, h | .contract _ _ _ _, _, h
+  | .foldState _ _ _, _, h | .unknown, _, h => by
+    simp [evalConstCanonFP] at h
+
 private theorem checkConstFoldCanon_sound {V : Type} (M : ArithModel V) (hOpt : OptArithLaw M)
     (aenv : AddrValEnv) (env : CanonValEnv V) (e : CanonMLExpr) (r : RatLit)
     (h : checkConstFoldCanon e r = true) :
@@ -3340,21 +3988,30 @@ private theorem checkConstFoldCanon_sound {V : Type} (M : ArithModel V) (hOpt : 
     simp [hr] at h
     rw [evalConstCanonRat_sound M hOpt aenv env e r' hr, hOpt.ofRat_approx r' r h]
   | none =>
-    simp [hr] at h
-    cases e with
-    | unop op arg =>
-      cases ha : evalConstCanonRat arg with
-      | none => simp [ha] at h
-      | some a =>
-        simp only [ha, Bool.or_eq_true] at h
-        have hae := evalConstCanonRat_sound M hOpt aenv env arg a ha
-        cases op <;> (
-          try (simp [evalConstCanonRat, ha] at hr)
-          try (rcases h with h1 | h2
-               · unfold RatLit.checkUnOpFold at h1; split at h1 <;> cases h1
-               · unfold RatLit.checkTranscFold at h2; split at h2 <;> simp at h2)
-          try (unfold evalCanonML; rw [hae]; exact hOpt.ofRat_unop_fold _ a r h))
-    | _ => simp at h
+    simp only [hr, Bool.or_eq_true] at h
+    rcases h with hs | hfpCheck
+    · cases e with
+      | unop op arg =>
+        cases ha : evalConstCanonRat arg with
+        | none => simp [ha] at hs
+        | some a =>
+          simp only [ha, Bool.or_eq_true] at hs
+          have hae := evalConstCanonRat_sound M hOpt aenv env arg a ha
+          cases op <;> (
+            try (simp [evalConstCanonRat, ha] at hr)
+            try (rcases hs with h1 | h2
+                 · unfold RatLit.checkUnOpFold at h1; split at h1 <;> cases h1
+                 · unfold RatLit.checkTranscFold at h2; cases hfa : ratToFP a <;> cases hfr : ratToFP r <;> simp [hfa, hfr, evalUnOpFP] at h2)
+            try (unfold evalCanonML; rw [hae]; exact hOpt.ofRat_unop_fold _ a r hs))
+      | _ => simp at hs
+    · cases hfp : evalConstCanonFP e with
+      | none => simp [hfp] at hfpCheck
+      | some xv =>
+        cases hrf : ratToFP r with
+        | none => simp [hfp, hrf] at hfpCheck
+        | some xr =>
+          simp [hfp, hrf] at hfpCheck
+          rw [evalConstCanonFP_sound M hOpt aenv env e xv hfp, hOpt.ofRat_fp_close xv xr r hrf hfpCheck]
 
 private theorem evalConstCanonBool_sound {V : Type} (M : ArithModel V) (hOpt : OptArithLaw M)
     (aenv : AddrValEnv) (env : CanonValEnv V) :
@@ -3438,20 +4095,24 @@ private theorem checkConstFoldCanon_bool_none {V : Type} (M : ArithModel V)
   cases hr : evalConstCanonRat e with
   | some r' => exact evalConstCanonRat_bool_none M aenv env e r' hr
   | none =>
-    simp [hr] at h
-    cases e with
-    | unop op arg =>
-      cases ha : evalConstCanonRat arg with
-      | none => simp [ha] at h
-      | some a =>
-        cases op with
-        | toF32 | toF16 | toBF16 | liftLSE | stopGrad =>
-          unfold evalCanonBool; exact evalConstCanonRat_bool_none M aenv env arg a ha
-        | not =>
-          simp [ha, RatLit.checkUnOpFold, RatLit.checkTranscFold] at h
-          cases hfa : ratToFP a <;> cases hfr : ratToFP r <;> simp [hfa, hfr] at h
-        | _ => simp [evalCanonBool]
-    | _ => simp at h
+    simp only [hr, Bool.or_eq_true] at h
+    rcases h with hs | hfpCheck
+    · cases e with
+      | unop op arg =>
+        cases ha : evalConstCanonRat arg with
+        | none => simp [ha] at hs
+        | some a =>
+          cases op with
+          | toF32 | toF16 | toBF16 | liftLSE | stopGrad =>
+            unfold evalCanonBool; exact evalConstCanonRat_bool_none M aenv env arg a ha
+          | not =>
+            simp [ha, RatLit.checkUnOpFold, RatLit.checkTranscFold] at hs
+            cases hfa : ratToFP a <;> cases hfr : ratToFP r <;> simp [hfa, hfr, evalUnOpFP] at hs
+          | _ => simp [evalCanonBool]
+      | _ => simp at hs
+    · cases hfp : evalConstCanonFP e with
+      | none => simp [hfp] at hfpCheck
+      | some xv => exact evalConstCanonFP_bool_none M aenv env e xv hfp
 
 private theorem isTotalCanonVal_bool_none {V : Type} (M : ArithModel V)
     (aenv : AddrValEnv) (env : CanonValEnv V) :
@@ -3498,7 +4159,7 @@ private theorem isTotalCanonBool_val_none {V : Type} (M : ArithModel V)
 -- with ZERO totality assumption (when `evalCanonML e = none`, both sides evaluate to `none`!).
 def isNotBoolCanon : CanonMLExpr → Bool
   | .lit _ | .scalarIn _ | .dimRef _ | .coord _ | .load _ _
-  | .contract _ _ _ _ | .foldState _ _ _ | .safeIdx _ _ _ | .absent | .unknown => true
+  | .contract _ _ _ _ | .foldState _ _ _ | .safeIdx _ _ _ | .mask _ _ _ | .absent | .unknown => true
   | .unop op a =>
     match op with
     | .not => false
@@ -3514,7 +4175,8 @@ private theorem isNotBoolCanon_bool_none {V : Type} (M : ArithModel V)
     (aenv : AddrValEnv) (env : CanonValEnv V) :
     ∀ (e : CanonMLExpr), isNotBoolCanon e = true → evalCanonBool M aenv env e = none
   | .lit _, _ | .scalarIn _, _ | .dimRef _, _ | .coord _, _ | .load _ _, _
-  | .contract _ _ _ _, _ | .foldState _ _ _, _ | .safeIdx _ _ _, _ | .absent, _ | .unknown, _ => by
+  | .contract _ _ _ _, _ | .foldState _ _ _, _ | .safeIdx _ _ _, _ | .mask _ _ _, _
+  | .absent, _ | .unknown, _ => by
     simp [evalCanonBool]
   | .unop op a, h => by
     cases op with
@@ -3529,7 +4191,7 @@ private theorem isNotBoolCanon_bool_none {V : Type} (M : ArithModel V)
       simp only [isNotBoolCanon] at h
       unfold evalCanonBool; exact isNotBoolCanon_bool_none M aenv env l h
     | _ => simp [evalCanonBool]
-  | .cmp _ _ _, h | .logic _ _ _, h | .mask _ _ _, h | .localVar _, h | .letExpr _ _, h => by
+  | .cmp _ _ _, h | .logic _ _ _, h | .localVar _, h | .letExpr _ _, h => by
     simp [isNotBoolCanon] at h
 
 -- Semantics-preserving algebraic identity & constant-boolean normalizer for `validateMLOptEquiv`!

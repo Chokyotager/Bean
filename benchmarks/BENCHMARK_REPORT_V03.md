@@ -1,14 +1,60 @@
 # Bean v0.3 High-Performance Compiler Benchmark & Hardware Validation Report
 
 **Date:** 2026-12-21  
-**Reproducible Harnesses:** [`benchmarks/bench_v03_perf.py`](bench_v03_perf.py), [`benchmarks/bench_v03_extensions.py`](bench_v03_extensions.py)  
-**Validation Host GPUs:**
-- **PCI[1]: NVIDIA GeForce RTX 3090** (Ampere, `sm_86`, 24 GiB GDDR6X, `max_smem_per_block_optin = 101,376 B`, CUDA 12.7, **host power limit = 150 W**)
-- **PCI[0]: NVIDIA GeForce GTX 1070 Ti** (Pascal, `sm_61`, 8 GiB GDDR5, `max_smem_per_block_optin = 49,152 B`, CUDA 12.7, host power limit = 150 W)
+**Reproducible Harnesses:** [`benchmarks/bench_v03_full.py`](bench_v03_full.py) (`benchmarks/bench_v03_results.json`), [`benchmarks/bench_v03_perf.py`](bench_v03_perf.py), [`benchmarks/bench_v03_extensions.py`](bench_v03_extensions.py)  
+**Validation Host GPUs & Software:**
+- **PCI[1]: NVIDIA GeForce RTX 3090** (Ampere, `sm_86`, 24 GiB GDDR6X, `max_smem_per_block_optin = 101,376 B`, driver `565.57.01`, **host power limit = 150 W**)
+- **PCI[0]: NVIDIA GeForce GTX 1070 Ti** (Pascal, `sm_61`, 8 GiB GDDR5, `max_smem_per_block_optin = 49,152 B`, driver `565.57.01`, host power limit = 150 W)
+- **Toolchain:** `nvcc 12.5.82`, `g++ 13.3.0`, PyTorch `2.9.1+cu128`, Triton `3.5.1`, NumPy `2.2.6`.
 
-> **Power-Cap Disclosure:** The validation host's RTX 3090 is configured with a **150 W power limit** (versus 350 W stock TDP). Before timing any kernel, `benchmarks/bench_v03_perf.py` warms the GPU into thermal/power steady state (`765 MHz` graphics clock, `9751 MHz` memory clock, `65 °C`) and applies matched warmup (`10` launches) and L2-flushed median timing (`25` iterations) across Bean `v0.3`, PyTorch/cuBLAS/SDPA, and CuBeans — eliminating boost-transient vs steady-state distortions. Every timed Split-K launch resets its atomic output buffer via `cudaMemsetAsync` prior to the L2 flush (outside the timed event window) and re-audits outputs after timing.
+> **Unavailable Baselines / Hardware (Explicitly Disclosed):** `liger_kernel`, `flash_attn`, `cut_cross_entropy`, `transformers`, and `hipcc` are **not installed** on the validation host. NVIDIA Volta (`sm_70`), Ada (`sm_89`), Hopper (`sm_90`), Blackwell (`sm_100`/`sm_120`, requires CUDA 12.9+ for native SASS), and AMD ROCm GPUs are **not physically present**. Cross-compiled SASS audits (`sm_70`, `sm_89`, `sm_90a`) and software emulations (`sm_100`/`sm_120` NVFP4/MXFP4) are strictly separated from physically executed results below.
 
-> **Unavailable Baselines / Hardware:** `flash_attn` and `liger_kernel` are not installed on the validation host; NVIDIA Volta (`sm_70`), Ada (`sm_89`), and AMD ROCm GPUs are not physically present on the host. No numbers are fabricated for absent hardware or packages.
+---
+
+## 0. Complete v0.3 Matched RTX 3090 Benchmark Summary (`benchmarks/bench_v03_full.py`)
+
+Reproduce via:
+```bash
+python3 benchmarks/bench_v03_full.py
+```
+
+Measured on RTX 3090 (`sm_86`, 150 W host power cap, `nvcc 12.5.82`, PyTorch `2.9.1+cu128`, Triton `3.5.1`, 8 warmup + 30 timed CUDA-event iterations):
+
+| Workload | Implementation | p10 (ms) | p50 (ms) | p90 (ms) | Throughput | Peak Extra Mem | Regs / Spill / Occ | Compile (ms) | Max Abs Err |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|
+| **BF16 GEMM 2048³** | PyTorch cuBLAS (`torch.matmul`) | 0.3410 | 0.3424 | 0.3461 | 50.17 TFLOPS | — | — | — | 3.11e-02 |
+| **BF16 GEMM 2048³** | **Bean v0.3 TC (128×128 8w async+swz)** | 0.4649 | **0.4654** | 3.4755 | **36.91 TFLOPS** (4.87× v0.2) | — | 96 / **0 B** / 16.7% | 855.3 | 3.11e-02 |
+| **BF16 GEMM 2048³** | Bean v0.2 compat (16×16 TC) | 2.2608 | 2.2676 | 15.4292 | 7.58 TFLOPS | — | 48 / 0 B / 66.7% | 719.7 | 3.11e-02 |
+| **BF16 GEMM 2048³** | **Bean Experimental Triton** | 0.2918 | **0.2939** | 0.2971 | **58.45 TFLOPS** (1.17× cuBLAS) | — | — | 245.4 | 3.11e-02 |
+| **BF16 Linear+GELU 2048³** | PyTorch eager | 0.4680 | 2.8201 | 2.8221 | 6.09 TFLOPS | — | — | — | 0.00e+00 |
+| **BF16 Linear+GELU 2048³** | `torch.compile` | 0.4106 | 0.4116 | 0.4157 | 41.74 TFLOPS | — | — | — | 2.44e-04 |
+| **BF16 Linear+GELU 2048³** | **Bean v0.3 TC fused (128×128 8w)** | 0.4116 | **0.4127** | 3.0599 | **41.63 TFLOPS** (99.7% `torch.compile`) | — | 95 / **0 B** / 33.3% | 985.6 | 6.25e-02 |
+| **Causal Attn B=4 H=8 N=1024 D=64** | PyTorch SDPA | 0.3460 | 0.6267 | 0.6825 | 6.85 TFLOPS | — | — | — | 0.00e+00 |
+| **Causal Attn B=4 H=8 N=1024 D=64** | **Bean v0.3 Pattern-4 TC (`reg_frag`+`sQ`)** | 0.2376 | **0.2509** | 0.2530 | **17.12 TFLOPS** (**2.50× SDPA**) | — | 162 / **0 B** / 25.0% | 1147.1 | 4.88e-04 |
+| **BF16 FLCE 1024×1024×8192** | PyTorch eager (materialised `[BT,V]`) | 0.6195 | 0.6205 | 0.6217 | 27.69 TFLOPS | **64.01 MB** | — | — | 0.00e+00 |
+| **BF16 FLCE 1024×1024×8192** | **Bean v0.3 Pattern-2 128×64 TC** | 4.8548 | 4.8568 | 4.8589 | 3.54 TFLOPS | **0.00 MB** | 72 / **0 B** / 50.0% | 875.5 | 7.74e-03 |
+| **RMSNorm+SwiGLU 4096×4096** | PyTorch eager | 1.1930 | 2.4914 | 2.5056 | 107.7 GB/s | — | — | — | 0.00e+00 |
+| **RMSNorm+SwiGLU 4096×4096** | `torch.compile` | 0.2948 | 0.2970 | 0.3011 | 903.8 GB/s | — | — | — | 4.00e-06 |
+| **RMSNorm+SwiGLU 4096×4096** | **Bean v0.3 CUDA** | 0.3021 | **0.3031** | 0.3054 | **885.6 GB/s** (98.0% `torch.compile`) | — | 38 / **0 B** / 100.0% | 733.6 | 6.00e-06 |
+| **RMSNorm+SwiGLU 4096×4096** | Bean Experimental Triton | 0.3318 | 0.3338 | 0.3426 | 804.2 GB/s | — | — | — | 4.00e-06 |
+| **Fused AdamW N=4,194,304** | PyTorch eager | 1.3290 | 1.3337 | 1.3395 | 88.1 GB/s | — | — | — | 0.00e+00 |
+| **Fused AdamW N=4,194,304** | `torch.compile` | 0.1986 | 0.2007 | 0.2031 | 585.2 GB/s | — | — | — | 0.00e+00 |
+| **Fused AdamW N=4,194,304** | **Bean v0.3 128-bit `vec4` grid-stride** | 0.1463 | **0.1475** | 0.1486 | **796.2 GB/s** (**1.36× `torch.compile`**) | — | 34 / **0 B** / 100.0% | 712.6 | **0.00e+00** |
+
+*Honest note on BF16 FLCE latency vs memory:* Bean v0.3 Pattern-2 `128×64` TC achieves **0.00 MB extra memory** (complete streaming elimination of the `[BT, V]` logits tensor, saving `64.01 MB` at `BT=1024, V=8192` and scaling linearly to gigabytes at `V=128k`), with `0 B` register spills and `err=7.74e-03`, while single-CTA-per-M-tile streaming currently trails cuBLAS+CE in raw wall time (`4.86 ms` vs `0.62 ms`) when logits still fit in VRAM.
+
+### 0.1 Cross-Compilation & SASS Disassembly Audit (Unavailable Future/Legacy GPUs)
+
+Verified via `nvcc 12.5.82 -cubin -Xptxas -v` + `cuobjdump --dump-sass` (`tests/test_nextgen_legacy_hw.py` & `scripts/validate_future_hardware.py`):
+- **Volta `sm_70` WMMA (`emit_volta_wmma_gemm_cuda`)**: `HMMA.884.F32.F32` confirmed in SASS (`48` regs, `0 B` spill).
+- **Ada `sm_89` FP8 MMA (`emit_ada_fp8_mma_cuda`)**: `QMMA.16832.F32.E4M3.E4M3` confirmed in SASS (`16` regs, `0 B` spill).
+- **Hopper `sm_90a` TMA (`emit_hopper_tma_gemm_cuda`)**: `UTMALDG.2D`, `SYNCS.ARRIVE.TRANS64`, and `SYNCS.PHASECHK.TRANS64.TRYWAIT` confirmed in SASS (`26` regs, `0 B` spill).
+- **Blackwell `sm_100`/`sm_120` NVFP4/MXFP4 (`emit_fp4_gemm_cuda`)**: `toolchain_unavailable` on CUDA 12.5 host (requires CUDA 12.9+); verified via bit-accurate CPU + GTX 1070 Ti + RTX 3090 emulation (`err = 0.00e+00`, `0 B` spill) and Lean 4 `NextGenHW.lean`.
+- **AMD CDNA `gfx90a`/`gfx942` MFMA (`emit_cdna_mfma_gemm_hip`)**: `hipcc` unavailable; statically audited PTX-free, wave64, 64 KiB LDS guarded, native `__builtin_amdgcn_mfma_*` intrinsics.
+
+---
+
+**Legacy v0.3 Detail Reports Below:**
 
 ---
 

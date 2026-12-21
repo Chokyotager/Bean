@@ -12,3 +12,6 @@ import Bean.Verified.KernelValidator
 import Bean.Verified.KernelExecSound
 import Bean.Verified.TargetValidator
 import Bean.Verified.EndToEnd
+import Bean.Verified.VJP
+import Bean.Verified.ScanSort
+import Bean.Verified.NextGenHW

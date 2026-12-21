@@ -1188,6 +1188,8 @@ def serialize_kprogram(km: kir_mod.KernelModule, hw_target: Optional[str] = None
     arch_str = _target_arch_to_lean(hw_target or km.launch.target)
     bx, by, bz = km.launch.block_dims
     at_outs = _lean_list([_lean_str(a) for a in km.launch.atomic_outputs])
+    grid_x_expr = str(km.launch.grid_expr[0]) if len(km.launch.grid_expr) >= 1 else "1"
+    grid_y_expr = str(km.launch.grid_expr[1]) if len(km.launch.grid_expr) >= 2 else "1"
     grid_z_expr = str(km.launch.grid_expr[2]) if len(km.launch.grid_expr) >= 3 else "1"
     launch = (
         f"{{ target := {arch_str}, blockX := {bx}, blockY := {by}, blockZ := {bz}, "
@@ -1195,6 +1197,7 @@ def serialize_kprogram(km: kir_mod.KernelModule, hw_target: Optional[str] = None
         f"threadsPerCta := {km.launch.threads_per_cta}, "
         f"usesAtomic := {'true' if km.launch.uses_atomic else 'false'}, "
         f"atomicOutputs := {at_outs}, warpSize := {km.launch.warp_size}, "
+        f"gridXExpr := {_lean_str(grid_x_expr)}, gridYExpr := {_lean_str(grid_y_expr)}, "
         f"gridZExpr := {_lean_str(grid_z_expr)} }}"
     )
     ins = _lean_list([_param_to_lean(p) for p in km.program.inputs])

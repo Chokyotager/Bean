@@ -558,14 +558,22 @@ class _ParallelPyTorchEmitter:
                 t = self._to_tensor(ac, aa, ak)
                 return (f"torch.clamp(({t}).float(), -57344.0, 57344.0).to(torch.float8_e5m2).float()", aa, "f32")
             if e.op == "i8":
+                self.needs_tensor_helpers = True
                 t = self._to_tensor(ac, aa, ak)
-                return (f"torch.clamp(torch.round(({t}).float()), -128.0, 127.0).to(torch.int32)", aa, "i32")
+                return (f"torch.clamp(_bean_round(torch.where(torch.isnan(({t}).float()), 0.0, ({t}).float())), -128.0, 127.0).to(torch.int32)", aa, "i32")
             if e.op == "u8":
+                self.needs_tensor_helpers = True
                 t = self._to_tensor(ac, aa, ak)
-                return (f"torch.clamp(torch.round(({t}).float()), 0.0, 255.0).to(torch.int32)", aa, "i32")
+                return (f"torch.clamp(_bean_round(torch.where(torch.isnan(({t}).float()), 0.0, ({t}).float())), 0.0, 255.0).to(torch.int32)", aa, "i32")
             if e.op == "e8m0_scale":
+                self.needs_tensor_helpers = True
+                if self._guard_var is not None:
+                    eff_ax = self._union_axes(self._guard_axes, aa, active)
+                    a_al = self._align(ac, aa, eff_ax)
+                    m_al = self._align(self._guard_var, self._guard_axes, eff_ax)
+                    return (f"_bean_e8m0_scale({a_al}, {m_al})", eff_ax, "f32")
                 t = self._to_tensor(ac, aa, ak)
-                return (f"torch.pow(2.0, (({t}).to(torch.int64) & 0xFF).float() - 127.0)", aa, "f32")
+                return (f"_bean_e8m0_scale({t})", aa, "f32")
             if e.op == "unpack_i4_lo":
                 t = self._to_tensor(ac, aa, ak)
                 return (f"(((({t}).to(torch.int32) & 0xF) ^ 8) - 8)", aa, "i32")
@@ -575,6 +583,10 @@ class _ParallelPyTorchEmitter:
             if e.op in ("isfinite", "isnan", "isinf"):
                 t = self._to_tensor(ac, aa, ak) if not aa else ac
                 return (f"torch.{e.op}({t})", aa, "bool")
+            if e.op == "round":
+                self.needs_tensor_helpers = True
+                t = self._to_tensor(ac, aa, ak) if aa else ac
+                return (f"_bean_round({t})", aa, "f32")
             fn_map = {
                 "exp": "torch.exp", "expm1": "torch.expm1",
                 "log": "torch.log", "log1p": "torch.log1p",
@@ -584,7 +596,7 @@ class _ParallelPyTorchEmitter:
                 "logsigmoid": "torch.nn.functional.logsigmoid",
                 "abs": "torch.abs", "sin": "torch.sin", "cos": "torch.cos", "erf": "torch.erf",
                 "floor": "torch.floor", "ceil": "torch.ceil",
-                "round": "torch.round", "trunc": "torch.trunc",
+                "trunc": "torch.trunc",
             }
             if e.op in fn_map:
                 _safe_unary_vals = {
@@ -698,34 +710,47 @@ class _ParallelPyTorchEmitter:
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
                 return (f"torch.pow({lt}, {rt})", out_ax, "f32")
             if e.op == "quant_i8":
+                self.needs_tensor_helpers = True
                 if self._guard_var is not None:
-                    self.needs_tensor_helpers = True
                     eff_ax = self._union_axes(self._guard_axes, out_ax, active)
                     la_e = self._align(lc, la, eff_ax)
                     ra_e = self._align(rc, ra, eff_ax)
                     m_e = self._align(self._guard_var, self._guard_axes, eff_ax)
-                    rt_s = f"_bean_safe_arg({ra_e}, {m_e}, 1.0)"
-                    lt_s = self._to_tensor(la_e, eff_ax if la else (), lk)
-                    return (f"(torch.clamp(torch.round({lt_s} / {rt_s}), -127.0, 127.0) * {rt_s})", eff_ax, "f32")
+                    return (f"_bean_quant_i8({la_e}, {ra_e}, {m_e})", eff_ax, "f32")
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
-                return (f"(torch.clamp(torch.round({lt} / {rt}), -127.0, 127.0) * {rt})", out_ax, "f32")
+                return (f"_bean_quant_i8({lt}, {rt})", out_ax, "f32")
             if e.op == "quant_f8e4m3":
+                self.needs_tensor_helpers = True
+                if self._guard_var is not None:
+                    eff_ax = self._union_axes(self._guard_axes, out_ax, active)
+                    la_e = self._align(lc, la, eff_ax)
+                    ra_e = self._align(rc, ra, eff_ax)
+                    m_e = self._align(self._guard_var, self._guard_axes, eff_ax)
+                    return (f"_bean_quant_f8e4m3({la_e}, {ra_e}, {m_e})", eff_ax, "f32")
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
-                return (f"torch.clamp(({lt}).float() / ({rt}).float(), -448.0, 448.0).to(torch.float8_e4m3fn).float()", out_ax, "f32")
+                return (f"_bean_quant_f8e4m3({lt}, {rt})", out_ax, "f32")
             if e.op == "quant_f8e5m2":
+                self.needs_tensor_helpers = True
+                if self._guard_var is not None:
+                    eff_ax = self._union_axes(self._guard_axes, out_ax, active)
+                    la_e = self._align(lc, la, eff_ax)
+                    ra_e = self._align(rc, ra, eff_ax)
+                    m_e = self._align(self._guard_var, self._guard_axes, eff_ax)
+                    return (f"_bean_quant_f8e5m2({la_e}, {ra_e}, {m_e})", eff_ax, "f32")
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
-                return (f"torch.clamp(({lt}).float() / ({rt}).float(), -57344.0, 57344.0).to(torch.float8_e5m2).float()", out_ax, "f32")
+                return (f"_bean_quant_f8e5m2({lt}, {rt})", out_ax, "f32")
             if e.op == "dequant":
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
                 return (f"(({lt}).float() * ({rt}).float())", out_ax, "f32")
             if e.op == "pack_i4x2":
+                self.needs_tensor_helpers = True
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
-                return (f"((torch.clamp(torch.round(({lt}).float()), -8.0, 7.0).to(torch.int32) & 0xF) | ((torch.clamp(torch.round(({rt}).float()), -8.0, 7.0).to(torch.int32) & 0xF) << 4))", out_ax, "i32")
+                return (f"((torch.clamp(_bean_round(torch.where(torch.isnan(({lt}).float()), 0.0, ({lt}).float())), -8.0, 7.0).to(torch.int32) & 0xF) | ((torch.clamp(_bean_round(torch.where(torch.isnan(({rt}).float()), 0.0, ({rt}).float())), -8.0, 7.0).to(torch.int32) & 0xF) << 4))", out_ax, "i32")
             if e.op == "straight_through":
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
@@ -1641,9 +1666,11 @@ class _ParallelPyTorchEmitter:
             if out_p.dtype == "f8e5m2":
                 return f"torch.clamp(({expr_s}).float(), -57344.0, 57344.0).to({dt})"
             if out_p.dtype == "i8":
-                return f"torch.clamp(torch.round(({expr_s}).float()), -128.0, 127.0).to({dt})"
+                self.needs_tensor_helpers = True
+                return f"torch.clamp(_bean_round(torch.where(torch.isnan(({expr_s}).float()), 0.0, ({expr_s}).float())), -128.0, 127.0).to({dt})"
             if out_p.dtype == "u8":
-                return f"torch.clamp(torch.round(({expr_s}).float()), 0.0, 255.0).to({dt})"
+                self.needs_tensor_helpers = True
+                return f"torch.clamp(_bean_round(torch.where(torch.isnan(({expr_s}).float()), 0.0, ({expr_s}).float())), 0.0, 255.0).to({dt})"
             if out_p.dtype == "i4x2":
                 return f"(({expr_s}).to(torch.int32) & 0xFF).to({dt})"
             return f"({expr_s}).to({dt})"
@@ -1809,11 +1836,67 @@ class _ParallelPyTorchEmitter:
         header = [
             "# Auto-decompiled by Bean -> PyTorch Backend (standalone, zero Bean runtime deps)",
             f"# Program: {self.prog.name}",
+            "import math",
             "import torch",
             "",
         ]
         if self.needs_tensor_helpers:
             header.extend([
+                "def _bean_round(x):",
+                "    if isinstance(x, torch.Tensor):",
+                "        xf = x.float()",
+                "        return torch.copysign(torch.floor(torch.abs(xf) + 0.5), xf)",
+                "    xf = float(x)",
+                "    return xf if not math.isfinite(xf) else math.copysign(math.floor(abs(xf) + 0.5), xf)",
+                "",
+                "def _bean_e8m0_scale(e, mask=None):",
+                "    et = e.to(torch.int64) & 0xFF if isinstance(e, torch.Tensor) else torch.tensor(int(e) & 0xFF, dtype=torch.int64)",
+                "    if mask is not None:",
+                "        m = mask.to(dtype=torch.bool) if isinstance(mask, torch.Tensor) else torch.tensor(bool(mask), device=et.device)",
+                "        et_safe = torch.where(m, et, torch.full((), 127, device=et.device, dtype=torch.int64))",
+                "    else:",
+                "        et_safe = et",
+                "    return torch.where(et_safe == 255, torch.tensor(float('nan'), device=et.device, dtype=torch.float32), torch.pow(2.0, et_safe.float() - 127.0))",
+                "",
+                "def _bean_quant_i8(x, s, mask=None):",
+                "    dev = x.device if isinstance(x, torch.Tensor) else (s.device if isinstance(s, torch.Tensor) else torch.device('cpu'))",
+                "    xt = _bean_to_tensor(x, dev, torch.float32)",
+                "    st = _bean_to_tensor(s, dev, torch.float32)",
+                "    if mask is not None:",
+                "        m = mask.to(device=dev, dtype=torch.bool) if isinstance(mask, torch.Tensor) else torch.tensor(bool(mask), device=dev)",
+                "        xt = torch.where(m, xt, torch.zeros((), device=dev, dtype=torch.float32))",
+                "        st = torch.where(m, st, torch.ones((), device=dev, dtype=torch.float32))",
+                "    bad = ~(st > 0.0) | ~torch.isfinite(st) | ~torch.isfinite(xt)",
+                "    s_safe = torch.where(bad, torch.ones((), device=dev, dtype=torch.float32), st)",
+                "    q = torch.clamp(_bean_round(xt / s_safe), -127.0, 127.0) * s_safe",
+                "    return torch.where(bad, torch.tensor(float('nan'), device=dev, dtype=torch.float32), q)",
+                "",
+                "def _bean_quant_f8e4m3(x, s, mask=None):",
+                "    dev = x.device if isinstance(x, torch.Tensor) else (s.device if isinstance(s, torch.Tensor) else torch.device('cpu'))",
+                "    xt = _bean_to_tensor(x, dev, torch.float32)",
+                "    st = _bean_to_tensor(s, dev, torch.float32)",
+                "    if mask is not None:",
+                "        m = mask.to(device=dev, dtype=torch.bool) if isinstance(mask, torch.Tensor) else torch.tensor(bool(mask), device=dev)",
+                "        xt = torch.where(m, xt, torch.zeros((), device=dev, dtype=torch.float32))",
+                "        st = torch.where(m, st, torch.ones((), device=dev, dtype=torch.float32))",
+                "    bad = ~(st > 0.0) | ~torch.isfinite(st) | ~torch.isfinite(xt)",
+                "    s_safe = torch.where(bad, torch.ones((), device=dev, dtype=torch.float32), st)",
+                "    q = torch.clamp(xt / s_safe, -448.0, 448.0).to(torch.float8_e4m3fn).float()",
+                "    return torch.where(bad, torch.tensor(float('nan'), device=dev, dtype=torch.float32), q)",
+                "",
+                "def _bean_quant_f8e5m2(x, s, mask=None):",
+                "    dev = x.device if isinstance(x, torch.Tensor) else (s.device if isinstance(s, torch.Tensor) else torch.device('cpu'))",
+                "    xt = _bean_to_tensor(x, dev, torch.float32)",
+                "    st = _bean_to_tensor(s, dev, torch.float32)",
+                "    if mask is not None:",
+                "        m = mask.to(device=dev, dtype=torch.bool) if isinstance(mask, torch.Tensor) else torch.tensor(bool(mask), device=dev)",
+                "        xt = torch.where(m, xt, torch.zeros((), device=dev, dtype=torch.float32))",
+                "        st = torch.where(m, st, torch.ones((), device=dev, dtype=torch.float32))",
+                "    bad = ~(st > 0.0) | ~torch.isfinite(st) | ~torch.isfinite(xt)",
+                "    s_safe = torch.where(bad, torch.ones((), device=dev, dtype=torch.float32), st)",
+                "    q = torch.clamp(xt / s_safe, -57344.0, 57344.0).to(torch.float8_e5m2).float()",
+                "    return torch.where(bad, torch.tensor(float('nan'), device=dev, dtype=torch.float32), q)",
+                "",
                 "def _bean_to_tensor(v, dev, dtype):",
                 "    return v.to(device=dev, dtype=dtype) if isinstance(v, torch.Tensor) else torch.tensor(v, device=dev, dtype=dtype)",
                 "",
