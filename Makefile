@@ -12,7 +12,7 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 lean_core:
-	cd lean && lake build && lake build Bean.Verified
+	cd lean && lake build && lake build Bean.Verified Bean.Verified.MegaSound
 
 runtime: $(BUILD)/bean_run_cuda $(BUILD)/bean_run_cpu $(BUILD)/libbean_alg_vm.so
 
@@ -69,6 +69,13 @@ test: runtime lean_core
 	python3 tests/test_vjp_soundness_v03.py
 	python3 tests/test_universal_perf_and_backends_v03.py
 	python3 tests/test_release_gate_v03.py
+	python3 tests/test_v04_m1_foundations.py
+	python3 tests/test_v04_m2_device_tiles_and_envelope.py
+	python3 tests/test_v04_m3_mega_ir_emit_verify.py
+	python3 tests/test_v04_m4_genome_and_cache.py
+	python3 tests/test_v04_m5_companion_lowerings.py
+	python3 tests/test_v04_m6_llama_e2e_bench.py
+	python3 tests/test_v04_m7_adversarial_fuzz_and_gates.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py

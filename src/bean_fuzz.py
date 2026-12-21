@@ -4186,6 +4186,2131 @@ def run_historical_defect_rediscovery(
     }
 
 
+# ============================================================================
+# 14. Bean v0.4 Adversarial Megakernel Fuzzing (`MegaFuzz`)
+# ============================================================================
+
+from concurrent.futures import TimeoutError as _FuturesTimeoutError
+from bean_lean_runner import default_parallel_workers, run_lean as _mega_run_lean
+from bean_mega_verify import (
+    MegaVerifyResult,
+    _compute_ranks_and_hb as _mega_compute_ranks_and_hb,
+    audit_emitted_mega_cuda,
+    build_mega_lean_cert,
+    verify_mega_lean_cert,
+)
+
+_MEGA_LEAN_DIR = Path(__file__).resolve().parent.parent / "lean"
+_MEGA_SOUND_LEAN_PATH = _MEGA_LEAN_DIR / "Bean" / "Verified" / "MegaSound.lean"
+_MEGA_SOUND_OLEAN_PATH = (
+    _MEGA_LEAN_DIR / ".lake" / "build" / "lib" / "lean" / "Bean" / "Verified" / "MegaSound.olean"
+)
+_MEGA_ALLOWED_AXIOMS: Set[str] = {"propext", "Classical.choice", "Quot.sound"}
+_MEGA_SOUND_SRC_CACHE: Optional[str] = None
+
+
+def _load_mega_sound_lean_src() -> str:
+    global _MEGA_SOUND_SRC_CACHE
+    if _MEGA_SOUND_SRC_CACHE is None:
+        _MEGA_SOUND_SRC_CACHE = _MEGA_SOUND_LEAN_PATH.read_text(encoding="utf-8")
+    return _MEGA_SOUND_SRC_CACHE
+
+
+def _mega_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class MegaAdversarialMutation:
+    """Descriptor for one adversarial megakernel mutation family."""
+
+    name: str
+    category: str  # 'coverage' | 'deadlock' | 'residency' | 'sync' | 'memory' | 'envelope' | 'tile_contract'
+    description: str
+    variants: Tuple[str, ...] = ("default",)
+
+
+MEGA_ADVERSARIAL_MUTATIONS: Tuple[MegaAdversarialMutation, ...] = (
+    MegaAdversarialMutation(
+        name="missing_task",
+        category="coverage",
+        description="Drop a scheduled task from `tasks` while keeping `expected_task_count` unchanged.",
+        variants=("drop_last", "drop_first", "drop_middle"),
+    ),
+    MegaAdversarialMutation(
+        name="duplicate_task",
+        category="coverage",
+        description="Duplicate a logical tile coordinate `(layer, node, tx, ty, tz)` across distinct tasks.",
+        variants=("overwrite_coord", "append_duplicate"),
+    ),
+    MegaAdversarialMutation(
+        name="deadlock_worker_cycle",
+        category="deadlock",
+        description="Invert static worker execution order against a dependency edge, creating a WaitEdge cycle.",
+        variants=("same_worker_invert", "two_worker_cross_cycle"),
+    ),
+    MegaAdversarialMutation(
+        name="deadlock_dep_cycle",
+        category="deadlock",
+        description="Inject a cyclic dependency back-edge (`cons -> prod`) into `deps`.",
+        variants=("direct_back_edge",),
+    ),
+    MegaAdversarialMutation(
+        name="residency_overcommit",
+        category="residency",
+        description="Static persistent schedule with cross-CTA dependencies exceeding `max_resident_ctas`.",
+        variants=("exceed_ctas",),
+    ),
+    MegaAdversarialMutation(
+        name="missing_release_fence",
+        category="sync",
+        description="Strip GPU-scope release fence (`has_release_fence=False` / remove `__threadfence()`).",
+        variants=("counter_flag",),
+    ),
+    MegaAdversarialMutation(
+        name="missing_acquire_wait",
+        category="sync",
+        description="Strip GPU-scope acquire wait (`has_acquire_wait=False` / remove acquire wait).",
+        variants=("counter_flag",),
+    ),
+    MegaAdversarialMutation(
+        name="wrong_counter_expected",
+        category="sync",
+        description="Perturb cross-CTA counter `expected_count` off-by-one from distinct producer count.",
+        variants=("plus_one", "minus_one"),
+    ),
+    MegaAdversarialMutation(
+        name="stale_counter_epoch",
+        category="sync",
+        description="Violate monotonic counter epochs (`counter_reset_monotonic=False` or duplicate `(counter_id, epoch)`).",
+        variants=("non_monotonic", "reused_epoch_conflict"),
+    ),
+    MegaAdversarialMutation(
+        name="scratch_lifetime_overlap",
+        category="memory",
+        description="Alias two concurrent (non-HB-ordered) tasks to overlapping physical scratch byte ranges.",
+        variants=("write_write_overlap", "write_read_overlap"),
+    ),
+    MegaAdversarialMutation(
+        name="envelope_spill_or_smem_violation",
+        category="envelope",
+        description="Exceed `max_regs`, `max_smem_bytes`, or inject `actual_spill_bytes > 0` under `zero_spill=True`.",
+        variants=("spill", "max_regs", "max_smem"),
+    ),
+    MegaAdversarialMutation(
+        name="tile_contract_violation",
+        category="tile_contract",
+        description=(
+            "Violate per-tile or emitted artefact contract: undrained `cp.async`, raw early return, "
+            "unverified `strict_v1`, mismatched `block_threads`, or tampered `emitted_sha256`."
+        ),
+        variants=(
+            "undrained_async",
+            "raw_early_return",
+            "unverified_strict_v1",
+            "mismatched_block_threads",
+            "tampered_emitted_sha256",
+        ),
+    ),
+)
+
+MEGA_ADVERSARIAL_MUTATION_MAP: Dict[str, MegaAdversarialMutation] = {
+    m.name: m for m in MEGA_ADVERSARIAL_MUTATIONS
+}
+MEGA_ADVERSARIAL_MUTATION_NAMES: Tuple[str, ...] = tuple(
+    m.name for m in MEGA_ADVERSARIAL_MUTATIONS
+)
+
+# Equivalence-preserving / self-canceling no-op probes (must classify as "unknown_equivalence",
+# NEVER as "soundness_counterexample").
+MEGA_NOOP_EQUIVALENCE_MUTATIONS: Tuple[str, ...] = (
+    "noop_identity",
+    "noop_self_cancel_fence",
+    "noop_reorder_lists",
+)
+
+
+@dataclass
+class MegaCertSpec:
+    """Structured in-memory compositional megakernel certificate for `MegaFuzz`."""
+
+    graph_fingerprint: str
+    emitted_sha256: str
+    scheduling_mode: str
+    envelope: Dict[str, Any]
+    tile_certs: List[Dict[str, Any]]
+    tasks: List[Dict[str, Any]]
+    expected_task_count: int
+    deps: List[Dict[str, Any]]
+    counters: List[Dict[str, Any]]
+    accesses: List[Dict[str, Any]]
+    layer_spec: Optional[Dict[str, Any]] = None
+    counter_reset_monotonic: bool = True
+    ranks_override: Optional[List[int]] = None
+    hb_pairs_override: Optional[List[Tuple[int, int]]] = None
+    emitted_cuda_src: Optional[str] = None
+
+    def clone(self) -> "MegaCertSpec":
+        return copy.deepcopy(self)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "graph_fingerprint": self.graph_fingerprint,
+            "emitted_sha256": self.emitted_sha256,
+            "scheduling_mode": self.scheduling_mode,
+            "envelope": copy.deepcopy(self.envelope),
+            "tile_certs": copy.deepcopy(self.tile_certs),
+            "tasks": copy.deepcopy(self.tasks),
+            "expected_task_count": int(self.expected_task_count),
+            "deps": copy.deepcopy(self.deps),
+            "counters": copy.deepcopy(self.counters),
+            "accesses": copy.deepcopy(self.accesses),
+            "layer_spec": copy.deepcopy(self.layer_spec) if self.layer_spec is not None else None,
+            "counter_reset_monotonic": bool(self.counter_reset_monotonic),
+            "ranks_override": list(self.ranks_override) if self.ranks_override is not None else None,
+            "hb_pairs_override": (
+                [[int(u), int(v)] for u, v in self.hb_pairs_override]
+                if self.hb_pairs_override is not None
+                else None
+            ),
+            "emitted_cuda_src": self.emitted_cuda_src,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "MegaCertSpec":
+        hb_raw = d.get("hb_pairs_override")
+        return cls(
+            graph_fingerprint=str(d["graph_fingerprint"]),
+            emitted_sha256=str(d["emitted_sha256"]),
+            scheduling_mode=str(d["scheduling_mode"]),
+            envelope=copy.deepcopy(d["envelope"]),
+            tile_certs=copy.deepcopy(d["tile_certs"]),
+            tasks=copy.deepcopy(d["tasks"]),
+            expected_task_count=int(d["expected_task_count"]),
+            deps=copy.deepcopy(d["deps"]),
+            counters=copy.deepcopy(d["counters"]),
+            accesses=copy.deepcopy(d["accesses"]),
+            layer_spec=copy.deepcopy(d.get("layer_spec")),
+            counter_reset_monotonic=bool(d.get("counter_reset_monotonic", True)),
+            ranks_override=(
+                [int(x) for x in d["ranks_override"]]
+                if d.get("ranks_override") is not None
+                else None
+            ),
+            hb_pairs_override=(
+                [(int(p[0]), int(p[1])) for p in hb_raw]
+                if hb_raw is not None
+                else None
+            ),
+            emitted_cuda_src=d.get("emitted_cuda_src"),
+        )
+
+    def canonical_dict(self) -> Dict[str, Any]:
+        """Canonical representation invariant to list-order permutations."""
+        tile_certs_s = sorted(
+            copy.deepcopy(self.tile_certs),
+            key=lambda tc: (
+                str(tc.get("op_name", "")),
+                str(tc.get("spec_hash", "")),
+                str(tc.get("target_sha256", "")),
+                int(tc.get("block_threads", 0)),
+            ),
+        )
+        tasks_s = sorted(
+            copy.deepcopy(self.tasks),
+            key=lambda t: (
+                int(t.get("task_id", 0)),
+                int(t.get("layer_idx", 0)),
+                int(t.get("node_idx", 0)),
+                int(t.get("tile_x", 0)),
+                int(t.get("tile_y", 0)),
+                int(t.get("tile_z", 0)),
+                int(t.get("worker_id", 0)),
+                int(t.get("worker_order", 0)),
+            ),
+        )
+        deps_s = sorted(
+            copy.deepcopy(self.deps),
+            key=lambda e: (
+                int(e.get("prod_task", 0)),
+                int(e.get("cons_task", 0)),
+                bool(e.get("is_tile_local", False)),
+                int(e.get("buf_id", 0)),
+                int(e.get("version", 0)),
+                int(e.get("counter_id", 0)),
+                int(e.get("epoch", 0)),
+            ),
+        )
+        counters_s = sorted(
+            copy.deepcopy(self.counters),
+            key=lambda c: (
+                int(c.get("counter_id", 0)),
+                int(c.get("epoch", 0)),
+                int(c.get("expected_count", 0)),
+                bool(c.get("has_release_fence", False)),
+                bool(c.get("has_acquire_wait", False)),
+            ),
+        )
+        accesses_s = sorted(
+            copy.deepcopy(self.accesses),
+            key=lambda a: (
+                int(a.get("task_id", 0)),
+                int(a.get("phys_buf_id", 0)),
+                int(a.get("byte_start", 0)),
+                int(a.get("byte_end", 0)),
+                bool(a.get("is_write", False)),
+                bool(a.get("is_atomic", False)),
+            ),
+        )
+        return {
+            "graph_fingerprint": self.graph_fingerprint,
+            "emitted_sha256": self.emitted_sha256,
+            "scheduling_mode": self.scheduling_mode,
+            "envelope": copy.deepcopy(self.envelope),
+            "tile_certs": tile_certs_s,
+            "tasks": tasks_s,
+            "expected_task_count": int(self.expected_task_count),
+            "deps": deps_s,
+            "counters": counters_s,
+            "accesses": accesses_s,
+            "layer_spec": copy.deepcopy(self.layer_spec) if self.layer_spec is not None else None,
+            "counter_reset_monotonic": bool(self.counter_reset_monotonic),
+            "ranks_override": list(self.ranks_override) if self.ranks_override is not None else None,
+            "hb_pairs_override": (
+                sorted((int(u), int(v)) for u, v in self.hb_pairs_override)
+                if self.hb_pairs_override is not None
+                else None
+            ),
+            "emitted_cuda_src": self.emitted_cuda_src,
+        }
+
+    def canonical_fingerprint(self) -> str:
+        raw = json.dumps(self.canonical_dict(), sort_keys=True, separators=(",", ":"))
+        return _mega_sha256(raw)
+
+    def to_lean_source(self) -> str:
+        src = build_mega_lean_cert(
+            graph_fingerprint=self.graph_fingerprint,
+            emitted_sha256=self.emitted_sha256,
+            scheduling_mode=self.scheduling_mode,
+            envelope=self.envelope,
+            tile_certs=self.tile_certs,
+            tasks=self.tasks,
+            expected_task_count=self.expected_task_count,
+            deps=self.deps,
+            counters=self.counters,
+            accesses=self.accesses,
+            layer_spec=self.layer_spec,
+            counter_reset_monotonic=self.counter_reset_monotonic,
+            ranks_override=self.ranks_override,
+            hb_pairs_override=self.hb_pairs_override,
+        )
+        # Lean 4 requires an explicit type annotation on `theorem`; normalize untyped
+        # `theorem mega_cert_sound := ...` emitted by `build_mega_lean_cert` to a clean `def`.
+        src = src.replace(
+            "theorem mega_cert_sound := validateMegaEndToEnd_sound cert mega_cert_ok",
+            "set_option linter.defProp false in\ndef mega_cert_sound := validateMegaEndToEnd_sound cert mega_cert_ok",
+        )
+        return src
+
+
+def _synthesize_valid_mega_cuda_src(
+    tile_certs: Sequence[Dict[str, Any]],
+    *,
+    has_cross_cta: bool,
+) -> str:
+    """Synthesize a structurally valid persistent megakernel CUDA snippet matching `audit_emitted_mega_cuda`."""
+    lines: List[str] = [
+        "// Bean v0.4 synthetic megakernel source for MegaFuzz audit",
+        "__device__ inline void bean_mega_signal_counter(int* ctr, int epoch) {",
+        "  __threadfence();",
+        "  atomicAdd(ctr, 1);",
+        "}",
+        "__device__ inline void bean_mega_wait_counter(int* ctr, int expected, int epoch) {",
+        "  while (atomicAdd(ctr, 0) < expected) {}",
+        "  __threadfence();",
+        "}",
+    ]
+    for tc in tile_certs:
+        op = str(tc["op_name"])
+        fn = op if op.endswith("_tile") else f"{op}_tile"
+        uses_async = bool(tc.get("uses_async", False))
+        lines.append(f"__device__ __noinline__ void {fn}(float* out, const float* inp, unsigned char* smem_base) {{")
+        if uses_async:
+            lines.append("  bean_cp_async_cg(smem_base, inp, 16);")
+            lines.append("  bean_cp_async_wait<0>();")
+            lines.append("  __syncthreads();")
+        lines.append("  out[threadIdx.x] = inp[threadIdx.x];")
+        lines.append("}")
+    lines.append("__global__ void bean_persistent_megakernel(int* counters) {")
+    if has_cross_cta:
+        lines.append("  bean_mega_signal_counter(counters, 1);")
+        lines.append("  bean_mega_wait_counter(counters, 1, 1);")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def generate_valid_mega_cert(
+    rng: random.Random,
+    *,
+    num_stages: Optional[int] = None,
+    tiles_per_stage: Optional[int] = None,
+    num_layers: Optional[int] = None,
+    scheduling_mode: Optional[str] = None,
+    include_cuda_src: bool = True,
+) -> MegaCertSpec:
+    """Generate a random, provably valid multi-stage & multi-layer megakernel certificate."""
+    n_stages = int(num_stages) if num_stages is not None else rng.randint(2, 3)
+    n_tiles = int(tiles_per_stage) if tiles_per_stage is not None else rng.randint(2, 3)
+    n_layers = int(num_layers) if num_layers is not None else rng.choice([1, 2])
+    mode = scheduling_mode or rng.choice(["static", "static", "dynamic_ready", "work_steal"])
+
+    block_threads = rng.choice([128, 256])
+    max_regs = rng.choice([96, 128])
+    max_smem = rng.choice([32768, 49152, 65536])
+    num_ctas = max(n_tiles + 1, rng.choice([4, 6, 8]))
+    max_resident_ctas = num_ctas + rng.choice([0, 4, 8])
+
+    op_palette = [
+        "rmsnorm_tile",
+        "qkv_proj_tile",
+        "flash_attn_tile",
+        "mlp_gate_tile",
+        "mlp_down_tile",
+    ]
+    stage_ops = [op_palette[i % len(op_palette)] for i in range(n_stages)]
+
+    tile_certs: List[Dict[str, Any]] = []
+    max_tile_smem = 4096
+    for idx, op in enumerate(stage_ops):
+        uses_async = (idx % 2 == 1)
+        smem_b = min(max_smem, 4096 * (idx + 1))
+        max_tile_smem = max(max_tile_smem, smem_b)
+        tile_certs.append(
+            {
+                "op_name": op,
+                "spec_hash": _mega_sha256(f"spec:{op}:{idx}")[:16],
+                "kir_fingerprint": _mega_sha256(f"kir:{op}:{idx}")[:16],
+                "target_sha256": _mega_sha256(f"tgt:{op}:{idx}")[:16],
+                "block_threads": block_threads,
+                "smem_bytes": smem_b,
+                "smem_align": 128,
+                "uses_async": uses_async,
+                "async_drained_before_exit": True,
+                "early_returns_eliminated": True,
+                "uniform_collectives": True,
+                "strict_v1_passed": True,
+            }
+        )
+
+    envelope: Dict[str, Any] = {
+        "block_threads": block_threads,
+        "max_regs": max_regs,
+        "max_smem_bytes": max_smem,
+        "num_ctas": num_ctas,
+        "max_resident_ctas": max_resident_ctas,
+        "zero_spill": True,
+        "actual_regs": max(32, max_regs - rng.choice([8, 16, 32])),
+        "actual_spill_bytes": 0,
+        "actual_smem_bytes": max_tile_smem,
+    }
+
+    tasks: List[Dict[str, Any]] = []
+    deps: List[Dict[str, Any]] = []
+    counters: List[Dict[str, Any]] = []
+    accesses: List[Dict[str, Any]] = []
+
+    worker_next_order: Dict[int, int] = {w: 0 for w in range(num_ctas)}
+    stage_task_ids: Dict[Tuple[int, int], List[int]] = {}
+    tid_counter = 0
+
+    for layer in range(n_layers):
+        for st in range(n_stages):
+            tids_this_stage: List[int] = []
+            for tx in range(n_tiles):
+                # Spread concurrent tiles across distinct workers; shift by stage so cross-CTA deps exist
+                wid = (tx + st) % num_ctas
+                w_ord = worker_next_order[wid]
+                worker_next_order[wid] = w_ord + 1
+                tid = tid_counter
+                tid_counter += 1
+                tasks.append(
+                    {
+                        "task_id": tid,
+                        "node_idx": st,
+                        "op_name": stage_ops[st],
+                        "layer_idx": layer,
+                        "tile_x": tx,
+                        "tile_y": 0,
+                        "tile_z": 0,
+                        "worker_id": wid,
+                        "worker_order": w_ord,
+                        "stage": layer * n_stages + st,
+                    }
+                )
+                tids_this_stage.append(tid)
+            stage_task_ids[(layer, st)] = tids_this_stage
+
+    # Build stage-to-stage dependencies & cross-layer dependencies with strictly monotonic epochs
+    # Use distinct counter_id per stage boundary, and epoch = layer + 1 (monotonic across layers!)
+    for layer in range(n_layers):
+        epoch = layer + 1
+        for st in range(n_stages - 1):
+            prods = stage_task_ids[(layer, st)]
+            cons_list = stage_task_ids[(layer, st + 1)]
+            cid = st
+            buf_id = 10 + st
+            # Cross-CTA barrier between stage st and stage st+1
+            for pt in prods:
+                for ct in cons_list:
+                    deps.append(
+                        {
+                            "prod_task": pt,
+                            "cons_task": ct,
+                            "is_tile_local": False,
+                            "buf_id": buf_id,
+                            "version": layer * n_stages + st + 1,
+                            "counter_id": cid,
+                            "epoch": epoch,
+                        }
+                    )
+            counters.append(
+                {
+                    "counter_id": cid,
+                    "expected_count": len(prods),
+                    "epoch": epoch,
+                    "has_release_fence": True,
+                    "has_acquire_wait": True,
+                }
+            )
+            # Producer writes disjoint tile slices of activation buffer `buf_id`; consumers read full buffer
+            tile_stride = 1024
+            for i_p, pt in enumerate(prods):
+                accesses.append(
+                    {
+                        "task_id": pt,
+                        "phys_buf_id": buf_id,
+                        "is_write": True,
+                        "is_atomic": False,
+                        "byte_start": i_p * tile_stride,
+                        "byte_end": (i_p + 1) * tile_stride,
+                    }
+                )
+            for ct in cons_list:
+                accesses.append(
+                    {
+                        "task_id": ct,
+                        "phys_buf_id": buf_id,
+                        "is_write": False,
+                        "is_atomic": False,
+                        "byte_start": 0,
+                        "byte_end": len(prods) * tile_stride,
+                    }
+                )
+
+        # Cross-layer barrier between last stage of `layer` and first stage of `layer + 1`
+        if layer + 1 < n_layers:
+            prods = stage_task_ids[(layer, n_stages - 1)]
+            cons_list = stage_task_ids[(layer + 1, 0)]
+            cid = n_stages
+            buf_id = 50
+            for pt in prods:
+                for ct in cons_list:
+                    deps.append(
+                        {
+                            "prod_task": pt,
+                            "cons_task": ct,
+                            "is_tile_local": False,
+                            "buf_id": buf_id,
+                            "version": layer + 1,
+                            "counter_id": cid,
+                            "epoch": epoch,
+                        }
+                    )
+            counters.append(
+                {
+                    "counter_id": cid,
+                    "expected_count": len(prods),
+                    "epoch": epoch,
+                    "has_release_fence": True,
+                    "has_acquire_wait": True,
+                }
+            )
+            tile_stride = 1024
+            for i_p, pt in enumerate(prods):
+                accesses.append(
+                    {
+                        "task_id": pt,
+                        "phys_buf_id": buf_id,
+                        "is_write": True,
+                        "is_atomic": False,
+                        "byte_start": i_p * tile_stride,
+                        "byte_end": (i_p + 1) * tile_stride,
+                    }
+                )
+            for ct in cons_list:
+                accesses.append(
+                    {
+                        "task_id": ct,
+                        "phys_buf_id": buf_id,
+                        "is_write": False,
+                        "is_atomic": False,
+                        "byte_start": 0,
+                        "byte_end": len(prods) * tile_stride,
+                    }
+                )
+
+    layer_spec: Optional[Dict[str, Any]] = None
+    if n_layers >= 2:
+        layer_spec = {
+            "num_layers": n_layers,
+            "nodes_per_layer": n_stages,
+            "tasks_per_layer": n_stages * n_tiles,
+            "uses_epoch_counters": True,
+        }
+
+    cuda_src: Optional[str] = None
+    if include_cuda_src:
+        cuda_src = _synthesize_valid_mega_cuda_src(tile_certs, has_cross_cta=bool(counters))
+        emitted_sha = _mega_sha256(cuda_src)
+    else:
+        emitted_sha = _mega_sha256(f"emitted:{n_layers}:{n_stages}:{n_tiles}:{rng.random()}")
+
+    graph_fp = _mega_sha256(f"graph:{n_layers}:{n_stages}:{n_tiles}:{mode}:{block_threads}")[:24]
+
+    return MegaCertSpec(
+        graph_fingerprint=graph_fp,
+        emitted_sha256=emitted_sha,
+        scheduling_mode=mode,
+        envelope=envelope,
+        tile_certs=tile_certs,
+        tasks=tasks,
+        expected_task_count=len(tasks),
+        deps=deps,
+        counters=counters,
+        accesses=accesses,
+        layer_spec=layer_spec,
+        counter_reset_monotonic=True,
+        emitted_cuda_src=cuda_src,
+    )
+
+
+def validate_mega_cert_structural(cert: MegaCertSpec) -> Tuple[bool, List[str]]:
+    """Exact pure-Python structural mirror of `Bean.Verified.MegaSound.validateMegaEndToEnd`
+    plus optional emitted CUDA source & SHA-256 binding audit."""
+    reasons: List[str] = []
+
+    if not cert.graph_fingerprint:
+        reasons.append("empty graph_fingerprint")
+    if not cert.emitted_sha256:
+        reasons.append("empty emitted_sha256")
+    if not cert.tile_certs:
+        reasons.append("empty tile_certs")
+
+    # Optional emitted CUDA source & hash binding check
+    if cert.emitted_cuda_src is not None:
+        actual_sha = _mega_sha256(cert.emitted_cuda_src)
+        if actual_sha != cert.emitted_sha256:
+            reasons.append(
+                f"emitted_sha256 mismatch: cert={cert.emitted_sha256[:16]} != source={actual_sha[:16]}"
+            )
+        has_cross_cta_src = any(not bool(e.get("is_tile_local", False)) for e in cert.deps)
+        audit = audit_emitted_mega_cuda(
+            cert.emitted_cuda_src,
+            [str(tc["op_name"]) for tc in cert.tile_certs],
+            require_cross_cta_sync=has_cross_cta_src,
+        )
+        if not audit.ok:
+            reasons.extend(f"cuda_audit: {iss}" for iss in audit.issues)
+
+    env = cert.envelope
+    b_threads = int(env["block_threads"])
+    max_regs = int(env["max_regs"])
+    max_smem = int(env["max_smem_bytes"])
+    num_ctas = int(env["num_ctas"])
+    max_res_ctas = int(env["max_resident_ctas"])
+    zero_spill = bool(env.get("zero_spill", True))
+    act_regs = int(env.get("actual_regs", 0))
+    act_spill = int(env.get("actual_spill_bytes", 0))
+    act_smem = int(env.get("actual_smem_bytes", 0))
+
+    # 1. Tile certificate checks
+    tc_map: Dict[str, Dict[str, Any]] = {}
+    for tc in cert.tile_certs:
+        op = str(tc.get("op_name", ""))
+        if op and op not in tc_map:
+            tc_map[op] = tc
+        if not bool(tc.get("strict_v1_passed", False)):
+            reasons.append(f"tile {op}: strict_v1_passed=False")
+        if int(tc.get("block_threads", 0)) <= 0 or int(tc.get("block_threads", 0)) != b_threads:
+            reasons.append(f"tile {op}: block_threads mismatch ({tc.get('block_threads')} != {b_threads})")
+        if int(tc.get("smem_bytes", 0)) > max_smem:
+            reasons.append(f"tile {op}: smem_bytes > max_smem_bytes")
+        if int(tc.get("smem_align", 0)) < 16:
+            reasons.append(f"tile {op}: smem_align < 16")
+        if bool(tc.get("uses_async", False)) and not bool(tc.get("async_drained_before_exit", False)):
+            reasons.append(f"tile {op}: undrained cp.async before exit")
+        if not bool(tc.get("early_returns_eliminated", False)):
+            reasons.append(f"tile {op}: early_returns_eliminated=False")
+        if not bool(tc.get("uniform_collectives", False)):
+            reasons.append(f"tile {op}: uniform_collectives=False")
+        for fld in ("op_name", "spec_hash", "kir_fingerprint", "target_sha256"):
+            if not str(tc.get(fld, "")):
+                reasons.append(f"tile {op}: empty {fld}")
+
+    # 2. Envelope & cooperative residency check
+    has_cross_cta = any(not bool(e.get("is_tile_local", False)) for e in cert.deps)
+    if b_threads <= 0 or b_threads > 1024:
+        reasons.append(f"envelope: invalid block_threads={b_threads}")
+    if num_ctas <= 0:
+        reasons.append(f"envelope: invalid num_ctas={num_ctas}")
+    if act_smem > max_smem:
+        reasons.append(f"envelope: actual_smem_bytes({act_smem}) > max_smem_bytes({max_smem})")
+    if act_regs > max_regs:
+        reasons.append(f"envelope: actual_regs({act_regs}) > max_regs({max_regs})")
+    if zero_spill and act_spill != 0:
+        reasons.append(f"envelope: actual_spill_bytes({act_spill}) > 0 under zero_spill=True")
+    if cert.scheduling_mode == "static" and has_cross_cta and num_ctas > max_res_ctas:
+        reasons.append(
+            f"envelope: static residency overcommit num_ctas({num_ctas}) > max_resident_ctas({max_res_ctas})"
+        )
+
+    # Compute ranks & HB identically to `build_mega_lean_cert`
+    if cert.ranks_override is not None and cert.hb_pairs_override is not None:
+        ranks = [int(r) for r in cert.ranks_override]
+        hb_pairs = [(int(u), int(v)) for u, v in cert.hb_pairs_override]
+    else:
+        ranks, all_hb, _ = _mega_compute_ranks_and_hb(
+            len(cert.tasks), cert.deps, cert.tasks, cert.scheduling_mode
+        )
+        if len(all_hb) <= 256:
+            hb_pairs = all_hb
+        else:
+            needed_nodes = {int(a["task_id"]) for a in cert.accesses}
+            hb_pairs = [(u, v) for (u, v) in all_hb if u in needed_nodes and v in needed_nodes]
+
+    # 3. Task coverage
+    n = int(cert.expected_task_count)
+    if n <= 0:
+        reasons.append("expected_task_count <= 0")
+    if len(cert.tasks) != n:
+        reasons.append(f"task count mismatch: len(tasks)={len(cert.tasks)} != expected={n}")
+    if len(ranks) != n:
+        reasons.append(f"ranks length mismatch: len(ranks)={len(ranks)} != expected={n}")
+    task_map: Dict[int, Dict[str, Any]] = {}
+    task_id_set: Set[int] = set()
+    for t in cert.tasks:
+        tid = int(t["task_id"])
+        task_id_set.add(tid)
+        if tid not in task_map:
+            task_map[tid] = t
+        if tid < 0 or tid >= n:
+            reasons.append(f"task_id {tid} out of range 0..{n - 1}")
+        if int(t["worker_id"]) < 0 or int(t["worker_id"]) >= num_ctas:
+            reasons.append(f"task {tid}: worker_id {t['worker_id']} >= num_ctas {num_ctas}")
+        if str(t["op_name"]) not in tc_map:
+            reasons.append(f"task {tid}: op_name {t['op_name']!r} not in tile_certs")
+    for i in range(max(0, n)):
+        if i not in task_id_set:
+            reasons.append(f"missing task_id {i}")
+
+    # 4. Unique tile coordinates
+    seen_coords: Dict[Tuple[int, int, int, int, int], int] = {}
+    for t in cert.tasks:
+        coord = (
+            int(t.get("layer_idx", 0)),
+            int(t.get("node_idx", 0)),
+            int(t.get("tile_x", 0)),
+            int(t.get("tile_y", 0)),
+            int(t.get("tile_z", 0)),
+        )
+        tid = int(t["task_id"])
+        if coord in seen_coords and seen_coords[coord] != tid:
+            reasons.append(f"duplicate tile coord {coord} on tasks {seen_coords[coord]} and {tid}")
+        else:
+            seen_coords[coord] = tid
+
+    # 5. Layer loop coverage
+    if cert.layer_spec is not None:
+        ls = cert.layer_spec
+        nl = int(ls["num_layers"])
+        tpl = int(ls["tasks_per_layer"])
+        uec = bool(ls.get("uses_epoch_counters", True))
+        if nl <= 0 or tpl <= 0:
+            reasons.append("layer_spec: non-positive num_layers or tasks_per_layer")
+        if n != nl * tpl:
+            reasons.append(f"layer_spec: expected_task_count {n} != {nl}*{tpl}")
+        if nl > 1 and not (uec and cert.counter_reset_monotonic):
+            reasons.append("layer_spec: multi-layer requires uses_epoch_counters & counter_reset_monotonic")
+        for l_idx in range(max(0, nl)):
+            cnt = sum(1 for t in cert.tasks if int(t.get("layer_idx", 0)) == l_idx)
+            if cnt != tpl:
+                reasons.append(f"layer_spec: layer {l_idx} has {cnt} tasks != {tpl}")
+
+    # 6. Dependencies & counters
+    def _distinct_prods(cid: int, ep: int) -> Set[int]:
+        return {
+            int(e["prod_task"])
+            for e in cert.deps
+            if (not bool(e["is_tile_local"])) and int(e["counter_id"]) == cid and int(e["epoch"]) == ep
+        }
+
+    def _lookup_ctr(cid: int, ep: int) -> Optional[Dict[str, Any]]:
+        for c in cert.counters:
+            if int(c["counter_id"]) == cid and int(c["epoch"]) == ep:
+                return c
+        return None
+
+    for e in cert.deps:
+        pu = int(e["prod_task"])
+        cv = int(e["cons_task"])
+        if pu == cv:
+            reasons.append(f"self-loop dep on task {pu}")
+        pt = task_map.get(pu)
+        ct = task_map.get(cv)
+        if pt is None or ct is None:
+            reasons.append(f"dep ({pu}->{cv}) references missing task")
+            continue
+        if bool(e["is_tile_local"]):
+            if not (int(pt["worker_id"]) == int(ct["worker_id"]) and int(pt["worker_order"]) < int(ct["worker_order"])):
+                reasons.append(f"tile_local dep ({pu}->{cv}) violates same-worker order")
+        else:
+            ep = int(e.get("epoch", 0))
+            cid = int(e.get("counter_id", 0))
+            if ep <= 0:
+                reasons.append(f"cross-CTA dep ({pu}->{cv}) has epoch <= 0")
+            ctr = _lookup_ctr(cid, ep)
+            if ctr is None:
+                reasons.append(f"cross-CTA dep ({pu}->{cv}) missing counter ({cid}, ep={ep})")
+            else:
+                if not bool(ctr.get("has_release_fence", False)):
+                    reasons.append(f"counter ({cid}, ep={ep}) missing release fence")
+                if not bool(ctr.get("has_acquire_wait", False)):
+                    reasons.append(f"counter ({cid}, ep={ep}) missing acquire wait")
+                dp = _distinct_prods(cid, ep)
+                if int(ctr["expected_count"]) <= 0 or int(ctr["expected_count"]) != len(dp):
+                    reasons.append(
+                        f"counter ({cid}, ep={ep}) expected_count={ctr['expected_count']} != distinct_prods={len(dp)}"
+                    )
+
+    for c in cert.counters:
+        cid = int(c["counter_id"])
+        ep = int(c["epoch"])
+        if not bool(c.get("has_release_fence", False)):
+            reasons.append(f"counter ({cid}, ep={ep}) has_release_fence=False")
+        if not bool(c.get("has_acquire_wait", False)):
+            reasons.append(f"counter ({cid}, ep={ep}) has_acquire_wait=False")
+        if ep <= 0:
+            reasons.append(f"counter ({cid}, ep={ep}) epoch <= 0")
+        dp = _distinct_prods(cid, ep)
+        if int(c["expected_count"]) <= 0 or int(c["expected_count"]) != len(dp):
+            reasons.append(
+                f"counter ({cid}, ep={ep}) expected_count={c['expected_count']} != distinct_prods={len(dp)}"
+            )
+
+    for i in range(len(cert.counters)):
+        for j in range(i + 1, len(cert.counters)):
+            c1, c2 = cert.counters[i], cert.counters[j]
+            if int(c1["counter_id"]) == int(c2["counter_id"]) and int(c1["epoch"]) == int(c2["epoch"]):
+                if c1 != c2:
+                    reasons.append(f"duplicate conflicting counter ({c1['counter_id']}, ep={c1['epoch']})")
+
+    if not cert.counter_reset_monotonic:
+        reasons.append("counter_reset_monotonic=False")
+
+    # 7. Strict topological rank witness (deadlock freedom)
+    def _rank(tid: int) -> Optional[int]:
+        if 0 <= tid < len(ranks):
+            return ranks[tid]
+        return None
+
+    for e in cert.deps:
+        ru = _rank(int(e["prod_task"]))
+        rv = _rank(int(e["cons_task"]))
+        if ru is None or rv is None or not (ru < rv):
+            reasons.append(f"rank witness violated for dep ({e['prod_task']}->{e['cons_task']}): {ru} !< {rv}")
+
+    if cert.scheduling_mode == "static":
+        for u in cert.tasks:
+            for v in cert.tasks:
+                if int(u["worker_id"]) == int(v["worker_id"]):
+                    uo, vo = int(u["worker_order"]), int(v["worker_order"])
+                    if uo < vo:
+                        ru, rv = _rank(int(u["task_id"])), _rank(int(v["task_id"]))
+                        if ru is None or rv is None or not (ru < rv):
+                            reasons.append(
+                                f"rank witness violated for static worker order ({u['task_id']}->{v['task_id']})"
+                            )
+                    elif uo == vo and int(u["task_id"]) != int(v["task_id"]):
+                        reasons.append(
+                            f"duplicate worker_order {uo} on worker {u['worker_id']} for tasks {u['task_id']} and {v['task_id']}"
+                        )
+
+    # 8. Memory race freedom & scratch-arena lifetime separation
+    dep_set = {(int(e["prod_task"]), int(e["cons_task"])) for e in cert.deps}
+
+    def _direct_hb(u: int, v: int) -> bool:
+        if (u, v) in dep_set:
+            return True
+        if cert.scheduling_mode == "static":
+            tu, tv = task_map.get(u), task_map.get(v)
+            if tu is not None and tv is not None:
+                if int(tu["worker_id"]) == int(tv["worker_id"]) and int(tu["worker_order"]) < int(tv["worker_order"]):
+                    return True
+        return False
+
+    hb_set = set(hb_pairs)
+    for (u, v) in hb_pairs:
+        if _direct_hb(u, v):
+            continue
+        ru, rv = _rank(u), _rank(v)
+        justified = False
+        if ru is not None and rv is not None:
+            for (u2, m) in hb_pairs:
+                if u2 != u:
+                    continue
+                rm = _rank(m)
+                if rm is not None and ru < rm < rv and (_direct_hb(m, v) or (m, v) in hb_set):
+                    justified = True
+                    break
+        if not justified:
+            reasons.append(f"unjustified hb_pair ({u}, {v})")
+
+    def _is_hb(u: int, v: int) -> bool:
+        return _direct_hb(u, v) or (u, v) in hb_set
+
+    for a in cert.accesses:
+        if not (int(a["byte_start"]) < int(a["byte_end"])):
+            reasons.append(f"invalid access range [{a['byte_start']}, {a['byte_end']})")
+
+    for i in range(len(cert.accesses)):
+        a = cert.accesses[i]
+        for j in range(i + 1, len(cert.accesses)):
+            b = cert.accesses[j]
+            if int(a["task_id"]) == int(b["task_id"]):
+                continue
+            if int(a["phys_buf_id"]) != int(b["phys_buf_id"]):
+                continue
+            s1, e1 = int(a["byte_start"]), int(a["byte_end"])
+            s2, e2 = int(b["byte_start"]), int(b["byte_end"])
+            if not (s1 < e2 and s2 < e1):
+                continue
+            if not (bool(a["is_write"]) or bool(b["is_write"])):
+                continue
+            if bool(a.get("is_atomic", False)) and bool(b.get("is_atomic", False)):
+                continue
+            ta, tb = int(a["task_id"]), int(b["task_id"])
+            if not (_is_hb(ta, tb) or _is_hb(tb, ta)):
+                reasons.append(
+                    f"data race / scratch overlap on buf {a['phys_buf_id']} between tasks {ta} and {tb}"
+                )
+
+    return (len(reasons) == 0), reasons
+
+
+def verify_mega_cert_lean(
+    cert: MegaCertSpec,
+    *,
+    timeout_s: float = 60.0,
+) -> MegaVerifyResult:
+    """Verify `MegaCertSpec` with Lean 4 `Bean.Verified.MegaSound.validateMegaEndToEnd`
+    (plus emitted CUDA source SHA-256 & structural audit when `emitted_cuda_src` is present).
+
+    Uses pre-built `MegaSound.olean` via `verify_mega_lean_cert` when present; otherwise
+    seamlessly inlines `MegaSound.lean` directly into `lean --stdin` so verification runs
+    the exact same Lean 4 kernel & `#print axioms` check without requiring `lake build`.
+    """
+    t0 = time.perf_counter()
+    # Fail-closed emitted CUDA artefact binding check before Lean proof
+    if cert.emitted_cuda_src is not None:
+        actual_sha = _mega_sha256(cert.emitted_cuda_src)
+        if actual_sha != cert.emitted_sha256:
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            return MegaVerifyResult(
+                passed=False,
+                lean_verified=False,
+                axioms_clean=False,
+                axioms=(),
+                emitted_sha256=cert.emitted_sha256,
+                graph_fingerprint=cert.graph_fingerprint,
+                cert_sha256="",
+                elapsed_ms=elapsed,
+                errors=[
+                    f"Fail-closed: emitted_sha256 mismatch ({cert.emitted_sha256[:16]} != {actual_sha[:16]})"
+                ],
+            )
+        has_cross = any(not bool(e.get("is_tile_local", False)) for e in cert.deps)
+        audit = audit_emitted_mega_cuda(
+            cert.emitted_cuda_src,
+            [str(tc["op_name"]) for tc in cert.tile_certs],
+            require_cross_cta_sync=has_cross,
+        )
+        if not audit.ok:
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            return MegaVerifyResult(
+                passed=False,
+                lean_verified=False,
+                axioms_clean=False,
+                axioms=(),
+                emitted_sha256=cert.emitted_sha256,
+                graph_fingerprint=cert.graph_fingerprint,
+                cert_sha256="",
+                elapsed_ms=elapsed,
+                errors=[f"CUDA audit failed: {'; '.join(audit.issues)}"],
+            )
+
+    lean_cert_src = cert.to_lean_source()
+    if _MEGA_SOUND_OLEAN_PATH.is_file():
+        return verify_mega_lean_cert(
+            lean_cert_src,
+            graph_fingerprint=cert.graph_fingerprint,
+            emitted_sha256=cert.emitted_sha256,
+            timeout_s=timeout_s,
+        )
+
+    # Inline MegaSound.lean verbatim when `.olean` has not yet been built
+    body_without_import = re.sub(
+        r"^\s*import\s+Bean\.Verified\.MegaSound\s*\n", "", lean_cert_src, count=1
+    )
+    standalone_src = _load_mega_sound_lean_src() + "\n\n" + body_without_import
+    cert_sha = _mega_sha256(lean_cert_src)
+    errors: List[str] = []
+    try:
+        pr = _mega_run_lean(["--stdin"], _MEGA_LEAN_DIR, input_text=standalone_src, timeout_s=timeout_s)
+    except subprocess.TimeoutExpired:
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        return MegaVerifyResult(
+            passed=False,
+            lean_verified=False,
+            axioms_clean=False,
+            axioms=(),
+            emitted_sha256=cert.emitted_sha256,
+            graph_fingerprint=cert.graph_fingerprint,
+            cert_sha256=cert_sha,
+            elapsed_ms=elapsed,
+            errors=[f"Lean watchdog timeout after {timeout_s}s"],
+        )
+    except Exception as exc:
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        return MegaVerifyResult(
+            passed=False,
+            lean_verified=False,
+            axioms_clean=False,
+            axioms=(),
+            emitted_sha256=cert.emitted_sha256,
+            graph_fingerprint=cert.graph_fingerprint,
+            cert_sha256=cert_sha,
+            elapsed_ms=elapsed,
+            errors=[f"Lean invocation failed: {exc}"],
+        )
+
+    elapsed = (time.perf_counter() - t0) * 1000.0
+    lean_ok = pr.returncode == 0
+    axioms: Tuple[str, ...] = ()
+    axioms_clean = False
+    if lean_ok:
+        m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", pr.stdout or "")
+        if m:
+            raw_ax = [x.strip() for x in m.group(1).split(",") if x.strip()]
+            axioms = tuple(raw_ax)
+            axioms_clean = set(raw_ax).issubset(_MEGA_ALLOWED_AXIOMS)
+            if not axioms_clean:
+                errors.append(f"Disallowed axioms in mega_cert_sound: {raw_ax}")
+        elif "does not depend on any axioms" in (pr.stdout or ""):
+            axioms = ()
+            axioms_clean = True
+        else:
+            errors.append("Could not parse `#print axioms mega_cert_sound` output")
+    else:
+        errors.append((pr.stderr or pr.stdout or "Lean rejected certificate").strip()[:600])
+
+    return MegaVerifyResult(
+        passed=(lean_ok and axioms_clean and len(errors) == 0),
+        lean_verified=lean_ok,
+        axioms_clean=axioms_clean,
+        axioms=axioms,
+        emitted_sha256=cert.emitted_sha256,
+        graph_fingerprint=cert.graph_fingerprint,
+        cert_sha256=cert_sha,
+        elapsed_ms=elapsed,
+        errors=errors,
+        lean_stdout=pr.stdout or "",
+        lean_stderr=pr.stderr or "",
+    )
+
+
+def _ensure_at_least_one_cross_cta_dep(cert: MegaCertSpec) -> None:
+    """Ensure `cert` has at least one cross-CTA dep and matching valid counter."""
+    if any(not bool(e.get("is_tile_local", False)) for e in cert.deps) and cert.counters:
+        return
+    if len(cert.tasks) < 2:
+        return
+    t0, t1 = cert.tasks[0], cert.tasks[1]
+    cid = max((int(c["counter_id"]) for c in cert.counters), default=-1) + 1
+    cert.deps.append(
+        {
+            "prod_task": int(t0["task_id"]),
+            "cons_task": int(t1["task_id"]),
+            "is_tile_local": False,
+            "buf_id": 77,
+            "version": 1,
+            "counter_id": cid,
+            "epoch": 1,
+        }
+    )
+    cert.counters.append(
+        {
+            "counter_id": cid,
+            "expected_count": 1,
+            "epoch": 1,
+            "has_release_fence": True,
+            "has_acquire_wait": True,
+        }
+    )
+
+
+def apply_mega_mutation(
+    cert: MegaCertSpec,
+    mutation_name: str,
+    *,
+    rng: Optional[random.Random] = None,
+    variant: Optional[str] = None,
+) -> Tuple[MegaCertSpec, bool, str]:
+    """Apply a single adversarial (or no-op equivalence probe) mutation to `cert`.
+
+    Returns `(mutated_cert, applied, description)`.
+    """
+    r = rng if rng is not None else random.Random(0)
+    m = cert.clone()
+
+    # Equivalence-preserving / self-canceling no-op probes
+    if mutation_name == "noop_identity":
+        return m, True, "noop_identity: unchanged certificate"
+
+    if mutation_name == "noop_self_cancel_fence":
+        if m.counters:
+            orig_val = bool(m.counters[0]["has_release_fence"])
+            m.counters[0]["has_release_fence"] = not orig_val
+            m.counters[0]["has_release_fence"] = orig_val
+        return m, True, "noop_self_cancel_fence: toggled and restored has_release_fence"
+
+    if mutation_name == "noop_reorder_lists":
+        m.tasks = list(reversed(m.tasks))
+        m.deps = list(reversed(m.deps))
+        m.accesses = list(reversed(m.accesses))
+        return m, True, "noop_reorder_lists: reversed tasks/deps/accesses preserving canonical cert"
+
+    if mutation_name not in MEGA_ADVERSARIAL_MUTATION_MAP:
+        raise ValueError(f"Unknown MegaAdversarialMutation: {mutation_name!r}")
+
+    spec = MEGA_ADVERSARIAL_MUTATION_MAP[mutation_name]
+    chosen_var = variant if variant is not None else r.choice(spec.variants)
+
+    if mutation_name == "missing_task":
+        if not m.tasks:
+            return m, False, "missing_task: empty tasks"
+        if chosen_var == "drop_first":
+            idx = 0
+        elif chosen_var == "drop_middle":
+            idx = len(m.tasks) // 2
+        else:
+            idx = len(m.tasks) - 1
+        dropped = m.tasks.pop(idx)
+        m.ranks_override = None
+        m.hb_pairs_override = None
+        return m, True, f"missing_task({chosen_var}): dropped task_id={dropped['task_id']} keeping expected={m.expected_task_count}"
+
+    if mutation_name == "duplicate_task":
+        if len(m.tasks) >= 2 and chosen_var != "append_duplicate":
+            a = m.tasks[0]
+            b = m.tasks[-1]
+            for fld in ("layer_idx", "node_idx", "tile_x", "tile_y", "tile_z"):
+                b[fld] = a[fld]
+            return m, True, f"duplicate_task(overwrite_coord): copied coords of task {a['task_id']} onto task {b['task_id']}"
+        if m.tasks:
+            dup = copy.deepcopy(m.tasks[0])
+            new_id = max(int(t["task_id"]) for t in m.tasks) + 1
+            dup["task_id"] = new_id
+            dup["worker_order"] = max(
+                (int(t["worker_order"]) for t in m.tasks if int(t["worker_id"]) == int(dup["worker_id"])),
+                default=-1,
+            ) + 1
+            m.tasks.append(dup)
+            m.expected_task_count = len(m.tasks)
+            if m.layer_spec is not None:
+                m.layer_spec = None
+            m.ranks_override = None
+            m.hb_pairs_override = None
+            return m, True, f"duplicate_task(append_duplicate): duplicated task 0 coords as task_id={new_id}"
+        return m, False, "duplicate_task: no tasks"
+
+    if mutation_name == "deadlock_worker_cycle":
+        m.scheduling_mode = "static"
+        _ensure_at_least_one_cross_cta_dep(m)
+        if not m.deps:
+            return m, False, "deadlock_worker_cycle: no deps"
+        dep = m.deps[0]
+        pu, cv = int(dep["prod_task"]), int(dep["cons_task"])
+        tmap = {int(t["task_id"]): t for t in m.tasks}
+        pt, ct = tmap.get(pu), tmap.get(cv)
+        if pt is None or ct is None:
+            return m, False, "deadlock_worker_cycle: missing dep endpoints"
+        if chosen_var == "two_worker_cross_cycle" and len(m.tasks) >= 4 and int(m.envelope["num_ctas"]) >= 2:
+            # Classic 2-CTA cross-worker circular wait:
+            # Worker 0 executes [u1 (ord 0), u0 (ord 1)], Worker 1 executes [v1 (ord 0), v0 (ord 1)]
+            # With deps u0 -> v1 and v0 -> u1 => u1 < u0 < v1 < v0 < u1 (strict 4-cycle!)
+            t_u0, t_u1, t_v0, t_v1 = m.tasks[0], m.tasks[1], m.tasks[2], m.tasks[3]
+            w0, w1 = 0, 1
+            t_u1["worker_id"], t_u0["worker_id"] = w0, w0
+            t_v1["worker_id"], t_v0["worker_id"] = w1, w1
+            for wid, head_pair in ((w0, [t_u1, t_u0]), (w1, [t_v1, t_v0])):
+                head_ids = {int(t["task_id"]) for t in head_pair}
+                rest = [t for t in m.tasks if int(t["worker_id"]) == wid and int(t["task_id"]) not in head_ids]
+                rest.sort(key=lambda t: int(t["worker_order"]))
+                for new_ord, t in enumerate(head_pair + rest):
+                    t["worker_order"] = new_ord
+            base_cid = max((int(c["counter_id"]) for c in m.counters), default=-1) + 1
+            for offset, (p_t, c_t) in enumerate(((t_u0, t_v1), (t_v0, t_u1))):
+                cid = base_cid + offset
+                m.deps.append(
+                    {
+                        "prod_task": int(p_t["task_id"]),
+                        "cons_task": int(c_t["task_id"]),
+                        "is_tile_local": False,
+                        "buf_id": 200 + offset,
+                        "version": 1,
+                        "counter_id": cid,
+                        "epoch": 1,
+                    }
+                )
+                m.counters.append(
+                    {
+                        "counter_id": cid,
+                        "expected_count": 1,
+                        "epoch": 1,
+                        "has_release_fence": True,
+                        "has_acquire_wait": True,
+                    }
+                )
+            m.ranks_override = None
+            m.hb_pairs_override = None
+            return (
+                m,
+                True,
+                f"deadlock_worker_cycle(two_worker_cross_cycle): W0=[{t_u1['task_id']},{t_u0['task_id']}], W1=[{t_v1['task_id']},{t_v0['task_id']}]",
+            )
+        # Put both prod and cons on target_w with cons strictly BEFORE prod in worker_order -> cycle!
+        target_w = int(pt["worker_id"])
+        ct["worker_id"] = target_w
+        # Re-index all tasks on target_w so worker_order is strictly unique and ct precedes pt
+        on_w = [t for t in m.tasks if int(t["worker_id"]) == target_w and int(t["task_id"]) not in (pu, cv)]
+        on_w.sort(key=lambda t: int(t["worker_order"]))
+        ordered = [ct, pt] + on_w
+        for new_ord, t in enumerate(ordered):
+            t["worker_order"] = new_ord
+        m.ranks_override = None
+        m.hb_pairs_override = None
+        return m, True, f"deadlock_worker_cycle(same_worker_invert): placed cons={cv} before prod={pu} on static worker {target_w}"
+
+    if mutation_name == "deadlock_dep_cycle":
+        _ensure_at_least_one_cross_cta_dep(m)
+        if not m.deps:
+            return m, False, "deadlock_dep_cycle: no deps"
+        e0 = m.deps[0]
+        pu, cv = int(e0["prod_task"]), int(e0["cons_task"])
+        new_cid = max((int(c["counter_id"]) for c in m.counters), default=-1) + 1
+        m.deps.append(
+            {
+                "prod_task": cv,
+                "cons_task": pu,
+                "is_tile_local": False,
+                "buf_id": int(e0.get("buf_id", 1)) + 100,
+                "version": int(e0.get("version", 1)) + 1,
+                "counter_id": new_cid,
+                "epoch": 1,
+            }
+        )
+        m.counters.append(
+            {
+                "counter_id": new_cid,
+                "expected_count": 1,
+                "epoch": 1,
+                "has_release_fence": True,
+                "has_acquire_wait": True,
+            }
+        )
+        m.ranks_override = None
+        m.hb_pairs_override = None
+        return m, True, f"deadlock_dep_cycle: injected back-edge {cv}->{pu} opposing {pu}->{cv}"
+
+    if mutation_name == "residency_overcommit":
+        m.scheduling_mode = "static"
+        _ensure_at_least_one_cross_cta_dep(m)
+        m.envelope["num_ctas"] = max(int(m.envelope["num_ctas"]), int(m.envelope["max_resident_ctas"]) + 4)
+        m.envelope["max_resident_ctas"] = max(1, int(m.envelope["num_ctas"]) - 4)
+        return (
+            m,
+            True,
+            f"residency_overcommit: static num_ctas={m.envelope['num_ctas']} > max_resident_ctas={m.envelope['max_resident_ctas']}",
+        )
+
+    if mutation_name == "missing_release_fence":
+        _ensure_at_least_one_cross_cta_dep(m)
+        idx = r.randrange(len(m.counters))
+        m.counters[idx]["has_release_fence"] = False
+        if m.emitted_cuda_src is not None:
+            # Keep emitted_sha256 consistent with modified CUDA source so release-fence check is tested cleanly
+            m.emitted_cuda_src = m.emitted_cuda_src.replace("__threadfence();", "// stripped_release_fence")
+            m.emitted_sha256 = _mega_sha256(m.emitted_cuda_src)
+        return m, True, f"missing_release_fence: cleared has_release_fence on counter {m.counters[idx]['counter_id']}"
+
+    if mutation_name == "missing_acquire_wait":
+        _ensure_at_least_one_cross_cta_dep(m)
+        idx = r.randrange(len(m.counters))
+        m.counters[idx]["has_acquire_wait"] = False
+        if m.emitted_cuda_src is not None:
+            m.emitted_cuda_src = m.emitted_cuda_src.replace("atomicAdd(ctr, 0)", "(*ctr)")
+            m.emitted_cuda_src = m.emitted_cuda_src.replace("bean_mega_wait_counter(", "bean_mega_noop_wait(")
+            m.emitted_sha256 = _mega_sha256(m.emitted_cuda_src)
+        return m, True, f"missing_acquire_wait: cleared has_acquire_wait on counter {m.counters[idx]['counter_id']}"
+
+    if mutation_name == "wrong_counter_expected":
+        _ensure_at_least_one_cross_cta_dep(m)
+        idx = r.randrange(len(m.counters))
+        old_exp = int(m.counters[idx]["expected_count"])
+        if chosen_var == "minus_one" and old_exp > 1:
+            new_exp = old_exp - 1
+        else:
+            new_exp = old_exp + 1
+        m.counters[idx]["expected_count"] = new_exp
+        return (
+            m,
+            True,
+            f"wrong_counter_expected({chosen_var}): counter {m.counters[idx]['counter_id']} expected {old_exp} -> {new_exp}",
+        )
+
+    if mutation_name == "stale_counter_epoch":
+        _ensure_at_least_one_cross_cta_dep(m)
+        m.counter_reset_monotonic = False
+        if chosen_var == "reused_epoch_conflict" and m.counters:
+            dup_c = copy.deepcopy(m.counters[0])
+            dup_c["expected_count"] = int(dup_c["expected_count"]) + 1
+            m.counters.append(dup_c)
+            return m, True, f"stale_counter_epoch(reused_epoch_conflict): duplicated (cid={dup_c['counter_id']}, ep={dup_c['epoch']}) & non-monotonic"
+        return m, True, "stale_counter_epoch(non_monotonic): set counter_reset_monotonic=False"
+
+    if mutation_name == "scratch_lifetime_overlap":
+        _, all_hb, _ = _mega_compute_ranks_and_hb(len(m.tasks), m.deps, m.tasks, m.scheduling_mode)
+        hb_set = set(all_hb)
+        tids = [int(t["task_id"]) for t in m.tasks]
+        pair: Optional[Tuple[int, int]] = None
+        for i in range(len(tids)):
+            for j in range(i + 1, len(tids)):
+                u, v = tids[i], tids[j]
+                if (u, v) not in hb_set and (v, u) not in hb_set:
+                    pair = (u, v)
+                    break
+            if pair is not None:
+                break
+        if pair is None:
+            # Ensure an unordered concurrent pair by putting tasks[0] and tasks[1] on different workers without dep
+            if len(m.tasks) < 2:
+                return m, False, "scratch_lifetime_overlap: need >= 2 tasks"
+            u, v = int(m.tasks[0]["task_id"]), int(m.tasks[1]["task_id"])
+            m.deps = [e for e in m.deps if not ({int(e["prod_task"]), int(e["cons_task"])} == {u, v})]
+            m.tasks[1]["worker_id"] = (int(m.tasks[0]["worker_id"]) + 1) % max(2, int(m.envelope["num_ctas"]))
+            pair = (u, v)
+        u, v = pair
+        phys_id = max((int(a["phys_buf_id"]) for a in m.accesses), default=100) + 50
+        v_is_write = (chosen_var != "write_read_overlap")
+        m.accesses.append(
+            {
+                "task_id": u,
+                "phys_buf_id": phys_id,
+                "is_write": True,
+                "is_atomic": False,
+                "byte_start": 0,
+                "byte_end": 2048,
+            }
+        )
+        m.accesses.append(
+            {
+                "task_id": v,
+                "phys_buf_id": phys_id,
+                "is_write": v_is_write,
+                "is_atomic": False,
+                "byte_start": 1024,
+                "byte_end": 3072,
+            }
+        )
+        return (
+            m,
+            True,
+            f"scratch_lifetime_overlap({chosen_var}): aliased concurrent tasks ({u}, {v}) on phys_buf={phys_id} [0,2048)∩[1024,3072)",
+        )
+
+    if mutation_name == "envelope_spill_or_smem_violation":
+        if chosen_var == "max_regs":
+            m.envelope["actual_regs"] = int(m.envelope["max_regs"]) + 16
+            return m, True, f"envelope_spill_or_smem_violation(max_regs): actual_regs={m.envelope['actual_regs']} > {m.envelope['max_regs']}"
+        if chosen_var == "max_smem":
+            m.envelope["actual_smem_bytes"] = int(m.envelope["max_smem_bytes"]) + 4096
+            return m, True, f"envelope_spill_or_smem_violation(max_smem): actual_smem_bytes={m.envelope['actual_smem_bytes']} > {m.envelope['max_smem_bytes']}"
+        m.envelope["zero_spill"] = True
+        m.envelope["actual_spill_bytes"] = 32
+        return m, True, "envelope_spill_or_smem_violation(spill): actual_spill_bytes=32 under zero_spill=True"
+
+    if mutation_name == "tile_contract_violation":
+        if not m.tile_certs:
+            return m, False, "tile_contract_violation: empty tile_certs"
+        if chosen_var == "tampered_emitted_sha256":
+            if m.emitted_cuda_src is not None:
+                m.emitted_sha256 = "deadbeef" + m.emitted_sha256[8:]
+                return m, True, "tile_contract_violation(tampered_emitted_sha256): tampered emitted_sha256 vs CUDA source"
+            m.emitted_sha256 = ""
+            return m, True, "tile_contract_violation(tampered_emitted_sha256): cleared emitted_sha256"
+        tc = m.tile_certs[0]
+        if chosen_var == "raw_early_return":
+            tc["early_returns_eliminated"] = False
+            if m.emitted_cuda_src is not None:
+                fn = str(tc["op_name"])
+                fn = fn if fn.endswith("_tile") else f"{fn}_tile"
+                m.emitted_cuda_src = m.emitted_cuda_src.replace(
+                    f"void {fn}(float* out, const float* inp, unsigned char* smem_base) {{",
+                    f"void {fn}(float* out, const float* inp, unsigned char* smem_base) {{\n  if (threadIdx.x == 0) return;",
+                    1,
+                )
+                m.emitted_sha256 = _mega_sha256(m.emitted_cuda_src)
+            return m, True, f"tile_contract_violation(raw_early_return): tile {tc['op_name']} early_returns_eliminated=False"
+        if chosen_var == "unverified_strict_v1":
+            tc["strict_v1_passed"] = False
+            return m, True, f"tile_contract_violation(unverified_strict_v1): tile {tc['op_name']} strict_v1_passed=False"
+        if chosen_var == "mismatched_block_threads":
+            tc["block_threads"] = int(m.envelope["block_threads"]) * 2
+            return m, True, f"tile_contract_violation(mismatched_block_threads): tile {tc['op_name']} block_threads={tc['block_threads']}"
+        # Default: undrained_async
+        tc["uses_async"] = True
+        tc["async_drained_before_exit"] = False
+        if m.emitted_cuda_src is not None:
+            m.emitted_cuda_src = m.emitted_cuda_src.replace("bean_cp_async_wait<0>();", "// stripped_async_wait")
+            m.emitted_sha256 = _mega_sha256(m.emitted_cuda_src)
+        return m, True, f"tile_contract_violation(undrained_async): tile {tc['op_name']} uses_async=True, async_drained_before_exit=False"
+
+    return m, False, f"unhandled mutation {mutation_name!r}"
+
+
+def apply_mega_mutation_chain(
+    cert: MegaCertSpec,
+    mutations: Sequence[str],
+    *,
+    rng: Optional[random.Random] = None,
+    variants: Optional[Sequence[Optional[str]]] = None,
+) -> Tuple[MegaCertSpec, List[str], List[str]]:
+    """Apply an ordered chain of adversarial megakernel mutations."""
+    cur = cert.clone()
+    applied: List[str] = []
+    descs: List[str] = []
+    for i, mname in enumerate(mutations):
+        var = variants[i] if (variants is not None and i < len(variants)) else None
+        cur, ok, desc = apply_mega_mutation(cur, mname, rng=rng, variant=var)
+        if ok:
+            applied.append(mname)
+            descs.append(desc)
+    return cur, applied, descs
+
+
+@dataclass
+class MegaMinimizedCounterexample:
+    """Delta-minimized failing megakernel certificate bundle."""
+
+    original_cert: MegaCertSpec
+    minimized_cert: MegaCertSpec
+    original_counts: Dict[str, int]
+    minimized_counts: Dict[str, int]
+    reduction_steps: int
+    elapsed_ms: float
+    reproduces: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "original_counts": dict(self.original_counts),
+            "minimized_counts": dict(self.minimized_counts),
+            "reduction_steps": self.reduction_steps,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "reproduces": self.reproduces,
+            "minimized_cert": self.minimized_cert.to_dict(),
+        }
+
+
+def _megacert_counts(cert: MegaCertSpec) -> Dict[str, int]:
+    return {
+        "tasks": len(cert.tasks),
+        "deps": len(cert.deps),
+        "counters": len(cert.counters),
+        "accesses": len(cert.accesses),
+        "tile_certs": len(cert.tile_certs),
+    }
+
+
+def _recompute_counters_for_deps(
+    deps: Sequence[Dict[str, Any]],
+    counters: Sequence[Dict[str, Any]],
+    *,
+    preserve_mismatch: bool = False,
+) -> List[Dict[str, Any]]:
+    """Prune unreferenced counters and optionally refresh `expected_count` to match surviving deps."""
+    used_keys = {
+        (int(e["counter_id"]), int(e["epoch"]))
+        for e in deps
+        if not bool(e.get("is_tile_local", False))
+    }
+    out: List[Dict[str, Any]] = []
+    for c in counters:
+        key = (int(c["counter_id"]), int(c["epoch"]))
+        if key not in used_keys:
+            continue
+        nc = copy.deepcopy(c)
+        if not preserve_mismatch:
+            prods = {
+                int(e["prod_task"])
+                for e in deps
+                if (not bool(e.get("is_tile_local", False)))
+                and int(e["counter_id"]) == key[0]
+                and int(e["epoch"]) == key[1]
+            }
+            if prods:
+                nc["expected_count"] = len(prods)
+        out.append(nc)
+    return out
+
+
+def _project_cert_to_tasks(
+    cert: MegaCertSpec,
+    kept_tasks: Sequence[Dict[str, Any]],
+    *,
+    preserve_counter_mismatch: bool = False,
+) -> MegaCertSpec:
+    """Project `cert` onto a subset `kept_tasks`, remapping `task_id` to contiguous `0..k-1`."""
+    c = cert.clone()
+    delta_expected = int(cert.expected_task_count) - len(cert.tasks)
+    kept_sorted = sorted(kept_tasks, key=lambda t: int(t["task_id"]))
+    old_to_new: Dict[int, int] = {int(t["task_id"]): new_id for new_id, t in enumerate(kept_sorted)}
+
+    new_tasks: List[Dict[str, Any]] = []
+    for t in kept_sorted:
+        nt = copy.deepcopy(t)
+        nt["task_id"] = old_to_new[int(t["task_id"])]
+        new_tasks.append(nt)
+
+    new_deps: List[Dict[str, Any]] = []
+    for e in c.deps:
+        pu, cv = int(e["prod_task"]), int(e["cons_task"])
+        if pu in old_to_new and cv in old_to_new:
+            ne = copy.deepcopy(e)
+            ne["prod_task"] = old_to_new[pu]
+            ne["cons_task"] = old_to_new[cv]
+            new_deps.append(ne)
+
+    new_accesses: List[Dict[str, Any]] = []
+    for a in c.accesses:
+        tid = int(a["task_id"])
+        if tid in old_to_new:
+            na = copy.deepcopy(a)
+            na["task_id"] = old_to_new[tid]
+            new_accesses.append(na)
+
+    new_counters = _recompute_counters_for_deps(
+        new_deps, c.counters, preserve_mismatch=preserve_counter_mismatch
+    )
+    used_ops = {str(t["op_name"]) for t in new_tasks}
+    new_tile_certs = [tc for tc in c.tile_certs if str(tc["op_name"]) in used_ops] or list(c.tile_certs[:1])
+
+    c.tasks = new_tasks
+    c.expected_task_count = max(1, len(new_tasks) + delta_expected)
+    c.deps = new_deps
+    c.counters = new_counters
+    c.accesses = new_accesses
+    c.tile_certs = new_tile_certs
+    c.layer_spec = None
+    c.ranks_override = None
+    c.hb_pairs_override = None
+    c.emitted_cuda_src = None
+    return c
+
+
+def minimize_mega_counterexample(
+    cert: MegaCertSpec,
+    reproduces_fn: Callable[[MegaCertSpec], bool],
+    *,
+    max_evals: int = 256,
+) -> MegaMinimizedCounterexample:
+    """Automatic Zeller delta-debugging minimiser for failing megakernel certificates.
+
+    Shrinks `accesses`, `deps`, `counters`, `tasks` (with contiguous task-ID remapping),
+    and `tile_certs` to a 1-minimal certificate that still satisfies `reproduces_fn`.
+    """
+    t0 = time.perf_counter()
+    orig_counts = _megacert_counts(cert)
+    evals = 0
+
+    def _test(cand: MegaCertSpec) -> bool:
+        nonlocal evals
+        if evals >= max_evals:
+            return False
+        evals += 1
+        try:
+            return bool(reproduces_fn(cand))
+        except Exception:
+            return False
+
+    best = cert.clone()
+    if not _test(best):
+        return MegaMinimizedCounterexample(
+            original_cert=cert.clone(),
+            minimized_cert=best,
+            original_counts=orig_counts,
+            minimized_counts=_megacert_counts(best),
+            reduction_steps=evals,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            reproduces=False,
+        )
+
+    # Phase 0: Drop optional CUDA source & layer_spec if not needed for reproduction
+    if best.emitted_cuda_src is not None:
+        cand = best.clone()
+        cand.emitted_cuda_src = None
+        if _test(cand):
+            best = cand
+    if best.layer_spec is not None:
+        cand = best.clone()
+        cand.layer_spec = None
+        if _test(cand):
+            best = cand
+
+    def _ddmin_accesses(cur: MegaCertSpec) -> MegaCertSpec:
+        if not cur.accesses:
+            return cur
+        # Try emptying accesses completely first
+        c0 = cur.clone()
+        c0.accesses = []
+        if _test(c0):
+            return c0
+
+        def _with_acc(sub: Sequence[int]) -> MegaCertSpec:
+            nc = cur.clone()
+            nc.accesses = [copy.deepcopy(cur.accesses[i]) for i in sub]
+            return nc
+
+        idxs = list(range(len(cur.accesses)))
+        kept = _ddmin(idxs, lambda sub: _test(_with_acc(sub)))
+        return _with_acc(kept)
+
+    def _ddmin_deps(cur: MegaCertSpec) -> MegaCertSpec:
+        if not cur.deps:
+            return cur
+        # Try dropping all deps + counters first
+        c0 = cur.clone()
+        c0.deps = []
+        c0.counters = []
+        c0.ranks_override = None
+        c0.hb_pairs_override = None
+        if _test(c0):
+            return c0
+
+        def _make_dep_cand(sub_idxs: Sequence[int], preserve_mismatch: bool) -> MegaCertSpec:
+            nc = cur.clone()
+            nc.deps = [copy.deepcopy(cur.deps[i]) for i in sub_idxs]
+            nc.counters = _recompute_counters_for_deps(
+                nc.deps, cur.counters, preserve_mismatch=preserve_mismatch
+            )
+            nc.ranks_override = None
+            nc.hb_pairs_override = None
+            return nc
+
+        for preserve_mm in (False, True):
+            idxs = list(range(len(cur.deps)))
+            kept = _ddmin(idxs, lambda sub: _test(_make_dep_cand(sub, preserve_mm)))
+            if len(kept) < len(cur.deps):
+                cur = _make_dep_cand(kept, preserve_mm)
+        return cur
+
+    def _ddmin_tasks(cur: MegaCertSpec) -> MegaCertSpec:
+        if len(cur.tasks) <= 1:
+            return cur
+        for preserve_mm in (False, True):
+            idxs = list(range(len(cur.tasks)))
+
+            def _try_tasks(sub_idxs: Sequence[int]) -> bool:
+                if not sub_idxs:
+                    return False
+                cand = _project_cert_to_tasks(
+                    cur,
+                    [cur.tasks[i] for i in sub_idxs],
+                    preserve_counter_mismatch=preserve_mm,
+                )
+                return _test(cand)
+
+            kept = _ddmin(idxs, _try_tasks)
+            if len(kept) < len(cur.tasks):
+                cur = _project_cert_to_tasks(
+                    cur,
+                    [cur.tasks[i] for i in kept],
+                    preserve_counter_mismatch=preserve_mm,
+                )
+        return cur
+
+    def _ddmin_counters_and_tiles(cur: MegaCertSpec) -> MegaCertSpec:
+        if cur.counters:
+            c0 = cur.clone()
+            c0.counters = []
+            if _test(c0):
+                cur = c0
+            else:
+                def _with_ctrs(sub: Sequence[int]) -> MegaCertSpec:
+                    nc = cur.clone()
+                    nc.counters = [copy.deepcopy(cur.counters[i]) for i in sub]
+                    return nc
+
+                idxs = list(range(len(cur.counters)))
+                kept = _ddmin(idxs, lambda sub: _test(_with_ctrs(sub)))
+                cur = _with_ctrs(kept)
+        if len(cur.tile_certs) > 1:
+            def _with_tiles(sub: Sequence[int]) -> MegaCertSpec:
+                nc = cur.clone()
+                nc.tile_certs = [copy.deepcopy(cur.tile_certs[i]) for i in sub]
+                return nc
+
+            idxs = list(range(len(cur.tile_certs)))
+            kept = _ddmin(idxs, lambda sub: bool(sub) and _test(_with_tiles(sub)))
+            cur = _with_tiles(kept)
+        return cur
+
+    # Two reduction passes to achieve clean fixpoint minimality across coupled tables
+    for _ in range(2):
+        before = _megacert_counts(best)
+        best = _ddmin_accesses(best)
+        best = _ddmin_deps(best)
+        best = _ddmin_tasks(best)
+        best = _ddmin_counters_and_tiles(best)
+        if _megacert_counts(best) == before:
+            break
+
+    return MegaMinimizedCounterexample(
+        original_cert=cert.clone(),
+        minimized_cert=best,
+        original_counts=orig_counts,
+        minimized_counts=_megacert_counts(best),
+        reduction_steps=evals,
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        reproduces=True,
+    )
+
+
+@dataclass
+class MegaFuzzCaseResult:
+    """Outcome record for a single `MegaFuzzEngine` evaluation case."""
+
+    case_id: int
+    mutations: Tuple[str, ...]
+    mutation_descriptions: Tuple[str, ...]
+    outcome: str  # 'baseline_accepted' | 'baseline_rejected' | 'verified_rejected' | 'soundness_counterexample' | 'unknown_equivalence' | 'watchdog_timeout'
+    validator_accepted: Optional[bool]
+    structural_valid: bool
+    structural_reasons: Tuple[str, ...]
+    validator_error: str
+    elapsed_ms: float
+    used_lean: bool
+    minimized_counterexample: Optional[MegaMinimizedCounterexample] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "mutations": list(self.mutations),
+            "mutation_descriptions": list(self.mutation_descriptions),
+            "outcome": self.outcome,
+            "validator_accepted": self.validator_accepted,
+            "structural_valid": self.structural_valid,
+            "structural_reasons": list(self.structural_reasons),
+            "validator_error": self.validator_error[:400],
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "used_lean": self.used_lean,
+            "minimized_counterexample": (
+                self.minimized_counterexample.to_dict()
+                if self.minimized_counterexample is not None
+                else None
+            ),
+        }
+
+
+@dataclass
+class MegaFuzzReport:
+    """Structured report returned by `run_mega_fuzz_campaign`."""
+
+    seed: int
+    budget: int
+    use_lean: bool
+    total_cases: int
+    baseline_accepted: int
+    baseline_rejected: int
+    verified_rejected: int
+    soundness_counterexamples: int
+    false_acceptances: int
+    unknown_equivalence: int
+    watchdog_timeouts: int
+    kill_rate: float
+    elapsed_s: float
+    per_family_stats: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    counterexamples: List[Dict[str, Any]] = field(default_factory=list)
+    case_records: List[Dict[str, Any]] = field(default_factory=list)
+    disclaimer: str = EMPIRICAL_DISCLAIMER
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "seed": self.seed,
+            "budget": self.budget,
+            "use_lean": self.use_lean,
+            "total_cases": self.total_cases,
+            "baseline_accepted": self.baseline_accepted,
+            "baseline_rejected": self.baseline_rejected,
+            "verified_rejected": self.verified_rejected,
+            "soundness_counterexamples": self.soundness_counterexamples,
+            "false_acceptances": self.false_acceptances,
+            "unknown_equivalence": self.unknown_equivalence,
+            "watchdog_timeouts": self.watchdog_timeouts,
+            "kill_rate": round(self.kill_rate, 6),
+            "elapsed_s": round(self.elapsed_s, 3),
+            "per_family_stats": copy.deepcopy(self.per_family_stats),
+            "counterexamples": copy.deepcopy(self.counterexamples),
+            "case_records": copy.deepcopy(self.case_records),
+            "disclaimer": self.disclaimer,
+        }
+
+    def to_json(self, *, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent)
+
+
+class MegaFuzzEngine:
+    """Adversarial Megakernel Fuzzing Engine (`MegaFuzz`) for Bean v0.4.
+
+    Generates random valid multi-stage & multi-layer megakernel certificates,
+    applies single & composed mutations across all 12 adversarial families plus
+    no-op equivalence probes, enforces per-case watchdog timeouts, distinguishes
+    `verified_rejected` / `soundness_counterexample` / `unknown_equivalence` /
+    `baseline_accepted`, and automatically delta-minimises any soundness
+    counterexample via `minimize_mega_counterexample`.
+    """
+
+    def __init__(
+        self,
+        *,
+        seed: int = 2026,
+        timeout_s_per_case: float = 30.0,
+        use_lean: bool = True,
+        validator_fn: Optional[Callable[[MegaCertSpec], Tuple[bool, str]]] = None,
+    ) -> None:
+        self.seed = int(seed)
+        self.rng = random.Random(self.seed)
+        self.timeout_s_per_case = float(timeout_s_per_case)
+        self.use_lean = bool(use_lean)
+        self._custom_validator = validator_fn
+
+    def _run_validator_with_watchdog(
+        self,
+        cert: MegaCertSpec,
+        timeout_s: float,
+    ) -> Tuple[Optional[bool], str, bool]:
+        """Run active validator with strict per-case watchdog timeout.
+
+        Returns `(accepted_or_none, error_msg, timed_out)`.
+        """
+        if self._custom_validator is not None:
+            ex = ThreadPoolExecutor(max_workers=1)
+            fut = ex.submit(self._custom_validator, cert)
+            try:
+                ok, err = fut.result(timeout=timeout_s)
+                ex.shutdown(wait=False)
+                return bool(ok), str(err), False
+            except (TimeoutError, _FuturesTimeoutError):
+                ex.shutdown(wait=False)
+                return None, f"Watchdog timeout after {timeout_s}s", True
+            except Exception as exc:
+                ex.shutdown(wait=False)
+                return False, f"Validator exception: {exc}", False
+
+        if self.use_lean:
+            res = verify_mega_cert_lean(cert, timeout_s=timeout_s)
+            timed_out = any("watchdog timeout" in e.lower() for e in res.errors)
+            if timed_out:
+                return None, "; ".join(res.errors), True
+            return res.passed, "; ".join(res.errors), False
+
+        ok, reasons = validate_mega_cert_structural(cert)
+        return ok, "; ".join(reasons), False
+
+    def evaluate_case(
+        self,
+        case_id: int,
+        base_cert: MegaCertSpec,
+        mutations: Sequence[str] = (),
+        *,
+        variants: Optional[Sequence[Optional[str]]] = None,
+        case_seed: Optional[int] = None,
+        timeout_s: Optional[float] = None,
+        auto_minimize: bool = True,
+    ) -> MegaFuzzCaseResult:
+        """Apply `mutations` to `base_cert`, verify with watchdog, classify outcome,
+        and auto-minimise any discovered soundness counterexample."""
+        t0 = time.perf_counter()
+        eff_timeout = float(timeout_s) if timeout_s is not None else self.timeout_s_per_case
+        case_rng = random.Random(case_seed if case_seed is not None else (self.seed + case_id * 997))
+
+        if mutations:
+            mut_cert, applied, descs = apply_mega_mutation_chain(
+                base_cert, mutations, rng=case_rng, variants=variants
+            )
+        else:
+            mut_cert = base_cert.clone()
+            applied = []
+            descs = []
+
+        canon_same = (mut_cert.canonical_fingerprint() == base_cert.canonical_fingerprint())
+        struct_ok, struct_reasons = validate_mega_cert_structural(mut_cert)
+
+        # No-op / self-canceling mutation producing a canonically identical cert ->
+        # ALWAYS classify as "unknown_equivalence", NEVER as "soundness_counterexample"!
+        if mutations and (not applied or canon_same):
+            v_ok, v_err, timed_out = self._run_validator_with_watchdog(mut_cert, eff_timeout)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            outcome = "watchdog_timeout" if timed_out else "unknown_equivalence"
+            return MegaFuzzCaseResult(
+                case_id=case_id,
+                mutations=tuple(mutations),
+                mutation_descriptions=tuple(descs),
+                outcome=outcome,
+                validator_accepted=v_ok,
+                structural_valid=struct_ok,
+                structural_reasons=tuple(struct_reasons),
+                validator_error=v_err,
+                elapsed_ms=elapsed_ms,
+                used_lean=(self.use_lean and self._custom_validator is None),
+            )
+
+        v_ok, v_err, timed_out = self._run_validator_with_watchdog(mut_cert, eff_timeout)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        min_ce: Optional[MegaMinimizedCounterexample] = None
+        if timed_out:
+            outcome = "watchdog_timeout"
+        elif not mutations:
+            outcome = "baseline_accepted" if v_ok else "baseline_rejected"
+        else:
+            if not v_ok:
+                outcome = "verified_rejected"
+            elif not struct_ok:
+                # Demonstrably invalid certificate falsely accepted -> SOUNDNESS COUNTEREXAMPLE!
+                outcome = "soundness_counterexample"
+                if auto_minimize:
+                    def _repro(cand: MegaCertSpec) -> bool:
+                        c_struct_ok, _ = validate_mega_cert_structural(cand)
+                        if c_struct_ok:
+                            return False
+                        c_val_ok, _, c_to = self._run_validator_with_watchdog(cand, eff_timeout)
+                        return (not c_to) and (c_val_ok is True)
+
+                    min_ce = minimize_mega_counterexample(mut_cert, _repro)
+            else:
+                # Mutated cert remained structurally valid (not demonstrably invalid):
+                # classify as unknown_equivalence rather than false soundness counterexample!
+                outcome = "unknown_equivalence"
+
+        return MegaFuzzCaseResult(
+            case_id=case_id,
+            mutations=tuple(mutations),
+            mutation_descriptions=tuple(descs),
+            outcome=outcome,
+            validator_accepted=v_ok,
+            structural_valid=struct_ok,
+            structural_reasons=tuple(struct_reasons),
+            validator_error=v_err,
+            elapsed_ms=elapsed_ms,
+            used_lean=(self.use_lean and self._custom_validator is None),
+            minimized_counterexample=min_ce,
+        )
+
+    def run_campaign(
+        self,
+        *,
+        budget: int = 24,
+        include_composed: bool = True,
+        include_noop_probes: bool = True,
+        include_cuda_src: bool = True,
+        max_workers: Optional[int] = None,
+    ) -> MegaFuzzReport:
+        """Run a bounded adversarial megakernel fuzzing campaign covering baselines,
+        all 12 mutation families, composed mutations, and no-op equivalence probes."""
+        t0 = time.perf_counter()
+        n_cases = max(1, int(budget))
+
+        # Deterministically plan all cases upfront so parallel evaluation is 100% reproducible
+        plan: List[Tuple[int, MegaCertSpec, Tuple[str, ...], int]] = []
+        case_id = 0
+
+        # 1. Baseline valid cert (case 0)
+        base0 = generate_valid_mega_cert(self.rng, include_cuda_src=include_cuda_src)
+        plan.append((case_id, base0, (), self.rng.randint(1, 10**9)))
+        case_id += 1
+
+        # 2. Optional no-op equivalence probe
+        if include_noop_probes and case_id < n_cases:
+            base_noop = generate_valid_mega_cert(self.rng, include_cuda_src=include_cuda_src)
+            noop_op = self.rng.choice(MEGA_NOOP_EQUIVALENCE_MUTATIONS)
+            plan.append((case_id, base_noop, (noop_op,), self.rng.randint(1, 10**9)))
+            case_id += 1
+
+        # 3. Guarantee coverage of all 12 adversarial mutation families
+        for mname in MEGA_ADVERSARIAL_MUTATION_NAMES:
+            if case_id >= n_cases:
+                break
+            b_cert = generate_valid_mega_cert(self.rng, include_cuda_src=include_cuda_src)
+            plan.append((case_id, b_cert, (mname,), self.rng.randint(1, 10**9)))
+            case_id += 1
+
+        # 4. Remaining budget: mix of single mutations, composed 2-mutation chains, baselines, and no-op probes
+        while case_id < n_cases:
+            b_cert = generate_valid_mega_cert(self.rng, include_cuda_src=include_cuda_src)
+            roll = self.rng.random()
+            if roll < 0.12:
+                muts: Tuple[str, ...] = ()
+            elif include_noop_probes and roll < 0.22:
+                muts = (self.rng.choice(MEGA_NOOP_EQUIVALENCE_MUTATIONS),)
+            elif include_composed and roll < 0.55:
+                m1, m2 = self.rng.sample(list(MEGA_ADVERSARIAL_MUTATION_NAMES), 2)
+                muts = (m1, m2)
+            else:
+                muts = (self.rng.choice(MEGA_ADVERSARIAL_MUTATION_NAMES),)
+            plan.append((case_id, b_cert, muts, self.rng.randint(1, 10**9)))
+            case_id += 1
+
+        def _eval_item(item: Tuple[int, MegaCertSpec, Tuple[str, ...], int]) -> MegaFuzzCaseResult:
+            cid, b_cert, muts, c_seed = item
+            return self.evaluate_case(
+                cid,
+                b_cert,
+                muts,
+                case_seed=c_seed,
+                timeout_s=self.timeout_s_per_case,
+            )
+
+        workers = (
+            max_workers
+            if max_workers is not None
+            else (default_parallel_workers(cap=8) if (self.use_lean and self._custom_validator is None) else 1)
+        )
+        if workers > 1 and len(plan) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(plan))) as pool:
+                results = list(pool.map(_eval_item, plan))
+        else:
+            results = [_eval_item(item) for item in plan]
+
+        # Aggregate structured statistics
+        baseline_acc = 0
+        baseline_rej = 0
+        ver_rej = 0
+        sound_ce = 0
+        unk_eq = 0
+        timeouts = 0
+        per_family: Dict[str, Dict[str, int]] = {}
+        counterexamples: List[Dict[str, Any]] = []
+
+        for r in results:
+            if r.outcome == "baseline_accepted":
+                baseline_acc += 1
+            elif r.outcome == "baseline_rejected":
+                baseline_rej += 1
+            elif r.outcome == "verified_rejected":
+                ver_rej += 1
+            elif r.outcome == "soundness_counterexample":
+                sound_ce += 1
+                counterexamples.append(
+                    r.minimized_counterexample.to_dict()
+                    if r.minimized_counterexample is not None
+                    else r.to_dict()
+                )
+            elif r.outcome == "unknown_equivalence":
+                unk_eq += 1
+            elif r.outcome == "watchdog_timeout":
+                timeouts += 1
+
+            fams = r.mutations if r.mutations else ("baseline",)
+            for fam in fams:
+                st = per_family.setdefault(
+                    fam,
+                    {
+                        "total": 0,
+                        "verified_rejected": 0,
+                        "soundness_counterexample": 0,
+                        "unknown_equivalence": 0,
+                        "baseline_accepted": 0,
+                        "watchdog_timeout": 0,
+                    },
+                )
+                st["total"] += 1
+                if r.outcome in st:
+                    st[r.outcome] += 1
+
+        denom = ver_rej + sound_ce
+        kill_rate = (ver_rej / float(denom)) if denom > 0 else 1.0
+        elapsed_s = time.perf_counter() - t0
+
+        return MegaFuzzReport(
+            seed=self.seed,
+            budget=n_cases,
+            use_lean=(self.use_lean and self._custom_validator is None),
+            total_cases=len(results),
+            baseline_accepted=baseline_acc,
+            baseline_rejected=baseline_rej,
+            verified_rejected=ver_rej,
+            soundness_counterexamples=sound_ce,
+            false_acceptances=sound_ce,
+            unknown_equivalence=unk_eq,
+            watchdog_timeouts=timeouts,
+            kill_rate=kill_rate,
+            elapsed_s=elapsed_s,
+            per_family_stats=per_family,
+            counterexamples=counterexamples,
+            case_records=[r.to_dict() for r in results],
+            disclaimer=EMPIRICAL_DISCLAIMER,
+        )
+
+
+def run_mega_fuzz_campaign(
+    seed: int = 2026,
+    budget: int = 24,
+    timeout_s_per_case: float = 30.0,
+    use_lean: bool = True,
+    *,
+    include_composed: bool = True,
+    include_noop_probes: bool = True,
+    include_cuda_src: bool = True,
+    validator_fn: Optional[Callable[[MegaCertSpec], Tuple[bool, str]]] = None,
+    max_workers: Optional[int] = None,
+) -> MegaFuzzReport:
+    """Top-level entrypoint for Bean v0.4 Adversarial Megakernel Fuzzing (`MegaFuzz`)."""
+    engine = MegaFuzzEngine(
+        seed=seed,
+        timeout_s_per_case=timeout_s_per_case,
+        use_lean=use_lean,
+        validator_fn=validator_fn,
+    )
+    return engine.run_campaign(
+        budget=budget,
+        include_composed=include_composed,
+        include_noop_probes=include_noop_probes,
+        include_cuda_src=include_cuda_src,
+        max_workers=max_workers,
+    )
+
+
 if __name__ == "__main__":
     rep = BeanFuzzEngine(seed=42).run_campaign(mode="ci", budget=10, strict_budget=4)
     print(json.dumps(rep.to_dict()["metrics"], indent=2))

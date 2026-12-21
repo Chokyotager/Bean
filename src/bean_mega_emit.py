@@ -144,7 +144,12 @@ def _lower_unique_ops(
     for op_name, node in sorted(unique_ops.items()):
         prog = _load_node_program(node)
         tp = typecheck_program(prog)
-        schema = derive_schedule_schema(tp, target="cuda", mega_envelope=envelope)
+        schema = derive_schedule_schema(
+            tp,
+            target="cuda",
+            prune_inactive=(node.sched_q is not None),
+            mega_envelope=envelope,
+        )
         if node.sched_q is not None and len(node.sched_q) == len(schema.knobs):
             q_vec = list(node.sched_q)
             sched_dict = schema.unpack(q_vec)
@@ -591,11 +596,18 @@ def emit_mega_cuda(
 
     # Determine unique counter IDs and per-node counter bindings
     num_counters = max((int(c["counter_id"]) + 1 for c in counters), default=1)
-    # Map (node_id -> list of (counter_id, expected_count) to wait on before executing)
-    # and (node_id -> list of counter_ids to signal after executing each tile)
-    node_signal_cids: Dict[str, List[Tuple[int, int]]] = {}
-    node_wait_cids: Dict[str, List[Tuple[int, int]]] = {}
-    # Deduplicate per (src_node, dst_node) cross-CTA edges
+    # Helper to format C++ grid expression for a node (device-side)
+    def _c_grid_expr(v: Any) -> str:
+        s = str(v).strip()
+        return s.replace("cdiv(", "bean_mega_cdiv(")
+
+    def _c_ntiles_expr(nid: str) -> str:
+        g = resolved_grids[nid]
+        return f"(({_c_grid_expr(g[0])}) * ({_c_grid_expr(g[1])}) * ({_c_grid_expr(g[2])}))"
+
+    # Map (node_id -> list of (counter_id, symbolic_exp_cnt_c_expr) to wait on / signal)
+    node_signal_cids: Dict[str, List[Tuple[int, str]]] = {}
+    node_wait_cids: Dict[str, List[Tuple[int, str]]] = {}
     edge_counter_id: Dict[Tuple[str, str, str, int], int] = {}
     cid_by_key: Dict[str, int] = {}
     for e in graph.edges:
@@ -605,32 +617,20 @@ def emit_mega_cuda(
                 cid_by_key[key] = len(cid_by_key)
             cid = cid_by_key[key]
             edge_counter_id[(e.src_node, e.dst_node, e.buffer, e.version)] = cid
-            g_src = resolved_grids[e.src_node]
-            gx, gy, gz = (
-                max(1, _eval_dim_val(g_src[0], dims)),
-                max(1, _eval_dim_val(g_src[1], dims)),
-                max(1, _eval_dim_val(g_src[2], dims)),
-            )
-            exp_cnt = gx * gy * gz
-            if (cid, exp_cnt) not in node_signal_cids.setdefault(e.src_node, []):
-                node_signal_cids[e.src_node].append((cid, exp_cnt))
-            if (cid, exp_cnt) not in node_wait_cids.setdefault(e.dst_node, []):
-                node_wait_cids[e.dst_node].append((cid, exp_cnt))
+            exp_expr = _c_ntiles_expr(e.src_node)
+            if (cid, exp_expr) not in node_signal_cids.setdefault(e.src_node, []):
+                node_signal_cids[e.src_node].append((cid, exp_expr))
+            if (cid, exp_expr) not in node_wait_cids.setdefault(e.dst_node, []):
+                node_wait_cids[e.dst_node].append((cid, exp_expr))
 
-    # Layer-loop end barrier counter (for carried activations between layer l and layer l+1)
-    loop_barrier_cid: Dict[str, Tuple[int, int]] = {}
+    # Layer-loop end barrier counter (symbolic tile count so one binary works for ANY runtime dims!)
+    loop_barrier_cid: Dict[str, Tuple[int, str]] = {}
     for lp in graph.layer_loops:
         carried_buf = lp.carried_out_buffer or lp.carried_in_buffer
         key = f"__layer_end_{lp.loop_id}:{carried_buf or 'carry'}:0"
         if key not in cid_by_key:
             cid_by_key[key] = len(cid_by_key)
-        g_last = resolved_grids[lp.body_node_ids[-1]]
-        exp_cnt = (
-            max(1, _eval_dim_val(g_last[0], dims))
-            * max(1, _eval_dim_val(g_last[1], dims))
-            * max(1, _eval_dim_val(g_last[2], dims))
-        )
-        loop_barrier_cid[lp.loop_id] = (cid_by_key[key], exp_cnt)
+        loop_barrier_cid[lp.loop_id] = (cid_by_key[key], _c_ntiles_expr(lp.body_node_ids[-1]))
     num_counters = max(num_counters, len(cid_by_key)) + 1
 
     # Determine top-level ABI buffers (exclude aliased sub-buffers; caller passes their parent arena!)
@@ -805,16 +805,16 @@ def emit_mega_cuda(
             lines.append(f"{ind}  const int __ntiles = __gx * __gy * __gz;")
 
             # Wait on any cross-CTA tile_dep inputs to any node in this group
-            waited: Set[Tuple[int, int]] = set()
+            waited: Set[Tuple[int, str]] = set()
             lines.append(f"{ind}  unsigned long long __wait_cyc = 0ULL;")
             for nid in grp:
-                for cid, exp_cnt in node_wait_cids.get(nid, []):
-                    if (cid, exp_cnt) in waited:
+                for cid, exp_expr in node_wait_cids.get(nid, []):
+                    if (cid, exp_expr) in waited:
                         continue
-                    waited.add((cid, exp_cnt))
+                    waited.add((cid, exp_expr))
                     lines.append(
                         f"{ind}  __wait_cyc += bean_mega_wait_counter("
-                        f"__mega_counters, {cid}, (unsigned int)({epoch_mult_expr}) * {exp_cnt}u);"
+                        f"__mega_counters, {cid}, (unsigned int)({epoch_mult_expr}) * (unsigned int)({exp_expr}));"
                     )
 
             # Dispatch tiles according to scheduling_mode
@@ -919,7 +919,7 @@ def emit_mega_cuda(
             lines.append(f"    if ({lp.layer_var} > 0) {{")
             lines.append(
                 f"      bean_mega_wait_counter(__mega_counters, {l_cid}, "
-                f"(unsigned int)({lp.layer_var}) * {l_exp}u);"
+                f"(unsigned int)({lp.layer_var}) * (unsigned int)({l_exp}));"
             )
             lines.append("    }")
             _emit_node_block(

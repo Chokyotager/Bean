@@ -231,6 +231,56 @@ def verify_slot_disjointness(assignments: Dict[str, BufferSlot]) -> bool:
     return True
 
 
+def _compute_dag_reachability(graph: MegaGraph, topo: Sequence[str]) -> Dict[str, Set[str]]:
+    """Compute transitive DAG reachability `reach[u] = {v : u ->+ v}`."""
+    adj: Dict[str, List[str]] = {nid: [] for nid in topo}
+    for e in graph.edges:
+        if e.src_node in adj and e.dst_node in adj:
+            adj[e.src_node].append(e.dst_node)
+    reach: Dict[str, Set[str]] = {nid: set() for nid in topo}
+    for u in reversed(topo):
+        ru = reach[u]
+        for v in adj[u]:
+            ru.add(v)
+            ru.update(reach[v])
+    return reach
+
+
+def _compute_buffer_users(graph: MegaGraph) -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
+    """Return `(writers_of, readers_of)` mapping buffer name -> sets of node IDs."""
+    writers: Dict[str, Set[str]] = {}
+    readers: Dict[str, Set[str]] = {}
+    for n in graph.nodes:
+        for bind in n.output_bindings.values():
+            writers.setdefault(bind.buffer, set()).add(n.node_id)
+        for bind in n.input_bindings.values():
+            readers.setdefault(bind.buffer, set()).add(n.node_id)
+    return writers, readers
+
+
+def _buffers_ordered_in_dag(
+    buf_a: str,
+    buf_b: str,
+    writers: Dict[str, Set[str]],
+    readers: Dict[str, Set[str]],
+    reach: Dict[str, Set[str]],
+) -> bool:
+    """True iff every access to `buf_a` strictly happens-before every access to `buf_b`
+    (or vice versa) in the DAG — guaranteeing zero WAR/WAW/RAW races even under
+    concurrent persistent multi-CTA execution!"""
+    acc_a = writers.get(buf_a, set()) | readers.get(buf_a, set())
+    acc_b = writers.get(buf_b, set()) | readers.get(buf_b, set())
+    if not acc_a or not acc_b:
+        return True
+    if acc_a & acc_b:
+        return False
+    a_before_b = all(b in reach.get(a, set()) for a in acc_a for b in acc_b)
+    if a_before_b:
+        return True
+    b_before_a = all(a in reach.get(b, set()) for b in acc_b for a in acc_a)
+    return b_before_a
+
+
 def plan_megakernel_memory(
     graph: MegaGraph,
     dims: Dict[str, int],
@@ -245,12 +295,17 @@ def plan_megakernel_memory(
 
     Only reallocates buffers whose `kind in include_kinds` AND `owner == "megakernel"`
     (never aliases caller-owned inputs, outputs, weights, or KV caches).
+    Two buffers may share overlapping arena bytes ONLY when every access to one
+    strictly happens-before every access to the other in the DAG (preventing WAR/WAW
+    races in concurrent persistent megakernels).
     """
     if strategy not in ("first_fit", "best_fit"):
         raise MegaIRValidationError(f"Unsupported allocation strategy {strategy!r}")
 
     topo = graph.validate()
     lifetimes = compute_buffer_lifetimes(graph, topo)
+    reach = _compute_dag_reachability(graph, topo)
+    writers, readers = _compute_buffer_users(graph)
     bmap = graph.buffer_map()
 
     # Collect loop-carried buffers (must remain distinct from transient scratch inside loop)
@@ -291,10 +346,13 @@ def plan_megakernel_memory(
         align = max(min_align, buf.alignment_bytes)
         aligned_sz = _align_up(sz, align)
 
-        # Find all occupied byte ranges among already-placed buffers with overlapping lifetimes
+        # Find all occupied byte ranges among already-placed buffers that either have
+        # overlapping lifetimes OR are not strictly DAG-ordered (preventing concurrent WAR/WAW!)
         occupied: List[Tuple[int, int]] = []
         for s in placed:
-            if _intervals_overlap(s.lifetime, lt):
+            if _intervals_overlap(s.lifetime, lt) or not _buffers_ordered_in_dag(
+                s.buffer_name, buf.name, writers, readers, reach
+            ):
                 occupied.append((s.byte_offset, s.byte_end))
         occupied.sort()
 

@@ -436,6 +436,10 @@ class ScheduleSchema:
         skinny_on = any(int(s.get(kk, 0)) == 1 for kk in s if kk.endswith(".skinny_gemv"))
         mma_modes = [v for kk, v in s.items() if kk.endswith(".mma_mode")]
         if skinny_on:
+            wm_k = next((k for k in self.knobs if k.field == "warps_m"), None)
+            wn_k = next((k for k in self.knobs if k.field == "warps_n"), None)
+            tm_k = next((k for k in self.knobs if k.field == "tile_m"), None)
+            tn_k = next((k for k in self.knobs if k.field == "tile_n"), None)
             for k in self.knobs:
                 if k.field in (
                     "mma_mode", "smem_prec", "mma_shape", "frag_reuse",
@@ -444,6 +448,35 @@ class ScheduleSchema:
                     out[key_idx[k.key]] = k.v02_compat_idx
                 elif k.field == "pipe_stages" and k.node_id.startswith("c"):
                     out[key_idx[k.key]] = k.v02_compat_idx
+            if wm_k is not None and wn_k is not None:
+                # Under skinny_gemv with warps_m/warps_n, tile_m/tile_n are unused and
+                # only the clamped product `n_warps = min(16, warps_m * warps_n)` affects KIR!
+                if tm_k is not None:
+                    out[key_idx[tm_k.key]] = tm_k.v02_compat_idx
+                if tn_k is not None:
+                    out[key_idx[tn_k.key]] = tn_k.v02_compat_idx
+                nw = max(1, min(16, int(s[wm_k.key]) * int(s[wn_k.key])))
+                for vm in wm_k.values:
+                    for vn in wn_k.values:
+                        if max(1, min(16, int(vm) * int(vn))) == nw:
+                            out[key_idx[wm_k.key]] = wm_k.values.index(vm)
+                            out[key_idx[wn_k.key]] = wn_k.values.index(vn)
+                            break
+                    else:
+                        continue
+                    break
+            elif tm_k is not None and tn_k is not None:
+                # Without warps_m/warps_n, only `n_warps = max(1, min(16, (tile_m * tile_n) // wave_sz))` affects KIR!
+                nw = max(1, min(16, (int(s[tm_k.key]) * int(s[tn_k.key])) // wave_sz))
+                for vm in tm_k.values:
+                    for vn in tn_k.values:
+                        if max(1, min(16, (int(vm) * int(vn)) // wave_sz)) == nw:
+                            out[key_idx[tm_k.key]] = tm_k.values.index(vm)
+                            out[key_idx[tn_k.key]] = tn_k.values.index(vn)
+                            break
+                    else:
+                        continue
+                    break
         elif mma_modes and all(m == "fma" for m in mma_modes):
             for k in self.knobs:
                 if k.field in ("warps_m", "warps_n", "smem_prec", "mma_shape", "frag_reuse", "epilogue_mode", "split_k", "cta_order"):

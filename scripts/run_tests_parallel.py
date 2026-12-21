@@ -38,6 +38,8 @@ CPU_LEAN_SUITES: List[str] = [
     "tests/test_adversarial_v03.py",
     "tests/test_section1_correctness_v03.py",
     "tests/test_v03_extensions.py",
+    "tests/test_v04_m4_genome_and_cache.py",
+    "tests/test_v04_m7_adversarial_fuzz_and_gates.py",
 ]
 
 # Suites that execute kernels on physical GPUs or run Compute Sanitizer (serialized GPU lane)
@@ -50,6 +52,11 @@ GPU_SUITES: List[str] = [
     "tests/test_universal_perf_and_backends_v03.py",
     "tests/test_hw_and_bundles_v03.py",
     "tests/test_release_gate_v03.py",
+    "tests/test_v04_m1_foundations.py",
+    "tests/test_v04_m2_device_tiles_and_envelope.py",
+    "tests/test_v04_m3_mega_ir_emit_verify.py",
+    "tests/test_v04_m5_companion_lowerings.py",
+    "tests/test_v04_m6_llama_e2e_bench.py",
 ]
 
 
@@ -87,7 +94,7 @@ def main() -> int:
     if args.build_lean:
         print("[runner] Building Lean 4 Bean.Verified...", flush=True)
         tb0 = time.perf_counter()
-        br = subprocess.run(["lake", "build", "Bean.Verified"], cwd=str(ROOT / "lean"), env=env)
+        br = subprocess.run(["lake", "build", "Bean.Verified", "Bean.Verified.MegaSound"], cwd=str(ROOT / "lean"), env=env)
         if br.returncode != 0:
             print("[runner] FAIL: lake build Bean.Verified failed!", file=sys.stderr)
             return br.returncode
