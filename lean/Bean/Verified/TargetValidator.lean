@@ -434,6 +434,8 @@ inductive TargetAccumOp where
   | argmaxCombine
   | entropyCombine
   | dotAccum
+  | dotAccumBF16
+  | dotAccumF16
   | fmaAssign
   | addAssign
   | unknown
@@ -452,6 +454,70 @@ structure TargetAccumFact where
   srcExpr : TargetExpr
   deriving Repr
 
+/-- Structured reduction operator parsed from GPU `KWarpReduce` / `KBlockReduce` clauses. -/
+inductive TargetReduceOp where
+  | sum
+  | max
+  | min
+  | onlineLSE (fastMath : Bool)
+  | unknown
+  deriving DecidableEq, Repr
+
+/-- Complete structured warp-butterfly reduction parsed from emitted GPU code. -/
+structure TargetWarpReduceSpec where
+  halfWarp   : Nat
+  cmpOp      : String
+  shiftAmt   : Nat
+  ops        : List TargetReduceOp
+  stateExprs : List TargetExpr
+  shflArgs   : List TargetExpr
+  shflOffs   : List TargetExpr
+  deriving Repr
+
+/-- Complete structured thread-0 cross-warp merge loop clause inside `KBlockReduce` (`warp_shfl`). -/
+structure TargetMergeClause where
+  op        : TargetReduceOp
+  initVals  : List TargetExpr
+  loopVar   : String
+  loopStart : TargetExpr
+  loopCmp   : String
+  loopEnd   : TargetExpr
+  loopStep  : TargetExpr
+  readSmem  : List (String × TargetExpr)
+  writeSmem : List (String × TargetExpr)
+  deriving Repr
+
+/-- Complete structured shared-memory tree-reduction clause inside `KBlockReduce` (`smem_tree`). -/
+structure TargetTreeClause where
+  op      : TargetReduceOp
+  dstSmem : List (String × TargetExpr)
+  srcSmem : List (String × TargetExpr)
+  deriving Repr
+
+/-- Complete structured block-reduction AST parsed from emitted GPU `KBlockReduce` blocks. -/
+inductive TargetBlockReduceSpec where
+  | warpShfl
+      (warpSpec     : TargetWarpReduceSpec)
+      (leaderMask   : Nat)
+      (leaderStores : List (String × TargetExpr × TargetExpr))
+      (hasBarrier1  : Bool)
+      (mergeClauses : List TargetMergeClause)
+      (hasBarrier2  : Bool)
+      (broadcasts   : List (TargetExpr × String × TargetExpr))
+      (hasBarrier3  : Bool)
+  | smemTree
+      (initStores     : List (String × TargetExpr × TargetExpr))
+      (hasBarrier1    : Bool)
+      (treeInit       : Nat)
+      (treeCmp        : String)
+      (treeShift      : Nat)
+      (treeGuard      : TargetExpr)
+      (treeClauses    : List TargetTreeClause)
+      (treeHasBarrier : Bool)
+      (broadcasts     : List (TargetExpr × String × TargetExpr))
+      (hasPostBarrier : Bool)
+  deriving Repr
+
 /-- Complete structured statement AST parsed directly from emitted C++/CUDA/ROCm kernel bodies.
     `unknownStmt` is fail-closed: any unrecognized line in emitted target code causes
     `checkTargetBodyMatch` to return `false`! -/
@@ -462,16 +528,16 @@ inductive TargetStmt where
   | assign      (lhs rhs : TargetExpr)
   | storeGmem   (tensorName : String) (isAtomic : Bool) (offsetExpr valExpr : TargetExpr)
   | storeSmem   (bufName : String) (idxExpr valExpr : TargetExpr)
-  | vecLoad     (tensorName : String) (baseOff vecIdx : TargetExpr) (dstVars : List String)
-  | vecStore    (tensorName : String) (baseOff vecIdx : TargetExpr) (vals : List TargetExpr)
+  | vecLoad     (tensorName : String) (baseOff vecIdx : TargetExpr) (dstVars : List String) (dtype : DType := .f32)
+  | vecStore    (tensorName : String) (baseOff vecIdx : TargetExpr) (vals : List TargetExpr) (dtype : DType := .f32)
   | forLoop     (var : String) (startExpr endExpr stepExpr : TargetExpr) (cmpOp : String) (body : List TargetStmt)
   | ifStmt      (cond : TargetExpr) (thenBody elseBody : List TargetStmt)
   | earlyReturn (cond : TargetExpr)
   | ctaBarrier
   | accum       (op : TargetAccumOp) (dstExpr srcExpr : TargetExpr)
-  | warpReduce  (halfWarp : Nat) (stateExprs : List TargetExpr)
-  | blockReduce (blkSize warpSize : Nat) (smemBuf : String) (stateExprs : List TargetExpr)
-  | tcMmaLoop   (bk : Nat) (smemA smemB : String) (accVars : List String)
+  | warpReduce  (spec : TargetWarpReduceSpec)
+  | blockReduce (blkSize warpSize : Nat) (smemBuf : String) (spec : TargetBlockReduceSpec)
+  | tcMmaLoop   (bk : Nat) (smemA smemB : String) (accVars : List String) (dtype : Option DType := none)
   | unknownStmt (snippet : String)
   deriving Repr
 
@@ -480,6 +546,7 @@ structure TargetModule where
   kernelName            : String
   paramNames            : List String
   dimNames              : List String
+  abiParams             : List (String × String) := []
   launchWaveSize        : Nat
   launchThreads         : Nat
   launchSmemBytes       : Nat
@@ -495,11 +562,11 @@ structure TargetModule where
   deriving Repr
 
 -- Exact count of `__syncthreads()` barriers that `kir.body` must emit on GPU targets
--- (0 on CPU; 1 per `ctaBarrier`, 2 per `blockReduce`).
+-- (0 on CPU; 1 per `ctaBarrier`, 3 per `blockReduce` including post-broadcast WAR-race barrier).
 mutual
 def expectedTargetBarriersStmt (isGpu : Bool) : KStmt → Nat
   | .ctaBarrier => if isGpu then 1 else 0
-  | .blockReduce _ _ _ _ _ _ _ => if isGpu then 2 else 0
+  | .blockReduce _ _ _ _ _ _ _ => if isGpu then 3 else 0
   | .loop _ _ _ _ body _ _ _ _ _ => expectedTargetBarriersStmts isGpu body
   | .ifStmt _ _ tb eb =>
     expectedTargetBarriersStmts isGpu tb + expectedTargetBarriersStmts isGpu eb
@@ -562,7 +629,7 @@ def kStmtUsesCheckedIdiv : KStmt → Bool
     (match sl with | some s => kExprUsesCheckedIdiv s | none => false) ||
     kExprUsesCheckedIdiv idx || kExprUsesCheckedIdiv val
   | .monoidCombine _ _ srcs _ => kExprListUsesCheckedIdiv srcs
-  | .vecStorePack _ _ _ _ vals _ => kExprListUsesCheckedIdiv vals
+  | .vecStorePack _ _ _ _ vals _ _ => kExprListUsesCheckedIdiv vals
   | .avx2DotAccum _ _ lo _ ro _ _ _ _ => kExprUsesCheckedIdiv lo || kExprUsesCheckedIdiv ro
   | _ => false
 
@@ -597,14 +664,20 @@ def collectKIROutputStoresStmt (kir : KProgram) (isGpu : Bool) (ss : List (Strin
          offsetExpr := kExprToTargetExpr isGpu ss off,
          valExpr := expectedStoreValTarget isGpu ss isAlg usesCheckedIdiv dt val }]
     else []
-  | .vecStorePack tn baseOff vecIdx _ vals own =>
+  | .vecStorePack tn baseOff vecIdx _ vals own dt =>
     if kir.isOutput tn then
       let isAt := match own with | some o => o.isAtomic | none => false
       let offT := TargetExpr.binop "+" (kExprToTargetExpr isGpu ss baseOff) (kExprToTargetExpr isGpu ss vecIdx)
+      let wrapLane (v : KExpr) : TargetExpr :=
+        let vt := kExprToTargetExpr isGpu ss v
+        match dt with
+        | .bf16 => .cast "to_bf16" vt
+        | .f16  => .cast "to_f16" vt
+        | _     => vt
       vals.map fun v =>
         { tensorName := tn, isAtomic := isAt,
           offsetExpr := offT,
-          valExpr := kExprToTargetExpr isGpu ss v }
+          valExpr := wrapLane v }
     else []
   | .loop _ _ _ _ body _ _ _ _ _ => collectKIROutputStoresStmts kir isGpu ss isAlg usesCheckedIdiv body
   | .ifStmt _ _ tb eb =>
@@ -697,8 +770,12 @@ mutual
 def collectKIRAccumFactsStmt (isGpu : Bool) (ss : List (String × Nat)) : KStmt → List TargetAccumFact
   | .monoidCombine km dsts srcs fm =>
     collectMonoidCombineAccums isGpu ss fm km.components dsts srcs
-  | .avx2DotAccum acc ltn loff rtn roff klen _ _ _ =>
-    [{ op := .dotAccum,
+  | .avx2DotAccum acc ltn loff rtn roff klen _ ldt rdt =>
+    let dop :=
+      if ldt == .bf16 && rdt == .bf16 then TargetAccumOp.dotAccumBF16
+      else if ldt == .f16 && rdt == .f16 then TargetAccumOp.dotAccumF16
+      else TargetAccumOp.dotAccum
+    [{ op := dop,
        dstExpr := kExprToTargetExpr isGpu ss acc,
        srcExpr := .binop "," (.index ltn (kExprToTargetExpr isGpu ss loff))
                              (.binop "," (.index rtn (kExprToTargetExpr isGpu ss roff))
@@ -810,11 +887,269 @@ def kStoreSmemIdxTarget (isGpu : Bool) (ss : List (String × Nat))
     .binop "+" (.binop "*" (kExprToTargetExpr isGpu ss sl) (.litI (Int.ofNat stride))) idxSwz
   | none => idxSwz
 
+def natLog2Exact : Nat → Nat
+  | 2  => 1
+  | 4  => 2
+  | 8  => 3
+  | 16 => 4
+  | 32 => 5
+  | 64 => 6
+  | _  => 0
+
+def expectedReduceOp (fm : Bool) : MonoidKind → TargetReduceOp
+  | .sum       => .sum
+  | .max       => .max
+  | .min       => .min
+  | .onlineLSE => .onlineLSE fm
+  | _          => .unknown
+
+def checkSmemRefListEq : List (String × TargetExpr) → List (String × TargetExpr) → Bool
+  | [], [] => true
+  | (s1, e1) :: r1, (s2, e2) :: r2 =>
+    (s1 == s2) && targetExprEq e1 e2 && checkSmemRefListEq r1 r2
+  | _, _ => false
+
+def checkSmemStoreListEq :
+    List (String × TargetExpr × TargetExpr) → List (String × TargetExpr × TargetExpr) → Bool
+  | [], [] => true
+  | (s1, i1, v1) :: r1, (s2, i2, v2) :: r2 =>
+    (s1 == s2) && targetExprEq i1 i2 && targetExprEq v1 v2 && checkSmemStoreListEq r1 r2
+  | _, _ => false
+
+def checkBroadcastListEq :
+    List (TargetExpr × String × TargetExpr) → List (TargetExpr × String × TargetExpr) → Bool
+  | [], [] => true
+  | (v1, s1, i1) :: r1, (v2, s2, i2) :: r2 =>
+    targetExprEq v1 v2 && (s1 == s2) && targetExprEq i1 i2 && checkBroadcastListEq r1 r2
+  | _, _ => false
+
+def checkWarpReduceSpec (isGpu : Bool) (ss : List (String × Nat))
+    (km : KMonoid) (vars : List KExpr) (fm : Bool) (ws : Nat)
+    (spec : TargetWarpReduceSpec) : Bool :=
+  let expectedVars := vars.map (kExprToTargetExpr isGpu ss)
+  let expectedOps := km.components.map (expectedReduceOp fm)
+  (ws > 0) && (ws % 2 == 0) &&
+  (spec.halfWarp == ws / 2) &&
+  (spec.cmpOp == ">") &&
+  (spec.shiftAmt == 1) &&
+  !expectedOps.isEmpty &&
+  !(expectedOps.any (· == .unknown)) &&
+  (spec.ops == expectedOps) &&
+  targetExprListEq expectedVars spec.stateExprs &&
+  targetExprListEq expectedVars spec.shflArgs &&
+  (spec.shflOffs.length == expectedVars.length) &&
+  spec.shflOffs.all (fun e => targetExprEq (.var "__off") e)
+
+def expectedLeaderStores (sm : String) (blk log2ws : Nat) (idx : Nat) :
+    List TargetExpr → List (String × TargetExpr × TargetExpr)
+  | [] => []
+  | sv :: rest =>
+    let smIdx := TargetExpr.binop "+" (.litI (Int.ofNat (idx * blk)))
+                   (.binop ">>" (.var "tid") (.litI (Int.ofNat log2ws)))
+    (sm, smIdx, sv) :: expectedLeaderStores sm blk log2ws (idx + 1) rest
+
+def expectedTreeInitStores (sm : String) (blk : Nat) (idx : Nat) :
+    List TargetExpr → List (String × TargetExpr × TargetExpr)
+  | [] => []
+  | sv :: rest =>
+    let smIdx := TargetExpr.binop "+" (.litI (Int.ofNat (idx * blk))) (.var "tid")
+    (sm, smIdx, sv) :: expectedTreeInitStores sm blk (idx + 1) rest
+
+def expectedBroadcasts (sm : String) (blk : Nat) (idx : Nat) :
+    List TargetExpr → List (TargetExpr × String × TargetExpr)
+  | [] => []
+  | sv :: rest =>
+    (sv, sm, .litI (Int.ofNat (idx * blk))) :: expectedBroadcasts sm blk (idx + 1) rest
+
+def expectedMergeClauses (sm : String) (blk warps : Nat) (fm : Bool) (pos : Nat) :
+    List MonoidKind → Option (List TargetMergeClause)
+  | [] => some []
+  | .sum :: rest =>
+    match expectedMergeClauses sm blk warps fm (pos + 1) rest with
+    | none => none
+    | some tl =>
+      some ({
+        op := .sum,
+        initVals := [.litF ⟨0, 1⟩],
+        loopVar := "__w",
+        loopStart := .litI 0,
+        loopCmp := "<",
+        loopEnd := .litI (Int.ofNat warps),
+        loopStep := .litI 1,
+        readSmem := [(sm, .binop "+" (.litI (Int.ofNat (pos * blk))) (.var "__w"))],
+        writeSmem := [(sm, .litI (Int.ofNat (pos * blk)))]
+      } :: tl)
+  | .max :: rest =>
+    match expectedMergeClauses sm blk warps fm (pos + 1) rest with
+    | none => none
+    | some tl =>
+      some ({
+        op := .max,
+        initVals := [.litF ⟨-1000000000000000000000000000000, 1⟩],
+        loopVar := "__w",
+        loopStart := .litI 0,
+        loopCmp := "<",
+        loopEnd := .litI (Int.ofNat warps),
+        loopStep := .litI 1,
+        readSmem := [(sm, .binop "+" (.litI (Int.ofNat (pos * blk))) (.var "__w"))],
+        writeSmem := [(sm, .litI (Int.ofNat (pos * blk)))]
+      } :: tl)
+  | .min :: rest =>
+    match expectedMergeClauses sm blk warps fm (pos + 1) rest with
+    | none => none
+    | some tl =>
+      some ({
+        op := .min,
+        initVals := [.litF ⟨1000000000000000000000000000000, 1⟩],
+        loopVar := "__w",
+        loopStart := .litI 0,
+        loopCmp := "<",
+        loopEnd := .litI (Int.ofNat warps),
+        loopStep := .litI 1,
+        readSmem := [(sm, .binop "+" (.litI (Int.ofNat (pos * blk))) (.var "__w"))],
+        writeSmem := [(sm, .litI (Int.ofNat (pos * blk)))]
+      } :: tl)
+  | .onlineLSE :: rest =>
+    match expectedMergeClauses sm blk warps fm (pos + 2) rest with
+    | none => none
+    | some tl =>
+      some ({
+        op := .onlineLSE fm,
+        initVals := [.litF ⟨-1000000000000000000000000000000, 1⟩, .litF ⟨0, 1⟩],
+        loopVar := "__w",
+        loopStart := .litI 0,
+        loopCmp := "<",
+        loopEnd := .litI (Int.ofNat warps),
+        loopStep := .litI 1,
+        readSmem := [
+          (sm, .binop "+" (.litI (Int.ofNat (pos * blk))) (.var "__w")),
+          (sm, .binop "+" (.litI (Int.ofNat ((pos + 1) * blk))) (.var "__w"))
+        ],
+        writeSmem := [
+          (sm, .litI (Int.ofNat (pos * blk))),
+          (sm, .litI (Int.ofNat ((pos + 1) * blk)))
+        ]
+      } :: tl)
+  | _ :: _ => none
+
+def checkMergeClauseEq (e a : TargetMergeClause) : Bool :=
+  (e.op == a.op) &&
+  targetExprListEq e.initVals a.initVals &&
+  (e.loopVar == a.loopVar) &&
+  targetExprEq e.loopStart a.loopStart &&
+  (e.loopCmp == a.loopCmp) &&
+  targetExprEq e.loopEnd a.loopEnd &&
+  targetExprEq e.loopStep a.loopStep &&
+  checkSmemRefListEq e.readSmem a.readSmem &&
+  checkSmemRefListEq e.writeSmem a.writeSmem
+
+def checkMergeClausesEq : List TargetMergeClause → List TargetMergeClause → Bool
+  | [], [] => true
+  | e :: r1, a :: r2 => checkMergeClauseEq e a && checkMergeClausesEq r1 r2
+  | _, _ => false
+
+def expectedTreeClauses (sm : String) (blk : Nat) (fm : Bool) (pos : Nat) :
+    List MonoidKind → Option (List TargetTreeClause)
+  | [] => some []
+  | .sum :: rest =>
+    match expectedTreeClauses sm blk fm (pos + 1) rest with
+    | none => none
+    | some tl =>
+      let dst := TargetExpr.binop "+" (.litI (Int.ofNat (pos * blk))) (.var "tid")
+      let src := TargetExpr.binop "+" dst (.var "__s")
+      some ({ op := .sum, dstSmem := [(sm, dst)], srcSmem := [(sm, src)] } :: tl)
+  | .max :: rest =>
+    match expectedTreeClauses sm blk fm (pos + 1) rest with
+    | none => none
+    | some tl =>
+      let dst := TargetExpr.binop "+" (.litI (Int.ofNat (pos * blk))) (.var "tid")
+      let src := TargetExpr.binop "+" dst (.var "__s")
+      some ({ op := .max, dstSmem := [(sm, dst)], srcSmem := [(sm, src)] } :: tl)
+  | .min :: rest =>
+    match expectedTreeClauses sm blk fm (pos + 1) rest with
+    | none => none
+    | some tl =>
+      let dst := TargetExpr.binop "+" (.litI (Int.ofNat (pos * blk))) (.var "tid")
+      let src := TargetExpr.binop "+" dst (.var "__s")
+      some ({ op := .min, dstSmem := [(sm, dst)], srcSmem := [(sm, src)] } :: tl)
+  | .onlineLSE :: rest =>
+    match expectedTreeClauses sm blk fm (pos + 2) rest with
+    | none => none
+    | some tl =>
+      let dst0 := TargetExpr.binop "+" (.litI (Int.ofNat (pos * blk))) (.var "tid")
+      let dst1 := TargetExpr.binop "+" (.litI (Int.ofNat ((pos + 1) * blk))) (.var "tid")
+      let src0 := TargetExpr.binop "+" dst0 (.var "__s")
+      let src1 := TargetExpr.binop "+" dst1 (.var "__s")
+      some ({
+        op := .onlineLSE fm,
+        dstSmem := [(sm, dst0), (sm, dst1)],
+        srcSmem := [(sm, src0), (sm, src1)]
+      } :: tl)
+  | _ :: _ => none
+
+def checkTreeClauseEq (e a : TargetTreeClause) : Bool :=
+  (e.op == a.op) &&
+  checkSmemRefListEq e.dstSmem a.dstSmem &&
+  checkSmemRefListEq e.srcSmem a.srcSmem
+
+def checkTreeClausesEq : List TargetTreeClause → List TargetTreeClause → Bool
+  | [], [] => true
+  | e :: r1, a :: r2 => checkTreeClauseEq e a && checkTreeClausesEq r1 r2
+  | _, _ => false
+
+def checkBlockReduceSpec (isGpu : Bool) (ss : List (String × Nat))
+    (km : KMonoid) (vars : List KExpr) (sm : String) (blk : Nat)
+    (mode : String) (fm : Bool) (ws : Nat) (spec : TargetBlockReduceSpec) : Bool :=
+  let expectedVars := vars.map (kExprToTargetExpr isGpu ss)
+  let expBcasts := expectedBroadcasts sm blk 0 expectedVars
+  if mode == "warp_shfl" then
+    match spec with
+    | .warpShfl wSpec lMask lStores hb1 mClauses hb2 bcasts hb3 =>
+      let log2ws := natLog2Exact ws
+      if ws == 0 || blk % ws != 0 || log2ws == 0 then false else
+      let warps := blk / ws
+      match expectedMergeClauses sm blk warps fm 0 km.components with
+      | none => false
+      | some expMerge =>
+        !expMerge.isEmpty &&
+        checkWarpReduceSpec isGpu ss km vars fm ws wSpec &&
+        (lMask == ws - 1) &&
+        checkSmemStoreListEq (expectedLeaderStores sm blk log2ws 0 expectedVars) lStores &&
+        hb1 &&
+        checkMergeClausesEq expMerge mClauses &&
+        hb2 &&
+        checkBroadcastListEq expBcasts bcasts &&
+        hb3
+    | _ => false
+  else if mode == "smem_tree" then
+    match spec with
+    | .smemTree iStores hb1 tInit tCmp tShift tGuard tClauses thb bcasts hpb =>
+      if blk == 0 || blk % 2 != 0 then false else
+      match expectedTreeClauses sm blk fm 0 km.components with
+      | none => false
+      | some expTree =>
+        !expTree.isEmpty &&
+        checkSmemStoreListEq (expectedTreeInitStores sm blk 0 expectedVars) iStores &&
+        hb1 &&
+        (tInit == blk / 2) &&
+        (tCmp == ">") &&
+        (tShift == 1) &&
+        targetExprEq (.binop "<" (.var "tid") (.var "__s")) tGuard &&
+        checkTreeClausesEq expTree tClauses &&
+        thb &&
+        checkBroadcastListEq expBcasts bcasts &&
+        hpb
+    | _ => false
+  else
+    false
+
 /-- Lockstep structural & semantic matcher between executable `KStmt` list and parsed
     emitted `TargetStmt` list!
     Every single loop (`var`, `start`, `cmpOp == "<"`, `end_`, **`step`**), branch (`cond`,
     `thenBody`, `elseBody`), `earlyReturn`, scalar/array/SMEM declaration, assignment,
-    store, monoid init/combine, dot-accum, warp/block reduction, TC MMA loop, and barrier
+    store, vector load/store dtype, monoid init/combine, dot-accum, warp/block reduction
+    (including shuffle loops, leader stores, cross-warp merge loops, SMEM tree loops,
+    operators, strides, SMEM indices, and broadcasts), TC MMA loop, and barrier
     must match in exact order! Any `unknownStmt` immediately fails closed (`false`). -/
 def checkTargetBodyList (isGpu : Bool) (ss : List (String × Nat))
     (isAlg usesCheckedIdiv : Bool)
@@ -876,13 +1211,13 @@ def checkTargetBodyList (isGpu : Bool) (ss : List (String × Nat))
     targetExprEq (kExprToTargetExpr isGpu ss off) toff &&
     targetExprEq (expectedStoreValTarget isGpu ss isAlg usesCheckedIdiv dt val) tval &&
     checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
-  | .vecLoadPack tn base vidx _ dsts :: ksRest, .vecLoad ttn tbase tvidx tdsts :: tsRest =>
-    (tn == ttn) && (dsts == tdsts) &&
+  | .vecLoadPack tn base vidx vw dsts dt :: ksRest, .vecLoad ttn tbase tvidx tdsts tdt :: tsRest =>
+    (tn == ttn) && (dt == tdt) && (dsts == tdsts) && (dsts.length == vw) &&
     targetExprEq (kExprToTargetExpr isGpu ss base) tbase &&
     targetExprEq (kExprToTargetExpr isGpu ss vidx) tvidx &&
     checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
-  | .vecStorePack tn base vidx _ vals _ :: ksRest, .vecStore ttn tbase tvidx tvals :: tsRest =>
-    (tn == ttn) &&
+  | .vecStorePack tn base vidx vw vals _ dt :: ksRest, .vecStore ttn tbase tvidx tvals tdt :: tsRest =>
+    (tn == ttn) && (dt == tdt) && (tvals.length == vw) &&
     targetExprEq (kExprToTargetExpr isGpu ss base) tbase &&
     targetExprEq (kExprToTargetExpr isGpu ss vidx) tvidx &&
     targetExprListEq (vals.map (kExprToTargetExpr isGpu ss)) tvals &&
@@ -899,23 +1234,28 @@ def checkTargetBodyList (isGpu : Bool) (ss : List (String × Nat))
     match matchTargetAccumPrefix expected ts with
     | some tsRest => checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
     | none => false
-  | .avx2DotAccum acc ltn loff rtn roff klen _ _ _ :: ksRest, .accum .dotAccum td ts :: tsRest =>
+  | .avx2DotAccum acc ltn loff rtn roff klen _ ldt rdt :: ksRest, .accum top td ts :: tsRest =>
+    let expOp :=
+      if ldt == .bf16 && rdt == .bf16 then TargetAccumOp.dotAccumBF16
+      else if ldt == .f16 && rdt == .f16 then TargetAccumOp.dotAccumF16
+      else TargetAccumOp.dotAccum
     let expSrc := TargetExpr.binop ","
       (.index ltn (kExprToTargetExpr isGpu ss loff))
       (.binop "," (.index rtn (kExprToTargetExpr isGpu ss roff)) (kExprToTargetExpr isGpu ss klen))
+    (top == expOp) &&
     targetExprEq (kExprToTargetExpr isGpu ss acc) td &&
     targetExprEq expSrc ts &&
     checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
-  | .warpReduce _ vars _ _ ws :: ksRest, .warpReduce thw tvars :: tsRest =>
-    (thw == ws / 2) &&
-    targetExprListEq (vars.map (kExprToTargetExpr isGpu ss)) tvars &&
+  | .warpReduce km vars _ fm ws :: ksRest, .warpReduce tSpec :: tsRest =>
+    checkWarpReduceSpec isGpu ss km vars fm ws tSpec &&
     checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
-  | .blockReduce _ vars sm blk _ _ ws :: ksRest, .blockReduce tblk tws tsm tvars :: tsRest =>
+  | .blockReduce km vars sm blk mode fm ws :: ksRest, .blockReduce tblk tws tsm tSpec :: tsRest =>
     (tblk == blk) && (tws == ws) && (tsm == sm) &&
-    targetExprListEq (vars.map (kExprToTargetExpr isGpu ss)) tvars &&
+    checkBlockReduceSpec isGpu ss km vars sm blk mode fm ws tSpec &&
     checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
-  | .tcMmaTile accs sa sb _ bk _ _ _ :: ksRest, .tcMmaLoop tbk tsa tsb taccs :: tsRest =>
-    (tbk == bk) && (tsa == sa) && (tsb == sb) && (taccs == accs) &&
+  | .tcMmaTile accs sa sb dt bk _ _ _ :: ksRest, .tcMmaLoop tbk tsa tsb taccs tdtOpt :: tsRest =>
+    let dtOk := match tdtOpt with | none => true | some tdt => tdt == dt
+    (tbk == bk) && (tsa == sa) && (tsb == sb) && (taccs == accs) && dtOk &&
     checkTargetBodyList isGpu ss isAlg usesCheckedIdiv sub ksRest tsRest
   | _, _ => false
 
@@ -982,9 +1322,25 @@ def checkTargetDeclsMatch (kir : KProgram) (tgt : TargetModule) : Bool :=
 def expectedTargetParamNames (kir : KProgram) : List String :=
   (kir.inputs ++ kir.states ++ kir.outputs).map (·.name)
 
+/-- Exact expected C/C++ ABI type string for a single kernel parameter. -/
+def expectedParamAbiType (isMutable : Bool) (p : ParamSpec) : String :=
+  let ct := dtypeToCStr p.dtype
+  if p.shape.isEmpty then ct
+  else if isMutable then ct ++ "*"
+  else "const " ++ ct ++ "*"
+
+/-- Exact expected ordered `(normalizedCType, paramName)` ABI signature for `kir`
+    (covering EVERY input, state, output, and `int` dimension parameter!). -/
+def expectedTargetAbiParams (kir : KProgram) : List (String × String) :=
+  kir.inputs.map (fun p => (expectedParamAbiType false p, p.name)) ++
+  kir.states.map (fun p => (expectedParamAbiType true p, p.name)) ++
+  kir.outputs.map (fun p => (expectedParamAbiType true p, p.name)) ++
+  kir.dimArgs.map (fun d => ("int", d))
+
 /-- Master decidable translation validator for emitted CPU C++ / CUDA `.cu` / ROCm `.hip`
     target source modules (enforcing FULL lockstep control-flow, loop bounds/strides,
-    branches, declarations, reductions, stores, ABI, and hardware/FP contracts)! -/
+    branches, declarations, reductions, vector dtypes, stores, exact ABI types, and
+    hardware/FP contracts)! -/
 def validateTargetModule (kir : KProgram) (tgt : TargetModule)
     (fp : FPContract) (hw : HWContract) : Bool :=
   let archOk := decide (tgt.arch = kir.launch.target) && decide (tgt.arch = hw.arch)
@@ -1004,7 +1360,8 @@ def validateTargetModule (kir : KProgram) (tgt : TargetModule)
      | _      => true)
   let abiOk :=
     decide (tgt.paramNames = expectedTargetParamNames kir) &&
-    decide (tgt.dimNames = kir.dimArgs)
+    decide (tgt.dimNames = kir.dimArgs) &&
+    decide (tgt.abiParams = expectedTargetAbiParams kir)
   let storesOk := checkTargetStoresMatch kir tgt
   let accumsOk := checkTargetAccumsMatch kir tgt
   let declsOk  := checkTargetDeclsMatch kir tgt
@@ -1019,7 +1376,7 @@ def validateTargetModule (kir : KProgram) (tgt : TargetModule)
     3. Every wavefront/warp shuffle mask literal equals `expectedWaveMask tgt.launchWaveSize`,
     4. Emitted `__syncthreads()` count equals `expectedTargetBarriersKIR kir`,
     5. Fast-math intrinsics and `atomicAdd` obey `fp` (both forbidden under `fp.mode = .exact`),
-    6. Kernel ABI parameter names and dimension argument names match `kir` exactly,
+    6. Kernel ABI parameter names, dimension argument names, AND exact C/C++ parameter types match `kir`,
     7. Every declared output tensor is written and every emitted store evaluates identically
        to an executable KIR store on BOTH its LHS offset AND ordered RHS value (including casts!),
     8. Every emitted reduction / monoid-combine / dot-accum / accumulator update matches `kir`
@@ -1028,7 +1385,8 @@ def validateTargetModule (kir : KProgram) (tgt : TargetModule)
     10. The ENTIRE emitted control-flow & statement body `tgt.body` matches `kir.body` in
         lockstep (`checkTargetBodyMatch kir tgt = true`), verifying every loop's induction
         variable, start, `<` comparison, end, **stride**, branch condition, early return,
-        monoid init/combine, reduction, and store with zero unrecognised statements! -/
+        vector load/store dtype, monoid init/combine, full GPU warp/block reduction
+        (operators, strides, SMEM indices, barriers, broadcasts), and store with zero unrecognised statements! -/
 theorem validateTargetModule_sound (kir : KProgram) (tgt : TargetModule)
     (fp : FPContract) (hw : HWContract)
     (h : validateTargetModule kir tgt fp hw = true) :
@@ -1058,12 +1416,13 @@ theorem validateTargetModule_sound (kir : KProgram) (tgt : TargetModule)
       td.1 = kd.1 ∧
       (∀ (V : Type) (M : ArithModel V) (env : TargetValEnv V),
         evalTargetExpr M env kd.2 = evalTargetExpr M env td.2)) ∧
-    checkTargetBodyMatch kir tgt = true := by
+    checkTargetBodyMatch kir tgt = true ∧
+    tgt.abiParams = expectedTargetAbiParams kir := by
   unfold validateTargetModule checkTargetStoresMatch checkTargetAccumsMatch checkTargetDeclsMatch at h
   simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
   rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hArch1, hArch2⟩, ⟨⟨⟨hWave, hThr⟩, hSmem⟩, hLaunch⟩⟩, hPtx⟩, hMasks⟩, hBar⟩,
-    ⟨⟨hFast, hAt⟩, hExactFp⟩⟩, ⟨hParams, hDims⟩⟩, ⟨⟨hAllW, hEveryT⟩, _⟩⟩, ⟨hEveryAcc, _⟩⟩, ⟨hEveryDecl, _⟩⟩, hBody⟩
-  refine ⟨hArch1, hArch2, hLaunch, ?_, ?_, hBar, ?_, ?_, ?_, hParams, hDims, ?_, ?_, ?_, ?_, hBody⟩
+    ⟨⟨hFast, hAt⟩, hExactFp⟩⟩, ⟨⟨hParams, hDims⟩, hAbi⟩⟩, ⟨⟨hAllW, hEveryT⟩, _⟩⟩, ⟨hEveryAcc, _⟩⟩, ⟨hEveryDecl, _⟩⟩, hBody⟩
+  refine ⟨hArch1, hArch2, hLaunch, ?_, ?_, hBar, ?_, ?_, ?_, hParams, hDims, ?_, ?_, ?_, ?_, hBody, hAbi⟩
   · intro hForbid
     rcases hPtx with hF | hNoPtx
     · rw [hForbid] at hF; cases hF
@@ -1682,7 +2041,8 @@ private theorem checkTargetBodyDepth_exec_sound {V : Type} (M : ArithModel V) (s
                 | fma _ _ _ _ => simp [isDirectExecKExpr] at hkDir
                 | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
               | addEq | subEq | mulEq | divEq | maxUpdate | minUpdate | lseCombine | lseCombineFast
-              | welfordCombine | argminCombine | argmaxCombine | entropyCombine | dotAccum | unknown =>
+              | welfordCombine | argminCombine | argmaxCombine | entropyCombine
+              | dotAccum | dotAccumBF16 | dotAccumF16 | unknown =>
                 simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
             | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
         | _ => simp [isDirectExecKStmt] at hkDir
@@ -1854,15 +2214,16 @@ private theorem checkTargetBodyDepth_exec_sound {V : Type} (M : ArithModel V) (s
             · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
           | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
       | declArray _ _ _ _ | declSmem _ _ _ _ _ _ | ctaBarrier | storeSmem _ _ _ _ _ _ _
-      | vecLoadPack _ _ _ _ _ | vecStorePack _ _ _ _ _ _ | monoidInit _ _ | monoidCombine _ _ _ _
+      | vecLoadPack _ _ _ _ _ _ | vecStorePack _ _ _ _ _ _ _ | monoidInit _ _ | monoidCombine _ _ _ _
       | avx2DotAccum _ _ _ _ _ _ _ _ _ | warpReduce _ _ _ _ _ | blockReduce _ _ _ _ _ _ _
-      | tcMmaTile _ _ _ _ _ _ _ => simp [isDirectExecKStmt] at hkDir
+      | tcMmaTile _ _ _ _ _ _ _ _ => simp [isDirectExecKStmt] at hkDir
 
 def validateTargetDirectExec (kir : KProgram) (tgt : TargetModule) : Bool :=
   (match kir.launch.target with | .cpu => true | _ => false) &&
   !(kirIsAlg kir) &&
   !(kStmtsUsesCheckedIdiv kir.body) &&
   isDirectExecKStmts kir.body &&
+  decide (tgt.abiParams = expectedTargetAbiParams kir) &&
   checkTargetBodyMatch kir tgt
 
 /-- **Target Operational Simulation Theorem**:
@@ -1876,7 +2237,7 @@ theorem validateTargetDirectExec_sound (kir : KProgram) (tgt : TargetModule)
       evalTargetProg M tgt kst = evalMLKIR M kir kst := by
   unfold validateTargetDirectExec checkTargetBodyMatch at h
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
-  rcases h with ⟨⟨⟨⟨hCpu, hNotAlg⟩, hNoIdiv⟩, hDir⟩, hBody⟩
+  rcases h with ⟨⟨⟨⟨⟨hCpu, hNotAlg⟩, hNoIdiv⟩, hDir⟩, _⟩, hBody⟩
   have hIsGpu : (match kir.launch.target with | .cpu => false | _ => true) = false := by
     cases hTgt : kir.launch.target <;> rw [hTgt] at hCpu <;> simp at hCpu ⊢
   rw [hIsGpu, hNotAlg, hNoIdiv] at hBody

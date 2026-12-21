@@ -394,7 +394,10 @@ def check_schedule_validity(
 ) -> ValidityResult:
     """Explicitly validate any schedule vector `q` against structural and hardware constraints."""
     violations: List[str] = []
-    if len(q) != schema.dim:
+    valid_dims = {schema.dim}
+    if schema.legacy_v02_dim is not None:
+        valid_dims.add(schema.legacy_v02_dim)
+    if len(q) not in valid_dims:
         return ValidityResult(False, [f"len(q)={len(q)} != schema.dim={schema.dim}"], 0, 0, [])
     for d, (val, knob) in enumerate(zip(q, schema.knobs)):
         if val < 0 or val >= knob.limit:

@@ -1123,6 +1123,150 @@ bean alg_opt_demo(X: f32[N]) state (S: f32[N]) -> (Y: f32[N]) {
     print("  [7E PASS] Big-step operational simulation (ML LetExpr + Alg for/if/state) proved & differentially checked; unsupported paths fail closed")
 
 
+# ---------------------------------------------------------------------------
+# Suite 8: v0.3 ABI Parameter Types, Vector/Dot/TC Precision, Full GPU Reductions & v0.2 Schedule Compat
+# ---------------------------------------------------------------------------
+
+def test_suite_8_v03_abi_precision_reduction_and_sched_compat():
+    print("[Suite 8] v0.3 ABI Types, Vector/Dot/TC Precision, GPU Reduction Clauses & v0.2 Schedule Compat...")
+    from bean_ast import parse_bean_source
+    from bean_evo_api import HardwareLimits, check_schedule_validity
+
+    def _emit(prog, target, name, **overrides):
+        tp = typecheck_program(prog)
+        sc = derive_schedule_schema(tp, target=target)
+        q = sc.pack({**sc.unpack(sc.default_vector()), **overrides})
+        km = lower_typed_program(tp, target, sc.unpack(q), q)
+        return km, EMITTERS[target](km, name)
+
+    # 8A. ABI parameter type narrowing / mutability / pointer-width corruptions (M29a-M29d)
+    p_tw = parse_bean_source("bean twice(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := X[i] + X[i] } }")
+    km_tw, cpp_tw = _emit(p_tw, "cpu", "twice")
+    pre_tw, mk_tw, fn_tw = cpp_tw.rpartition('extern "C" void twice(')
+    assert mk_tw and fn_tw.count("int N)") == 1
+    cpp_narrow = pre_tw + mk_tw + fn_tw.replace("int N)", "unsigned char N)", 1)
+    cpp_noconst = pre_tw + mk_tw + fn_tw.replace("const float*", "float*", 1)
+    cpp_badptr = pre_tw + mk_tw + fn_tw.replace("const float*", "const unsigned short*", 1)
+    for fn_v in (verify_ml_strict, verify_ml_direct_exec_strict):
+        assert fn_v(p_tw, km_tw, cpp_tw, kernel_name="twice").ok
+        assert not fn_v(p_tw, km_tw, cpp_narrow, kernel_name="twice").ok, f"{fn_v.__name__} accepted unsigned char N!"
+        assert not fn_v(p_tw, km_tw, cpp_noconst, kernel_name="twice").ok, f"{fn_v.__name__} accepted non-const input!"
+        assert not fn_v(p_tw, km_tw, cpp_badptr, kernel_name="twice").ok, f"{fn_v.__name__} accepted wrong ptr dtype!"
+    for tgt_g in ("cuda", "rocm"):
+        km_tg, code_tg = _emit(p_tw, tgt_g, "twice")
+        assert verify_ml_strict(p_tw, km_tg, code_tg, kernel_name="twice").ok
+        assert not verify_ml_strict(p_tw, km_tg, code_tg.replace("int N)", "unsigned char N)", 1), kernel_name="twice").ok
+    print("  [M29 PASS] Narrowed int dim (`unsigned char N`), dropped `const`, & wrong pointer type REJECTED across CPU/CUDA/ROCm & direct_exec")
+
+    # 8B. BF16/FP16 vector load/store packing precision swaps (`vec_width=2,4,8`) + CPU dot + CUDA TC MMA (M30a-M30d)
+    p_bf = parse_bean_source(
+        "bean twice_bf(X: bf16[N,D]) -> (Y: bf16[N,D]) { par i in 0..N { par j in 0..D { Y[i,j] := X[i,j] + X[i,j] } } }"
+    )
+    for tgt_g in ("cuda", "rocm"):
+        for vw in (2, 4, 8):
+            km_b, code_b = _emit(p_bf, tgt_g, "twice_bf", **{"p1.vec_width": vw})
+            prefix, marker, body = code_b.rpartition('extern "C" __global__')
+            assert marker
+            r_ok = verify_ml_strict(p_bf, km_b, code_b, kernel_name="twice_bf")
+            assert r_ok.ok, f"8B baseline failed {tgt_g} vw={vw}: {r_ok.error}"
+            for old, new in (("bean_bf16_to_f32", "bean_f16_to_f32"),
+                             (f"bean_pack_bf16x{vw}", f"bean_pack_f16x{vw}")):
+                assert old in body
+                changed = prefix + marker + body.replace(old, new, 1)
+                assert not verify_ml_strict(p_bf, km_b, changed, kernel_name="twice_bf").ok, (
+                    f"M30 FAILED: accepted {new} for bf16 on {tgt_g} vw={vw}!"
+                )
+    # CPU bean_dot_bf16 -> bean_dot_f16 & CUDA TC MMA bean_pack_bf16x2 -> bean_pack_f16x2
+    p_blg = parse_bean_file(EXAMPLES / "bf16_linear_gelu.bean")
+    km_blg_cpu, code_blg_cpu = _emit(p_blg, "cpu", "bf16_linear_gelu")
+    assert verify_ml_strict(p_blg, km_blg_cpu, code_blg_cpu, kernel_name="bf16_linear_gelu").ok
+    c_pre, c_mk, c_bd = code_blg_cpu.rpartition('extern "C" void bf16_linear_gelu(')
+    assert c_mk and "bean_dot_bf16(" in c_bd
+    assert not verify_ml_strict(
+        p_blg, km_blg_cpu, c_pre + c_mk + c_bd.replace("bean_dot_bf16(", "bean_dot_f16(", 1),
+        kernel_name="bf16_linear_gelu",
+    ).ok
+    km_blg_cu, code_blg_cu = _emit(p_blg, "cuda", "bf16_linear_gelu")
+    p_pre, p_mk, p_bd = code_blg_cu.rpartition('extern "C" __global__')
+    assert verify_ml_strict(p_blg, km_blg_cu, code_blg_cu, kernel_name="bf16_linear_gelu").ok
+    assert "bean_pack_bf16x2(" in p_bd
+    assert not verify_ml_strict(
+        p_blg, km_blg_cu, p_pre + p_mk + p_bd.replace("bean_pack_bf16x2(", "bean_pack_f16x2(", 1),
+        kernel_name="bf16_linear_gelu",
+    ).ok
+    print("  [M30 PASS] BF16/FP16 vec2/4/8 load/store swaps (CUDA/ROCm), CPU dot_bf16->f16, & CUDA TC MMA pack swap ALL REJECTED")
+
+    # 8C. GPU Reduction stride, operator, SMEM index & mode mutations (`warp_shfl`, `smem_tree`, `OnlineLSE`, `KWarpReduce`) (M31a-M31f)
+    p_rms = parse_bean_file(EXAMPLES / "rmsnorm_swiglu.bean")
+    for tgt_g in ("cuda", "rocm"):
+        # warp_shfl mode
+        km_rw, code_rw = _emit(p_rms, tgt_g, "rmsnorm_swiglu", **{"f0.reduce_mode": "warp_shfl"})
+        assert verify_ml_strict(p_rms, km_rw, code_rw, kernel_name="rmsnorm_swiglu").ok
+        for old, new in (
+            ("++__w) __t0 +=", "__w += 2) __t0 +="),
+            ("sm_red[0 + __w]", "sm_red[0 + 0]"),
+            ("++__w) __t0 +=", "++__w) __t0 -="),
+            ("__off >>= 1", "__off >>= 2"),
+            ("ss = sm_red[0];\n  __syncthreads();", "ss = sm_red[0];"),
+        ):
+            assert code_rw.count(old) == 1, f"Expected 1 occurrence of {old!r} in {tgt_g} warp_shfl"
+            assert not verify_ml_strict(
+                p_rms, km_rw, code_rw.replace(old, new, 1), kernel_name="rmsnorm_swiglu"
+            ).ok, f"M31 FAILED ({tgt_g} warp_shfl): accepted {old!r} -> {new!r}"
+        # smem_tree mode
+        km_rt, code_rt = _emit(p_rms, tgt_g, "rmsnorm_swiglu", **{"f0.reduce_mode": "smem_tree"})
+        assert verify_ml_strict(p_rms, km_rt, code_rt, kernel_name="rmsnorm_swiglu").ok
+        for old, new in (
+            ("__s >>= 1", "__s >>= 2"),
+            ("sm_red[0 + tid] += sm_red[0 + tid + __s];", "sm_red[0 + tid] -= sm_red[0 + tid + __s];"),
+            ("sm_red[0 + tid + __s]", "sm_red[0 + tid + 0]"),
+        ):
+            assert code_rt.count(old) == 1, f"Expected 1 occurrence of {old!r} in {tgt_g} smem_tree"
+            assert not verify_ml_strict(
+                p_rms, km_rt, code_rt.replace(old, new, 1), kernel_name="rmsnorm_swiglu"
+            ).ok, f"M31 FAILED ({tgt_g} smem_tree): accepted {old!r} -> {new!r}"
+    # OnlineLSE reduction mutation on CUDA
+    p_os = parse_bean_file(EXAMPLES / "online_softmax.bean")
+    km_os, code_os = _emit(p_os, "cuda", "online_softmax", **{"f0.reduce_mode": "warp_shfl"})
+    assert verify_ml_strict(p_os, km_os, code_os, kernel_name="online_softmax").ok
+    assert not verify_ml_strict(
+        p_os, km_os, code_os.replace("++__w) bean_lse_combine", "__w += 2) bean_lse_combine", 1),
+        kernel_name="online_softmax",
+    ).ok
+    print("  [M31 PASS] GPU reduction stride, operator, SMEM index & butterfly mutations (warp_shfl/smem_tree/OnlineLSE) ALL REJECTED")
+
+    # 8D. Backward compatibility with v0.2 schedule vectors (`rmsnorm_bwd`, 2D elementwise, `bf16_rms`)
+    p_bwd = parse_bean_file(EXAMPLES / "rmsnorm_bwd.bean")
+    tp_bwd = typecheck_program(p_bwd)
+    sc_bwd_cu = derive_schedule_schema(tp_bwd, target="cuda")
+    v02_bwd_keys = [
+        "p0.block_size", "p0.math_mode", "f0.reduce_mode", "f0.vec_width", "f0.unroll",
+        "f1.reduce_mode", "f1.vec_width", "f1.unroll", "p1.unroll",
+    ]
+    assert [k.key for k in sc_bwd_cu.knobs[:9]] == v02_bwd_keys
+    assert sc_bwd_cu.legacy_v02_dim == 9
+    q_v02_bwd = [1, 1, 1, 1, 2, 0, 2, 0, 2]  # non-default 9-element v0.2 schedule vector
+    s_bwd = sc_bwd_cu.unpack(q_v02_bwd)
+    assert s_bwd["p0.block_size"] == 128 and s_bwd["p0.math_mode"] == "fast"
+    assert s_bwd["p1.unroll"] == 4 and s_bwd["p0.rows_per_cta"] == 1 and s_bwd["p1.vec_width"] == 1
+    assert check_schedule_validity(tp_bwd, sc_bwd_cu, q_v02_bwd, HardwareLimits.for_target("cuda")).valid
+    # 2D elementwise v0.2 vectors (both without and with active `p1.math_mode`)
+    tp_bf = typecheck_program(p_bf)
+    sc_bf_cu = derive_schedule_schema(tp_bf, target="cuda")
+    assert [k.key for k in sc_bf_cu.knobs[:2]] == ["p0.tile_m", "p1.tile_n"]
+    assert sc_bf_cu.legacy_v02_dim == 2
+    s_2d = sc_bf_cu.unpack([2, 0])
+    assert s_2d == {"p0.tile_m": 32, "p1.tile_n": 8, "p1.vec_width": 1}
+    p_exp2d = parse_bean_source(
+        "bean exp2d(X: bf16[N,D]) -> (Y: bf16[N,D]) { par i in 0..N { par j in 0..D { Y[i,j] := exp(X[i,j]) } } }"
+    )
+    sc_e2d = derive_schedule_schema(typecheck_program(p_exp2d), target="cuda")
+    assert [k.key for k in sc_e2d.knobs[:3]] == ["p0.tile_m", "p1.tile_n", "p1.math_mode"]
+    assert sc_e2d.legacy_v02_dim == 3
+    assert sc_e2d.unpack([2, 0, 1]) == {"p0.tile_m": 32, "p1.tile_n": 8, "p1.math_mode": "fast", "p1.vec_width": 1}
+    print("  [8D PASS] v0.2 schedule-vector backward compatibility verified for rmsnorm_bwd & 2D elementwise")
+
+
 def main() -> int:
     test_suite_1_lean_axiom_audit()
     test_suite_2_positive_flagship_ml()
@@ -1131,7 +1275,8 @@ def main() -> int:
     test_suite_5_opt_in_cli_and_compat()
     test_suite_6_v03_loop_stride_and_control_flow_mutations()
     test_suite_7_v03_gbean_v2_letexpr_alg_opt_and_exec_sim()
-    print("\nALL 7 FORMAL VERIFICATION & ADVERSARIAL MUTATION SUITES PASSED (0 sorry, standard axioms only)!")
+    test_suite_8_v03_abi_precision_reduction_and_sched_compat()
+    print("\nALL 8 FORMAL VERIFICATION & ADVERSARIAL MUTATION SUITES PASSED (0 sorry, standard axioms only)!")
     return 0
 
 

@@ -152,9 +152,10 @@ inductive KStmt where
   | blockReduce   (monoid : KMonoid) (stateVars : List KExpr)
                   (smemBuf : String) (blkSize : Nat) (reduceMode : String)
                   (fastMath : Bool) (warpSize : Nat)
-  | vecLoadPack   (tensor : String) (baseOff vecIdx : KExpr) (vecWidth : Nat) (dstVars : List String)
+  | vecLoadPack   (tensor : String) (baseOff vecIdx : KExpr) (vecWidth : Nat)
+                  (dstVars : List String) (dtype : DType := .f32)
   | vecStorePack  (tensor : String) (baseOff vecIdx : KExpr) (vecWidth : Nat) (vals : List KExpr)
-                  (own : Option KOutputOwnership)
+                  (own : Option KOutputOwnership) (dtype : DType := .f32)
   | avx2DotAccum  (acc : KExpr) (lhsTensor : String) (lhsOff : KExpr)
                   (rhsTensor : String) (rhsOff : KExpr) (kLen : KExpr) (simdWidth : Nat)
                   (lhsDtype rhsDtype : DType)
@@ -205,6 +206,17 @@ def KProgram.tensorShapeSyms (p : KProgram) (nm : String) : Option (List String)
       | some d => some d.shape
       | none => none
 
+def KProgram.tensorDType (p : KProgram) (nm : String) : Option DType :=
+  match p.outputs.find? (fun d => d.name == nm) with
+  | some d => some d.dtype
+  | none =>
+    match p.states.find? (fun d => d.name == nm) with
+    | some d => some d.dtype
+    | none =>
+      match p.inputs.find? (fun d => d.name == nm) with
+      | some d => some d.dtype
+      | none => none
+
 /-! ### 3. Direct In-Lean Static Safety Analyzers (Eliminating `bean_analyze.py` from TCB!) -/
 
 -- 3A. Synchronization & Deadlock Analyzer: derives `List Bean.SyncOp` directly from `KStmt`s!
@@ -221,9 +233,9 @@ def deriveSyncStmt : KStmt → List Bean.SyncOp
   | .blockReduce _ _ _ _ mode _ ws =>
     let wmask := expectedWaveMask ws
     if mode == "warp_shfl" then
-      [.warpShuffle wmask, .ctaBarrier, .enterGuard .laneVarying, .exitGuard, .ctaBarrier]
+      [.warpShuffle wmask, .ctaBarrier, .enterGuard .laneVarying, .exitGuard, .ctaBarrier, .ctaBarrier]
     else
-      [.ctaBarrier, .ctaBarrier]
+      [.ctaBarrier, .ctaBarrier, .ctaBarrier]
   | .tcMmaTile _ _ _ _ _ _ _ ws =>
     [.warpShuffle (expectedWaveMask ws)]
   | _ => []
@@ -313,8 +325,12 @@ def derivePrecStmt : KStmt → List PrecisionTag
   | .blockReduce m sv _ _ _ fm _ =>
     let fmTag := if fm && m.components.any (· == .onlineLSE) then [.fastExp] else []
     fmTag ++ derivePrecExprs sv
-  | .vecLoadPack _ bo vi _ _ => derivePrecExpr bo ++ derivePrecExpr vi
-  | .vecStorePack _ bo vi _ vals _ => derivePrecExpr bo ++ derivePrecExpr vi ++ derivePrecExprs vals
+  | .vecLoadPack _ bo vi _ _ dt =>
+    let dtTag := match dt with | .f16 => [.loadF16] | .bf16 => [.loadBF16] | _ => []
+    dtTag ++ derivePrecExpr bo ++ derivePrecExpr vi
+  | .vecStorePack _ bo vi _ vals _ dt =>
+    let dtTag := match dt with | .f16 => [.storeF16] | .bf16 => [.storeBF16] | _ => []
+    dtTag ++ derivePrecExpr bo ++ derivePrecExpr vi ++ derivePrecExprs vals
   | .avx2DotAccum acc _ lo _ ro kl _ ldt rdt =>
     let lTag := match ldt with | .f16 => [.dotMixedF16] | .bf16 => [.dotMixedBF16] | _ => []
     let rTag := match rdt with | .f16 => [.dotMixedF16] | .bf16 => [.dotMixedBF16] | _ => []
@@ -431,8 +447,8 @@ def checkSmemStmt (decls : List (String × Nat × Nat × Option KSwizzle)) : KSt
   | .blockReduce _ sv buf blk _ _ _ =>
     let hasDecl := decls.any (fun d => d.1 == buf && d.2.1 > 0 && d.2.2.1 ≥ 1)
     hasDecl && blk > 0 && checkSmemExprs decls sv
-  | .vecLoadPack _ bo vi _ _ => checkSmemExpr decls bo && checkSmemExpr decls vi
-  | .vecStorePack _ bo vi _ vals _ => checkSmemExpr decls bo && checkSmemExpr decls vi && checkSmemExprs decls vals
+  | .vecLoadPack _ bo vi _ _ _ => checkSmemExpr decls bo && checkSmemExpr decls vi
+  | .vecStorePack _ bo vi _ vals _ _ => checkSmemExpr decls bo && checkSmemExpr decls vi && checkSmemExprs decls vals
   | .avx2DotAccum acc _ lo _ ro kl _ _ _ =>
     checkSmemExpr decls acc && checkSmemExpr decls lo && checkSmemExpr decls ro && checkSmemExpr decls kl
   | .tcMmaTile _ sA sB _ bk wm wn _ =>
@@ -451,6 +467,13 @@ def checkSmemSwizzleKIR (kir : KProgram) (hw : HWContract) : Bool :=
 
 /-- 3D. Bounds, Read-Only Input Protection, Vector Width, Ownership, Loop Bounds & Wave-Mask Checker! -/
 def validVecWidth (w : Nat) : Bool := w == 1 || w == 2 || w == 4 || w == 8
+
+def validVecWidthForDType (dt : DType) (w : Nat) : Bool :=
+  match dt with
+  | .f32  => w == 2 || w == 4
+  | .f16  => w == 2 || w == 4 || w == 8
+  | .bf16 => w == 2 || w == 4 || w == 8
+  | _     => false
 
 def checkOwnershipValid (o : KOutputOwnership) : Bool :=
   o.lanes > 0 && o.elemsPerLane > 0 && o.tileM > 0 && o.tileN > 0
@@ -602,21 +625,24 @@ def checkBoundsStmt (kir : KProgram) (hw : HWContract) : KStmt → Bool
   | .ifStmt _ _ tb eb => checkBoundsStmts kir hw tb && checkBoundsStmts kir hw eb
   | .loop _ _ endE stepE body _ _ _ _ _ =>
     checkKLoopStepPositive stepE && checkKLoopBoundNonZero endE && checkBoundsStmts kir hw body
-  | .storeGmem tn _ _ _ isAt vw own =>
+  | .storeGmem tn _ _ dt isAt vw own =>
     let writable := (kir.isOutput tn || kir.isState tn) && !kir.isInput tn
+    let dtOk := kir.tensorDType tn == some dt
     let ownOk := match own with
       | none => (hw.arch == .cpu) || kir.isState tn
       | some o => checkOwnershipForLaunch kir hw isAt o
-    writable && validVecWidth vw && ownOk
-  | .vecLoadPack tn _ _ vw dsts =>
+    writable && dtOk && validVecWidth vw && ownOk
+  | .vecLoadPack tn _ _ vw dsts dt =>
     let readable := kir.isInput tn || kir.isState tn
-    readable && validVecWidth vw && dsts.length == vw
-  | .vecStorePack tn _ _ vw vals own =>
+    let dtOk := (kir.tensorDType tn == some dt) && validVecWidthForDType dt vw
+    readable && dtOk && validVecWidth vw && dsts.length == vw
+  | .vecStorePack tn _ _ vw vals own dt =>
     let writable := (kir.isOutput tn || kir.isState tn) && !kir.isInput tn
+    let dtOk := (kir.tensorDType tn == some dt) && validVecWidthForDType dt vw
     let ownOk := match own with
       | none => false
       | some o => checkOwnershipForLaunch kir hw false o
-    writable && validVecWidth vw && vals.length == vw && ownOk
+    writable && dtOk && validVecWidth vw && vals.length == vw && ownOk
   | .warpReduce _ _ mask _ ws =>
     (hw.arch == .cpu || hw.supportedWaveSizes.contains ws) && (mask == expectedWaveMask ws)
   | .blockReduce _ _ _ blk _ _ ws =>

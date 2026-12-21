@@ -21,6 +21,20 @@ from bean_lower import (
     lower_typed_program, unwrap_outer_pars,
 )
 from bean_analyze import kernel_ir_fingerprint
+from bean_kir import KIf, KLoop, KStmt, KVecLoadPack, KVecStorePack
+
+
+def _kir_has_lowp_vec_pack(stmts: List[KStmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, (KVecLoadPack, KVecStorePack)) and st.dtype in ("bf16", "f16"):
+            return True
+        if isinstance(st, KLoop) and _kir_has_lowp_vec_pack(st.body):
+            return True
+        if isinstance(st, KIf) and (
+            _kir_has_lowp_vec_pack(st.then_body) or _kir_has_lowp_vec_pack(st.else_body)
+        ):
+            return True
+    return False
 
 
 @dataclass
@@ -30,6 +44,8 @@ class KnobSpec:
     values: List[Any]
     default_idx: int = 0
     scope: str = "shared"
+    is_v03_ext: bool = False
+    v02_compat_idx: int = 0
 
     @property
     def key(self) -> str:
@@ -46,6 +62,8 @@ class ScheduleSchema:
     target: str
     knobs: List[KnobSpec]
     pruned_knobs: List[str] = field(default_factory=list)
+    legacy_v02_dim: int | None = None
+    legacy_v02_tail: List[int] = field(default_factory=list)
 
     @property
     def dim(self) -> int:
@@ -54,10 +72,19 @@ class ScheduleSchema:
     def default_vector(self) -> List[int]:
         return [k.default_idx for k in self.knobs]
 
+    def normalize_vector(self, q: List[int]) -> List[int]:
+        """Accept either a current-schema vector (`len == dim`) or a prefix-compatible
+        `v0.2` schedule vector (`len == legacy_v02_dim`), filling trailing v0.3 extension
+        coordinates with their exact `v0.2`-equivalent values."""
+        if len(q) == len(self.knobs):
+            return list(q)
+        if self.legacy_v02_dim is not None and len(q) == self.legacy_v02_dim:
+            return list(q) + list(self.legacy_v02_tail)
+        raise ValueError(f"Schedule vector length {len(q)} != schema dim {len(self.knobs)}")
+
     def unpack(self, q: List[int]) -> Dict[str, Any]:
-        if len(q) != len(self.knobs):
-            raise ValueError(f"Schedule vector length {len(q)} != schema dim {len(self.knobs)}")
-        return {k.key: k.values[idx % k.limit] for idx, k in zip(q, self.knobs)}
+        q_full = self.normalize_vector(q)
+        return {k.key: k.values[idx % k.limit] for idx, k in zip(q_full, self.knobs)}
 
     def pack(self, sched: Dict[str, Any]) -> List[int]:
         q: List[int] = []
@@ -73,9 +100,10 @@ class ScheduleSchema:
 
     def canonicalize(self, q: List[int]) -> List[int]:
         """Map any schedule vector `q` to a unique canonical representative of its equivalence class."""
-        s = self.unpack(q)
+        q_full = self.normalize_vector(q)
+        s = self.unpack(q_full)
         key_idx = {k.key: i for i, k in enumerate(self.knobs)}
-        out = list(q)
+        out = list(q_full)
 
         # Rule 1: If `c*.swz_B` exceeds log2(`c*.tile_k`), clamp to effective max bit width
         for k in self.knobs:
@@ -139,7 +167,10 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 knobs.append(KnobSpec(p1.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 if len(contracts) == 0 and len(leaf_chain) == 2:
                     has_low = any(p.dtype in ("bf16", "f16") for p in tp.program.all_params())
-                    knobs.append(KnobSpec(p1.node_id, "vec_width", [1, 2, 4, 8] if has_low else [1, 2, 4], default_idx=0, scope=target))
+                    knobs.append(KnobSpec(
+                        p1.node_id, "vec_width", [1, 2, 4, 8] if has_low else [1, 2, 4],
+                        default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0,
+                    ))
                 for ci_i, c in enumerate(contracts):
                     if all_low_prec and ci_i == 0:
                         knobs.append(KnobSpec(c.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=1, scope=target))
@@ -218,8 +249,6 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
         knobs.append(KnobSpec(p0.node_id, "block_size", [64, 128, 256, 512], default_idx=2, scope=target))
         knobs.append(KnobSpec(p0.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
-        if len(outer_pars) == 1:
-            knobs.append(KnobSpec(p0.node_id, "rows_per_cta", [1, 4, 8, 16], default_idx=0, scope=target))
         has_low_p1 = any(p.dtype in ("bf16", "f16") for p in tp.program.all_params())
         vec_dom_p1 = [1, 2, 4, 8] if has_low_p1 else [1, 2, 4]
         for st in inner_body:
@@ -230,9 +259,21 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 knobs.append(KnobSpec(f.node_id, "unroll", [1, 2, 4], default_idx=1, scope=target))
             elif isinstance(st, ParStmt):
-                knobs.append(KnobSpec(st.node_id, "vec_width", vec_dom_p1, default_idx=2, scope=target))
+                has_atomic_in_par = any(isinstance(ist, StoreStmt) and ist.is_atomic for ist in st.body)
+                knobs.append(KnobSpec(
+                    st.node_id, "vec_width", vec_dom_p1,
+                    default_idx=0 if has_atomic_in_par else 2,
+                    scope=target,
+                    is_v03_ext=has_atomic_in_par, v02_compat_idx=0,
+                ))
                 knobs.append(KnobSpec(st.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
                 knobs.append(KnobSpec(st.node_id, "unroll", [1, 2, 4], default_idx=1, scope=target))
+        # Append v0.3 `rows_per_cta` AFTER all v0.2 Pattern-1 knobs so legacy vector indices 0..k-1 are preserved!
+        if len(outer_pars) == 1:
+            knobs.append(KnobSpec(
+                p0.node_id, "rows_per_cta", [1, 4, 8, 16],
+                default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0,
+            ))
     else:
         knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
         for st in inner_body:
@@ -258,8 +299,20 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
     base_min = {k.key: k.values[0] for k in raw_knobs}
     base_max = {k.key: k.values[-1] for k in raw_knobs}
 
-    active: List[KnobSpec] = []
+    active_v02: List[KnobSpec] = []
+    active_v03: List[KnobSpec] = []
     pruned: List[str] = []
+
+    # Probe bases pinned to v0.2 semantics (rows_per_cta=1) to identify knobs that only
+    # became active in v0.3 (e.g. `p1.vec_width` on `rmsnorm_bwd` under `rows_per_cta > 1`,
+    # or `bf16`/`f16` Pattern-1 `vec_width`).
+    v02_bases = []
+    for base in (base_default, base_min, base_max):
+        b = dict(base)
+        for rk in raw_knobs:
+            if rk.is_v03_ext:
+                b[rk.key] = rk.values[rk.v02_compat_idx]
+        v02_bases.append(b)
 
     for k in raw_knobs:
         if k.limit <= 1:
@@ -276,9 +329,39 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
             if len(fps) > 1:
                 is_active = True
                 break
-        if is_active:
-            active.append(k)
-        else:
+        if not is_active:
             pruned.append(k.key)
+            continue
+        if k.is_v03_ext:
+            active_v03.append(k)
+        elif k.field == "vec_width":
+            # Check if this `vec_width` knob was already active in v0.2 (f32-only, rows_per_cta=1).
+            was_v02_active = False
+            v02_vals = [v for v in k.values if v in (1, 2, 4)]
+            for b in v02_bases:
+                fps_v02 = set()
+                has_lowp_vec = False
+                for v in v02_vals:
+                    s = dict(b)
+                    s[k.key] = v
+                    km_v = lower_typed_program(tp, target, s, [0] * len(raw_knobs))
+                    fps_v02.add(kernel_ir_fingerprint(km_v))
+                    if v > 1 and _kir_has_lowp_vec_pack(km_v.body):
+                        has_lowp_vec = True
+                if len(fps_v02) > 1 and not has_lowp_vec:
+                    was_v02_active = True
+                    break
+            if was_v02_active:
+                active_v02.append(k)
+            else:
+                active_v03.append(k)
+        else:
+            active_v02.append(k)
 
-    return ScheduleSchema(tp.program.name, target, active, pruned_knobs=pruned)
+    active = active_v02 + active_v03
+    legacy_dim = len(active_v02) if active_v03 else None
+    legacy_tail = [k.v02_compat_idx for k in active_v03] if active_v03 else []
+    return ScheduleSchema(
+        tp.program.name, target, active, pruned_knobs=pruned,
+        legacy_v02_dim=legacy_dim, legacy_v02_tail=legacy_tail,
+    )

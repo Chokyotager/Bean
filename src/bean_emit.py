@@ -1478,6 +1478,8 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                         is_i32_st = (s_i < len(st.monoid.state_types) and st.monoid.state_types[s_i] == "i32")
                         rd_c = f"__float_as_int({sm}[{s_i * blk}])" if is_i32_st else f"{sm}[{s_i * blk}]"
                         lines.append(f"{pad}{_emit_kexpr(sv, smem_offsets, True)} = {rd_c};")
+                    # Post-broadcast barrier prevents WAR race on `sm_red` across back-to-back or looped block reductions
+                    lines.append(f"{pad}__syncthreads();")
                 else:
                     # SMEM binary tree reduction
                     for s_i, sv in enumerate(st.state_vars):
@@ -1522,6 +1524,8 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                         is_i32_st = (s_i < len(st.monoid.state_types) and st.monoid.state_types[s_i] == "i32")
                         rd_c = f"__float_as_int({sm}[{s_i * blk}])" if is_i32_st else f"{sm}[{s_i * blk}]"
                         lines.append(f"{pad}{_emit_kexpr(sv, smem_offsets, True)} = {rd_c};")
+                    # Post-broadcast barrier prevents WAR race on `sm_red` across back-to-back or looped block reductions
+                    lines.append(f"{pad}__syncthreads();")
             else:
                 raise TypeError(f"Unsupported CUDA KStmt {type(st)}")
 

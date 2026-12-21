@@ -2020,7 +2020,7 @@ def extractKIRStmt (kir : KProgram)
           extractKIRValAssign kir env arrEnv smemEnv coordEnv arrCoordEnv foldIdx inFold activeDotDim stores folds contracts lhs rhs
       | _ =>
         ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
-    | .vecLoadPack tn baseOff vecIdx vw dsts =>
+    | .vecLoadPack tn baseOff vecIdx vw dsts _ =>
       let addr := evalKVecAddr kir coordEnv arrCoordEnv baseOff vecIdx vw
       let binds := dsts.map (fun d => (d, CanonMLExpr.load tn addr))
       ⟨binds ++ env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
@@ -2105,7 +2105,7 @@ def extractKIRStmt (kir : KProgram)
         ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim,
           (tn, isAt, addr, ce) :: stores, folds, contracts⟩
       else ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts⟩
-    | .vecStorePack tn baseOff vecIdx vw vals own =>
+    | .vecStorePack tn baseOff vecIdx vw vals own _ =>
       if kir.isOutput tn then
         let isAt := match own with | some o => o.isAtomic | none => false
         let addr := evalKVecAddr kir coordEnv arrCoordEnv baseOff vecIdx vw

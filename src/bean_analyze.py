@@ -222,7 +222,9 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                     sync_ops.append("(.enterGuard .laneVarying)")
                     sync_ops.append(".exitGuard")
                     sync_ops.append(".ctaBarrier")
+                    sync_ops.append(".ctaBarrier")
                 else:
+                    sync_ops.append(".ctaBarrier")
                     sync_ops.append(".ctaBarrier")
                     sync_ops.append(".ctaBarrier")
                 if st.fast_math and "OnlineLSE" in st.monoid.components:
