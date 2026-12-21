@@ -2662,6 +2662,7 @@ def _emit_gpu(
             else:
                 raise TypeError(f"Unsupported CUDA KStmt {type(st)}")
 
+    body_start_idx = len(lines)
     emit_stmts(effective_body, 2)
     if is_tile:
         uses_async = _kstmts_have_async(effective_body)
@@ -2673,6 +2674,13 @@ def _emit_gpu(
             lines.append("  __syncthreads();")
         elif uses_bar:
             lines.append("  __syncthreads();")
+        if not is_rocm:
+            # Guard every CTA barrier in a __device__ tile with a zero-cost compiler memory
+            # clobber so NVCC/cicc cannot hoist loads from `__restrict__ smem_base` across
+            # `__syncthreads()` in `__noinline__` functions called from multiple kernels.
+            for _li in range(body_start_idx, len(lines)):
+                if lines[_li].rstrip().endswith("__syncthreads();"):
+                    lines[_li] = lines[_li].replace("__syncthreads();", '__syncthreads(); asm volatile("" ::: "memory");')
     lines.append("}")
     lines.append("")
     return "\n".join(lines)
