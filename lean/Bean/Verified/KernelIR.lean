@@ -276,8 +276,130 @@ end
 def deriveSyncFromKIR (kir : KProgram) : List Bean.SyncOp :=
   deriveSyncStmts kir.body
 
+/-- Detect lane-varying condition expressions (`lane`, `mt`, `mg`, `tid`, `threadIdx.*`) so
+    even a mis-tagged `KIf` cannot smuggle full-mask warp collectives into divergent control flow. -/
+def kExprMentionsLaneVarD : Nat → KExpr → Bool
+  | 0, _ => false
+  | d + 1, e =>
+    match e with
+    | .var nm =>
+      nm == "lane" || nm == "mt" || nm == "mg" || nm == "tid" ||
+      nm == "threadIdx.x" || nm == "threadIdx.y" || nm == "threadIdx.z"
+    | .arrayRef _ ixs => ixs.any (kExprMentionsLaneVarD d)
+    | .unop _ a _ => kExprMentionsLaneVarD d a
+    | .binop _ l r _ => kExprMentionsLaneVarD d l || kExprMentionsLaneVarD d r
+    | .fma a b c _ => kExprMentionsLaneVarD d a || kExprMentionsLaneVarD d b || kExprMentionsLaneVarD d c
+    | .select c t f => kExprMentionsLaneVarD d c || kExprMentionsLaneVarD d t || kExprMentionsLaneVarD d f
+    | .letExpr _ bs res =>
+      bs.any (fun b => kExprMentionsLaneVarD d b.2.2) || kExprMentionsLaneVarD d res
+    | .loadGmem _ off _ _ _ | .loadGmemRaw _ off _ _ _ => kExprMentionsLaneVarD d off
+    | .loadSmem _ sl ix _ _ _ =>
+      (match sl with | some s => kExprMentionsLaneVarD d s | none => false) || kExprMentionsLaneVarD d ix
+    | .safeIdx _ a b => kExprMentionsLaneVarD d a || kExprMentionsLaneVarD d b
+    | _ => false
+
+def kExprMentionsLaneVar (e : KExpr) : Bool :=
+  kExprMentionsLaneVarD 32 e
+
+/-- Enforce uniform warp participation for full-mask collectives (`shfl_sync_full` and
+    full-mask `KWarpReduce`): REJECTS any `shfl_sync_full` inside a `KSelect` branch,
+    short-circuit `&&`/`||` RHS, or lane-varying `KIf`! -/
+def kExprUniformCollectivesD : Nat → Bool → KExpr → Bool
+  | 0, _, _ => false
+  | d + 1, inDiv, e =>
+    match e with
+    | .litF _ | .litI _ | .litB _ | .var _ => true
+    | .arrayRef _ ixs => ixs.all (kExprUniformCollectivesD d inDiv)
+    | .unop _ a _ => kExprUniformCollectivesD d inDiv a
+    | .binop op l r _ =>
+      if op == "shfl_sync_full" then
+        (!inDiv) && kExprUniformCollectivesD d false l && kExprUniformCollectivesD d false r
+      else if op == "&&" || op == "||" then
+        kExprUniformCollectivesD d inDiv l && kExprUniformCollectivesD d true r
+      else
+        kExprUniformCollectivesD d inDiv l && kExprUniformCollectivesD d inDiv r
+    | .fma a b c _ =>
+      kExprUniformCollectivesD d inDiv a && kExprUniformCollectivesD d inDiv b && kExprUniformCollectivesD d inDiv c
+    | .select c t f =>
+      -- Condition `c` runs in `inDiv`; BOTH ternary arms `t` and `f` are conditionally evaluated!
+      kExprUniformCollectivesD d inDiv c &&
+      kExprUniformCollectivesD d true t &&
+      kExprUniformCollectivesD d true f
+    | .letExpr _ bs res =>
+      bs.all (fun b => kExprUniformCollectivesD d inDiv b.2.2) && kExprUniformCollectivesD d inDiv res
+    | .loadGmem _ off _ _ _ | .loadGmemRaw _ off _ _ _ => kExprUniformCollectivesD d inDiv off
+    | .loadSmem _ sl ix _ _ _ =>
+      (match sl with | some s => kExprUniformCollectivesD d inDiv s | none => true) &&
+      kExprUniformCollectivesD d inDiv ix
+    | .rand _ sd sm sp bd =>
+      kExprUniformCollectivesD d inDiv sd && kExprUniformCollectivesD d inDiv sm &&
+      kExprUniformCollectivesD d inDiv sp &&
+      (match bd with | some b => kExprUniformCollectivesD d inDiv b | none => true)
+    | .safeIdx _ a b => kExprUniformCollectivesD d inDiv a && kExprUniformCollectivesD d inDiv b
+    | .popOp _ _ ln ag =>
+      kExprUniformCollectivesD d inDiv ln &&
+      (match ag with | some a => kExprUniformCollectivesD d inDiv a | none => true)
+    | .oracleCall _ _ bo vl _ => kExprUniformCollectivesD d inDiv bo && kExprUniformCollectivesD d inDiv vl
+
+def kExprUniformCollectives (inDiv : Bool) (e : KExpr) : Bool :=
+  kExprUniformCollectivesD 64 inDiv e
+
+def kStmtUniformCollectivesD (rec : Bool → List KStmt → Bool) (inLV : Bool) : KStmt → Bool
+  | .declScalar _ _ (some e) => kExprUniformCollectives inLV e
+  | .declScalar _ _ none => true
+  | .declPtr _ _ off _ _ => kExprUniformCollectives inLV off
+  | .declArray _ _ _ (some e) => kExprUniformCollectives inLV e
+  | .declArray _ _ _ none => true
+  | .declSmem _ _ _ _ _ _ => true
+  | .assign l r => kExprUniformCollectives inLV l && kExprUniformCollectives inLV r
+  | .earlyReturn c _ => kExprUniformCollectives inLV c
+  | .ifStmt c u tb eb =>
+    let lv' := inLV || (u == .laneVarying) || kExprMentionsLaneVar c
+    kExprUniformCollectives inLV c && rec lv' tb && rec lv' eb
+  | .loop _ s e stp body _ _ _ _ _ =>
+    kExprUniformCollectives inLV s && kExprUniformCollectives inLV e &&
+    kExprUniformCollectives inLV stp && rec inLV body
+  | .storeGmem _ off v _ _ _ _ | .storeGmemPtr _ off v _ _ _ _ =>
+    kExprUniformCollectives inLV off && kExprUniformCollectives inLV v
+  | .storeSmem _ sl ix v _ _ _ _ =>
+    (match sl with | some s => kExprUniformCollectives inLV s | none => true) &&
+    kExprUniformCollectives inLV ix && kExprUniformCollectives inLV v
+  | .asyncCopyG2S _ sl r vc _ off rv cb cbd _ _ _ _ _ _ _ _ =>
+    (match sl with | some s => kExprUniformCollectives inLV s | none => true) &&
+    kExprUniformCollectives inLV r && kExprUniformCollectives inLV vc &&
+    kExprUniformCollectives inLV off && kExprUniformCollectives inLV rv &&
+    kExprUniformCollectives inLV cb && kExprUniformCollectives inLV cbd
+  | .asyncCommit | .asyncWait _ | .ctaBarrier => true
+  | .monoidInit _ sv => sv.all (kExprUniformCollectives inLV)
+  | .monoidCombine _ dv sv _ => dv.all (kExprUniformCollectives inLV) && sv.all (kExprUniformCollectives inLV)
+  | .warpReduce _ sv activeMask _ ws =>
+    let fullMask := activeMask == 0xFFFFFFFF || activeMask == expectedWaveMask ws
+    (!inLV || !fullMask) && sv.all (kExprUniformCollectives inLV)
+  | .blockReduce _ sv _ _ _ _ _ => sv.all (kExprUniformCollectives inLV)
+  | .vecLoadPack _ bo vi _ _ _ => kExprUniformCollectives inLV bo && kExprUniformCollectives inLV vi
+  | .vecStorePack _ bo vi _ vals _ _ _ =>
+    kExprUniformCollectives inLV bo && kExprUniformCollectives inLV vi &&
+    vals.all (kExprUniformCollectives inLV)
+  | .avx2DotAccum acc _ lo _ ro kl _ _ _ =>
+    kExprUniformCollectives inLV acc && kExprUniformCollectives inLV lo &&
+    kExprUniformCollectives inLV ro && kExprUniformCollectives inLV kl
+  | .tcMmaTile _ _ _ _ _ wm wn _ =>
+    kExprUniformCollectives inLV wm && kExprUniformCollectives inLV wn
+  | .tcMmaGrid _ _ _ _ _ _ _ _ _ _ wm wn sa sb _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+    kExprUniformCollectives inLV wm && kExprUniformCollectives inLV wn &&
+    (match sa with | some s => kExprUniformCollectives inLV s | none => true) &&
+    (match sb with | some s => kExprUniformCollectives inLV s | none => true)
+
+def kStmtsUniformCollectivesD : Nat → Bool → List KStmt → Bool
+  | 0, _, _ => false
+  | d + 1, inLV, stmts => stmts.all (kStmtUniformCollectivesD (kStmtsUniformCollectivesD d) inLV)
+
+def checkUniformCollectivesKIR (kir : KProgram) : Bool :=
+  kStmtsUniformCollectivesD 32 false kir.body
+
 def checkDeadlockFreeKIR (kir : KProgram) : Bool :=
-  Bean.checkDeadlockFree (deriveSyncFromKIR kir)
+  Bean.checkDeadlockFree (deriveSyncFromKIR kir) &&
+  checkUniformCollectivesKIR kir
 
 -- 3B. Precision-Tag Analyzer: walks EVERY executable `KExpr` and `KStmt`!
 mutual
@@ -1333,41 +1455,85 @@ def checkGridExprPositive (s : String) : Bool :=
   | some g => gridExprSyntaxPos g
   | none => false
 
+/-- Flatten a pure dimension-product `GridExpr` (rejects constants like `2` or `ceilDiv`!). -/
+def flattenGridMul : GridExpr → Option (List String)
+  | .dim d => some [d]
+  | .mul a b =>
+    match flattenGridMul a, flattenGridMul b with
+    | some la, some lb => some (la ++ lb)
+    | _, _ => none
+  | _ => none
+
+/-- Exact dimension-product match: `g` equals the exact product of `reqDims` with NO missing
+    dimensions and NO extra/redundant multiplicative factors (e.g. rejects `B * 2` for `[B]`
+    and rejects `B` or `B * H * 2` for `[B, H]`). -/
+def gridExprExactDims (g : GridExpr) (reqDims : List String) : Bool :=
+  match flattenGridMul g with
+  | some ds =>
+    ds.length == reqDims.length &&
+    reqDims.all (fun d => ds.count d == reqDims.count d)
+  | none => false
+
+/-- Strict non-product axis coverage check: covers `dimSym` with tile `tile ≥ 1` WITHOUT
+    allowing arbitrary extra multiplicative factors (rejects `1`, `B * 2`, `(N + 2*BN - 1)/(2*BN)`). -/
+def gridExprCoversDimExact (g : GridExpr) (dimSym : String) (tile : Nat) : Bool :=
+  match g with
+  | .const _ => false
+  | .dim d => d == dimSym && tile ≥ 1
+  | .ceilDiv num addOff den =>
+    den > 0 && (addOff + 1 ≥ den) && (den ≤ tile) &&
+    match num with
+    | .dim d => d == dimSym
+    | _ => false
+  | .mul _ _ => false
+
 /-- Inspect thread/block coordinate usage and direct (non-grid-stride) axis bounds inside `kir.body`. -/
 structure LaunchCoordUsage where
-  usesThreadX  : Bool := false
-  usesThreadY  : Bool := false
-  usesThreadZ  : Bool := false
-  usesBlockX   : Bool := false
-  usesBlockY   : Bool := false
-  usesBlockZ   : Bool := false
-  usesGridDimX : Bool := false
-  usesGridDimY : Bool := false
-  usesGridDimZ : Bool := false
+  usesThreadX       : Bool := false
+  usesThreadY       : Bool := false
+  usesThreadZ       : Bool := false
+  usesBlockX        : Bool := false
+  usesBlockY        : Bool := false
+  usesBlockZ        : Bool := false
+  inGridStrideX     : Bool := false
+  inGridStrideY     : Bool := false
+  inGridStrideZ     : Bool := false
+  hasGridStrideX    : Bool := false
+  hasGridStrideY    : Bool := false
+  hasGridStrideZ    : Bool := false
   /-- Tracked `(varName, axis, tileScale)` for variables derived from `blockIdx.{x,y,z}` -/
-  axisVars     : List (String × Nat × Nat) := []
+  axisVars          : List (String × Nat × Nat) := []
+  /-- Tracked thread-local / intra-CTA scalar variables (e.g. `tid`, `lm`, `ln`, `wid`, `lane`, `mg`, `mt`, `_er`, `_ec`) -/
+  localVars         : List String := []
+  /-- Tracked tile-count variables `(dim + B - 1) / B` for Split-K & CTA swizzle recognition -/
+  tileCountVars     : List String := []
+  /-- Tracked 2D CTA-swizzle linearized block vars (`_lin = blockIdx.y * gridDim.x + blockIdx.x`, `_grp_id`, `_first_n`, `_in_grp`) -/
+  swizzleLinVars    : List String := []
+  /-- Tracked 2D CTA-swizzle group-remainder vars (`_rem_n`, `_grp_n`) for valid `if (_grp_n <= 0) return;` -/
+  swizzleGrpRemVars : List String := []
+  /-- Tracked Split-K factor `sk > 1` on `blockIdx.z` -/
+  splitKZ           : Option Nat := none
   /-- Extracted direct coverage requirements `(axis, dimSym, tileScale)` (axis: 0=x, 1=y, 2=z) -/
-  axisReqs     : List (Nat × String × Nat) := []
+  axisReqs          : List (Nat × String × Nat) := []
   /-- Extracted flat product vars `(varName, [dim1, dim2, ...])` and product bounds -/
-  flatProdVars : List (String × List String) := []
-  prodReqs     : List (Nat × List String) := []
+  flatProdVars      : List (String × List String) := []
+  prodReqs          : List (Nat × List String) := []
   /-- Tracked vector-chunk count vars `(varName, dimSym, vecWidth)` e.g. `_n_vecs = N >> 2` -/
-  vecCountVars : List (String × String × Nat) := []
+  vecCountVars      : List (String × String × Nat) := []
+  /-- Every `KEarlyReturn` encountered in `kir.body` is a proven-safe OOB coordinate guard -/
+  earlyReturnOk     : Bool := true
   deriving Repr
 
 mutual
 def scanKExprCoords (u : LaunchCoordUsage) : KExpr → LaunchCoordUsage
   | .var nm =>
     { u with
-      usesThreadX  := u.usesThreadX  || nm == "threadIdx.x"
-      usesThreadY  := u.usesThreadY  || nm == "threadIdx.y"
-      usesThreadZ  := u.usesThreadZ  || nm == "threadIdx.z"
-      usesBlockX   := u.usesBlockX   || nm == "blockIdx.x"
-      usesBlockY   := u.usesBlockY   || nm == "blockIdx.y"
-      usesBlockZ   := u.usesBlockZ   || nm == "blockIdx.z"
-      usesGridDimX := u.usesGridDimX || nm == "gridDim.x"
-      usesGridDimY := u.usesGridDimY || nm == "gridDim.y"
-      usesGridDimZ := u.usesGridDimZ || nm == "gridDim.z" }
+      usesThreadX := u.usesThreadX || nm == "threadIdx.x"
+      usesThreadY := u.usesThreadY || nm == "threadIdx.y"
+      usesThreadZ := u.usesThreadZ || nm == "threadIdx.z"
+      usesBlockX  := u.usesBlockX  || nm == "blockIdx.x"
+      usesBlockY  := u.usesBlockY  || nm == "blockIdx.y"
+      usesBlockZ  := u.usesBlockZ  || nm == "blockIdx.z" }
   | .unop _ a _ => scanKExprCoords u a
   | .binop _ l r _ => scanKExprCoords (scanKExprCoords u l) r
   | .fma a b c _ => scanKExprCoords (scanKExprCoords (scanKExprCoords u a) b) c
@@ -1403,14 +1569,29 @@ def evalConstScale (kir : KProgram) : KExpr → Option Nat
     | _, _ => none
   | _ => none
 
-def isLocalThreadTerm : KExpr → Bool
+def isLocalThreadTerm (lvars : List String) : KExpr → Bool
   | .litI _ => true
-  | .var "threadIdx.x" | .var "threadIdx.y" | .var "threadIdx.z" | .var "tid" | .var "lane" | .var "wid" | .var "mg" | .var "mt" => true
-  | .binop "*" l r _ => isLocalThreadTerm l && isLocalThreadTerm r
-  | .binop "+" l r _ => isLocalThreadTerm l && isLocalThreadTerm r
+  | .var nm =>
+    nm == "threadIdx.x" || nm == "threadIdx.y" || nm == "threadIdx.z" ||
+    nm == "tid" || nm == "lane" || nm == "wid" || nm == "mg" || nm == "mt" ||
+    lvars.contains nm
+  | .binop op l r _ =>
+    (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == ">>" || op == "<<" || op == "|") &&
+    isLocalThreadTerm lvars l && isLocalThreadTerm lvars r
   | _ => false
 
-def inferAxisBinding (kir : KProgram) (avars : List (String × Nat × Nat)) : KExpr → Option (Nat × Nat)
+def isPureLocalExpr (lvars : List String) : KExpr → Bool
+  | .var nm =>
+    nm == "threadIdx.x" || nm == "threadIdx.y" || nm == "threadIdx.z" ||
+    nm == "tid" || nm == "lane" || nm == "wid" || nm == "mg" || nm == "mt" ||
+    lvars.contains nm
+  | .binop op l r _ =>
+    (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == ">>" || op == "<<" || op == "|") &&
+    ((isPureLocalExpr lvars l && isLocalThreadTerm lvars r) || (isLocalThreadTerm lvars l && isPureLocalExpr lvars r))
+  | _ => false
+
+def inferAxisBinding (kir : KProgram) (avars : List (String × Nat × Nat))
+    (lvars swzLin swzRem : List String) : KExpr → Option (Nat × Nat)
   | .var "blockIdx.x" => some (0, 1)
   | .var "blockIdx.y" => some (1, 1)
   | .var "blockIdx.z" => some (2, 1)
@@ -1418,23 +1599,30 @@ def inferAxisBinding (kir : KProgram) (avars : List (String × Nat × Nat)) : KE
     match avars.find? (fun p => p.1 == nm) with
     | some (_, ax, sc) => some (ax, sc)
     | none => none
+  | .binop "-" (.binop "-" (.var "gridDim.x") (.litI 1) _) (.var "blockIdx.x") _ => some (0, 1)
+  | .binop "-" (.binop "-" (.var "gridDim.y") (.litI 1) _) (.var "blockIdx.y") _ => some (1, 1)
+  | .binop "*" (.binop "/" (.var ig) (.var gn) _) (.litI bm) _ =>
+    if swzLin.contains ig && swzRem.contains gn && bm > 0 then some (1, bm.toNat) else none
+  | .binop "*" (.binop "+" (.var fn) (.binop "%" (.var ig) (.var gn) _) _) (.litI bn) _ =>
+    if swzLin.contains fn && swzLin.contains ig && swzRem.contains gn && bn > 0 then some (0, bn.toNat) else none
   | .binop "*" l r _ =>
-    match inferAxisBinding kir avars l, evalConstScale kir r with
+    match inferAxisBinding kir avars lvars swzLin swzRem l, evalConstScale kir r with
     | some (ax, sc), some k => some (ax, sc * k)
     | _, _ =>
-      match evalConstScale kir l, inferAxisBinding kir avars r with
+      match evalConstScale kir l, inferAxisBinding kir avars lvars swzLin swzRem r with
       | some k, some (ax, sc) => some (ax, sc * k)
       | _, _ => none
   | .binop "<<" l (.litI sh) _ =>
     if sh ≥ 0 && sh ≤ 10 then
-      match inferAxisBinding kir avars l with
+      match inferAxisBinding kir avars lvars swzLin swzRem l with
       | some (ax, sc) => some (ax, sc * (1 <<< sh.toNat))
       | none => none
     else none
   | .binop "+" l r _ =>
-    if isLocalThreadTerm r then inferAxisBinding kir avars l
-    else if isLocalThreadTerm l then inferAxisBinding kir avars r
+    if isLocalThreadTerm lvars r then inferAxisBinding kir avars lvars swzLin swzRem l
+    else if isLocalThreadTerm lvars l then inferAxisBinding kir avars lvars swzLin swzRem r
     else none
+  | .select _ tVal (.litI (-1)) => inferAxisBinding kir avars lvars swzLin swzRem tVal
   | _ => none
 
 def collectDimMulFactors (dims : List String) : KExpr → Option (List String)
@@ -1455,10 +1643,10 @@ def extractVecCountDim (dims : List String) : KExpr → Option (String × Nat)
   | _ => none
 
 def recordBoundReq (kir : KProgram) (u : LaunchCoordUsage) (lhs rhs : KExpr) : LaunchCoordUsage :=
-  match inferAxisBinding kir u.axisVars lhs with
+  match inferAxisBinding kir u.axisVars u.localVars u.swizzleLinVars u.swizzleGrpRemVars lhs with
   | none => u
   | some (ax, sc) =>
-    let isGs := match ax with | 0 => u.usesGridDimX | 1 => u.usesGridDimY | _ => u.usesGridDimZ
+    let isGs := match ax with | 0 => u.inGridStrideX | 1 => u.inGridStrideY | _ => u.inGridStrideZ
     if isGs then u
     else match rhs with
     | .var d =>
@@ -1474,6 +1662,38 @@ def recordBoundReq (kir : KProgram) (u : LaunchCoordUsage) (lhs rhs : KExpr) : L
           | none => u
     | _ => u
 
+/-- Verify that an early-return condition ONLY guards genuine out-of-bounds block/tile coordinates
+    (`coord >= D`, `coord > D - 1`, `flat_bid >= total_blks`, swizzle `_grp_n <= 0`, or disjunctions
+    thereof) — REJECTING `K >= 1`, `M >= 1`, `true`, `tid >= 1`, `m >= 1`, and ANY early return on CPU! -/
+def isSafeEarlyReturnCondIR (kir : KProgram) (u : LaunchCoordUsage) : KExpr → Bool
+  | .binop "||" l r _ => isSafeEarlyReturnCondIR kir u l && isSafeEarlyReturnCondIR kir u r
+  | .binop ">=" l (.var d) _ =>
+    match inferAxisBinding kir u.axisVars u.localVars u.swizzleLinVars u.swizzleGrpRemVars l with
+    | none => false
+    | some (_, sc) =>
+      kir.dimArgs.contains d ||
+      (sc == 1 && u.flatProdVars.any (fun p => p.1 == d))
+  | .binop ">" l (.binop "-" (.var d) (.litI 1) _) _ =>
+    match inferAxisBinding kir u.axisVars u.localVars u.swizzleLinVars u.swizzleGrpRemVars l with
+    | none => false
+    | some (_, sc) =>
+      kir.dimArgs.contains d ||
+      (sc == 1 && u.flatProdVars.any (fun p => p.1 == d))
+  | .binop "<=" (.var v) (.litI 0) _ =>
+    u.swizzleGrpRemVars.contains v
+  | _ => false
+
+def recordEarlyReturnReqs (kir : KProgram) (u : LaunchCoordUsage) : KExpr → LaunchCoordUsage
+  | .binop "||" l r _ => recordEarlyReturnReqs kir (recordEarlyReturnReqs kir u l) r
+  | .binop ">=" l r _ => recordBoundReq kir u l r
+  | .binop ">" l (.binop "-" (.var d) (.litI 1) _) _ => recordBoundReq kir u l (.var d)
+  | _ => u
+
+def recordIfBoundReqs (kir : KProgram) (u : LaunchCoordUsage) : KExpr → LaunchCoordUsage
+  | .binop "&&" l r _ => recordIfBoundReqs kir (recordIfBoundReqs kir u l) r
+  | .binop "<" l r _ => recordBoundReq kir u l r
+  | _ => u
+
 def exprUsesVar (target : String) : KExpr → Bool
   | .var nm => nm == target
   | .unop _ a _ => exprUsesVar target a
@@ -1482,59 +1702,101 @@ def exprUsesVar (target : String) : KExpr → Bool
   | .select c t f => exprUsesVar target c || exprUsesVar target t || exprUsesVar target f
   | _ => false
 
+def isTileCountExpr (dims : List String) : KExpr → Bool
+  | .binop "/" (.binop "+" (.var d) (.litI pad) _) (.litI b) _ =>
+    dims.contains d && b > 0 && pad == b - 1
+  | .binop ">>" (.binop "+" (.var d) (.litI pad) _) (.litI sh) _ =>
+    dims.contains d && sh ≥ 1 && sh ≤ 10 && pad == Int.ofNat ((1 <<< sh.toNat) - 1)
+  | _ => false
+
+def extractSplitKFactor (tcVars : List String) : KExpr → Option Nat
+  | .binop "/" (.binop "+" (.var tv) (.litI pad) _) (.litI sk) _ =>
+    if tcVars.contains tv && sk > 1 && pad == sk - 1 then some sk.toNat else none
+  | _ => none
+
+def isSwizzleLinExpr (swzLin : List String) : KExpr → Bool
+  | .binop "+" (.binop "*" (.var "blockIdx.y") (.var "gridDim.x") _) (.var "blockIdx.x") _ => true
+  | .binop "/" (.var lv) _ _ => swzLin.contains lv
+  | .binop "*" (.var lv) (.litI _) _ => swzLin.contains lv
+  | .binop "-" (.var lv) _ _ => swzLin.contains lv
+  | _ => false
+
+def isSwizzleGrpRemExpr (tcVars swzLin swzRem : List String) : KExpr → Bool
+  | .binop "-" (.var gv) (.var fv) _ => tcVars.contains gv && swzLin.contains fv
+  | .select (.binop "<" (.var rv) (.litI gw) _) (.var rv') (.litI gw') =>
+    swzRem.contains rv && rv == rv' && gw > 0 && gw == gw'
+  | _ => false
+
 def scanKStmtCoords (kir : KProgram)
     (recStmts : LaunchCoordUsage → List KStmt → LaunchCoordUsage)
     (acc : LaunchCoordUsage) (st : KStmt) : LaunchCoordUsage :=
   match st with
   | .declScalar nm _ (some init) =>
     let u1 := scanKExprCoords acc init
-    let av' := match inferAxisBinding kir u1.axisVars init with
+    let av' := match inferAxisBinding kir u1.axisVars u1.localVars u1.swizzleLinVars u1.swizzleGrpRemVars init with
       | some (ax, sc) => (nm, ax, sc) :: u1.axisVars
       | none => u1.axisVars
+    let lv' := if isPureLocalExpr u1.localVars init then nm :: u1.localVars else u1.localVars
+    let tc' := if isTileCountExpr kir.dimArgs init then nm :: u1.tileCountVars else u1.tileCountVars
+    let sl' := if isSwizzleLinExpr u1.swizzleLinVars init then nm :: u1.swizzleLinVars else u1.swizzleLinVars
+    let sr' := if isSwizzleGrpRemExpr u1.tileCountVars u1.swizzleLinVars u1.swizzleGrpRemVars init
+               then nm :: u1.swizzleGrpRemVars else u1.swizzleGrpRemVars
+    let sk' := match extractSplitKFactor u1.tileCountVars init with
+      | some sk => some sk
+      | none => u1.splitKZ
     let fp' := match collectDimMulFactors kir.dimArgs init with
       | some ds => if ds.length ≥ 2 then (nm, ds) :: u1.flatProdVars else u1.flatProdVars
       | none => u1.flatProdVars
     let vc' := match extractVecCountDim kir.dimArgs init with
       | some (d, vw) => (nm, d, vw) :: u1.vecCountVars
       | none => u1.vecCountVars
-    { u1 with axisVars := av', flatProdVars := fp', vecCountVars := vc' }
+    { u1 with
+      axisVars := av', localVars := lv', tileCountVars := tc',
+      swizzleLinVars := sl', swizzleGrpRemVars := sr', splitKZ := sk',
+      flatProdVars := fp', vecCountVars := vc' }
   | .assign dst rhs =>
     let u1 := scanKExprCoords (scanKExprCoords acc dst) rhs
     match dst with
     | .var nm =>
-      let av' := match inferAxisBinding kir u1.axisVars rhs with
+      let av' := match inferAxisBinding kir u1.axisVars u1.localVars u1.swizzleLinVars u1.swizzleGrpRemVars rhs with
         | some (ax, sc) => (nm, ax, sc) :: u1.axisVars
         | none => u1.axisVars
-      { u1 with axisVars := av' }
+      let lv' := if isPureLocalExpr u1.localVars rhs then nm :: u1.localVars else u1.localVars
+      { u1 with axisVars := av', localVars := lv' }
     | _ => u1
   | .earlyReturn cond _ =>
     let u1 := scanKExprCoords acc cond
-    match cond with
-    | .binop ">=" l r _ => recordBoundReq kir u1 l r
-    | .binop ">" l r _ => recordBoundReq kir u1 l r
-    | _ => u1
+    let erOk := u1.earlyReturnOk && isSafeEarlyReturnCondIR kir u1 cond
+    recordEarlyReturnReqs kir { u1 with earlyReturnOk := erOk } cond
   | .ifStmt cond _ tb eb =>
     let u1 := scanKExprCoords acc cond
-    let u2 := match cond with
-      | .binop "<" l r _ => recordBoundReq kir u1 l r
-      | _ => u1
+    let u2 := recordIfBoundReqs kir u1 cond
     let uT := recStmts u2 tb
-    recStmts { uT with axisVars := u2.axisVars } eb
-  | .loop _ s e stp body _ _ _ _ _ =>
+    recStmts { uT with axisVars := u2.axisVars, localVars := u2.localVars } eb
+  | .loop lv s e stp body _ _ _ _ _ =>
     let u1 := scanKExprCoords (scanKExprCoords (scanKExprCoords acc s) e) stp
     -- Only suppress direct-axis requirement INSIDE a loop whose step advances by `gridDim.{x,y,z}`!
     let gsX := exprUsesVar "gridDim.x" stp
     let gsY := exprUsesVar "gridDim.y" stp
     let gsZ := exprUsesVar "gridDim.z" stp
+    let lvIsLocal := match s, e with
+      | .litI 0, .litI _ => true
+      | _, .litI _ => isPureLocalExpr u1.localVars s
+      | _, _ => false
     let uIn := { u1 with
-      usesGridDimX := u1.usesGridDimX || gsX
-      usesGridDimY := u1.usesGridDimY || gsY
-      usesGridDimZ := u1.usesGridDimZ || gsZ }
+      inGridStrideX  := u1.inGridStrideX  || gsX
+      inGridStrideY  := u1.inGridStrideY  || gsY
+      inGridStrideZ  := u1.inGridStrideZ  || gsZ
+      hasGridStrideX := u1.hasGridStrideX || gsX
+      hasGridStrideY := u1.hasGridStrideY || gsY
+      hasGridStrideZ := u1.hasGridStrideZ || gsZ
+      localVars      := if lvIsLocal then lv :: u1.localVars else u1.localVars }
     let uOut := recStmts uIn body
     { uOut with
-      usesGridDimX := u1.usesGridDimX
-      usesGridDimY := u1.usesGridDimY
-      usesGridDimZ := u1.usesGridDimZ }
+      inGridStrideX := u1.inGridStrideX
+      inGridStrideY := u1.inGridStrideY
+      inGridStrideZ := u1.inGridStrideZ
+      localVars     := u1.localVars }
   | .declPtr _ _ off _ _ => scanKExprCoords acc off
   | .storeGmem _ off val _ _ _ _ => scanKExprCoords (scanKExprCoords acc off) val
   | .storeGmemPtr _ off val _ _ _ _ => scanKExprCoords (scanKExprCoords acc off) val
@@ -1558,11 +1820,13 @@ def scanKStmtsCoords (kir : KProgram) : Nat → LaunchCoordUsage → List KStmt 
   | 0, u, _ => u
   | fuel + 1, u, stmts => stmts.foldl (scanKStmtCoords kir (scanKStmtsCoords kir fuel)) u
 
-/-- Verify GPU block geometry compatibility and symbolic grid execution coverage against `kir.body`. -/
+/-- Verify GPU block geometry compatibility, safe early-return guards (all targets including CPU),
+    complete multidimensional grid coverage (X/Y/Z), and absence of redundant `gridY`/`gridZ`! -/
 def checkLaunchGeometryAndCoverageKIR (kir : KProgram) : Bool :=
-  if kir.launch.target == .cpu then true
+  let u := scanKStmtsCoords kir 24 {} kir.body
+  if !u.earlyReturnOk then false
+  else if kir.launch.target == .cpu then true
   else
-    let u := scanKStmtsCoords kir 24 {} kir.body
     -- 1. Block geometry compatibility: 1D threadIdx.x kernels MUST have blockX == threadsPerCta, blockY == 1, blockZ == 1!
     let blockGeomOk :=
       if !u.usesThreadY && !u.usesThreadZ then
@@ -1570,21 +1834,33 @@ def checkLaunchGeometryAndCoverageKIR (kir : KProgram) : Bool :=
       else if !u.usesThreadZ then
         kir.launch.blockZ == 1
       else true
-    -- 2. Grid coverage for every direct (non-grid-stride) blockIdx axis bound!
-    let axisGrid (ax : Nat) : Option GridExpr :=
-      match ax with
-      | 0 => parseGridExpr kir.launch.gridXExpr
-      | 1 => parseGridExpr kir.launch.gridYExpr
-      | _ => parseGridExpr kir.launch.gridZExpr
-    let reqsOk := u.axisReqs.all fun (ax, d, sc) =>
-      match axisGrid ax with
-      | some g => gridExprCoversDim g d sc
+    -- 2. Per-axis grid coverage & non-redundancy for X (0), Y (1), and Z (2)!
+    let checkAxis (ax : Nat) (used hasGs : Bool) (gridStr : String) : Bool :=
+      match parseGridExpr gridStr with
       | none => false
-    let prodReqsOk := u.prodReqs.all fun (ax, ds) =>
-      match axisGrid ax with
-      | some g => gridExprCoversProduct g ds
-      | none => false
-    blockGeomOk && reqsOk && prodReqsOk
+      | some g =>
+        if !used then
+          -- Unused grid axis MUST be "1" (rejects redundant gridZ = 2 / gridZ = B / gridY = 2!)
+          g == .const 1
+        else
+          let aReqs := u.axisReqs.filter (fun p => p.1 == ax)
+          let pReqs := u.prodReqs.filter (fun p => p.1 == ax)
+          if ax == 2 && aReqs.isEmpty && pReqs.isEmpty then
+            -- Split-K on Z: gridZ MUST equal the exact Split-K factor `sk > 1`!
+            match u.splitKZ with
+            | some sk => sk > 1 && g == .const sk
+            | none => false
+          else
+            let hasCoverage := !aReqs.isEmpty || !pReqs.isEmpty || hasGs
+            let prodOk := pReqs.all (fun (_, ds) => gridExprExactDims g ds)
+            let axisOk := aReqs.all (fun (_, d, sc) =>
+              if pReqs.isEmpty then gridExprCoversDimExact g d sc
+              else gridExprCoversDim g d sc)
+            hasCoverage && prodOk && axisOk
+    let gridXOk := checkAxis 0 u.usesBlockX u.hasGridStrideX kir.launch.gridXExpr
+    let gridYOk := checkAxis 1 u.usesBlockY u.hasGridStrideY kir.launch.gridYExpr
+    let gridZOk := checkAxis 2 u.usesBlockZ u.hasGridStrideZ kir.launch.gridZExpr
+    blockGeomOk && gridXOk && gridYOk && gridZOk
 
 def checkLaunchKIR (kir : KProgram) (hw : HWContract) : Bool :=
   hw.checkLaunch kir.launch.target kir.launch.warpSize kir.launch.threadsPerCta kir.launch.dynamicSmemBytes &&
@@ -1652,7 +1928,7 @@ theorem checkKIRSafety_sound (kir : KProgram) (fp : FPContract) (hw : HWContract
     hw.checkLaunch kir.launch.target kir.launch.warpSize kir.launch.threadsPerCta kir.launch.dynamicSmemBytes = true := by
   unfold checkKIRSafety checkDeadlockFreeKIR checkPrecisionKIR at h
   simp only [Bool.and_eq_true] at h
-  exact ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, (checkLaunchKIR_sound kir hw h.2).1⟩
+  exact ⟨h.1.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, (checkLaunchKIR_sound kir hw h.2).1⟩
 
 /-! ### 4. Authoritative Executable Semantics for Algorithmic KernelIR (Pattern 5) -/
 

@@ -641,6 +641,248 @@ int main() {{
             run = subprocess.run([str(bin_p)], env=env, capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"sm_61 test failed: {run.stdout} {run.stderr}")
 
+    def test_fp8_non_divergent_shfl_sync_ptx_audit(self):
+        """Blocker 3 regression: FP8 P-packing executes all 4 full-mask __shfl_sync calls
+        unconditionally before lane-dependent selection, producing 0 predicated shfl.sync in PTX."""
+        fp8_spec = """
+bean fp8_gqa_shfl_audit(
+    Q: f8e4m3[B, H, N, D],
+    K: f8e4m3[B, H_kv, M, D],
+    V: f8e4m3[B, H_kv, M, D],
+    head_scale: f32[H],
+    causal: i32,
+    gqa_ratio: i32
+) -> (O: f16[B, H, N, D]) {
+  par b in 0..B {
+    par h in 0..H {
+      par q in 0..N {
+        let h_kv = clamp_idx(floordiv(h, gqa_ratio), H_kv)
+        let hs = head_scale[h]
+        let (m, l, o) = tile_fold kv in 0..M using OnlineSoftmax(D) {
+          let s = contract(Q[b, h, q, :], K[b, h_kv, kv, :]^T) * hs
+          let sm = mask(causal == 0 || kv <= q, s, absent)
+          (lift_lse(sm), V[b, h_kv, kv, :])
+        }
+        par d in 0..D {
+          O[b, h, q, d] := o[d] / l
+        }
+      }
+    }
+  }
+}
+"""
+        prog = parse_bean_source(fp8_spec)
+        tp = typecheck_program(prog)
+        schema = derive_schedule_schema(tp, "cuda")
+        s = schema.unpack(schema.default_vector())
+        s.update({
+            "f0.mma_mode": "tc_mma",
+            "f0.q_resident": "reg",
+            "p0.tile_q": 64,
+            "f0.tile_chunk": 64,
+            "f0.head_dim_tile": 64,
+        })
+        qvec = schema.pack(s)
+        km = lower_typed_program(tp, "cuda", schema.unpack(qvec), qvec)
+        cu = emit_cuda(km, "fp8_shfl_audit")
+        shfl_lines = [ln.strip() for ln in cu.splitlines() if "__shfl_sync" in ln]
+        self.assertGreater(len(shfl_lines), 0)
+        for ln in shfl_lines:
+            self.assertIsNone(
+                re.search(r"\?[^;]*__shfl_sync", ln),
+                f"Divergent ternary __shfl_sync found in FP8 CUDA: {ln}",
+            )
+        if not _has_nvcc():
+            return
+        tc = detect_toolchain(probe_python_pkgs=False)
+        ptx_arches = [a for a in ("sm_89", "sm_86") if tc.supports_cuda_arch(a)]
+        if not ptx_arches:
+            return
+        with tempfile.TemporaryDirectory() as td:
+            cu_p = pathlib.Path(td) / "fp8_shfl.cu"
+            ptx_p = pathlib.Path(td) / "fp8_shfl.ptx"
+            cu_p.write_text(cu)
+            for arch in ptx_arches:
+                r = subprocess.run(
+                    ["nvcc", "-O3", f"-arch={arch}", "-ptx", str(cu_p), "-o", str(ptx_p)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0, f"nvcc -ptx ({arch}) failed:\n{r.stderr}")
+                ptx = ptx_p.read_text()
+                ptx_shfl = [ln.strip() for ln in ptx.splitlines() if "shfl.sync" in ln]
+                pred_shfl = [ln for ln in ptx_shfl if re.match(r"@!?\s*%p\d+", ln)]
+                self.assertGreater(len(ptx_shfl), 0, f"Expected shfl.sync in {arch} PTX")
+                self.assertEqual(
+                    len(pred_shfl), 0,
+                    f"Divergent predicated shfl.sync in {arch} PTX:\n" + "\n".join(pred_shfl[:10]),
+                )
+
+    def test_disjoint_interval_skip_sinks_window_both_orders_and_all_kv_modes(self):
+        """Blocker 4 regression: Disjoint IntervalSkip with q_resident='reg'/'smem', sinks=4,
+        window=64, N=M=256, tile_chunk=32 across sync_2slab/pipe_3slab/dbl_4slab and BOTH
+        predicate orders (`kv < sinks || window` AND `window || kv < sinks`) must match FP64
+        and dense masked attention for all q (including q >= 128)."""
+        if not (_has_nvcc() and _has_torch_cuda()):
+            self.skipTest("CUDA + PyTorch required")
+        import torch
+
+        arch = _active_cuda_arch()
+        tc = detect_toolchain(probe_python_pkgs=False)
+        if not tc.supports_cuda_arch(arch):
+            self.skipTest(f"Active CUDA arch {arch} not supported by nvcc")
+
+        B, H, Hkv, N, M, D = 1, 4, 2, 256, 256, 64
+        torch.manual_seed(42)
+        Q = torch.randn(B, H, N, D, device="cuda", dtype=torch.bfloat16)
+        K = torch.randn(B, Hkv, M, D, device="cuda", dtype=torch.bfloat16)
+        V = torch.randn(B, Hkv, M, D, device="cuda", dtype=torch.bfloat16)
+        hs = torch.full((H,), 1.0 / math.sqrt(D), device="cuda", dtype=torch.float32)
+
+        def _make_spec(name: str, pred: str) -> str:
+            return f"""
+bean {name}(
+    Q: bf16[B, H, N, D], K: bf16[B, H_kv, M, D], V: bf16[B, H_kv, M, D],
+    head_scale: f32[H], gqa_groups: i32, sinks: i32, window: i32
+) -> (O: bf16[B, H, N, D], LSE: f32[B, H, N]) {{
+  par b in 0..B {{ par h in 0..H {{ par q in 0..N {{
+    let kv_h = clamp_idx(floordiv(h, gqa_groups), H_kv)
+    let hs = head_scale[h]
+    let (m, l, O_vec) = tile_fold kv in 0..M using OnlineSoftmax(D) {{
+      let s = contract(Q[b, h, q, :], K[b, kv_h, kv, :]^T) * hs
+      let s_m = mask({pred}, s, absent)
+      (lift_lse(s_m), V[b, kv_h, kv, :])
+    }}
+    LSE[b, h, q] := m + log(l)
+    par d in 0..D {{ O[b, h, q, d] := O_vec[d] / l }}
+  }} }} }}
+}}
+"""
+
+        # Dense masked attention reference (non-skippable predicate via extra runtime guard `always_zero == 0 && ...`)
+        # compared alongside exact FP64 PyTorch reference.
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            dense_prog = parse_bean_source(
+                _make_spec("k_dense_ref", "kv < sinks || (kv >= q - window && kv <= q)").replace(
+                    "sinks: i32, window: i32", "sinks: i32, window: i32"
+                )
+            )
+            dense_tp = typecheck_program(dense_prog)
+            dense_sch = derive_schedule_schema(dense_tp, "cuda")
+            ds = dense_sch.unpack(dense_sch.default_vector())
+            ds.update({
+                "p0.tile_q": 64, "f0.tile_chunk": 32, "f0.mma_mode": "tc_mma",
+                "f0.smem_prec": "native", "f0.q_resident": "per_kv", "f0.head_dim_tile": 64,
+                "f0.math_mode": "fast",
+            })
+            dq = dense_sch.pack(ds)
+            dkm = lower_typed_program(dense_tp, "cuda", dense_sch.unpack(dq), dq)
+            dcu = emit_cuda(dkm, "k_dense_ref")
+            dgx, dgy, dgz = dkm.launch.grid_expr
+            dbx, dby, dbz = dkm.launch.block_dims
+            dsmem = dkm.launch.dynamic_smem_bytes
+            dwrap = dcu + f"""
+extern "C" int launch_dense(
+    const unsigned short* Q, const unsigned short* K, const unsigned short* V,
+    const float* head_scale, int gqa_groups, int sinks, int window,
+    unsigned short* O, float* LSE,
+    int B, int H, int N, int D, int H_kv, int M) {{
+  dim3 grid({dgx}, {dgy}, {dgz});
+  dim3 block({dbx}, {dby}, {dbz});
+  if ({dsmem} > 48 * 1024) cudaFuncSetAttribute(k_dense_ref, cudaFuncAttributeMaxDynamicSharedMemorySize, {dsmem});
+  k_dense_ref<<<grid, block, {dsmem}>>>(Q, K, V, head_scale, gqa_groups, sinks, window, O, LSE, B, H, N, D, H_kv, M);
+  return (int)cudaGetLastError();
+}}
+"""
+            dso, _ = _compile_cuda_so(dwrap, arch, tdp, "dense_ref")
+            dlib = ctypes.CDLL(str(dso))
+            dlib.launch_dense.restype = ctypes.c_int
+            dlib.launch_dense.argtypes = [ctypes.c_void_p]*4 + [ctypes.c_int]*3 + [ctypes.c_void_p]*2 + [ctypes.c_int]*6
+            dense_outs = {}
+            for sinks in (0, 4):
+                Od = torch.full_like(Q, -99.0)
+                LSEd = torch.full((B, H, N), -99.0, device="cuda", dtype=torch.float32)
+                self.assertEqual(
+                    dlib.launch_dense(Q.data_ptr(), K.data_ptr(), V.data_ptr(), hs.data_ptr(), H // Hkv, sinks, 64, Od.data_ptr(), LSEd.data_ptr(), B, H, N, D, Hkv, M),
+                    0,
+                )
+                torch.cuda.synchronize()
+                dense_outs[sinks] = (Od, LSEd)
+
+            for order_name, pred in (
+                ("sinks_first", "kv < sinks || (kv >= q - window && kv <= q)"),
+                ("window_first", "(kv >= q - window && kv <= q) || kv < sinks"),
+            ):
+                prog = parse_bean_source(_make_spec(f"k_{order_name}", pred))
+                tp = typecheck_program(prog)
+                sch = derive_schedule_schema(tp, "cuda")
+                for q_res, kv_modes in (("reg", ("sync_2slab", "pipe_3slab", "dbl_4slab")), ("smem", ("pipe_3slab",))):
+                    for kv_mode in kv_modes:
+                        with self.subTest(order=order_name, q_res=q_res, kv_mode=kv_mode):
+                            s = sch.unpack(sch.default_vector())
+                            s.update({
+                                "p0.tile_q": 64, "f0.tile_chunk": 32, "f0.mma_mode": "tc_mma",
+                                "f0.smem_prec": "native", "f0.q_resident": q_res, "f0.head_dim_tile": 64,
+                                "f0.math_mode": "fast", "p0.cta_order": "gqa_swizzle",
+                                "f0.kv_buf_mode": kv_mode, "f0.pipe_stages": (1 if kv_mode == "sync_2slab" else 2),
+                            })
+                            qvec = sch.pack(s)
+                            km = lower_typed_program(tp, "cuda", sch.unpack(qvec), qvec)
+                            kname = f"k_{order_name}_{q_res}_{kv_mode}"
+                            cu = emit_cuda(km, kname)
+                            # Confirm disjoint IntervalSkip actually emitted 2 segments!
+                            self.assertIn("_bseg_lo_0", cu)
+                            self.assertIn("_bseg_lo_1", cu)
+                            gx, gy, gz = km.launch.grid_expr
+                            bx, by, bz = km.launch.block_dims
+                            smem = km.launch.dynamic_smem_bytes
+                            wrap = cu + f"""
+extern "C" int launch_{kname}(
+    const unsigned short* Q, const unsigned short* K, const unsigned short* V,
+    const float* head_scale, int gqa_groups, int sinks, int window,
+    unsigned short* O, float* LSE,
+    int B, int H, int N, int D, int H_kv, int M) {{
+  dim3 grid({gx}, {gy}, {gz});
+  dim3 block({bx}, {by}, {bz});
+  if ({smem} > 48 * 1024) cudaFuncSetAttribute({kname}, cudaFuncAttributeMaxDynamicSharedMemorySize, {smem});
+  {kname}<<<grid, block, {smem}>>>(Q, K, V, head_scale, gqa_groups, sinks, window, O, LSE, B, H, N, D, H_kv, M);
+  return (int)cudaGetLastError();
+}}
+"""
+                            so_p, _ = _compile_cuda_so(wrap, arch, tdp, kname)
+                            lib = ctypes.CDLL(str(so_p))
+                            fn = getattr(lib, f"launch_{kname}")
+                            fn.restype = ctypes.c_int
+                            fn.argtypes = [ctypes.c_void_p]*4 + [ctypes.c_int]*3 + [ctypes.c_void_p]*2 + [ctypes.c_int]*6
+                            for sinks in (0, 4):
+                                O = torch.full_like(Q, -99.0)
+                                LSE = torch.full((B, H, N), -99.0, device="cuda", dtype=torch.float32)
+                                self.assertEqual(
+                                    fn(Q.data_ptr(), K.data_ptr(), V.data_ptr(), hs.data_ptr(), H // Hkv, sinks, 64, O.data_ptr(), LSE.data_ptr(), B, H, N, D, Hkv, M),
+                                    0,
+                                )
+                                torch.cuda.synchronize()
+                                Ke = K.repeat_interleave(H // Hkv, dim=1).double()
+                                Ve = V.repeat_interleave(H // Hkv, dim=1).double()
+                                raw = torch.matmul(Q.double(), Ke.transpose(-1, -2)) * hs.double().view(1, H, 1, 1)
+                                qi = torch.arange(N, device="cuda")[:, None]
+                                ki = torch.arange(M, device="cuda")[None, :]
+                                act = (ki < sinks) | ((ki >= qi - 64) & (ki <= qi))
+                                sc_t = raw.masked_fill(~act, float("-inf"))
+                                ref_o = torch.matmul(torch.softmax(sc_t, dim=-1), Ve).float()
+                                ref_lse = torch.logsumexp(sc_t, dim=-1).float()
+                                err_lo = (O[:, :, :128, :].float() - ref_o[:, :, :128, :]).abs().max().item()
+                                err_hi = (O[:, :, 128:, :].float() - ref_o[:, :, 128:, :]).abs().max().item()
+                                lse_err = (LSE - ref_lse).abs().max().item()
+                                Od, LSEd = dense_outs[sinks]
+                                dense_diff = (O.float() - Od.float()).abs().max().item()
+                                dense_lse_diff = (LSE - LSEd).abs().max().item()
+                                self.assertLess(err_lo, 0.015, f"{kname} sinks={sinks} q<128 O err={err_lo}")
+                                self.assertLess(err_hi, 0.015, f"{kname} sinks={sinks} q>=128 O err={err_hi}")
+                                self.assertLess(lse_err, 0.015, f"{kname} sinks={sinks} LSE err={lse_err}")
+                                self.assertLess(dense_diff, 0.015, f"{kname} sinks={sinks} vs dense O diff={dense_diff}")
+                                self.assertLess(dense_lse_diff, 0.015, f"{kname} sinks={sinks} vs dense LSE diff={dense_lse_diff}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

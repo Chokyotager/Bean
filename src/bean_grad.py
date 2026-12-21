@@ -3645,10 +3645,214 @@ def _float_to_vjp_rat(val: float) -> Tuple[int, int]:
     return (fr.numerator, fr.denominator)
 
 
-def _ast_expr_to_vjp_lean(e: Expr, env: Dict[str, Expr], depth: int = 0) -> str:
-    """Serialize a Bean AST `Expr` (inlining local `let` bindings) to Lean `VJPExpr`."""
-    if depth > 10:
-        return '(VJPExpr.structOp "depth_limit" [])'
+_LEAN_UNOP_MAP: Dict[str, str] = {
+    "-": "VJPUnOp.neg",
+    "exp": "VJPUnOp.exp",
+    "expm1": "VJPUnOp.expm1",
+    "log": "VJPUnOp.log",
+    "log1p": "VJPUnOp.log1p",
+    "sqrt": "VJPUnOp.sqrt",
+    "rsqrt": "VJPUnOp.rsqrt",
+    "tanh": "VJPUnOp.tanh",
+    "sigmoid": "VJPUnOp.sigmoid",
+    "softplus": "VJPUnOp.softplus",
+    "logsigmoid": "VJPUnOp.logsigmoid",
+    "erf": "VJPUnOp.erf",
+    "sin": "VJPUnOp.sin",
+    "cos": "VJPUnOp.cos",
+    "abs": "VJPUnOp.abs",
+    "stop_grad": "VJPUnOp.stopGrad",
+    "f32": "VJPUnOp.f32",
+    "f16": "VJPUnOp.f16",
+    "bf16": "VJPUnOp.bf16",
+    "f8e4m3": "VJPUnOp.f8e4m3",
+    "f8e5m2": "VJPUnOp.f8e5m2",
+    "lift_lse": "VJPUnOp.liftLse",
+    "!": "VJPUnOp.lnot",
+    "round": "VJPUnOp.round",
+    "floor": "VJPUnOp.floor",
+    "ceil": "VJPUnOp.ceil",
+    "trunc": "VJPUnOp.trunc",
+    "f4e2m1": "VJPUnOp.f4e2m1",
+    "i32": "VJPUnOp.i32",
+    "i8": "VJPUnOp.i8",
+    "u8": "VJPUnOp.u8",
+    "isfinite": "VJPUnOp.isfinite",
+    "isnan": "VJPUnOp.isnan",
+    "isinf": "VJPUnOp.isinf",
+    "e8m0_scale": "VJPUnOp.e8m0Scale",
+}
+
+_LEAN_BINOP_MAP: Dict[str, str] = {
+    "+": "VJPBinOp.add",
+    "-": "VJPBinOp.sub",
+    "*": "VJPBinOp.mul",
+    "/": "VJPBinOp.div",
+    "pow": "VJPBinOp.pow",
+    "max": "VJPBinOp.max",
+    "min": "VJPBinOp.min",
+    "dequant": "VJPBinOp.dequant",
+    "straight_through": "VJPBinOp.straightThrough",
+    "quant_i8": "VJPBinOp.quantI8",
+    "quant_f8e4m3": "VJPBinOp.quantF8e4m3",
+    "quant_f8e5m2": "VJPBinOp.quantF8e5m2",
+    "quant_f4e2m1": "VJPBinOp.quantF4e2m1",
+    "dequant_mxfp4": "VJPBinOp.dequantMxfp4",
+    "dequant_nvfp4": "VJPBinOp.dequantNvfp4",
+    "<": "VJPBinOp.lt",
+    "<=": "VJPBinOp.le",
+    ">": "VJPBinOp.gt",
+    ">=": "VJPBinOp.ge",
+    "==": "VJPBinOp.eq",
+    "!=": "VJPBinOp.ne",
+    "&&": "VJPBinOp.land",
+    "||": "VJPBinOp.lor",
+    "floordiv": "VJPBinOp.floordiv",
+    "mod": "VJPBinOp.mod",
+}
+
+_LEAN_TIE_MAP: Dict[str, str] = {
+    "subgradient_half": "VJPTieConv.subgradientHalf",
+    "left": "VJPTieConv.left",
+    "right": "VJPTieConv.right",
+    "zero": "VJPTieConv.zero",
+}
+
+
+class _SymInterner:
+    """Deterministic `String -> Nat` symbol interner (duplicate-free, verified by Lean `symTableNodup`)."""
+    def __init__(self) -> None:
+        self.syms: List[str] = []
+        self._map: Dict[str, int] = {}
+
+    def intern(self, name: str) -> int:
+        if name not in self._map:
+            self._map[name] = len(self.syms)
+            self.syms.append(name)
+        return self._map[name]
+
+
+def _infer_contract_kdim(
+    c: ContractExpr,
+    prog: BeanProgram,
+    tp: Optional[TypedProgram],
+) -> Optional[str]:
+    """Determine the contraction dimension `K` of `contract(A[..., :], B[..., :]^T)`."""
+    if tp is not None and c.node_id in tp.contracts:
+        return tp.contracts[c.node_id].k_dim
+    if isinstance(c.lhs, IndexExpr):
+        for p in prog.inputs:
+            if p.name == c.lhs.tensor and p.shape:
+                return p.shape[-1]
+    if isinstance(c.rhs, IndexExpr):
+        for p in prog.inputs:
+            if p.name == c.rhs.tensor and p.shape:
+                return p.shape[-1]
+    return None
+
+
+@dataclass
+class _VJPExtractEnv:
+    """Lexical binding environment for independent Bean AST -> Lean `VJPExpr` extraction."""
+    lets: List[Tuple[int, str]] = field(default_factory=list)
+    let_map: Dict[str, str] = field(default_factory=dict)
+    direct: Dict[str, str] = field(default_factory=dict)
+    lse_pairs: Dict[Tuple[str, str], str] = field(default_factory=dict)
+    softmax_triples: Dict[Tuple[str, str], Tuple[TileFoldExpr, str, Optional[Expr], Expr, Expr, "_VJPExtractEnv"]] = field(default_factory=dict)
+    sumvec_map: Dict[str, Tuple[TileFoldExpr, "_VJPExtractEnv"]] = field(default_factory=dict)
+    scan_map: Dict[str, Tuple[str, ScanFoldExpr, "_VJPExtractEnv"]] = field(default_factory=dict)
+
+    def copy(self) -> "_VJPExtractEnv":
+        return _VJPExtractEnv(
+            lets=list(self.lets),
+            let_map=dict(self.let_map),
+            direct=dict(self.direct),
+            lse_pairs=dict(self.lse_pairs),
+            softmax_triples=dict(self.softmax_triples),
+            sumvec_map=dict(self.sumvec_map),
+            scan_map=dict(self.scan_map),
+        )
+
+    def shadow(self, name: str, sym_id: int) -> None:
+        self.let_map.pop(name, None)
+        self.direct.pop(name, None)
+        self.sumvec_map.pop(name, None)
+        self.scan_map.pop(name, None)
+        self.lets = [(k, v) for (k, v) in self.lets if k != sym_id]
+
+
+def _lean_opt_expr(opt_s: Optional[str]) -> str:
+    return "none" if opt_s is None else f"(some {opt_s})"
+
+
+def _lean_bool(b: bool) -> str:
+    return "true" if b else "false"
+
+
+def _lean_str_list(xs: Sequence[str]) -> str:
+    return "[" + ", ".join(f'"{_lean_escape(x)}"' for x in xs) + "]"
+
+
+def _lean_nat_list(xs: Sequence[int]) -> str:
+    return "[" + ", ".join(str(x) for x in xs) + "]"
+
+
+def _lean_loops(loops: Sequence[Tuple[int, int]]) -> str:
+    return "[" + ", ".join(f"({v}, {b})" for v, b in loops) + "]"
+
+
+def _wrap_live_lets(expr_s: str, lets: List[Tuple[int, str]]) -> str:
+    """Wrap `expr_s` in `VJPExpr.letBind` ONLY for lets actually referenced by `expr_s` (transitively)."""
+    live_lets: List[Tuple[int, str]] = []
+    cur_text = expr_s
+    for sym_id, rhs_s in reversed(lets):
+        tok = f"(VJPExpr.var {sym_id})"
+        if tok in cur_text:
+            live_lets.append((sym_id, rhs_s))
+            cur_text = cur_text + " " + rhs_s
+    out = expr_s
+    for sym_id, rhs_s in live_lets:
+        out = f"(VJPExpr.letBind {sym_id} {rhs_s} {out})"
+    return out
+
+
+def _extract_vec_at_safe(e: Expr, d_var: str, scalar_vars: Set[str]) -> Expr:
+    """Evaluate a vector expression `vec:D` at scalar index `d_var`, leaving scalar lets untouched."""
+    if isinstance(e, IndexExpr) and e.indices and e.indices[-1] is None:
+        return IndexExpr(e.tensor, list(e.indices[:-1]) + [VarRef(d_var)])
+    if isinstance(e, VarRef):
+        if e.name in scalar_vars:
+            return e
+        return IndexExpr(e.name, [VarRef(d_var)])
+    if isinstance(e, UnaryOp):
+        return UnaryOp(e.op, _extract_vec_at_safe(e.arg, d_var, scalar_vars))
+    if isinstance(e, BinOp):
+        return BinOp(
+            e.op,
+            _extract_vec_at_safe(e.lhs, d_var, scalar_vars),
+            _extract_vec_at_safe(e.rhs, d_var, scalar_vars),
+        )
+    if isinstance(e, MaskExpr):
+        return MaskExpr(
+            e.cond,
+            _extract_vec_at_safe(e.true_val, d_var, scalar_vars),
+            _extract_vec_at_safe(e.false_val, d_var, scalar_vars),
+        )
+    return e
+
+
+def _ast_expr_to_vjp_lean(
+    e: Expr,
+    env: _VJPExtractEnv,
+    prog: BeanProgram,
+    tp: Optional[TypedProgram],
+    syms: _SymInterner,
+    state_read_map: Optional[Dict[str, int]] = None,
+    depth: int = 0,
+) -> str:
+    """Serialize a Bean AST `Expr` into an EXACT, index-aware Lean `VJPExpr` (zero index erasure!)."""
+    if depth > 48:
+        return '(VJPExpr.unsupported "depth_limit")'
     if isinstance(e, NumLit):
         n, d = _float_to_vjp_rat(float(e.value))
         n_s = f"({n})" if n < 0 else str(n)
@@ -3656,112 +3860,692 @@ def _ast_expr_to_vjp_lean(e: Expr, env: Dict[str, Expr], depth: int = 0) -> str:
     if isinstance(e, AbsentExpr):
         return "(VJPExpr.lit 0 1)"
     if isinstance(e, VarRef):
-        if e.name in env:
-            return _ast_expr_to_vjp_lean(env[e.name], env, depth + 1)
-        return f'(VJPExpr.var "{_lean_escape(e.name)}")'
+        if e.name in env.direct:
+            return env.direct[e.name]
+        return f"(VJPExpr.var {syms.intern(e.name)})"
+    if isinstance(e, SafeIdxExpr):
+        idx_s = _ast_expr_to_vjp_lean(e.expr, env, prog, tp, syms, state_read_map, depth + 1)
+        return f"(VJPExpr.safeIdx {syms.intern(e.op)} {idx_s} {syms.intern(e.bound_dim)})"
     if isinstance(e, IndexExpr):
-        ixs = ", ".join(f'"{_lean_escape(str(ix))}"' for ix in e.indices if ix is not None)
-        return f'(VJPExpr.load "{_lean_escape(e.tensor)}" [{ixs}])'
+        if state_read_map is not None and e.tensor in state_read_map:
+            return f"(VJPExpr.var {state_read_map[e.tensor]})"
+        if e.tensor in env.sumvec_map and len(e.indices) == 1 and e.indices[0] is not None:
+            fold, f_env = env.sumvec_map[e.tensor]
+            ix_e = e.indices[0]
+            if isinstance(ix_e, VarRef):
+                scalar_lets = set(f_env.let_map.keys()) | set(f_env.direct.keys()) | set(env.let_map.keys()) | set(env.direct.keys())
+                body_at_d = _extract_vec_at_safe(fold.result, ix_e.name, scalar_lets)
+                whole_g, inner_b = _unwrap_absent(body_at_d)
+                if whole_g is not None:
+                    inner_b = MaskExpr(whole_g, inner_b, NumLit(0.0))
+                b_s = _wrap_live_lets(
+                    _ast_expr_to_vjp_lean(inner_b, f_env, prog, tp, syms, state_read_map, depth + 1),
+                    f_env.lets,
+                )
+                return f"(VJPExpr.foldSumVec {syms.intern(fold.var)} {syms.intern(fold.bound)} {b_s})"
+            return '(VJPExpr.unsupported "sumvec_nonvar_idx")'
+        if e.tensor in env.scan_map and len(e.indices) == 1 and e.indices[0] is not None:
+            kind, sf, sf_env = env.scan_map[e.tensor]
+            at_s = _ast_expr_to_vjp_lean(e.indices[0], env, prog, tp, syms, state_read_map, depth + 1)
+            rc_s = (
+                None if sf.reset_cond is None
+                else _wrap_live_lets(
+                    _ast_expr_to_vjp_lean(sf.reset_cond, sf_env, prog, tp, syms, state_read_map, depth + 1),
+                    sf_env.lets,
+                )
+            )
+            if kind == "scanSum":
+                body_s = _wrap_live_lets(
+                    _ast_expr_to_vjp_lean(sf.result, sf_env, prog, tp, syms, state_read_map, depth + 1),
+                    sf_env.lets,
+                )
+                return (
+                    f"(VJPExpr.scanSum {syms.intern(sf.var)} {syms.intern(sf.bound)} "
+                    f"{_lean_bool(sf.inclusive)} {_lean_bool(sf.reverse)} "
+                    f"{_lean_opt_expr(rc_s)} {body_s} {at_s})"
+                )
+            if kind in ("scanLinRec", "scanGRN") and isinstance(sf.result, TupleExpr) and len(sf.result.elems) == 2:
+                g_s = _wrap_live_lets(
+                    _ast_expr_to_vjp_lean(sf.result.elems[0], sf_env, prog, tp, syms, state_read_map, depth + 1),
+                    sf_env.lets,
+                )
+                inp_s = _wrap_live_lets(
+                    _ast_expr_to_vjp_lean(sf.result.elems[1], sf_env, prog, tp, syms, state_read_map, depth + 1),
+                    sf_env.lets,
+                )
+                return (
+                    f"(VJPExpr.{kind} {syms.intern(sf.var)} {syms.intern(sf.bound)} "
+                    f"{_lean_bool(sf.inclusive)} {_lean_bool(sf.reverse)} "
+                    f"{_lean_opt_expr(rc_s)} {g_s} {inp_s} {at_s})"
+                )
+            return f'(VJPExpr.unsupported "scan_{_lean_escape(kind)}")'
+        if any(ix is None for ix in e.indices):
+            return '(VJPExpr.unsupported "slice_load")'
+        ixs = ", ".join(
+            _ast_expr_to_vjp_lean(ix, env, prog, tp, syms, state_read_map, depth + 1)
+            for ix in e.indices if ix is not None
+        )
+        return f"(VJPExpr.load {syms.intern(e.tensor)} [{ixs}])"
+    if isinstance(e, GatherExpr):
+        ixs = ", ".join(
+            _ast_expr_to_vjp_lean(ix, env, prog, tp, syms, state_read_map, depth + 1)
+            for ix in e.indices
+        )
+        return f"(VJPExpr.load {syms.intern(e.tensor)} [{ixs}])"
     if isinstance(e, UnaryOp):
-        a_s = _ast_expr_to_vjp_lean(e.arg, env, depth + 1)
-        return f'(VJPExpr.unop "{_lean_escape(e.op)}" {a_s})'
+        ctor = _LEAN_UNOP_MAP.get(e.op)
+        if ctor is None:
+            return f'(VJPExpr.unsupported "unop_{_lean_escape(e.op)}")'
+        a_s = _ast_expr_to_vjp_lean(e.arg, env, prog, tp, syms, state_read_map, depth + 1)
+        return f"(VJPExpr.unop {ctor} {a_s})"
     if isinstance(e, BinOp):
-        l_s = _ast_expr_to_vjp_lean(e.lhs, env, depth + 1)
-        r_s = _ast_expr_to_vjp_lean(e.rhs, env, depth + 1)
-        return f'(VJPExpr.binop "{_lean_escape(e.op)}" {l_s} {r_s})'
+        if e.op == "+":
+            if (
+                isinstance(e.lhs, VarRef)
+                and isinstance(e.rhs, UnaryOp) and e.rhs.op == "log"
+                and isinstance(e.rhs.arg, VarRef)
+                and (e.lhs.name, e.rhs.arg.name) in env.lse_pairs
+            ):
+                return env.lse_pairs[(e.lhs.name, e.rhs.arg.name)]
+            if (
+                isinstance(e.rhs, VarRef)
+                and isinstance(e.lhs, UnaryOp) and e.lhs.op == "log"
+                and isinstance(e.lhs.arg, VarRef)
+                and (e.rhs.name, e.lhs.arg.name) in env.lse_pairs
+            ):
+                return env.lse_pairs[(e.rhs.name, e.lhs.arg.name)]
+        if (
+            e.op == "/"
+            and isinstance(e.lhs, IndexExpr) and len(e.lhs.indices) == 1
+            and isinstance(e.lhs.indices[0], VarRef)
+            and isinstance(e.rhs, VarRef)
+            and (e.lhs.tensor, e.rhs.name) in env.softmax_triples
+        ):
+            fold, vdim, eff_guard, sc_expr, vec_expr, f_env = env.softmax_triples[(e.lhs.tensor, e.rhs.name)]
+            d_var = e.lhs.indices[0].name
+            g_s = (
+                None if eff_guard is None
+                else _wrap_live_lets(
+                    _ast_expr_to_vjp_lean(eff_guard, f_env, prog, tp, syms, state_read_map, depth + 1),
+                    f_env.lets,
+                )
+            )
+            sc_s = _wrap_live_lets(
+                _ast_expr_to_vjp_lean(sc_expr, f_env, prog, tp, syms, state_read_map, depth + 1),
+                f_env.lets,
+            )
+            val_d = _extract_vec_at(vec_expr, d_var)
+            val_s = _wrap_live_lets(
+                _ast_expr_to_vjp_lean(val_d, f_env, prog, tp, syms, state_read_map, depth + 1),
+                f_env.lets,
+            )
+            return (
+                f"(VJPExpr.onlineSoftmax {syms.intern(fold.var)} {syms.intern(fold.bound)} "
+                f"{syms.intern(d_var)} {syms.intern(vdim)} "
+                f"{_lean_opt_expr(g_s)} {sc_s} {val_s})"
+            )
+        ctor = _LEAN_BINOP_MAP.get(e.op)
+        if ctor is None:
+            return f'(VJPExpr.unsupported "binop_{_lean_escape(e.op)}")'
+        l_s = _ast_expr_to_vjp_lean(e.lhs, env, prog, tp, syms, state_read_map, depth + 1)
+        r_s = _ast_expr_to_vjp_lean(e.rhs, env, prog, tp, syms, state_read_map, depth + 1)
+        return f"(VJPExpr.binop {ctor} {l_s} {r_s})"
     if isinstance(e, MaskExpr):
-        c_s = _ast_expr_to_vjp_lean(e.cond, env, depth + 1)
-        t_s = _ast_expr_to_vjp_lean(e.true_val, env, depth + 1)
-        f_s = _ast_expr_to_vjp_lean(e.false_val, env, depth + 1)
+        c_s = _ast_expr_to_vjp_lean(e.cond, env, prog, tp, syms, state_read_map, depth + 1)
+        t_s = _ast_expr_to_vjp_lean(e.true_val, env, prog, tp, syms, state_read_map, depth + 1)
+        f_s = _ast_expr_to_vjp_lean(e.false_val, env, prog, tp, syms, state_read_map, depth + 1)
         return f"(VJPExpr.mask {c_s} {t_s} {f_s})"
     if isinstance(e, ClampExpr):
-        x_s = _ast_expr_to_vjp_lean(e.expr, env, depth + 1)
-        lo_s = _ast_expr_to_vjp_lean(e.lo, env, depth + 1)
-        hi_s = _ast_expr_to_vjp_lean(e.hi, env, depth + 1)
+        x_s = _ast_expr_to_vjp_lean(e.expr, env, prog, tp, syms, state_read_map, depth + 1)
+        lo_s = _ast_expr_to_vjp_lean(e.lo, env, prog, tp, syms, state_read_map, depth + 1)
+        hi_s = _ast_expr_to_vjp_lean(e.hi, env, prog, tp, syms, state_read_map, depth + 1)
         return f"(VJPExpr.clamp {x_s} {lo_s} {hi_s})"
     if isinstance(e, LetExpr):
-        env2 = dict(env)
+        env2 = env.copy()
+        local_lets: List[Tuple[int, str]] = []
         for st in e.stmts:
             if len(st.targets) == 1:
-                env2[st.targets[0]] = st.rhs
-        return _ast_expr_to_vjp_lean(e.result, env2, depth + 1)
+                rhs_s = _ast_expr_to_vjp_lean(st.rhs, env2, prog, tp, syms, state_read_map, depth + 1)
+                tid = syms.intern(st.targets[0])
+                env2.shadow(st.targets[0], tid)
+                local_lets.append((tid, rhs_s))
+        res_s = _ast_expr_to_vjp_lean(e.result, env2, prog, tp, syms, state_read_map, depth + 1)
+        return _wrap_live_lets(res_s, local_lets)
     if isinstance(e, ContractExpr):
-        l_s = _ast_expr_to_vjp_lean(e.lhs, env, depth + 1)
-        r_s = _ast_expr_to_vjp_lean(e.rhs, env, depth + 1)
-        return f'(VJPExpr.structOp "contract" [{l_s}, {r_s}])'
-    if isinstance(e, GatherExpr):
-        idx_s = _ast_expr_to_vjp_lean(e.index_expr, env, depth + 1)
-        return f'(VJPExpr.structOp "gather" [(VJPExpr.load "{_lean_escape(e.tensor)}" ["*"]), {idx_s}])'
+        kdim = _infer_contract_kdim(e, prog, tp)
+        if kdim is None or not isinstance(e.lhs, IndexExpr) or not isinstance(e.rhs, IndexExpr):
+            return '(VJPExpr.unsupported "contract_shape")'
+        lp_s = ", ".join(
+            _ast_expr_to_vjp_lean(ix, env, prog, tp, syms, state_read_map, depth + 1)
+            for ix in e.lhs.indices[:-1] if ix is not None
+        )
+        rp_s = ", ".join(
+            _ast_expr_to_vjp_lean(ix, env, prog, tp, syms, state_read_map, depth + 1)
+            for ix in e.rhs.indices[:-1] if ix is not None
+        )
+        return (
+            f"(VJPExpr.contract {syms.intern(kdim)} "
+            f"{syms.intern(e.lhs.tensor)} [{lp_s}] "
+            f"{syms.intern(e.rhs.tensor)} [{rp_s}])"
+        )
     if isinstance(e, TileFoldExpr):
-        env2 = dict(env)
-        for bst in e.body_stmts:
-            if isinstance(bst, LetStmt) and len(bst.targets) == 1:
-                env2[bst.targets[0]] = bst.rhs
-        res_s = _ast_expr_to_vjp_lean(e.result, env2, depth + 1)
-        m_nm = e.monoid.split("(")[0].strip() if "(" in e.monoid else e.monoid.strip()
-        return f'(VJPExpr.structOp "{_lean_escape(m_nm)}" [{res_s}])'
-    if isinstance(e, ScanFoldExpr):
-        env2 = dict(env)
-        for bst in e.body_stmts:
-            if isinstance(bst, LetStmt) and len(bst.targets) == 1:
-                env2[bst.targets[0]] = bst.rhs
-        res_s = _ast_expr_to_vjp_lean(e.result, env2, depth + 1)
-        return f'(VJPExpr.structOp "ScanSum" [{res_s}])'
-    if isinstance(e, TupleExpr):
-        es = ", ".join(_ast_expr_to_vjp_lean(el, env, depth + 1) for el in e.elems)
-        return f'(VJPExpr.structOp "tuple" [{es}])'
-    return f'(VJPExpr.structOp "{_lean_escape(type(e).__name__)}" [])'
+        minfo = parse_monoid_info(e.monoid)
+        if len(minfo.components) == 1 and minfo.components[0] in ("Sum", "Max", "Min"):
+            f_env = _build_fold_body_env(e.var, e.body_stmts, env, prog, tp, syms, state_read_map, depth + 1)
+            whole_g, inner_r = _unwrap_absent(e.result)
+            if whole_g is not None and minfo.components[0] == "Sum":
+                inner_r = MaskExpr(whole_g, inner_r, NumLit(0.0))
+            elif whole_g is not None:
+                return f'(VJPExpr.unsupported "guarded_{minfo.components[0]}")'
+            body_s = _wrap_live_lets(
+                _ast_expr_to_vjp_lean(inner_r, f_env, prog, tp, syms, state_read_map, depth + 1),
+                f_env.lets,
+            )
+            ctor = {"Sum": "foldSum", "Max": "foldMax", "Min": "foldMin"}[minfo.components[0]]
+            return f"(VJPExpr.{ctor} {syms.intern(e.var)} {syms.intern(e.bound)} {body_s})"
+        return f'(VJPExpr.unsupported "tile_fold_{_lean_escape(e.monoid)}")'
+    return f'(VJPExpr.unsupported "{_lean_escape(type(e).__name__)}")'
 
 
-def _extract_prog_stores_vjp(prog: BeanProgram) -> Tuple[Dict[str, str], bool]:
-    """Independently extract `{output_tensor: lean_VJPExpr}` and `has_struct` from a `BeanProgram` AST."""
-    store_exprs: Dict[str, List[str]] = {}
-    has_struct = False
+def _build_fold_body_env(
+    bound_var: str,
+    body_stmts: List[Stmt],
+    outer_env: _VJPExtractEnv,
+    prog: BeanProgram,
+    tp: Optional[TypedProgram],
+    syms: _SymInterner,
+    state_read_map: Optional[Dict[str, int]],
+    depth: int,
+) -> _VJPExtractEnv:
+    f_env = outer_env.copy()
+    f_env.lets = []
+    f_env.shadow(bound_var, syms.intern(bound_var))
+    for bst in body_stmts:
+        if isinstance(bst, LetStmt):
+            _bind_let_in_env(bst, f_env, prog, tp, syms, state_read_map, depth)
+    return f_env
 
-    def walk(stmts: List[Stmt], env: Dict[str, Expr]) -> None:
-        nonlocal has_struct
-        local_env = dict(env)
+
+def _bind_let_in_env(
+    st: LetStmt,
+    env: _VJPExtractEnv,
+    prog: BeanProgram,
+    tp: Optional[TypedProgram],
+    syms: _SymInterner,
+    state_read_map: Optional[Dict[str, int]],
+    depth: int = 0,
+) -> bool:
+    rhs = st.rhs
+    if len(st.targets) == 1:
+        t = st.targets[0]
+        tid = syms.intern(t)
+        if isinstance(rhs, TileFoldExpr):
+            minfo = parse_monoid_info(rhs.monoid)
+            if minfo.components == ("SumVec",) and minfo.vec_dim is not None:
+                f_env = _build_fold_body_env(rhs.var, rhs.body_stmts, env, prog, tp, syms, state_read_map, depth + 1)
+                env.shadow(t, tid)
+                env.sumvec_map[t] = (rhs, f_env)
+                return True
+        if isinstance(rhs, ScanFoldExpr):
+            mname = rhs.monoid.strip()
+            if mname == "Sum":
+                sf_env = _build_fold_body_env(rhs.var, rhs.body_stmts, env, prog, tp, syms, state_read_map, depth + 1)
+                env.shadow(t, tid)
+                env.scan_map[t] = ("scanSum", rhs, sf_env)
+                return True
+            env.shadow(t, tid)
+            env.direct[t] = f'(VJPExpr.unsupported "scan_{_lean_escape(mname)}")'
+            return False
+        rhs_s = _ast_expr_to_vjp_lean(rhs, env, prog, tp, syms, state_read_map, depth + 1)
+        env.shadow(t, tid)
+        env.let_map[t] = rhs_s
+        env.lets.append((tid, rhs_s))
+        return True
+
+    if isinstance(rhs, TileFoldExpr):
+        minfo = parse_monoid_info(rhs.monoid)
+        f_env = _build_fold_body_env(rhs.var, rhs.body_stmts, env, prog, tp, syms, state_read_map, depth + 1)
+        whole_guard, res_unw = _unwrap_absent(rhs.result)
+
+        if minfo.components == ("OnlineSoftmax",) and minfo.vec_dim is not None and len(st.targets) == 3:
+            if not (isinstance(res_unw, TupleExpr) and len(res_unw.elems) == 2):
+                for t in st.targets:
+                    env.shadow(t, syms.intern(t))
+                    env.direct[t] = '(VJPExpr.unsupported "online_softmax_tuple")'
+                return False
+            sc_g, sc_raw = _unwrap_absent(res_unw.elems[0])
+            sc_expr = _resolve_lse_arg(sc_raw, rhs.body_stmts)
+            v_g, vec_expr = _unwrap_absent(res_unw.elems[1])
+            eff_g = whole_guard
+            for gp in (sc_g, v_g):
+                if gp is not None:
+                    eff_g = gp if eff_g is None else BinOp("&&", eff_g, gp)
+            m_t, l_t, ovec_t = st.targets
+            for t in st.targets:
+                env.shadow(t, syms.intern(t))
+            env.softmax_triples[(ovec_t, l_t)] = (rhs, minfo.vec_dim, eff_g, sc_expr, vec_expr, f_env)
+            g_s = (
+                None if eff_g is None
+                else _wrap_live_lets(_ast_expr_to_vjp_lean(eff_g, f_env, prog, tp, syms, state_read_map, depth + 1), f_env.lets)
+            )
+            sc_s = _wrap_live_lets(_ast_expr_to_vjp_lean(sc_expr, f_env, prog, tp, syms, state_read_map, depth + 1), f_env.lets)
+            env.lse_pairs[(m_t, l_t)] = (
+                f"(VJPExpr.foldLSE {syms.intern(rhs.var)} {syms.intern(rhs.bound)} "
+                f"{_lean_opt_expr(g_s)} {sc_s} false)"
+            )
+            return True
+
+        if minfo.components in (("ArgMax",), ("ArgMin",)) and len(st.targets) == 2:
+            v_t, i_t = st.targets
+            for t in st.targets:
+                env.shadow(t, syms.intern(t))
+            ctor = "foldArgMax" if minfo.components == ("ArgMax",) else "foldArgMin"
+            b_s = _wrap_live_lets(_ast_expr_to_vjp_lean(res_unw, f_env, prog, tp, syms, state_read_map, depth + 1), f_env.lets)
+            env.direct[i_t] = f"(VJPExpr.{ctor} {syms.intern(rhs.var)} {syms.intern(rhs.bound)} {b_s})"
+            v_ctor = "foldMax" if minfo.components == ("ArgMax",) else "foldMin"
+            env.direct[v_t] = f"(VJPExpr.{v_ctor} {syms.intern(rhs.var)} {syms.intern(rhs.bound)} {b_s})"
+            return True
+
+        comp_inputs = [res_unw] if minfo.input_arity == 1 else (list(res_unw.elems) if isinstance(res_unw, TupleExpr) else [])
+        if len(comp_inputs) != minfo.input_arity:
+            for t in st.targets:
+                env.shadow(t, syms.intern(t))
+                env.direct[t] = '(VJPExpr.unsupported "product_arity")'
+            return False
+        from_prod = len(minfo.components) > 1
+        st_pos = 0
+        in_pos = 0
+        ok = True
+        for comp in minfo.components:
+            if comp == "OnlineLSE":
+                m_t, l_t = st.targets[st_pos], st.targets[st_pos + 1]
+                st_pos += 2
+                c_in = comp_inputs[in_pos]; in_pos += 1
+                c_g, c_unw = _unwrap_absent(c_in)
+                z_expr = _resolve_lse_arg(c_unw, rhs.body_stmts)
+                eff_g = whole_guard
+                if c_g is not None:
+                    eff_g = c_g if eff_g is None else BinOp("&&", eff_g, c_g)
+                g_s = (
+                    None if eff_g is None
+                    else _wrap_live_lets(_ast_expr_to_vjp_lean(eff_g, f_env, prog, tp, syms, state_read_map, depth + 1), f_env.lets)
+                )
+                z_s = _wrap_live_lets(_ast_expr_to_vjp_lean(z_expr, f_env, prog, tp, syms, state_read_map, depth + 1), f_env.lets)
+                env.shadow(m_t, syms.intern(m_t)); env.shadow(l_t, syms.intern(l_t))
+                env.lse_pairs[(m_t, l_t)] = (
+                    f"(VJPExpr.foldLSE {syms.intern(rhs.var)} {syms.intern(rhs.bound)} "
+                    f"{_lean_opt_expr(g_s)} {z_s} {_lean_bool(from_prod)})"
+                )
+                env.direct[m_t] = '(VJPExpr.unsupported "raw_online_lse_m")'
+                env.direct[l_t] = '(VJPExpr.unsupported "raw_online_lse_l")'
+            elif comp in ("Sum", "Max", "Min"):
+                t_nm = st.targets[st_pos]; st_pos += 1
+                c_in = comp_inputs[in_pos]; in_pos += 1
+                c_g, c_val = _unwrap_absent(c_in)
+                eff_g = whole_guard
+                if c_g is not None:
+                    eff_g = c_g if eff_g is None else BinOp("&&", eff_g, c_g)
+                if eff_g is not None and comp == "Sum":
+                    c_val = MaskExpr(eff_g, c_val, NumLit(0.0))
+                elif eff_g is not None:
+                    env.shadow(t_nm, syms.intern(t_nm))
+                    env.direct[t_nm] = f'(VJPExpr.unsupported "guarded_{comp}")'
+                    ok = False
+                    continue
+                b_s = _wrap_live_lets(_ast_expr_to_vjp_lean(c_val, f_env, prog, tp, syms, state_read_map, depth + 1), f_env.lets)
+                ctor = {"Sum": "foldSum", "Max": "foldMax", "Min": "foldMin"}[comp]
+                env.shadow(t_nm, syms.intern(t_nm))
+                env.direct[t_nm] = f"(VJPExpr.{ctor} {syms.intern(rhs.var)} {syms.intern(rhs.bound)} {b_s})"
+            else:
+                ok = False
+                for t in st.targets[st_pos:]:
+                    env.shadow(t, syms.intern(t))
+                    env.direct[t] = f'(VJPExpr.unsupported "monoid_{_lean_escape(comp)}")'
+                break
+        return ok
+
+    if isinstance(rhs, ScanFoldExpr):
+        mname = rhs.monoid.strip()
+        if mname in ("LinearRecurrence", "GRNDecay") and len(st.targets) == 2:
+            a_t, h_t = st.targets
+            sf_env = _build_fold_body_env(rhs.var, rhs.body_stmts, env, prog, tp, syms, state_read_map, depth + 1)
+            env.shadow(a_t, syms.intern(a_t)); env.shadow(h_t, syms.intern(h_t))
+            env.direct[a_t] = '(VJPExpr.unsupported "scan_cum_decay")'
+            kind = "scanLinRec" if mname == "LinearRecurrence" else "scanGRN"
+            env.scan_map[h_t] = (kind, rhs, sf_env)
+            return True
+        for t in st.targets:
+            env.shadow(t, syms.intern(t))
+            env.direct[t] = f'(VJPExpr.unsupported "scan_{_lean_escape(mname)}")'
+        return False
+
+    for t in st.targets:
+        env.shadow(t, syms.intern(t))
+        env.direct[t] = '(VJPExpr.unsupported "multi_let")'
+    return False
+
+
+@dataclass
+class _ExtractedStore:
+    target: str
+    loops: List[Tuple[int, int]]
+    idxs_lean: List[str]
+    expr_lean: str
+    is_atomic: bool
+
+
+@dataclass
+class _ExtractedLetInfo:
+    name: str
+    loops: List[Tuple[int, int]]
+    expr_lean: str
+    rhs_ast: Expr
+
+
+def _extract_prog_vjp_info(
+    prog: BeanProgram,
+    syms: _SymInterner,
+) -> Tuple[List[_ExtractedStore], List[_ExtractedLetInfo], List[Tuple[List[Tuple[int, int]], str]], bool]:
+    try:
+        tp: Optional[TypedProgram] = typecheck_program(prog)
+    except Exception:
+        tp = None
+
+    stores: List[_ExtractedStore] = []
+    let_infos: List[_ExtractedLetInfo] = []
+    lse_infos: List[Tuple[List[Tuple[int, int]], str]] = []
+    has_unsupported = False
+
+    def walk(stmts: List[Stmt], loops: List[Tuple[int, int]], env: _VJPExtractEnv) -> None:
+        nonlocal has_unsupported
+        local_env = env.copy()
         for st in stmts:
             if isinstance(st, LetStmt):
-                if isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr, ContractExpr)):
-                    has_struct = True
+                ok = _bind_let_in_env(st, local_env, prog, tp, syms, None)
+                if not ok:
+                    has_unsupported = True
                 if len(st.targets) == 1:
-                    local_env[st.targets[0]] = st.rhs
+                    tn = st.targets[0]
+                    if tn in local_env.let_map:
+                        wrapped = _wrap_live_lets(local_env.let_map[tn], local_env.lets[:-1])
+                        let_infos.append(_ExtractedLetInfo(tn, list(loops), wrapped, st.rhs))
                 else:
-                    # Tuple destructuring from a TileFoldExpr / ScanFoldExpr
-                    has_struct = True
-                    for t in st.targets:
-                        local_env[t] = st.rhs
+                    for (m_t, l_t), lse_s in local_env.lse_pairs.items():
+                        if m_t in st.targets and l_t in st.targets:
+                            lse_infos.append((list(loops), _wrap_live_lets(lse_s, local_env.lets)))
             elif isinstance(st, StoreStmt):
-                if st.is_atomic or isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr, ContractExpr)):
-                    has_struct = True
-                store_exprs.setdefault(st.target, []).append(_ast_expr_to_vjp_lean(st.rhs, local_env))
+                idxs_l = [
+                    _wrap_live_lets(_ast_expr_to_vjp_lean(ix, local_env, prog, tp, syms, None), local_env.lets)
+                    for ix in st.indices
+                ]
+                rhs_l = _wrap_live_lets(
+                    _ast_expr_to_vjp_lean(st.rhs, local_env, prog, tp, syms, None),
+                    local_env.lets,
+                )
+                stores.append(_ExtractedStore(st.target, list(loops), idxs_l, rhs_l, st.is_atomic))
             elif isinstance(st, ParStmt):
-                walk(st.body, local_env)
+                vid = syms.intern(st.var)
+                bid = syms.intern(st.bound)
+                sub_env = local_env.copy()
+                sub_env.shadow(st.var, vid)
+                walk(st.body, loops + [(vid, bid)], sub_env)
             elif isinstance(st, ForStmt):
-                has_struct = True
-                walk(st.body, local_env)
-            elif isinstance(st, IfStmt):
-                has_struct = True
-                walk(st.then_body, local_env)
-                walk(st.else_body, local_env)
+                if prog.states:
+                    has_unsupported = True
+                else:
+                    vid = syms.intern(st.var)
+                    bid = syms.intern(st.bound)
+                    sub_env = local_env.copy()
+                    sub_env.shadow(st.var, vid)
+                    walk(st.body, loops + [(vid, bid)], sub_env)
+            else:
+                has_unsupported = True
 
-    walk(prog.body, {})
-    merged: Dict[str, str] = {}
-    for tn, es in store_exprs.items():
-        if len(es) == 1:
-            merged[tn] = es[0]
+    walk(prog.body, [], _VJPExtractEnv())
+    return stores, let_infos, lse_infos, has_unsupported
+
+
+def _extract_recurrent_fwd_lean(prog: BeanProgram, syms: _SymInterner) -> Optional[Tuple[str, bool]]:
+    if not (len(prog.body) == 1 and isinstance(prog.body[0], ForStmt) and prog.states):
+        return None
+    try:
+        tp: Optional[TypedProgram] = typecheck_program(prog)
+    except Exception:
+        tp = None
+    floop = prog.body[0]
+    state_names = [p.name for p in prog.states]
+    state_ids = [syms.intern(sn) for sn in state_names]
+    state_read_map: Dict[str, int] = {sn: 60000 + idx for idx, sn in enumerate(state_names)}
+    env = _VJPExtractEnv()
+    state_next: Dict[int, str] = {}
+    step_outputs: List[str] = []
+    has_unsup = False
+    lvid = syms.intern(floop.var)
+    lbid = syms.intern(floop.bound)
+
+    for st in floop.body:
+        if isinstance(st, LetStmt):
+            if not _bind_let_in_env(st, env, prog, tp, syms, state_read_map):
+                has_unsup = True
+        elif isinstance(st, StoreStmt):
+            rhs_s = _wrap_live_lets(_ast_expr_to_vjp_lean(st.rhs, env, prog, tp, syms, state_read_map), env.lets)
+            if st.target in state_read_map:
+                sid = syms.intern(st.target)
+                state_next[sid] = rhs_s
+                upd_id = syms.intern(f"__st_upd_{st.target}")
+                env.lets.append((upd_id, rhs_s))
+                state_read_map[st.target] = upd_id
+            else:
+                ixs_s = ", ".join(
+                    _wrap_live_lets(_ast_expr_to_vjp_lean(ix, env, prog, tp, syms, state_read_map), env.lets)
+                    for ix in st.indices
+                )
+                cot_id = syms.intern(f"d{st.target}")
+                step_outputs.append(
+                    f'{{ outName := "{_lean_escape(st.target)}", '
+                    f'cotId := {cot_id}, '
+                    f'loops := [({lvid}, {lbid})], '
+                    f'outIdxs := [{ixs_s}], outExpr := {rhs_s} }}'
+                )
         else:
-            acc = es[0]
-            for nxt in es[1:]:
-                acc = f'(VJPExpr.binop "+" {acc} {nxt})'
-            merged[tn] = acc
-    return merged, has_struct
+            has_unsup = True
+
+    if len(state_next) != len(state_ids):
+        has_unsup = True
+    missing_sn = '(VJPExpr.unsupported "missing_state_next")'
+    sn_list = ", ".join(f"({sid}, {state_next.get(sid, missing_sn)})" for sid in state_ids)
+    so_list = ", ".join(step_outputs)
+    lean_s = (
+        f"{{ loopVar := {lvid}, "
+        f"bound := {lbid}, "
+        f"stateIds := {_lean_nat_list(state_ids)}, "
+        f"stateNext := [{sn_list}], "
+        f"stepOutputs := [{so_list}] }}"
+    )
+    return lean_s, has_unsup
+
+
+def _extract_recurrent_bwd_lean(
+    bwd: BeanProgram,
+    fwd: BeanProgram,
+    wrt_names: Sequence[str],
+    syms: _SymInterner,
+) -> Optional[Tuple[str, bool]]:
+    if not (len(bwd.body) == 1 and isinstance(bwd.body[0], ForStmt) and bwd.states and fwd.states):
+        return None
+    try:
+        tp: Optional[TypedProgram] = typecheck_program(bwd)
+    except Exception:
+        tp = None
+    floop = bwd.body[0]
+    fwd_state_names = [p.name for p in fwd.states]
+    fwd_state_ids = [syms.intern(sn) for sn in fwd_state_names]
+    if len(bwd.states) != 2 * len(fwd_state_names):
+        return None
+    cur_map: Dict[str, Tuple[int, int]] = {}
+    adj_map: Dict[str, Tuple[int, int]] = {}
+    for idx, sn in enumerate(fwd_state_names):
+        sid = fwd_state_ids[idx]
+        cur_map[bwd.states[2 * idx].name] = (sid, idx)
+        adj_map[bwd.states[2 * idx + 1].name] = (sid, idx)
+
+    if not floop.body or not isinstance(floop.body[0], LetStmt) or len(floop.body[0].targets) != 1:
+        return None
+    time_var = floop.body[0].targets[0]
+    tvid = syms.intern(time_var)
+    lvid = syms.intern(floop.var)
+    lbid = syms.intern(floop.bound)
+    time_expr_s = _ast_expr_to_vjp_lean(floop.body[0].rhs, _VJPExtractEnv(), bwd, tp, syms, None)
+
+    replay_next: Dict[int, str] = {}
+    env = _VJPExtractEnv()
+    state_read_map: Dict[str, int] = {}
+    for cur_nm, (_, idx) in cur_map.items():
+        state_read_map[cur_nm] = 60000 + idx
+    for adj_nm, (_, idx) in adj_map.items():
+        state_read_map[adj_nm] = 70000 + idx
+
+    adj_next: Dict[int, str] = {}
+    grad_stores: List[str] = []
+    grad_to_wrt = {f"d{w}": w for w in wrt_names}
+    has_unsup = False
+    found_replay = False
+
+    for st in floop.body[1:]:
+        if isinstance(st, StoreStmt) and st.target in cur_map and _is_zero(st.rhs):
+            continue
+        if isinstance(st, ForStmt) and len(st.body) == 1 and isinstance(st.body[0], IfStmt):
+            if_st = st.body[0]
+            if (
+                isinstance(if_st.cond, BinOp) and if_st.cond.op == "<"
+                and isinstance(if_st.cond.lhs, VarRef) and if_st.cond.lhs.name == st.var
+                and isinstance(if_st.cond.rhs, VarRef) and if_st.cond.rhs.name == time_var
+            ):
+                found_replay = True
+                rep_env = _VJPExtractEnv()
+                rep_env.direct[st.var] = f"(VJPExpr.var {tvid})"
+                rep_smap = {cur_nm: 60000 + idx for cur_nm, (_, idx) in cur_map.items()}
+                for rst in if_st.then_body:
+                    if isinstance(rst, LetStmt):
+                        if not _bind_let_in_env(rst, rep_env, bwd, tp, syms, rep_smap):
+                            has_unsup = True
+                    elif isinstance(rst, StoreStmt) and rst.target in cur_map:
+                        sid, _ = cur_map[rst.target]
+                        r_s = _wrap_live_lets(_ast_expr_to_vjp_lean(rst.rhs, rep_env, bwd, tp, syms, rep_smap), rep_env.lets)
+                        replay_next[sid] = r_s
+                        upd_id = syms.intern(f"__rep_upd_{sid}")
+                        rep_env.lets.append((upd_id, r_s))
+                        rep_smap[rst.target] = upd_id
+                    else:
+                        has_unsup = True
+                continue
+        if isinstance(st, LetStmt):
+            if not _bind_let_in_env(st, env, bwd, tp, syms, state_read_map):
+                has_unsup = True
+        elif isinstance(st, StoreStmt):
+            rhs_s = _wrap_live_lets(_ast_expr_to_vjp_lean(st.rhs, env, bwd, tp, syms, state_read_map), env.lets)
+            if st.target in adj_map:
+                sid, _ = adj_map[st.target]
+                adj_next[sid] = rhs_s
+            elif st.target in grad_to_wrt:
+                wn = grad_to_wrt[st.target]
+                ixs_s = ", ".join(
+                    _wrap_live_lets(_ast_expr_to_vjp_lean(ix, env, bwd, tp, syms, state_read_map), env.lets)
+                    for ix in st.indices
+                )
+                grad_stores.append(
+                    f'{{ wrtName := "{_lean_escape(wn)}", '
+                    f'wrtId := {syms.intern(wn)}, '
+                    f'loops := [({tvid}, {lbid})], '
+                    f'gradIdxs := [{ixs_s}], gradExpr := {rhs_s}, '
+                    f'isAtomic := {_lean_bool(st.is_atomic)} }}'
+                )
+            else:
+                has_unsup = True
+        else:
+            has_unsup = True
+
+    if not found_replay:
+        has_unsup = True
+    missing_rep = '(VJPExpr.unsupported "missing_replay")'
+    missing_adj = '(VJPExpr.unsupported "missing_adj_next")'
+    rn_list = ", ".join(f"({sid}, {replay_next.get(sid, missing_rep)})" for sid in fwd_state_ids)
+    an_list = ", ".join(f"({sid}, {adj_next.get(sid, missing_adj)})" for sid in fwd_state_ids)
+    gs_list = ", ".join(grad_stores)
+    lean_s = (
+        f"{{ loopVar := {lvid}, "
+        f"bound := {lbid}, "
+        f"timeVar := {tvid}, "
+        f"timeExpr := {time_expr_s}, "
+        f"clampIdxOp := {syms.intern('clamp_idx')}, "
+        f"stateIds := {_lean_nat_list(fwd_state_ids)}, "
+        f"replayNext := [{rn_list}], "
+        f"adjNext := [{an_list}], "
+        f"gradStores := [{gs_list}] }}"
+    )
+    return lean_s, has_unsup
+
+
+def _extract_saved_bindings_lean(
+    fwd: BeanProgram,
+    bwd: BeanProgram,
+    fwd_stores: List[_ExtractedStore],
+    fwd_lets: List[_ExtractedLetInfo],
+    fwd_lses: List[Tuple[List[Tuple[int, int]], str]],
+    syms: _SymInterner,
+) -> List[str]:
+    fwd_in_names = {p.name for p in fwd.inputs}
+    cot_names = {f"d{p.name}" for p in fwd.outputs}
+    extra_inputs = [p for p in bwd.inputs if p.name not in fwd_in_names and p.name not in cot_names]
+    out_store_map = {st.target: st for st in fwd_stores}
+    let_map = {li.name: li for li in fwd_lets}
+    bindings: List[str] = []
+
+    for sp in extra_inputs:
+        matched: Optional[Tuple[List[int], str]] = None
+        if sp.name in out_store_map:
+            st = out_store_map[sp.name]
+            matched = ([v for v, _ in st.loops], st.expr_lean)
+        elif sp.name in let_map:
+            li = let_map[sp.name]
+            matched = ([v for v, _ in li.loops], li.expr_lean)
+        else:
+            low = sp.name.lower()
+            if low in ("rstd", "inv_rms", "inv_std"):
+                for li in fwd_lets:
+                    if isinstance(li.rhs_ast, UnaryOp) and li.rhs_ast.op == "rsqrt":
+                        matched = ([v for v, _ in li.loops], li.expr_lean)
+                        break
+            elif low in ("mean", "mu"):
+                for li in fwd_lets:
+                    if (
+                        isinstance(li.rhs_ast, BinOp) and li.rhs_ast.op == "/"
+                        and isinstance(li.rhs_ast.rhs, UnaryOp) and li.rhs_ast.rhs.op == "f32"
+                    ):
+                        matched = ([v for v, _ in li.loops], li.expr_lean)
+                        break
+            elif low in ("lse", "logsumexp"):
+                if "lse" in out_store_map:
+                    st = out_store_map["lse"]
+                    matched = ([v for v, _ in st.loops], st.expr_lean)
+                elif fwd_lses:
+                    l_loops, l_expr = fwd_lses[0]
+                    matched = ([v for v, _ in l_loops], l_expr)
+        if matched is not None:
+            pvars, def_e = matched
+            bindings.append(
+                f'    {{ tensorName := "{_lean_escape(sp.name)}", '
+                f'tensorId := {syms.intern(sp.name)}, '
+                f'paramVars := {_lean_nat_list(pvars)}, '
+                f'defExpr := {def_e} }}'
+            )
+    return bindings
 
 
 def generate_vjp_lean_proof(res: GradResult, theorem_prefix: str = "BeanVJP") -> str:
-    """Generate a machine-checkable, zero-sorry Lean 4 VJP proof certificate formally bound to
-    the actual forward AST (`res.forward_program`) and generated backward AST (`res.backward_program`)."""
+    """Generate a machine-checkable, zero-sorry, index-aware Lean 4 VJP proof certificate
+    formally bound to the actual forward AST (`res.forward_program`) and generated backward AST
+    (`res.backward_program`) with ZERO index erasure and ZERO nonzero-only fallback."""
     safe_prefix = re.sub(r"[^A-Za-z0-9_]", "_", theorem_prefix)
     if not safe_prefix or safe_prefix[0].isdigit():
         safe_prefix = "BeanVJP_" + safe_prefix
@@ -3781,45 +4565,103 @@ def generate_vjp_lean_proof(res: GradResult, theorem_prefix: str = "BeanVJP") ->
 
     obs_block = "[\n" + ",\n".join(ob_lines) + "\n]" if ob_lines else "[]"
 
-    # Independently extract forward and backward AST bindings (NEVER trust cached metadata!)
-    fwd_stores, fwd_has_struct = _extract_prog_stores_vjp(res.forward_program)
-    bwd_stores, bwd_has_struct = _extract_prog_stores_vjp(res.backward_program)
-    has_struct_flag = fwd_has_struct or bwd_has_struct
+    syms = _SymInterner()
+    clamp_op_id = syms.intern("clamp_idx")
+    for w in res.wrt_inputs:
+        syms.intern(w)
+    for p in res.forward_program.outputs:
+        syms.intern(f"d{p.name}")
+
+    rec_fwd = _extract_recurrent_fwd_lean(res.forward_program, syms)
+    rec_bwd = _extract_recurrent_bwd_lean(res.backward_program, res.forward_program, res.wrt_inputs, syms)
+
+    if rec_fwd is not None:
+        fwd_stores_list: List[_ExtractedStore] = []
+        fwd_lets: List[_ExtractedLetInfo] = []
+        fwd_lses: List[Tuple[List[Tuple[int, int]], str]] = []
+        fwd_rec_s, fwd_has_unsup = rec_fwd
+        fwd_rec_lean = f"some {fwd_rec_s}"
+    else:
+        fwd_stores_list, fwd_lets, fwd_lses, fwd_has_unsup = _extract_prog_vjp_info(res.forward_program, syms)
+        fwd_rec_lean = "none"
+
+    if rec_bwd is not None:
+        bwd_stores_list: List[_ExtractedStore] = []
+        bwd_rec_s, bwd_has_unsup = rec_bwd
+        bwd_rec_lean = f"some {bwd_rec_s}"
+    else:
+        bwd_stores_list, _, _, bwd_has_unsup = _extract_prog_vjp_info(res.backward_program, syms)
+        bwd_rec_lean = "none"
+
+    saved_bindings_list = (
+        [] if rec_fwd is not None
+        else _extract_saved_bindings_lean(
+            res.forward_program, res.backward_program, fwd_stores_list, fwd_lets, fwd_lses, syms,
+        )
+    )
 
     fwd_ins = ", ".join(f'"{_lean_escape(p.name)}"' for p in res.forward_program.inputs)
     fwd_outs = ", ".join(f'"{_lean_escape(p.name)}"' for p in res.forward_program.outputs)
     wrt_list = ", ".join(f'"{_lean_escape(w)}"' for w in res.wrt_inputs)
-    fwd_out_exprs = ",\n".join(
-        f'    ("{_lean_escape(p.name)}", {fwd_stores.get(p.name, "(VJPExpr.lit 0 1)")})'
-        for p in res.forward_program.outputs
-    )
+
+    fwd_store_lines = [
+        f'    {{ outName := "{_lean_escape(st.target)}", '
+        f'cotId := {syms.intern("d" + st.target)}, '
+        f'loops := {_lean_loops(st.loops)}, '
+        f'outIdxs := [{", ".join(st.idxs_lean)}], '
+        f'outExpr := {st.expr_lean} }}'
+        for st in fwd_stores_list
+    ]
+    fwd_stores_block = "[\n" + ",\n".join(fwd_store_lines) + "\n  ]" if fwd_store_lines else "[]"
+
     bwd_ins = ", ".join(f'"{_lean_escape(p.name)}"' for p in res.backward_program.inputs)
     bwd_outs = ", ".join(f'"{_lean_escape(p.name)}"' for p in res.backward_program.outputs)
-    bwd_grad_exprs_list: List[str] = []
-    for w in res.wrt_inputs:
-        g_name = f"d{w}"
-        if g_name in bwd_stores:
-            bwd_grad_exprs_list.append(f'    ("{_lean_escape(w)}", {bwd_stores[g_name]})')
-    bwd_grad_exprs = ",\n".join(bwd_grad_exprs_list)
+
+    grad_to_wrt = {f"d{w}": w for w in res.wrt_inputs}
+    bwd_store_lines = [
+        f'    {{ wrtName := "{_lean_escape(grad_to_wrt[st.target])}", '
+        f'wrtId := {syms.intern(grad_to_wrt[st.target])}, '
+        f'loops := {_lean_loops(st.loops)}, '
+        f'gradIdxs := [{", ".join(st.idxs_lean)}], '
+        f'gradExpr := {st.expr_lean}, '
+        f'isAtomic := {_lean_bool(st.is_atomic)} }}'
+        for st in bwd_stores_list
+        if st.target in grad_to_wrt
+    ]
+    bwd_stores_block = "[\n" + ",\n".join(bwd_store_lines) + "\n  ]" if bwd_store_lines else "[]"
+    saved_block = "[\n" + ",\n".join(saved_bindings_list) + "\n  ]" if saved_bindings_list else "[]"
+
+    tie_conv_str = res.derivative_conventions.get("max_min_ties", "subgradient_half")
+    tie_conv_lean = _LEAN_TIE_MAP.get(tie_conv_str, "VJPTieConv.subgradientHalf")
+    ste_ops_raw = res.derivative_conventions.get("ste_ops", "")
+    ste_ops = [s.strip() for s in ste_ops_raw.split(",") if s.strip()]
+    ste_un_ops = [_LEAN_UNOP_MAP[s] for s in ste_ops if s in _LEAN_UNOP_MAP]
+    ste_bin_ops = [_LEAN_BINOP_MAP[s] for s in ste_ops if s in _LEAN_BINOP_MAP]
 
     lines = [
         "import Bean.Verified.VJP",
         "",
         "open Bean.Verified.VJP",
         "",
-        "set_option maxRecDepth 8192",
-        "set_option maxHeartbeats 2000000",
+        "set_option maxRecDepth 16384",
+        "set_option maxHeartbeats 8000000",
         "",
         f"namespace {safe_prefix}Cert",
         "",
         f"/-- Forward program specification extracted directly from `{res.forward_program.name}`. -/",
         f"def {safe_prefix}_fwd : VJPFwdSpec := {{",
         f'  progName := "{_lean_escape(res.forward_program.name)}",',
+        f"  symTable := {_lean_str_list(syms.syms)},",
         f"  inputs := [{fwd_ins}],",
         f"  outputs := [{fwd_outs}],",
         f"  wrtNames := [{wrt_list}],",
-        f"  outputExprs := [\n{fwd_out_exprs}\n  ]," if fwd_out_exprs else "  outputExprs := [],",
-        f"  hasStruct := {'true' if has_struct_flag else 'false'}",
+        f"  stores := {fwd_stores_block},",
+        f"  tieConvention := {tie_conv_lean},",
+        f"  steUnOps := [{', '.join(ste_un_ops)}],",
+        f"  steBinOps := [{', '.join(ste_bin_ops)}],",
+        f"  clampIdxOp := {clamp_op_id},",
+        f"  recurrent := {fwd_rec_lean},",
+        f"  hasUnsupported := {_lean_bool(fwd_has_unsup)}",
         "}",
         "",
         f"/-- Backward program specification extracted independently from `{res.backward_program.name}`. -/",
@@ -3827,7 +4669,10 @@ def generate_vjp_lean_proof(res: GradResult, theorem_prefix: str = "BeanVJP") ->
         f'  progName := "{_lean_escape(res.backward_program.name)}",',
         f"  inputs := [{bwd_ins}],",
         f"  outputs := [{bwd_outs}],",
-        f"  gradExprs := [\n{bwd_grad_exprs}\n  ]" if bwd_grad_exprs else "  gradExprs := []",
+        f"  stores := {bwd_stores_block},",
+        f"  savedBindings := {saved_block},",
+        f"  recurrent := {bwd_rec_lean},",
+        f"  hasUnsupported := {_lean_bool(bwd_has_unsup)}",
         "}",
         "",
         f"/-- Compositional VJP proof obligations for `{res.forward_program.name}` -> `{res.backward_program.name}`. -/",
@@ -3841,10 +4686,9 @@ def generate_vjp_lean_proof(res: GradResult, theorem_prefix: str = "BeanVJP") ->
         f"    (∀ ob ∈ {safe_prefix}_obligations, VJPObligationSound R ob) ∧",
         f"    (∀ w ∈ {safe_prefix}_fwd.wrtNames, (\"d\" ++ w) ∈ {safe_prefix}_bwd.outputs) ∧",
         f"    (∀ y ∈ {safe_prefix}_fwd.outputs, (\"d\" ++ y) ∈ {safe_prefix}_bwd.inputs) ∧",
-        f"    (let activeWrts := {safe_prefix}_fwd.wrtNames.filter (fun w => {safe_prefix}_fwd.outputExprs.any (fun (_, e) => vjpExprContainsTensor w e))",
-        f"     (activeWrts ≠ [] → {safe_prefix}_obligations ≠ []) ∧",
-        f"     (∀ r ∈ {safe_prefix}_fwd.outputExprs.flatMap (fun (_, e) => collectRequiredRules activeWrts e),",
-        f"       ∃ ob ∈ {safe_prefix}_obligations, ob.rule = r ∧ VJPObligationSound R ob)) :=",
+        f"    (activeWrtsOf {safe_prefix}_fwd ≠ [] → {safe_prefix}_obligations ≠ []) ∧",
+        f"    (∀ r ∈ requiredRulesOf {safe_prefix}_fwd, ∃ ob ∈ {safe_prefix}_obligations, ob.rule = r ∧ VJPObligationSound R ob) ∧",
+        f"    VJPBindingSound {safe_prefix}_fwd {safe_prefix}_bwd {safe_prefix}_obligations :=",
         f"  validateVJPCertificate_sound {safe_prefix}_fwd {safe_prefix}_bwd {safe_prefix}_obligations {safe_prefix}_valid",
         "",
         f"#print axioms {safe_prefix}_valid",

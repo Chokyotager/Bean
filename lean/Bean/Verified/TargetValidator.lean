@@ -2390,10 +2390,100 @@ def expectedTargetAbiParams (kir : KProgram) : List (String × String) :=
   kir.outputs.map (fun p => (expectedParamAbiType true p, p.name)) ++
   kir.dimArgs.map (fun d => ("int", d))
 
+/-- Detect lane-varying condition expressions in emitted target code (`lane`, `mt`, `mg`, `tid`, `threadIdx.*`). -/
+def targetExprMentionsLaneVarD : Nat → TargetExpr → Bool
+  | 0, _ => false
+  | d + 1, e =>
+    match e with
+    | .var nm =>
+      nm == "lane" || nm == "mt" || nm == "mg" || nm == "tid" ||
+      nm == "threadIdx.x" || nm == "threadIdx.y" || nm == "threadIdx.z"
+    | .index _ i => targetExprMentionsLaneVarD d i
+    | .index2 _ i j => targetExprMentionsLaneVarD d i || targetExprMentionsLaneVarD d j
+    | .cast _ a | .unop _ a => targetExprMentionsLaneVarD d a
+    | .binop _ l r => targetExprMentionsLaneVarD d l || targetExprMentionsLaneVarD d r
+    | .fma a b c => targetExprMentionsLaneVarD d a || targetExprMentionsLaneVarD d b || targetExprMentionsLaneVarD d c
+    | .select c t f => targetExprMentionsLaneVarD d c || targetExprMentionsLaneVarD d t || targetExprMentionsLaneVarD d f
+    | .letExpr _ bs res =>
+      bs.any (fun b => targetExprMentionsLaneVarD d b.2.2) || targetExprMentionsLaneVarD d res
+    | .call _ args => args.any (targetExprMentionsLaneVarD d)
+    | _ => false
+
+def isWarpCollectiveCallName (fn : String) : Bool :=
+  fn == "__shfl_sync" || fn == "__shfl_down_sync" || fn == "__shfl_xor_sync" ||
+  fn == "__shfl_up_sync" || fn == "__shfl" || fn == "__shfl_down" || fn == "__shfl_xor"
+
+/-- Enforce uniform warp participation for full-mask collectives directly on parsed emitted
+    target expressions: REJECTS any `__shfl_sync` inside a ternary `? :` arm, short-circuit
+    `&&`/`||` RHS, or lane-varying `if` branch! -/
+def targetExprUniformCollectivesD : Nat → Bool → TargetExpr → Bool
+  | 0, _, _ => false
+  | d + 1, inDiv, e =>
+    match e with
+    | .litF _ | .litI _ | .litB _ | .var _ | .unknown => true
+    | .index _ i => targetExprUniformCollectivesD d inDiv i
+    | .index2 _ i j => targetExprUniformCollectivesD d inDiv i && targetExprUniformCollectivesD d inDiv j
+    | .cast _ a | .unop _ a => targetExprUniformCollectivesD d inDiv a
+    | .binop op l r =>
+      if op == "&&" || op == "||" then
+        targetExprUniformCollectivesD d inDiv l && targetExprUniformCollectivesD d true r
+      else
+        targetExprUniformCollectivesD d inDiv l && targetExprUniformCollectivesD d inDiv r
+    | .fma a b c =>
+      targetExprUniformCollectivesD d inDiv a && targetExprUniformCollectivesD d inDiv b &&
+      targetExprUniformCollectivesD d inDiv c
+    | .select c t f =>
+      targetExprUniformCollectivesD d inDiv c &&
+      targetExprUniformCollectivesD d true t &&
+      targetExprUniformCollectivesD d true f
+    | .letExpr _ bs res =>
+      bs.all (fun b => targetExprUniformCollectivesD d inDiv b.2.2) &&
+      targetExprUniformCollectivesD d inDiv res
+    | .call fn args =>
+      if isWarpCollectiveCallName fn then
+        (!inDiv) && args.all (targetExprUniformCollectivesD d false)
+      else
+        args.all (targetExprUniformCollectivesD d inDiv)
+
+def targetExprUniformCollectives (inDiv : Bool) (e : TargetExpr) : Bool :=
+  targetExprUniformCollectivesD 64 inDiv e
+
+def targetStmtUniformCollectivesD (rec : Bool → List TargetStmt → Bool) (inLV : Bool) : TargetStmt → Bool
+  | .declScalar _ _ (some e) => targetExprUniformCollectives inLV e
+  | .declScalar _ _ none => true
+  | .declPtr _ _ _ _ off => targetExprUniformCollectives inLV off
+  | .declArray _ _ _ (some e) => targetExprUniformCollectives inLV e
+  | .declArray _ _ _ none => true
+  | .declSmem _ _ _ => true
+  | .assign l r => targetExprUniformCollectives inLV l && targetExprUniformCollectives inLV r
+  | .earlyReturn c => targetExprUniformCollectives inLV c
+  | .ifStmt c tb eb =>
+    let lv' := inLV || targetExprMentionsLaneVarD 32 c
+    targetExprUniformCollectives inLV c && rec lv' tb && rec lv' eb
+  | .forLoop _ s e stp _ body =>
+    targetExprUniformCollectives inLV s && targetExprUniformCollectives inLV e &&
+    targetExprUniformCollectives inLV stp && rec inLV body
+  | .storeGmem _ _ off v => targetExprUniformCollectives inLV off && targetExprUniformCollectives inLV v
+  | .storeSmem _ ix v => targetExprUniformCollectives inLV ix && targetExprUniformCollectives inLV v
+  | .vecLoad _ bo vi _ _ => targetExprUniformCollectives inLV bo && targetExprUniformCollectives inLV vi
+  | .vecStore _ bo vi vals _ =>
+    targetExprUniformCollectives inLV bo && targetExprUniformCollectives inLV vi &&
+    vals.all (targetExprUniformCollectives inLV)
+  | .accum _ d s => targetExprUniformCollectives inLV d && targetExprUniformCollectives inLV s
+  | .warpReduce _ => !inLV
+  | _ => true
+
+def targetStmtsUniformCollectivesD : Nat → Bool → List TargetStmt → Bool
+  | 0, _, _ => false
+  | d + 1, inLV, stmts => stmts.all (targetStmtUniformCollectivesD (targetStmtsUniformCollectivesD d) inLV)
+
+def checkTargetUniformCollectives (tgt : TargetModule) : Bool :=
+  targetStmtsUniformCollectivesD 32 false tgt.body
+
 /-- Master decidable translation validator for emitted CPU C++ / CUDA `.cu` / ROCm `.hip`
     target source modules (enforcing FULL lockstep control-flow, loop bounds/strides,
-    branches, declarations, reductions, vector dtypes, stores, exact ABI types, and
-    hardware/FP contracts)! -/
+    branches, declarations, reductions, vector dtypes, stores, exact ABI types, uniform
+    warp collectives, and hardware/FP contracts)! -/
 def validateTargetModule (kir : KProgram) (tgt : TargetModule)
     (fp : FPContract) (hw : HWContract) : Bool :=
   let archOk := decide (tgt.arch = kir.launch.target) && decide (tgt.arch = hw.arch)
@@ -2419,8 +2509,9 @@ def validateTargetModule (kir : KProgram) (tgt : TargetModule)
   let accumsOk := checkTargetAccumsMatch kir tgt
   let declsOk  := checkTargetDeclsMatch kir tgt
   let bodyOk   := checkTargetBodyMatch kir tgt
+  let unifOk   := checkTargetUniformCollectives tgt
   archOk && launchOk && ptxOk && waveMaskOk && barrierOk && fpOk && abiOk &&
-    storesOk && accumsOk && declsOk && bodyOk
+    storesOk && accumsOk && declsOk && bodyOk && unifOk
 
 /-- **Target Module Emission Soundness Theorem**:
     Whenever `validateTargetModule kir tgt fp hw = true`:
@@ -2473,8 +2564,8 @@ theorem validateTargetModule_sound (kir : KProgram) (tgt : TargetModule)
     tgt.abiParams = expectedTargetAbiParams kir := by
   unfold validateTargetModule checkTargetStoresMatch checkTargetAccumsMatch checkTargetDeclsMatch at h
   simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
-  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hArch1, hArch2⟩, ⟨⟨⟨hWave, hThr⟩, hSmem⟩, hLaunch⟩⟩, hPtx⟩, hMasks⟩, hBar⟩,
-    ⟨⟨hFast, hAt⟩, hExactFp⟩⟩, ⟨⟨hParams, hDims⟩, hAbi⟩⟩, ⟨⟨hAllW, hEveryT⟩, _⟩⟩, ⟨hEveryAcc, _⟩⟩, ⟨hEveryDecl, _⟩⟩, hBody⟩
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hArch1, hArch2⟩, ⟨⟨⟨hWave, hThr⟩, hSmem⟩, hLaunch⟩⟩, hPtx⟩, hMasks⟩, hBar⟩,
+    ⟨⟨hFast, hAt⟩, hExactFp⟩⟩, ⟨⟨hParams, hDims⟩, hAbi⟩⟩, ⟨⟨hAllW, hEveryT⟩, _⟩⟩, ⟨hEveryAcc, _⟩⟩, ⟨hEveryDecl, _⟩⟩, hBody⟩, _hUnif⟩
   refine ⟨hArch1, hArch2, hLaunch, ?_, ?_, hBar, ?_, ?_, ?_, hParams, hDims, ?_, ?_, ?_, ?_, hBody, hAbi⟩
   · intro hForbid
     rcases hPtx with hF | hNoPtx

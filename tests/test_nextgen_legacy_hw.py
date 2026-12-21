@@ -252,13 +252,40 @@ class TestNegativeCapabilityAndInvalidScales(unittest.TestCase):
             emit_hopper_tma_gemm_cuda(tile_m=16, tile_n=3)  # 12B not 16B aligned
 
     def test_blackwell_toolchain_honesty(self):
+        from unittest import mock
+        from bean_hw import ToolchainInfo
+
         tc = detect_toolchain(probe_python_pkgs=False)
-        if not tc.supports_cuda_arch("sm_100"):
-            res = cross_compile_and_audit(emit_fp4_gemm_cuda(mode="nvfp4"), "sm_100", [r"MMA"])
+        res = cross_compile_and_audit(emit_fp4_gemm_cuda(mode="nvfp4"), "sm_100", [r"MMA"])
+        if not tc.nvcc_path:
+            self.assertFalse(res["compiled"])
+            self.assertFalse(res["sass_verified"])
+            self.assertEqual(res["status"], "nvcc_unavailable")
+            self.assertEqual(res["verification_level"], STATUS_EMULATED)
+        elif not tc.supports_cuda_arch("sm_100"):
             self.assertFalse(res["compiled"])
             self.assertFalse(res["sass_verified"])
             self.assertEqual(res["status"], "toolchain_unavailable")
             self.assertEqual(res["verification_level"], STATUS_EMULATED)
+
+        # Explicitly verify BOTH failure modes deterministically via mocked ToolchainInfo:
+        # 1) Missing nvcc -> "nvcc_unavailable"
+        no_nvcc = ToolchainInfo(nvcc_path=None, nvcc_version=None, supported_cuda_arches=())
+        with mock.patch("bean_fp4.detect_toolchain", return_value=no_nvcc):
+            r_no_nvcc = cross_compile_and_audit(emit_fp4_gemm_cuda(mode="nvfp4"), "sm_100", [r"MMA"])
+            self.assertFalse(r_no_nvcc["compiled"])
+            self.assertFalse(r_no_nvcc["sass_verified"])
+            self.assertEqual(r_no_nvcc["status"], "nvcc_unavailable")
+            self.assertEqual(r_no_nvcc["verification_level"], STATUS_EMULATED)
+
+        # 2) Present nvcc lacking sm_100 -> "toolchain_unavailable"
+        old_nvcc = ToolchainInfo(nvcc_path="/usr/local/cuda/bin/nvcc", nvcc_version="12.5", supported_cuda_arches=("sm_86", "sm_89", "sm_90a"))
+        with mock.patch("bean_fp4.detect_toolchain", return_value=old_nvcc):
+            r_old = cross_compile_and_audit(emit_fp4_gemm_cuda(mode="nvfp4"), "sm_100", [r"MMA"])
+            self.assertFalse(r_old["compiled"])
+            self.assertFalse(r_old["sass_verified"])
+            self.assertEqual(r_old["status"], "toolchain_unavailable")
+            self.assertEqual(r_old["verification_level"], STATUS_EMULATED)
 
 
 class TestFP4DifferentialCPUAndPhysicalGPUs(unittest.TestCase):
@@ -552,10 +579,14 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
             self.assertLess(idx_120, idx_100)
             self.assertLess(idx_100, idx_else)
 
-        # Honest toolchain check for sm_100a
+        # Honest toolchain check for sm_100a (distinguishing missing nvcc vs unsupported arch)
         tc = detect_toolchain(probe_python_pkgs=False)
         res_100a = cross_compile_and_audit(emit_fp4_gemm_cuda(mode="nvfp4"), "sm_100a", [r"MMA"])
-        if not tc.supports_cuda_arch("sm_100a"):
+        if not tc.nvcc_path:
+            self.assertFalse(res_100a["compiled"])
+            self.assertEqual(res_100a["status"], "nvcc_unavailable")
+            self.assertEqual(res_100a["verification_level"], STATUS_EMULATED)
+        elif not tc.supports_cuda_arch("sm_100a"):
             self.assertFalse(res_100a["compiled"])
             self.assertEqual(res_100a["status"], "toolchain_unavailable")
             self.assertEqual(res_100a["verification_level"], STATUS_EMULATED)

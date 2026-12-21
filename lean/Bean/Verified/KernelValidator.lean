@@ -1457,6 +1457,8 @@ inductive CoordInfo where
   | warpLane
   | warpId
   | localOff
+  | swizzleLin
+  | swizzleGrpRem
   | badLoop
   deriving Repr
 
@@ -1580,6 +1582,8 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
     if (blk == "blockIdx.x" || blk == "blockIdx.y") && b > 0 then some (.blockTile b.toNat)
     else
       match lookupAssoc cEnv blk with
+      | some .rawBlock => if b > 0 then some (.blockTile b.toNat) else none
+      | some .swizzleLin => if b > 0 then some .swizzleLin else none
       | some (.tileCount d b') => if b == Int.ofNat b' then some (.tileBase d b') else none
       | _ =>
         match extractDimProd kir.dimArgs (.binop "*" (.var blk) (.litI b) .exact) with
@@ -1598,6 +1602,8 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
       | some .warpLane, _ | _, some .warpLane
       | some .warpId, _ | _, some .warpId => some .localOff
       | _, _ => none
+  | .binop "+" (.binop "*" (.var "blockIdx.y") (.var "gridDim.x") _) (.var "blockIdx.x") _ =>
+    some .swizzleLin
   | .binop "+" l r _ =>
     match inferCoordInfo kir cEnv arrCEnv l, inferCoordInfo kir cEnv arrCEnv r with
     | some (.vecIdx d w), none =>
@@ -1638,8 +1644,14 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
     | some .warpId, _                            => some .localOff
     | _, some .warpId                            => some .localOff
     | _, _ => none
+  | .binop "-" (.binop "-" (.var "gridDim.x") (.litI 1) _) (.var "blockIdx.x") _ =>
+    some .rawBlock
+  | .binop "-" (.binop "-" (.var "gridDim.y") (.litI 1) _) (.var "blockIdx.y") _ =>
+    some .rawBlock
   | .binop "-" l r _ =>
     match inferCoordInfo kir cEnv arrCEnv l, inferCoordInfo kir cEnv arrCEnv r with
+    | some (.tileCount _ _), some .swizzleLin => some .swizzleGrpRem
+    | some .swizzleLin, _ => some .swizzleLin
     | some .localOff, _ | _, some .localOff
     | some .ctaThread, _ | _, some .ctaThread
     | some .warpLane, _ | _, some .warpLane
@@ -1653,6 +1665,7 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
     else none
   | .binop "/" (.var rv) (.var d) _ =>
     match lookupAssoc cEnv rv with
+    | some .swizzleLin => some .swizzleLin
     | some (.flatRem ds) =>
       match ds.reverse with
       | last :: restRev => if last == d then some (.flatRem restRev.reverse) else none
@@ -1742,6 +1755,12 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
       | some bd, some (.tileBase td tb) => if td == bd && tb == b.toNat then some (.tileLen bd v0 b.toNat) else none
       | _, _ => none
     else none
+  | .select (.binop "<" (.var rv) (.litI gw) _) (.var rv') (.litI gw') =>
+    if rv == rv' && gw > 0 && gw == gw' then
+      match lookupAssoc cEnv rv with
+      | some .swizzleGrpRem => some .swizzleGrpRem
+      | _ => none
+    else none
   | .select (.binop "<" lhs (.var d) _) tVal (.litI (-1)) =>
     if kir.dimArgs.contains d then
       match inferCoordInfo kir cEnv arrCEnv lhs, inferCoordInfo kir cEnv arrCEnv tVal with
@@ -1767,34 +1786,84 @@ def joinMulDims : List String → String
     authoritative `fullDim D` / `tileBase D B` / `flatRem ds` coordinates!
     Batch `blockIdx.z` promotion strictly verifies that `kir.launch.gridZExpr` matches `D`
     (or the exact batch dimension product `B0 * B1 * ...`), preventing forged batch grids! -/
+private def applyEarlyReturnAtom (kir : KProgram) (cEnv : List (String × CoordInfo)) (v d : String) :
+    List (String × CoordInfo) :=
+  if kir.dimArgs.contains d then
+    match lookupAssoc cEnv v with
+    | some .rawBlock       => (v, .fullDim d) :: cEnv
+    | some .splitKId       =>
+      if kir.launch.gridZExpr == d then (v, .fullDim d) :: cEnv else cEnv
+    | some (.blockTile b)  => (v, .tileBase d b) :: cEnv
+    | _                    => cEnv
+  else
+    match lookupAssoc cEnv v, lookupAssoc cEnv d with
+    | some .rawBlock, some (.dimProd ds) => (v, .flatRem ds) :: cEnv
+    | some .splitKId, some (.dimProd ds) =>
+      if kir.launch.gridZExpr == joinMulDims ds then (v, .flatRem ds) :: cEnv else cEnv
+    | _, _ => cEnv
+
 def applyEarlyReturnGuard (kir : KProgram) (cEnv : List (String × CoordInfo)) :
     KExpr → List (String × CoordInfo)
   | .binop "||" l r _ =>
     let c1 := applyEarlyReturnGuard kir cEnv l
     applyEarlyReturnGuard kir c1 r
-  | .binop ">=" (.var v) (.var d) _ =>
-    if kir.dimArgs.contains d then
-      match lookupAssoc cEnv v with
-      | some .rawBlock       => (v, .fullDim d) :: cEnv
-      | some .splitKId       =>
-        if kir.launch.gridZExpr == d then (v, .fullDim d) :: cEnv else cEnv
-      | some (.blockTile b)  => (v, .tileBase d b) :: cEnv
-      | _                    => cEnv
-    else
-      match lookupAssoc cEnv v, lookupAssoc cEnv d with
-      | some .rawBlock, some (.dimProd ds) => (v, .flatRem ds) :: cEnv
-      | some .splitKId, some (.dimProd ds) =>
-        if kir.launch.gridZExpr == joinMulDims ds then (v, .flatRem ds) :: cEnv else cEnv
-      | _, _ => cEnv
+  | .binop ">=" (.var v) (.var d) _ => applyEarlyReturnAtom kir cEnv v d
+  | .binop ">" (.var v) (.binop "-" (.var d) (.litI 1) _) _ => applyEarlyReturnAtom kir cEnv v d
   | _ => cEnv
+
+private def isSafeEarlyReturnAtom (kir : KProgram) (cEnv : List (String × CoordInfo)) (v d : String) : Bool :=
+  if kir.dimArgs.contains d then
+    match lookupAssoc cEnv v with
+    | some .rawBlock        => true
+    | some .splitKId        => kir.launch.gridZExpr == d
+    | some (.blockTile _)   => true
+    | some (.fullDim d')    => d' == d
+    | some (.tileBase d' _) => d' == d
+    | _                     => false
+  else
+    match lookupAssoc cEnv v, lookupAssoc cEnv d with
+    | some .rawBlock, some (.dimProd _) => true
+    | some .splitKId, some (.dimProd ds) => kir.launch.gridZExpr == joinMulDims ds
+    | _, _ => false
+
+/-- Verify that an early-return condition in `kir.body` ONLY guards genuine out-of-bounds
+    execution coordinates (`coord >= D`, `coord > D - 1`, `flat_bid >= total_blks`, swizzle
+    `_grp_n <= 0`, or disjunctions thereof) — REJECTING `K >= 1`, `M >= 1`, `true`, `tid >= 1`,
+    `m >= 1`, wrong dimension bounds, and ANY early return on CPU! -/
+def isSafeEarlyReturnCond (kir : KProgram) (cEnv : List (String × CoordInfo)) : KExpr → Bool
+  | .binop "||" l r _ => isSafeEarlyReturnCond kir cEnv l && isSafeEarlyReturnCond kir cEnv r
+  | .binop ">=" (.var v) (.var d) _ => isSafeEarlyReturnAtom kir cEnv v d
+  | .binop ">" (.var v) (.binop "-" (.var d) (.litI 1) _) _ => isSafeEarlyReturnAtom kir cEnv v d
+  | .binop "<=" (.var v) (.litI 0) _ =>
+    match lookupAssoc cEnv v with
+    | some .swizzleGrpRem => true
+    | _ => false
+  | _ => false
+
+/-- Extract grid-stride `(blockStride)` from `blockIdx.x * s + tid` (or `tid + blockIdx.x * s`). -/
+def extractGridStrideStart (cEnv : List (String × CoordInfo)) : KExpr → Option Int
+  | .binop "+" (.binop "*" (.var "blockIdx.x") (.litI s) _) (.var tv) _
+  | .binop "+" (.var tv) (.binop "*" (.var "blockIdx.x") (.litI s) _) _ =>
+    if s > 0 then
+      match lookupAssoc cEnv tv with
+      | some .ctaThread => some s
+      | _ => if tv == "threadIdx.x" then some s else none
+    else none
+  | _ => none
+
+def extractGridStrideStep : KExpr → Option Int
+  | .binop "*" (.var "gridDim.x") (.litI s) _
+  | .binop "*" (.litI s) (.var "gridDim.x") _ => if s > 0 then some s else none
+  | _ => none
 
 /-- Check whether a `KLoop` header `(start, end_, step)` genuinely covers `[0, D)` for some
     dimension `D`, returning `(dimSym, loopVarCoordInfo)`!
     Strictly verifies exact loop strides:
-      - `step = 1` for full-dim / tile-offset / tile-count / unit sub-tile loops,
+      - `step = 1` for full-dim / tile-offset / tile-count / unit sub-tile / scalar tail loops,
       - `step = threadsPerCta` for CTA-strided loops starting at `threadIdx.x`,
-      - `step = warpSize` for warp-strided loops starting at `lane`!
-    Rejects truncated bounds (`end = 0`) AND mutated strides (`r += 2`, `i += 512`, `t += 2`)! -/
+      - `step = warpSize` for warp-strided loops starting at `lane`,
+      - `step = gridDim.x * s` matching `start = blockIdx.x * s + tid` for grid-stride loops!
+    Rejects truncated bounds (`end = 0`) AND mutated strides (`r += 2`, `i += 512`, `kk += 64` on 32-lane warp, `t += 2`)! -/
 def analyzeKLoopDomain (kir : KProgram) (cEnv : List (String × CoordInfo))
     (startE endE stepE : KExpr) : Option (String × CoordInfo) :=
   let validStrideFor (ci : CoordInfo) (s : Int) : Bool :=
@@ -1817,6 +1886,8 @@ def analyzeKLoopDomain (kir : KProgram) (cEnv : List (String × CoordInfo))
           some (td, .splitKCount td tb sk)
         else none
       | _ => none
+  | .litI s0, .var d, .litI 1 =>
+    if s0 > 0 && kir.dimArgs.contains d then some (d, .fullDim d) else none
   | .litI 0, .var d, .litI b =>
     if b > 1 then
       if kir.dimArgs.contains d then some (d, .tileBase d b.toNat)
@@ -1826,19 +1897,27 @@ def analyzeKLoopDomain (kir : KProgram) (cEnv : List (String × CoordInfo))
     else none
   | .var sv, .var d, .litI s =>
     match lookupAssoc cEnv sv with
-    | some ci =>
-      if validStrideFor ci s then
+    | some .ctaThread =>
+      if validStrideFor .ctaThread s then
         if kir.dimArgs.contains d then some (d, .fullDim d)
-        else
-          match lookupAssoc cEnv d with
-          | some (.tileLen td baseVar _) => some (td, .tileOff td baseVar)
-          | _ => none
-      else if s > 1 then
-        match lookupAssoc cEnv d with
-        | some (.segBound td) => some (td, .tileBase td s.toNat)
-        | _ => none
+        else match lookupAssoc cEnv d with | some (.tileLen td baseVar _) => some (td, .tileOff td baseVar) | _ => none
       else none
-    | none =>
+    | some .warpLane =>
+      if validStrideFor .warpLane s then
+        if kir.dimArgs.contains d then some (d, .fullDim d)
+        else match lookupAssoc cEnv d with | some (.tileLen td baseVar _) => some (td, .tileOff td baseVar) | _ => none
+      else none
+    | some .warpId =>
+      if validStrideFor .warpId s then
+        if kir.dimArgs.contains d then some (d, .fullDim d)
+        else match lookupAssoc cEnv d with | some (.tileLen td baseVar _) => some (td, .tileOff td baseVar) | _ => none
+      else none
+    | some .localOff =>
+      if validStrideFor .localOff s then
+        if kir.dimArgs.contains d then some (d, .fullDim d)
+        else match lookupAssoc cEnv d with | some (.tileLen td baseVar _) => some (td, .tileOff td baseVar) | _ => none
+      else none
+    | _ =>
       if s > 1 then
         match lookupAssoc cEnv d with
         | some (.segBound td) => some (td, .tileBase td s.toNat)
@@ -1861,15 +1940,121 @@ def analyzeKLoopDomain (kir : KProgram) (cEnv : List (String × CoordInfo))
     match lookupAssoc cEnv tot with
     | some (.dimProd ds) => some ("_ptile", .dimProd ds)
     | _ => none
-  | _, .var eVar, step =>
-    if checkKLoopStepPositive step then
-      match lookupAssoc cEnv eVar with
-      | some (.vecCount d w) => some (d, .vecIdx d w)
-      | _ =>
-        if kir.dimArgs.contains eVar then some (eVar, .fullDim eVar)
-        else none
-    else none
+  | sE, .var eVar, stpE =>
+    -- Strict grid-stride loop ONLY: `start = blockIdx.x * s + tid`, `step = gridDim.x * s`
+    -- (NO permissive catch-all for arbitrary strides!)
+    match extractGridStrideStart cEnv sE, extractGridStrideStep stpE with
+    | some s1, some s2 =>
+      let blk := Int.ofNat kir.launch.threadsPerCta
+      if s1 == s2 && blk > 0 && s1 % blk == 0 then
+        match lookupAssoc cEnv eVar with
+        | some (.vecCount d w) => some (d, .vecIdx d w)
+        | _ =>
+          if kir.dimArgs.contains eVar then some (eVar, .fullDim eVar)
+          else none
+      else none
+    | _, _ => none
   | _, _, _ => none
+
+/-- Check whether an expression contains `lvar + parVar` (e.g. `v0 + lane` or `d0 + tid`). -/
+def kExprHasBasePlusVar (lvar parVar : String) : KExpr → Bool
+  | .binop "+" (.var a) (.var b) _ => (a == lvar && b == parVar) || (a == parVar && b == lvar)
+  | .binop _ l r _ => kExprHasBasePlusVar lvar parVar l || kExprHasBasePlusVar lvar parVar r
+  | .unop _ a _ => kExprHasBasePlusVar lvar parVar a
+  | .select c t f => kExprHasBasePlusVar lvar parVar c || kExprHasBasePlusVar lvar parVar t || kExprHasBasePlusVar lvar parVar f
+  | .loadGmem _ off _ _ _ | .loadGmemRaw _ off _ _ _ => kExprHasBasePlusVar lvar parVar off
+  | _ => false
+
+def kStmtsHasBasePlusVarD (lvar parVar : String) : Nat → List KStmt → Bool
+  | 0, _ => false
+  | d + 1, stmts =>
+    stmts.any fun s =>
+      match s with
+      | .declScalar _ _ (some e) => kExprHasBasePlusVar lvar parVar e
+      | .assign l r => kExprHasBasePlusVar lvar parVar l || kExprHasBasePlusVar lvar parVar r
+      | .storeGmem _ off v _ _ _ _ | .storeGmemPtr _ off v _ _ _ _ =>
+        kExprHasBasePlusVar lvar parVar off || kExprHasBasePlusVar lvar parVar v
+      | .ifStmt c _ tb eb =>
+        kExprHasBasePlusVar lvar parVar c || kStmtsHasBasePlusVarD lvar parVar d tb || kStmtsHasBasePlusVarD lvar parVar d eb
+      | .loop _ st en sp b _ _ _ _ _ =>
+        kExprHasBasePlusVar lvar parVar st || kExprHasBasePlusVar lvar parVar en ||
+        kExprHasBasePlusVar lvar parVar sp || kStmtsHasBasePlusVarD lvar parVar d b
+      | _ => false
+
+/-- Verify that a tiled loop (`lvar` stepping by `stepB > 1`) actually consumes `stepB` elements
+    per iteration in its executable body (catching mutated reduction/fold/tile strides such as
+    `k0 += 2*BK`, `c0 += 2*BC`, `v0 += 2*BV`, and `k += 2` across CPU, CUDA, and ROCm!). -/
+def isTileLenSelectFor (lvar : String) (stepB : Nat) : KExpr → Bool
+  | .select (.binop "<" (.binop "+" (.var v0) (.litI b) _) (.var _) _) (.litI b2) (.binop "-" (.var _) (.var v0') _) =>
+    v0 == lvar && v0' == lvar && b == Int.ofNat stepB && b2 == Int.ofNat stepB
+  | _ => false
+
+def isPVTcMmaGrid (sA regA regAF32 : String) : Bool :=
+  !regAF32.isEmpty || regA == "_p_frag" || sA == "sP"
+
+def bodyConsumesTileChunkD (kir : KProgram) (lvar : String) (stepB : Nat)
+    (isDot isFold : Bool) : Nat → List KStmt → Bool
+  | 0, _ => false
+  | d + 1, stmts =>
+    stmts.any fun s =>
+      match s with
+      | .declScalar _ _ (some e) => isTileLenSelectFor lvar stepB e
+      | .tcMmaTile _ _ _ _ bk _ _ _ => isDot && bk == stepB
+      | .tcMmaGrid _ sA _ _ _ _ bn bk _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ regA _ _ _ regAF32 =>
+        if isDot then bk == stepB
+        else if isFold then
+          if isPVTcMmaGrid sA regA regAF32 then bk == stepB else bn == stepB
+        else
+          -- Outer D-tile loop (`d0`) in Pattern-4 TC: matches P@V `bn == stepB`
+          isPVTcMmaGrid sA regA regAF32 && bn == stepB
+      | .storeGmem _ _ _ _ _ _ (some o)
+      | .storeGmemPtr _ _ _ _ _ _ (some o)
+      | .vecStorePack _ _ _ _ _ (some o) _ _ =>
+        -- Outer D-tile loop (`d0`) in Pattern-4 FMA fallback (`q_resident="smem"` FP8): matches `own.tileN == stepB`
+        (!isDot && !isFold) && o.tileN == stepB
+      | .loop _ stE enE spE subB _ _ _ _ _ =>
+        let clampedInner :=
+          match stE, enE, spE with
+          | .var v0, .select (.binop "<" (.binop "+" (.var v0') (.litI b) _) (.var _) _)
+                             (.binop "+" (.var v0'') (.litI b2) _) (.var _), .litI 1 =>
+            v0 == lvar && v0' == lvar && v0'' == lvar && b == Int.ofNat stepB && b2 == Int.ofNat stepB
+          | _, _, _ => false
+        let innerUnitK :=
+          (isDot || isFold) && match stE, enE, spE with
+            | .litI 0, .litI k, .litI 1 => k == Int.ofNat stepB
+            | _, _, _ => false
+        clampedInner || innerUnitK || bodyConsumesTileChunkD kir lvar stepB isDot isFold d subB
+      | .ifStmt _ _ tb eb =>
+        bodyConsumesTileChunkD kir lvar stepB isDot isFold d tb ||
+        bodyConsumesTileChunkD kir lvar stepB isDot isFold d eb
+      | _ => false
+
+def checkTiledLoopBodyStride (kir : KProgram) (lvar : String) (stepB : Nat)
+    (fm : Option MonoidKind) (fc dk : Option Nat) (body : List KStmt) : Bool :=
+  let metaOk :=
+    (match dk with | some bk => bk == stepB | none => true) &&
+    (match fc with | some fch => fch == stepB | none => true)
+  let isDot := dk.isSome
+  let isFold := fm.isSome
+  let bodyOk :=
+    bodyConsumesTileChunkD kir lvar stepB isDot isFold 16 body ||
+    (isFold && stepB == kir.launch.warpSize && kStmtsHasBasePlusVarD lvar "lane" 12 body) ||
+    (!isDot && !isFold && stepB == kir.launch.threadsPerCta && kStmtsHasBasePlusVarD lvar "tid" 12 body)
+  metaOk && bodyOk
+
+/-- Verify that a tile-count contraction loop (`_ks = 0 .. nk_c0 step 1` where `nk_c0` has chunk `tb`)
+    matches `dotKChunk` and its actual inner contraction chunk (`tcMmaGrid.bk` or inner `kk < tb`)! -/
+def bodyConsumesTileCountD (tb : Nat) : Nat → List KStmt → Bool
+  | 0, _ => false
+  | d + 1, stmts =>
+    stmts.any fun s =>
+      match s with
+      | .tcMmaGrid _ _ _ _ _ _ _ bk _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => bk == tb
+      | .tcMmaTile _ _ _ _ bk _ _ _ => bk == tb
+      | .loop _ (.litI 0) (.litI k) (.litI 1) _ _ _ _ _ _ => k == Int.ofNat tb
+      | .loop _ _ _ _ subB _ _ _ _ _ => bodyConsumesTileCountD tb d subB
+      | .ifStmt _ _ tbB ebB => bodyConsumesTileCountD tb d tbB || bodyConsumesTileCountD tb d ebB
+      | _ => false
 
 /-- Check whether a constant-bounded inner helper loop `(0, litI k, 1)` or cooperative SMEM
     strided loop `(tid, litI elems, threadsPerCta)` has a sound unit/CTA stride (used for
@@ -2933,9 +3118,18 @@ def extractKIRStmt (kir : KProgram)
           splitKDims := stE.splitKDims, monoidArrFolds := stE.monoidArrFolds,
           p4ScoreExpr := stE.p4ScoreExpr.orElse (fun _ => stT.p4ScoreExpr),
           p4MaskCond := stE.p4MaskCond.orElse (fun _ => stT.p4MaskCond.orElse (fun _ => p4Mask')) }
-    | .loop lvar startE endE stepE body _ _ fm _ dk =>
+    | .loop lvar startE endE stepE body _ _ fm fc dk =>
       match analyzeKLoopDomain kir coordEnv startE endE stepE with
       | some (dimSym, ci) =>
+        let strideOk := match ci with
+          | .tileBase _ stepB =>
+            if stepB > 1 then checkTiledLoopBodyStride kir lvar stepB fm fc dk body else true
+          | .tileCount _ tb =>
+            (match dk with | some bk => bk == tb | none => true) && bodyConsumesTileCountD tb 16 body
+          | .splitKCount _ tb _ =>
+            (match dk with | some bk => bk == tb | none => true) && bodyConsumesTileCountD tb 16 body
+          | _ => true
+        let stores0 := if strideOk then stores else ("__bad_loop__", false, .unknown, .unknown) :: stores
         let (inFold', nextBase) := match fm with
           | some (.onlineSoftmax d) => (some (foldIdx, MonoidKind.onlineSoftmax d, dimSym), foldIdx + 1)
           | some (.sumVec d)        => (some (foldIdx, MonoidKind.sumVec d, dimSym), foldIdx + 1)
@@ -2951,7 +3145,7 @@ def extractKIRStmt (kir : KProgram)
         let stB := recStmts { st with
           coordEnv := (lvar, loopCi) :: coordEnv,
           foldIdx := nextBase, inFold := inFold', activeDotDim := activeDot',
-          splitKDims := splitKDims' } body
+          splitKDims := splitKDims', stores := stores0 } body
         { stB with coordEnv := coordEnv, inFold := inFold, activeDotDim := activeDotDim }
       | none =>
         let isValidH := isValidHelperLoop kir coordEnv startE endE stepE
@@ -3260,56 +3454,230 @@ def disabledTailVarsFromGuard (tailVars : List String) (dimArgs : List String) :
   | .binop "<" (.var d) (.var v) _ => if tailVars.contains v && dimArgs.contains d then [v] else []
   | _ => []
 
+/-- Thread/lane/tile coordinate dependency flags for sound leader-election store-guard auditing
+    (`tid == 0`, `lane == 0`, `mt == 0`, `d0 == 0` are ONLY permitted when the guarded output
+    store's address does NOT depend on that coordinate!). -/
+structure StoreDepFlags where
+  depTid  : Bool := false
+  depLane : Bool := false
+  depMt   : Bool := false
+  deriving Repr
+
+def StoreDepFlags.merge (a b : StoreDepFlags) : StoreDepFlags :=
+  { depTid  := a.depTid  || b.depTid
+    depLane := a.depLane || b.depLane
+    depMt   := a.depMt   || b.depMt }
+
+def inferStoreDepExpr (varDeps : List (String × StoreDepFlags)) : KExpr → StoreDepFlags
+  | .var nm =>
+    let clean := stripU64Prefix nm
+    if clean == "threadIdx.x" || clean == "threadIdx.y" || clean == "threadIdx.z" || clean == "tid" then
+      { depTid := true }
+    else if clean == "lane" then
+      { depTid := true, depLane := true }
+    else if clean == "mt" then
+      { depTid := true, depLane := true, depMt := true }
+    else
+      (lookupAssoc varDeps clean).getD {}
+  | .binop ">>" (.var v) (.litI sh) _ =>
+    let clean := stripU64Prefix v
+    if (clean == "tid" || clean == "threadIdx.x") && sh ≥ 5 then
+      -- `wid = tid >> 5` depends on `tid`, NOT on `lane` or `mt`!
+      { depTid := true }
+    else if clean == "lane" && sh ≥ 2 then
+      -- `mg = lane >> 2` depends on `tid` & `lane`, NOT on `mt`!
+      { depTid := true, depLane := true }
+    else
+      inferStoreDepExpr varDeps (.var v)
+  | .binop "&" (.var v) (.litI mask) _ =>
+    let clean := stripU64Prefix v
+    if (clean == "tid" || clean == "threadIdx.x") && (mask == 31 || mask == 63) then
+      { depTid := true, depLane := true }
+    else if clean == "lane" && mask == 3 then
+      { depTid := true, depLane := true, depMt := true }
+    else
+      inferStoreDepExpr varDeps (.var v)
+  | .unop _ a _ => inferStoreDepExpr varDeps a
+  | .binop _ l r _ => StoreDepFlags.merge (inferStoreDepExpr varDeps l) (inferStoreDepExpr varDeps r)
+  | .select c t f =>
+    StoreDepFlags.merge (inferStoreDepExpr varDeps c)
+      (StoreDepFlags.merge (inferStoreDepExpr varDeps t) (inferStoreDepExpr varDeps f))
+  | .loadGmem _ off _ _ _ | .loadGmemRaw _ off _ _ _ => inferStoreDepExpr varDeps off
+  | .safeIdx _ a b => StoreDepFlags.merge (inferStoreDepExpr varDeps a) (inferStoreDepExpr varDeps b)
+  | _ => {}
+
+def addrUsesCoord (dimSym : String) : AddrExpr → Bool
+  | .coord d => d == dimSym
+  | .add l r | .sub l r | .mul l r | .floorDiv l r | .mod l r =>
+    addrUsesCoord dimSym l || addrUsesCoord dimSym r
+  | .safeIdx _ a b => addrUsesCoord dimSym a || addrUsesCoord dimSym b
+  | .loadIdx _ a => addrUsesCoord dimSym a
+  | _ => false
+
+def stmtsWriteOutputD (ptrBase : List (String × String)) (outName : String) : Nat → List KStmt → Bool
+  | 0, _ => false
+  | d + 1, stmts =>
+    stmts.any fun s =>
+      match s with
+      | .storeGmem tn _ _ _ _ _ _ | .storeGmemPtr tn _ _ _ _ _ _ | .vecStorePack tn _ _ _ _ _ _ _ =>
+        ((lookupAssoc ptrBase tn).getD tn) == outName
+      | .ifStmt _ _ tb eb =>
+        stmtsWriteOutputD ptrBase outName d tb || stmtsWriteOutputD ptrBase outName d eb
+      | .loop _ _ _ _ b _ _ _ _ _ =>
+        stmtsWriteOutputD ptrBase outName d b
+      | _ => false
+
+def stmtsWriteAnyOutputD (kir : KProgram) (ptrBase : List (String × String)) : Nat → List KStmt → Bool
+  | 0, _ => false
+  | d + 1, stmts =>
+    stmts.any fun s =>
+      match s with
+      | .storeGmem tn _ _ _ _ _ _ | .storeGmemPtr tn _ _ _ _ _ _ | .vecStorePack tn _ _ _ _ _ _ _ =>
+        kir.isOutput ((lookupAssoc ptrBase tn).getD tn)
+      | .ifStmt _ _ tb eb =>
+        stmtsWriteAnyOutputD kir ptrBase d tb || stmtsWriteAnyOutputD kir ptrBase d eb
+      | .loop _ _ _ _ b _ _ _ _ _ =>
+        stmtsWriteAnyOutputD kir ptrBase d b
+      | _ => false
+
+/-- Check whether an enclosing one-sided `KIf` condition is a proven-safe output store guard
+    (`true`, full dimension upper bound `coord < D`, vector-count bound `vi < _n_vecs`,
+    non-negativity `coord >= 0`, or non-restrictive leader guard `tid/lane/mt/d0 == 0` when the
+    store address does NOT depend on that leader variable).
+    REJECTS restrictive store guards such as `n < 1`, `m < 1`, `t < 1`, `b < 1`, `m < 16`,
+    `false`, `n == 0`, `K >= 1`, `m < N` (wrong dim), or `tid == 0` on a tid-indexed store! -/
+def isAllowedStoreGuard (kir : KProgram) (gCEnv : List (String × CoordInfo))
+    (gArrCEnv : List ((String × List AddrExpr) × CoordInfo))
+    (offDep : StoreDepFlags) (offAddr : AddrExpr) : KExpr → Bool
+  | .litB true => true
+  | .binop "&&" l r _ =>
+    isAllowedStoreGuard kir gCEnv gArrCEnv offDep offAddr l &&
+    isAllowedStoreGuard kir gCEnv gArrCEnv offDep offAddr r
+  | .binop "<" lhs (.var d) _ =>
+    if kir.dimArgs.contains d then
+      match inferCoordInfo kir gCEnv gArrCEnv lhs with
+      | some (.fullDim d')    => d' == d
+      | some (.tileBase d' _) => d' == d
+      | some .localOff | some .rawBlock | some (.blockTile _) => true
+      | _ => false
+    else
+      match lookupAssoc gCEnv d with
+      | some (.vecCount _ _) =>
+        match inferCoordInfo kir gCEnv gArrCEnv lhs with
+        | some .localOff | some (.vecIdx _ _) | some .rawBlock | some (.blockTile _) => true
+        | _ => false
+      | _ => false
+  | .binop ">=" lhs (.litI 0) _ =>
+    match inferCoordInfo kir gCEnv gArrCEnv lhs with
+    | some (.fullDim _) => true
+    | _ => false
+  | .binop "==" (.var v) (.litI 0) _ =>
+    if v == "tid" then !offDep.depTid
+    else if v == "lane" then !offDep.depLane
+    else if v == "mt" then !offDep.depMt
+    else
+      match lookupAssoc gCEnv v with
+      | some (.tileBase dDim _) => !addrUsesCoord dDim offAddr
+      | _ => false
+  | _ => false
+
+/-- Active enclosing `KIf` guard frame tracked down to every output store:
+    `(cond, coordEnvAtIf, arrCoordEnvAtIf, isThenBranch, otherBranchStmts)`. -/
+abbrev ActiveStoreGuard := KExpr × List (String × CoordInfo) × List ((String × List AddrExpr) × CoordInfo) × Bool × List KStmt
+
+def checkActiveStoreGuards (kir : KProgram) (ptrBase : List (String × String))
+    (effTn : String) (offDep : StoreDepFlags) (offAddr : AddrExpr)
+    (guards : List ActiveStoreGuard) : Bool :=
+  guards.all fun (gCond, gCEnv, gArrCEnv, isThen, otherStmts) =>
+    if !otherStmts.isEmpty && stmtsWriteOutputD ptrBase effTn 16 otherStmts then
+      -- Complementary two-sided `if/else` where BOTH branches write `effTn` (e.g. aligned vec vs scalar)
+      true
+    else if isThen then
+      isAllowedStoreGuard kir gCEnv gArrCEnv offDep offAddr gCond
+    else
+      -- Store ONLY in `else` branch of a non-statically-false `if`: skips valid coordinates!
+      false
+
 structure VecAuditState where
-  coordEnv    : List (String × CoordInfo) := []
-  ptrBaseEnv  : List (String × String) := []           -- hoisted ptr name -> base tensor name
-  tailEnv     : List (String × (String × Nat)) := []   -- var -> (dim, vw) for verified scalar-tail coords
-  deadTailVars: List String := []                      -- tail vars under inverted/disabled guards
-  laneEnv     : List (String × LaneTag) := []
-  divVarMap   : List (String × List (String × Nat)) := []
-  activeDivs  : List (String × Nat) := []
-  branchPath  : List (Nat × Bool) := []
-  nextBrId    : Nat := 0
-  inFold      : Bool := false
-  foldVecW    : Option Nat := none
-  foldLanes   : List Nat := []
-  vecStores   : List (String × Option String × Nat × List (Nat × Bool) × List (String × Nat) × Bool) := []
-  tailStores  : List (String × String × Nat × List (Nat × Bool)) := []
-  atomicSts   : List (String × KExpr × List (Nat × Bool) × Bool) := []  -- (tn, off, bp, isTail)
-  foldLaneOk  : Bool := true
+  coordEnv      : List (String × CoordInfo) := []
+  arrCoordEnv   : List ((String × List AddrExpr) × CoordInfo) := []
+  ptrBaseEnv    : List (String × String) := []           -- hoisted ptr name -> base tensor name
+  ptrOffEnv     : List (String × String × AddrExpr) := []
+  varDeps       : List (String × StoreDepFlags) := []
+  ptrDeps       : List (String × StoreDepFlags) := []
+  activeGuards  : List ActiveStoreGuard := []
+  tailEnv       : List (String × (String × Nat)) := []   -- var -> (dim, vw) for verified scalar-tail coords
+  deadTailVars  : List String := []                      -- tail vars under inverted/disabled guards
+  laneEnv       : List (String × LaneTag) := []
+  divVarMap     : List (String × List (String × Nat)) := []
+  activeDivs    : List (String × Nat) := []
+  branchPath    : List (Nat × Bool) := []
+  nextBrId      : Nat := 0
+  inFold        : Bool := false
+  foldVecW      : Option Nat := none
+  foldLanes     : List Nat := []
+  vecStores     : List (String × Option String × Nat × List (Nat × Bool) × List (String × Nat) × Bool) := []
+  tailStores    : List (String × String × Nat × List (Nat × Bool)) := []
+  atomicSts     : List (String × KExpr × List (Nat × Bool) × Bool) := []  -- (tn, off, bp, isTail)
+  reachedOuts   : List String := []
+  foldLaneOk    : Bool := true
+  earlyReturnOk : Bool := true
+  storeGuardOk  : Bool := true
 
 def auditKIRStmtVec (kir : KProgram)
     (recStmts : VecAuditState → List KStmt → VecAuditState)
     (st : VecAuditState) (stmt : KStmt) : VecAuditState :=
   match stmt with
   | .earlyReturn cond _ =>
-    { st with coordEnv := applyEarlyReturnGuard kir st.coordEnv cond }
-  | .declPtr nm base _ _ _ =>
-    { st with ptrBaseEnv := (nm, base) :: st.ptrBaseEnv }
+    let erOk := st.earlyReturnOk && isSafeEarlyReturnCond kir st.coordEnv cond
+    { st with coordEnv := applyEarlyReturnGuard kir st.coordEnv cond, earlyReturnOk := erOk }
+  | .declPtr nm base off _ _ =>
+    let baseAddr := evalKAddrExpr kir st.coordEnv st.arrCoordEnv off
+    let pDep := inferStoreDepExpr st.varDeps off
+    { st with
+      ptrBaseEnv := (nm, base) :: st.ptrBaseEnv,
+      ptrOffEnv := (nm, base, baseAddr) :: st.ptrOffEnv,
+      ptrDeps := (nm, pDep) :: st.ptrDeps }
   | .declScalar nm dt (some init) =>
+    let dep' := (nm, inferStoreDepExpr st.varDeps init) :: st.varDeps
     match dt with
     | .bool =>
       let dg := extractDivGuardsFromKExpr kir.dimArgs init
       let divMap' := if dg.isEmpty then st.divVarMap else (nm, dg) :: st.divVarMap
-      { st with divVarMap := divMap', laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
+      { st with varDeps := dep', divVarMap := divMap', laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
     | .i32 =>
-      let cEnv' := match inferCoordInfo kir st.coordEnv [] init with
+      let cEnv' := match inferCoordInfo kir st.coordEnv st.arrCoordEnv init with
         | some ci => (nm, ci) :: st.coordEnv
-        | none => st.coordEnv
+        | none =>
+          match evalKAddrExpr kir st.coordEnv st.arrCoordEnv init with
+          | .unknown => st.coordEnv
+          | ae => (nm, .addrVal ae) :: st.coordEnv
       let tEnv' := match inferVecTailCoord kir st.coordEnv init with
         | some tw => (nm, tw) :: st.tailEnv
         | none => st.tailEnv
-      { st with coordEnv := cEnv', tailEnv := tEnv', laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
+      { st with varDeps := dep', coordEnv := cEnv', tailEnv := tEnv', laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
+    | .u64 =>
+      let cEnv' := match evalKAddrExpr kir st.coordEnv st.arrCoordEnv init with
+        | .unknown => st.coordEnv
+        | ae => (nm, .addrVal ae) :: st.coordEnv
+      { st with varDeps := dep', coordEnv := cEnv', laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
     | _ =>
-      { st with laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
+      { st with varDeps := dep', laneEnv := (nm, inferKExprLaneTag st.laneEnv init) :: st.laneEnv }
   | .assign (.var nm) rhs =>
-    let cEnv' := match inferCoordInfo kir st.coordEnv [] rhs with
+    let dep' := (nm, inferStoreDepExpr st.varDeps rhs) :: st.varDeps
+    let cEnv' := match inferCoordInfo kir st.coordEnv st.arrCoordEnv rhs with
       | some ci => (nm, ci) :: st.coordEnv
       | none => st.coordEnv
     let tEnv' := match inferVecTailCoord kir st.coordEnv rhs with
       | some tw => (nm, tw) :: st.tailEnv
       | none => st.tailEnv
-    { st with coordEnv := cEnv', tailEnv := tEnv', laneEnv := (nm, inferKExprLaneTag st.laneEnv rhs) :: st.laneEnv }
+    { st with varDeps := dep', coordEnv := cEnv', tailEnv := tEnv', laneEnv := (nm, inferKExprLaneTag st.laneEnv rhs) :: st.laneEnv }
+  | .assign (.arrayRef nm idxs) rhs =>
+    match inferCoordInfo kir st.coordEnv st.arrCoordEnv rhs with
+    | some ci =>
+      let lIdxs := idxs.map (evalKLocalIdx st.coordEnv)
+      { st with arrCoordEnv := ((nm, lIdxs), ci) :: st.arrCoordEnv }
+    | none => st
   | .vecLoadPack _ _ _ vw dsts _ =>
     let laneBinds := (List.range dsts.length).map fun i =>
       (dsts.getD i "", if i < vw then LaneTag.lane i vw else LaneTag.conflict)
@@ -3324,9 +3692,16 @@ def auditKIRStmtVec (kir : KProgram)
       let hasConflict := laneTags.any (fun t => t == .conflict)
       { st with foldLanes := newLanes ++ st.foldLanes, foldLaneOk := st.foldLaneOk && !hasConflict }
     else st
-  | .vecStorePack tn _ vecIdx vw vals own _ _ =>
+  | .vecStorePack tn baseOff vecIdx vw vals own _ _ =>
     let effTn := (lookupAssoc st.ptrBaseEnv tn).getD tn
     if kir.isOutput effTn then
+      let rawAddr := evalKVecAddr kir st.coordEnv st.arrCoordEnv baseOff vecIdx vw
+      let effAddr := match lookupPtrEnv st.ptrOffEnv tn with
+        | some (_, bOff) => combinePtrAddr bOff rawAddr
+        | none => rawAddr
+      let offDep := StoreDepFlags.merge ((lookupAssoc st.ptrDeps tn).getD {})
+        (StoreDepFlags.merge (inferStoreDepExpr st.varDeps baseOff) (inferStoreDepExpr st.varDeps vecIdx))
+      let guardOk := checkActiveStoreGuards kir st.ptrBaseEnv effTn offDep effAddr st.activeGuards
       let dimOpt := extractVecStoreDim kir st.coordEnv vw vecIdx
       let lanesOk :=
         (vw > 0) && (vals.length == vw) &&
@@ -3342,12 +3717,20 @@ def auditKIRStmtVec (kir : KProgram)
       let at' := if isAt then (effTn, vecIdx, st.branchPath, false) :: st.atomicSts else st.atomicSts
       { st with
         vecStores := (effTn, dimOpt, vw, st.branchPath, st.activeDivs, lanesOk) :: st.vecStores,
-        atomicSts := at' }
+        atomicSts := at',
+        reachedOuts := effTn :: st.reachedOuts,
+        storeGuardOk := st.storeGuardOk && guardOk }
     else st
   | .storeGmem tn off _ _ isAt _ _
   | .storeGmemPtr tn off _ _ isAt _ _ =>
     let effTn := (lookupAssoc st.ptrBaseEnv tn).getD tn
     if kir.isOutput effTn then
+      let rawAddr := evalKAddrExpr kir st.coordEnv st.arrCoordEnv off
+      let effAddr := match lookupPtrEnv st.ptrOffEnv tn with
+        | some (_, bOff) => combinePtrAddr bOff rawAddr
+        | none => rawAddr
+      let offDep := StoreDepFlags.merge ((lookupAssoc st.ptrDeps tn).getD {}) (inferStoreDepExpr st.varDeps off)
+      let guardOk := checkActiveStoreGuards kir st.ptrBaseEnv effTn offDep effAddr st.activeGuards
       -- Check if offset uses a verified, REACHABLE scalar-tail coordinate `tailEnv`
       let lookupReachableTail (v : String) : Option (String × Nat) :=
         if st.deadTailVars.contains v then none else lookupAssoc st.tailEnv v
@@ -3360,19 +3743,24 @@ def auditKIRStmtVec (kir : KProgram)
         | some (d, w) => (effTn, d, w, st.branchPath) :: st.tailStores
         | none => st.tailStores
       let at' := if isAt then (effTn, off, st.branchPath, tailHit.isSome) :: st.atomicSts else st.atomicSts
-      { st with tailStores := ts', atomicSts := at' }
+      { st with
+        tailStores := ts',
+        atomicSts := at',
+        reachedOuts := effTn :: st.reachedOuts,
+        storeGuardOk := st.storeGuardOk && guardOk }
     else st
   | .ifStmt cond _ tb eb =>
     let nonNeg := st.coordEnv.map Prod.fst ++ st.tailEnv.map Prod.fst
     let tailNames := st.tailEnv.map Prod.fst
     if kExprStaticallyFalse nonNeg cond then
-      -- `then` branch is statically unreachable (disabled tail guard!): only walk `else`!
-      let stE := recStmts st eb
-      { stE with coordEnv := st.coordEnv, activeDivs := st.activeDivs, deadTailVars := st.deadTailVars }
+      -- `then` branch is statically unreachable: reject if it drops an uncompensated output store!
+      let droppedOut := eb.isEmpty && stmtsWriteAnyOutputD kir st.ptrBaseEnv 16 tb
+      let stE := recStmts { st with storeGuardOk := st.storeGuardOk && !droppedOut } eb
+      { stE with coordEnv := st.coordEnv, activeDivs := st.activeDivs, deadTailVars := st.deadTailVars, activeGuards := st.activeGuards }
     else if kExprStaticallyTrue cond then
       -- `else` branch is statically unreachable: only walk `then`!
       let stT := recStmts st tb
-      { stT with coordEnv := st.coordEnv, activeDivs := st.activeDivs, deadTailVars := st.deadTailVars }
+      { stT with coordEnv := st.coordEnv, activeDivs := st.activeDivs, deadTailVars := st.deadTailVars, activeGuards := st.activeGuards }
     else
       let condDivs := match cond with
         | .var v => (lookupAssoc st.divVarMap v).getD []
@@ -3390,17 +3778,26 @@ def auditKIRStmtVec (kir : KProgram)
             else st.coordEnv
         | _ => st.coordEnv
       if eb.isEmpty then
-        let stT := recStmts { st with
-          coordEnv := cEnvT,
-          activeDivs := condDivs ++ st.activeDivs,
-          deadTailVars := deadT ++ st.deadTailVars } tb
-        { stT with coordEnv := st.coordEnv, activeDivs := st.activeDivs, deadTailVars := st.deadTailVars }
-      else
-        let bid := st.nextBrId
+        let gFrame : ActiveStoreGuard := (cond, st.coordEnv, st.arrCoordEnv, true, [])
         let stT := recStmts { st with
           coordEnv := cEnvT,
           activeDivs := condDivs ++ st.activeDivs,
           deadTailVars := deadT ++ st.deadTailVars,
+          activeGuards := gFrame :: st.activeGuards } tb
+        { stT with
+          coordEnv := st.coordEnv,
+          activeDivs := st.activeDivs,
+          deadTailVars := st.deadTailVars,
+          activeGuards := st.activeGuards }
+      else
+        let bid := st.nextBrId
+        let gFrameT : ActiveStoreGuard := (cond, st.coordEnv, st.arrCoordEnv, true, eb)
+        let gFrameE : ActiveStoreGuard := (cond, st.coordEnv, st.arrCoordEnv, false, tb)
+        let stT := recStmts { st with
+          coordEnv := cEnvT,
+          activeDivs := condDivs ++ st.activeDivs,
+          deadTailVars := deadT ++ st.deadTailVars,
+          activeGuards := gFrameT :: st.activeGuards,
           branchPath := (bid, true) :: st.branchPath,
           nextBrId := bid + 1 } tb
         let stE := recStmts { stT with
@@ -3409,6 +3806,7 @@ def auditKIRStmtVec (kir : KProgram)
           deadTailVars := st.deadTailVars,
           laneEnv := st.laneEnv,
           activeDivs := st.activeDivs,
+          activeGuards := gFrameE :: st.activeGuards,
           branchPath := (bid, false) :: st.branchPath } eb
         { stE with
           coordEnv := st.coordEnv,
@@ -3416,6 +3814,7 @@ def auditKIRStmtVec (kir : KProgram)
           deadTailVars := st.deadTailVars,
           laneEnv := st.laneEnv,
           activeDivs := st.activeDivs,
+          activeGuards := st.activeGuards,
           branchPath := st.branchPath }
   | .loop lvar startE endE stepE body _ _ fm _ _ =>
     let nonNeg := st.coordEnv.map Prod.fst ++ st.tailEnv.map Prod.fst
@@ -3429,10 +3828,12 @@ def auditKIRStmtVec (kir : KProgram)
       let tEnvL := match inferVecTailCoord kir st.coordEnv startE with
         | some tw => (lvar, tw) :: st.tailEnv
         | none => st.tailEnv
+      let depL := (lvar, inferStoreDepExpr st.varDeps startE) :: st.varDeps
       let enteringFold := fm.isSome
       let stB := recStmts { st with
         coordEnv := cEnvL,
         tailEnv := tEnvL,
+        varDeps := depL,
         inFold := st.inFold || enteringFold,
         foldVecW := if enteringFold then none else st.foldVecW,
         foldLanes := if enteringFold then [] else st.foldLanes } body
@@ -3446,6 +3847,7 @@ def auditKIRStmtVec (kir : KProgram)
       { stB with
         coordEnv := st.coordEnv,
         tailEnv := st.tailEnv,
+        varDeps := st.varDeps,
         inFold := st.inFold,
         foldVecW := st.foldVecW,
         foldLanes := st.foldLanes,
@@ -3457,8 +3859,9 @@ def auditKIRStmtsVec (kir : KProgram) : Nat → VecAuditState → List KStmt →
   | d + 1, st, stmts => stmts.foldl (auditKIRStmtVec kir (auditKIRStmtsVec kir d)) st
 
 /-- Verify exact per-lane identity, scalar-tail/divisibility coverage (connecting `vecTailPartition_bijective`
-    and `vecPartition_bijective` directly to executable `KProgram`!), and exact atomic reduction
-    multiplicity (rejecting duplicated `atomicAdd` / `scatter_add` on compatible branches!). -/
+    and `vecPartition_bijective` directly to executable `KProgram`!), safe early-return guards,
+    non-restrictive output store reachability guards, and exact atomic reduction multiplicity
+    (rejecting duplicated `atomicAdd` / `scatter_add` on compatible branches!). -/
 def checkKIRVecLanesTailsAndAtomics (src : SrcMLProg) (kir : KProgram) : Bool :=
   let st := auditKIRStmtsVec kir 32 {} kir.body
   let kSum := extractKIRMLSummary kir
@@ -3486,7 +3889,8 @@ def checkKIRVecLanesTailsAndAtomics (src : SrcMLProg) (kir : KProgram) : Bool :=
         let srcAtCount := (sSum.stores.filter (fun ss => ss.1 == tn1 && ss.2.1)).length
         srcAtCount > 1
       else true
-  st.foldLaneOk && vecStoresOk && noDupAtomic
+  let allOutputsReachable := src.outputs.all (fun outP => st.reachedOuts.contains outP.name)
+  st.foldLaneOk && st.earlyReturnOk && st.storeGuardOk && allOutputsReachable && vecStoresOk && noDupAtomic
 
 /-- Checks bidirectional semantic equivalence of:
     1. All declared output stores (tensor name, atomic flag, exact row-major `AddrExpr`, `CanonMLExpr`),

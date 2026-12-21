@@ -1033,58 +1033,254 @@ theorem validateVJPObligations_sound {R : Type} [DiffField R]
       exact ⟨h.1, vjpRule_sound ob.rule⟩
     · exact ih h.2 ob hTl
 
-/-! ### 6. Forward ↔ Backward VJP Program Binding & Completeness Certificate -/
+/-! ### 6. Index-Aware Compositional Forward ↔ Backward VJP Certificate & Fail-Closed Validator -/
 
-/-- Exact symbolic expression IR for binding forward programs to generated backward programs. -/
+/-- Supported unary operators in the verified VJP fragment (enum for O(1) kernel dispatch). -/
+inductive VJPUnOp where
+  | neg | exp | expm1 | log | log1p | sqrt | rsqrt
+  | tanh | sigmoid | softplus | logsigmoid | erf | sin | cos | abs
+  | stopGrad | f32 | f16 | bf16 | f8e4m3 | f8e5m2 | liftLse | lnot
+  | round | floor | ceil | trunc | f4e2m1
+  | i32 | i8 | u8 | isfinite | isnan | isinf | e8m0Scale
+  deriving DecidableEq, Repr, BEq
+
+/-- Supported binary operators in the verified VJP fragment (enum for O(1) kernel dispatch). -/
+inductive VJPBinOp where
+  | add | sub | mul | div | pow | max | min | dequant | straightThrough
+  | quantI8 | quantF8e4m3 | quantF8e5m2 | quantF4e2m1
+  | dequantMxfp4 | dequantNvfp4
+  | lt | le | gt | ge | eq | ne | land | lor | floordiv | mod
+  deriving DecidableEq, Repr, BEq
+
+/-- Tie-breaking convention for nondifferentiable `max`/`min`/`clamp` subgradients. -/
+inductive VJPTieConv where
+  | subgradientHalf | left | right | zero
+  deriving DecidableEq, Repr, BEq
+
+@[inline] def natEq (a b : Nat) : Bool := Nat.beq a b
+@[inline] def natLe (a b : Nat) : Bool := Nat.ble a b
+@[inline] def natMax (a b : Nat) : Nat := if Nat.ble a b then b else a
+
+def cmpNat (a b : Nat) : Ordering :=
+  if Nat.beq a b then .eq else if Nat.ble a b then .lt else .gt
+
+def intEq : Int → Int → Bool
+  | .ofNat a, .ofNat b => Nat.beq a b
+  | .negSucc a, .negSucc b => Nat.beq a b
+  | _, _ => false
+
+def cmpInt : Int → Int → Ordering
+  | .ofNat a, .ofNat b => cmpNat a b
+  | .negSucc _, .ofNat _ => .lt
+  | .ofNat _, .negSucc _ => .gt
+  | .negSucc a, .negSucc b => cmpNat b a
+
+def cmpBool (a b : Bool) : Ordering :=
+  match a, b with
+  | false, false => .eq
+  | true, true => .eq
+  | false, true => .lt
+  | true, false => .gt
+
+def ordThen (o1 : Ordering) (o2 : Unit → Ordering) : Ordering :=
+  match o1 with
+  | .eq => o2 ()
+  | other => other
+
+/-- Exact index-aware symbolic expression IR for binding forward Bean ASTs to generated
+    backward Bean ASTs. Every tensor load preserves its FULL index expression list
+    (`idxs : List VJPExpr`) — NO index erasure is ever performed!
+    All symbol IDs (`Nat`) are interned via the certificate's verified duplicate-free `symTable`
+    for O(1) kernel `Nat.beq` / `Nat.ble` reduction. -/
 inductive VJPExpr where
-  | lit      (num : Int) (den : Nat)
-  | var      (nm : String)
-  | load     (tensor : String) (idxs : List String)
-  | unop     (op : String) (a : VJPExpr)
-  | binop    (op : String) (l r : VJPExpr)
-  | mask     (c t f : VJPExpr)
-  | clamp    (x lo hi : VJPExpr)
-  | structOp (kind : String) (args : List VJPExpr)
+  | lit           (num : Int) (den : Nat)
+  | var           (id : Nat)
+  | load          (tensor : Nat) (idxs : List VJPExpr)
+  | safeIdx       (op : Nat) (idx : VJPExpr) (bound : Nat)
+  | unop          (op : VJPUnOp) (a : VJPExpr)
+  | binop         (op : VJPBinOp) (l r : VJPExpr)
+  | mask          (c t f : VJPExpr)
+  | clamp         (x lo hi : VJPExpr)
+  | letBind       (nm : Nat) (rhs body : VJPExpr)
+  | contract      (kDim : Nat) (lhsT : Nat) (lhsPref : List VJPExpr)
+                  (rhsT : Nat) (rhsPref : List VJPExpr)
+  | foldSum       (var : Nat) (bound : Nat) (body : VJPExpr)
+  | foldSumVec    (var : Nat) (bound : Nat) (body : VJPExpr)
+  | foldMax       (var : Nat) (bound : Nat) (body : VJPExpr)
+  | foldMin       (var : Nat) (bound : Nat) (body : VJPExpr)
+  | foldArgMax    (var : Nat) (bound : Nat) (body : VJPExpr)
+  | foldArgMin    (var : Nat) (bound : Nat) (body : VJPExpr)
+  | foldLSE       (var : Nat) (bound : Nat) (guard : Option VJPExpr)
+                  (body : VJPExpr) (fromProduct : Bool)
+  | onlineSoftmax (kvVar : Nat) (bound : Nat) (dVar : Nat) (vdim : Nat)
+                  (guard : Option VJPExpr) (score : VJPExpr) (valAtD : VJPExpr)
+  | scanSum       (var : Nat) (bound : Nat) (inclusive : Bool) (reverse : Bool)
+                  (resetCond : Option VJPExpr) (body : VJPExpr) (atIdx : VJPExpr)
+  | scanLinRec    (var : Nat) (bound : Nat) (inclusive : Bool) (reverse : Bool)
+                  (resetCond : Option VJPExpr) (gate : VJPExpr) (inp : VJPExpr) (atIdx : VJPExpr)
+  | scanGRN       (var : Nat) (bound : Nat) (inclusive : Bool) (reverse : Bool)
+                  (resetCond : Option VJPExpr) (gate : VJPExpr) (inp : VJPExpr) (atIdx : VJPExpr)
+  | unsupported   (tag : String)
   deriving Repr
+
+def vjpExprTag : VJPExpr → Nat
+  | .lit _ _ => 0
+  | .var _ => 1
+  | .load _ _ => 2
+  | .safeIdx _ _ _ => 3
+  | .unop _ _ => 4
+  | .binop _ _ _ => 5
+  | .mask _ _ _ => 6
+  | .clamp _ _ _ => 7
+  | .letBind _ _ _ => 8
+  | .contract _ _ _ _ _ => 9
+  | .foldSum _ _ _ => 10
+  | .foldSumVec _ _ _ => 11
+  | .foldMax _ _ _ => 12
+  | .foldMin _ _ _ => 13
+  | .foldArgMax _ _ _ => 14
+  | .foldArgMin _ _ _ => 15
+  | .foldLSE _ _ _ _ _ => 16
+  | .onlineSoftmax _ _ _ _ _ _ _ => 17
+  | .scanSum _ _ _ _ _ _ _ => 18
+  | .scanLinRec _ _ _ _ _ _ _ _ => 19
+  | .scanGRN _ _ _ _ _ _ _ _ => 20
+  | .unsupported _ => 21
 
 mutual
 def vjpExprEq : VJPExpr → VJPExpr → Bool
-  | .lit n1 d1, .lit n2 d2 => n1 == n2 && d1 == d2
-  | .var a, .var b => a == b
-  | .load t1 ix1, .load t2 ix2 => t1 == t2 && ix1 == ix2
-  | .unop o1 a1, .unop o2 a2 => o1 == o2 && vjpExprEq a1 a2
-  | .binop o1 l1 r1, .binop o2 l2 r2 => o1 == o2 && vjpExprEq l1 l2 && vjpExprEq r1 r2
+  | .lit n1 d1, .lit n2 d2 => intEq n1 n2 && Nat.beq d1 d2
+  | .var a, .var b => Nat.beq a b
+  | .load t1 ix1, .load t2 ix2 => Nat.beq t1 t2 && vjpExprListEq ix1 ix2
+  | .safeIdx o1 i1 b1, .safeIdx o2 i2 b2 => Nat.beq o1 o2 && Nat.beq b1 b2 && vjpExprEq i1 i2
+  | .unop o1 a1, .unop o2 a2 => Nat.beq o1.ctorIdx o2.ctorIdx && vjpExprEq a1 a2
+  | .binop o1 l1 r1, .binop o2 l2 r2 => Nat.beq o1.ctorIdx o2.ctorIdx && vjpExprEq l1 l2 && vjpExprEq r1 r2
   | .mask c1 t1 f1, .mask c2 t2 f2 => vjpExprEq c1 c2 && vjpExprEq t1 t2 && vjpExprEq f1 f2
-  | .clamp x1 lo1 hi1, .clamp x2 lo2 hi2 => vjpExprEq x1 x2 && vjpExprEq lo1 lo2 && vjpExprEq hi1 hi2
-  | .structOp k1 as1, .structOp k2 as2 => k1 == k2 && vjpExprListEq as1 as2
+  | .clamp x1 l1 h1, .clamp x2 l2 h2 => vjpExprEq x1 x2 && vjpExprEq l1 l2 && vjpExprEq h1 h2
+  | .letBind n1 r1 b1, .letBind n2 r2 b2 => Nat.beq n1 n2 && vjpExprEq r1 r2 && vjpExprEq b1 b2
+  | .contract k1 lt1 lp1 rt1 rp1, .contract k2 lt2 lp2 rt2 rp2 =>
+    Nat.beq k1 k2 && Nat.beq lt1 lt2 && Nat.beq rt1 rt2 && vjpExprListEq lp1 lp2 && vjpExprListEq rp1 rp2
+  | .foldSum v1 b1 e1, .foldSum v2 b2 e2 => Nat.beq v1 v2 && Nat.beq b1 b2 && vjpExprEq e1 e2
+  | .foldSumVec v1 b1 e1, .foldSumVec v2 b2 e2 => Nat.beq v1 v2 && Nat.beq b1 b2 && vjpExprEq e1 e2
+  | .foldMax v1 b1 e1, .foldMax v2 b2 e2 => Nat.beq v1 v2 && Nat.beq b1 b2 && vjpExprEq e1 e2
+  | .foldMin v1 b1 e1, .foldMin v2 b2 e2 => Nat.beq v1 v2 && Nat.beq b1 b2 && vjpExprEq e1 e2
+  | .foldArgMax v1 b1 e1, .foldArgMax v2 b2 e2 => Nat.beq v1 v2 && Nat.beq b1 b2 && vjpExprEq e1 e2
+  | .foldArgMin v1 b1 e1, .foldArgMin v2 b2 e2 => Nat.beq v1 v2 && Nat.beq b1 b2 && vjpExprEq e1 e2
+  | .foldLSE v1 b1 g1 e1 fp1, .foldLSE v2 b2 g2 e2 fp2 =>
+    Nat.beq v1 v2 && Nat.beq b1 b2 && fp1 == fp2 && vjpExprOptEq g1 g2 && vjpExprEq e1 e2
+  | .onlineSoftmax kv1 b1 d1 vd1 g1 s1 v1, .onlineSoftmax kv2 b2 d2 vd2 g2 s2 v2 =>
+    Nat.beq kv1 kv2 && Nat.beq b1 b2 && Nat.beq d1 d2 && Nat.beq vd1 vd2 &&
+    vjpExprOptEq g1 g2 && vjpExprEq s1 s2 && vjpExprEq v1 v2
+  | .scanSum v1 b1 i1 r1 rc1 e1 a1, .scanSum v2 b2 i2 r2 rc2 e2 a2 =>
+    Nat.beq v1 v2 && Nat.beq b1 b2 && i1 == i2 && r1 == r2 &&
+    vjpExprOptEq rc1 rc2 && vjpExprEq e1 e2 && vjpExprEq a1 a2
+  | .scanLinRec v1 b1 i1 r1 rc1 g1 in1 a1, .scanLinRec v2 b2 i2 r2 rc2 g2 in2 a2 =>
+    Nat.beq v1 v2 && Nat.beq b1 b2 && i1 == i2 && r1 == r2 &&
+    vjpExprOptEq rc1 rc2 && vjpExprEq g1 g2 && vjpExprEq in1 in2 && vjpExprEq a1 a2
+  | .scanGRN v1 b1 i1 r1 rc1 g1 in1 a1, .scanGRN v2 b2 i2 r2 rc2 g2 in2 a2 =>
+    Nat.beq v1 v2 && Nat.beq b1 b2 && i1 == i2 && r1 == r2 &&
+    vjpExprOptEq rc1 rc2 && vjpExprEq g1 g2 && vjpExprEq in1 in2 && vjpExprEq a1 a2
+  | .unsupported t1, .unsupported t2 => t1 == t2
   | _, _ => false
 
 def vjpExprListEq : List VJPExpr → List VJPExpr → Bool
   | [], [] => true
   | x :: xs, y :: ys => vjpExprEq x y && vjpExprListEq xs ys
   | _, _ => false
+
+def vjpExprOptEq : Option VJPExpr → Option VJPExpr → Bool
+  | none, none => true
+  | some a, some b => vjpExprEq a b
+  | _, _ => false
 end
 
 instance : BEq VJPExpr where
   beq := vjpExprEq
 
-/-- Forward program summary extracted directly from the forward Bean AST. -/
-structure VJPFwdSpec where
-  progName    : String
-  inputs      : List String
-  outputs     : List String
-  wrtNames    : List String
-  outputExprs : List (String × VJPExpr)  -- (outputTensorName, inlined scalar/structural expr)
-  hasStruct   : Bool := false            -- true iff forward uses folds/contracts/scans/loops/gathers
-  deriving Repr, BEq
+mutual
+/-- Fast O(1)-short-circuiting structural total order on `VJPExpr` (pure `Nat` comparisons). -/
+def vjpExprCmp : VJPExpr → VJPExpr → Ordering
+  | .lit n1 d1, .lit n2 d2 => ordThen (cmpInt n1 n2) (fun _ => cmpNat d1 d2)
+  | .var a, .var b => cmpNat a b
+  | .load t1 ix1, .load t2 ix2 => ordThen (cmpNat t1 t2) (fun _ => vjpExprListCmp ix1 ix2)
+  | .safeIdx o1 i1 b1, .safeIdx o2 i2 b2 =>
+    ordThen (cmpNat o1 o2) (fun _ => ordThen (cmpNat b1 b2) (fun _ => vjpExprCmp i1 i2))
+  | .unop o1 a1, .unop o2 a2 => ordThen (cmpNat o1.ctorIdx o2.ctorIdx) (fun _ => vjpExprCmp a1 a2)
+  | .binop o1 l1 r1, .binop o2 l2 r2 =>
+    ordThen (cmpNat o1.ctorIdx o2.ctorIdx) (fun _ => ordThen (vjpExprCmp l1 l2) (fun _ => vjpExprCmp r1 r2))
+  | .mask c1 t1 f1, .mask c2 t2 f2 =>
+    ordThen (vjpExprCmp c1 c2) (fun _ => ordThen (vjpExprCmp t1 t2) (fun _ => vjpExprCmp f1 f2))
+  | .clamp x1 l1 h1, .clamp x2 l2 h2 =>
+    ordThen (vjpExprCmp x1 x2) (fun _ => ordThen (vjpExprCmp l1 l2) (fun _ => vjpExprCmp h1 h2))
+  | .letBind n1 r1 b1, .letBind n2 r2 b2 =>
+    ordThen (cmpNat n1 n2) (fun _ => ordThen (vjpExprCmp r1 r2) (fun _ => vjpExprCmp b1 b2))
+  | .contract k1 lt1 lp1 rt1 rp1, .contract k2 lt2 lp2 rt2 rp2 =>
+    ordThen (cmpNat k1 k2) (fun _ =>
+      ordThen (cmpNat lt1 lt2) (fun _ =>
+        ordThen (cmpNat rt1 rt2) (fun _ =>
+          ordThen (vjpExprListCmp lp1 lp2) (fun _ => vjpExprListCmp rp1 rp2))))
+  | .foldSum v1 b1 e1, .foldSum v2 b2 e2 =>
+    ordThen (cmpNat v1 v2) (fun _ => ordThen (cmpNat b1 b2) (fun _ => vjpExprCmp e1 e2))
+  | .foldSumVec v1 b1 e1, .foldSumVec v2 b2 e2 =>
+    ordThen (cmpNat v1 v2) (fun _ => ordThen (cmpNat b1 b2) (fun _ => vjpExprCmp e1 e2))
+  | .foldMax v1 b1 e1, .foldMax v2 b2 e2 =>
+    ordThen (cmpNat v1 v2) (fun _ => ordThen (cmpNat b1 b2) (fun _ => vjpExprCmp e1 e2))
+  | .foldMin v1 b1 e1, .foldMin v2 b2 e2 =>
+    ordThen (cmpNat v1 v2) (fun _ => ordThen (cmpNat b1 b2) (fun _ => vjpExprCmp e1 e2))
+  | .foldArgMax v1 b1 e1, .foldArgMax v2 b2 e2 =>
+    ordThen (cmpNat v1 v2) (fun _ => ordThen (cmpNat b1 b2) (fun _ => vjpExprCmp e1 e2))
+  | .foldArgMin v1 b1 e1, .foldArgMin v2 b2 e2 =>
+    ordThen (cmpNat v1 v2) (fun _ => ordThen (cmpNat b1 b2) (fun _ => vjpExprCmp e1 e2))
+  | .foldLSE v1 b1 g1 e1 fp1, .foldLSE v2 b2 g2 e2 fp2 =>
+    ordThen (cmpNat v1 v2) (fun _ =>
+      ordThen (cmpNat b1 b2) (fun _ =>
+        ordThen (cmpBool fp1 fp2) (fun _ =>
+          ordThen (vjpExprOptCmp g1 g2) (fun _ => vjpExprCmp e1 e2))))
+  | .onlineSoftmax kv1 b1 d1 vd1 g1 s1 v1, .onlineSoftmax kv2 b2 d2 vd2 g2 s2 v2 =>
+    ordThen (cmpNat kv1 kv2) (fun _ =>
+      ordThen (cmpNat b1 b2) (fun _ =>
+        ordThen (cmpNat d1 d2) (fun _ =>
+          ordThen (cmpNat vd1 vd2) (fun _ =>
+            ordThen (vjpExprOptCmp g1 g2) (fun _ =>
+              ordThen (vjpExprCmp s1 s2) (fun _ => vjpExprCmp v1 v2))))))
+  | .scanSum v1 b1 i1 r1 rc1 e1 a1, .scanSum v2 b2 i2 r2 rc2 e2 a2 =>
+    ordThen (cmpNat v1 v2) (fun _ =>
+      ordThen (cmpNat b1 b2) (fun _ =>
+        ordThen (cmpBool i1 i2) (fun _ =>
+          ordThen (cmpBool r1 r2) (fun _ =>
+            ordThen (vjpExprOptCmp rc1 rc2) (fun _ =>
+              ordThen (vjpExprCmp e1 e2) (fun _ => vjpExprCmp a1 a2))))))
+  | .scanLinRec v1 b1 i1 r1 rc1 g1 in1 a1, .scanLinRec v2 b2 i2 r2 rc2 g2 in2 a2 =>
+    ordThen (cmpNat v1 v2) (fun _ =>
+      ordThen (cmpNat b1 b2) (fun _ =>
+        ordThen (cmpBool i1 i2) (fun _ =>
+          ordThen (cmpBool r1 r2) (fun _ =>
+            ordThen (vjpExprOptCmp rc1 rc2) (fun _ =>
+              ordThen (vjpExprCmp g1 g2) (fun _ =>
+                ordThen (vjpExprCmp in1 in2) (fun _ => vjpExprCmp a1 a2)))))))
+  | .scanGRN v1 b1 i1 r1 rc1 g1 in1 a1, .scanGRN v2 b2 i2 r2 rc2 g2 in2 a2 =>
+    ordThen (cmpNat v1 v2) (fun _ =>
+      ordThen (cmpNat b1 b2) (fun _ =>
+        ordThen (cmpBool i1 i2) (fun _ =>
+          ordThen (cmpBool r1 r2) (fun _ =>
+            ordThen (vjpExprOptCmp rc1 rc2) (fun _ =>
+              ordThen (vjpExprCmp g1 g2) (fun _ =>
+                ordThen (vjpExprCmp in1 in2) (fun _ => vjpExprCmp a1 a2)))))))
+  | .unsupported t1, .unsupported t2 => compare t1 t2
+  | a, b => cmpNat (vjpExprTag a) (vjpExprTag b)
 
-/-- Backward program summary extracted independently from the generated backward Bean AST. -/
-structure VJPBwdSpec where
-  progName  : String
-  inputs    : List String
-  outputs   : List String
-  gradExprs : List (String × VJPExpr)    -- (wrtName, inlined backward store expr for `d<wrt>`)
-  deriving Repr, BEq
+def vjpExprListCmp : List VJPExpr → List VJPExpr → Ordering
+  | [], [] => .eq
+  | [], _ :: _ => .lt
+  | _ :: _, [] => .gt
+  | x :: xs, y :: ys => ordThen (vjpExprCmp x y) (fun _ => vjpExprListCmp xs ys)
+
+def vjpExprOptCmp : Option VJPExpr → Option VJPExpr → Ordering
+  | none, none => .eq
+  | none, some _ => .lt
+  | some _, none => .gt
+  | some a, some b => vjpExprCmp a b
+end
 
 def vjpZero : VJPExpr := .lit 0 1
 def vjpOne  : VJPExpr := .lit 1 1
@@ -1097,482 +1293,1947 @@ def vjpIsOne : VJPExpr → Bool
   | .lit 1 1 => true
   | _ => false
 
+/-- Check duplicate-free `symTable` (guarantees injective `String ↔ Nat` symbol interning). -/
+def symTableNodup : List String → Bool
+  | [] => true
+  | s :: rest => !rest.contains s && symTableNodup rest
+
+/-- Look up the `Nat` ID of a symbol name in `symTable`. -/
+def symIdOf (syms : List String) (nm : String) : Option Nat :=
+  let rec go (idx : Nat) : List String → Option Nat
+    | [] => none
+    | s :: rest => if s == nm then some idx else go (idx + 1) rest
+  go 0 syms
+
+/-- A forward output store `outName[outIdxs] := outExpr` inside enclosing loops `loops`. -/
+structure VJPFwdStore where
+  outName  : String
+  cotId    : Nat
+  loops    : List (Nat × Nat)
+  outIdxs  : List VJPExpr
+  outExpr  : VJPExpr
+  deriving Repr, BEq
+
+/-- A backward gradient store `d<wrtName>[gradIdxs] := / += gradExpr` inside enclosing loops. -/
+structure VJPBwdStore where
+  wrtName  : String
+  wrtId    : Nat
+  loops    : List (Nat × Nat)
+  gradIdxs : List VJPExpr
+  gradExpr : VJPExpr
+  isAtomic : Bool
+  deriving Repr, BEq
+
+/-- A saved intermediate tensor binding `tensorName[paramVars] = defExpr` used by `bwd`. -/
+structure VJPSavedBinding where
+  tensorName : String
+  tensorId   : Nat
+  paramVars  : List Nat
+  defExpr    : VJPExpr
+  deriving Repr, BEq
+
+/-- Forward specification of a stateful recurrent `for` loop (e.g. RNN / EMA BPTT). -/
+structure VJPRecurrentFwd where
+  loopVar     : Nat
+  bound       : Nat
+  stateIds    : List Nat
+  stateNext   : List (Nat × VJPExpr)
+  stepOutputs : List VJPFwdStore
+  deriving Repr, BEq
+
+/-- Backward specification of a stateful recurrent `for` loop (reverse-time BPTT). -/
+structure VJPRecurrentBwd where
+  loopVar    : Nat
+  bound      : Nat
+  timeVar    : Nat
+  timeExpr   : VJPExpr
+  clampIdxOp : Nat
+  stateIds   : List Nat
+  replayNext : List (Nat × VJPExpr)
+  adjNext    : List (Nat × VJPExpr)
+  gradStores : List VJPBwdStore
+  deriving Repr, BEq
+
+/-- Forward program summary extracted directly from the forward Bean AST. -/
+structure VJPFwdSpec where
+  progName       : String
+  symTable       : List String
+  inputs         : List String
+  outputs        : List String
+  wrtNames       : List String
+  stores         : List VJPFwdStore
+  tieConvention  : VJPTieConv := .subgradientHalf
+  steUnOps       : List VJPUnOp := []
+  steBinOps      : List VJPBinOp := []
+  clampIdxOp     : Nat := 0
+  recurrent      : Option VJPRecurrentFwd := none
+  hasUnsupported : Bool := false
+  deriving Repr, BEq
+
+/-- Backward program summary extracted independently from the generated backward Bean AST. -/
+structure VJPBwdSpec where
+  progName       : String
+  inputs         : List String
+  outputs        : List String
+  stores         : List VJPBwdStore
+  savedBindings  : List VJPSavedBinding := []
+  recurrent      : Option VJPRecurrentBwd := none
+  hasUnsupported : Bool := false
+  deriving Repr, BEq
+
+/-! #### Variable Occurrence, Tensor Occurrence, Binder Height, and Substitution (Pure `Nat`!) -/
+
 mutual
-def vjpExprContainsTensor (t : String) : VJPExpr → Bool
-  | .lit _ _ => false
-  | .var nm => nm == t
-  | .load tn _ => tn == t
+def vjpExprContainsTensor (t : Nat) : VJPExpr → Bool
+  | .lit _ _ | .unsupported _ => false
+  | .var nm => Nat.beq nm t
+  | .load tn ixs => Nat.beq tn t || vjpExprListContainsTensor t ixs
+  | .safeIdx _ idx _ => vjpExprContainsTensor t idx
   | .unop _ a => vjpExprContainsTensor t a
   | .binop _ l r => vjpExprContainsTensor t l || vjpExprContainsTensor t r
   | .mask c a b => vjpExprContainsTensor t c || vjpExprContainsTensor t a || vjpExprContainsTensor t b
   | .clamp x lo hi => vjpExprContainsTensor t x || vjpExprContainsTensor t lo || vjpExprContainsTensor t hi
-  | .structOp _ args => vjpExprListContainsTensor t args
+  | .letBind _ rhs body => vjpExprContainsTensor t rhs || vjpExprContainsTensor t body
+  | .contract _ lt lp rt rp =>
+    Nat.beq lt t || Nat.beq rt t || vjpExprListContainsTensor t lp || vjpExprListContainsTensor t rp
+  | .foldSum _ _ e | .foldSumVec _ _ e | .foldMax _ _ e | .foldMin _ _ e
+  | .foldArgMax _ _ e | .foldArgMin _ _ e => vjpExprContainsTensor t e
+  | .foldLSE _ _ g e _ => vjpExprOptContainsTensor t g || vjpExprContainsTensor t e
+  | .onlineSoftmax _ _ _ _ g sc v =>
+    vjpExprOptContainsTensor t g || vjpExprContainsTensor t sc || vjpExprContainsTensor t v
+  | .scanSum _ _ _ _ rc e a =>
+    vjpExprOptContainsTensor t rc || vjpExprContainsTensor t e || vjpExprContainsTensor t a
+  | .scanLinRec _ _ _ _ rc g inp a | .scanGRN _ _ _ _ rc g inp a =>
+    vjpExprOptContainsTensor t rc || vjpExprContainsTensor t g ||
+    vjpExprContainsTensor t inp || vjpExprContainsTensor t a
 
-def vjpExprListContainsTensor (t : String) : List VJPExpr → Bool
+def vjpExprListContainsTensor (t : Nat) : List VJPExpr → Bool
   | [] => false
   | x :: xs => vjpExprContainsTensor t x || vjpExprListContainsTensor t xs
+
+def vjpExprOptContainsTensor (t : Nat) : Option VJPExpr → Bool
+  | none => false
+  | some x => vjpExprContainsTensor t x
 end
 
 mutual
-def vjpExprHasStructOp : VJPExpr → Bool
-  | .lit _ _ | .var _ | .load _ _ => false
-  | .unop _ a => vjpExprHasStructOp a
-  | .binop _ l r => vjpExprHasStructOp l || vjpExprHasStructOp r
-  | .mask c a b => vjpExprHasStructOp c || vjpExprHasStructOp a || vjpExprHasStructOp b
-  | .clamp x lo hi => vjpExprHasStructOp x || vjpExprHasStructOp lo || vjpExprHasStructOp hi
-  | .structOp _ _ => true
+def vjpHasFreeVar (v : Nat) : VJPExpr → Bool
+  | .lit _ _ | .unsupported _ => false
+  | .var nm => Nat.beq nm v
+  | .load _ ixs => vjpListHasFreeVar v ixs
+  | .safeIdx _ idx _ => vjpHasFreeVar v idx
+  | .unop _ a => vjpHasFreeVar v a
+  | .binop _ l r => vjpHasFreeVar v l || vjpHasFreeVar v r
+  | .mask c t f => vjpHasFreeVar v c || vjpHasFreeVar v t || vjpHasFreeVar v f
+  | .clamp x lo hi => vjpHasFreeVar v x || vjpHasFreeVar v lo || vjpHasFreeVar v hi
+  | .letBind nm rhs body => vjpHasFreeVar v rhs || (!Nat.beq nm v && vjpHasFreeVar v body)
+  | .contract _ _ lp _ rp => vjpListHasFreeVar v lp || vjpListHasFreeVar v rp
+  | .foldSum bv _ e | .foldSumVec bv _ e | .foldMax bv _ e | .foldMin bv _ e
+  | .foldArgMax bv _ e | .foldArgMin bv _ e => !Nat.beq bv v && vjpHasFreeVar v e
+  | .foldLSE bv _ g e _ => !Nat.beq bv v && (vjpOptHasFreeVar v g || vjpHasFreeVar v e)
+  | .onlineSoftmax kv _ _ _ g sc val =>
+    !Nat.beq kv v && (vjpOptHasFreeVar v g || vjpHasFreeVar v sc || vjpHasFreeVar v val)
+  | .scanSum bv _ _ _ rc e a =>
+    vjpHasFreeVar v a || (!Nat.beq bv v && (vjpOptHasFreeVar v rc || vjpHasFreeVar v e))
+  | .scanLinRec bv _ _ _ rc g inp a | .scanGRN bv _ _ _ rc g inp a =>
+    vjpHasFreeVar v a || (!Nat.beq bv v && (vjpOptHasFreeVar v rc || vjpHasFreeVar v g || vjpHasFreeVar v inp))
+
+def vjpListHasFreeVar (v : Nat) : List VJPExpr → Bool
+  | [] => false
+  | x :: xs => vjpHasFreeVar v x || vjpListHasFreeVar v xs
+
+def vjpOptHasFreeVar (v : Nat) : Option VJPExpr → Bool
+  | none => false
+  | some x => vjpHasFreeVar v x
 end
 
 mutual
-/-- Structural rank key for canonical ordering of commutative `+` and `*` operands. -/
-def vjpExprKey : VJPExpr → String
-  | .lit n d => s!"L({n}/{d})"
-  | .var nm => s!"V({nm})"
-  | .load tn ixs => s!"T({tn}[{String.intercalate "," ixs}])"
-  | .unop op a => s!"U({op},{vjpExprKey a})"
-  | .binop op l r => s!"B({op},{vjpExprKey l},{vjpExprKey r})"
-  | .mask c a b => s!"M({vjpExprKey c},{vjpExprKey a},{vjpExprKey b})"
-  | .clamp x lo hi => s!"C({vjpExprKey x},{vjpExprKey lo},{vjpExprKey hi})"
-  | .structOp k args => s!"S({k},{String.intercalate "," (vjpExprKeyList args)})"
+def vjpBinderHeight : VJPExpr → Nat
+  | .lit _ _ | .var _ | .unsupported _ => 0
+  | .load _ ixs => vjpListBinderHeight ixs
+  | .safeIdx _ idx _ => vjpBinderHeight idx
+  | .unop _ a => vjpBinderHeight a
+  | .binop _ l r => natMax (vjpBinderHeight l) (vjpBinderHeight r)
+  | .mask c t f => natMax (vjpBinderHeight c) (natMax (vjpBinderHeight t) (vjpBinderHeight f))
+  | .clamp x lo hi => natMax (vjpBinderHeight x) (natMax (vjpBinderHeight lo) (vjpBinderHeight hi))
+  | .letBind _ rhs body => natMax (vjpBinderHeight rhs) (vjpBinderHeight body)
+  | .contract _ _ lp _ rp => natMax (vjpListBinderHeight lp) (vjpListBinderHeight rp)
+  | .foldSum _ _ e | .foldSumVec _ _ e | .foldMax _ _ e | .foldMin _ _ e
+  | .foldArgMax _ _ e | .foldArgMin _ _ e => 1 + vjpBinderHeight e
+  | .foldLSE _ _ g e _ => 1 + natMax (vjpOptBinderHeight g) (vjpBinderHeight e)
+  | .onlineSoftmax _ _ _ _ g sc val =>
+    1 + natMax (vjpOptBinderHeight g) (natMax (vjpBinderHeight sc) (vjpBinderHeight val))
+  | .scanSum _ _ _ _ rc e a =>
+    natMax (vjpBinderHeight a) (1 + natMax (vjpOptBinderHeight rc) (vjpBinderHeight e))
+  | .scanLinRec _ _ _ _ rc g inp a | .scanGRN _ _ _ _ rc g inp a =>
+    natMax (vjpBinderHeight a) (1 + natMax (vjpOptBinderHeight rc) (natMax (vjpBinderHeight g) (vjpBinderHeight inp)))
 
-def vjpExprKeyList : List VJPExpr → List String
-  | [] => []
-  | x :: xs => vjpExprKey x :: vjpExprKeyList xs
+def vjpListBinderHeight : List VJPExpr → Nat
+  | [] => 0
+  | x :: xs => natMax (vjpBinderHeight x) (vjpListBinderHeight xs)
+
+def vjpOptBinderHeight : Option VJPExpr → Nat
+  | none => 0
+  | some x => vjpBinderHeight x
 end
 
-def vjpInsertExpr (x : VJPExpr) : List VJPExpr → List VJPExpr
-  | [] => [x]
-  | y :: ys => if decide (vjpExprKey x ≤ vjpExprKey y) then x :: y :: ys else y :: vjpInsertExpr x ys
+def lookupSubstEnv (env : List (Nat × VJPExpr)) (k : Nat) : Option VJPExpr :=
+  match env with
+  | [] => none
+  | (nm, v) :: tl => if Nat.beq nm k then some v else lookupSubstEnv tl k
 
-def vjpSortExprs : List VJPExpr → List VJPExpr
+def removeSubstKey (env : List (Nat × VJPExpr)) (k : Nat) : List (Nat × VJPExpr) :=
+  match env with
   | [] => []
-  | x :: xs => vjpInsertExpr x (vjpSortExprs xs)
+  | (nm, v) :: tl => if Nat.beq nm k then removeSubstKey tl k else (nm, v) :: removeSubstKey tl k
 
-def vjpFlattenOp (op : String) : VJPExpr → List VJPExpr
-  | .binop op' l r =>
-    if op' == op then vjpFlattenOp op l ++ vjpFlattenOp op r else [.binop op' l r]
-  | e => [e]
+mutual
+def substVJPEnv (env : List (Nat × VJPExpr)) : VJPExpr → VJPExpr
+  | .lit n d => .lit n d
+  | .unsupported t => .unsupported t
+  | .var nm => match lookupSubstEnv env nm with | some r => r | none => .var nm
+  | .load tn ixs => .load tn (substVJPListEnv env ixs)
+  | .safeIdx op idx b => .safeIdx op (substVJPEnv env idx) b
+  | .unop op a => .unop op (substVJPEnv env a)
+  | .binop op l r => .binop op (substVJPEnv env l) (substVJPEnv env r)
+  | .mask c t f => .mask (substVJPEnv env c) (substVJPEnv env t) (substVJPEnv env f)
+  | .clamp x lo hi => .clamp (substVJPEnv env x) (substVJPEnv env lo) (substVJPEnv env hi)
+  | .letBind nm rhs body =>
+    .letBind nm (substVJPEnv env rhs) (substVJPEnv (removeSubstKey env nm) body)
+  | .contract k lt lp rt rp =>
+    .contract k lt (substVJPListEnv env lp) rt (substVJPListEnv env rp)
+  | .foldSum v b e => .foldSum v b (substVJPEnv (removeSubstKey env v) e)
+  | .foldSumVec v b e => .foldSumVec v b (substVJPEnv (removeSubstKey env v) e)
+  | .foldMax v b e => .foldMax v b (substVJPEnv (removeSubstKey env v) e)
+  | .foldMin v b e => .foldMin v b (substVJPEnv (removeSubstKey env v) e)
+  | .foldArgMax v b e => .foldArgMax v b (substVJPEnv (removeSubstKey env v) e)
+  | .foldArgMin v b e => .foldArgMin v b (substVJPEnv (removeSubstKey env v) e)
+  | .foldLSE v b g e fp =>
+    let env' := removeSubstKey env v
+    .foldLSE v b (substVJPOptEnv env' g) (substVJPEnv env' e) fp
+  | .onlineSoftmax kv b d vd g sc val =>
+    let envKv := removeSubstKey env kv
+    let d' := match lookupSubstEnv envKv d with | some (.var dn) => dn | _ => d
+    .onlineSoftmax kv b d' vd (substVJPOptEnv envKv g) (substVJPEnv envKv sc) (substVJPEnv envKv val)
+  | .scanSum v b incl rev rc e a =>
+    let env' := removeSubstKey env v
+    .scanSum v b incl rev (substVJPOptEnv env' rc) (substVJPEnv env' e) (substVJPEnv env a)
+  | .scanLinRec v b incl rev rc g inp a =>
+    let env' := removeSubstKey env v
+    .scanLinRec v b incl rev (substVJPOptEnv env' rc) (substVJPEnv env' g) (substVJPEnv env' inp) (substVJPEnv env a)
+  | .scanGRN v b incl rev rc g inp a =>
+    let env' := removeSubstKey env v
+    .scanGRN v b incl rev (substVJPOptEnv env' rc) (substVJPEnv env' g) (substVJPEnv env' inp) (substVJPEnv env a)
 
-def vjpRebuildOp (op : String) (emptyVal : VJPExpr) : List VJPExpr → VJPExpr
-  | [] => emptyVal
-  | [x] => x
-  | x :: xs => xs.foldl (fun acc y => .binop op acc y) x
+def substVJPListEnv (env : List (Nat × VJPExpr)) : List VJPExpr → List VJPExpr
+  | [] => []
+  | x :: xs => substVJPEnv env x :: substVJPListEnv env xs
 
-def vjpStripNestedMask (cond : VJPExpr) : VJPExpr → VJPExpr
-  | .mask c t f =>
-    if c == cond && vjpIsZero f then vjpStripNestedMask cond t
-    else .mask c (vjpStripNestedMask cond t) (vjpStripNestedMask cond f)
-  | .unop op a => .unop op (vjpStripNestedMask cond a)
-  | .binop op l r => .binop op (vjpStripNestedMask cond l) (vjpStripNestedMask cond r)
-  | .clamp x lo hi => .clamp (vjpStripNestedMask cond x) (vjpStripNestedMask cond lo) (vjpStripNestedMask cond hi)
-  | e => e
+def substVJPOptEnv (env : List (Nat × VJPExpr)) : Option VJPExpr → Option VJPExpr
+  | none => none
+  | some x => some (substVJPEnv env x)
+end
 
-def vjpGcdFuel : Nat → Nat → Nat → Nat
-  | 0, a, _ => if a == 0 then 1 else a
-  | _, a, 0 => if a == 0 then 1 else a
-  | fuel + 1, a, b => vjpGcdFuel fuel b (a % b)
+def substVJP (v : Nat) (rep : VJPExpr) (e : VJPExpr) : VJPExpr :=
+  substVJPEnv [(v, rep)] e
 
-def vjpGcd (a b : Nat) : Nat := vjpGcdFuel 64 a b
+/-! #### Exact Rational Arithmetic (Kernel Primitive `Nat.gcd`) & Algebraic Smart Constructors -/
 
 def vjpNormRat (n : Int) (d : Nat) : VJPExpr :=
-  if d == 0 then .lit 0 1
-  else if n == 0 then .lit 0 1
+  if Nat.beq d 0 || intEq n 0 then .lit 0 1
+  else if Nat.beq d 1 || intEq n 1 || intEq n (-1) then .lit n d
   else
-    let g := vjpGcd n.natAbs d
-    .lit (n / Int.ofNat g) (d / g)
-
-/-- Split an expression into `(coeff, base)` for combining like additive terms `a + a = 2 * a`. -/
-def vjpSplitCoeff (e : VJPExpr) : (Int × Nat) × VJPExpr :=
-  match e with
-  | .binop "*" (.lit n d) rest => ((n, d), rest)
-  | .binop "*" rest (.lit n d) => ((n, d), rest)
-  | .unop "-" rest => ((-1, 1), rest)
-  | _ => ((1, 1), e)
+    let g := Nat.gcd n.natAbs d
+    if Nat.ble g 1 then .lit n d else .lit (n / Int.ofNat g) (d / g)
 
 def vjpAddRat (r1 r2 : Int × Nat) : Int × Nat :=
   let (n1, d1) := r1
   let (n2, d2) := r2
-  if d1 == 0 || d2 == 0 then (0, 1)
+  if Nat.beq d1 0 || Nat.beq d2 0 then (0, 1)
+  else if intEq n1 0 then (n2, d2)
+  else if intEq n2 0 then (n1, d1)
+  else if Nat.beq d1 d2 then
+    let num := n1 + n2
+    if intEq num 0 then (0, 1)
+    else if Nat.beq d1 1 then (num, 1)
+    else
+      let g := Nat.gcd num.natAbs d1
+      if Nat.ble g 1 then (num, d1) else (num / Int.ofNat g, d1 / g)
   else
     let num := n1 * Int.ofNat d2 + n2 * Int.ofNat d1
+    if intEq num 0 then (0, 1)
+    else
+      let den := d1 * d2
+      let g := Nat.gcd num.natAbs den
+      if Nat.ble g 1 then (num, den) else (num / Int.ofNat g, den / g)
+
+def vjpMulRat (r1 r2 : Int × Nat) : Int × Nat :=
+  let (n1, d1) := r1
+  let (n2, d2) := r2
+  if Nat.beq d1 0 || Nat.beq d2 0 || intEq n1 0 || intEq n2 0 then (0, 1)
+  else if intEq n1 1 && Nat.beq d1 1 then (n2, d2)
+  else if intEq n2 1 && Nat.beq d2 1 then (n1, d1)
+  else if intEq n1 (-1) && Nat.beq d1 1 then (-n2, d2)
+  else if intEq n2 (-1) && Nat.beq d2 1 then (-n1, d1)
+  else if Nat.beq d1 1 && Nat.beq d2 1 then (n1 * n2, 1)
+  else
+    let num := n1 * n2
     let den := d1 * d2
-    let g := vjpGcd num.natAbs den
-    if g == 0 then (0, 1) else (num / Int.ofNat g, den / g)
+    let g := Nat.gcd num.natAbs den
+    if Nat.ble g 1 then (num, den) else (num / Int.ofNat g, den / g)
 
-def vjpCombineLikeTerms : List VJPExpr → List VJPExpr
-  | [] => []
-  | e :: rest =>
-    let (r0, b0) := vjpSplitCoeff e
-    let rec insertTerm (acc : List ((Int × Nat) × VJPExpr)) (r : Int × Nat) (b : VJPExpr) :
-        List ((Int × Nat) × VJPExpr) :=
-      match acc with
-      | [] => [(r, b)]
-      | (ra, ba) :: tl =>
-        if ba == b then (vjpAddRat ra r, ba) :: tl
-        else (ra, ba) :: insertTerm tl r b
-    let grouped := rest.foldl (fun acc x =>
-      let (rx, bx) := vjpSplitCoeff x
-      insertTerm acc rx bx) [(r0, b0)]
-    grouped.filterMap fun ((n, d), b) =>
-      if n == 0 then none
-      else if n == 1 && d == 1 then some b
-      else if n == -1 && d == 1 then some (.unop "-" b)
-      else some (.binop "*" (vjpNormRat n d) b)
+def vjpMergeStep {α : Type} (cmp : α → α → Ordering) (x : α) (recXs : List α → List α) :
+    List α → List α
+  | [] => x :: recXs []
+  | y :: ys =>
+    match cmp x y with
+    | .gt => y :: vjpMergeStep cmp x recXs ys
+    | _ => x :: recXs (y :: ys)
 
-/-- Pure kernel-reducible algebraic normalizer for `VJPExpr`.
-    Normalizes additive/multiplicative identities, associative/commutative ordering,
-    duplicate-term folding (`a + a = 2 * a`), and redundant same-condition masks. -/
-def normVJPExprStep : Nat → VJPExpr → VJPExpr
-  | 0, e => e
-  | fuel + 1, e =>
-    match e with
-    | .lit n d => vjpNormRat n d
-    | .var nm => .var nm
-    | .load tn ixs => .load tn ixs
-    | .structOp k args => .structOp k (args.map (normVJPExprStep fuel))
-    | .clamp x lo hi =>
-      .clamp (normVJPExprStep fuel x) (normVJPExprStep fuel lo) (normVJPExprStep fuel hi)
-    | .mask c t f =>
-      let c' := normVJPExprStep fuel c
-      let t' := normVJPExprStep fuel (vjpStripNestedMask c' t)
-      let f' := normVJPExprStep fuel f
-      if t' == f' then t'
-      else if vjpIsZero t' && vjpIsZero f' then vjpZero
-      else .mask c' t' f'
-    | .unop op a =>
-      let a' := normVJPExprStep fuel a
-      if op == "-" then
-        match a' with
-        | .lit n d => vjpNormRat (-n) d
-        | .unop "-" inner => inner
-        | _ => .unop "-" a'
-      else if op == "f32" || op == "f16" || op == "bf16" || op == "lift_lse" then a'
-      else .unop op a'
-    | .binop op l r =>
-      let l' := normVJPExprStep fuel l
-      let r' := normVJPExprStep fuel r
-      if op == "+" then
-        let flat := (vjpFlattenOp "+" l' ++ vjpFlattenOp "+" r').filter (fun x => !vjpIsZero x)
-        let combined := vjpCombineLikeTerms (vjpSortExprs flat)
-        vjpRebuildOp "+" vjpZero (vjpSortExprs combined)
-      else if op == "-" then
-        if vjpIsZero r' then l'
-        else if vjpIsZero l' then normVJPExprStep fuel (.unop "-" r')
-        else if l' == r' then vjpZero
-        else .binop "-" l' r'
-      else if op == "*" then
-        let flat := vjpFlattenOp "*" l' ++ vjpFlattenOp "*" r'
-        if flat.any vjpIsZero then vjpZero
-        else
-          let (numAcc, denAcc, rest) := flat.foldl (fun (na, da, acc) x =>
-            match x with
-            | .lit n d =>
-              let num := na * n
-              let den := da * d
-              let g := vjpGcd num.natAbs den
-              if g == 0 then (0, 1, acc) else (num / Int.ofNat g, den / g, acc)
-            | _ => (na, da, x :: acc)) (1, 1, [])
-          if numAcc == 0 then vjpZero
-          else
-            let sortedRest := vjpSortExprs rest
-            let factors :=
-              if numAcc == 1 && denAcc == 1 then sortedRest
-              else if sortedRest.isEmpty then [vjpNormRat numAcc denAcc]
-              else vjpNormRat numAcc denAcc :: sortedRest
-            vjpRebuildOp "*" vjpOne factors
-      else if op == "/" then
-        if vjpIsZero l' then vjpZero
-        else if vjpIsOne r' then l'
-        else .binop "/" l' r'
-      else .binop op l' r'
+def vjpMergeBy {α : Type} (cmp : α → α → Ordering) : List α → List α → List α
+  | [], ys => ys
+  | x :: xs, ys => vjpMergeStep cmp x (vjpMergeBy cmp xs) ys
 
-def normVJPExpr (e : VJPExpr) : VJPExpr :=
-  normVJPExprStep 16 e
+def vjpSplitAcc {α : Type} : List α → List α → List α → List α × List α
+  | [], l, r => (l, r)
+  | x :: xs, l, r => vjpSplitAcc xs r (x :: l)
 
-/-- Authoritative Lean-side symbolic reverse-mode AD over `VJPExpr`. -/
-def leanReverseDiff (targetT : String) (e : VJPExpr) (g : VJPExpr) : VJPExpr :=
+def vjpSortExprsFuel : Nat → List VJPExpr → List VJPExpr
+  | 0, xs => xs
+  | fuel + 1, xs =>
+    match xs with
+    | [] => []
+    | [x] => [x]
+    | [x, y] => match vjpExprCmp x y with | .gt => [y, x] | _ => [x, y]
+    | _ =>
+      let (l, r) := vjpSplitAcc xs [] []
+      vjpMergeBy vjpExprCmp (vjpSortExprsFuel fuel l) (vjpSortExprsFuel fuel r)
+
+def vjpSortExprs (xs : List VJPExpr) : List VJPExpr :=
+  vjpSortExprsFuel 32 xs
+
+def vjpFlattenOpAcc (op : VJPBinOp) (acc : List VJPExpr) : VJPExpr → List VJPExpr
+  | .binop op' l r =>
+    if Nat.beq op'.ctorIdx op.ctorIdx then
+      vjpFlattenOpAcc op (vjpFlattenOpAcc op acc r) l
+    else .binop op' l r :: acc
+  | e => e :: acc
+
+def vjpFlattenOp (op : VJPBinOp) (e : VJPExpr) : List VJPExpr :=
+  vjpFlattenOpAcc op [] e
+
+def vjpRebuildOp (op : VJPBinOp) (emptyVal : VJPExpr) : List VJPExpr → VJPExpr
+  | [] => emptyVal
+  | [x] => x
+  | x :: xs => xs.foldl (fun acc y => .binop op acc y) x
+
+def vjpSplitCoeff (e : VJPExpr) : (Int × Nat) × VJPExpr :=
   match e with
-  | .lit _ _ | .var _ | .structOp _ _ => vjpZero
-  | .load tn _ => if tn == targetT then g else vjpZero
-  | .unop op a =>
-    if !vjpExprContainsTensor targetT a then vjpZero
-    else if op == "stop_grad" || op == "i32" || op == "i8" || op == "u8" || op == "!" ||
-            op == "isfinite" || op == "isnan" || op == "isinf" then vjpZero
-    else if op == "-" then leanReverseDiff targetT a (.unop "-" g)
-    else if op == "f32" || op == "f16" || op == "bf16" || op == "f8e4m3" || op == "f8e5m2" ||
-            op == "lift_lse" then leanReverseDiff targetT a g
-    else if op == "exp" || op == "expm1" then
-      leanReverseDiff targetT a (.binop "*" g (.unop "exp" a))
-    else if op == "log" then
-      leanReverseDiff targetT a (.binop "/" g a)
-    else if op == "log1p" then
-      leanReverseDiff targetT a (.binop "/" g (.binop "+" vjpOne a))
-    else if op == "sqrt" then
-      let safeY := .binop "max" (.mask (.binop ">" a vjpZero) (.unop "sqrt" a) vjpOne) (.lit 1 1000000000000000000000000000000)
-      leanReverseDiff targetT a (.mask (.binop ">" a vjpZero) (.binop "/" (.binop "*" g (.lit 1 2)) safeY) vjpZero)
-    else if op == "rsqrt" then
-      let y := .unop "rsqrt" a
-      leanReverseDiff targetT a (.binop "*" (.binop "*" (.lit (-1) 2) g) (.binop "*" y (.binop "*" y y)))
-    else if op == "tanh" then
-      let y := .unop "tanh" a
-      leanReverseDiff targetT a (.binop "*" g (.binop "-" vjpOne (.binop "*" y y)))
-    else if op == "sigmoid" then
-      let y := .unop "sigmoid" a
-      leanReverseDiff targetT a (.binop "*" g (.binop "*" y (.binop "-" vjpOne y)))
-    else if op == "softplus" then
-      leanReverseDiff targetT a (.binop "*" g (.unop "sigmoid" a))
-    else if op == "logsigmoid" then
-      leanReverseDiff targetT a (.binop "*" g (.binop "-" vjpOne (.unop "sigmoid" a)))
-    else if op == "sin" then
-      leanReverseDiff targetT a (.binop "*" g (.unop "cos" a))
-    else if op == "cos" then
-      leanReverseDiff targetT a (.binop "*" (.unop "-" g) (.unop "sin" a))
-    else if op == "abs" then
-      leanReverseDiff targetT a (.mask (.binop ">" a vjpZero) g (.mask (.binop "<" a vjpZero) (.unop "-" g) vjpZero))
-    else vjpZero
-  | .binop op l r =>
-    let ld := vjpExprContainsTensor targetT l
-    let rd := vjpExprContainsTensor targetT r
-    if !ld && !rd then vjpZero
-    else if op == "+" then
-      .binop "+" (if ld then leanReverseDiff targetT l g else vjpZero)
-                 (if rd then leanReverseDiff targetT r g else vjpZero)
-    else if op == "-" then
-      .binop "+" (if ld then leanReverseDiff targetT l g else vjpZero)
-                 (if rd then leanReverseDiff targetT r (.unop "-" g) else vjpZero)
-    else if op == "*" || op == "dequant" then
-      .binop "+" (if ld then leanReverseDiff targetT l (.binop "*" g r) else vjpZero)
-                 (if rd then leanReverseDiff targetT r (.binop "*" g l) else vjpZero)
-    else if op == "/" then
-      .binop "+" (if ld then leanReverseDiff targetT l (.binop "/" g r) else vjpZero)
-                 (if rd then leanReverseDiff targetT r (.unop "-" (.binop "/" (.binop "*" g l) (.binop "*" r r))) else vjpZero)
-    else if op == "pow" then
-      let dl :=
-        if !ld then vjpZero
-        else match r with
-          | .lit 0 _ => vjpZero
-          | .lit 1 1 => leanReverseDiff targetT l g
-          | .lit 2 1 => leanReverseDiff targetT l (.binop "*" g (.binop "*" (.lit 2 1) l))
-          | .lit 3 1 => leanReverseDiff targetT l (.binop "*" g (.binop "*" (.lit 3 1) (.binop "*" l l)))
-          | .lit p 1 => leanReverseDiff targetT l (.binop "*" g (.binop "*" (.lit p 1) (.binop "pow" l (.lit (p - 1) 1))))
-          | _ => leanReverseDiff targetT l (.binop "*" g (.binop "*" r (.binop "pow" l (.binop "-" r vjpOne))))
-      let dr :=
-        if !rd then vjpZero
+  | .lit n d => ((n, d), vjpOne)
+  | .binop .mul (.lit n d) rest => ((n, d), rest)
+  | .binop .mul rest (.lit n d) => ((n, d), rest)
+  | .binop .div (.binop .mul (.lit n d) num) den => ((n, d), .binop .div num den)
+  | .binop .div (.lit n d) den => ((n, d), .binop .div vjpOne den)
+  | .unop .neg rest => ((-1, 1), rest)
+  | _ => ((1, 1), e)
+
+def vjpScaleBase (n : Int) (d : Nat) (b : VJPExpr) : VJPExpr :=
+  if vjpIsOne b then vjpNormRat n d
+  else if intEq n 1 && Nat.beq d 1 then b
+  else match b with
+    | .binop .div num den =>
+      let num' := if vjpIsOne num then vjpNormRat n d else .binop .mul (vjpNormRat n d) num
+      .binop .div num' den
+    | _ => .binop .mul (vjpNormRat n d) b
+
+def vjpCmpTerm (a b : (Int × Nat) × VJPExpr) : Ordering :=
+  vjpExprCmp a.2 b.2
+
+def vjpSortTermsFuel : Nat → List ((Int × Nat) × VJPExpr) → List ((Int × Nat) × VJPExpr)
+  | 0, xs => xs
+  | fuel + 1, xs =>
+    match xs with
+    | [] => []
+    | [x] => [x]
+    | [x, y] => match vjpExprCmp x.2 y.2 with | .gt => [y, x] | _ => [x, y]
+    | _ =>
+      let (l, r) := vjpSplitAcc xs [] []
+      vjpMergeBy vjpCmpTerm (vjpSortTermsFuel fuel l) (vjpSortTermsFuel fuel r)
+
+/-- O(N) adjacent like-term fusion on base-sorted terms (replaces O(N^2) linear scan). -/
+def vjpFuseSortedTerms : List ((Int × Nat) × VJPExpr) → List VJPExpr
+  | [] => []
+  | (r0, b0) :: rest =>
+    let rec go (rc : Int × Nat) (bc : VJPExpr) : List ((Int × Nat) × VJPExpr) → List VJPExpr
+      | [] => if intEq rc.1 0 then [] else [vjpScaleBase rc.1 rc.2 bc]
+      | (rn, bn) :: tl =>
+        if vjpExprEq bc bn then go (vjpAddRat rc rn) bc tl
         else
-          let y := .mask (.binop ">" l vjpZero) (.binop "pow" l r) vjpZero
-          let sa := .binop "max" l (.lit 1 1000000000000000000000000000000)
-          leanReverseDiff targetT r (.mask (.binop ">" l vjpZero) (.binop "*" (.binop "*" g y) (.unop "log" sa)) vjpZero)
-      .binop "+" dl dr
-    else vjpZero
-  | .mask c t f =>
-    let td := vjpExprContainsTensor targetT t
-    let fd := vjpExprContainsTensor targetT f
-    let dt := if td then .mask c (leanReverseDiff targetT t (.mask c g vjpZero)) vjpZero else vjpZero
-    let df := if fd then .mask (.unop "!" c) (leanReverseDiff targetT f (.mask (.unop "!" c) g vjpZero)) vjpZero else vjpZero
-    .binop "+" dt df
-  | .clamp x lo hi =>
-    let xd := vjpExprContainsTensor targetT x
-    let lod := vjpExprContainsTensor targetT lo
-    let hid := vjpExprContainsTensor targetT hi
-    let dx :=
-      if xd && !lod && !hid then
-        leanReverseDiff targetT x (.mask (.binop "&&" (.binop ">=" x lo) (.binop "<=" x hi)) g vjpZero)
-      else vjpZero
-    let dlo := if lod then leanReverseDiff targetT lo (.mask (.binop "<" x lo) g vjpZero) else vjpZero
-    let dhi := if hid then leanReverseDiff targetT hi (.mask (.binop ">" x hi) g vjpZero) else vjpZero
-    .binop "+" dx (.binop "+" dlo dhi)
+          let tail := go rn bn tl
+          if intEq rc.1 0 then tail else vjpScaleBase rc.1 rc.2 bc :: tail
+    go r0 b0 rest
+
+def vjpCombineLikeTerms (terms : List VJPExpr) : List VJPExpr :=
+  match terms with
+  | [] => []
+  | [x] => if vjpIsZero x then [] else [x]
+  | _ => vjpFuseSortedTerms (vjpSortTermsFuel 32 (terms.map vjpSplitCoeff))
 
 mutual
-/-- Extract every `VJPRuleKind` that MUST be witnessed in `obs` for a forward expression
-    differentiated w.r.t. active tensors `wrts`. -/
-def collectRequiredRules (wrts : List String) : VJPExpr → List VJPRuleKind
-  | .lit _ _ | .var _ => []
-  | .load tn _ => if wrts.contains tn then [.identity] else []
-  | .unop op a =>
-    let dep := wrts.any (fun w => vjpExprContainsTensor w a)
-    if !dep then []
-    else if op == "stop_grad" then []
-    else
-      let r :=
-        if vjpExprHasStructOp a then []
-        else match op with
-          | "-" => [.neg]
-          | "exp" => [.exp]
-          | "expm1" => [.expm1]
-          | "log" => [.log]
-          | "log1p" => [.log1p]
-          | "sqrt" => [.sqrt]
-          | "rsqrt" => [.rsqrt]
-          | "tanh" => [.tanh]
-          | "sigmoid" => [.sigmoid]
-          | "softplus" => [.softplus]
-          | "logsigmoid" => [.logsigmoid]
-          | "erf" => [.erf]
-          | "sin" => [.sin]
-          | "cos" => [.cos]
-          | "abs" => [.abs]
-          | _ => []
-      r ++ collectRequiredRules wrts a
-  | .binop op l r =>
-    if op == "straight_through" then
-      let rd := wrts.any (fun w => vjpExprContainsTensor w r)
-      if rd then [.ste] ++ collectRequiredRules wrts r else []
-    else if op == "quant_i8" || op == "quant_f8e4m3" || op == "quant_f8e5m2" then
-      []
-    else
-      let ld := wrts.any (fun w => vjpExprContainsTensor w l)
-      let rd := wrts.any (fun w => vjpExprContainsTensor w r)
-      if !ld && !rd then []
-      else
-        let absorbed := vjpExprHasStructOp l || vjpExprHasStructOp r
-        let rk :=
-          if absorbed then []
-          else match op with
-            | "+" => [.add]
-            | "-" => [.sub]
-            | "*" | "dequant" => [.mul]
-            | "/" => [.div]
-            | "pow" => [.pow]
-            | "max" => [.maxOp]
-            | "min" => [.minOp]
-            | _ => []
-        rk ++ (if ld then collectRequiredRules wrts l else []) ++ (if rd then collectRequiredRules wrts r else [])
-  | .mask _ t f =>
-    let td := wrts.any (fun w => vjpExprContainsTensor w t)
-    let fd := wrts.any (fun w => vjpExprContainsTensor w f)
-    if !td && !fd then []
-    else [.mask] ++ (if td then collectRequiredRules wrts t else []) ++ (if fd then collectRequiredRules wrts f else [])
-  | .clamp x lo hi =>
-    let dep := wrts.any (fun w => vjpExprContainsTensor w x || vjpExprContainsTensor w lo || vjpExprContainsTensor w hi)
-    if !dep then []
-    else [.clamp] ++ collectRequiredRules wrts x ++ collectRequiredRules wrts lo ++ collectRequiredRules wrts hi
-  | .structOp kind args =>
-    let rk := match kind with
-      | "contract" => []
-      | "OnlineSoftmax" => [.onlineSoftmax]
-      | "OnlineLSE" => [.onlineLSE]
-      | "Sum" => [.sumReduce]
-      | "SumVec" => [.sumVec]
-      | "Max" => [.maxReduce]
-      | "Min" => [.minReduce]
-      | "ScanSum" => [.scanSum]
-      | "RecurrentFor" => [.recurrentFor]
-      | _ => []
-    rk ++ collectRequiredRulesList wrts args
+def vjpStripMaskTrue (cond : VJPExpr) : VJPExpr → VJPExpr
+  | .mask c t f =>
+    if c == cond then vjpStripMaskTrue cond t
+    else .mask c (vjpStripMaskTrue cond t) (vjpStripMaskTrue cond f)
+  | .unop op a => .unop op (vjpStripMaskTrue cond a)
+  | .binop op l r => .binop op (vjpStripMaskTrue cond l) (vjpStripMaskTrue cond r)
+  | .clamp x lo hi => .clamp (vjpStripMaskTrue cond x) (vjpStripMaskTrue cond lo) (vjpStripMaskTrue cond hi)
+  | .safeIdx op idx b => .safeIdx op (vjpStripMaskTrue cond idx) b
+  | .load tn ixs => .load tn (vjpStripMaskTrueList cond ixs)
+  | e => e
 
-def collectRequiredRulesList (wrts : List String) : List VJPExpr → List VJPRuleKind
+def vjpStripMaskTrueList (cond : VJPExpr) : List VJPExpr → List VJPExpr
   | [] => []
-  | x :: xs => collectRequiredRules wrts x ++ collectRequiredRulesList wrts xs
+  | x :: xs => vjpStripMaskTrue cond x :: vjpStripMaskTrueList cond xs
 end
 
-/-- Can `leanReverseDiff` compute an exact closed-form expression for `e`? -/
-def isExactAlgebraicVJPExpr : VJPExpr → Bool
-  | .lit _ _ | .var _ | .load _ _ => true
-  | .unop op a =>
-    (op == "-" || op == "exp" || op == "expm1" || op == "log" || op == "log1p" ||
-     op == "sqrt" || op == "rsqrt" || op == "tanh" || op == "sigmoid" || op == "softplus" ||
-     op == "logsigmoid" || op == "sin" || op == "cos" || op == "abs" || op == "stop_grad" ||
-     op == "f32" || op == "f16" || op == "bf16" || op == "lift_lse" || op == "!") &&
-    isExactAlgebraicVJPExpr a
-  | .binop op l r =>
-    (op == "+" || op == "-" || op == "*" || op == "/" || op == "pow" || op == "dequant" ||
-     op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=" ||
-     op == "&&" || op == "||") &&
-    isExactAlgebraicVJPExpr l && isExactAlgebraicVJPExpr r
-  | .mask c t f =>
-    isExactAlgebraicVJPExpr c && isExactAlgebraicVJPExpr t && isExactAlgebraicVJPExpr f
-  | .clamp x lo hi =>
-    isExactAlgebraicVJPExpr x && isExactAlgebraicVJPExpr lo && isExactAlgebraicVJPExpr hi
-  | .structOp _ _ => false
+def mkAnd (a b : VJPExpr) : VJPExpr :=
+  let flat := vjpFlattenOp .land a ++ vjpFlattenOp .land b
+  let sorted := vjpSortExprs flat
+  let rec dedup : List VJPExpr → List VJPExpr
+    | [] => []
+    | [x] => [x]
+    | x :: y :: rest => if x == y then dedup (y :: rest) else x :: dedup (y :: rest)
+  vjpRebuildOp .land vjpOne (dedup sorted)
 
-/-- Lookup helper for `(String × VJPExpr)` association lists. -/
-def lookupVJPExpr (xs : List (String × VJPExpr)) (k : String) : Option VJPExpr :=
+def mkOr (a b : VJPExpr) : VJPExpr :=
+  let flat := vjpFlattenOp .lor a ++ vjpFlattenOp .lor b
+  let sorted := vjpSortExprs flat
+  let rec dedup : List VJPExpr → List VJPExpr
+    | [] => []
+    | [x] => [x]
+    | x :: y :: rest => if x == y then dedup (y :: rest) else x :: dedup (y :: rest)
+  vjpRebuildOp .lor vjpZero (dedup sorted)
+
+def mkAddList (terms : List VJPExpr) : VJPExpr :=
+  let flat := (terms.flatMap (vjpFlattenOp .add)).filter (fun x => !vjpIsZero x)
+  match flat with
+  | [] => vjpZero
+  | [x] => x
+  | _ => vjpRebuildOp .add vjpZero (vjpSortExprs (vjpCombineLikeTerms flat))
+
+def mkAdd (l r : VJPExpr) : VJPExpr :=
+  match l with
+  | .lit 0 _ => r
+  | _ => match r with
+    | .lit 0 _ => l
+    | _ => mkAddList [l, r]
+
+def mkMulFlat (factors : List VJPExpr) : VJPExpr :=
+  let flat := factors.flatMap (vjpFlattenOp .mul)
+  if flat.any vjpIsZero then vjpZero
+  else
+    let (na, da, rest) := flat.foldl (fun (na, da, acc) x =>
+      match x with
+      | .lit n d =>
+        let (n', d') := vjpMulRat (na, da) (n, d)
+        (n', d', acc)
+      | _ => (na, da, x :: acc)) (1, 1, [])
+    if intEq na 0 then vjpZero
+    else
+      let sortedRest := vjpSortExprs rest
+      if intEq na 1 && Nat.beq da 1 then vjpRebuildOp .mul vjpOne sortedRest
+      else if sortedRest.isEmpty then vjpNormRat na da
+      else .binop .mul (vjpNormRat na da) (vjpRebuildOp .mul vjpOne sortedRest)
+
+def mkMaskCore : Nat → VJPExpr → VJPExpr → VJPExpr → VJPExpr
+  | 0, c, t, f => .mask c t f
+  | fuel + 1, c, t, f =>
+    let t' := vjpStripMaskTrue c t
+    if vjpExprEq t' f then t'
+    else match f with
+      | .lit 0 _ =>
+        match t' with
+        | .lit 0 _ => vjpZero
+        | .binop .add _ _ =>
+          mkAddList ((vjpFlattenOp .add t').map (fun ti => mkMaskCore fuel c ti vjpZero))
+        | .mask c2 t2 (.lit 0 _) =>
+          if vjpExprEq c c2 then mkMaskCore fuel c t2 vjpZero
+          else mkMaskCore fuel (mkAnd c c2) t2 vjpZero
+        | _ => .mask c t' vjpZero
+      | _ => .mask c t' f
+
+def mkMask (c t f : VJPExpr) : VJPExpr := mkMaskCore 8 c t f
+
+-- Fast O(budget) node-budget check: avoids exponentially distributing a sum over huge subtrees.
+mutual
+def vjpNodeBudget : Nat → VJPExpr → Nat
+  | 0, _ => 0
+  | b + 1, .lit _ _ | b + 1, .var _ | b + 1, .unsupported _ => b
+  | b + 1, .load _ ixs => vjpListNodeBudget b ixs
+  | b + 1, .safeIdx _ idx _ => vjpNodeBudget b idx
+  | b + 1, .unop _ a => vjpNodeBudget b a
+  | b + 1, .binop _ l r => vjpNodeBudget (vjpNodeBudget b l) r
+  | b + 1, .mask c t f => vjpNodeBudget (vjpNodeBudget (vjpNodeBudget b c) t) f
+  | b + 1, .clamp x lo hi => vjpNodeBudget (vjpNodeBudget (vjpNodeBudget b x) lo) hi
+  | b + 1, .letBind _ r bd => vjpNodeBudget (vjpNodeBudget b r) bd
+  | b + 1, .contract _ _ lp _ rp => vjpListNodeBudget (vjpListNodeBudget b lp) rp
+  | _, _ => 0
+
+def vjpListNodeBudget : Nat → List VJPExpr → Nat
+  | 0, _ => 0
+  | b, [] => b
+  | b, x :: xs => vjpListNodeBudget (vjpNodeBudget b x) xs
+end
+
+def vjpIsSmallForDist (budget : Nat) (e : VJPExpr) : Bool :=
+  !Nat.beq (vjpNodeBudget budget e) 0
+
+mutual
+def mkMulFuel : Nat → VJPExpr → VJPExpr → VJPExpr
+  | 0, l, r => mkMulFlat [l, r]
+  | fuel + 1, l, r =>
+    match l with
+    | .lit 0 _ => vjpZero
+    | .lit 1 1 => r
+    | .mask c t (.lit 0 _) => mkMask c (mkMulFuel fuel t r) vjpZero
+    | .binop .div n d => mkDivFuel fuel (mkMulFuel fuel n r) d
+    | _ =>
+      match r with
+      | .lit 0 _ => vjpZero
+      | .lit 1 1 => l
+      | .mask c t (.lit 0 _) => mkMask c (mkMulFuel fuel l t) vjpZero
+      | .binop .div n d => mkDivFuel fuel (mkMulFuel fuel l n) d
+      | _ =>
+        match l, r with
+        | .binop .add _ _, .binop .add _ _ =>
+          if vjpIsSmallForDist 10 r then
+            let rs := vjpFlattenOp .add r
+            if Nat.ble rs.length 8 then
+              mkAddList (rs.map fun rj => mkMulFuel fuel l rj)
+            else mkMulFlat [l, r]
+          else if vjpIsSmallForDist 10 l then
+            let ls := vjpFlattenOp .add l
+            if Nat.ble ls.length 8 then
+              mkAddList (ls.map fun li => mkMulFuel fuel li r)
+            else mkMulFlat [l, r]
+          else mkMulFlat [l, r]
+        | .binop .add _ _, _ =>
+          if vjpIsSmallForDist 10 r || vjpIsSmallForDist 10 l then
+            let ls := vjpFlattenOp .add l
+            if Nat.ble ls.length 8 then
+              mkAddList (ls.map fun li => mkMulFuel fuel li r)
+            else mkMulFlat [l, r]
+          else mkMulFlat [l, r]
+        | _, .binop .add _ _ =>
+          if vjpIsSmallForDist 10 l || vjpIsSmallForDist 10 r then
+            let rs := vjpFlattenOp .add r
+            if Nat.ble rs.length 8 then
+              mkAddList (rs.map fun rj => mkMulFuel fuel l rj)
+            else mkMulFlat [l, r]
+          else mkMulFlat [l, r]
+        | _, _ => mkMulFlat [l, r]
+
+def mkDivFuel : Nat → VJPExpr → VJPExpr → VJPExpr
+  | 0, l, r => .binop .div l r
+  | fuel + 1, l, r =>
+    match l with
+    | .lit 0 _ => vjpZero
+    | _ =>
+      match r with
+      | .lit 1 1 => l
+      | .lit 0 _ => .binop .div l r
+      | .lit n d =>
+        let inv := match n with
+          | .negSucc _ => vjpNormRat (-Int.ofNat d) n.natAbs
+          | .ofNat _ => vjpNormRat (Int.ofNat d) n.natAbs
+        mkMulFuel fuel l inv
+      | _ =>
+        match l with
+        | .mask c t (.lit 0 _) => mkMask c (mkDivFuel fuel t r) vjpZero
+        | .binop .div n d => mkDivFuel fuel n (mkMulFuel fuel d r)
+        | .binop .add _ _ =>
+          if vjpIsSmallForDist 10 r then
+            let ls := vjpFlattenOp .add l
+            if Nat.ble ls.length 12 then
+              mkAddList (ls.map fun li => mkDivFuel fuel li r)
+            else .binop .div l r
+          else .binop .div l r
+        | _ => .binop .div l r
+end
+
+def mkMul (l r : VJPExpr) : VJPExpr := mkMulFuel 12 l r
+def mkDiv (l r : VJPExpr) : VJPExpr := mkDivFuel 12 l r
+def mkNeg (a : VJPExpr) : VJPExpr := mkMul (.lit (-1) 1) a
+def mkSub (l r : VJPExpr) : VJPExpr := mkAdd l (mkNeg r)
+
+/-- Canonical `Nat` ID namespaces (disjoint from user IDs `< 10000`). -/
+def canonBinderId (h : Nat) : Nat := 10000 + h
+def canonTmpId    (d : Nat) : Nat := 20000 + d
+def canonTgtId    (k : Nat) : Nat := 30000 + k
+def canonScatId   (k : Nat) : Nat := 40000 + k
+def freshLoopId   (loops : List (Nat × Nat)) (salt : Nat) : Nat := 50000 + salt * 100 + loops.length
+def statePrevId   (stIdx : Nat) : Nat := 60000 + stIdx
+def stateAdjInId  (stIdx : Nat) : Nat := 70000 + stIdx
+
+def mkFoldSumCanonical (v : Nat) (b : Nat) (body : VJPExpr) : VJPExpr :=
+  let bv := canonBinderId (vjpBinderHeight body)
+  .foldSum bv b (if v == bv then body else substVJP v (.var bv) body)
+
+def partitionByFreeVar (v : Nat) : List VJPExpr → List VJPExpr × List VJPExpr
+  | [] => ([], [])
+  | x :: xs =>
+    let (inv, dep) := partitionByFreeVar v xs
+    if vjpHasFreeVar v x then (inv, x :: dep) else (x :: inv, dep)
+
+def mkFoldSumNoSwap : Nat → Nat → Nat → VJPExpr → VJPExpr
+  | 0, v, b, body => mkFoldSumCanonical v b body
+  | fuel + 1, v, b, body =>
+    if vjpIsZero body then vjpZero
+    else match body with
+      | .binop .add _ _ =>
+        mkAddList ((vjpFlattenOp .add body).map fun ti => mkFoldSumNoSwap fuel v b ti)
+      | .binop .div num den =>
+        if !vjpHasFreeVar v den then
+          mkDiv (mkFoldSumNoSwap fuel v b num) den
+        else mkFoldSumCanonical v b body
+      | .mask c t f =>
+        if vjpIsZero f && !vjpHasFreeVar v c then
+          mkMask c (mkFoldSumNoSwap fuel v b t) vjpZero
+        else mkFoldSumCanonical v b body
+      | _ =>
+        let factors := vjpFlattenOp .mul body
+        let (invF, depF) := partitionByFreeVar v factors
+        if !invF.isEmpty && !depF.isEmpty then
+          mkMul (mkMulFlat invF) (mkFoldSumNoSwap fuel v b (mkMulFlat depF))
+        else if depF.isEmpty && !invF.isEmpty && !vjpIsOne body then
+          mkMul (mkMulFlat invF) (mkFoldSumCanonical v b vjpOne)
+        else
+          mkFoldSumCanonical v b body
+
+def splitFirstFoldSum : List VJPExpr → Option (Nat × Nat × VJPExpr × List VJPExpr)
+  | [] => none
+  | .foldSum v2 b2 ib :: rest => some (v2, b2, ib, rest)
+  | x :: rest =>
+    match splitFirstFoldSum rest with
+    | none => none
+    | some (v2, b2, ib, rest') => some (v2, b2, ib, x :: rest')
+
+def extractInnerFoldSum (e : VJPExpr) : Option (Option VJPExpr × List VJPExpr × Nat × Nat × VJPExpr) :=
+  match e with
+  | .mask c inner f =>
+    if vjpIsZero f then
+      match splitFirstFoldSum (vjpFlattenOp .mul inner) with
+      | some (v2, b2, innerBody, rest) =>
+        if !vjpHasFreeVar v2 c && rest.all (fun x => !vjpHasFreeVar v2 x) then
+          some (some c, rest, v2, b2, innerBody)
+        else none
+      | none => none
+    else none
+  | _ =>
+    match splitFirstFoldSum (vjpFlattenOp .mul e) with
+    | some (v2, b2, innerBody, rest) =>
+      if rest.all (fun x => !vjpHasFreeVar v2 x) then
+        some (none, rest, v2, b2, innerBody)
+      else none
+    | none => none
+
+def mkFoldSum (v : Nat) (b : Nat) (body : VJPExpr) : VJPExpr :=
+  let base := mkFoldSumNoSwap 8 v b body
+  match base with
+  | .foldSum v1 b1 body1 =>
+    match extractInnerFoldSum body1 with
+    | some (mCond, outerFactors, v2, b2, innerBody) =>
+      match cmpNat b2 b1 with
+      | .gt => base
+      | .lt =>
+        let pushed0 := if outerFactors.isEmpty then innerBody else mkMul (mkMulFlat outerFactors) innerBody
+        let pushed := match mCond with | none => pushed0 | some c => mkMask c pushed0 vjpZero
+        mkFoldSumNoSwap 8 v2 b2 (mkFoldSumNoSwap 8 v1 b1 pushed)
+      | .eq =>
+        let pushed0 := if outerFactors.isEmpty then innerBody else mkMul (mkMulFlat outerFactors) innerBody
+        let pushed := match mCond with | none => pushed0 | some c => mkMask c pushed0 vjpZero
+        let swapped := mkFoldSumNoSwap 8 v2 b2 (mkFoldSumNoSwap 8 v1 b1 pushed)
+        match vjpExprCmp swapped base with | .lt => swapped | _ => base
+    | none => base
+  | other => other
+
+def mkFoldUnary (ctor : Nat → Nat → VJPExpr → VJPExpr) (v b : Nat) (body : VJPExpr) : VJPExpr :=
+  let bv := canonBinderId (vjpBinderHeight body)
+  ctor bv b (if v == bv then body else substVJP v (.var bv) body)
+
+def mkFoldLSE (v b : Nat) (g : Option VJPExpr) (body : VJPExpr) (fp : Bool) : VJPExpr :=
+  let bv := canonBinderId (max (vjpOptBinderHeight g) (vjpBinderHeight body))
+  let g' := g.map (fun x => if v == bv then x else substVJP v (.var bv) x)
+  let body' := if v == bv then body else substVJP v (.var bv) body
+  .foldLSE bv b g' body' fp
+
+def collectAddSpineAcc (neg : Bool) (acc : List (Bool × VJPExpr)) : VJPExpr → List (Bool × VJPExpr)
+  | .binop .add l r => collectAddSpineAcc neg (collectAddSpineAcc neg acc r) l
+  | .binop .sub l r => collectAddSpineAcc neg (collectAddSpineAcc (!neg) acc r) l
+  | .unop .neg a => collectAddSpineAcc (!neg) acc a
+  | e => (neg, e) :: acc
+
+/-- Single-pass, bottom-up, capture-free algebraic & alpha normalizer for `VJPExpr`. -/
+def normWithEnv : Nat → List (Nat × VJPExpr) → Nat → VJPExpr → VJPExpr
+  | 0, _, _, e => e
+  | fuel + 1, env, depth, e =>
+    match e with
+    | .lit n d => vjpNormRat n d
+    | .unsupported t => .unsupported t
+    | .var nm =>
+      match lookupSubstEnv env nm with
+      | some r => r
+      | none => .var nm
+    | .load tn ixs => .load tn (ixs.map (normWithEnv fuel env depth))
+    | .safeIdx op idx b => .safeIdx op (normWithEnv fuel env depth idx) b
+    | .clamp x lo hi =>
+      .clamp (normWithEnv fuel env depth x) (normWithEnv fuel env depth lo) (normWithEnv fuel env depth hi)
+    | .letBind nm rhs body =>
+      let rhs' := normWithEnv fuel env depth rhs
+      normWithEnv fuel ((nm, rhs') :: env) depth body
+    | .contract kDim lhsT lhsPref rhsT rhsPref =>
+      let lp' := lhsPref.map (normWithEnv fuel env depth)
+      let rp' := rhsPref.map (normWithEnv fuel env depth)
+      let kv := canonTmpId depth
+      let prod := mkMul (.load lhsT (lp' ++ [.var kv])) (.load rhsT (rp' ++ [.var kv]))
+      mkFoldSum kv kDim prod
+    | .mask c t f =>
+      let c' := normWithEnv fuel env depth c
+      let t' := normWithEnv fuel env depth t
+      let f' := normWithEnv fuel env depth f
+      mkMask c' t' f'
+    | .unop op a =>
+      let a' := normWithEnv fuel env depth a
+      match op with
+      | .neg => mkNeg a'
+      | .f32 | .f16 | .bf16 | .f8e4m3 | .f8e5m2 | .liftLse => a'
+      | .lnot =>
+        match a' with
+        | .unop .lnot inner => inner
+        | _ => .unop .lnot a'
+      | _ => .unop op a'
+    | .binop .add l r =>
+      let items := collectAddSpineAcc false (collectAddSpineAcc false [] r) l
+      let normed := items.map fun (isNeg, term) =>
+        let t' := normWithEnv fuel env depth term
+        if isNeg then mkNeg t' else t'
+      mkAddList normed
+    | .binop .sub l r =>
+      let items := collectAddSpineAcc false (collectAddSpineAcc true [] r) l
+      let normed := items.map fun (isNeg, term) =>
+        let t' := normWithEnv fuel env depth term
+        if isNeg then mkNeg t' else t'
+      mkAddList normed
+    | .binop op l r =>
+      let l' := normWithEnv fuel env depth l
+      let r' := normWithEnv fuel env depth r
+      match op with
+      | .mul | .dequant => mkMul l' r'
+      | .div => mkDiv l' r'
+      | .land => mkAnd l' r'
+      | .lor => mkOr l' r'
+      | .eq | .ne | .max | .min =>
+        match vjpExprCmp l' r' with
+        | .gt => .binop op r' l'
+        | _ => .binop op l' r'
+      | _ => .binop op l' r'
+    | .foldSum v b body | .foldSumVec v b body =>
+      let tmp := canonTmpId depth
+      let body' := normWithEnv fuel ((v, .var tmp) :: env) (depth + 1) body
+      mkFoldSum tmp b body'
+    | .foldMax v b body =>
+      let tmp := canonTmpId depth
+      let body' := normWithEnv fuel ((v, .var tmp) :: env) (depth + 1) body
+      mkFoldUnary .foldMax tmp b body'
+    | .foldMin v b body =>
+      let tmp := canonTmpId depth
+      let body' := normWithEnv fuel ((v, .var tmp) :: env) (depth + 1) body
+      mkFoldUnary .foldMin tmp b body'
+    | .foldArgMax v b body =>
+      let tmp := canonTmpId depth
+      let body' := normWithEnv fuel ((v, .var tmp) :: env) (depth + 1) body
+      mkFoldUnary .foldArgMax tmp b body'
+    | .foldArgMin v b body =>
+      let tmp := canonTmpId depth
+      let body' := normWithEnv fuel ((v, .var tmp) :: env) (depth + 1) body
+      mkFoldUnary .foldArgMin tmp b body'
+    | .foldLSE v b g body _ =>
+      let tmp := canonTmpId depth
+      let env' := (v, .var tmp) :: env
+      let g' := g.map (normWithEnv fuel env' (depth + 1))
+      let body' := normWithEnv fuel env' (depth + 1) body
+      mkFoldLSE tmp b g' body' false
+    | .onlineSoftmax kv b _d _vd g sc val =>
+      let tmpKv := canonTmpId depth
+      let envKv := (kv, .var tmpKv) :: env
+      let g' := g.map (normWithEnv fuel envKv (depth + 1))
+      let sc' := normWithEnv fuel envKv (depth + 1) sc
+      let val' := normWithEnv fuel envKv (depth + 1) val
+      let lse := mkFoldLSE tmpKv b g' sc' false
+      let pRaw := .unop .exp (mkSub sc' lse)
+      let term := match g' with
+        | none => mkMul pRaw val'
+        | some c => mkMask c (mkMul pRaw val') vjpZero
+      mkFoldSum tmpKv b term
+    | .scanSum v b incl rev rc body atIdx =>
+      let tmp := canonTmpId depth
+      let env' := (v, .var tmp) :: env
+      let rc' := rc.map (normWithEnv fuel env' (depth + 1))
+      let body' := normWithEnv fuel env' (depth + 1) body
+      let atIdx' := normWithEnv fuel env depth atIdx
+      let bv := canonBinderId (max (vjpOptBinderHeight rc') (vjpBinderHeight body'))
+      .scanSum bv b incl rev (rc'.map (substVJP tmp (.var bv))) (substVJP tmp (.var bv) body') atIdx'
+    | .scanLinRec v b incl rev rc gate inp atIdx =>
+      let tmp := canonTmpId depth
+      let env' := (v, .var tmp) :: env
+      let rc' := rc.map (normWithEnv fuel env' (depth + 1))
+      let gate' := normWithEnv fuel env' (depth + 1) gate
+      let inp' := normWithEnv fuel env' (depth + 1) inp
+      let atIdx' := normWithEnv fuel env depth atIdx
+      let bv := canonBinderId (max (vjpOptBinderHeight rc') (max (vjpBinderHeight gate') (vjpBinderHeight inp')))
+      .scanLinRec bv b incl rev
+        (rc'.map (substVJP tmp (.var bv)))
+        (substVJP tmp (.var bv) gate')
+        (substVJP tmp (.var bv) inp')
+        atIdx'
+    | .scanGRN v b incl rev rc gate inp atIdx =>
+      let tmp := canonTmpId depth
+      let env' := (v, .var tmp) :: env
+      let rc' := rc.map (normWithEnv fuel env' (depth + 1))
+      let gate' := normWithEnv fuel env' (depth + 1) gate
+      let inp' := normWithEnv fuel env' (depth + 1) inp
+      let atIdx' := normWithEnv fuel env depth atIdx
+      let bv := canonBinderId (max (vjpOptBinderHeight rc') (max (vjpBinderHeight gate') (vjpBinderHeight inp')))
+      .scanGRN bv b incl rev
+        (rc'.map (substVJP tmp (.var bv)))
+        (substVJP tmp (.var bv) gate')
+        (substVJP tmp (.var bv) inp')
+        atIdx'
+
+def normVJPExpr (e : VJPExpr) : VJPExpr :=
+  normWithEnv 512 [] 0 e
+
+/-! #### Fail-Closed Support Predicates (O(1) Enum Check!) -/
+
+mutual
+def isSupportedVJPExpr : VJPExpr → Bool
+  | .lit _ _ | .var _ => true
+  | .load _ ixs => isSupportedVJPExprList ixs
+  | .safeIdx _ idx _ => isSupportedVJPExpr idx
+  | .unop _ a => isSupportedVJPExpr a
+  | .binop _ l r => isSupportedVJPExpr l && isSupportedVJPExpr r
+  | .mask c t f => isSupportedVJPExpr c && isSupportedVJPExpr t && isSupportedVJPExpr f
+  | .clamp x lo hi => isSupportedVJPExpr x && isSupportedVJPExpr lo && isSupportedVJPExpr hi
+  | .letBind _ rhs body => isSupportedVJPExpr rhs && isSupportedVJPExpr body
+  | .contract _ _ lp _ rp => isSupportedVJPExprList lp && isSupportedVJPExprList rp
+  | .foldSum _ _ e | .foldSumVec _ _ e | .foldMax _ _ e | .foldMin _ _ e
+  | .foldArgMax _ _ e | .foldArgMin _ _ e => isSupportedVJPExpr e
+  | .foldLSE _ _ g e _ => isSupportedVJPExprOpt g && isSupportedVJPExpr e
+  | .onlineSoftmax _ _ _ _ g sc val =>
+    isSupportedVJPExprOpt g && isSupportedVJPExpr sc && isSupportedVJPExpr val
+  | .scanSum _ _ incl rev rc e a =>
+    (match rc with | none => true | some _ => incl && !rev) &&
+    isSupportedVJPExprOpt rc && isSupportedVJPExpr e && isSupportedVJPExpr a
+  | .scanLinRec _ _ incl _ rc g inp a | .scanGRN _ _ incl _ rc g inp a =>
+    incl && isSupportedVJPExprOpt rc && isSupportedVJPExpr g &&
+    isSupportedVJPExpr inp && isSupportedVJPExpr a
+  | .unsupported _ => false
+
+def isSupportedVJPExprList : List VJPExpr → Bool
+  | [] => true
+  | x :: xs => isSupportedVJPExpr x && isSupportedVJPExprList xs
+
+def isSupportedVJPExprOpt : Option VJPExpr → Bool
+  | none => true
+  | some x => isSupportedVJPExpr x
+end
+
+mutual
+def isSupportedFwdVJPExpr : VJPExpr → Bool
+  | .lit _ _ | .var _ => true
+  | .load _ ixs => isSupportedFwdVJPExprList ixs
+  | .safeIdx _ idx _ => isSupportedFwdVJPExpr idx
+  | .unop _ a => isSupportedFwdVJPExpr a
+  | .binop _ l r => isSupportedFwdVJPExpr l && isSupportedFwdVJPExpr r
+  | .mask c t f => isSupportedFwdVJPExpr c && isSupportedFwdVJPExpr t && isSupportedFwdVJPExpr f
+  | .clamp x lo hi => isSupportedFwdVJPExpr x && isSupportedFwdVJPExpr lo && isSupportedFwdVJPExpr hi
+  | .letBind _ rhs body => isSupportedFwdVJPExpr rhs && isSupportedFwdVJPExpr body
+  | .contract _ _ lp _ rp => isSupportedFwdVJPExprList lp && isSupportedFwdVJPExprList rp
+  | .foldSum _ _ e | .foldSumVec _ _ e | .foldMax _ _ e | .foldMin _ _ e
+  | .foldArgMax _ _ e | .foldArgMin _ _ e => isSupportedFwdVJPExpr e
+  | .foldLSE _ _ g e _ => isSupportedFwdVJPExprOpt g && isSupportedFwdVJPExpr e
+  | .onlineSoftmax _ _ _ _ g sc val =>
+    isSupportedFwdVJPExprOpt g && isSupportedFwdVJPExpr sc && isSupportedFwdVJPExpr val
+  | .scanSum _ _ incl rev rc e a =>
+    (match rc with | none => true | some _ => incl && !rev) &&
+    isSupportedFwdVJPExprOpt rc && isSupportedFwdVJPExpr e && isSupportedFwdVJPExpr a
+  | .scanLinRec _ _ incl rev rc g inp a | .scanGRN _ _ incl rev rc g inp a =>
+    incl && !rev && isSupportedFwdVJPExprOpt rc && isSupportedFwdVJPExpr g &&
+    isSupportedFwdVJPExpr inp && isSupportedFwdVJPExpr a
+  | .unsupported _ => false
+
+def isSupportedFwdVJPExprList : List VJPExpr → Bool
+  | [] => true
+  | x :: xs => isSupportedFwdVJPExpr x && isSupportedFwdVJPExprList xs
+
+def isSupportedFwdVJPExprOpt : Option VJPExpr → Bool
+  | none => true
+  | some x => isSupportedFwdVJPExpr x
+end
+
+/-! #### Authoritative Index-Aware Compositional Reverse-Mode AD (`leanReverseDiff`) -/
+
+structure VJPContrib where
+  loops      : List (Nat × Nat)
+  targetIdxs : List VJPExpr
+  val        : VJPExpr
+  deriving Repr, BEq
+
+def vjpTwoOverSqrtPi : VJPExpr := .lit 5641895835477563 5000000000000000
+def vjpEpsSafe       : VJPExpr := .lit 1 1000000000000000000000000000000
+
+def guardContribs (cond : VJPExpr) (cs : List VJPContrib) : List VJPContrib :=
+  cs.map fun c => { c with val := .mask cond c.val vjpZero }
+
+def inlineLets : Nat → List (Nat × VJPExpr) → VJPExpr → VJPExpr
+  | 0, _, e => e
+  | fuel + 1, env, e =>
+    match e with
+    | .letBind nm rhs body =>
+      let rhs' := inlineLets fuel env rhs
+      inlineLets fuel ((nm, rhs') :: env) body
+    | .var nm => match lookupSubstEnv env nm with | some r => r | none => .var nm
+    | .lit n d => .lit n d
+    | .unsupported t => .unsupported t
+    | .load tn ixs => .load tn (ixs.map (inlineLets fuel env))
+    | .safeIdx op idx b => .safeIdx op (inlineLets fuel env idx) b
+    | .unop op a => .unop op (inlineLets fuel env a)
+    | .binop op l r => .binop op (inlineLets fuel env l) (inlineLets fuel env r)
+    | .mask c t f => .mask (inlineLets fuel env c) (inlineLets fuel env t) (inlineLets fuel env f)
+    | .clamp x lo hi => .clamp (inlineLets fuel env x) (inlineLets fuel env lo) (inlineLets fuel env hi)
+    | .contract k lt lp rt rp =>
+      .contract k lt (lp.map (inlineLets fuel env)) rt (rp.map (inlineLets fuel env))
+    | .foldSum v b body => .foldSum v b (inlineLets fuel (removeSubstKey env v) body)
+    | .foldSumVec v b body => .foldSumVec v b (inlineLets fuel (removeSubstKey env v) body)
+    | .foldMax v b body => .foldMax v b (inlineLets fuel (removeSubstKey env v) body)
+    | .foldMin v b body => .foldMin v b (inlineLets fuel (removeSubstKey env v) body)
+    | .foldArgMax v b body => .foldArgMax v b (inlineLets fuel (removeSubstKey env v) body)
+    | .foldArgMin v b body => .foldArgMin v b (inlineLets fuel (removeSubstKey env v) body)
+    | .foldLSE v b g body fp =>
+      let env' := removeSubstKey env v
+      .foldLSE v b (g.map (inlineLets fuel env')) (inlineLets fuel env' body) fp
+    | .onlineSoftmax kv b d vd g sc val =>
+      let envKv := removeSubstKey env kv
+      .onlineSoftmax kv b d vd (g.map (inlineLets fuel envKv)) (inlineLets fuel envKv sc) (inlineLets fuel envKv val)
+    | .scanSum v b incl rev rc body atIdx =>
+      let env' := removeSubstKey env v
+      .scanSum v b incl rev (rc.map (inlineLets fuel env')) (inlineLets fuel env' body) (inlineLets fuel env atIdx)
+    | .scanLinRec v b incl rev rc g inp atIdx =>
+      let env' := removeSubstKey env v
+      .scanLinRec v b incl rev (rc.map (inlineLets fuel env')) (inlineLets fuel env' g) (inlineLets fuel env' inp) (inlineLets fuel env atIdx)
+    | .scanGRN v b incl rev rc g inp atIdx =>
+      let env' := removeSubstKey env v
+      .scanGRN v b incl rev (rc.map (inlineLets fuel env')) (inlineLets fuel env' g) (inlineLets fuel env' inp) (inlineLets fuel env atIdx)
+
+def hasUnOp (xs : List VJPUnOp) (op : VJPUnOp) : Bool :=
+  xs.any (fun o => o.ctorIdx == op.ctorIdx)
+
+def hasBinOp (xs : List VJPBinOp) (op : VJPBinOp) : Bool :=
+  xs.any (fun o => o.ctorIdx == op.ctorIdx)
+
+def leanReverseDiffFuel :
+    Nat → VJPTieConv → List VJPUnOp → List VJPBinOp → Nat → Nat → Bool →
+    List (Nat × Nat) → VJPExpr → VJPExpr → List VJPContrib
+  | 0, _, _, _, _, _, _, _, _, _ => []
+  | fuel + 1, tieConv, steU, steB, clampOp, targetT, isScalarVar, loops, e, g =>
+    if vjpIsZero g then []
+    else match e with
+      | .lit _ _ | .safeIdx _ _ _ | .unsupported _ => []
+      | .var nm =>
+        if isScalarVar && nm == targetT then
+          [{ loops := loops, targetIdxs := [], val := g }]
+        else []
+      | .load tn idxs =>
+        if !isScalarVar && tn == targetT then
+          [{ loops := loops, targetIdxs := idxs, val := g }]
+        else []
+      | .letBind nm rhs body =>
+        let directCs :=
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops body g
+        let directBound := directCs.map fun c =>
+          { c with
+            targetIdxs := c.targetIdxs.map (fun ix => if vjpHasFreeVar nm ix then .letBind nm rhs ix else ix)
+            val := if vjpHasFreeVar nm c.val then .letBind nm rhs c.val else c.val }
+        let rhsDep := if isScalarVar then vjpHasFreeVar targetT rhs else vjpExprContainsTensor targetT rhs
+        let rhsCs :=
+          if !rhsDep then []
+          else
+            let nmCs := leanReverseDiffFuel fuel tieConv steU steB clampOp nm true loops body g
+            let loopNames := loops.map Prod.fst
+            let nmTerms := nmCs.map fun c =>
+              let extraLoops := c.loops.filter (fun p => !loopNames.contains p.1)
+              extraLoops.foldr (fun (v, b) acc => .foldSum v b acc) c.val
+            let gNm := vjpRebuildOp .add vjpZero nmTerms
+            if vjpIsZero gNm then []
+            else
+              let gNmBound := if vjpHasFreeVar nm gNm then .letBind nm rhs gNm else gNm
+              leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops rhs gNmBound
+        directBound ++ rhsCs
+      | .unop op a =>
+        if !(if isScalarVar then vjpHasFreeVar targetT a else vjpExprContainsTensor targetT a) then []
+        else match op with
+          | .stopGrad | .i32 | .i8 | .u8 | .lnot | .isfinite | .isnan | .isinf | .e8m0Scale => []
+          | .round | .floor | .ceil | .trunc | .f4e2m1 =>
+            if hasUnOp steU op then
+              leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a g
+            else []
+          | .neg =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a (.unop .neg g)
+          | .f32 | .f16 | .bf16 | .f8e4m3 | .f8e5m2 | .liftLse =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a g
+          | .exp | .expm1 =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a (.binop .mul g (.unop .exp a))
+          | .log =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a (.binop .div g a)
+          | .log1p =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a (.binop .div g (.binop .add vjpOne a))
+          | .sqrt =>
+            let safeY := .binop .max (.mask (.binop .gt a vjpZero) (.unop .sqrt a) vjpOne) vjpEpsSafe
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.mask (.binop .gt a vjpZero) (.binop .div (.binop .mul g (.lit 1 2)) safeY) vjpZero)
+          | .rsqrt =>
+            let y := .unop .rsqrt a
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.binop .mul (.binop .mul (.lit (-1) 2) g) (.binop .mul y (.binop .mul y y)))
+          | .tanh =>
+            let y := .unop .tanh a
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.binop .mul g (.binop .sub vjpOne (.binop .mul y y)))
+          | .sigmoid =>
+            let y := .unop .sigmoid a
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.binop .mul g (.binop .mul y (.binop .sub vjpOne y)))
+          | .softplus =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.binop .mul g (.unop .sigmoid a))
+          | .logsigmoid =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.binop .mul g (.binop .sub vjpOne (.unop .sigmoid a)))
+          | .erf =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.binop .mul g (.binop .mul vjpTwoOverSqrtPi (.unop .exp (.unop .neg (.binop .mul a a)))))
+          | .sin =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.binop .mul g (.unop .cos a))
+          | .cos =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.binop .mul (.unop .neg g) (.unop .sin a))
+          | .abs =>
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops a
+              (.mask (.binop .gt a vjpZero) g (.mask (.binop .lt a vjpZero) (.unop .neg g) vjpZero))
+      | .binop op l r =>
+        match op with
+        | .straightThrough =>
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops r g
+        | .quantI8 | .quantF8e4m3 | .quantF8e5m2 | .quantF4e2m1 =>
+          if hasBinOp steB op then
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l g
+          else []
+        | .dequantMxfp4 =>
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l (.binop .mul g (.unop .e8m0Scale r))
+        | .dequantNvfp4 =>
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l (.binop .mul g (.unop .f8e4m3 r)) ++
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops r (.binop .mul g l)
+        | .lt | .le | .gt | .ge | .eq | .ne | .land | .lor | .floordiv | .mod => []
+        | _ =>
+          let ld := if isScalarVar then vjpHasFreeVar targetT l else vjpExprContainsTensor targetT l
+          let rd := if isScalarVar then vjpHasFreeVar targetT r else vjpExprContainsTensor targetT r
+          if !ld && !rd then []
+          else match op with
+            | .add =>
+              (if ld then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l g else []) ++
+              (if rd then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops r g else [])
+            | .sub =>
+              (if ld then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l g else []) ++
+              (if rd then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops r (.unop .neg g) else [])
+            | .mul | .dequant =>
+              (if ld then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l (.binop .mul g r) else []) ++
+              (if rd then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops r (.binop .mul g l) else [])
+            | .div =>
+              (if ld then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l (.binop .div g r) else []) ++
+              (if rd then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops r (.unop .neg (.binop .div (.binop .mul g l) (.binop .mul r r))) else [])
+            | .pow =>
+              let dl :=
+                if !ld then []
+                else match r with
+                  | .lit 0 _ => []
+                  | .lit 1 1 => leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l g
+                  | .lit 2 1 => leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l (.binop .mul g (.binop .mul (.lit 2 1) l))
+                  | .lit 3 1 => leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l (.binop .mul g (.binop .mul (.lit 3 1) (.binop .mul l l)))
+                  | _ => leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l (.binop .mul g (.binop .mul r (.binop .pow l (.binop .sub r vjpOne))))
+              let dr :=
+                if !rd then []
+                else
+                  let y := .mask (.binop .gt l vjpZero) (.binop .pow l r) vjpZero
+                  let sa := .binop .max l vjpEpsSafe
+                  leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops r
+                    (.mask (.binop .gt l vjpZero) (.binop .mul (.binop .mul g y) (.unop .log sa)) vjpZero)
+              dl ++ dr
+            | .max | .min =>
+              let isMax := match op with | .max => true | _ => false
+              let strictL := .binop (if isMax then .gt else .lt) l r
+              let strictR := .binop (if isMax then .lt else .gt) l r
+              let leL     := .binop (if isMax then .ge else .le) l r
+              let eqLR    := .binop .eq l r
+              let (dlG, drG) := match tieConv with
+                | .subgradientHalf =>
+                  (.mask strictL g (.mask eqLR (.binop .mul g (.lit 1 2)) vjpZero),
+                   .mask strictR g (.mask eqLR (.binop .mul g (.lit 1 2)) vjpZero))
+                | .left => (.mask leL g vjpZero, .mask leL vjpZero g)
+                | .right => (.mask strictL g vjpZero, .mask strictL vjpZero g)
+                | .zero => (.mask strictL g vjpZero, .mask strictR g vjpZero)
+              (if ld then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops l dlG else []) ++
+              (if rd then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops r drG else [])
+            | _ => []
+      | .mask c t f =>
+        let td := if isScalarVar then vjpHasFreeVar targetT t else vjpExprContainsTensor targetT t
+        let fd := if isScalarVar then vjpHasFreeVar targetT f else vjpExprContainsTensor targetT f
+        let dt := if td then guardContribs c (leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops t (.mask c g vjpZero)) else []
+        let notC := .unop .lnot c
+        let df := if fd then guardContribs notC (leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops f (.mask notC g vjpZero)) else []
+        dt ++ df
+      | .clamp x lo hi =>
+        let xd := if isScalarVar then vjpHasFreeVar targetT x else vjpExprContainsTensor targetT x
+        let lod := if isScalarVar then vjpHasFreeVar targetT lo else vjpExprContainsTensor targetT lo
+        let hid := if isScalarVar then vjpHasFreeVar targetT hi else vjpExprContainsTensor targetT hi
+        let dx :=
+          if !xd then []
+          else if !lod && !hid then
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops x
+              (.mask (.binop .land (.binop .ge x lo) (.binop .le x hi)) g vjpZero)
+          else
+            let inS := .binop .land (.binop .gt x lo) (.binop .lt x hi)
+            let dxG := match tieConv with
+              | .subgradientHalf =>
+                .mask inS g (.mask (.binop .lor (.binop .eq x lo) (.binop .eq x hi)) (.binop .mul g (.lit 1 2)) vjpZero)
+              | .left => .mask (.binop .land (.binop .ge x lo) (.binop .le x hi)) g vjpZero
+              | _ => .mask inS g vjpZero
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops x dxG
+        let dlo := if lod then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops lo (.mask (.binop .lt x lo) g vjpZero) else []
+        let dhi := if hid then leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops hi (.mask (.binop .gt x hi) g vjpZero) else []
+        dx ++ dlo ++ dhi
+      | .contract kDim lhsT lhsPref rhsT rhsPref =>
+        let kv := freshLoopId loops 0
+        let expanded := .foldSum kv kDim (.binop .mul (.load lhsT (lhsPref ++ [.var kv])) (.load rhsT (rhsPref ++ [.var kv])))
+        leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops expanded g
+      | .foldSum v b body | .foldSumVec v b body =>
+        if !(if isScalarVar then vjpHasFreeVar targetT body else vjpExprContainsTensor targetT body) then []
+        else
+          let v' := freshLoopId loops 1
+          let body' := substVJP v (.var v') body
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar (loops ++ [(v', b)]) body' g
+      | .foldMax v b body =>
+        if !(if isScalarVar then vjpHasFreeVar targetT body else vjpExprContainsTensor targetT body) then []
+        else
+          let v' := freshLoopId loops 2
+          let body' := substVJP v (.var v') body
+          let gEl := match tieConv with
+            | .left => .mask (.binop .eq (.var v') (.foldArgMax v b body)) g vjpZero
+            | .zero =>
+              let mx := .foldMax v b body
+              let eqMx := .binop .eq body' mx
+              let cnt := .foldSum v b (.mask (.binop .eq body mx) vjpOne vjpZero)
+              .mask (.binop .land eqMx (.binop .le cnt vjpOne)) g vjpZero
+            | _ =>
+              let mx := .foldMax v b body
+              let eqMx := .binop .eq body' mx
+              let cnt := .foldSum v b (.mask (.binop .eq body mx) vjpOne vjpZero)
+              .mask eqMx (.binop .div g (.binop .max cnt vjpOne)) vjpZero
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar (loops ++ [(v', b)]) body' gEl
+      | .foldMin v b body =>
+        if !(if isScalarVar then vjpHasFreeVar targetT body else vjpExprContainsTensor targetT body) then []
+        else
+          let v' := freshLoopId loops 3
+          let body' := substVJP v (.var v') body
+          let gEl := match tieConv with
+            | .left => .mask (.binop .eq (.var v') (.foldArgMin v b body)) g vjpZero
+            | .zero =>
+              let mn := .foldMin v b body
+              let eqMn := .binop .eq body' mn
+              let cnt := .foldSum v b (.mask (.binop .eq body mn) vjpOne vjpZero)
+              .mask (.binop .land eqMn (.binop .le cnt vjpOne)) g vjpZero
+            | _ =>
+              let mn := .foldMin v b body
+              let eqMn := .binop .eq body' mn
+              let cnt := .foldSum v b (.mask (.binop .eq body mn) vjpOne vjpZero)
+              .mask eqMn (.binop .div g (.binop .max cnt vjpOne)) vjpZero
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar (loops ++ [(v', b)]) body' gEl
+      | .foldArgMax _ _ _ | .foldArgMin _ _ _ => []
+      | .foldLSE v b guard body fp =>
+        if !(if isScalarVar then vjpHasFreeVar targetT body else vjpExprContainsTensor targetT body) then []
+        else
+          let v' := freshLoopId loops 4
+          let body' := substVJP v (.var v') body
+          let guard' := guard.map (substVJP v (.var v'))
+          let lse := .foldLSE v b guard body fp
+          let w := .unop .exp (.binop .sub body' lse)
+          let gEl := match guard' with
+            | none => .binop .mul g w
+            | some c => .mask c (.binop .mul g w) vjpZero
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar (loops ++ [(v', b)]) body' gEl
+      | .onlineSoftmax kvVar b dVar vdim guard score valAtD =>
+        let kv' := freshLoopId loops 5
+        let score' := substVJP kvVar (.var kv') score
+        let guard' := guard.map (substVJP kvVar (.var kv'))
+        let valAtD' := substVJP kvVar (.var kv') valAtD
+        let lse := .foldLSE kvVar b guard score false
+        let pRaw := .unop .exp (.binop .sub score' lse)
+        let p := match guard' with | none => pRaw | some c => .mask c pRaw vjpZero
+        let vDep := if isScalarVar then vjpHasFreeVar targetT valAtD' else vjpExprContainsTensor targetT valAtD'
+        let vContribs :=
+          if !vDep then []
+          else leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar (loops ++ [(kv', b)]) valAtD' (.binop .mul p g)
+        let scDep := if isScalarVar then vjpHasFreeVar targetT score' else vjpExprContainsTensor targetT score'
+        let scContribs :=
+          if !scDep then []
+          else
+            let loopsNoD := loops.filter (fun p => p.1 != dVar)
+            let dP := .foldSum dVar vdim (.binop .mul g valAtD')
+            let jVar := freshLoopId loops 6
+            let scJ := substVJP kvVar (.var jVar) score
+            let gJ := guard.map (substVJP kvVar (.var jVar))
+            let valJ := substVJP kvVar (.var jVar) valAtD
+            let dPJ := .foldSum dVar vdim (.binop .mul g valJ)
+            let pJRaw := .unop .exp (.binop .sub scJ lse)
+            let dRowTerm := match gJ with
+              | none => .binop .mul pJRaw dPJ
+              | some c => .mask c (.binop .mul pJRaw dPJ) vjpZero
+            let dRow := .foldSum jVar b dRowTerm
+            let dSRaw := .binop .mul p (.binop .sub dP dRow)
+            let dS := match guard' with | none => dSRaw | some c => .mask c dSRaw vjpZero
+            leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar (loopsNoD ++ [(kv', b)]) score' dS
+        vContribs ++ scContribs
+      | .scanSum v b incl rev rc body atIdx =>
+        match atIdx with
+        | .var u =>
+          let tAdj := freshLoopId loops 7
+          let gAtT := substVJP u (.var tAdj) g
+          let dVec :=
+            match rc with
+            | none => .scanSum tAdj b incl (!rev) none gAtT (.var u)
+            | some rcond =>
+              let nxt := .binop .add (.var tAdj) vjpOne
+              let nxtSafe := .safeIdx clampOp nxt b
+              let rcNxt := substVJP v nxtSafe rcond
+              let gate := .mask (.binop .land (.binop .lt nxt (.var b)) (.unop .lnot rcNxt)) vjpOne vjpZero
+              .scanLinRec tAdj b true true none gate gAtT (.var u)
+          let bodyU := substVJP v (.var u) body
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops bodyU dVec
+        | _ => []
+      | .scanLinRec v b incl rev rc gate inp atIdx =>
+        match atIdx with
+        | .var u =>
+          let tRev := freshLoopId loops 8
+          let nxt := .binop .add (.var tRev) vjpOne
+          let nxtSafe := .safeIdx clampOp nxt b
+          let gateNxt := substVJP v nxtSafe gate
+          let inB := match rc with
+            | none => .binop .lt nxt (.var b)
+            | some rcond => .binop .land (.binop .lt nxt (.var b)) (.unop .lnot (substVJP v nxtSafe rcond))
+          let revGate := .mask inB gateNxt vjpZero
+          let gAtT := substVJP u (.var tRev) g
+          let dhU := .scanLinRec tRev b true true none revGate gAtT (.var u)
+          let prevSafe := .safeIdx clampOp (.binop .sub (.var u) vjpOne) b
+          let hasPrev := match rc with
+            | none => .binop .gt (.var u) vjpZero
+            | some rcond => .binop .land (.binop .gt (.var u) vjpZero) (.unop .lnot (substVJP v (.var u) rcond))
+          let fwdHPrev := .scanLinRec v b incl rev rc gate inp prevSafe
+          let hPrev := .mask hasPrev fwdHPrev vjpZero
+          let gateU := substVJP v (.var u) gate
+          let inpU := substVJP v (.var u) inp
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops gateU (.binop .mul dhU hPrev) ++
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops inpU dhU
+        | _ => []
+      | .scanGRN v b incl rev rc gate inp atIdx =>
+        match atIdx with
+        | .var u =>
+          let tRev := freshLoopId loops 9
+          let nxt := .binop .add (.var tRev) vjpOne
+          let nxtSafe := .safeIdx clampOp nxt b
+          let gateNxt := substVJP v nxtSafe gate
+          let inB := match rc with
+            | none => .binop .lt nxt (.var b)
+            | some rcond => .binop .land (.binop .lt nxt (.var b)) (.unop .lnot (substVJP v nxtSafe rcond))
+          let revGate := .mask inB gateNxt vjpZero
+          let gAtT := substVJP u (.var tRev) g
+          let dhU := .scanLinRec tRev b true true none revGate gAtT (.var u)
+          let prevSafe := .safeIdx clampOp (.binop .sub (.var u) vjpOne) b
+          let hasPrev := match rc with
+            | none => .binop .gt (.var u) vjpZero
+            | some rcond => .binop .land (.binop .gt (.var u) vjpZero) (.unop .lnot (substVJP v (.var u) rcond))
+          let fwdHPrev := .scanGRN v b incl rev rc gate inp prevSafe
+          let hPrev := .mask hasPrev fwdHPrev vjpZero
+          let gateU := substVJP v (.var u) gate
+          let inpU := substVJP v (.var u) inp
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops gateU (.binop .mul (.binop .sub hPrev inpU) dhU) ++
+          leanReverseDiffFuel fuel tieConv steU steB clampOp targetT isScalarVar loops inpU (.binop .mul (.binop .sub vjpOne gateU) dhU)
+        | _ => []
+
+def leanReverseDiff (fwd : VJPFwdSpec) (targetT : Nat)
+    (loops : List (Nat × Nat)) (e : VJPExpr) (g : VJPExpr) : List VJPContrib :=
+  leanReverseDiffFuel 128 fwd.tieConvention fwd.steUnOps fwd.steBinOps fwd.clampIdxOp targetT false loops e g
+
+def leanReverseDiffVar (fwd : VJPFwdSpec) (targetVar : Nat)
+    (loops : List (Nat × Nat)) (e : VJPExpr) (g : VJPExpr) : List VJPContrib :=
+  leanReverseDiffFuel 128 fwd.tieConvention fwd.steUnOps fwd.steBinOps fwd.clampIdxOp targetVar true loops e g
+
+/-! #### Index-Aware Canonical Gradient Representation (ZERO Index Erasure!) -/
+
+structure VJPScatterEntry where
+  usedBounds : List Nat
+  targetIdxs : List VJPExpr
+  val        : VJPExpr
+  deriving Repr
+
+instance : BEq VJPScatterEntry where
+  beq a b := (a.usedBounds == b.usedBounds) && (a.targetIdxs == b.targetIdxs) && (a.val == b.val)
+
+structure VJPCanonGrad where
+  directBounds : Option (List Nat)
+  directExpr   : VJPExpr
+  scatters     : List VJPScatterEntry
+  deriving Repr
+
+instance : BEq VJPCanonGrad where
+  beq a b := (a.directBounds == b.directBounds) && (a.directExpr == b.directExpr) && (a.scatters == b.scatters)
+
+def isDirectTargetIdxs (loops : List (Nat × Nat)) (idxs : List VJPExpr) : Option (List (Nat × Nat)) :=
+  let rec go (seen : List Nat) : List VJPExpr → Option (List (Nat × Nat))
+    | [] => some []
+    | .var v :: rest =>
+      if seen.contains v then none
+      else match loops.find? (fun p => p.1 == v) with
+        | none => none
+        | some lb =>
+          match go (v :: seen) rest with
+          | none => none
+          | some tl => some (lb :: tl)
+    | _ :: _ => none
+  go [] idxs
+
+def wrapReducedLoops (reduced : List (Nat × Nat)) (val : VJPExpr) : VJPExpr :=
+  reduced.foldr (fun (v, b) acc => .foldSum v b acc) val
+
+def cmpNatList : List Nat → List Nat → Ordering
+  | [], [] => .eq
+  | [], _ :: _ => .lt
+  | _ :: _, [] => .gt
+  | x :: xs, y :: ys => ordThen (cmpNat x y) (fun _ => cmpNatList xs ys)
+
+def cmpScatterEntry (a b : VJPScatterEntry) : Ordering :=
+  ordThen (cmpNatList a.usedBounds b.usedBounds) (fun _ =>
+    ordThen (vjpExprListCmp a.targetIdxs b.targetIdxs) (fun _ => vjpExprCmp a.val b.val))
+
+def insertScatterEntry (x : VJPScatterEntry) : List VJPScatterEntry → List VJPScatterEntry
+  | [] => [x]
+  | y :: ys =>
+    match cmpScatterEntry x y with
+    | .gt => y :: insertScatterEntry x ys
+    | _ => x :: y :: ys
+
+def sortScatterEntries : List VJPScatterEntry → List VJPScatterEntry
+  | [] => []
+  | x :: xs => insertScatterEntry x (sortScatterEntries xs)
+
+def mergeScatterEntries (entries : List VJPScatterEntry) : List VJPScatterEntry :=
+  let rec insertAdd (acc : List VJPScatterEntry) (e : VJPScatterEntry) : List VJPScatterEntry :=
+    match acc with
+    | [] => [e]
+    | hd :: tl =>
+      if hd.usedBounds == e.usedBounds && vjpExprListEq hd.targetIdxs e.targetIdxs then
+        { hd with val := mkAdd hd.val e.val } :: tl
+      else hd :: insertAdd tl e
+  let merged := entries.foldl insertAdd []
+  sortScatterEntries (merged.filter (fun e => !vjpIsZero e.val))
+
+def canonContribs (cs : List VJPContrib) : VJPCanonGrad :=
+  let (dirBoundsOpt, dirExprs, scatEntries) := cs.foldl (fun (dbOpt, des, scs) c =>
+    match isDirectTargetIdxs c.loops c.targetIdxs with
+    | some tgtLoops =>
+      let tgtVars := tgtLoops.map Prod.fst
+      let tgtBounds := tgtLoops.map Prod.snd
+      let reduced := c.loops.filter (fun p => !tgtVars.contains p.1)
+      let wrapped := wrapReducedLoops reduced c.val
+      let renEnv := (tgtVars.zipIdx).map (fun (v, k) => (v, VJPExpr.var (canonTgtId k)))
+      let valNorm := normWithEnv 512 renEnv 0 wrapped
+      if vjpIsZero valNorm then (dbOpt, des, scs)
+      else (some tgtBounds, valNorm :: des, scs)
+    | none =>
+      let usedLoops := c.loops.filter (fun p => c.targetIdxs.any (vjpHasFreeVar p.1))
+      let unusedLoops := c.loops.filter (fun p => !c.targetIdxs.any (vjpHasFreeVar p.1))
+      let wrapped := wrapReducedLoops unusedLoops c.val
+      let usedVars := usedLoops.map Prod.fst
+      let usedBounds := usedLoops.map Prod.snd
+      let renEnv := (usedVars.zipIdx).map (fun (v, k) => (v, VJPExpr.var (canonScatId k)))
+      let idxsNorm := c.targetIdxs.map (fun ix => normWithEnv 512 renEnv 0 ix)
+      let valNorm := normWithEnv 512 renEnv 0 wrapped
+      if vjpIsZero valNorm then (dbOpt, des, scs)
+      else (dbOpt, des, { usedBounds := usedBounds, targetIdxs := idxsNorm, val := valNorm } :: scs))
+    (none, [], [])
+  let dirSum := match dirExprs with
+    | [] => vjpZero
+    | [x] => x
+    | xs => mkAddList xs
+  let finalBounds := if vjpIsZero dirSum then none else dirBoundsOpt
+  { directBounds := finalBounds
+  , directExpr := dirSum
+  , scatters := mergeScatterEntries scatEntries }
+
+/-- Authoritative expected canonical index-aware gradient for `wrt` across ALL outputs of `fwd`. -/
+def canonExpectedGradForWrt (fwd : VJPFwdSpec) (wrt : String) : Option VJPCanonGrad :=
+  match symIdOf fwd.symTable wrt with
+  | none => none
+  | some wId =>
+    let allContribs := fwd.stores.flatMap fun st =>
+      let cot := VJPExpr.load st.cotId st.outIdxs
+      leanReverseDiff fwd wId st.loops st.outExpr cot
+    some (canonContribs allContribs)
+
+/-! #### Verified Saved-Intermediate Validation & Substitution (`vjp_checkpoint_equiv`) -/
+
+mutual
+def vjpContainsNormSubexpr (needle : VJPExpr) (hay : VJPExpr) : Bool :=
+  if normVJPExpr hay == needle then true
+  else match hay with
+    | .lit _ _ | .var _ | .unsupported _ => false
+    | .load _ ixs => vjpListContainsNormSubexpr needle ixs
+    | .safeIdx _ idx _ => vjpContainsNormSubexpr needle idx
+    | .unop _ a => vjpContainsNormSubexpr needle a
+    | .binop _ l r => vjpContainsNormSubexpr needle l || vjpContainsNormSubexpr needle r
+    | .mask c t f =>
+      vjpContainsNormSubexpr needle c || vjpContainsNormSubexpr needle t || vjpContainsNormSubexpr needle f
+    | .clamp x lo hi =>
+      vjpContainsNormSubexpr needle x || vjpContainsNormSubexpr needle lo || vjpContainsNormSubexpr needle hi
+    | .letBind _ rhs body =>
+      vjpContainsNormSubexpr needle rhs || vjpContainsNormSubexpr needle body
+    | .contract _ _ lp _ rp =>
+      vjpListContainsNormSubexpr needle lp || vjpListContainsNormSubexpr needle rp
+    | .foldSum _ _ e | .foldSumVec _ _ e | .foldMax _ _ e | .foldMin _ _ e
+    | .foldArgMax _ _ e | .foldArgMin _ _ e => vjpContainsNormSubexpr needle e
+    | .foldLSE _ _ g e _ => vjpOptContainsNormSubexpr needle g || vjpContainsNormSubexpr needle e
+    | .onlineSoftmax kv b _ _ g sc val =>
+      let lse := normVJPExpr (.foldLSE kv b g sc false)
+      lse == needle || vjpOptContainsNormSubexpr needle g ||
+      vjpContainsNormSubexpr needle sc || vjpContainsNormSubexpr needle val
+    | .scanSum _ _ _ _ rc e a =>
+      vjpOptContainsNormSubexpr needle rc || vjpContainsNormSubexpr needle e || vjpContainsNormSubexpr needle a
+    | .scanLinRec _ _ _ _ rc g inp a | .scanGRN _ _ _ _ rc g inp a =>
+      vjpOptContainsNormSubexpr needle rc || vjpContainsNormSubexpr needle g ||
+      vjpContainsNormSubexpr needle inp || vjpContainsNormSubexpr needle a
+
+def vjpListContainsNormSubexpr (needle : VJPExpr) : List VJPExpr → Bool
+  | [] => false
+  | x :: xs => vjpContainsNormSubexpr needle x || vjpListContainsNormSubexpr needle xs
+
+def vjpOptContainsNormSubexpr (needle : VJPExpr) : Option VJPExpr → Bool
+  | none => false
+  | some x => vjpContainsNormSubexpr needle x
+end
+
+def validateSavedBinding (fwd : VJPFwdSpec) (bwd : VJPBwdSpec) (obs : List VJPObligation)
+    (sb : VJPSavedBinding) : Bool :=
+  let cots := fwd.outputs.map ("d" ++ ·)
+  let idMatch := symIdOf fwd.symTable sb.tensorName == some sb.tensorId
+  let validName := idMatch &&
+                   bwd.inputs.contains sb.tensorName &&
+                   !fwd.inputs.contains sb.tensorName &&
+                   !cots.contains sb.tensorName
+  let hasCkptOb := obs.any (fun ob => decide (ob.rule = .checkpointEquiv))
+  let defSupported := isSupportedVJPExpr sb.defExpr
+  let matchesFwd := fwd.stores.any fun st =>
+    let loopVars := st.loops.map Prod.fst
+    if loopVars.length < sb.paramVars.length then false
+    else
+      let ren := (loopVars.take sb.paramVars.length).zip (sb.paramVars.map VJPExpr.var)
+      let alignedFwd := substVJPEnv ren (inlineLets 64 [] st.outExpr)
+      let needle := normVJPExpr (inlineLets 64 [] sb.defExpr)
+      vjpContainsNormSubexpr needle alignedFwd
+  validName && hasCkptOb && defSupported && matchesFwd
+
+mutual
+def applySavedBindingsExpr (sbs : List VJPSavedBinding) : VJPExpr → VJPExpr
+  | .lit n d => .lit n d
+  | .var nm => .var nm
+  | .unsupported t => .unsupported t
+  | .load tn ixs =>
+    let ixs' := applySavedBindingsList sbs ixs
+    match sbs.find? (fun sb => sb.tensorId == tn && sb.paramVars.length == ixs'.length) with
+    | some sb => substVJPEnv (sb.paramVars.zip ixs') sb.defExpr
+    | none => .load tn ixs'
+  | .safeIdx op idx b => .safeIdx op (applySavedBindingsExpr sbs idx) b
+  | .unop op a => .unop op (applySavedBindingsExpr sbs a)
+  | .binop op l r => .binop op (applySavedBindingsExpr sbs l) (applySavedBindingsExpr sbs r)
+  | .mask c t f =>
+    .mask (applySavedBindingsExpr sbs c) (applySavedBindingsExpr sbs t) (applySavedBindingsExpr sbs f)
+  | .clamp x lo hi =>
+    .clamp (applySavedBindingsExpr sbs x) (applySavedBindingsExpr sbs lo) (applySavedBindingsExpr sbs hi)
+  | .letBind nm rhs body =>
+    .letBind nm (applySavedBindingsExpr sbs rhs) (applySavedBindingsExpr sbs body)
+  | .contract k lt lp rt rp =>
+    .contract k lt (applySavedBindingsList sbs lp) rt (applySavedBindingsList sbs rp)
+  | .foldSum v b e => .foldSum v b (applySavedBindingsExpr sbs e)
+  | .foldSumVec v b e => .foldSumVec v b (applySavedBindingsExpr sbs e)
+  | .foldMax v b e => .foldMax v b (applySavedBindingsExpr sbs e)
+  | .foldMin v b e => .foldMin v b (applySavedBindingsExpr sbs e)
+  | .foldArgMax v b e => .foldArgMax v b (applySavedBindingsExpr sbs e)
+  | .foldArgMin v b e => .foldArgMin v b (applySavedBindingsExpr sbs e)
+  | .foldLSE v b g e fp =>
+    .foldLSE v b (applySavedBindingsOpt sbs g) (applySavedBindingsExpr sbs e) fp
+  | .onlineSoftmax kv b d vd g sc val =>
+    .onlineSoftmax kv b d vd (applySavedBindingsOpt sbs g) (applySavedBindingsExpr sbs sc) (applySavedBindingsExpr sbs val)
+  | .scanSum v b incl rev rc e a =>
+    .scanSum v b incl rev (applySavedBindingsOpt sbs rc) (applySavedBindingsExpr sbs e) (applySavedBindingsExpr sbs a)
+  | .scanLinRec v b incl rev rc g inp a =>
+    .scanLinRec v b incl rev (applySavedBindingsOpt sbs rc) (applySavedBindingsExpr sbs g) (applySavedBindingsExpr sbs inp) (applySavedBindingsExpr sbs a)
+  | .scanGRN v b incl rev rc g inp a =>
+    .scanGRN v b incl rev (applySavedBindingsOpt sbs rc) (applySavedBindingsExpr sbs g) (applySavedBindingsExpr sbs inp) (applySavedBindingsExpr sbs a)
+
+def applySavedBindingsList (sbs : List VJPSavedBinding) : List VJPExpr → List VJPExpr
+  | [] => []
+  | x :: xs => applySavedBindingsExpr sbs x :: applySavedBindingsList sbs xs
+
+def applySavedBindingsOpt (sbs : List VJPSavedBinding) : Option VJPExpr → Option VJPExpr
+  | none => none
+  | some x => some (applySavedBindingsExpr sbs x)
+end
+
+def canonBwdGradForWrt (bwd : VJPBwdSpec) (wrt : String) : Option VJPCanonGrad :=
+  let wrtStores := bwd.stores.filter (fun st => st.wrtName == wrt)
+  if wrtStores.isEmpty then none
+  else
+    let allOk := wrtStores.all fun st =>
+      let supported := isSupportedVJPExpr st.gradExpr && st.gradIdxs.all isSupportedVJPExpr
+      let directBij :=
+        match isDirectTargetIdxs st.loops st.gradIdxs with
+        | some tgtLoops => tgtLoops.length == st.loops.length && wrtStores.length == 1
+        | none => false
+      let atomicOk := directBij || st.isAtomic
+      supported && atomicOk
+    if !allOk then none
+    else
+      let contribs := wrtStores.map fun st =>
+        let exprSub := applySavedBindingsExpr bwd.savedBindings st.gradExpr
+        let idxsSub := st.gradIdxs.map (applySavedBindingsExpr bwd.savedBindings)
+        { loops := st.loops, targetIdxs := idxsSub, val := exprSub : VJPContrib }
+      some (canonContribs contribs)
+
+/-! #### Recurrent `for`-Loop BPTT Validation (`VJPRecurrentFwd` ↔ `VJPRecurrentBwd`) -/
+
+def lookupAssocVJP (xs : List (Nat × VJPExpr)) (k : Nat) : Option VJPExpr :=
   match xs.find? (fun p => p.1 == k) with
   | some (_, v) => some v
   | none => none
 
-/-- Compute the expected total symbolic gradient for `wrt` across all outputs of `fwd`. -/
-def expectedGradForWrt (fwd : VJPFwdSpec) (wrt : String) : VJPExpr :=
-  let contribs := fwd.outputExprs.map fun (outNm, outE) =>
-    leanReverseDiff wrt outE (.load ("d" ++ outNm) ["*"])
-  normVJPExpr (vjpRebuildOp "+" vjpZero contribs)
+def validateRecurrentBinding (fwd : VJPFwdSpec) (_bwd : VJPBwdSpec)
+    (rf : VJPRecurrentFwd) (rb : VJPRecurrentBwd) : Bool :=
+  let metaOk := rf.bound == rb.bound && rf.stateIds == rb.stateIds && !rf.stateIds.isEmpty
+  let expectedTime :=
+    .safeIdx rb.clampIdxOp (.binop .sub (.binop .sub (.var rf.bound) vjpOne) (.var rb.loopVar)) rf.bound
+  let timeOk := normVJPExpr rb.timeExpr == normVJPExpr expectedTime
+  let replayOk := rf.stateIds.all fun s =>
+    match lookupAssocVJP rf.stateNext s, lookupAssocVJP rb.replayNext s with
+    | some fNext, some bNext =>
+      isSupportedVJPExpr fNext && isSupportedVJPExpr bNext &&
+      normVJPExpr fNext == normVJPExpr (substVJP rb.timeVar (.var rf.loopVar) bNext)
+    | _, _ => false
+  let stepOutsOk := rf.stepOutputs.all (fun st => isSupportedFwdVJPExpr st.outExpr)
+  let adjOk := (rf.stateIds.zipIdx).all fun (s, sIdx) =>
+    match lookupAssocVJP rb.adjNext s with
+    | none => false
+    | some bAdj =>
+      let prevVar := statePrevId sIdx
+      let outContribs := rf.stepOutputs.flatMap fun st =>
+        let cot := VJPExpr.load st.cotId st.outIdxs
+        leanReverseDiffVar fwd prevVar [] st.outExpr cot
+      let stContribs := (rf.stateIds.zipIdx).flatMap fun (sn, snIdx) =>
+        match lookupAssocVJP rf.stateNext sn with
+        | none => []
+        | some sExpr => leanReverseDiffVar fwd prevVar [] sExpr (.var (stateAdjInId snIdx))
+      let expAdj := normVJPExpr (vjpRebuildOp .add vjpZero ((outContribs ++ stContribs).map (·.val)))
+      let bAdjNorm := normVJPExpr (substVJP rb.timeVar (.var rf.loopVar) bAdj)
+      isSupportedVJPExpr bAdj && bAdjNorm == expAdj
+  let gradsOk := fwd.wrtNames.all fun w =>
+    match symIdOf fwd.symTable w with
+    | none => false
+    | some wId =>
+      let wStores := rb.gradStores.filter (fun st => st.wrtName == w && st.wrtId == wId)
+      let allAtomicAndSup := !wStores.isEmpty && wStores.all (fun st => st.isAtomic && isSupportedVJPExpr st.gradExpr)
+      if !allAtomicAndSup then false
+      else
+        let outContribs := rf.stepOutputs.flatMap fun st =>
+          let cot := VJPExpr.load st.cotId st.outIdxs
+          leanReverseDiff fwd wId [(rf.loopVar, rf.bound)] st.outExpr cot
+        let stContribs := (rf.stateIds.zipIdx).flatMap fun (sn, snIdx) =>
+          match lookupAssocVJP rf.stateNext sn with
+          | none => []
+          | some sExpr => leanReverseDiff fwd wId [(rf.loopVar, rf.bound)] sExpr (.var (stateAdjInId snIdx))
+        let expCanon := canonContribs (outContribs ++ stContribs)
+        let bwdContribs := wStores.map fun st =>
+          let ren := substVJP rb.timeVar (.var rf.loopVar)
+          { loops := [(rf.loopVar, rf.bound)]
+          , targetIdxs := st.gradIdxs.map ren
+          , val := ren st.gradExpr : VJPContrib }
+        canonContribs bwdContribs == expCanon
+  metaOk && timeOk && replayOk && stepOutsOk && adjOk && gradsOk
 
-mutual
-/-- Normalize load indices to `"*"` for index-polymorphic pointwise comparison. -/
-def eraseLoadIndices : VJPExpr → VJPExpr
-  | .load tn _ => .load tn ["*"]
-  | .unop op a => .unop op (eraseLoadIndices a)
-  | .binop op l r => .binop op (eraseLoadIndices l) (eraseLoadIndices r)
-  | .mask c t f => .mask (eraseLoadIndices c) (eraseLoadIndices t) (eraseLoadIndices f)
-  | .clamp x lo hi => .clamp (eraseLoadIndices x) (eraseLoadIndices lo) (eraseLoadIndices hi)
-  | .structOp k args => .structOp k (eraseLoadIndicesList args)
-  | e => e
+/-! #### Required Obligation Rule Coverage -/
 
-def eraseLoadIndicesList : List VJPExpr → List VJPExpr
-  | [] => []
-  | x :: xs => eraseLoadIndices x :: eraseLoadIndicesList xs
-end
+def hasNonVarIdx (idxs : List VJPExpr) : Bool :=
+  idxs.any fun ix => match ix with | .var _ => false | _ => true
 
-/-- **Master Forward ↔ Backward Bound VJP Certificate Validator**:
-    1. Rejects empty obligations whenever any active `wrt` is differentiated,
-    2. Rejects malformed obligations (`validateVJPObligations`),
-    3. Verifies ABI completeness: every `w ∈ fwd.wrtNames` has `"d" ++ w ∈ bwd.outputs`,
-       and every `y ∈ fwd.outputs` has `"d" ++ y ∈ bwd.inputs`,
-    4. Verifies obligation completeness: every `VJPRuleKind` used in `fwd` appears in `obs`,
-    5. Verifies actual backward program semantic binding:
-       - For every exact algebraic forward program, the normalized backward expression for
-         `d<w>` extracted independently from `bwd` MUST match `expectedGradForWrt fwd w`
-         (rejects replacing `d(x²)/dx` with `0` or any corrupted derivative!),
-       - For structural forward programs (reductions/contractions/scans/loops), every active
-         `w` that `fwd` depends on MUST have a non-zero backward store expression in `bwd`
-         (rejects zeroing out or dropping any backward gradient store!). -/
+def collectRequiredRules (steU : List VJPUnOp) (steB : List VJPBinOp) (wrts : List Nat) :
+    VJPExpr → List VJPRuleKind
+  | .lit _ _ | .var _ | .safeIdx _ _ _ | .unsupported _ => []
+  | .load tn idxs =>
+    if wrts.contains tn then
+      if hasNonVarIdx idxs then [.gatherScatter] else [.identity]
+    else []
+  | .letBind _ rhs body =>
+    collectRequiredRules steU steB wrts rhs ++ collectRequiredRules steU steB wrts body
+  | .unop op a =>
+    let dep := wrts.any (fun w => vjpExprContainsTensor w a)
+    if !dep then []
+    else match op with
+      | .stopGrad => []
+      | .round | .floor | .ceil | .trunc | .f4e2m1 =>
+        if hasUnOp steU op then [.ste] ++ collectRequiredRules steU steB wrts a else [.stopGrad]
+      | _ =>
+        let r := match op with
+          | .neg => [.neg]
+          | .exp => [.exp]
+          | .expm1 => [.expm1]
+          | .log => [.log]
+          | .log1p => [.log1p]
+          | .sqrt => [.sqrt]
+          | .rsqrt => [.rsqrt]
+          | .tanh => [.tanh]
+          | .sigmoid => [.sigmoid]
+          | .softplus => [.softplus]
+          | .logsigmoid => [.logsigmoid]
+          | .erf => [.erf]
+          | .sin => [.sin]
+          | .cos => [.cos]
+          | .abs => [.abs]
+          | _ => []
+        r ++ collectRequiredRules steU steB wrts a
+  | .binop op l r =>
+    match op with
+    | .straightThrough =>
+      let rd := wrts.any (fun w => vjpExprContainsTensor w r)
+      if rd then [.ste] ++ collectRequiredRules steU steB wrts r else []
+    | .quantI8 | .quantF8e4m3 | .quantF8e5m2 | .quantF4e2m1 =>
+      let ld := wrts.any (fun w => vjpExprContainsTensor w l)
+      if !ld then []
+      else if hasBinOp steB op then [.ste] ++ collectRequiredRules steU steB wrts l
+      else [.stopGrad]
+    | _ =>
+      let ld := wrts.any (fun w => vjpExprContainsTensor w l)
+      let rd := wrts.any (fun w => vjpExprContainsTensor w r)
+      if !ld && !rd then []
+      else
+        let rk := match op with
+          | .add => [.add]
+          | .sub => [.sub]
+          | .mul | .dequant | .dequantMxfp4 | .dequantNvfp4 => [.mul]
+          | .div => [.div]
+          | .pow => [.pow]
+          | .max => [.maxOp]
+          | .min => [.minOp]
+          | _ => []
+        rk ++ (if ld then collectRequiredRules steU steB wrts l else []) ++
+              (if rd then collectRequiredRules steU steB wrts r else [])
+  | .mask _ t f =>
+    let td := wrts.any (fun w => vjpExprContainsTensor w t)
+    let fd := wrts.any (fun w => vjpExprContainsTensor w f)
+    if !td && !fd then []
+    else [.mask] ++ (if td then collectRequiredRules steU steB wrts t else []) ++
+                    (if fd then collectRequiredRules steU steB wrts f else [])
+  | .clamp x lo hi =>
+    let dep := wrts.any (fun w => vjpExprContainsTensor w x || vjpExprContainsTensor w lo || vjpExprContainsTensor w hi)
+    if !dep then []
+    else [.clamp] ++ collectRequiredRules steU steB wrts x ++
+                     collectRequiredRules steU steB wrts lo ++
+                     collectRequiredRules steU steB wrts hi
+  | .contract _ lhsT _ rhsT _ =>
+    (if wrts.contains lhsT then [.contractLhs] else []) ++
+    (if wrts.contains rhsT then [.contractRhs] else [])
+  | .foldSum _ _ body =>
+    if wrts.any (fun w => vjpExprContainsTensor w body) then
+      [.sumReduce] ++ collectRequiredRules steU steB wrts body
+    else []
+  | .foldSumVec _ _ body =>
+    if wrts.any (fun w => vjpExprContainsTensor w body) then
+      [.sumVec] ++ collectRequiredRules steU steB wrts body
+    else []
+  | .foldMax _ _ body =>
+    if wrts.any (fun w => vjpExprContainsTensor w body) then
+      [.maxReduce] ++ collectRequiredRules steU steB wrts body
+    else []
+  | .foldMin _ _ body =>
+    if wrts.any (fun w => vjpExprContainsTensor w body) then
+      [.minReduce] ++ collectRequiredRules steU steB wrts body
+    else []
+  | .foldArgMax _ _ _ | .foldArgMin _ _ _ => []
+  | .foldLSE _ _ _ body fp =>
+    if wrts.any (fun w => vjpExprContainsTensor w body) then
+      (if fp then [.productLSESum] else [.onlineLSE]) ++ collectRequiredRules steU steB wrts body
+    else []
+  | .onlineSoftmax _ _ _ _ _ sc val =>
+    [.onlineSoftmax] ++ collectRequiredRules steU steB wrts sc ++ collectRequiredRules steU steB wrts val
+  | .scanSum _ _ _ _ _ body _ =>
+    if wrts.any (fun w => vjpExprContainsTensor w body) then
+      [.scanSum] ++ collectRequiredRules steU steB wrts body
+    else []
+  | .scanLinRec _ _ _ _ _ g inp _ | .scanGRN _ _ _ _ _ g inp _ =>
+    if wrts.any (fun w => vjpExprContainsTensor w g || vjpExprContainsTensor w inp) then
+      [.scanSum] ++ collectRequiredRules steU steB wrts g ++ collectRequiredRules steU steB wrts inp
+    else []
+
+def fwdAllExprs (fwd : VJPFwdSpec) : List VJPExpr :=
+  let stdExprs := fwd.stores.map (·.outExpr)
+  match fwd.recurrent with
+  | none => stdExprs
+  | some rf => stdExprs ++ rf.stateNext.map Prod.snd ++ rf.stepOutputs.map (·.outExpr)
+
+def activeWrtsOf (fwd : VJPFwdSpec) : List String :=
+  let es := fwdAllExprs fwd
+  fwd.wrtNames.filter fun w =>
+    match symIdOf fwd.symTable w with
+    | none => false
+    | some wId => es.any (vjpExprContainsTensor wId)
+
+def requiredRulesOf (fwd : VJPFwdSpec) : List VJPRuleKind :=
+  let awIds := (activeWrtsOf fwd).filterMap (symIdOf fwd.symTable)
+  let base := (fwdAllExprs fwd).flatMap (fun e => collectRequiredRules fwd.steUnOps fwd.steBinOps awIds (inlineLets 64 [] e))
+  match fwd.recurrent with
+  | none => base
+  | some _ => .recurrentFor :: base
+
+/-- Verify every store's cotangent/wrt `Nat` ID faithfully matches `fwd.symTable`. -/
+def symIdsConsistent (fwd : VJPFwdSpec) (bwd : VJPBwdSpec) : Bool :=
+  symTableNodup fwd.symTable &&
+  fwd.symTable.length < 10000 &&
+  fwd.stores.all (fun st => symIdOf fwd.symTable ("d" ++ st.outName) == some st.cotId) &&
+  bwd.stores.all (fun st => symIdOf fwd.symTable st.wrtName == some st.wrtId) &&
+  match fwd.recurrent with
+  | none => true
+  | some rf => rf.stepOutputs.all (fun st => symIdOf fwd.symTable ("d" ++ st.outName) == some st.cotId)
+
+/-! #### Master Fail-Closed Index-Aware VJP Certificate Validator & Soundness Theorem -/
+
+def VJPBindingSound (fwd : VJPFwdSpec) (bwd : VJPBwdSpec) (obs : List VJPObligation) : Prop :=
+  symIdsConsistent fwd bwd = true ∧
+  fwd.hasUnsupported = false ∧
+  bwd.hasUnsupported = false ∧
+  (∀ st ∈ fwd.stores, isSupportedFwdVJPExpr st.outExpr = true) ∧
+  (∀ sb ∈ bwd.savedBindings, validateSavedBinding fwd bwd obs sb = true) ∧
+  match fwd.recurrent, bwd.recurrent with
+  | none, none =>
+    ∀ w ∈ fwd.wrtNames,
+      ∃ g : VJPCanonGrad, canonExpectedGradForWrt fwd w = some g ∧ canonBwdGradForWrt bwd w = some g
+  | some rf, some rb =>
+    validateRecurrentBinding fwd bwd rf rb = true
+  | _, _ => False
+
 def validateVJPCertificate (fwd : VJPFwdSpec) (bwd : VJPBwdSpec) (obs : List VJPObligation) : Bool :=
-  let activeWrts := fwd.wrtNames.filter fun w =>
-    fwd.outputExprs.any (fun (_, e) => vjpExprContainsTensor w e)
+  let activeWrts := activeWrtsOf fwd
   let obsValid := validateVJPObligations obs
   let nonEmptyObs := activeWrts.isEmpty || !obs.isEmpty
   let bwdOutsComplete := fwd.wrtNames.all (fun w => bwd.outputs.contains ("d" ++ w))
   let bwdInsComplete := fwd.outputs.all (fun y => bwd.inputs.contains ("d" ++ y))
-  let reqRules := fwd.outputExprs.flatMap (fun (_, e) => collectRequiredRules activeWrts e)
+  let reqRules := requiredRulesOf fwd
   let rulesCovered := reqRules.all (fun r => obs.any (fun ob => decide (ob.rule = r)))
-  let allExactAlg := !fwd.hasStruct && fwd.outputExprs.all (fun (_, e) => isExactAlgebraicVJPExpr e)
-  let bindingsOk := fwd.wrtNames.all fun w =>
-    match lookupVJPExpr bwd.gradExprs w with
-    | none => false
-    | some bwdE =>
-      let bwdNorm := normVJPExpr (eraseLoadIndices bwdE)
-      if allExactAlg then
-        let expNorm := expectedGradForWrt { fwd with outputExprs := fwd.outputExprs.map (fun (n, e) => (n, eraseLoadIndices e)) } w
-        bwdNorm == expNorm
-      else
-        -- Structural program: if `fwd` depends on `w`, backward store MUST NOT be identically zero!
-        if activeWrts.contains w then !vjpIsZero bwdNorm else true
-  obsValid && nonEmptyObs && bwdOutsComplete && bwdInsComplete && rulesCovered && bindingsOk
+  let symsOk := symIdsConsistent fwd bwd
+  let noUnsupported := !fwd.hasUnsupported && !bwd.hasUnsupported
+  let fwdSupported := fwd.stores.all (fun st => isSupportedFwdVJPExpr st.outExpr)
+  let savedOk := bwd.savedBindings.all (validateSavedBinding fwd bwd obs)
+  let bindingsOk :=
+    match fwd.recurrent, bwd.recurrent with
+    | none, none =>
+      fwd.wrtNames.all fun w =>
+        match canonExpectedGradForWrt fwd w, canonBwdGradForWrt bwd w with
+        | some expCanon, some bwdCanon => bwdCanon == expCanon
+        | _, _ => false
+    | some rf, some rb =>
+      validateRecurrentBinding fwd bwd rf rb
+    | _, _ => false
+  obsValid && nonEmptyObs && bwdOutsComplete && bwdInsComplete && rulesCovered &&
+    symsOk && noUnsupported && fwdSupported && savedOk && bindingsOk
 
-/-- **Master Forward ↔ Backward VJP Certificate Soundness Theorem**:
+private theorem intEq_eq_true_iff {a b : Int} (h : intEq a b = true) : a = b := by
+  cases a <;> cases b <;> simp [intEq] at h
+  · rw [h]
+  · rw [h]
+
+private theorem vjpUnOp_ctorIdx_eq {a b : VJPUnOp} (h : a.ctorIdx = b.ctorIdx) : a = b := by
+  cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
+
+private theorem vjpBinOp_ctorIdx_eq {a b : VJPBinOp} (h : a.ctorIdx = b.ctorIdx) : a = b := by
+  cases a <;> cases b <;> first | rfl | exact absurd h (by decide)
+
+private theorem vjpExprEq_eq_true_iff :
+    ∀ a b : VJPExpr, vjpExprEq a b = true → a = b := by
+  intro a
+  induction a using VJPExpr.rec
+    (motive_2 := fun xs => ∀ ys, vjpExprListEq xs ys = true → xs = ys)
+    (motive_3 := fun ox => ∀ oy, vjpExprOptEq ox oy = true → ox = oy) with
+  | lit n1 d1 =>
+    intro b h; cases b <;> simp [vjpExprEq] at h; rcases h with ⟨h1, rfl⟩; rw [intEq_eq_true_iff h1]
+  | var a =>
+    intro b h; cases b <;> simp [vjpExprEq] at h; subst h; rfl
+  | load t1 ix1 ih =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨rfl, h2⟩; rw [ih _ h2]
+  | safeIdx o1 i1 b1 ih =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨rfl, rfl⟩, h2⟩; rw [ih _ h2]
+  | unop o1 a1 ih =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨ho, h2⟩; rw [vjpUnOp_ctorIdx_eq ho, ih _ h2]
+  | binop o1 l1 r1 ihl ihr =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨ho, hl⟩, hr⟩; rw [vjpBinOp_ctorIdx_eq ho, ihl _ hl, ihr _ hr]
+  | mask c1 t1 f1 ihc iht ihf =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨hc, ht⟩, hf⟩; rw [ihc _ hc, iht _ ht, ihf _ hf]
+  | clamp x1 l1 h1 ihx ihl ihh =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨hx, hl⟩, hh⟩; rw [ihx _ hx, ihl _ hl, ihh _ hh]
+  | letBind n1 r1 b1 ihr ihb =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨rfl, hr⟩, hb⟩; rw [ihr _ hr, ihb _ hb]
+  | contract k1 lt1 lp1 rt1 rp1 ihlp ihrp =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, hlp⟩, hrp⟩; rw [ihlp _ hlp, ihrp _ hrp]
+  | foldSum v1 b1 e1 ihe =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨rfl, rfl⟩, he⟩; rw [ihe _ he]
+  | foldSumVec v1 b1 e1 ihe =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨rfl, rfl⟩, he⟩; rw [ihe _ he]
+  | foldMax v1 b1 e1 ihe =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨rfl, rfl⟩, he⟩; rw [ihe _ he]
+  | foldMin v1 b1 e1 ihe =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨rfl, rfl⟩, he⟩; rw [ihe _ he]
+  | foldArgMax v1 b1 e1 ihe =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨rfl, rfl⟩, he⟩; rw [ihe _ he]
+  | foldArgMin v1 b1 e1 ihe =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨rfl, rfl⟩, he⟩; rw [ihe _ he]
+  | foldLSE v1 b1 g1 e1 fp1 ihg ihe =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, hg⟩, he⟩; rw [ihg _ hg, ihe _ he]
+  | onlineSoftmax kv1 b1 d1 vd1 g1 s1 v1 ihg ihs ihv =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hg⟩, hs⟩, hv⟩
+    rw [ihg _ hg, ihs _ hs, ihv _ hv]
+  | scanSum v1 b1 i1 r1 rc1 e1 a1 ihrc ihe iha =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hrc⟩, he⟩, ha⟩
+    rw [ihrc _ hrc, ihe _ he, iha _ ha]
+  | scanLinRec v1 b1 i1 r1 rc1 g1 in1 a1 ihrc ihg ihin iha =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hrc⟩, hg⟩, hin⟩, ha⟩
+    rw [ihrc _ hrc, ihg _ hg, ihin _ hin, iha _ ha]
+  | scanGRN v1 b1 i1 r1 rc1 g1 in1 a1 ihrc ihg ihin iha =>
+    intro b h; cases b <;> simp [vjpExprEq] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hrc⟩, hg⟩, hin⟩, ha⟩
+    rw [ihrc _ hrc, ihg _ hg, ihin _ hin, iha _ ha]
+  | unsupported t1 =>
+    intro b h; cases b <;> simp [vjpExprEq] at h; subst h; rfl
+  | nil =>
+    rename_i ys h; cases ys <;> simp [vjpExprListEq] at h; rfl
+  | cons x xs ihx ihxs =>
+    rename_i ys h; cases ys <;> simp [vjpExprListEq] at h
+    rw [ihx _ h.1, ihxs _ h.2]
+  | none =>
+    rename_i oy h; cases oy <;> simp [vjpExprOptEq] at h; rfl
+  | some x ihx =>
+    rename_i oy h; cases oy <;> simp [vjpExprOptEq] at h
+    rw [ihx _ h]
+
+private theorem vjpExpr_beq_eq {a b : VJPExpr} (h : (a == b) = true) : a = b :=
+  vjpExprEq_eq_true_iff a b h
+
+private theorem vjpExprList_beq_eq {xs ys : List VJPExpr} (h : (xs == ys) = true) : xs = ys := by
+  induction xs generalizing ys with
+  | nil => cases ys <;> simp at h; rfl
+  | cons x xt ih =>
+    cases ys with
+    | nil => simp at h
+    | cons y yt =>
+      change ((x == y) && (xt == yt)) = true at h
+      simp only [Bool.and_eq_true] at h
+      rw [vjpExpr_beq_eq h.1, ih h.2]
+
+private theorem vjpScatterEntry_beq_eq {a b : VJPScatterEntry} (h : (a == b) = true) : a = b := by
+  cases a with | mk ub1 ti1 v1 =>
+  cases b with | mk ub2 ti2 v2 =>
+  have h' : (ub1 == ub2 && ti1 == ti2 && v1 == v2) = true := h
+  simp only [Bool.and_eq_true] at h'
+  have h1 : ub1 = ub2 := eq_of_beq h'.1.1
+  have h2 : ti1 = ti2 := vjpExprList_beq_eq h'.1.2
+  have h3 : v1 = v2 := vjpExpr_beq_eq h'.2
+  subst h1; subst h2; subst h3; rfl
+
+private theorem vjpScatterList_beq_eq {xs ys : List VJPScatterEntry} (h : (xs == ys) = true) : xs = ys := by
+  induction xs generalizing ys with
+  | nil => cases ys <;> simp at h; rfl
+  | cons x xt ih =>
+    cases ys with
+    | nil => simp at h
+    | cons y yt =>
+      change ((x == y) && (xt == yt)) = true at h
+      simp only [Bool.and_eq_true] at h
+      rw [vjpScatterEntry_beq_eq h.1, ih h.2]
+
+private theorem vjpCanonGrad_beq_eq {a b : VJPCanonGrad} (h : (a == b) = true) : a = b := by
+  cases a with | mk db1 de1 sc1 =>
+  cases b with | mk db2 de2 sc2 =>
+  have h' : (db1 == db2 && de1 == de2 && sc1 == sc2) = true := h
+  simp only [Bool.and_eq_true] at h'
+  have h1 : db1 = db2 := eq_of_beq h'.1.1
+  have h2 : de1 = de2 := vjpExpr_beq_eq h'.1.2
+  have h3 : sc1 = sc2 := vjpScatterList_beq_eq h'.2
+  subst h1; subst h2; subst h3; rfl
+
+/-- **Master Index-Aware Compositional VJP Certificate Soundness Theorem**:
     Whenever `validateVJPCertificate fwd bwd obs = true`:
     1. Every obligation `ob ∈ obs` is mathematically sound over ANY `DiffField R`,
-    2. If any `wrt` is active in `fwd`, `obs` is provably non-empty,
-    3. Every `w ∈ fwd.wrtNames` has its gradient output `d<w>` present in `bwd.outputs`,
-    4. Every forward output `y ∈ fwd.outputs` has its cotangent input `d<y>` in `bwd.inputs`,
+    2. Every `w ∈ fwd.wrtNames` has its gradient output `d<w>` present in `bwd.outputs`,
+    3. Every forward output `y ∈ fwd.outputs` has its cotangent input `d<y>` in `bwd.inputs`,
+    4. If any `wrt` is active in `fwd`, `obs` is provably non-empty,
     5. Every required forward operation rule is witnessed and proven sound in `obs`,
-    6. Every algebraic `w ∈ fwd.wrtNames` has its actual backward store expression
-       provably equal to the authoritative normalized symbolic VJP of `fwd`! -/
+    6. `VJPBindingSound fwd bwd obs` holds: injective symbol table, fail-closed support,
+       verified saved-intermediate bindings, and EXACT index-aware canonical equality between
+       the backward program's gradient stores and the authoritative Lean-derived VJP of `fwd`! -/
 theorem validateVJPCertificate_sound {R : Type} [DiffField R]
     (fwd : VJPFwdSpec) (bwd : VJPBwdSpec) (obs : List VJPObligation)
     (h : validateVJPCertificate fwd bwd obs = true) :
     (∀ ob ∈ obs, VJPObligationSound R ob) ∧
     (∀ w ∈ fwd.wrtNames, ("d" ++ w) ∈ bwd.outputs) ∧
     (∀ y ∈ fwd.outputs, ("d" ++ y) ∈ bwd.inputs) ∧
-    (let activeWrts := fwd.wrtNames.filter (fun w => fwd.outputExprs.any (fun (_, e) => vjpExprContainsTensor w e))
-     (activeWrts ≠ [] → obs ≠ []) ∧
-     (∀ r ∈ fwd.outputExprs.flatMap (fun (_, e) => collectRequiredRules activeWrts e),
-       ∃ ob ∈ obs, ob.rule = r ∧ VJPObligationSound R ob)) := by
+    (activeWrtsOf fwd ≠ [] → obs ≠ []) ∧
+    (∀ r ∈ requiredRulesOf fwd, ∃ ob ∈ obs, ob.rule = r ∧ VJPObligationSound R ob) ∧
+    VJPBindingSound fwd bwd obs := by
   unfold validateVJPCertificate at h
   simp only [Bool.and_eq_true] at h
-  rcases h with ⟨⟨⟨⟨⟨hObsV, hNonEmpty⟩, hOuts⟩, hIns⟩, hRules⟩, _hBind⟩
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hObsV, hNonEmpty⟩, hOuts⟩, hIns⟩, hRules⟩, hSyms⟩, hNoUnsup⟩, hFwdSup⟩, hSaved⟩, hBind⟩
   have hSound : ∀ ob ∈ obs, VJPObligationSound R ob := validateVJPObligations_sound obs hObsV
-  refine ⟨hSound, ?_, ?_, ?_, ?_⟩
+  refine ⟨hSound, ?_, ?_, ?_, ?_, ?_⟩
   · intro w hw
     rw [List.all_eq_true] at hOuts
     exact List.contains_iff_mem.mp (hOuts w hw)
@@ -1592,5 +3253,27 @@ theorem validateVJPCertificate_sound {R : Type} [DiffField R]
     rw [List.any_eq_true] at hex
     rcases hex with ⟨ob, hobMem, hobEq⟩
     exact ⟨ob, hobMem, of_decide_eq_true hobEq, hSound ob hobMem⟩
+  · unfold VJPBindingSound
+    simp only [Bool.not_eq_true'] at hNoUnsup
+    rw [List.all_eq_true] at hFwdSup
+    rw [List.all_eq_true] at hSaved
+    refine ⟨hSyms, hNoUnsup.1, hNoUnsup.2, hFwdSup, hSaved, ?_⟩
+    cases hrf : fwd.recurrent <;> cases hrb : bwd.recurrent
+    · simp only [hrf, hrb] at hBind
+      rw [List.all_eq_true] at hBind
+      intro w hw
+      have hbw := hBind w hw
+      cases he : canonExpectedGradForWrt fwd w with
+      | none => simp [he] at hbw
+      | some eg =>
+        cases hc : canonBwdGradForWrt bwd w with
+        | none => simp [he, hc] at hbw
+        | some bg =>
+          simp [he, hc] at hbw
+          exact ⟨eg, rfl, congrArg some (vjpCanonGrad_beq_eq hbw)⟩
+    · simp [hrf, hrb] at hBind
+    · simp [hrf, hrb] at hBind
+    · simp only [hrf, hrb] at hBind
+      exact hBind
 
 end Bean.Verified.VJP

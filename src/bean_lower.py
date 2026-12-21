@@ -6386,8 +6386,8 @@ def _lower_vector_fold(
                             ))
                             rg_k = _lower_expr(skip_plan.runtime_full_guard, tp, {}, {}, False) if skip_plan.runtime_full_guard is not None else None
                             seg_records = []
-                            prev_end: Optional[KExpr] = None
-                            for si, iv in enumerate(act_ivs):
+                            if len(act_ivs) == 1:
+                                iv = act_ivs[0]
                                 raw_lo = _sym_bound_subst(iv.lo, q_var, KVar("_q_min"))
                                 raw_hi = _sym_bound_subst(iv.hi, q_var, KVar("_q_max"))
                                 c_lo = KSelect(KBinOp("<", raw_lo, KLit(0, "i32")), KLit(0, "i32"),
@@ -6395,33 +6395,115 @@ def _lower_vector_fold(
                                 c_hi = KSelect(KBinOp("<", raw_hi, KLit(0, "i32")), KLit(0, "i32"),
                                                KSelect(KBinOp(">", raw_hi, KVar(c_bound)), KVar(c_bound), raw_hi))
                                 if rg_k is not None:
-                                    if si == 0:
-                                        c_lo = KSelect(rg_k, KLit(0, "i32"), c_lo)
-                                        c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
-                                    else:
-                                        c_lo = KSelect(rg_k, KVar(c_bound), c_lo)
-                                        c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
-                                if prev_end is not None:
-                                    c_lo = KSelect(KBinOp("<", c_lo, prev_end), prev_end, c_lo)
+                                    c_lo = KSelect(rg_k, KLit(0, "i32"), c_lo)
+                                    c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
                                 c_hi = KSelect(KBinOp("<", c_hi, c_lo), c_lo, c_hi)
-                                lo_nm, hi_nm = f"_bseg_lo_{si}", f"_bseg_hi_{si}"
+                                lo_nm, hi_nm = "_bseg_lo_0", "_bseg_hi_0"
                                 qstmts.append(KDeclScalar(lo_nm, "i32", c_lo))
                                 qstmts.append(KDeclScalar(hi_nm, "i32", c_hi))
-                                # Per-warp active upper bound (for warp-level diagonal guard!)
                                 w_hi_raw = _sym_bound_subst(iv.hi, q_var, KVar("_qw_max"))
                                 w_hi_cl = KSelect(KBinOp("<", w_hi_raw, KVar(lo_nm)), KVar(lo_nm),
                                                   KSelect(KBinOp(">", w_hi_raw, KVar(hi_nm)), KVar(hi_nm), w_hi_raw))
                                 if rg_k is not None:
                                     w_hi_cl = KSelect(rg_k, KVar(hi_nm), w_hi_cl)
-                                # Keep multi-chunk D > bk_qk CTA-uniform by disabling warp skip when D > bk_qk
                                 w_hi_final = KSelect(KBinOp(">", KVar(ci0.k_dim), KLit(bk_qk, "i32")), KVar(hi_nm), w_hi_cl)
-                                whi_nm = f"_wseg_hi_{si}"
+                                whi_nm = "_wseg_hi_0"
                                 qstmts.append(KDeclScalar(whi_nm, "i32", w_hi_final))
-                                # Per-warp interior-tile bounds for uniform `_need_mask` hoisting!
                                 iv_lo_wmax = _sym_bound_subst(iv.lo, q_var, KVar("_qw_max")) if skip_exact else None
                                 iv_hi_wmin = _sym_bound_subst(iv.hi, q_var, KVar("_qw_min")) if skip_exact else None
                                 seg_records.append((KVar(lo_nm), KVar(hi_nm), KVar(whi_nm), iv_lo_wmax, iv_hi_wmin, rg_k))
-                                prev_end = KVar(hi_nm)
+                            else:
+                                # Multi-segment disjoint union (e.g. attention sinks + sliding window in ANY order):
+                                # 1) Clamp each interval to [0, c_bound] and enforce hi >= lo.
+                                raw_segs: List[List[Optional[str]]] = []
+                                for si, iv in enumerate(act_ivs):
+                                    raw_lo = _sym_bound_subst(iv.lo, q_var, KVar("_q_min"))
+                                    raw_hi = _sym_bound_subst(iv.hi, q_var, KVar("_q_max"))
+                                    c_lo = KSelect(KBinOp("<", raw_lo, KLit(0, "i32")), KLit(0, "i32"),
+                                                   KSelect(KBinOp(">", raw_lo, KVar(c_bound)), KVar(c_bound), raw_lo))
+                                    c_hi = KSelect(KBinOp("<", raw_hi, KLit(0, "i32")), KLit(0, "i32"),
+                                                   KSelect(KBinOp(">", raw_hi, KVar(c_bound)), KVar(c_bound), raw_hi))
+                                    c_hi = KSelect(KBinOp("<", c_hi, c_lo), c_lo, c_hi)
+                                    w_hi_raw = _sym_bound_subst(iv.hi, q_var, KVar("_qw_max"))
+                                    w_hi_cl = KSelect(KBinOp("<", w_hi_raw, c_lo), c_lo,
+                                                      KSelect(KBinOp(">", w_hi_raw, c_hi), c_hi, w_hi_raw))
+                                    if rg_k is not None:
+                                        if si == 0:
+                                            c_lo = KSelect(rg_k, KLit(0, "i32"), c_lo)
+                                            c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
+                                            w_hi_cl = KSelect(rg_k, KVar(c_bound), w_hi_cl)
+                                        else:
+                                            c_lo = KSelect(rg_k, KVar(c_bound), c_lo)
+                                            c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
+                                            w_hi_cl = KSelect(rg_k, KVar(c_bound), w_hi_cl)
+                                    rlo_nm, rhi_nm, rwhi_nm = f"_rseg_lo_{si}", f"_rseg_hi_{si}", f"_rseg_whi_{si}"
+                                    qstmts.append(KDeclScalar(rlo_nm, "i32", c_lo))
+                                    qstmts.append(KDeclScalar(rhi_nm, "i32", c_hi))
+                                    qstmts.append(KDeclScalar(rwhi_nm, "i32", w_hi_cl))
+                                    if skip_exact:
+                                        mlo_nm, mhi_nm = f"_rseg_mlo_{si}", f"_rseg_mhi_{si}"
+                                        qstmts.append(KDeclScalar(mlo_nm, "i32", _sym_bound_subst(iv.lo, q_var, KVar("_qw_max"))))
+                                        qstmts.append(KDeclScalar(mhi_nm, "i32", _sym_bound_subst(iv.hi, q_var, KVar("_qw_min"))))
+                                    else:
+                                        mlo_nm, mhi_nm = None, None
+                                    raw_segs.append([rlo_nm, rhi_nm, rwhi_nm, mlo_nm, mhi_nm])
+                                # 2) Runtime compare-and-swap sorting network by ascending `lo` so `prev_end`
+                                #    disjointification NEVER drops an earlier-starting segment!
+                                sw_id = 0
+                                for i_s in range(len(raw_segs)):
+                                    for j_s in range(i_s + 1, len(raw_segs)):
+                                        sw_nm = f"_seg_sw_{sw_id}"
+                                        qstmts.append(KDeclScalar(
+                                            sw_nm, "bool",
+                                            KBinOp("<", KVar(raw_segs[j_s][0]), KVar(raw_segs[i_s][0])),  # type: ignore[arg-type]
+                                        ))
+                                        new_i: List[Optional[str]] = []
+                                        new_j: List[Optional[str]] = []
+                                        for fi, tag in enumerate(("lo", "hi", "whi", "mlo", "mhi")):
+                                            vi, vj = raw_segs[i_s][fi], raw_segs[j_s][fi]
+                                            if vi is None or vj is None:
+                                                new_i.append(None)
+                                                new_j.append(None)
+                                                continue
+                                            ni_nm = f"_sseg_{tag}_{sw_id}a"
+                                            nj_nm = f"_sseg_{tag}_{sw_id}b"
+                                            qstmts.append(KDeclScalar(ni_nm, "i32", KSelect(KVar(sw_nm), KVar(vj), KVar(vi))))
+                                            qstmts.append(KDeclScalar(nj_nm, "i32", KSelect(KVar(sw_nm), KVar(vi), KVar(vj))))
+                                            new_i.append(ni_nm)
+                                            new_j.append(nj_nm)
+                                        raw_segs[i_s] = new_i
+                                        raw_segs[j_s] = new_j
+                                        sw_id += 1
+                                # 3) Enforce strict disjointness after sorting (`lo_i >= prev_end`) and compute
+                                #    union-safe per-warp upper bound covering every original interval overlapping seg i.
+                                prev_end: Optional[KExpr] = None
+                                for si, rseg in enumerate(raw_segs):
+                                    s_lo: KExpr = KVar(rseg[0])  # type: ignore[arg-type]
+                                    s_hi: KExpr = KVar(rseg[1])  # type: ignore[arg-type]
+                                    if prev_end is not None:
+                                        s_lo = KSelect(KBinOp("<", s_lo, prev_end), prev_end, s_lo)
+                                    s_hi = KSelect(KBinOp("<", s_hi, s_lo), s_lo, s_hi)
+                                    lo_nm, hi_nm = f"_bseg_lo_{si}", f"_bseg_hi_{si}"
+                                    qstmts.append(KDeclScalar(lo_nm, "i32", s_lo))
+                                    qstmts.append(KDeclScalar(hi_nm, "i32", s_hi))
+                                    # Union-safe warp upper bound over all sorted intervals overlapping [lo_nm, hi_nm)
+                                    w_acc: KExpr = KVar(lo_nm)
+                                    for rj in raw_segs:
+                                        rj_lo = KVar(rj[0])   # type: ignore[arg-type]
+                                        rj_hi = KVar(rj[1])   # type: ignore[arg-type]
+                                        rj_wh = KVar(rj[2])   # type: ignore[arg-type]
+                                        ov = KBinOp("&&", KBinOp(">", rj_hi, KVar(lo_nm)), KBinOp("<", rj_lo, KVar(hi_nm)))
+                                        cl_wh = KSelect(KBinOp("<", rj_wh, KVar(lo_nm)), KVar(lo_nm),
+                                                        KSelect(KBinOp(">", rj_wh, KVar(hi_nm)), KVar(hi_nm), rj_wh))
+                                        cand = KSelect(ov, cl_wh, KVar(lo_nm))
+                                        w_acc = KSelect(KBinOp(">", cand, w_acc), cand, w_acc)
+                                    w_hi_final = KSelect(KBinOp(">", KVar(ci0.k_dim), KLit(bk_qk, "i32")), KVar(hi_nm), w_acc)
+                                    whi_nm = f"_wseg_hi_{si}"
+                                    qstmts.append(KDeclScalar(whi_nm, "i32", w_hi_final))
+                                    iv_lo_wmax = KVar(rseg[3]) if rseg[3] is not None else None
+                                    iv_hi_wmin = KVar(rseg[4]) if rseg[4] is not None else None
+                                    seg_records.append((KVar(lo_nm), KVar(hi_nm), KVar(whi_nm), iv_lo_wmax, iv_hi_wmin, rg_k))
+                                    prev_end = KVar(hi_nm)
                     elif score_mask_cond is not None and item_act_expr is None:
                         # Finite-sentinel mask (e.g. `mask(causal == 0 || kv <= q, s, -1e30)`):
                         # still extract exact interior-tile bounds so `_need_mask` hoists out of the 32-element score loop!
@@ -6690,15 +6772,21 @@ def _lower_vector_fold(
                                             sa1 = KArrayRef(s_acc_nm, [KLit(0, "i32"), KLit(tn_a, "i32"), KLit(half_i * 2 + 1, "i32")])
                                             sb0 = KArrayRef(s_acc_nm, [KLit(0, "i32"), KLit(tn_b, "i32"), KLit(half_i * 2, "i32")])
                                             sb1 = KArrayRef(s_acc_nm, [KLit(0, "i32"), KLit(tn_b, "i32"), KLit(half_i * 2 + 1, "i32")])
+                                            # Execute all 4 full-mask shuffles unconditionally across all 32 warp lanes
+                                            # BEFORE lane-dependent selection (`mt < 2`) to eliminate divergent collectives!
                                             h_stmts.append(KIf(KLit(True, "bool"), uniformity="ctaUniform", then_body=[
                                                 KDeclScalar("_pa2", "u32", KBinOp("|", KUnOp(q_op, sa0, precision_tag=q_ptag), KBinOp("<<", KUnOp(q_op, sa1, precision_tag=q_ptag), KLit(8, "i32")))),
                                                 KDeclScalar("_pb2", "u32", KBinOp("|", KUnOp(q_op, sb0, precision_tag=q_ptag), KBinOp("<<", KUnOp(q_op, sb1, precision_tag=q_ptag), KLit(8, "i32")))),
                                                 KDeclScalar("_l_lo", "i32", KBinOp("|", KBinOp("<<", KVar("mg"), KLit(2, "i32")), KBinOp("<<", KBinOp("&", KVar("mt"), KLit(1, "i32")), KLit(1, "i32")))),
                                                 KDeclScalar("_l_hi", "i32", KBinOp("+", KVar("_l_lo"), KLit(1, "i32"))),
+                                                KDeclScalar("_sa_lo", "u32", KBinOp("shfl_sync_full", KVar("_pa2"), KVar("_l_lo"))),
+                                                KDeclScalar("_sb_lo", "u32", KBinOp("shfl_sync_full", KVar("_pb2"), KVar("_l_lo"))),
+                                                KDeclScalar("_sa_hi", "u32", KBinOp("shfl_sync_full", KVar("_pa2"), KVar("_l_hi"))),
+                                                KDeclScalar("_sb_hi", "u32", KBinOp("shfl_sync_full", KVar("_pb2"), KVar("_l_hi"))),
                                                 KAssign(p_dst, KBinOp(
                                                     "|",
-                                                    KSelect(KBinOp("<", KVar("mt"), KLit(2, "i32")), KBinOp("shfl_sync_full", KVar("_pa2"), KVar("_l_lo")), KBinOp("shfl_sync_full", KVar("_pb2"), KVar("_l_lo"))),
-                                                    KBinOp("<<", KSelect(KBinOp("<", KVar("mt"), KLit(2, "i32")), KBinOp("shfl_sync_full", KVar("_pa2"), KVar("_l_hi")), KBinOp("shfl_sync_full", KVar("_pb2"), KVar("_l_hi"))), KLit(16, "i32")),
+                                                    KSelect(KBinOp("<", KVar("mt"), KLit(2, "i32")), KVar("_sa_lo"), KVar("_sb_lo")),
+                                                    KBinOp("<<", KSelect(KBinOp("<", KVar("mt"), KLit(2, "i32")), KVar("_sa_hi"), KVar("_sb_hi")), KLit(16, "i32")),
                                                 )),
                                             ]))
                                 h_stmts.append(KWarpReduce(sum_monoid, [KVar("_l_blk")], active_mask=0xFFFFFFFF, fast_math=False, warp_size=4))
@@ -7149,8 +7237,8 @@ def _lower_vector_fold(
                         ))
                         rg_k = _lower_expr(skip_plan.runtime_full_guard, tp, {}, {}, False) if skip_plan.runtime_full_guard is not None else None
                         block_seg_bounds = []
-                        prev_end: Optional[KExpr] = None
-                        for si, iv in enumerate(act_ivs):
+                        if len(act_ivs) == 1:
+                            iv = act_ivs[0]
                             raw_lo = _sym_bound_subst(iv.lo, q_var, KVar("_q_min"))
                             raw_hi = _sym_bound_subst(iv.hi, q_var, KVar("_q_max"))
                             c_lo = KSelect(KBinOp("<", raw_lo, KLit(0, "i32")), KLit(0, "i32"),
@@ -7158,20 +7246,62 @@ def _lower_vector_fold(
                             c_hi = KSelect(KBinOp("<", raw_hi, KLit(0, "i32")), KLit(0, "i32"),
                                            KSelect(KBinOp(">", raw_hi, KVar(c_bound)), KVar(c_bound), raw_hi))
                             if rg_k is not None:
-                                if si == 0:
-                                    c_lo = KSelect(rg_k, KLit(0, "i32"), c_lo)
-                                    c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
-                                else:
-                                    c_lo = KSelect(rg_k, KVar(c_bound), c_lo)
-                                    c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
-                            if prev_end is not None:
-                                c_lo = KSelect(KBinOp("<", c_lo, prev_end), prev_end, c_lo)
+                                c_lo = KSelect(rg_k, KLit(0, "i32"), c_lo)
+                                c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
                             c_hi = KSelect(KBinOp("<", c_hi, c_lo), c_lo, c_hi)
-                            lo_nm, hi_nm = f"_bseg_lo_{si}", f"_bseg_hi_{si}"
-                            qstmts.append(KDeclScalar(lo_nm, "i32", c_lo))
-                            qstmts.append(KDeclScalar(hi_nm, "i32", c_hi))
-                            block_seg_bounds.append((KVar(lo_nm), KVar(hi_nm)))
-                            prev_end = KVar(hi_nm)
+                            qstmts.append(KDeclScalar("_bseg_lo_0", "i32", c_lo))
+                            qstmts.append(KDeclScalar("_bseg_hi_0", "i32", c_hi))
+                            block_seg_bounds.append((KVar("_bseg_lo_0"), KVar("_bseg_hi_0")))
+                        else:
+                            # Runtime sort multi-segment CTA intervals by ascending `lo` before `prev_end` clamping!
+                            smem_rsegs: List[Tuple[str, str]] = []
+                            for si, iv in enumerate(act_ivs):
+                                raw_lo = _sym_bound_subst(iv.lo, q_var, KVar("_q_min"))
+                                raw_hi = _sym_bound_subst(iv.hi, q_var, KVar("_q_max"))
+                                c_lo = KSelect(KBinOp("<", raw_lo, KLit(0, "i32")), KLit(0, "i32"),
+                                               KSelect(KBinOp(">", raw_lo, KVar(c_bound)), KVar(c_bound), raw_lo))
+                                c_hi = KSelect(KBinOp("<", raw_hi, KLit(0, "i32")), KLit(0, "i32"),
+                                               KSelect(KBinOp(">", raw_hi, KVar(c_bound)), KVar(c_bound), raw_hi))
+                                c_hi = KSelect(KBinOp("<", c_hi, c_lo), c_lo, c_hi)
+                                if rg_k is not None:
+                                    if si == 0:
+                                        c_lo = KSelect(rg_k, KLit(0, "i32"), c_lo)
+                                        c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
+                                    else:
+                                        c_lo = KSelect(rg_k, KVar(c_bound), c_lo)
+                                        c_hi = KSelect(rg_k, KVar(c_bound), c_hi)
+                                rlo_nm, rhi_nm = f"_rseg_lo_{si}", f"_rseg_hi_{si}"
+                                qstmts.append(KDeclScalar(rlo_nm, "i32", c_lo))
+                                qstmts.append(KDeclScalar(rhi_nm, "i32", c_hi))
+                                smem_rsegs.append((rlo_nm, rhi_nm))
+                            sw_id = 0
+                            for i_s in range(len(smem_rsegs)):
+                                for j_s in range(i_s + 1, len(smem_rsegs)):
+                                    sw_nm = f"_seg_sw_{sw_id}"
+                                    li, hi = smem_rsegs[i_s]
+                                    lj, hj = smem_rsegs[j_s]
+                                    qstmts.append(KDeclScalar(sw_nm, "bool", KBinOp("<", KVar(lj), KVar(li))))
+                                    nli, nhi = f"_sseg_lo_{sw_id}a", f"_sseg_hi_{sw_id}a"
+                                    nlj, nhj = f"_sseg_lo_{sw_id}b", f"_sseg_hi_{sw_id}b"
+                                    qstmts.append(KDeclScalar(nli, "i32", KSelect(KVar(sw_nm), KVar(lj), KVar(li))))
+                                    qstmts.append(KDeclScalar(nhi, "i32", KSelect(KVar(sw_nm), KVar(hj), KVar(hi))))
+                                    qstmts.append(KDeclScalar(nlj, "i32", KSelect(KVar(sw_nm), KVar(li), KVar(lj))))
+                                    qstmts.append(KDeclScalar(nhj, "i32", KSelect(KVar(sw_nm), KVar(hi), KVar(hj))))
+                                    smem_rsegs[i_s] = (nli, nhi)
+                                    smem_rsegs[j_s] = (nlj, nhj)
+                                    sw_id += 1
+                            prev_end: Optional[KExpr] = None
+                            for si, (rlo_nm, rhi_nm) in enumerate(smem_rsegs):
+                                s_lo: KExpr = KVar(rlo_nm)
+                                s_hi: KExpr = KVar(rhi_nm)
+                                if prev_end is not None:
+                                    s_lo = KSelect(KBinOp("<", s_lo, prev_end), prev_end, s_lo)
+                                s_hi = KSelect(KBinOp("<", s_hi, s_lo), s_lo, s_hi)
+                                lo_nm, hi_nm = f"_bseg_lo_{si}", f"_bseg_hi_{si}"
+                                qstmts.append(KDeclScalar(lo_nm, "i32", s_lo))
+                                qstmts.append(KDeclScalar(hi_nm, "i32", s_hi))
+                                block_seg_bounds.append((KVar(lo_nm), KVar(hi_nm)))
+                                prev_end = KVar(hi_nm)
 
                 exp_tag = "fast_exp" if fast_math else "exact"
                 max_monoid = MonoidInfo("Max", ("Max",), state_arity=1, input_arity=1)
