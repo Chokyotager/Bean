@@ -271,6 +271,7 @@ class KAsyncCopyG2S(KStmt):
     aligned_guard: Optional[str] = None
     coop_threads: int = 0
     coop_elems: int = 0
+    unpredicated: bool = False   # When True, emits unpredicated 16B cp.async.cg (caller guarantees full in-bounds & 16B alignment)
 
 
 @dataclass(eq=True)
@@ -413,9 +414,11 @@ class KTcMmaGrid(KStmt):
     warp_size: int = 32
     warps_m: int = 1
     warps_n: int = 1
-    reg_a_array: Optional[str] = None  # Optional warp-local u32[bk//16][4] packed A fragments (zero SMEM P round-trip!)
-    trans_b: bool = False              # True when smem_b is row-major [bk, bn] (uses ldmatrix.m8n8.x2.trans on sm_80+!)
+    reg_a_array: Optional[str] = None  # Optional warp-local u32[bk//16][4] packed A fragments (zero SMEM round-trip!)
+    trans_b: bool = False              # True when smem_b is row-major [bk, bn] (uses ldmatrix.m8n8.x{2,4}.trans on sm_80+!)
     dtype_b: Optional[str] = None      # Optional distinct B dtype for mixed-precision MMA (e.g. f8e4m3 x f8e5m2)
+    use_ldmatrix_x4_pingpong: bool = False  # 2-slot u32[2][4] ping-pong B buffer with ldmatrix.x4 / ldmatrix.x4.trans!
+    reg_a_from_f32_acc: Optional[str] = None  # Optional in-place packed A inside f32 S_acc[0][tn][0/2] (frees 16 regs!)
 
 
 @dataclass
@@ -428,6 +431,7 @@ class LaunchMeta:
     uses_atomic: bool
     atomic_outputs: List[str] = field(default_factory=list)
     warp_size: int = 32
+    min_blocks_per_sm: int = 0  # Optional second arg of __launch_bounds__(threads, min_blocks_per_sm)
 
 
 @dataclass

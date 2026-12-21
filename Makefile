@@ -53,6 +53,7 @@ test: runtime lean_core
 	python3 tests/test_numerical_unification.py
 	python3 tests/test_hw_and_bundles_v03.py
 	python3 tests/test_ws7_gpu_lowering.py
+	python3 tests/test_p4_attention_fast.py
 	python3 tests/test_nextgen_legacy_hw.py
 	python3 tests/test_bean_grad.py
 	python3 tests/test_bean_scans.py

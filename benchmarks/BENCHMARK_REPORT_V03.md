@@ -52,6 +52,24 @@ Verified via `nvcc 12.5.82 -cubin -Xptxas -v` + `cuobjdump --dump-sass` (`tests/
 - **Blackwell `sm_100`/`sm_120` NVFP4/MXFP4 (`emit_fp4_gemm_cuda`)**: `toolchain_unavailable` on CUDA 12.5 host (requires CUDA 12.9+); verified via bit-accurate CPU + GTX 1070 Ti + RTX 3090 emulation (`err = 0.00e+00`, `0 B` spill) and Lean 4 `NextGenHW.lean`.
 - **AMD CDNA `gfx90a`/`gfx942` MFMA (`emit_cdna_mfma_gemm_hip`)**: `hipcc` unavailable; statically audited PTX-free, wave64, 64 KiB LDS guarded, native `__builtin_amdgcn_mfma_*` intrinsics.
 
+### 0.2 Pattern-4 6-Lever High-Performance Attention (`q_resident="reg"`, `tests/test_p4_attention_fast.py`)
+
+Measured on **RTX 3090 (`sm_86`, 150 W host power cap)**, `nvcc 12.5.82`, PyTorch `2.9.1+cu128`, Triton `3.5.1`, 40 warmup + 80 timed CUDA-event iterations on `examples/gqa_flash_attn_absent.bean` (`B=4, H=16, H_kv=4, N=M=2048, causal=1, BF16`):
+
+| Workload | Implementation | Latency (ms) | Throughput (TFLOPS) | Speedup vs Old Bean | Speedup vs PyTorch FA2 | SMEM | Regs / Spill (`sm_86`) | Max Abs Err |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| **D=64 Causal GQA** | PyTorch SDPA (FlashAttention-2) | 2.280 | 15.07 | — | 1.00× | — | — | 0.0000 |
+| **D=64 Causal GQA** | Bean Experimental Triton (`absent`) | 3.480 | 9.87 | — | 0.65× | — | — | 0.0081 |
+| **D=64 Causal GQA** | Bean Old Pattern-4 (`q_resident="smem"`) | 2.880 | 11.93 | 1.00× | 0.79× | 24 KiB | 125 / 0 B | 0.0081 |
+| **D=64 Causal GQA** | **Bean New 6-Lever (`q_resident="reg"`, `BR64 BC64`, `lb(128,4)`)** | **2.240** | **15.34** | **1.29×** | **1.02×** | **24 KiB** | **128 / 0 B** | 0.0081 |
+| **D=128 Causal GQA** | PyTorch SDPA (FlashAttention-2) | 4.500 | 15.27 | — | 1.00× | — | — | 0.0000 |
+| **D=128 Causal GQA** | Bean Experimental Triton (`absent`) | 7.504 | 9.16 | — | 0.60× | — | — | 0.0088 |
+| **D=128 Causal GQA** | Bean Old Pattern-4 (`q_resident="smem"`) | 8.218 | 8.36 | 1.00× | 0.55× | 24 KiB | 125 / 0 B | 0.0088 |
+| **D=128 Causal GQA** | **Bean New 6-Lever (`q_resident="reg"`, `BR128 BC64`, `lb(256,1)`)** | **4.261** | **16.13** | **1.93×** | **1.06×** | **48 KiB** | **215 / 0 B** | 0.0088 |
+
+- **Implemented generic levers:** (1) Register-resident `Q` (`_q_frag[D/16][4]`, zero `sQ` SMEM), (2) 3-slab cross-KV `cp.async` pipeline (`sK[2] + sV[1]`, 24 KiB for `D=64`, 48 KiB for `D=128`, 2 `__syncthreads()` per KV tile), (3) `BK = BD = head_dim_tile ∈ {64, 128}` specialisation with exact runtime `D > head_dim_tile` tail fallback, (4) `ldmatrix.x4` / `ldmatrix.x4.trans` + 2-slot ping-pong `u32 __kv[2][4]` register buffer, (5) tight in-place `S_acc` online-softmax + in-place `P` packing + hoisted uniform `_need_mask` + `LAZY_RESC` (`if (_m_new > _m_old)`) + `ex2.approx.ftz.f32(fmaf(s, s_mult, -m * s_mult))`, (6) `rev_causal` / `gqa_swizzle` CTA scheduling, warp-level active guard, `__launch_bounds__(threads, min_ctas)`, split unpredicated/predicated `cp.async`, and direct packed 32-bit `bf16x2`/`f16x2` output stores.
+- **Verification & Sanitizer Status:** Physically validated on both **RTX 3090 (`sm_86`)** and **GTX 1070 Ti (`sm_61` shuffle-FMA fallback)** across `D=64`, `D=128`, irregular `73×109×37`, runtime `D > head_dim_tile`, negative/zero scales, fully masked rows, and FlexAttention `tanh`-softcap + sinks + sliding window; **12/12 Compute Sanitizer runs (`memcheck`, `racecheck`, `synccheck`, `initcheck`) passed with 0 errors and 0 hazards**; cross-compiled cleanly for **Ada `sm_89`** (`D=64`: 128 regs / 0 B spill; `D=128`: 0 B spill; physically untested on Ada/Blackwell). Under Lean 4 `strict_v1`, the new `q_resident="reg"` PTX primitives **fail closed** (`ok=False`) while legacy `per_kv`/`smem` verification remains intact.
+
 ---
 
 **Legacy v0.3 Detail Reports Below:**

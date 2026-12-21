@@ -181,16 +181,28 @@ class ScheduleSchema:
         tq_vals = [int(v) for kk, v in s.items() if kk.endswith(".tile_q")]
         if tq_vals and all(t == 1 for t in tq_vals):
             for k in self.knobs:
-                if k.field in ("mma_mode", "pipe_stages", "smem_prec", "cta_order", "q_resident", "p_reuse"):
+                if k.field in ("mma_mode", "pipe_stages", "smem_prec", "cta_order", "q_resident", "p_reuse", "head_dim_tile"):
                     out[key_idx[k.key]] = k.v02_compat_idx
         elif tq_vals:
-            # When Pattern 4 is not using native TC MMA, p_reuse=reg_frag is inactive
+            # When Pattern 4 is not using native TC MMA, p_reuse=reg_frag, q_resident=reg, and head_dim_tile are inactive
             p4_native_tc = any(s.get(kk) == "tc_mma" for kk in s if kk.endswith(".mma_mode")) and any(
                 s.get(kk) == "native" for kk in s if kk.endswith(".smem_prec")
             )
+            p4_q_reg = p4_native_tc and any(s.get(kk) == "reg" for kk in s if kk.endswith(".q_resident"))
             if not p4_native_tc:
                 for k in self.knobs:
-                    if k.field == "p_reuse":
+                    if k.field in ("p_reuse", "head_dim_tile"):
+                        out[key_idx[k.key]] = k.v02_compat_idx
+                    elif k.field == "q_resident" and s.get(k.key) == "reg":
+                        out[key_idx[k.key]] = k.v02_compat_idx
+            elif not p4_q_reg:
+                for k in self.knobs:
+                    if k.field == "head_dim_tile":
+                        out[key_idx[k.key]] = k.v02_compat_idx
+            else:
+                # Under q_resident="reg", P is always packed in-place and pipeline is fixed 3-slab sK[2]+sV[1]
+                for k in self.knobs:
+                    if k.field in ("p_reuse", "pipe_stages"):
                         out[key_idx[k.key]] = k.v02_compat_idx
 
         # Rule 5: Top-level 1D elementwise `unroll` is inactive when `grid_mode == "exact"`
@@ -247,15 +259,20 @@ class ScheduleSchema:
         # Pattern 4 FlashAttention multi-query preset
         tq_k = next((k for k in self.knobs if k.field == "tile_q"), None)
         if tq_k is not None and self.target in ("cuda", "rocm"):
+            qr_k = next((k for k in self.knobs if k.field == "q_resident"), None)
+            has_reg_q = (qr_k is not None and "reg" in qr_k.values)
             pref4 = {
                 "tile_q": 64 if 64 in tq_k.values else (32 if 32 in tq_k.values else 16),
-                "tile_chunk": 32,
+                "tile_chunk": 64 if has_reg_q else 32,
                 "block_size": 128,
                 "mma_mode": "tc_mma",
                 "smem_prec": "native",
                 "pipe_stages": 1,
-                "q_resident": "smem",
+                "q_resident": "reg" if has_reg_q else "smem",
                 "p_reuse": "reg_frag",
+                "head_dim_tile": 64,
+                "cta_order": "gqa_swizzle" if has_reg_q else "row",
+                "math_mode": "fast" if has_reg_q else "ieee",
             }
             for k in self.knobs:
                 if k.field in pref4 and pref4[k.field] in k.values:
@@ -388,17 +405,20 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 knobs.append(KnobSpec(f.node_id, "tile_chunk", [16, 32, 64], default_idx=1, scope=target))
                 knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
             # v0.3 Multi-Query FlashAttention-2 + Tensor Core + Pipelining knobs (v0.2 compat at idx 0!)
-            knobs.append(KnobSpec(p0.node_id, "tile_q", [1, 16, 32, 64], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+            knobs.append(KnobSpec(p0.node_id, "tile_q", [1, 16, 32, 64, 128], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
             has_low_p4 = any(p.dtype in ("bf16", "f16") for p in tp.program.inputs)
             for f in vec_folds:
                 if has_low_p4:
                     knobs.append(KnobSpec(f.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(f.node_id, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                 knobs.append(KnobSpec(f.node_id, "pipe_stages", [1, 2, 3], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-                knobs.append(KnobSpec(f.node_id, "q_resident", ["per_kv", "smem"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                knobs.append(KnobSpec(f.node_id, "q_resident", ["per_kv", "smem", "reg"] if has_low_p4 else ["per_kv", "smem"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                 if has_low_p4:
                     knobs.append(KnobSpec(f.node_id, "p_reuse", ["smem", "reg_frag"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-            knobs.append(KnobSpec(p0.node_id, "cta_order", ["row", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+            knobs.append(KnobSpec(p0.node_id, "cta_order", ["row", "persistent", "rev_causal", "gqa_swizzle"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+            if has_low_p4:
+                for f in vec_folds:
+                    knobs.append(KnobSpec(f.node_id, "head_dim_tile", [64, 128], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
             for f in vec_folds:

@@ -1163,9 +1163,16 @@ def _emit_triton_attention(
     d_dim = attn_monoid.vec_dim
     m_var, l_var, ovec_var = attn_let.targets[0], attn_let.targets[1], attn_let.targets[2]
 
-    # Extract score and V expressions from fold.result (TupleExpr of (lift_lse(score), V[..., :]))
-    assert isinstance(attn_fold.result, TupleExpr) and len(attn_fold.result.elems) == 2
-    score_res_e, v_res_e = attn_fold.result.elems[0], attn_fold.result.elems[1]
+    # Unwrap any outer `mask(cond, (lift_lse(score), V[..., :]), absent)` before unpacking the tuple!
+    absent_lets: Dict[str, Expr] = {}
+    for bst in attn_fold.body_stmts:
+        if isinstance(bst, LetStmt) and len(bst.targets) == 1 and _expr_contains_absent(bst.rhs, absent_lets):
+            absent_lets[bst.targets[0]] = bst.rhs
+    whole_act_cond, fold_res_unwrapped = _unwrap_absent_in_fold(attn_fold.result, absent_lets)
+    if not isinstance(fold_res_unwrapped, TupleExpr) or len(fold_res_unwrapped.elems) != 2:
+        raise BeanCompileError("Triton attention emitter requires OnlineSoftmax tuple `(lift_lse(score), V[..., :])`")
+    score_res_e, v_res_raw = fold_res_unwrapped.elems[0], fold_res_unwrapped.elems[1]
+    v_act_cond, v_res_e = _unwrap_absent_in_fold(v_res_raw, absent_lets)
     if not isinstance(v_res_e, IndexExpr) or v_res_e.indices[-1] is not None:
         raise BeanCompileError("Triton attention emitter requires V slice `V[..., :]` in OnlineSoftmax tuple")
     v_param = tp.input_map[v_res_e.tensor]
@@ -1294,17 +1301,19 @@ def _emit_triton_attention(
         extra_lines=lines,
         indent="        ",
     )
-    absent_lets: Dict[str, Expr] = {}
     for bst in attn_fold.body_stmts:
         if isinstance(bst, LetStmt):
-            if len(bst.targets) == 1 and _expr_contains_absent(bst.rhs, absent_lets):
-                absent_lets[bst.targets[0]] = bst.rhs
+            if len(bst.targets) == 1 and bst.targets[0] in absent_lets:
                 continue
             vc = fold_em.emit(bst.rhs)
             lines.append(f"        _f_{bst.targets[0]} = {vc}")
             fold_em.var_map[bst.targets[0]] = f"_f_{bst.targets[0]}"
 
-    act_cond, score_inner = _unwrap_absent_in_fold(score_res_e, absent_lets)
+    score_act_cond, score_inner = _unwrap_absent_in_fold(score_res_e, absent_lets)
+    act_cond = whole_act_cond
+    for extra_c in (score_act_cond, v_act_cond):
+        if extra_c is not None:
+            act_cond = extra_c if act_cond is None else BinOp("&&", act_cond, extra_c)
     score_code = fold_em.emit(score_inner)
     if act_cond is not None:
         act_c = fold_em.emit(act_cond)

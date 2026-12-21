@@ -304,12 +304,23 @@ def _fp_contract_to_lean(fp_contract: str, km: Optional[kir_mod.KernelModule] = 
         "exact": "FPContract.strictExact",
         "strict_exact": "FPContract.strictExact",
         "ieee": "FPContract.ieeeStandard",
+        "ieee_standard": "FPContract.ieeeStandard",
+        "ieee_fma": "FPContract.ieeeStandard",
         "mixed": "FPContract.mixedStandard",
+        "mixed_standard": "FPContract.mixedStandard",
         "fast": "FPContract.fastMathStandard",
+        "fast_math": "FPContract.fastMathStandard",
+        "fast_math_standard": "FPContract.fastMathStandard",
         "low_prec": "FPContract.lowPrecStandard",
+        "low_prec_standard": "FPContract.lowPrecStandard",
         "low_prec_fast": "FPContract.lowPrecFastMath",
+        "low_prec_fast_math": "FPContract.lowPrecFastMath",
     }
-    val = m.get(fc, "FPContract.ieeeStandard")
+    if fc not in m:
+        raise ValueError(
+            f"Unrecognized fp_contract {fp_contract!r}; expected 'auto' or one of {sorted(m.keys())}"
+        )
+    val = m[fc]
     return val, val
 
 
@@ -3827,7 +3838,7 @@ def parse_target_body_to_lean(
 def _extract_kernel_fn_block(code: str, kernel_name: str) -> Tuple[str, str, int]:
     """Locate the emitted `extern "C"` kernel signature and body (brace-balanced)."""
     pat = re.compile(
-        r'extern\s+"C"\s+(?:__global__\s+)?void\s+(?:__launch_bounds__\(\s*(\d+)\s*\)\s*)?'
+        r'extern\s+"C"\s+(?:__global__\s+)?void\s+(?:__launch_bounds__\(\s*(\d+)(?:\s*,\s*\d+)?\s*\)\s*)?'
         + re.escape(kernel_name)
         + r'\s*\(([^)]*)\)\s*\{',
         re.DOTALL,
