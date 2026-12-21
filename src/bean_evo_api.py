@@ -106,6 +106,7 @@ def expr_to_dict(e: Expr) -> Dict[str, Any]:
             "k": "ScanFoldExpr", "id": e.node_id, "v": e.var, "b": e.bound, "m": e.monoid,
             "st": [stmt_to_dict(s) for s in e.body_stmts], "res": expr_to_dict(e.result),
             "rst": None if e.reset_cond is None else expr_to_dict(e.reset_cond),
+            "inc": bool(e.inclusive), "rev": bool(e.reverse),
         }
     if isinstance(e, OracleCallExpr):
         return {"k": "OracleCallExpr", "o": e.oracle, "a": expr_to_dict(e.arg)}
@@ -157,6 +158,8 @@ def expr_from_dict(d: Dict[str, Any]) -> Expr:
             d["id"], d["v"], d["b"], d["m"],
             [stmt_from_dict(s) for s in d["st"]], expr_from_dict(d["res"]),
             None if d.get("rst") is None else expr_from_dict(d["rst"]),
+            inclusive=bool(d.get("inc", True)),
+            reverse=bool(d.get("rev", False)),
         )
     if k == "OracleCallExpr":
         return OracleCallExpr(d["o"], expr_from_dict(d["a"]))

@@ -421,6 +421,31 @@ class KTcMmaGrid(KStmt):
     reg_a_from_f32_acc: Optional[str] = None  # Optional in-place packed A inside f32 S_acc[0][tn][0/2] (frees 16 regs!)
 
 
+@dataclass(eq=True)
+class KTileScan(KStmt):
+    """First-class bounded associative prefix scan (sequential, Kogge-Stone, or Blelloch).
+
+    Supports inclusive/exclusive, forward/reverse, segmented (`reset_expr`), tuple/structured
+    monoids (`Sum`, `Prod`, `Max`, `Min`, `LinearRecurrence`, `GRNDecay`, `Product(...)`),
+    strictly preserving left-to-right noncommutative operand order `(left) o (right)`.
+    """
+    scan_var: str
+    bound_dim: str
+    monoid: MonoidInfo
+    inclusive: bool
+    reverse: bool
+    strategy: str                   # 'sequential' | 'kogge_stone' | 'blelloch'
+    fast_math: bool
+    reset_expr: Optional[KExpr]
+    body_stmts: List[KStmt]
+    input_exprs: List[KExpr]
+    target_names: List[str]
+    epilogue_mode: str              # 'per_elem' | 'full_buffer'
+    epilogue_var: Optional[str]
+    epilogue_stmts: List[KStmt]
+    threads_per_cta: int = 256
+
+
 @dataclass
 class LaunchMeta:
     target: str                 # 'cuda' | 'rocm' | 'cpu'

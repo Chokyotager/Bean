@@ -59,6 +59,11 @@ test: runtime lean_core
 	python3 tests/test_bean_scans.py
 	python3 tests/test_torch_ops_and_triton.py
 	python3 tests/test_bean_fuzz.py
+	python3 tests/test_section1_correctness_v03.py
+	python3 tests/test_tile_scan_and_fp4_v03.py
+	python3 tests/test_sched_ir_and_perf_v03.py
+	python3 tests/test_certified_opt_v03.py
+	python3 tests/test_adversarial_v03.py
 	python3 tests/test_release_gate_v03.py
 
 clean:

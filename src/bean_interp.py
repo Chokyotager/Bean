@@ -349,6 +349,61 @@ def pack_i4x2(lo: float, hi: float) -> int:
     return (lo_i & 0xF) | ((hi_i & 0xF) << 4)
 
 
+# Exact 16-entry OCP MX FP4 E2M1 LUT (matches bean_fp4.E2M1_LUT bit-for-bit)
+_E2M1_LUT: Tuple[float, ...] = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+
+
+def encode_e2m1_rne(x: float) -> int:
+    """Exact OCP E2M1 round-to-nearest-even encoding with saturation at ±6.0 (NaN rejected)."""
+    fx = float(x)
+    if math.isnan(fx):
+        raise BeanNumericalDomainError("nonfinite_intermediate", "Cannot encode NaN to OCP E2M1")
+    sign_bit = 0x8 if math.copysign(1.0, fx) < 0.0 else 0x0
+    ax = abs(fx)
+    if ax <= 0.25:
+        mag = 0
+    elif ax < 0.75:
+        mag = 1
+    elif ax <= 1.25:
+        mag = 2
+    elif ax < 1.75:
+        mag = 3
+    elif ax <= 2.5:
+        mag = 4
+    elif ax < 3.5:
+        mag = 5
+    elif ax <= 5.0:
+        mag = 6
+    else:
+        mag = 7
+    return sign_bit | mag
+
+
+def decode_e2m1(code: int) -> float:
+    return _E2M1_LUT[int(code) & 0xF]
+
+
+def quantize_f4e2m1(x: float) -> float:
+    return _E2M1_LUT[encode_e2m1_rne(x)]
+
+
+def unpack_f4_lo(b: int) -> float:
+    return _E2M1_LUT[int(b) & 0xF]
+
+
+def unpack_f4_hi(b: int) -> float:
+    return _E2M1_LUT[(int(b) >> 4) & 0xF]
+
+
+def pack_f4e2m1x2(lo: float, hi: float) -> int:
+    lo_c = encode_e2m1_rne(lo)
+    hi_c = encode_e2m1_rne(hi)
+    return (lo_c & 0xF) | ((hi_c & 0xF) << 4)
+
+
 @dataclass(frozen=True)
 class IntDomain:
     """Explicit task-defined domain [low, high) for an `i32` input tensor."""
@@ -506,6 +561,8 @@ def generate_inputs(
             inputs[p.name] = [rng.randint(125, 129) for _ in range(sz)]
         elif p.dtype == "i4x2":
             inputs[p.name] = [pack_i4x2(rng.randint(-7, 7), rng.randint(-7, 7)) for _ in range(sz)]
+        elif p.dtype == "f4e2m1x2":
+            inputs[p.name] = [rng.randint(0, 255) for _ in range(sz)]
         else:
             scale = 0.25 if tp.contracts else 1.0
             vals = [rng.gauss(0.0, scale) for _ in range(sz)]
@@ -615,10 +672,14 @@ def _monoid_init(minfo: MonoidInfo, dims: Dict[str, int]) -> List[Any]:
     for c in minfo.components:
         if c == "Sum":
             st.append(0.0)
+        elif c == "Prod":
+            st.append(1.0)
         elif c == "Max":
             st.append(-math.inf)
         elif c == "Min":
             st.append(math.inf)
+        elif c in ("LinearRecurrence", "GRNDecay"):
+            st.append((1.0, 0.0))  # identity (a=1, b=0) for (a1, b1) o (a2, b2) = (a2*a1, a2*b1 + b2)
         elif c == "OnlineLSE":
             st.append(None)  # Option (m, l)
         elif c == "Welford":
@@ -655,6 +716,23 @@ def _monoid_step(minfo: MonoidInfo, state: List[Any], vals: Any, idx: int = 0) -
                 vec = [_check_finite(float(x), "OnlineSoftmax vec") for x in vec_v]
                 out.append(_online_softmax_combine(st, (score, 1.0, vec)))
             continue
+        if c in ("LinearRecurrence", "GRNDecay"):
+            a_v, b_v = vals[vpos], vals[vpos + 1]
+            vpos += 2
+            if a_v is _ABSENT or b_v is _ABSENT:
+                out.append(st)
+            else:
+                fa = _check_finite(float(a_v), f"{c}.a")
+                fb = _check_finite(float(b_v), f"{c}.b")
+                if c == "GRNDecay":
+                    # GRN-v3 / EMA lift: (g, x) -> (g, (1 - g) * x)
+                    fb = _check_finite((1.0 - fa) * fb, "GRNDecay.(1-g)*x")
+                a1, b1 = st
+                # Noncommutative associative composition: (a1, b1) o (a2, b2) = (a2 * a1, a2 * b1 + b2)
+                an = _check_finite(fa * a1, f"{c}.a_next")
+                bn = _check_finite(fa * b1 + fb, f"{c}.b_next")
+                out.append((an, bn))
+            continue
         v = vals[vpos]
         vpos += 1
         if v is _ABSENT:
@@ -667,6 +745,8 @@ def _monoid_step(minfo: MonoidInfo, state: List[Any], vals: Any, idx: int = 0) -
         fv = _check_finite(float(v), f"monoid({c}) input")
         if c == "Sum":
             out.append(_check_finite(st + fv, "Sum monoid combine"))
+        elif c == "Prod":
+            out.append(_check_finite(st * fv, "Prod monoid combine"))
         elif c == "Max":
             out.append(fv if fv > st else st)
         elif c == "Min":
@@ -708,10 +788,14 @@ def _monoid_unpack(minfo: MonoidInfo, state: List[Any], dims: Dict[str, int]) ->
     for c, st in zip(minfo.components, state):
         if c == "Sum":
             out.append(float(st))
+        elif c == "Prod":
+            out.append(float(st))
         elif c == "Max":
             out.append(-1e30 if math.isinf(st) and st < 0 else float(st))
         elif c == "Min":
             out.append(1e30 if math.isinf(st) and st > 0 else float(st))
+        elif c in ("LinearRecurrence", "GRNDecay"):
+            out.extend([float(st[0]), float(st[1])])
         elif c == "OnlineLSE":
             if st is None:
                 out.extend([-1e30, 0.0])
@@ -895,13 +979,13 @@ def _interpret_core(
             idxs = [int(eval_expr(x, env)) for x in e.indices]  # type: ignore[arg-type]
             flat = _flat_index(param.shape, dims, idxs)
             v = read_bufs[e.tensor][flat]
-            return int(v) if param.dtype in ("i32", "i8", "u8", "i4x2") else float(v)
+            return int(v) if param.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2") else float(v)
         if isinstance(e, GatherExpr):
             param = read_params[e.tensor]
             idxs = [int(eval_expr(x, env)) for x in e.indices]
             flat = _flat_index(param.shape, dims, idxs)
             v = read_bufs[e.tensor][flat]
-            return int(v) if param.dtype in ("i32", "i8", "u8", "i4x2") else float(v)
+            return int(v) if param.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2") else float(v)
         if isinstance(e, RandExpr):
             sd = int(eval_expr(e.seed, env))
             st_id = int(eval_expr(e.stream, env))
@@ -1052,6 +1136,8 @@ def _interpret_core(
                 return quantize_f8e4m3(v)
             if op_name == "f8e5m2":
                 return quantize_f8e5m2(v)
+            if op_name == "f4e2m1":
+                return quantize_f4e2m1(v)
             if op_name == "i8":
                 return quantize_i8_int(v)
             if op_name == "u8":
@@ -1062,6 +1148,10 @@ def _interpret_core(
                 return unpack_i4_lo(int(v))
             if op_name == "unpack_i4_hi":
                 return unpack_i4_hi(int(v))
+            if op_name == "unpack_f4_lo":
+                return unpack_f4_lo(int(v))
+            if op_name == "unpack_f4_hi":
+                return unpack_f4_hi(int(v))
             if op_name in ("f32", "lift_lse", "stop_grad"):
                 return v
             raise BeanCompileError(f"Interpreter unsupported unary op {op_name!r}")
@@ -1109,14 +1199,33 @@ def _interpret_core(
                 if sf <= 0.0:
                     raise BeanNumericalDomainError("div_by_zero", f"quant_f8e5m2 scale must be > 0, got {sf}")
                 return quantize_f8e5m2(lf / sf)
+            if op_name == "quant_f4e2m1":
+                lf, sf = float(l), float(r)
+                _check_finite(lf, "quant_f4e2m1 x"); _check_finite(sf, "quant_f4e2m1 scale")
+                if sf <= 0.0:
+                    raise BeanNumericalDomainError("div_by_zero", f"quant_f4e2m1 scale must be > 0, got {sf}")
+                return quantize_f4e2m1(lf / sf)
             if op_name == "dequant":
                 lf, sf = float(l), float(r)
                 _check_finite(lf, "dequant x"); _check_finite(sf, "dequant scale")
                 return _check_finite(lf * sf, "dequant")
+            if op_name == "dequant_mxfp4":
+                lf = _check_finite(float(l), "dequant_mxfp4 val")
+                sf = e8m0_u8_to_f32(int(r))
+                return _check_finite(lf * sf, "dequant_mxfp4")
+            if op_name == "dequant_nvfp4":
+                lf = _check_finite(float(l), "dequant_nvfp4 val")
+                sf = quantize_f8e4m3(_check_finite(float(r), "dequant_nvfp4 scale"))
+                return _check_finite(lf * sf, "dequant_nvfp4")
             if op_name == "pack_i4x2":
                 lf, rf = float(l), float(r)
                 _check_finite(lf, "pack_i4x2 lo"); _check_finite(rf, "pack_i4x2 hi")
                 return pack_i4x2(lf, rf)
+            if op_name == "pack_f4e2m1x2":
+                lf, rf = float(l), float(r)
+                if math.isnan(lf) or math.isnan(rf):
+                    raise BeanNumericalDomainError("nonfinite_intermediate", "pack_f4e2m1x2 cannot encode NaN")
+                return pack_f4e2m1x2(lf, rf)
             if op_name == "straight_through":
                 return _check_finite(float(l), "straight_through")
             if op_name == "floordiv":
@@ -1251,11 +1360,16 @@ def _interpret_core(
             bound = dims[e.bound]
             st = _monoid_init(minfo, dims)
             fenv = dict(env)
-            trajs: List[List[Any]] = [[] for _ in range(minfo.state_arity)]
-            for it in range(bound):
+            trajs: List[List[Any]] = [[0.0] * bound for _ in range(minfo.state_arity)]
+            iter_range = range(bound - 1, -1, -1) if (is_scan and e.reverse) else range(bound)
+            for it in iter_range:
                 fenv[e.var] = it
                 if is_scan and e.reset_cond is not None and bool(eval_expr(e.reset_cond, fenv)):
                     st = _monoid_init(minfo, dims)
+                if is_scan and not e.inclusive:
+                    unp_pre = _monoid_unpack(minfo, st, dims)
+                    for k_u, uv in enumerate(unp_pre):
+                        trajs[k_u][it] = uv
                 for bst in e.body_stmts:
                     exec_stmt(bst, fenv)
                 rv = eval_expr(e.result, fenv)
@@ -1266,15 +1380,15 @@ def _interpret_core(
                 else:
                     vals = list(rv)
                 st = _monoid_step(minfo, st, vals, idx=it)
-                if is_scan:
+                if is_scan and e.inclusive:
                     unp_step = _monoid_unpack(minfo, st, dims)
                     for k_u, uv in enumerate(unp_step):
-                        trajs[k_u].append(uv)
+                        trajs[k_u][it] = uv
             if is_scan:
                 for tr in trajs:
                     for uv in tr:
                         if not isinstance(uv, int):
-                            _check_finite(uv, f"scan_fold({minfo.name}) unpack")
+                            _check_finite(uv, f"tile_scan({minfo.name}) unpack")
                 return trajs
             unpacked = _monoid_unpack(minfo, st, dims)
             for u in unpacked:
@@ -1330,7 +1444,7 @@ def _interpret_core(
             param = write_params[st.target]
             idxs = [int(eval_expr(x, env)) for x in st.indices]
             flat = _flat_index(param.shape, dims, idxs)
-            if param.dtype in ("i32", "i8", "u8", "i4x2"):
+            if param.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2"):
                 raw_v = eval_expr(st.rhs, env)
                 if param.dtype == "i32":
                     ival = int(raw_v)
@@ -1342,7 +1456,7 @@ def _interpret_core(
                     write_bufs[st.target][flat] = quantize_i8_int(float(raw_v))
                 elif param.dtype == "u8":
                     write_bufs[st.target][flat] = quantize_u8_int(float(raw_v))
-                else:  # i4x2 packed byte
+                else:  # i4x2 / f4e2m1x2 packed byte
                     write_bufs[st.target][flat] = int(raw_v) & 0xFF
                 return
             val = float(eval_expr(st.rhs, env))

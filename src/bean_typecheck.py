@@ -46,13 +46,14 @@ DTYPE_SPECS: Dict[str, DTypeSpec] = {
     "f8e5m2": DTypeSpec("f8e5m2", 1, True,  True,  False, 1, "f32", "f32", 57344.0,      -57344.0,      "unsigned char",  "e5m2"),
     "i8":     DTypeSpec("i8",     1, False, True,  False, 1, "i32", "i32", 127.0,        -128.0,        "signed char",    "s8"),
     "u8":     DTypeSpec("u8",     1, False, False, False, 1, "i32", "i32", 255.0,        0.0,           "unsigned char",  None),
-    "i4x2":   DTypeSpec("i4x2",   1, False, True,  True,  2, "i32", "i32", 7.0,          -8.0,          "unsigned char",  None),
-    "i32":    DTypeSpec("i32",    4, False, True,  False, 1, "i32", "i32", 2147483647.0, -2147483648.0, "int",            None),
+    "i4x2":     DTypeSpec("i4x2",     1, False, True,  True,  2, "i32", "i32", 7.0,          -8.0,          "unsigned char",  None),
+    "f4e2m1x2": DTypeSpec("f4e2m1x2", 1, False, True,  True,  2, "i32", "f32", 6.0,          -6.0,          "unsigned char",  "e2m1"),
+    "i32":      DTypeSpec("i32",      4, False, True,  False, 1, "i32", "i32", 2147483647.0, -2147483648.0, "int",            None),
 }
 
 SUPPORTED_DTYPES = set(DTYPE_SPECS.keys())
 FLOAT_DTYPES = {k for k, v in DTYPE_SPECS.items() if v.is_float}
-LOW_PREC_DTYPES = {"f8e4m3", "f8e5m2", "i8", "u8", "i4x2"}
+LOW_PREC_DTYPES = {"f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2"}
 CONTRACT_DTYPES = {"f32", "f16", "bf16", "f8e4m3", "f8e5m2", "i8"}
 SUPPORTED_UNARY_OPS = {
     "-", "!", "bit_not",
@@ -61,13 +62,15 @@ SUPPORTED_UNARY_OPS = {
     "abs", "erf", "sin", "cos",
     "floor", "ceil", "round", "trunc",
     "isfinite", "isnan", "isinf",
-    "f32", "f16", "bf16", "f8e4m3", "f8e5m2", "i8", "u8", "i32",
-    "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi",
+    "f32", "f16", "bf16", "f8e4m3", "f8e5m2", "f4e2m1", "i8", "u8", "i32",
+    "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi", "unpack_f4_lo", "unpack_f4_hi",
     "lift_lse", "stop_grad",
 }
 SUPPORTED_BIN_OPS = {
     "+", "-", "*", "/", "floordiv", "mod", "pow",
-    "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "dequant", "pack_i4x2",
+    "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "quant_f4e2m1",
+    "dequant", "dequant_mxfp4", "dequant_nvfp4",
+    "pack_i4x2", "pack_f4e2m1x2",
     "straight_through",
     "bit_and", "bit_or", "bit_xor", "shl", "shr",
     "==", "!=", "<", "<=", ">", ">=", "&&", "||", "max", "min",
@@ -127,10 +130,16 @@ def parse_monoid_info(monoid: str) -> MonoidInfo:
     m = monoid.strip()
     if m == "Sum":
         return MonoidInfo("Sum", ("Sum",), state_arity=1, input_arity=1, state_types=("f32",))
+    if m == "Prod":
+        return MonoidInfo("Prod", ("Prod",), state_arity=1, input_arity=1, state_types=("f32",))
     if m == "Max":
         return MonoidInfo("Max", ("Max",), state_arity=1, input_arity=1, state_types=("f32",))
     if m == "Min":
         return MonoidInfo("Min", ("Min",), state_arity=1, input_arity=1, state_types=("f32",))
+    if m == "LinearRecurrence":
+        return MonoidInfo("LinearRecurrence", ("LinearRecurrence",), state_arity=2, input_arity=2, state_types=("f32", "f32"))
+    if m == "GRNDecay":
+        return MonoidInfo("GRNDecay", ("GRNDecay",), state_arity=2, input_arity=2, state_types=("f32", "f32"))
     if m == "OnlineLSE":
         return MonoidInfo("OnlineLSE", ("OnlineLSE",), state_arity=2, input_arity=1, state_types=("f32", "f32"))
     if m == "Welford":
@@ -483,7 +492,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             # Elementwise unary ops on vec:D
             if arg_t.startswith("vec:") and e.op not in ("lift_lse", "i32", "i8", "u8", "unpack_i4_lo", "unpack_i4_hi", "!", "bit_not", "isfinite", "isnan", "isinf"):
                 return arg_t
-            if e.op in ("f32", "f16", "bf16", "f8e4m3", "f8e5m2", "e8m0_scale"):
+            if e.op in ("f32", "f16", "bf16", "f8e4m3", "f8e5m2", "f4e2m1", "e8m0_scale", "unpack_f4_lo", "unpack_f4_hi"):
                 if not _is_numeric_type(arg_t):
                     raise BeanCompileError(f"{e.op}() expects numeric arg, got {arg_t}")
                 return "f32"
@@ -537,7 +546,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 return "i32"
             # Full elementwise vector arithmetic & vector-scalar broadcasting
             if lt.startswith("vec:") or rt.startswith("vec:"):
-                if e.op in ("+", "-", "*", "/", "max", "min", "pow", "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "dequant", "straight_through"):
+                if e.op in ("+", "-", "*", "/", "max", "min", "pow", "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "quant_f4e2m1", "dequant", "dequant_mxfp4", "dequant_nvfp4", "straight_through"):
                     if lt.startswith("vec:") and rt == lt:
                         return lt
                     if lt.startswith("vec:") and _is_numeric_type(rt):
@@ -547,7 +556,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 raise BeanCompileError(f"Invalid vector binary op {e.op!r} on ({lt}, {rt})")
             if not _is_numeric_type(lt) or not _is_numeric_type(rt):
                 raise BeanCompileError(f"Binary op {e.op!r} requires numeric operands, got ({lt}, {rt})")
-            if e.op == "pack_i4x2":
+            if e.op in ("pack_i4x2", "pack_f4e2m1x2"):
                 return "i32"
             if e.op in ("==", "!=", "<", "<=", ">", ">="):
                 return "bool"
@@ -694,8 +703,18 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                         if p0 != "lse_item":
                             raise BeanCompileError(f"{minfo.name} OnlineLSE expects lift_lse(...), got {parts[pos]}")
                         pos += 1
+                    elif comp in ("LinearRecurrence", "GRNDecay"):
+                        if pos + 1 >= len(parts):
+                            raise BeanCompileError(f"{minfo.name} {comp} requires 2 numeric inputs")
+                        p0 = parts[pos][4:] if parts[pos].startswith("opt:") else parts[pos]
+                        p1 = parts[pos + 1][4:] if parts[pos + 1].startswith("opt:") else parts[pos + 1]
+                        if not (_is_numeric_type(p0) and _is_numeric_type(p1)):
+                            raise BeanCompileError(
+                                f"{minfo.name} {comp} expects 2 numeric inputs, got ({parts[pos]}, {parts[pos+1]})"
+                            )
+                        pos += 2
                     else:
-                        # Sum, Max, Min, Welford, ArgMin, ArgMax, Entropy, TopK(K)
+                        # Sum, Prod, Max, Min, Welford, ArgMin, ArgMax, Entropy, TopK(K)
                         p0 = parts[pos][4:] if parts[pos].startswith("opt:") else parts[pos]
                         if not _is_numeric_type(p0):
                             raise BeanCompileError(f"{minfo.name} {comp} component must be numeric, got {parts[pos]}")

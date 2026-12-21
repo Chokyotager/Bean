@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bean-lang"
+version = "0.3.0"
+description = "Bean: Hardware-adaptive, formally verified, evolutionary numerical programming language and GPU/CPU compiler"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+torch = ["torch>=2.0"]
+triton = ["triton>=2.1"]
+dev = ["pytest", "numpy"]
+
+[project.scripts]
+beanc = "beanc:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = [
+    "bean_alg_isa",
+    "bean_analyze",
+    "bean_ast",
+    "bean_bundle",
+    "bean_cert_opt",
+    "bean_cuda_vm",
+    "bean_emit",
+    "bean_emit_pytorch",
+    "bean_emit_triton",
+    "bean_evo_api",
+    "bean_fp4",
+    "bean_fuzz",
+    "bean_gbean",
+    "bean_gbean_v2",
+    "bean_grad",
+    "bean_hw",
+    "bean_interp",
+    "bean_interval",
+    "bean_kir",
+    "bean_lower",
+    "bean_meta",
+    "bean_opt",
+    "bean_perf_model",
+    "bean_scan",
+    "bean_sched",
+    "bean_sched_ir",
+    "bean_torch_ops",
+    "bean_typecheck",
+    "bean_verify_strict",
+    "beanc",
+]

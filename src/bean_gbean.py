@@ -798,8 +798,15 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
     if isinstance(e, ScanFoldExpr):
         pad = " " * ind
         inner_pad = " " * (ind + 2)
+        mods: List[str] = []
+        if not e.inclusive:
+            mods.append("exclusive")
+        if e.reverse:
+            mods.append("reverse")
+        mod_str = (" " + " ".join(mods)) if mods else ""
         rst = f" reset {_fmt_expr(e.reset_cond)}" if e.reset_cond is not None else ""
-        out = [f"scan_fold {e.var} in 0..{e.bound}{rst} using {e.monoid} {{"]
+        kw = "tile_scan" if (not e.inclusive or e.reverse) else "scan_fold"
+        out = [f"{kw}{mod_str} {e.var} in 0..{e.bound}{rst} using {e.monoid} {{"]
         for st in e.body_stmts:
             out.append(_fmt_stmt_bean(st, ind + 2))
         out.append(f"{inner_pad}{_fmt_expr(e.result, ind + 2)}")

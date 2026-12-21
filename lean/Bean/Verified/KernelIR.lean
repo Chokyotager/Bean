@@ -952,23 +952,444 @@ end
 def checkBoundsOwnershipKIR (kir : KProgram) (hw : HWContract) : Bool :=
   checkBoundsStmts kir hw kir.body
 
-/-- Pure kernel-reducible check that a launch grid expression is non-empty and not
-    statically zero or negative (rejects `grid = (0, 1, 1)` or `(-1, 1, 1)`). -/
+/-- Structured symbolic grid-dimension expression parsed directly from `KLaunch.grid*Expr`. -/
+inductive GridExpr where
+  | const   (n : Nat)
+  | dim     (d : String)
+  | ceilDiv (num : GridExpr) (addOff : Nat) (den : Nat)
+  | mul     (a b : GridExpr)
+  deriving DecidableEq, Repr, BEq
+
+def gridTrimChars (cs : List Char) : List Char :=
+  (cs.dropWhile (fun c => c == ' ' || c == '\t' || c == '\n')).reverse.dropWhile
+    (fun c => c == ' ' || c == '\t' || c == '\n') |>.reverse
+
+def parseNatChars (cs : List Char) : Option Nat :=
+  if cs.isEmpty then none
+  else cs.foldlM (fun acc c =>
+    if '0' ≤ c && c ≤ '9' then some (acc * 10 + (c.toNat - '0'.toNat)) else none) 0
+
+def isIdentChar (c : Char) : Bool :=
+  ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_'
+
+def parseIdentChars (cs : List Char) : Option String :=
+  match cs with
+  | [] => none
+  | c :: rest =>
+    if (('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || c == '_') && rest.all isIdentChar then
+      some (String.ofList (c :: rest))
+    else none
+
+def splitTopLevelChar (sep : Char) (cs : List Char) : List (List Char) :=
+  let rec go (depth : Nat) (cur : List Char) (acc : List (List Char)) : List Char → List (List Char)
+    | [] => (cur.reverse :: acc).reverse
+    | c :: rest =>
+      if c == '(' then go (depth + 1) (c :: cur) acc rest
+      else if c == ')' then go (depth - 1) (c :: cur) acc rest
+      else if depth == 0 && c == sep then go 0 [] (cur.reverse :: acc) rest
+      else go depth (c :: cur) acc rest
+  go 0 [] [] cs
+
+def stripOuterParens (cs : List Char) : List Char :=
+  let t := gridTrimChars cs
+  match t with
+  | '(' :: rest =>
+    match rest.reverse with
+    | ')' :: midRev =>
+      let mid := midRev.reverse
+      let rec balanced (d : Nat) : List Char → Bool
+        | [] => d == 0
+        | c :: tl =>
+          if c == '(' then balanced (d + 1) tl
+          else if c == ')' then if d == 0 then false else balanced (d - 1) tl
+          else balanced d tl
+      if balanced 0 mid then gridTrimChars mid else t
+    | _ => t
+  | _ => t
+
+/-- Pure kernel-reducible parser for launch grid expressions (`N`, `B * H`, `(N + 127) / 128`, `820`).
+    Fails closed (`none`) on negative, malformed, or arbitrary expressions like `0 + 0` or `N - N`! -/
+def parseGridExprFuel : Nat → List Char → Option GridExpr
+  | 0, _ => none
+  | fuel + 1, raw =>
+    let cs := gridTrimChars raw
+    if cs.isEmpty then none
+    else
+      -- 1. Top-level multiplication `a * b * ...`
+      let mulParts := splitTopLevelChar '*' cs
+      if mulParts.length > 1 then
+        match mulParts.mapM (parseGridExprFuel fuel) with
+        | some (hd :: tl) => some (tl.foldl GridExpr.mul hd)
+        | _ => none
+      else
+        -- 2. Top-level division `num / den` (must be `(expr + k) / den` or `expr / den`)
+        let divParts := splitTopLevelChar '/' cs
+        if divParts.length == 2 then
+          match divParts with
+          | [numRaw, denRaw] =>
+            match parseNatChars (stripOuterParens denRaw) with
+            | none => none
+            | some den =>
+              let numInner := stripOuterParens numRaw
+              let addParts := splitTopLevelChar '+' numInner
+              if addParts.length == 2 then
+                match addParts with
+                | [lhsRaw, rhsRaw] =>
+                  match parseGridExprFuel fuel lhsRaw, parseNatChars (stripOuterParens rhsRaw) with
+                  | some lhsG, some k => some (.ceilDiv lhsG k den)
+                  | _, _ => none
+                | _ => none
+              else if addParts.length == 1 then
+                match parseGridExprFuel fuel numInner with
+                | some lhsG => some (.ceilDiv lhsG 0 den)
+                | none => none
+              else none
+          | _ => none
+        else if divParts.length > 2 then none
+        else
+          -- 3. Parenthesized atom, Nat literal, or dimension identifier
+          let inner := stripOuterParens cs
+          if inner != cs then parseGridExprFuel fuel inner
+          else
+            match parseNatChars cs with
+            | some n => some (.const n)
+            | none =>
+              match parseIdentChars cs with
+              | some d => some (.dim d)
+              | none => none
+
+def parseGridExpr (s : String) : Option GridExpr :=
+  parseGridExprFuel 16 s.toList
+
+/-- Strict positivity check for all nonempty workloads (`∀ d ∈ dims, d ≥ 1`):
+    rejects `0`, `0 + 0`, `N - N`, `N / 128` (`addOff = 0 < 127` → `0` when `N = 1`!),
+    and `(N + 63) / 128` (`addOff = 63 < 127` → `0` when `N = 1`!). -/
+def gridExprAlwaysPos (dims : List String) : GridExpr → Bool
+  | .const n => n > 0
+  | .dim d => dims.contains d
+  | .ceilDiv num addOff den =>
+    den > 0 && (addOff + 1 ≥ den) && gridExprAlwaysPos dims num
+  | .mul a b => gridExprAlwaysPos dims a && gridExprAlwaysPos dims b
+
+/-- Check whether `g` covers dimension `dimSym` with per-CTA tile size `tile` (`tile ≥ 1`):
+    for every `dimSym ≥ 1`, `eval(g) * tile ≥ dimSym`!
+    Rejects constant grids (like `grid_x = "1"`), wrong dimensions, and oversized divisors (`den > tile`). -/
+def gridExprCoversDim (g : GridExpr) (dimSym : String) (tile : Nat) : Bool :=
+  match g with
+  | .const _ => false
+  | .dim d => d == dimSym && tile ≥ 1
+  | .ceilDiv num addOff den =>
+    den > 0 && (addOff + 1 ≥ den) && (den ≤ tile) &&
+    match num with
+    | .dim d => d == dimSym
+    | _ => false
+  | .mul a b => gridExprCoversDim a dimSym tile || gridExprCoversDim b dimSym tile
+
+/-- Check whether `g` covers the full Cartesian product of `reqDims` (e.g. `B * H` covers `[B, H]`). -/
+def gridExprCoversProduct (g : GridExpr) (reqDims : List String) : Bool :=
+  reqDims.all (fun d => gridExprCoversDim g d 1)
+
+/-- Pure kernel-reducible check that a launch grid expression parses cleanly and is
+    provably `≥ 1` for every nonempty workload (all `d ∈ dims` positive). -/
+def checkGridExprPositiveDims (dims : List String) (s : String) : Bool :=
+  match parseGridExpr s with
+  | some g => gridExprAlwaysPos dims g
+  | none => false
+
+def gridExprSyntaxPos : GridExpr → Bool
+  | .const n => n > 0
+  | .dim _ => true
+  | .ceilDiv num addOff den => den > 0 && addOff + 1 ≥ den && gridExprSyntaxPos num
+  | .mul a b => gridExprSyntaxPos a && gridExprSyntaxPos b
+
+/-- Backward-compatible alias checking strict syntax & non-zero literal without dim context. -/
 def checkGridExprPositive (s : String) : Bool :=
-  match s.toList.dropWhile (fun c => c == ' ' || c == '\t' || c == '\n') with
-  | [] => false
-  | '-' :: _ => false
-  | ['0'] => false
-  | '0' :: ' ' :: _ => false
-  | _ => true
+  match parseGridExpr s with
+  | some g => gridExprSyntaxPos g
+  | none => false
+
+/-- Inspect thread/block coordinate usage and direct (non-grid-stride) axis bounds inside `kir.body`. -/
+structure LaunchCoordUsage where
+  usesThreadX  : Bool := false
+  usesThreadY  : Bool := false
+  usesThreadZ  : Bool := false
+  usesBlockX   : Bool := false
+  usesBlockY   : Bool := false
+  usesBlockZ   : Bool := false
+  usesGridDimX : Bool := false
+  usesGridDimY : Bool := false
+  usesGridDimZ : Bool := false
+  /-- Tracked `(varName, axis, tileScale)` for variables derived from `blockIdx.{x,y,z}` -/
+  axisVars     : List (String × Nat × Nat) := []
+  /-- Extracted direct coverage requirements `(axis, dimSym, tileScale)` (axis: 0=x, 1=y, 2=z) -/
+  axisReqs     : List (Nat × String × Nat) := []
+  /-- Extracted flat product vars `(varName, [dim1, dim2, ...])` and product bounds -/
+  flatProdVars : List (String × List String) := []
+  prodReqs     : List (Nat × List String) := []
+  /-- Tracked vector-chunk count vars `(varName, dimSym, vecWidth)` e.g. `_n_vecs = N >> 2` -/
+  vecCountVars : List (String × String × Nat) := []
+  deriving Repr
+
+mutual
+def scanKExprCoords (u : LaunchCoordUsage) : KExpr → LaunchCoordUsage
+  | .var nm =>
+    { u with
+      usesThreadX  := u.usesThreadX  || nm == "threadIdx.x"
+      usesThreadY  := u.usesThreadY  || nm == "threadIdx.y"
+      usesThreadZ  := u.usesThreadZ  || nm == "threadIdx.z"
+      usesBlockX   := u.usesBlockX   || nm == "blockIdx.x"
+      usesBlockY   := u.usesBlockY   || nm == "blockIdx.y"
+      usesBlockZ   := u.usesBlockZ   || nm == "blockIdx.z"
+      usesGridDimX := u.usesGridDimX || nm == "gridDim.x"
+      usesGridDimY := u.usesGridDimY || nm == "gridDim.y"
+      usesGridDimZ := u.usesGridDimZ || nm == "gridDim.z" }
+  | .unop _ a _ => scanKExprCoords u a
+  | .binop _ l r _ => scanKExprCoords (scanKExprCoords u l) r
+  | .fma a b c _ => scanKExprCoords (scanKExprCoords (scanKExprCoords u a) b) c
+  | .select c t f => scanKExprCoords (scanKExprCoords (scanKExprCoords u c) t) f
+  | .loadGmem _ off _ _ _ => scanKExprCoords u off
+  | .loadSmem _ sl ix _ _ =>
+    let u1 := match sl with | some s => scanKExprCoords u s | none => u
+    scanKExprCoords u1 ix
+  | .arrayRef _ ixs => scanKExprListCoords u ixs
+  | .safeIdx _ a b => scanKExprCoords (scanKExprCoords u a) b
+  | .rand _ s st sp b =>
+    let u1 := scanKExprCoords (scanKExprCoords (scanKExprCoords u s) st) sp
+    match b with | some be => scanKExprCoords u1 be | none => u1
+  | .popOp _ _ ln ag =>
+    let u1 := scanKExprCoords u ln
+    match ag with | some ae => scanKExprCoords u1 ae | none => u1
+  | .oracleCall _ _ off vl _ => scanKExprCoords (scanKExprCoords u off) vl
+  | _ => u
+
+def scanKExprListCoords (u : LaunchCoordUsage) : List KExpr → LaunchCoordUsage
+  | [] => u
+  | e :: es => scanKExprListCoords (scanKExprCoords u e) es
+end
+
+def evalConstScale (kir : KProgram) : KExpr → Option Nat
+  | .litI n => if n > 0 then some n.toNat else none
+  | .var "blockDim.x" => if kir.launch.blockX > 0 then some kir.launch.blockX else none
+  | .var "blockDim.y" => if kir.launch.blockY > 0 then some kir.launch.blockY else none
+  | .binop "*" a b _ =>
+    match evalConstScale kir a, evalConstScale kir b with
+    | some x, some y => some (x * y)
+    | _, _ => none
+  | _ => none
+
+def isLocalThreadTerm : KExpr → Bool
+  | .litI _ => true
+  | .var "threadIdx.x" | .var "threadIdx.y" | .var "threadIdx.z" | .var "tid" | .var "lane" | .var "wid" | .var "mg" | .var "mt" => true
+  | .binop "*" l r _ => isLocalThreadTerm l && isLocalThreadTerm r
+  | .binop "+" l r _ => isLocalThreadTerm l && isLocalThreadTerm r
+  | _ => false
+
+def inferAxisBinding (kir : KProgram) (avars : List (String × Nat × Nat)) : KExpr → Option (Nat × Nat)
+  | .var "blockIdx.x" => some (0, 1)
+  | .var "blockIdx.y" => some (1, 1)
+  | .var "blockIdx.z" => some (2, 1)
+  | .var nm =>
+    match avars.find? (fun p => p.1 == nm) with
+    | some (_, ax, sc) => some (ax, sc)
+    | none => none
+  | .binop "*" l r _ =>
+    match inferAxisBinding kir avars l, evalConstScale kir r with
+    | some (ax, sc), some k => some (ax, sc * k)
+    | _, _ =>
+      match evalConstScale kir l, inferAxisBinding kir avars r with
+      | some k, some (ax, sc) => some (ax, sc * k)
+      | _, _ => none
+  | .binop "<<" l (.litI sh) _ =>
+    if sh ≥ 0 && sh ≤ 10 then
+      match inferAxisBinding kir avars l with
+      | some (ax, sc) => some (ax, sc * (1 <<< sh.toNat))
+      | none => none
+    else none
+  | .binop "+" l r _ =>
+    if isLocalThreadTerm r then inferAxisBinding kir avars l
+    else if isLocalThreadTerm l then inferAxisBinding kir avars r
+    else none
+  | _ => none
+
+def collectDimMulFactors (dims : List String) : KExpr → Option (List String)
+  | .var d => if dims.contains d then some [d] else none
+  | .binop "*" l r _ =>
+    match collectDimMulFactors dims l, collectDimMulFactors dims r with
+    | some dl, some dr => some (dl ++ dr)
+    | _, _ => none
+  | _ => none
+
+def extractVecCountDim (dims : List String) : KExpr → Option (String × Nat)
+  | .binop ">>" (.var d) (.litI sh) _ =>
+    if dims.contains d && sh ≥ 0 && sh ≤ 6 then some (d, 1 <<< sh.toNat) else none
+  | .binop "/" (.var d) (.litI w) _ =>
+    if dims.contains d && w > 0 then some (d, w.toNat) else none
+  | .binop "floordiv" (.var d) (.litI w) _ =>
+    if dims.contains d && w > 0 then some (d, w.toNat) else none
+  | _ => none
+
+def recordBoundReq (kir : KProgram) (u : LaunchCoordUsage) (lhs rhs : KExpr) : LaunchCoordUsage :=
+  match inferAxisBinding kir u.axisVars lhs with
+  | none => u
+  | some (ax, sc) =>
+    let isGs := match ax with | 0 => u.usesGridDimX | 1 => u.usesGridDimY | _ => u.usesGridDimZ
+    if isGs then u
+    else match rhs with
+    | .var d =>
+      if kir.dimArgs.contains d then
+        { u with axisReqs := (ax, d, sc) :: u.axisReqs }
+      else
+        match u.vecCountVars.find? (fun p => p.1 == d) with
+        | some (_, dimSym, vw) =>
+          { u with axisReqs := (ax, dimSym, sc * vw) :: u.axisReqs }
+        | none =>
+          match u.flatProdVars.find? (fun p => p.1 == d) with
+          | some (_, ds) => if sc == 1 then { u with prodReqs := (ax, ds) :: u.prodReqs } else u
+          | none => u
+    | _ => u
+
+def exprUsesVar (target : String) : KExpr → Bool
+  | .var nm => nm == target
+  | .unop _ a _ => exprUsesVar target a
+  | .binop _ l r _ => exprUsesVar target l || exprUsesVar target r
+  | .fma a b c _ => exprUsesVar target a || exprUsesVar target b || exprUsesVar target c
+  | .select c t f => exprUsesVar target c || exprUsesVar target t || exprUsesVar target f
+  | _ => false
+
+def scanKStmtCoords (kir : KProgram)
+    (recStmts : LaunchCoordUsage → List KStmt → LaunchCoordUsage)
+    (acc : LaunchCoordUsage) (st : KStmt) : LaunchCoordUsage :=
+  match st with
+  | .declScalar nm _ (some init) =>
+    let u1 := scanKExprCoords acc init
+    let av' := match inferAxisBinding kir u1.axisVars init with
+      | some (ax, sc) => (nm, ax, sc) :: u1.axisVars
+      | none => u1.axisVars
+    let fp' := match collectDimMulFactors kir.dimArgs init with
+      | some ds => if ds.length ≥ 2 then (nm, ds) :: u1.flatProdVars else u1.flatProdVars
+      | none => u1.flatProdVars
+    let vc' := match extractVecCountDim kir.dimArgs init with
+      | some (d, vw) => (nm, d, vw) :: u1.vecCountVars
+      | none => u1.vecCountVars
+    { u1 with axisVars := av', flatProdVars := fp', vecCountVars := vc' }
+  | .assign dst rhs =>
+    let u1 := scanKExprCoords (scanKExprCoords acc dst) rhs
+    match dst with
+    | .var nm =>
+      let av' := match inferAxisBinding kir u1.axisVars rhs with
+        | some (ax, sc) => (nm, ax, sc) :: u1.axisVars
+        | none => u1.axisVars
+      { u1 with axisVars := av' }
+    | _ => u1
+  | .earlyReturn cond _ =>
+    let u1 := scanKExprCoords acc cond
+    match cond with
+    | .binop ">=" l r _ => recordBoundReq kir u1 l r
+    | .binop ">" l r _ => recordBoundReq kir u1 l r
+    | _ => u1
+  | .ifStmt cond _ tb eb =>
+    let u1 := scanKExprCoords acc cond
+    let u2 := match cond with
+      | .binop "<" l r _ => recordBoundReq kir u1 l r
+      | _ => u1
+    let uT := recStmts u2 tb
+    recStmts { uT with axisVars := u2.axisVars } eb
+  | .loop _ s e stp body _ _ _ _ _ =>
+    let u1 := scanKExprCoords (scanKExprCoords (scanKExprCoords acc s) e) stp
+    -- Only suppress direct-axis requirement INSIDE a loop whose step advances by `gridDim.{x,y,z}`!
+    let gsX := exprUsesVar "gridDim.x" stp
+    let gsY := exprUsesVar "gridDim.y" stp
+    let gsZ := exprUsesVar "gridDim.z" stp
+    let uIn := { u1 with
+      usesGridDimX := u1.usesGridDimX || gsX
+      usesGridDimY := u1.usesGridDimY || gsY
+      usesGridDimZ := u1.usesGridDimZ || gsZ }
+    let uOut := recStmts uIn body
+    { uOut with
+      usesGridDimX := u1.usesGridDimX
+      usesGridDimY := u1.usesGridDimY
+      usesGridDimZ := u1.usesGridDimZ }
+  | .storeGmem _ off val _ _ _ _ => scanKExprCoords (scanKExprCoords acc off) val
+  | .storeSmem _ sl ix val _ _ _ =>
+    let u1 := match sl with | some s => scanKExprCoords acc s | none => acc
+    scanKExprCoords (scanKExprCoords u1 ix) val
+  | .asyncCopyG2S _ sl r vc _ off rv cb cbd _ _ _ _ _ _ =>
+    let u1 := match sl with | some s => scanKExprCoords acc s | none => acc
+    scanKExprCoords (scanKExprCoords (scanKExprCoords (scanKExprCoords (scanKExprCoords (scanKExprCoords u1 r) vc) off) rv) cb) cbd
+  | .vecLoadPack _ b vi _ _ _ => scanKExprCoords (scanKExprCoords acc b) vi
+  | .vecStorePack _ b vi _ vals _ _ =>
+    scanKExprListCoords (scanKExprCoords (scanKExprCoords acc b) vi) vals
+  | .tcMmaTile _ _ _ _ _ wm wn _ => scanKExprCoords (scanKExprCoords acc wm) wn
+  | .tcMmaGrid _ _ _ _ _ _ _ _ _ _ wm wn sa sb _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+    let u1 := scanKExprCoords (scanKExprCoords acc wm) wn
+    let u2 := match sa with | some s => scanKExprCoords u1 s | none => u1
+    match sb with | some s => scanKExprCoords u2 s | none => u2
+  | _ => acc
+
+def scanKStmtsCoords (kir : KProgram) : Nat → LaunchCoordUsage → List KStmt → LaunchCoordUsage
+  | 0, u, _ => u
+  | fuel + 1, u, stmts => stmts.foldl (scanKStmtCoords kir (scanKStmtsCoords kir fuel)) u
+
+/-- Verify GPU block geometry compatibility and symbolic grid execution coverage against `kir.body`. -/
+def checkLaunchGeometryAndCoverageKIR (kir : KProgram) : Bool :=
+  if kir.launch.target == .cpu then true
+  else
+    let u := scanKStmtsCoords kir 24 {} kir.body
+    -- 1. Block geometry compatibility: 1D threadIdx.x kernels MUST have blockX == threadsPerCta, blockY == 1, blockZ == 1!
+    let blockGeomOk :=
+      if !u.usesThreadY && !u.usesThreadZ then
+        kir.launch.blockX == kir.launch.threadsPerCta && kir.launch.blockY == 1 && kir.launch.blockZ == 1
+      else if !u.usesThreadZ then
+        kir.launch.blockZ == 1
+      else true
+    -- 2. Grid coverage for every direct (non-grid-stride) blockIdx axis bound!
+    let axisGrid (ax : Nat) : Option GridExpr :=
+      match ax with
+      | 0 => parseGridExpr kir.launch.gridXExpr
+      | 1 => parseGridExpr kir.launch.gridYExpr
+      | _ => parseGridExpr kir.launch.gridZExpr
+    let reqsOk := u.axisReqs.all fun (ax, d, sc) =>
+      match axisGrid ax with
+      | some g => gridExprCoversDim g d sc
+      | none => false
+    let prodReqsOk := u.prodReqs.all fun (ax, ds) =>
+      match axisGrid ax with
+      | some g => gridExprCoversProduct g ds
+      | none => false
+    blockGeomOk && reqsOk && prodReqsOk
 
 def checkLaunchKIR (kir : KProgram) (hw : HWContract) : Bool :=
   hw.checkLaunch kir.launch.target kir.launch.warpSize kir.launch.threadsPerCta kir.launch.dynamicSmemBytes &&
   (kir.launch.blockX > 0 && kir.launch.blockY > 0 && kir.launch.blockZ > 0 &&
    (decide (kir.launch.target = .cpu) || kir.launch.blockX * kir.launch.blockY * kir.launch.blockZ == kir.launch.threadsPerCta)) &&
-  checkGridExprPositive kir.launch.gridXExpr &&
-  checkGridExprPositive kir.launch.gridYExpr &&
-  checkGridExprPositive kir.launch.gridZExpr
+  checkGridExprPositiveDims kir.dimArgs kir.launch.gridXExpr &&
+  checkGridExprPositiveDims kir.dimArgs kir.launch.gridYExpr &&
+  checkGridExprPositiveDims kir.dimArgs kir.launch.gridZExpr &&
+  checkLaunchGeometryAndCoverageKIR kir
+
+theorem gridExprAlwaysPos_implies_syntaxPos (dims : List String) (g : GridExpr)
+    (h : gridExprAlwaysPos dims g = true) :
+    gridExprSyntaxPos g = true := by
+  induction g with
+  | const n => exact h
+  | dim _ => rfl
+  | ceilDiv num ao den ih =>
+    simp only [gridExprAlwaysPos, gridExprSyntaxPos, Bool.and_eq_true] at h ⊢
+    exact ⟨h.1, ih h.2⟩
+  | mul a b iha ihb =>
+    simp only [gridExprAlwaysPos, gridExprSyntaxPos, Bool.and_eq_true] at h ⊢
+    exact ⟨iha h.1, ihb h.2⟩
+
+theorem checkGridExprPositiveDims_implies_positive (dims : List String) (s : String)
+    (h : checkGridExprPositiveDims dims s = true) :
+    checkGridExprPositive s = true := by
+  unfold checkGridExprPositiveDims at h
+  unfold checkGridExprPositive
+  cases hp : parseGridExpr s with
+  | none => rw [hp] at h; exact Bool.noConfusion h
+  | some g =>
+    rw [hp] at h
+    exact gridExprAlwaysPos_implies_syntaxPos dims g h
 
 theorem checkLaunchKIR_sound (kir : KProgram) (hw : HWContract) (h : checkLaunchKIR kir hw = true) :
     hw.checkLaunch kir.launch.target kir.launch.warpSize kir.launch.threadsPerCta kir.launch.dynamicSmemBytes = true ∧
@@ -979,7 +1400,10 @@ theorem checkLaunchKIR_sound (kir : KProgram) (hw : HWContract) (h : checkLaunch
     checkGridExprPositive kir.launch.gridZExpr = true := by
   unfold checkLaunchKIR at h
   simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at h
-  exact ⟨h.1.1.1.1, h.1.1.1.2.1.1.1, h.1.1.1.2.1.1.2, h.1.1.1.2.1.2, h.1.1.1.2.2, h.1.1.2, h.1.2, h.2⟩
+  exact ⟨h.1.1.1.1.1, h.1.1.1.1.2.1.1.1, h.1.1.1.1.2.1.1.2, h.1.1.1.1.2.1.2, h.1.1.1.1.2.2,
+    checkGridExprPositiveDims_implies_positive kir.dimArgs _ h.1.1.1.2,
+    checkGridExprPositiveDims_implies_positive kir.dimArgs _ h.1.1.2,
+    checkGridExprPositiveDims_implies_positive kir.dimArgs _ h.1.2⟩
 
 /-- Master IR-derived safety bundle (ALL 5 safety checks derived purely from executable `KProgram`). -/
 def checkKIRSafety (kir : KProgram) (fp : FPContract) (hw : HWContract) : Bool :=

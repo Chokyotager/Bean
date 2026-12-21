@@ -290,7 +290,11 @@ def _subst_expr(e: Expr, env: Dict[str, Expr]) -> Expr:
             if isinstance(st, LetStmt):
                 for t in st.targets:
                     fenv.pop(t, None)
-        return ScanFoldExpr(e.node_id, e.var, e.bound, e.monoid, new_b, _subst_expr(e.result, fenv), reset_cond=new_rc)
+        return ScanFoldExpr(
+            e.node_id, e.var, e.bound, e.monoid, new_b,
+            _subst_expr(e.result, fenv), reset_cond=new_rc,
+            inclusive=e.inclusive, reverse=e.reverse,
+        )
     return e
 
 
@@ -494,7 +498,11 @@ def _subst_scalar_vars_only(e: Expr, env: Dict[str, Expr]) -> Expr:
                     fenv.pop(t, None)
             else:
                 new_b.append(st)
-        return ScanFoldExpr(e.node_id, e.var, e.bound, e.monoid, new_b, _subst_scalar_vars_only(e.result, fenv), reset_cond=new_rc)
+        return ScanFoldExpr(
+            e.node_id, e.var, e.bound, e.monoid, new_b,
+            _subst_scalar_vars_only(e.result, fenv), reset_cond=new_rc,
+            inclusive=e.inclusive, reverse=e.reverse,
+        )
     return e
 
 
@@ -810,18 +818,20 @@ class _ADContext:
         if isinstance(e, SafeIdxExpr):
             return False
         if isinstance(e, UnaryOp):
-            if e.op in ("stop_grad", "i32", "i8", "u8", "!", "isfinite", "isnan", "isinf", "bit_not", "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi"):
+            if e.op in ("stop_grad", "i32", "i8", "u8", "!", "isfinite", "isnan", "isinf", "bit_not", "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi", "unpack_f4_lo", "unpack_f4_hi"):
                 return False
-            if e.op in ("round", "floor", "ceil", "trunc") and e.op not in self.config.ste_ops:
+            if e.op in ("round", "floor", "ceil", "trunc", "f4e2m1") and e.op not in self.config.ste_ops:
                 return False
             return self.expr_depends_on_diff(e.arg, diff_locals)
         if isinstance(e, BinOp):
-            if e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr", "pack_i4x2"):
+            if e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr", "pack_i4x2", "pack_f4e2m1x2"):
                 return False
             if e.op == "straight_through":
                 return self.expr_depends_on_diff(e.rhs, diff_locals)
-            if e.op in ("quant_i8", "quant_f8e4m3", "quant_f8e5m2"):
+            if e.op in ("quant_i8", "quant_f8e4m3", "quant_f8e5m2", "quant_f4e2m1"):
                 return (e.op in self.config.ste_ops) and self.expr_depends_on_diff(e.lhs, diff_locals)
+            if e.op == "dequant_mxfp4":
+                return self.expr_depends_on_diff(e.lhs, diff_locals)
             return self.expr_depends_on_diff(e.lhs, diff_locals) or self.expr_depends_on_diff(e.rhs, diff_locals)
         if isinstance(e, MaskExpr):
             return self.expr_depends_on_diff(e.true_val, diff_locals) or self.expr_depends_on_diff(e.false_val, diff_locals)
@@ -861,26 +871,41 @@ class _ADContext:
         emit_lets: List[Stmt],
         primal_hint: Optional[Expr] = None,
         vec_adj: Optional[Dict[str, List[Tuple[Expr, Expr]]]] = None,
+        path_cond: Optional[Expr] = None,
     ) -> None:
-        """Reverse-mode AD of a scalar expression `e` with upstream cotangent `g`."""
+        """Reverse-mode AD of a scalar expression `e` with upstream cotangent `g`.
+
+        When `path_cond` is non-None (inside a `mask(cond, t, f)` branch), EVERY emitted
+        intermediate binding and leaf adjoint contribution is lazily guarded by
+        `MaskExpr(path_cond, val, 0.0)` so undefined inactive derivatives (e.g. `log(0)`,
+        `1/0`, `sqrt(-2)`, `rsqrt(-1)`, `pow(0, -1)`, `0 * exp(1e30)`) are NEVER evaluated!
+        """
         if _is_zero(g):
             return
         if isinstance(e, (NumLit, AbsentExpr, SafeIdxExpr)):
             return
+
+        def _guard(expr_val: Expr) -> Expr:
+            if path_cond is None or isinstance(expr_val, NumLit):
+                return expr_val
+            if isinstance(expr_val, MaskExpr) and expr_val.cond == path_cond and _is_zero(expr_val.false_val):
+                return expr_val
+            return MaskExpr(path_cond, expr_val, NumLit(0.0))
+
         if isinstance(e, VarRef):
             if e.name in diff_locals:
-                local_adj[e.name] = _add(local_adj.get(e.name, NumLit(0.0)), g)
+                local_adj[e.name] = _add(local_adj.get(e.name, NumLit(0.0)), _guard(g))
                 self.record_ob("identity", e.name, self.default_cot_name(), "exact")
             return
         if isinstance(e, (IndexExpr, GatherExpr)):
             # Local vector variable indexing (e.g. `O_vec[d]` or `scan_s[t]`)
             if isinstance(e, IndexExpr) and e.tensor not in self.tp.input_map and e.tensor not in self.tp.state_map:
                 if vec_adj is not None and e.tensor in diff_locals and len(e.indices) == 1 and e.indices[0] is not None:
-                    vec_adj.setdefault(e.tensor, []).append((e.indices[0], g))
+                    vec_adj.setdefault(e.tensor, []).append((e.indices[0], _guard(g)))
                 return
             if e.tensor in self.wrt_set:
                 ixs = [ix for ix in e.indices if ix is not None]
-                tensor_contribs.append(_TensorContrib(e.tensor, ixs, g))
+                tensor_contribs.append(_TensorContrib(e.tensor, ixs, _guard(g)))
                 has_indirect = any(not isinstance(ix, VarRef) for ix in ixs) or isinstance(e, GatherExpr)
                 if has_indirect:
                     self.record_ob("gatherScatter", e.tensor, self.default_cot_name(), "exact", f"gather->{e.tensor}")
@@ -888,7 +913,7 @@ class _ADContext:
                     self.record_ob("identity", e.tensor, self.default_cot_name(), "exact", f"read->{e.tensor}")
             return
         if isinstance(e, ContractExpr):
-            contract_contribs.append(_ContractContrib(e, g))
+            contract_contribs.append(_ContractContrib(e, _guard(g)))
             assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
             if e.lhs.tensor in self.wrt_set:
                 self.record_ob("contractLhs", e.lhs.tensor, self.default_cot_name(), "exact")
@@ -896,14 +921,14 @@ class _ADContext:
                 self.record_ob("contractRhs", e.rhs.tensor, self.default_cot_name(), "exact")
             return
 
-        # Bind `g` to a fresh let if `e` has multiple differentiable children (avoids expression blowup)
+        # Bind `expr_val` to a fresh let if complex (lazily guarded by `path_cond` when inside a mask!)
         def _bind_if_complex(expr_val: Expr, hint: str) -> Expr:
             if isinstance(expr_val, (NumLit, VarRef)):
                 return expr_val
             if isinstance(expr_val, IndexExpr) and all(isinstance(ix, (VarRef, NumLit)) for ix in expr_val.indices if ix is not None):
                 return expr_val
             nm = self.ngen.fresh(hint)
-            emit_lets.append(LetStmt([nm], expr_val))
+            emit_lets.append(LetStmt([nm], _guard(expr_val)))
             return VarRef(nm)
 
         if isinstance(e, UnaryOp):
@@ -911,12 +936,12 @@ class _ADContext:
             if op == "stop_grad":
                 self.record_ob("stopGrad", self.default_wrt_name(), self.default_cot_name(), "stop_grad_zero")
                 return
-            if op in ("i32", "i8", "u8", "!", "isfinite", "isnan", "isinf", "bit_not", "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi"):
+            if op in ("i32", "i8", "u8", "!", "isfinite", "isnan", "isinf", "bit_not", "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi", "unpack_f4_lo", "unpack_f4_hi"):
                 return
-            if op in ("round", "floor", "ceil", "trunc"):
+            if op in ("round", "floor", "ceil", "trunc", "f4e2m1"):
                 if op in self.config.ste_ops:
                     self.record_ob("ste", self.default_wrt_name(), self.default_cot_name(), "ste_identity", f"ste({op})")
-                    self.backprop_expr(e.arg, g, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                    self.backprop_expr(e.arg, g, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 else:
                     self.record_ob("stopGrad", self.default_wrt_name(), self.default_cot_name(), "zero", f"non_ste({op})")
                 return
@@ -926,11 +951,11 @@ class _ADContext:
             a = _bind_if_complex(e.arg, "_arg")
             if op == "-":
                 self.record_ob("neg", self.default_wrt_name(), self.default_cot_name(), "exact")
-                self.backprop_expr(e.arg, _neg(g), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                self.backprop_expr(e.arg, _neg(g), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 return
             if op in ("f32", "f16", "bf16", "f8e4m3", "f8e5m2", "lift_lse"):
                 self.record_ob("ste" if op != "lift_lse" else "identity", self.default_wrt_name(), self.default_cot_name(), "ste_identity" if op != "lift_lse" else "exact")
-                self.backprop_expr(e.arg, g, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                self.backprop_expr(e.arg, g, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 return
 
             self.record_ob("chain", self.default_wrt_name(), self.default_cot_name(), "exact")
@@ -948,7 +973,7 @@ class _ADContext:
                 self.record_ob("log1p", self.default_wrt_name(), self.default_cot_name(), "exact")
                 da = _div(g, _add(NumLit(1.0), a))
             elif op == "sqrt":
-                y = primal_hint if primal_hint is not None else _bind_if_complex(UnaryOp("sqrt", a), "_sq")
+                y = primal_hint if primal_hint is not None else _bind_if_complex(MaskExpr(BinOp(">", a, NumLit(0.0)), UnaryOp("sqrt", a), NumLit(1.0)), "_sq")
                 self.record_ob("sqrt", self.default_wrt_name(), self.default_cot_name(), "exact")
                 safe_y = BinOp("max", y, NumLit(1e-30))
                 da = MaskExpr(BinOp(">", a, NumLit(0.0)), _div(_mul(g, NumLit(0.5)), safe_y), NumLit(0.0))
@@ -990,25 +1015,39 @@ class _ADContext:
                 raise BeanCompileError(f"bean_grad: unsupported unary op {op!r}")
 
             da_v = _bind_if_complex(da, "_du")
-            self.backprop_expr(e.arg, da_v, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj)
+            self.backprop_expr(e.arg, da_v, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj, path_cond=path_cond)
             return
 
         if isinstance(e, BinOp):
             op = e.op
-            if op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr", "pack_i4x2"):
+            if op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr", "pack_i4x2", "pack_f4e2m1x2"):
                 return
             if op == "straight_through":
                 self.record_ob("ste", self.default_wrt_name(), self.default_cot_name(), "ste_identity", "straight_through")
                 if self.expr_depends_on_diff(e.rhs, diff_locals):
-                    self.backprop_expr(e.rhs, g, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                    self.backprop_expr(e.rhs, g, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 return
-            if op in ("quant_i8", "quant_f8e4m3", "quant_f8e5m2"):
+            if op in ("quant_i8", "quant_f8e4m3", "quant_f8e5m2", "quant_f4e2m1"):
                 if op in self.config.ste_ops:
                     self.record_ob("ste", self.default_wrt_name(), self.default_cot_name(), "ste_identity", f"ste({op})")
                     if self.expr_depends_on_diff(e.lhs, diff_locals):
-                        self.backprop_expr(e.lhs, g, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                        self.backprop_expr(e.lhs, g, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 else:
                     self.record_ob("stopGrad", self.default_wrt_name(), self.default_cot_name(), "zero", f"non_ste({op})")
+                return
+            if op == "dequant_mxfp4":
+                self.record_ob("mul", self.default_wrt_name(), self.default_cot_name(), "exact")
+                if self.expr_depends_on_diff(e.lhs, diff_locals):
+                    sc_e = UnaryOp("e8m0_scale", e.rhs)
+                    self.backprop_expr(e.lhs, _mul(g, sc_e), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
+                return
+            if op == "dequant_nvfp4":
+                self.record_ob("mul", self.default_wrt_name(), self.default_cot_name(), "exact")
+                sc_e = UnaryOp("f8e4m3", e.rhs)
+                if self.expr_depends_on_diff(e.lhs, diff_locals):
+                    self.backprop_expr(e.lhs, _mul(g, sc_e), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
+                if self.expr_depends_on_diff(e.rhs, diff_locals):
+                    self.backprop_expr(e.rhs, _mul(g, e.lhs), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 return
 
             l_diff = self.expr_depends_on_diff(e.lhs, diff_locals)
@@ -1021,35 +1060,35 @@ class _ADContext:
             if op == "+":
                 self.record_ob("add", self.default_wrt_name(), self.default_cot_name(), "exact")
                 if l_diff:
-                    self.backprop_expr(e.lhs, g_v, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                    self.backprop_expr(e.lhs, g_v, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 if r_diff:
-                    self.backprop_expr(e.rhs, g_v, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                    self.backprop_expr(e.rhs, g_v, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 return
             if op == "-":
                 self.record_ob("sub", self.default_wrt_name(), self.default_cot_name(), "exact")
                 if l_diff:
-                    self.backprop_expr(e.lhs, g_v, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                    self.backprop_expr(e.lhs, g_v, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 if r_diff:
-                    self.backprop_expr(e.rhs, _neg(g_v), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                    self.backprop_expr(e.rhs, _neg(g_v), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
                 return
             if op in ("*", "dequant"):
                 self.record_ob("mul", self.default_wrt_name(), self.default_cot_name(), "exact")
                 a = _bind_if_complex(e.lhs, "_ml") if r_diff else e.lhs
                 b = _bind_if_complex(e.rhs, "_mr") if l_diff else e.rhs
                 if l_diff:
-                    self.backprop_expr(e.lhs, _bind_if_complex(_mul(g_v, b), "_dml"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj)
+                    self.backprop_expr(e.lhs, _bind_if_complex(_mul(g_v, b), "_dml"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj, path_cond=path_cond)
                 if r_diff:
-                    self.backprop_expr(e.rhs, _bind_if_complex(_mul(g_v, a), "_dmr"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=b, vec_adj=vec_adj)
+                    self.backprop_expr(e.rhs, _bind_if_complex(_mul(g_v, a), "_dmr"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=b, vec_adj=vec_adj, path_cond=path_cond)
                 return
             if op == "/":
                 self.record_ob("div", self.default_wrt_name(), self.default_cot_name(), "exact")
                 a = _bind_if_complex(e.lhs, "_dl") if r_diff else e.lhs
                 b = _bind_if_complex(e.rhs, "_dr")
                 if l_diff:
-                    self.backprop_expr(e.lhs, _bind_if_complex(_div(g_v, b), "_ddl"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj)
+                    self.backprop_expr(e.lhs, _bind_if_complex(_div(g_v, b), "_ddl"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj, path_cond=path_cond)
                 if r_diff:
                     db = _neg(_div(_mul(g_v, a), _mul(b, b)))
-                    self.backprop_expr(e.rhs, _bind_if_complex(db, "_ddr"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=b, vec_adj=vec_adj)
+                    self.backprop_expr(e.rhs, _bind_if_complex(db, "_ddr"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=b, vec_adj=vec_adj, path_cond=path_cond)
                 return
             if op == "pow":
                 self.record_ob("pow", self.default_wrt_name(), self.default_cot_name(), "exact")
@@ -1070,12 +1109,12 @@ class _ADContext:
                             da = _mul(g_v, _mul(NumLit(p_val), BinOp("pow", a, NumLit(p_val - 1.0))))
                     else:
                         da = _mul(g_v, _mul(b, BinOp("pow", a, _sub(b, NumLit(1.0)))))
-                    self.backprop_expr(e.lhs, _bind_if_complex(da, "_dpl"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj)
+                    self.backprop_expr(e.lhs, _bind_if_complex(da, "_dpl"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj, path_cond=path_cond)
                 if r_diff:
-                    y = primal_hint if primal_hint is not None else _bind_if_complex(BinOp("pow", a, b), "_py")
+                    y = primal_hint if primal_hint is not None else _bind_if_complex(MaskExpr(BinOp(">", a, NumLit(0.0)), BinOp("pow", a, b), NumLit(0.0)), "_py")
                     safe_a = BinOp("max", a, NumLit(1e-30))
                     db = MaskExpr(BinOp(">", a, NumLit(0.0)), _mul(_mul(g_v, y), UnaryOp("log", safe_a)), NumLit(0.0))
-                    self.backprop_expr(e.rhs, _bind_if_complex(db, "_dpr"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=b, vec_adj=vec_adj)
+                    self.backprop_expr(e.rhs, _bind_if_complex(db, "_dpr"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=b, vec_adj=vec_adj, path_cond=path_cond)
                 return
             if op in ("max", "min"):
                 tc = self.config.tie_convention
@@ -1099,9 +1138,9 @@ class _ADContext:
                     da = MaskExpr(strict_l, g_v, NumLit(0.0))
                     db = MaskExpr(strict_r, g_v, NumLit(0.0))
                 if l_diff:
-                    self.backprop_expr(e.lhs, _bind_if_complex(da, "_dxl"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj)
+                    self.backprop_expr(e.lhs, _bind_if_complex(da, "_dxl"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=a, vec_adj=vec_adj, path_cond=path_cond)
                 if r_diff:
-                    self.backprop_expr(e.rhs, _bind_if_complex(db, "_dxr"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=b, vec_adj=vec_adj)
+                    self.backprop_expr(e.rhs, _bind_if_complex(db, "_dxr"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=b, vec_adj=vec_adj, path_cond=path_cond)
                 return
             raise BeanCompileError(f"bean_grad: unsupported binary op {op!r}")
 
@@ -1130,13 +1169,13 @@ class _ADContext:
                         dx = MaskExpr(BinOp("&&", BinOp(">=", xv, lv), BinOp("<=", xv, hv)), g, NumLit(0.0))
                     else:
                         dx = MaskExpr(in_strict, g, NumLit(0.0))
-                self.backprop_expr(e.expr, _bind_if_complex(dx, "_dcx"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=xv, vec_adj=vec_adj)
+                self.backprop_expr(e.expr, _bind_if_complex(dx, "_dcx"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=xv, vec_adj=vec_adj, path_cond=path_cond)
             if lo_diff:
                 dlo = MaskExpr(BinOp("<", xv, lv), g, NumLit(0.0))
-                self.backprop_expr(e.lo, _bind_if_complex(dlo, "_dcl"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=lv, vec_adj=vec_adj)
+                self.backprop_expr(e.lo, _bind_if_complex(dlo, "_dcl"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=lv, vec_adj=vec_adj, path_cond=path_cond)
             if hi_diff:
                 dhi = MaskExpr(BinOp(">", xv, hv), g, NumLit(0.0))
-                self.backprop_expr(e.hi, _bind_if_complex(dhi, "_dch"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=hv, vec_adj=vec_adj)
+                self.backprop_expr(e.hi, _bind_if_complex(dhi, "_dch"), diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=hv, vec_adj=vec_adj, path_cond=path_cond)
             return
 
         if isinstance(e, MaskExpr):
@@ -1147,30 +1186,36 @@ class _ADContext:
                 return
             g_v = _bind_if_complex(g, "_mg") if (t_diff and f_diff) else g
             if t_diff:
-                gt = _bind_if_complex(MaskExpr(e.cond, g_v, NumLit(0.0)), "_mt")
-                self.backprop_expr(e.true_val, gt, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                t_cond = e.cond if path_cond is None else BinOp("&&", path_cond, e.cond)
+                gt = _bind_if_complex(MaskExpr(t_cond, g_v, NumLit(0.0)), "_mt")
+                self.backprop_expr(e.true_val, gt, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=t_cond)
             if f_diff:
-                gf = _bind_if_complex(MaskExpr(e.cond, NumLit(0.0), g_v), "_mf")
-                self.backprop_expr(e.false_val, gf, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+                not_c = UnaryOp("!", e.cond)
+                f_cond = not_c if path_cond is None else BinOp("&&", path_cond, not_c)
+                gf = _bind_if_complex(MaskExpr(f_cond, g_v, NumLit(0.0)), "_mf")
+                self.backprop_expr(e.false_val, gf, diff_locals, local_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=f_cond)
             return
 
         if isinstance(e, LetExpr):
-            # Re-emit let bindings locally and reverse through them
+            # Re-emit let bindings locally (guarded by `path_cond` when under a mask) and reverse through them
             dl = set(diff_locals)
             loc_adj: Dict[str, Expr] = {}
             for st in e.stmts:
-                emit_lets.append(st)
+                if path_cond is not None and len(st.targets) == 1:
+                    emit_lets.append(LetStmt(st.targets, _guard(st.rhs)))
+                else:
+                    emit_lets.append(st)
                 if self.expr_depends_on_diff(st.rhs, dl):
                     dl.update(st.targets)
-            self.backprop_expr(e.result, g, dl, loc_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj)
+            self.backprop_expr(e.result, g, dl, loc_adj, tensor_contribs, contract_contribs, emit_lets, vec_adj=vec_adj, path_cond=path_cond)
             for st in reversed(e.stmts):
                 vn = st.targets[0]
                 gv = loc_adj.get(vn, NumLit(0.0))
                 if not _is_zero(gv):
-                    self.backprop_expr(st.rhs, gv, dl, loc_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=VarRef(vn), vec_adj=vec_adj)
+                    self.backprop_expr(st.rhs, gv, dl, loc_adj, tensor_contribs, contract_contribs, emit_lets, primal_hint=VarRef(vn), vec_adj=vec_adj, path_cond=path_cond)
             for k, v in loc_adj.items():
                 if k in diff_locals and all(k not in st.targets for st in e.stmts):
-                    local_adj[k] = _add(local_adj.get(k, NumLit(0.0)), v)
+                    local_adj[k] = _add(local_adj.get(k, NumLit(0.0)), _guard(v))
             return
 
         raise BeanCompileError(f"bean_grad: unsupported expression node {type(e).__name__}")
@@ -2482,6 +2527,8 @@ def _build_online_softmax_bwd(
                 break
 
     ctx.record_ob("onlineSoftmax", ctx.default_wrt_name(), cot_o_name, "exact")
+    if eff_guard is not None:
+        ctx.record_ob("mask", ctx.default_wrt_name(), cot_o_name, "strict_zero_masked")
 
     # Separate contract lets inside fold.body_stmts so we can expand & backprop score_expr cleanly
     fold_contract_lets: Dict[str, ContractExpr] = {}
@@ -2896,12 +2943,16 @@ def _build_scan_fold_bwd(
     scan_let: LetStmt,
     ctx: _ADContext,
 ) -> List[Stmt]:
-    """Reverse-mode AD for `scan_fold t in 0..T using Sum { expr(t) }` (exact suffix-sum adjoint!)."""
+    """Reverse-mode AD for `tile_scan` / `scan_fold`:
+    - `Sum`: inclusive/exclusive, forward/reverse, segmented (`reset`) via exact reverse/forward scan adjoint!
+    - `LinearRecurrence`: `(a, b)` -> exact reverse `LinearRecurrence` adjoint `dh_t = d_h[t] + (!r[t+1] ? a[t+1] : 0) * dh[t+1]`, `db_t = dh[t]`, `da_t = dh[t] * h_prev`!
+    - `GRNDecay`: `(g, x)` -> exact reverse `LinearRecurrence` adjoint `dh_t = d_h[t] + (!r[t+1] ? g[t+1] : 0) * dh[t+1]`, `dx_t = (1 - g_t) * dh[t]`, `dg_t = (h_prev - x_t) * dh[t]`!
+    """
     sf = scan_let.rhs
     assert isinstance(sf, ScanFoldExpr)
-    if sf.monoid.strip() != "Sum":
-        raise BeanCompileError(f"bean_grad: scan_fold currently supports Sum monoid, got {sf.monoid!r}")
-    s_tgt = scan_let.targets[0]
+    mname = sf.monoid.strip()
+    if mname not in ("Sum", "LinearRecurrence", "GRNDecay"):
+        raise BeanCompileError(f"bean_grad: tile_scan supports Sum, LinearRecurrence, GRNDecay, got {sf.monoid!r}")
     t_bound = sf.bound
     outer_vars = [p.var for p in outer_pars]
 
@@ -2916,51 +2967,222 @@ def _build_scan_fold_bwd(
 
     out_par = next((st for st in post_stmts if isinstance(st, ParStmt)), None)
     if out_par is None:
-        raise BeanCompileError("bean_grad: scan_fold requires post-scan `par` loop over scanned dimension")
+        raise BeanCompileError("bean_grad: tile_scan requires post-scan `par` loop over scanned dimension")
 
-    # Backprop `out_par.body` to get cotangent `d_s[t]`
+    tgt_set = set(scan_let.targets)
+    # Backprop `out_par.body` to get cotangent `d_tgt[t]`
     p_lets, _, p_t_contribs, _, p_vec_adj = _reverse_straight_line_block(
-        out_par.body, ctx, outer_diff_vars=set(), vec_diff_vars={s_tgt},
+        out_par.body, ctx, outer_diff_vars=set(), vec_diff_vars=tgt_set,
     )
-    vec_g_terms = [g for _, g in p_vec_adj.get(s_tgt, [])]
-    if not vec_g_terms:
-        raise BeanCompileError("bean_grad: scan_fold output does not depend on scanned vector")
-    d_s_expr = vec_g_terms[0]
-    for eg in vec_g_terms[1:]:
-        d_s_expr = _add(d_s_expr, eg)
+
+    if mname == "Sum":
+        s_tgt = scan_let.targets[0]
+        vec_g_terms = [g for _, g in p_vec_adj.get(s_tgt, [])]
+        if not vec_g_terms:
+            raise BeanCompileError("bean_grad: tile_scan output does not depend on scanned vector")
+        d_s_expr = vec_g_terms[0]
+        for eg in vec_g_terms[1:]:
+            d_s_expr = _add(d_s_expr, eg)
+
+        ctx.record_ob("scanSum", ctx.default_wrt_name(), ctx.default_cot_name(), "exact")
+        u_var = sf.var
+        t_sum = ctx.ngen.fresh("_t_adj")
+        ren_t = {out_par.var: VarRef(t_sum)}
+        adj_lets = [
+            _subst_stmt(s, ren_t) for s in p_lets
+            if isinstance(s, LetStmt) and not (tgt_set & _free_vars_expr(s.rhs))
+        ]
+        d_s_at_t = _subst_expr(d_s_expr, ren_t)
+
+        if sf.reset_cond is None:
+            # Pure O(T) adjoint scan (reverse for forward scan, forward for reverse scan; inclusive/exclusive preserved!)
+            d_vec_nm = ctx.ngen.fresh("_d_scan_vec")
+            adj_scan = LetStmt(
+                [d_vec_nm],
+                ScanFoldExpr(
+                    ctx.ngen.fresh_node("sf"), t_sum, t_bound, "Sum", adj_lets, d_s_at_t,
+                    reset_cond=None, inclusive=sf.inclusive, reverse=(not sf.reverse),
+                ),
+            )
+            f_emit: List[Stmt] = []
+            f_diff: Set[str] = set()
+            f_adj: Dict[str, Expr] = {}
+            f_t_contribs: List[_TensorContrib] = []
+            for bst in sf.body_stmts:
+                assert isinstance(bst, LetStmt)
+                f_emit.append(bst)
+                ctx.recompute_vars.update(bst.targets)
+                if ctx.expr_depends_on_diff(bst.rhs, f_diff):
+                    f_diff.update(bst.targets)
+            ctx.backprop_expr(sf.result, IndexExpr(d_vec_nm, [VarRef(u_var)]), f_diff, f_adj, f_t_contribs, [], f_emit)
+            for bst in reversed(sf.body_stmts):
+                assert isinstance(bst, LetStmt)
+                if len(bst.targets) == 1:
+                    vn = bst.targets[0]
+                    gv = f_adj.get(vn, NumLit(0.0))
+                    if not _is_zero(gv):
+                        ctx.backprop_expr(bst.rhs, gv, f_diff, f_adj, f_t_contribs, [], f_emit, primal_hint=VarRef(vn))
+            for tc in p_t_contribs:
+                f_t_contribs.append(_TensorContrib(
+                    tc.tensor,
+                    [_subst_expr(ix, {out_par.var: VarRef(u_var)}) for ix in tc.indices],
+                    _subst_expr(tc.val, {out_par.var: VarRef(u_var)}),
+                ))
+            grouped = _group_tensor_contribs(f_t_contribs)
+            write_sites = {t: sum(1 for t2, _, _ in grouped if t2 == t) for t, _, _ in grouped}
+            for t, idxs, val in grouped:
+                direct_ok = _is_direct_store_eligible(t, idxs, outer_vars + [u_var], write_sites[t], False)
+                f_emit.append(StoreStmt(ctx.ngen.fresh_node("s"), ctx.grad_map[t], idxs, val, is_atomic=not direct_ok))
+            row_stmts: List[Stmt] = list(pre_stmts) + [adj_scan, ParStmt(ctx.ngen.fresh_node("p"), u_var, t_bound, _dce_stmts(f_emit))]
+            cur = row_stmts
+            for opar in reversed(outer_pars):
+                cur = [ParStmt(ctx.ngen.fresh_node("p"), opar.var, opar.bound, cur)]
+            return cur
+
+        # Segmented forward inclusive Sum with reset_cond: reverse LinearRecurrence with gate=(t+1<T && !reset(t+1)) ? 1 : 0
+        if sf.reverse or not sf.inclusive:
+            raise BeanCompileError("bean_grad: segmented Sum AD currently supports forward inclusive scans")
+        nxt_idx = BinOp("+", VarRef(t_sum), NumLit(1.0))
+        rst_next = _subst_expr(sf.reset_cond, {sf.var: SafeIdxExpr("clamp_idx", nxt_idx, t_bound)})
+        gate_e = MaskExpr(
+            BinOp("&&", BinOp("<", nxt_idx, VarRef(t_bound)), UnaryOp("!", rst_next)),
+            NumLit(1.0), NumLit(0.0),
+        )
+        ra_nm, dh_nm = ctx.ngen.fresh("_ra"), ctx.ngen.fresh("_dh_seg")
+        adj_scan = LetStmt(
+            [ra_nm, dh_nm],
+            ScanFoldExpr(
+                ctx.ngen.fresh_node("sf"), t_sum, t_bound, "LinearRecurrence", adj_lets,
+                TupleExpr([gate_e, d_s_at_t]), reset_cond=None, inclusive=True, reverse=True,
+            ),
+        )
+        f_emit = []
+        f_diff = set()
+        f_adj = {}
+        f_t_contribs = []
+        for bst in sf.body_stmts:
+            assert isinstance(bst, LetStmt)
+            f_emit.append(bst)
+            ctx.recompute_vars.update(bst.targets)
+            if ctx.expr_depends_on_diff(bst.rhs, f_diff):
+                f_diff.update(bst.targets)
+        ctx.backprop_expr(sf.result, IndexExpr(dh_nm, [VarRef(u_var)]), f_diff, f_adj, f_t_contribs, [], f_emit)
+        for bst in reversed(sf.body_stmts):
+            assert isinstance(bst, LetStmt)
+            if len(bst.targets) == 1:
+                vn = bst.targets[0]
+                gv = f_adj.get(vn, NumLit(0.0))
+                if not _is_zero(gv):
+                    ctx.backprop_expr(bst.rhs, gv, f_diff, f_adj, f_t_contribs, [], f_emit, primal_hint=VarRef(vn))
+        for tc in p_t_contribs:
+            f_t_contribs.append(_TensorContrib(
+                tc.tensor,
+                [_subst_expr(ix, {out_par.var: VarRef(u_var)}) for ix in tc.indices],
+                _subst_expr(tc.val, {out_par.var: VarRef(u_var)}),
+            ))
+        grouped = _group_tensor_contribs(f_t_contribs)
+        write_sites = {t: sum(1 for t2, _, _ in grouped if t2 == t) for t, _, _ in grouped}
+        for t, idxs, val in grouped:
+            direct_ok = _is_direct_store_eligible(t, idxs, outer_vars + [u_var], write_sites[t], False)
+            f_emit.append(StoreStmt(ctx.ngen.fresh_node("s"), ctx.grad_map[t], idxs, val, is_atomic=not direct_ok))
+        cur = list(pre_stmts) + [adj_scan, ParStmt(ctx.ngen.fresh_node("p"), u_var, t_bound, _dce_stmts(f_emit))]
+        for opar in reversed(outer_pars):
+            cur = [ParStmt(ctx.ngen.fresh_node("p"), opar.var, opar.bound, cur)]
+        return cur
+
+    # LinearRecurrence or GRNDecay: forward inclusive scan -> exact reverse LinearRecurrence adjoint!
+    if sf.reverse or not sf.inclusive:
+        raise BeanCompileError(f"bean_grad: {mname} AD currently supports forward inclusive scans")
+    if not isinstance(sf.result, TupleExpr) or len(sf.result.elems) != 2:
+        raise BeanCompileError(f"bean_grad: {mname} requires 2-tuple body result")
+    a_tgt, h_tgt = scan_let.targets[0], scan_let.targets[1]
+    if p_vec_adj.get(a_tgt):
+        raise BeanCompileError(f"bean_grad: {mname} AD differentiates with respect to state trajectory {h_tgt!r} (not cumulative decay {a_tgt!r})")
+    vec_h_terms = [g for _, g in p_vec_adj.get(h_tgt, [])]
+    if not vec_h_terms:
+        raise BeanCompileError(f"bean_grad: {mname} output does not depend on state trajectory {h_tgt!r}")
+    d_h_expr = vec_h_terms[0]
+    for eg in vec_h_terms[1:]:
+        d_h_expr = _add(d_h_expr, eg)
 
     ctx.record_ob("scanSum", ctx.default_wrt_name(), ctx.default_cot_name(), "exact")
+    ctx.record_ob("chain", ctx.default_wrt_name(), ctx.default_cot_name(), "exact")
 
-    # Suffix sum: for each u in 0..T, d_item(u) = tile_fold t in 0..T using Sum { mask(t >= u, d_s(t), 0.0) }
-    u_var = sf.var
-    t_sum = ctx.ngen.fresh("_t_suf")
-    ren_t = {out_par.var: VarRef(t_sum)}
-    suf_lets = [
-        _subst_stmt(s, ren_t) for s in p_lets
-        if isinstance(s, LetStmt) and s_tgt not in _free_vars_expr(s.rhs)
-    ]
-    d_s_at_t = _subst_expr(d_s_expr, ren_t)
-    suf_nm = ctx.ngen.fresh("_d_scan_item")
-    suf_fold = LetStmt(
-        [suf_nm],
-        TileFoldExpr(
-            ctx.ngen.fresh_node("f"), t_sum, t_bound, "Sum", suf_lets,
-            MaskExpr(BinOp(">=", VarRef(t_sum), VarRef(u_var)), d_s_at_t, NumLit(0.0)),
+    # 1. Recompute forward scan (A_fwd, H_fwd) in row scope
+    fwd_a_nm, fwd_h_nm = ctx.ngen.fresh("_fwd_A"), ctx.ngen.fresh("_fwd_H")
+    fwd_scan = LetStmt([fwd_a_nm, fwd_h_nm], sf)
+
+    # 2. Reverse LinearRecurrence scan for dh[t] = d_h[t] + gate_{t+1} * dh[t+1]
+    a_expr_raw, b_expr_raw = sf.result.elems[0], sf.result.elems[1]
+    t_rev = ctx.ngen.fresh("_t_rev")
+    nxt_idx = BinOp("+", VarRef(t_rev), NumLit(1.0))
+    nxt_safe = SafeIdxExpr("clamp_idx", nxt_idx, t_bound)
+
+    # Evaluate a(t+1) cleanly inside reverse scan body by substituting sf.var -> nxt_safe
+    rev_lets: List[Stmt] = []
+    ren_out = {out_par.var: VarRef(t_rev)}
+    for s in p_lets:
+        if isinstance(s, LetStmt):
+            s_sub = _subst_stmt(s, ren_out)
+            s_sub = _subst_stmt(s_sub, {h_tgt: VarRef(fwd_h_nm), a_tgt: VarRef(fwd_a_nm)})
+            rev_lets.append(s_sub)
+    d_h_at_t = _subst_expr(_subst_expr(d_h_expr, ren_out), {h_tgt: VarRef(fwd_h_nm), a_tgt: VarRef(fwd_a_nm)})
+
+    ren_nxt_map: Dict[str, Expr] = {sf.var: nxt_safe}
+    for bst in sf.body_stmts:
+        assert isinstance(bst, LetStmt) and len(bst.targets) == 1
+        fresh_bn = ctx.ngen.fresh("_nxt_" + bst.targets[0])
+        rev_lets.append(LetStmt([fresh_bn], _subst_expr(bst.rhs, ren_nxt_map)))
+        ren_nxt_map[bst.targets[0]] = VarRef(fresh_bn)
+    a_next_expr = _subst_expr(a_expr_raw, ren_nxt_map)
+    in_b_cond: Expr = BinOp("<", nxt_idx, VarRef(t_bound))
+    if sf.reset_cond is not None:
+        rst_next = _subst_expr(sf.reset_cond, {sf.var: nxt_safe})
+        in_b_cond = BinOp("&&", in_b_cond, UnaryOp("!", rst_next))
+    rev_a_expr = MaskExpr(in_b_cond, a_next_expr, NumLit(0.0))
+
+    ra_nm, dh_nm = ctx.ngen.fresh("_rev_A"), ctx.ngen.fresh("_dh_vec")
+    rev_scan = LetStmt(
+        [ra_nm, dh_nm],
+        ScanFoldExpr(
+            ctx.ngen.fresh_node("sf"), t_rev, t_bound, "LinearRecurrence", rev_lets,
+            TupleExpr([rev_a_expr, d_h_at_t]), reset_cond=None, inclusive=True, reverse=True,
         ),
     )
 
-    # Backprop sf.body_stmts + sf.result with cotangent `suf_nm`
-    f_emit: List[Stmt] = list(pre_stmts) + [suf_fold]
-    f_diff: Set[str] = set()
-    f_adj: Dict[str, Expr] = {}
-    f_t_contribs: List[_TensorContrib] = []
+    # 3. Elementwise parameter gradients par u in 0..T
+    u_var = sf.var
+    prev_idx = SafeIdxExpr("clamp_idx", BinOp("-", VarRef(u_var), NumLit(1.0)), t_bound)
+    has_prev: Expr = BinOp(">", VarRef(u_var), NumLit(0.0))
+    if sf.reset_cond is not None:
+        has_prev = BinOp("&&", has_prev, UnaryOp("!", sf.reset_cond))
+    h_prev_nm = ctx.ngen.fresh("_h_prev")
+    dh_cur_nm = ctx.ngen.fresh("_dh_cur")
+    f_emit = [
+        LetStmt([h_prev_nm], MaskExpr(has_prev, IndexExpr(fwd_h_nm, [prev_idx]), NumLit(0.0))),
+        LetStmt([dh_cur_nm], IndexExpr(dh_nm, [VarRef(u_var)])),
+    ]
+    f_diff = set()
+    f_adj = {}
+    f_t_contribs = []
     for bst in sf.body_stmts:
         assert isinstance(bst, LetStmt)
         f_emit.append(bst)
         ctx.recompute_vars.update(bst.targets)
         if ctx.expr_depends_on_diff(bst.rhs, f_diff):
             f_diff.update(bst.targets)
-    ctx.backprop_expr(sf.result, VarRef(suf_nm), f_diff, f_adj, f_t_contribs, [], f_emit)
+
+    if mname == "LinearRecurrence":
+        # h_t = a_t * h_{t-1} + b_t  =>  da_t = dh_t * h_{t-1},  db_t = dh_t
+        da_cot = _mul(VarRef(dh_cur_nm), VarRef(h_prev_nm))
+        db_cot = VarRef(dh_cur_nm)
+    else:
+        # GRNDecay: h_t = g_t * h_{t-1} + (1 - g_t) * x_t  =>  dg_t = (h_{t-1} - x_t) * dh_t, dx_t = (1 - g_t) * dh_t
+        da_cot = _mul(_sub(VarRef(h_prev_nm), b_expr_raw), VarRef(dh_cur_nm))
+        db_cot = _mul(_sub(NumLit(1.0), a_expr_raw), VarRef(dh_cur_nm))
+
+    ctx.backprop_expr(a_expr_raw, da_cot, f_diff, f_adj, f_t_contribs, [], f_emit)
+    ctx.backprop_expr(b_expr_raw, db_cot, f_diff, f_adj, f_t_contribs, [], f_emit)
     for bst in reversed(sf.body_stmts):
         assert isinstance(bst, LetStmt)
         if len(bst.targets) == 1:
@@ -2969,12 +3191,14 @@ def _build_scan_fold_bwd(
             if not _is_zero(gv):
                 ctx.backprop_expr(bst.rhs, gv, f_diff, f_adj, f_t_contribs, [], f_emit, primal_hint=VarRef(vn))
 
-    # Also include any direct wrt contribs from out_par
     for tc in p_t_contribs:
         f_t_contribs.append(_TensorContrib(
             tc.tensor,
             [_subst_expr(ix, {out_par.var: VarRef(u_var)}) for ix in tc.indices],
-            _subst_expr(tc.val, {out_par.var: VarRef(u_var)}),
+            _subst_expr(
+                _subst_expr(tc.val, {out_par.var: VarRef(u_var)}),
+                {h_tgt: VarRef(fwd_h_nm), a_tgt: VarRef(fwd_a_nm)},
+            ),
         ))
 
     grouped = _group_tensor_contribs(f_t_contribs)
@@ -2983,7 +3207,7 @@ def _build_scan_fold_bwd(
         direct_ok = _is_direct_store_eligible(t, idxs, outer_vars + [u_var], write_sites[t], False)
         f_emit.append(StoreStmt(ctx.ngen.fresh_node("s"), ctx.grad_map[t], idxs, val, is_atomic=not direct_ok))
 
-    cur: List[Stmt] = [ParStmt(ctx.ngen.fresh_node("p"), u_var, t_bound, _dce_stmts(f_emit))]
+    cur = list(pre_stmts) + [fwd_scan, rev_scan, ParStmt(ctx.ngen.fresh_node("p"), u_var, t_bound, _dce_stmts(f_emit))]
     for opar in reversed(outer_pars):
         cur = [ParStmt(ctx.ngen.fresh_node("p"), opar.var, opar.bound, cur)]
     return cur
@@ -3194,49 +3418,53 @@ def bean_grad(prog: BeanProgram, config: Optional[GradConfig] = None) -> GradRes
     if len(prog.body) == 1 and isinstance(prog.body[0], ForStmt):
         bwd_body, bwd_states = _build_recurrent_for_bwd(prog, ctx)
     elif len(prog.body) >= 1 and isinstance(prog.body[-1], ParStmt):
-        leading_lets = [st for st in prog.body[:-1] if isinstance(st, LetStmt)]
-        p0 = prog.body[-1]
-        assert isinstance(p0, ParStmt)
-
-        # Check if pure leaf `par` chain (no tile_fold/scan_fold)
-        all_outer, leaf_body = _unwrap_outer_pars(p0)
-        has_fold = any(isinstance(s, LetStmt) and isinstance(s.rhs, (TileFoldExpr, ScanFoldExpr)) for s in leaf_body)
-        has_inner_par = any(isinstance(s, ParStmt) for s in leaf_body)
-
-        if not has_fold and not has_inner_par:
-            bwd_body = list(leading_lets) + _build_pure_par_chain_bwd(all_outer, leaf_body, ctx, saved_map)
+        top_scan_lets = [st for st in prog.body[:-1] if isinstance(st, LetStmt) and isinstance(st.rhs, ScanFoldExpr)]
+        if top_scan_lets:
+            bwd_body = _build_scan_fold_bwd([], list(prog.body), top_scan_lets[0], ctx)
         else:
-            rb_outer, rb_body = _unwrap_outer_pars_row_block(p0)
-            # Check for ScanFoldExpr
-            scan_lets = [st for st in rb_body if isinstance(st, LetStmt) and isinstance(st.rhs, ScanFoldExpr)]
-            vec_fold_lets = [
-                st for st in rb_body
-                if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr)
-                and parse_monoid_info(st.rhs.monoid).vec_dim is not None
-            ]
-            contract_fold_lets = [
-                st for st in rb_body
-                if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr)
-                and parse_monoid_info(st.rhs.monoid).vec_dim is None
-                and _has_contract_expr(st.rhs)
-            ]
+            leading_lets = [st for st in prog.body[:-1] if isinstance(st, LetStmt)]
+            p0 = prog.body[-1]
+            assert isinstance(p0, ParStmt)
 
-            if scan_lets:
-                bwd_body = list(leading_lets) + _build_scan_fold_bwd(rb_outer, rb_body, scan_lets[0], ctx)
-            elif vec_fold_lets:
-                vf_let = vec_fold_lets[0]
-                assert isinstance(vf_let.rhs, TileFoldExpr)
-                vminfo = parse_monoid_info(vf_let.rhs.monoid)
-                if vminfo.components == ("OnlineSoftmax",):
-                    bwd_body = list(leading_lets) + _build_online_softmax_bwd(rb_outer, rb_body, vf_let, ctx, saved_map)
-                elif vminfo.components == ("SumVec",):
-                    bwd_body = list(leading_lets) + _build_sumvec_bwd(rb_outer, rb_body, vf_let, ctx)
-                else:
-                    raise BeanCompileError(f"bean_grad: unsupported vector monoid {vminfo.name!r}")
-            elif contract_fold_lets:
-                bwd_body = list(leading_lets) + _build_contract_fold_bwd(rb_outer, rb_body, contract_fold_lets[0], ctx, saved_map)
+            # Check if pure leaf `par` chain (no tile_fold/scan_fold)
+            all_outer, leaf_body = _unwrap_outer_pars(p0)
+            has_fold = any(isinstance(s, LetStmt) and isinstance(s.rhs, (TileFoldExpr, ScanFoldExpr)) for s in leaf_body)
+            has_inner_par = any(isinstance(s, ParStmt) for s in leaf_body)
+
+            if not has_fold and not has_inner_par:
+                bwd_body = list(leading_lets) + _build_pure_par_chain_bwd(all_outer, leaf_body, ctx, saved_map)
             else:
-                bwd_body = list(leading_lets) + _build_row_block_bwd(rb_outer, rb_body, ctx, saved_map)
+                rb_outer, rb_body = _unwrap_outer_pars_row_block(p0)
+                # Check for ScanFoldExpr
+                scan_lets = [st for st in rb_body if isinstance(st, LetStmt) and isinstance(st.rhs, ScanFoldExpr)]
+                vec_fold_lets = [
+                    st for st in rb_body
+                    if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr)
+                    and parse_monoid_info(st.rhs.monoid).vec_dim is not None
+                ]
+                contract_fold_lets = [
+                    st for st in rb_body
+                    if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr)
+                    and parse_monoid_info(st.rhs.monoid).vec_dim is None
+                    and _has_contract_expr(st.rhs)
+                ]
+
+                if scan_lets:
+                    bwd_body = list(leading_lets) + _build_scan_fold_bwd(rb_outer, rb_body, scan_lets[0], ctx)
+                elif vec_fold_lets:
+                    vf_let = vec_fold_lets[0]
+                    assert isinstance(vf_let.rhs, TileFoldExpr)
+                    vminfo = parse_monoid_info(vf_let.rhs.monoid)
+                    if vminfo.components == ("OnlineSoftmax",):
+                        bwd_body = list(leading_lets) + _build_online_softmax_bwd(rb_outer, rb_body, vf_let, ctx, saved_map)
+                    elif vminfo.components == ("SumVec",):
+                        bwd_body = list(leading_lets) + _build_sumvec_bwd(rb_outer, rb_body, vf_let, ctx)
+                    else:
+                        raise BeanCompileError(f"bean_grad: unsupported vector monoid {vminfo.name!r}")
+                elif contract_fold_lets:
+                    bwd_body = list(leading_lets) + _build_contract_fold_bwd(rb_outer, rb_body, contract_fold_lets[0], ctx, saved_map)
+                else:
+                    bwd_body = list(leading_lets) + _build_row_block_bwd(rb_outer, rb_body, ctx, saved_map)
     else:
         raise BeanCompileError(f"bean_grad: unsupported top-level body structure in {prog.name!r}")
 
@@ -3405,8 +3633,135 @@ def _lean_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _float_to_vjp_rat(val: float) -> Tuple[int, int]:
+    """Convert a Python float literal to an exact `(num, den)` rational pair for Lean `VJPExpr.lit`."""
+    import math
+    from fractions import Fraction
+    if math.isnan(val) or math.isinf(val):
+        return (0, 1)
+    if val == int(val):
+        return (int(val), 1)
+    fr = Fraction(str(val))
+    return (fr.numerator, fr.denominator)
+
+
+def _ast_expr_to_vjp_lean(e: Expr, env: Dict[str, Expr], depth: int = 0) -> str:
+    """Serialize a Bean AST `Expr` (inlining local `let` bindings) to Lean `VJPExpr`."""
+    if depth > 10:
+        return '(VJPExpr.structOp "depth_limit" [])'
+    if isinstance(e, NumLit):
+        n, d = _float_to_vjp_rat(float(e.value))
+        n_s = f"({n})" if n < 0 else str(n)
+        return f"(VJPExpr.lit {n_s} {d})"
+    if isinstance(e, AbsentExpr):
+        return "(VJPExpr.lit 0 1)"
+    if isinstance(e, VarRef):
+        if e.name in env:
+            return _ast_expr_to_vjp_lean(env[e.name], env, depth + 1)
+        return f'(VJPExpr.var "{_lean_escape(e.name)}")'
+    if isinstance(e, IndexExpr):
+        ixs = ", ".join(f'"{_lean_escape(str(ix))}"' for ix in e.indices if ix is not None)
+        return f'(VJPExpr.load "{_lean_escape(e.tensor)}" [{ixs}])'
+    if isinstance(e, UnaryOp):
+        a_s = _ast_expr_to_vjp_lean(e.arg, env, depth + 1)
+        return f'(VJPExpr.unop "{_lean_escape(e.op)}" {a_s})'
+    if isinstance(e, BinOp):
+        l_s = _ast_expr_to_vjp_lean(e.lhs, env, depth + 1)
+        r_s = _ast_expr_to_vjp_lean(e.rhs, env, depth + 1)
+        return f'(VJPExpr.binop "{_lean_escape(e.op)}" {l_s} {r_s})'
+    if isinstance(e, MaskExpr):
+        c_s = _ast_expr_to_vjp_lean(e.cond, env, depth + 1)
+        t_s = _ast_expr_to_vjp_lean(e.true_val, env, depth + 1)
+        f_s = _ast_expr_to_vjp_lean(e.false_val, env, depth + 1)
+        return f"(VJPExpr.mask {c_s} {t_s} {f_s})"
+    if isinstance(e, ClampExpr):
+        x_s = _ast_expr_to_vjp_lean(e.expr, env, depth + 1)
+        lo_s = _ast_expr_to_vjp_lean(e.lo, env, depth + 1)
+        hi_s = _ast_expr_to_vjp_lean(e.hi, env, depth + 1)
+        return f"(VJPExpr.clamp {x_s} {lo_s} {hi_s})"
+    if isinstance(e, LetExpr):
+        env2 = dict(env)
+        for st in e.stmts:
+            if len(st.targets) == 1:
+                env2[st.targets[0]] = st.rhs
+        return _ast_expr_to_vjp_lean(e.result, env2, depth + 1)
+    if isinstance(e, ContractExpr):
+        l_s = _ast_expr_to_vjp_lean(e.lhs, env, depth + 1)
+        r_s = _ast_expr_to_vjp_lean(e.rhs, env, depth + 1)
+        return f'(VJPExpr.structOp "contract" [{l_s}, {r_s}])'
+    if isinstance(e, GatherExpr):
+        idx_s = _ast_expr_to_vjp_lean(e.index_expr, env, depth + 1)
+        return f'(VJPExpr.structOp "gather" [(VJPExpr.load "{_lean_escape(e.tensor)}" ["*"]), {idx_s}])'
+    if isinstance(e, TileFoldExpr):
+        env2 = dict(env)
+        for bst in e.body_stmts:
+            if isinstance(bst, LetStmt) and len(bst.targets) == 1:
+                env2[bst.targets[0]] = bst.rhs
+        res_s = _ast_expr_to_vjp_lean(e.result, env2, depth + 1)
+        m_nm = e.monoid.split("(")[0].strip() if "(" in e.monoid else e.monoid.strip()
+        return f'(VJPExpr.structOp "{_lean_escape(m_nm)}" [{res_s}])'
+    if isinstance(e, ScanFoldExpr):
+        env2 = dict(env)
+        for bst in e.body_stmts:
+            if isinstance(bst, LetStmt) and len(bst.targets) == 1:
+                env2[bst.targets[0]] = bst.rhs
+        res_s = _ast_expr_to_vjp_lean(e.result, env2, depth + 1)
+        return f'(VJPExpr.structOp "ScanSum" [{res_s}])'
+    if isinstance(e, TupleExpr):
+        es = ", ".join(_ast_expr_to_vjp_lean(el, env, depth + 1) for el in e.elems)
+        return f'(VJPExpr.structOp "tuple" [{es}])'
+    return f'(VJPExpr.structOp "{_lean_escape(type(e).__name__)}" [])'
+
+
+def _extract_prog_stores_vjp(prog: BeanProgram) -> Tuple[Dict[str, str], bool]:
+    """Independently extract `{output_tensor: lean_VJPExpr}` and `has_struct` from a `BeanProgram` AST."""
+    store_exprs: Dict[str, List[str]] = {}
+    has_struct = False
+
+    def walk(stmts: List[Stmt], env: Dict[str, Expr]) -> None:
+        nonlocal has_struct
+        local_env = dict(env)
+        for st in stmts:
+            if isinstance(st, LetStmt):
+                if isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr, ContractExpr)):
+                    has_struct = True
+                if len(st.targets) == 1:
+                    local_env[st.targets[0]] = st.rhs
+                else:
+                    # Tuple destructuring from a TileFoldExpr / ScanFoldExpr
+                    has_struct = True
+                    for t in st.targets:
+                        local_env[t] = st.rhs
+            elif isinstance(st, StoreStmt):
+                if st.is_atomic or isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr, ContractExpr)):
+                    has_struct = True
+                store_exprs.setdefault(st.target, []).append(_ast_expr_to_vjp_lean(st.rhs, local_env))
+            elif isinstance(st, ParStmt):
+                walk(st.body, local_env)
+            elif isinstance(st, ForStmt):
+                has_struct = True
+                walk(st.body, local_env)
+            elif isinstance(st, IfStmt):
+                has_struct = True
+                walk(st.then_body, local_env)
+                walk(st.else_body, local_env)
+
+    walk(prog.body, {})
+    merged: Dict[str, str] = {}
+    for tn, es in store_exprs.items():
+        if len(es) == 1:
+            merged[tn] = es[0]
+        else:
+            acc = es[0]
+            for nxt in es[1:]:
+                acc = f'(VJPExpr.binop "+" {acc} {nxt})'
+            merged[tn] = acc
+    return merged, has_struct
+
+
 def generate_vjp_lean_proof(res: GradResult, theorem_prefix: str = "BeanVJP") -> str:
-    """Generate a machine-checkable, zero-sorry Lean 4 VJP proof certificate for `res`."""
+    """Generate a machine-checkable, zero-sorry Lean 4 VJP proof certificate formally bound to
+    the actual forward AST (`res.forward_program`) and generated backward AST (`res.backward_program`)."""
     safe_prefix = re.sub(r"[^A-Za-z0-9_]", "_", theorem_prefix)
     if not safe_prefix or safe_prefix[0].isdigit():
         safe_prefix = "BeanVJP_" + safe_prefix
@@ -3425,23 +3780,72 @@ def generate_vjp_lean_proof(res: GradResult, theorem_prefix: str = "BeanVJP") ->
         )
 
     obs_block = "[\n" + ",\n".join(ob_lines) + "\n]" if ob_lines else "[]"
+
+    # Independently extract forward and backward AST bindings (NEVER trust cached metadata!)
+    fwd_stores, fwd_has_struct = _extract_prog_stores_vjp(res.forward_program)
+    bwd_stores, bwd_has_struct = _extract_prog_stores_vjp(res.backward_program)
+    has_struct_flag = fwd_has_struct or bwd_has_struct
+
+    fwd_ins = ", ".join(f'"{_lean_escape(p.name)}"' for p in res.forward_program.inputs)
+    fwd_outs = ", ".join(f'"{_lean_escape(p.name)}"' for p in res.forward_program.outputs)
+    wrt_list = ", ".join(f'"{_lean_escape(w)}"' for w in res.wrt_inputs)
+    fwd_out_exprs = ",\n".join(
+        f'    ("{_lean_escape(p.name)}", {fwd_stores.get(p.name, "(VJPExpr.lit 0 1)")})'
+        for p in res.forward_program.outputs
+    )
+    bwd_ins = ", ".join(f'"{_lean_escape(p.name)}"' for p in res.backward_program.inputs)
+    bwd_outs = ", ".join(f'"{_lean_escape(p.name)}"' for p in res.backward_program.outputs)
+    bwd_grad_exprs_list: List[str] = []
+    for w in res.wrt_inputs:
+        g_name = f"d{w}"
+        if g_name in bwd_stores:
+            bwd_grad_exprs_list.append(f'    ("{_lean_escape(w)}", {bwd_stores[g_name]})')
+    bwd_grad_exprs = ",\n".join(bwd_grad_exprs_list)
+
     lines = [
         "import Bean.Verified.VJP",
         "",
         "open Bean.Verified.VJP",
         "",
+        "set_option maxRecDepth 8192",
+        "set_option maxHeartbeats 2000000",
+        "",
         f"namespace {safe_prefix}Cert",
         "",
-        f"/-- Auto-generated compositional VJP proof obligations for `{res.forward_program.name}` -> `{res.backward_program.name}`. -/",
+        f"/-- Forward program specification extracted directly from `{res.forward_program.name}`. -/",
+        f"def {safe_prefix}_fwd : VJPFwdSpec := {{",
+        f'  progName := "{_lean_escape(res.forward_program.name)}",',
+        f"  inputs := [{fwd_ins}],",
+        f"  outputs := [{fwd_outs}],",
+        f"  wrtNames := [{wrt_list}],",
+        f"  outputExprs := [\n{fwd_out_exprs}\n  ]," if fwd_out_exprs else "  outputExprs := [],",
+        f"  hasStruct := {'true' if has_struct_flag else 'false'}",
+        "}",
+        "",
+        f"/-- Backward program specification extracted independently from `{res.backward_program.name}`. -/",
+        f"def {safe_prefix}_bwd : VJPBwdSpec := {{",
+        f'  progName := "{_lean_escape(res.backward_program.name)}",',
+        f"  inputs := [{bwd_ins}],",
+        f"  outputs := [{bwd_outs}],",
+        f"  gradExprs := [\n{bwd_grad_exprs}\n  ]" if bwd_grad_exprs else "  gradExprs := []",
+        "}",
+        "",
+        f"/-- Compositional VJP proof obligations for `{res.forward_program.name}` -> `{res.backward_program.name}`. -/",
         f"def {safe_prefix}_obligations : List VJPObligation :=",
         obs_block,
         "",
-        f"theorem {safe_prefix}_valid : validateVJPObligations {safe_prefix}_obligations = true := by",
+        f"theorem {safe_prefix}_valid : validateVJPCertificate {safe_prefix}_fwd {safe_prefix}_bwd {safe_prefix}_obligations = true := by",
         "  decide",
         "",
         f"theorem {safe_prefix}_sound {{R : Type}} [DiffField R] :",
-        f"    ∀ ob ∈ {safe_prefix}_obligations, VJPObligationSound R ob :=",
-        f"  validateVJPObligations_sound {safe_prefix}_obligations {safe_prefix}_valid",
+        f"    (∀ ob ∈ {safe_prefix}_obligations, VJPObligationSound R ob) ∧",
+        f"    (∀ w ∈ {safe_prefix}_fwd.wrtNames, (\"d\" ++ w) ∈ {safe_prefix}_bwd.outputs) ∧",
+        f"    (∀ y ∈ {safe_prefix}_fwd.outputs, (\"d\" ++ y) ∈ {safe_prefix}_bwd.inputs) ∧",
+        f"    (let activeWrts := {safe_prefix}_fwd.wrtNames.filter (fun w => {safe_prefix}_fwd.outputExprs.any (fun (_, e) => vjpExprContainsTensor w e))",
+        f"     (activeWrts ≠ [] → {safe_prefix}_obligations ≠ []) ∧",
+        f"     (∀ r ∈ {safe_prefix}_fwd.outputExprs.flatMap (fun (_, e) => collectRequiredRules activeWrts e),",
+        f"       ∃ ob ∈ {safe_prefix}_obligations, ob.rule = r ∧ VJPObligationSound R ob)) :=",
+        f"  validateVJPCertificate_sound {safe_prefix}_fwd {safe_prefix}_bwd {safe_prefix}_obligations {safe_prefix}_valid",
         "",
         f"#print axioms {safe_prefix}_valid",
         f"#print axioms {safe_prefix}_sound",

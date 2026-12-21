@@ -2941,9 +2941,71 @@ def extractVecStoreDim (cEnv : List (String × CoordInfo)) (vw : Nat) : KExpr �
     | _ => none
   | _ => none
 
+/-- Sound static detection of unreachable/disabled boolean guards (rejects `if (false)`,
+    `if (0 < 0)`, `if (tail_idx < 0)`, `if (v < v)`, etc. in tail-store reachability!). -/
+def kExprStaticallyFalse (nonNegVars : List String) : KExpr → Bool
+  | .litB false => true
+  | .litI 0 => true
+  | .unop "!" (.litB true) _ => true
+  | .binop "&&" l r _ => kExprStaticallyFalse nonNegVars l || kExprStaticallyFalse nonNegVars r
+  | .binop "||" l r _ => kExprStaticallyFalse nonNegVars l && kExprStaticallyFalse nonNegVars r
+  | .binop "<" (.litI a) (.litI b) _ => a ≥ b
+  | .binop "<=" (.litI a) (.litI b) _ => a > b
+  | .binop ">" (.litI a) (.litI b) _ => a ≤ b
+  | .binop ">=" (.litI a) (.litI b) _ => a < b
+  | .binop "==" (.litI a) (.litI b) _ => a != b
+  | .binop "!=" (.litI a) (.litI b) _ => a == b
+  | .binop "<" l r _ =>
+    kExprEq l r ||
+    match l, r with
+    | .var v, .litI b => b ≤ 0 && nonNegVars.contains v
+    | _, _ => false
+  | .binop ">" l r _ =>
+    kExprEq l r ||
+    match l, r with
+    | .litI a, .var v => a ≤ 0 && nonNegVars.contains v
+    | _, _ => false
+  | .binop "!=" l r _ => kExprEq l r
+  | _ => false
+
+def kExprStaticallyTrue : KExpr → Bool
+  | .litB true => true
+  | .unop "!" (.litB false) _ => true
+  | .binop "==" (.litI a) (.litI b) _ => a == b
+  | .binop "<" (.litI a) (.litI b) _ => a < b
+  | .binop "&&" l r _ => kExprStaticallyTrue l && kExprStaticallyTrue r
+  | .binop "||" l r _ => kExprStaticallyTrue l || kExprStaticallyTrue r
+  | _ => false
+
+/-- Detect loops that execute 0 iterations (e.g. `for (i = N; i < N; ++i)`, `step <= 0`, `end <= 0`). -/
+def kLoopStaticallyEmpty (nonNegVars : List String) (startE endE stepE : KExpr) : Bool :=
+  let badStep := match stepE with | .litI s => s ≤ 0 | _ => false
+  let emptyRange :=
+    kExprEq startE endE ||
+    match startE, endE with
+    | .litI s, .litI e => s ≥ e
+    | .var v, .litI e => e ≤ 0 && nonNegVars.contains v
+    | .binop "<<" (.var v) _ _, .litI e => e ≤ 0 && nonNegVars.contains v
+    | .binop "*" (.var v) _ _, .litI e => e ≤ 0 && nonNegVars.contains v
+    | _, .litI e => e ≤ 0
+    | _, _ => false
+  badStep || emptyRange
+
+/-- Detect inverted/disabled upper-bound guards on a tail variable (e.g. `if (tail_i >= N)` or `if (tail_i == N)`):
+    such a guard can NEVER execute for any valid in-bounds tail element `tail_i < N`! -/
+def disabledTailVarsFromGuard (tailVars : List String) (dimArgs : List String) : KExpr → List String
+  | .binop "&&" l r _ => disabledTailVarsFromGuard tailVars dimArgs l ++ disabledTailVarsFromGuard tailVars dimArgs r
+  | .binop ">=" (.var v) (.var d) _ => if tailVars.contains v && dimArgs.contains d then [v] else []
+  | .binop ">" (.var v) (.var d) _ => if tailVars.contains v && dimArgs.contains d then [v] else []
+  | .binop "==" (.var v) (.var d) _ => if tailVars.contains v && dimArgs.contains d then [v] else []
+  | .binop "<=" (.var d) (.var v) _ => if tailVars.contains v && dimArgs.contains d then [v] else []
+  | .binop "<" (.var d) (.var v) _ => if tailVars.contains v && dimArgs.contains d then [v] else []
+  | _ => []
+
 structure VecAuditState where
   coordEnv    : List (String × CoordInfo) := []
   tailEnv     : List (String × (String × Nat)) := []   -- var -> (dim, vw) for verified scalar-tail coords
+  deadTailVars: List String := []                      -- tail vars under inverted/disabled guards
   laneEnv     : List (String × LaneTag) := []
   divVarMap   : List (String × List (String × Nat)) := []
   activeDivs  : List (String × Nat) := []
@@ -3022,11 +3084,13 @@ def auditKIRStmtVec (kir : KProgram)
     else st
   | .storeGmem tn off _ _ isAt _ _ =>
     if kir.isOutput tn then
-      -- Check if offset uses a verified scalar-tail coordinate `tailEnv`
+      -- Check if offset uses a verified, REACHABLE scalar-tail coordinate `tailEnv`
+      let lookupReachableTail (v : String) : Option (String × Nat) :=
+        if st.deadTailVars.contains v then none else lookupAssoc st.tailEnv v
       let tailHit : Option (String × Nat) := match off with
-        | .var v => lookupAssoc st.tailEnv (stripU64Prefix v)
-        | .binop "+" _ (.var v) _ => lookupAssoc st.tailEnv (stripU64Prefix v)
-        | .binop "+" (.var v) _ _ => lookupAssoc st.tailEnv (stripU64Prefix v)
+        | .var v => lookupReachableTail (stripU64Prefix v)
+        | .binop "+" _ (.var v) _ => lookupReachableTail (stripU64Prefix v)
+        | .binop "+" (.var v) _ _ => lookupReachableTail (stripU64Prefix v)
         | _ => inferVecTailCoord kir st.coordEnv off
       let ts' := match tailHit with
         | some (d, w) => (tn, d, w, st.branchPath) :: st.tailStores
@@ -3035,70 +3099,93 @@ def auditKIRStmtVec (kir : KProgram)
       { st with tailStores := ts', atomicSts := at' }
     else st
   | .ifStmt cond _ tb eb =>
-    let condDivs := match cond with
-      | .var v => (lookupAssoc st.divVarMap v).getD []
-      | _ => extractDivGuardsFromKExpr kir.dimArgs cond
-    let cEnvT := match cond with
-      | .binop "<" (.var v) (.var nv) _ =>
-        match lookupAssoc st.coordEnv nv with
-        | some (.vecCount d w) => (v, .vecIdx d w) :: st.coordEnv
-        | _ =>
-          if kir.dimArgs.contains nv then
-            match lookupAssoc st.coordEnv v with
-            | some .localOff | some .rawBlock | some (.blockTile _) => (v, .fullDim nv) :: st.coordEnv
-            | _ => st.coordEnv
-          else st.coordEnv
-      | _ => st.coordEnv
-    if eb.isEmpty then
-      let stT := recStmts { st with coordEnv := cEnvT, activeDivs := condDivs ++ st.activeDivs } tb
-      { stT with coordEnv := st.coordEnv, activeDivs := st.activeDivs }
+    let nonNeg := st.coordEnv.map Prod.fst ++ st.tailEnv.map Prod.fst
+    let tailNames := st.tailEnv.map Prod.fst
+    if kExprStaticallyFalse nonNeg cond then
+      -- `then` branch is statically unreachable (disabled tail guard!): only walk `else`!
+      let stE := recStmts st eb
+      { stE with coordEnv := st.coordEnv, activeDivs := st.activeDivs, deadTailVars := st.deadTailVars }
+    else if kExprStaticallyTrue cond then
+      -- `else` branch is statically unreachable: only walk `then`!
+      let stT := recStmts st tb
+      { stT with coordEnv := st.coordEnv, activeDivs := st.activeDivs, deadTailVars := st.deadTailVars }
     else
-      let bid := st.nextBrId
-      let stT := recStmts { st with
-        coordEnv := cEnvT,
-        activeDivs := condDivs ++ st.activeDivs,
-        branchPath := (bid, true) :: st.branchPath,
-        nextBrId := bid + 1 } tb
-      let stE := recStmts { stT with
-        coordEnv := st.coordEnv,
-        tailEnv := st.tailEnv,
-        laneEnv := st.laneEnv,
-        activeDivs := st.activeDivs,
-        branchPath := (bid, false) :: st.branchPath } eb
-      { stE with
-        coordEnv := st.coordEnv,
-        tailEnv := st.tailEnv,
-        laneEnv := st.laneEnv,
-        activeDivs := st.activeDivs,
-        branchPath := st.branchPath }
+      let condDivs := match cond with
+        | .var v => (lookupAssoc st.divVarMap v).getD []
+        | _ => extractDivGuardsFromKExpr kir.dimArgs cond
+      let deadT := disabledTailVarsFromGuard tailNames kir.dimArgs cond
+      let cEnvT := match cond with
+        | .binop "<" (.var v) (.var nv) _ =>
+          match lookupAssoc st.coordEnv nv with
+          | some (.vecCount d w) => (v, .vecIdx d w) :: st.coordEnv
+          | _ =>
+            if kir.dimArgs.contains nv then
+              match lookupAssoc st.coordEnv v with
+              | some .localOff | some .rawBlock | some (.blockTile _) => (v, .fullDim nv) :: st.coordEnv
+              | _ => st.coordEnv
+            else st.coordEnv
+        | _ => st.coordEnv
+      if eb.isEmpty then
+        let stT := recStmts { st with
+          coordEnv := cEnvT,
+          activeDivs := condDivs ++ st.activeDivs,
+          deadTailVars := deadT ++ st.deadTailVars } tb
+        { stT with coordEnv := st.coordEnv, activeDivs := st.activeDivs, deadTailVars := st.deadTailVars }
+      else
+        let bid := st.nextBrId
+        let stT := recStmts { st with
+          coordEnv := cEnvT,
+          activeDivs := condDivs ++ st.activeDivs,
+          deadTailVars := deadT ++ st.deadTailVars,
+          branchPath := (bid, true) :: st.branchPath,
+          nextBrId := bid + 1 } tb
+        let stE := recStmts { stT with
+          coordEnv := st.coordEnv,
+          tailEnv := st.tailEnv,
+          deadTailVars := st.deadTailVars,
+          laneEnv := st.laneEnv,
+          activeDivs := st.activeDivs,
+          branchPath := (bid, false) :: st.branchPath } eb
+        { stE with
+          coordEnv := st.coordEnv,
+          tailEnv := st.tailEnv,
+          deadTailVars := st.deadTailVars,
+          laneEnv := st.laneEnv,
+          activeDivs := st.activeDivs,
+          branchPath := st.branchPath }
   | .loop lvar startE endE stepE body _ _ fm _ _ =>
-    let cEnvL := match analyzeKLoopDomain kir st.coordEnv startE endE stepE with
-      | some (_, ci) => (lvar, ci) :: st.coordEnv
-      | none => (lvar, .localOff) :: st.coordEnv
-    let tEnvL := match inferVecTailCoord kir st.coordEnv startE with
-      | some tw => (lvar, tw) :: st.tailEnv
-      | none => st.tailEnv
-    let enteringFold := fm.isSome
-    let stB := recStmts { st with
-      coordEnv := cEnvL,
-      tailEnv := tEnvL,
-      inFold := st.inFold || enteringFold,
-      foldVecW := if enteringFold then none else st.foldVecW,
-      foldLanes := if enteringFold then [] else st.foldLanes } body
-    let foldOk' :=
-      if enteringFold then
-        match stB.foldVecW with
-        | none => stB.foldLaneOk
-        | some vw =>
-          stB.foldLaneOk && (List.range vw).all (fun k => stB.foldLanes.contains k)
-      else stB.foldLaneOk
-    { stB with
-      coordEnv := st.coordEnv,
-      tailEnv := st.tailEnv,
-      inFold := st.inFold,
-      foldVecW := st.foldVecW,
-      foldLanes := st.foldLanes,
-      foldLaneOk := foldOk' }
+    let nonNeg := st.coordEnv.map Prod.fst ++ st.tailEnv.map Prod.fst
+    if kLoopStaticallyEmpty nonNeg startE endE stepE then
+      -- Statically empty loop (0 iterations -> disabled tail loop!): do NOT record body stores!
+      st
+    else
+      let cEnvL := match analyzeKLoopDomain kir st.coordEnv startE endE stepE with
+        | some (_, ci) => (lvar, ci) :: st.coordEnv
+        | none => (lvar, .localOff) :: st.coordEnv
+      let tEnvL := match inferVecTailCoord kir st.coordEnv startE with
+        | some tw => (lvar, tw) :: st.tailEnv
+        | none => st.tailEnv
+      let enteringFold := fm.isSome
+      let stB := recStmts { st with
+        coordEnv := cEnvL,
+        tailEnv := tEnvL,
+        inFold := st.inFold || enteringFold,
+        foldVecW := if enteringFold then none else st.foldVecW,
+        foldLanes := if enteringFold then [] else st.foldLanes } body
+      let foldOk' :=
+        if enteringFold then
+          match stB.foldVecW with
+          | none => stB.foldLaneOk
+          | some vw =>
+            stB.foldLaneOk && (List.range vw).all (fun k => stB.foldLanes.contains k)
+        else stB.foldLaneOk
+      { stB with
+        coordEnv := st.coordEnv,
+        tailEnv := st.tailEnv,
+        inFold := st.inFold,
+        foldVecW := st.foldVecW,
+        foldLanes := st.foldLanes,
+        foldLaneOk := foldOk' }
   | _ => st
 
 def auditKIRStmtsVec (kir : KProgram) : Nat → VecAuditState → List KStmt → VecAuditState

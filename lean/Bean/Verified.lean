@@ -15,3 +15,4 @@ import Bean.Verified.EndToEnd
 import Bean.Verified.VJP
 import Bean.Verified.ScanSort
 import Bean.Verified.NextGenHW
+import Bean.Verified.CertifiedOpt

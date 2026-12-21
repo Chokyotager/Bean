@@ -26,7 +26,7 @@ from bean_kir import (
     KBinOp, KBlockReduce, KCtaBarrier, KDeclArray, KDeclScalar, KDeclSmem,
     KEarlyReturn, KExpr, KFma, KIf, KLetExpr, KLit, KLoadGmem, KLoadSmem,
     KLoop, KMonoidCombine, KMonoidInit, KOracleCall, KPopOp, KRand, KSafeIdx,
-    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaGrid, KTcMmaTile, KUnOp,
+    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaGrid, KTcMmaTile, KTileScan, KUnOp,
     KVar, KVecLoadPack, KVecStorePack, KWarpReduce, KernelModule, LaunchMeta,
     OutputOwnership, SwizzleSpec,
 )
@@ -170,7 +170,7 @@ def _is_int_expr(e: Expr, tp: TypedProgram, int_vars: Optional[Set[str]] = None)
         return False
     if isinstance(e, (IndexExpr, GatherExpr)):
         p = tp.input_map.get(e.tensor) or tp.state_map.get(e.tensor)
-        return p is not None and p.dtype in ("i32", "i8", "u8", "i4x2")
+        return p is not None and p.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2")
     if isinstance(e, SafeIdxExpr):
         return True
     if isinstance(e, RandExpr):
@@ -184,7 +184,7 @@ def _is_int_expr(e: Expr, tp: TypedProgram, int_vars: Optional[Set[str]] = None)
             return _is_int_expr(e.arg, tp, int_vars)
         return False
     if isinstance(e, BinOp):
-        if e.op in ("floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr", "pack_i4x2"):
+        if e.op in ("floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr", "pack_i4x2", "pack_f4e2m1x2"):
             return True
         if e.op in ("+", "-", "*", "max", "min"):
             li = _is_int_expr(e.lhs, tp, int_vars)
@@ -1496,6 +1496,15 @@ def lower_typed_program(
     tp = _sanitize_reserved_user_vars(tp)
     prog = tp.program
 
+    # Pattern 6 (Top-level 1D): `let ... = tile_scan ...; par ...` (even with `if` inside epilogue!)
+    top_scan_lets = [s for s in prog.body if isinstance(s, LetStmt) and isinstance(s.rhs, ScanFoldExpr)]
+    if top_scan_lets and not prog.states and not prog.oracles:
+        if len(top_scan_lets) != 1 or not isinstance(prog.body[-1], ParStmt):
+            raise BeanCompileError("Top-level tile_scan kernel must have 1 tile_scan followed by a par epilogue")
+        km = _lower_tile_scan(tp, [], prog.body, top_scan_lets[0], target, sched, q_vec, hw_info=hw_info)
+        km.program = orig_prog
+        return km
+
     # Pattern 5: Composable Algorithmic / Stateful / Oracle Programs (bounded for/if/state/RNG/pop/oracle)
     if prog.is_algorithmic:
         km = _lower_algorithmic(tp, target, sched, q_vec)
@@ -1533,6 +1542,17 @@ def lower_typed_program(
             return km
 
     outer_pars, inner_body = unwrap_outer_pars(p0)
+
+    # Pattern 6 (Batched): `par ... { let ... = tile_scan ...; ... }`
+    scan_lets = [st for st in inner_body if isinstance(st, LetStmt) and isinstance(st.rhs, ScanFoldExpr)]
+    if scan_lets:
+        if len(scan_lets) != 1:
+            raise BeanCompileError(f"Expected 1 tile_scan per block, found {len(scan_lets)}")
+        km = _lower_tile_scan(tp, outer_pars, inner_body, scan_lets[0], target, sched, q_vec, hw_info=hw_info)
+        if leading_kstmts:
+            km.body = leading_kstmts + km.body
+        km.program = orig_prog
+        return km
 
     # Pattern 4: Vector-valued `tile_fold` (OnlineSoftmax(D) / SumVec(D): FlashAttention, FLCE bwd dH...)
     vec_fold_lets = [
@@ -4320,7 +4340,7 @@ def _compute_dyn_smem_bytes(stmts: List[KStmt]) -> int:
     dyn_decls = [st for st in stmts if isinstance(st, KDeclSmem) and st.dynamic]
     if not dyn_decls:
         return 0
-    _lp1 = ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2")
+    _lp1 = ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2")
     uses_typed = any(st.dtype in ("bf16", "f16") or st.dtype in _lp1 for st in dyn_decls)
     if not uses_typed:
         return sum(st.stages * st.elems_per_stage for st in dyn_decls) * 4
@@ -5791,6 +5811,8 @@ def _lower_vector_fold(
             q_res_p4 = str(sched.get(f"{fold.node_id}.q_resident", "per_kv"))
             p_reuse_p4 = str(sched.get(f"{fold.node_id}.p_reuse", "smem"))
             req_hd_tile = int(sched.get(f"{fold.node_id}.head_dim_tile", 64))
+            kv_buf_mode = str(sched.get(f"{fold.node_id}.kv_buf_mode", "pipe_3slab"))
+            req_min_ctas = int(sched.get(f"{p0.node_id}.launch_min_ctas", 0))
 
             use_tc_p4 = (
                 req_mma_p4 == "tc_mma"
@@ -5809,7 +5831,7 @@ def _lower_vector_fold(
                 and (len(sep_contracts_p4) == 1)
                 and (v_scale_expr is None)
                 and (bc_mq % 16 == 0)
-                and (req_hd_tile in (64, 128))
+                and (req_hd_tile in (32, 64, 128))
             )
             use_q_smem_res = use_native_p4 and (q_res_p4 == "smem") and (not use_q_reg_res)
             use_reg_p_frag = use_native_p4 and (p_reuse_p4 == "reg_frag") and (bc_mq % 16 == 0)
@@ -5879,9 +5901,11 @@ def _lower_vector_fold(
                 swz_vr_b = swz_v_row.bit_length() if swz_v_row > 0 else 0
                 swz_k_s = SwizzleSpec(B=swz_qk_b, M=3, S=swz_qk_b, slab_elems=bc_mq * bk_qk, width_bytes=16, active_lanes=8, row_stride=bk_qk) if swz_qk > 0 else None
                 swz_v_s = SwizzleSpec(B=swz_vr_b, M=3, S=swz_vr_b, slab_elems=bc_mq * bd_tile, width_bytes=16, active_lanes=8, row_stride=bd_tile) if swz_v_row > 0 else None
-                # Exactly 3 SMEM slabs: sK[2] + sV[1] (24 KiB for D=64, 48 KiB for D=128!)
-                body.append(KDeclSmem(f"sK_{c0_node.node_id}", v_dt, elems_per_stage=bc_mq * bk_qk, stages=2, swizzle=swz_k_s, dynamic=True))
-                body.append(KDeclSmem("sV", v_dt, elems_per_stage=bc_mq * bd_tile, stages=1, swizzle=swz_v_s, dynamic=True))
+                # Configurable 2/3/4-slab SMEM pipeline (`sync_2slab`: sK[1]+sV[1], `pipe_3slab`: sK[2]+sV[1], `dbl_4slab`: sK[2]+sV[2])
+                sk_stages = 1 if kv_buf_mode == "sync_2slab" else 2
+                sv_stages = 2 if kv_buf_mode == "dbl_4slab" else 1
+                body.append(KDeclSmem(f"sK_{c0_node.node_id}", v_dt, elems_per_stage=bc_mq * bk_qk, stages=sk_stages, swizzle=swz_k_s, dynamic=True))
+                body.append(KDeclSmem("sV", v_dt, elems_per_stage=bc_mq * bd_tile, stages=sv_stages, swizzle=swz_v_s, dynamic=True))
 
                 body.append(KDeclScalar(
                     "al_q", "bool",
@@ -6060,7 +6084,7 @@ def _lower_vector_fold(
                     ])
                     return [KIf(fast_cond, uniformity="ctaUniform", then_body=[fast_loop], else_body=[slow_loop])]
 
-                def _emit_cp_v_split(c_base_e: KExpr, d_base_e: KExpr, seg_hi_e: KExpr) -> List[KStmt]:
+                def _emit_cp_v_split(c_base_e: KExpr, d_base_e: KExpr, seg_hi_e: KExpr, v_sl_e: Optional[KExpr] = None) -> List[KStmt]:
                     """Split unpredicated fast path + predicated tail path for V cp.async load."""
                     fast_cond = KBinOp(
                         "&&", KVar("al_v"),
@@ -6073,7 +6097,7 @@ def _lower_vector_fold(
                         KDeclScalar("_vkv", "i32", KBinOp("+", c_base_e, KVar("_vj"))),
                         KDeclScalar("_vd", "i32", KBinOp("+", d_base_e, KBinOp("<<", KVar("_vd8"), KLit(3, "i32")))),
                         KAsyncCopyG2S(
-                            "sV", None, KVar("_vj"), KVar("_vd8"),
+                            "sV", v_sl_e, KVar("_vj"), KVar("_vd8"),
                             v_tensor, _v_elem_off(KVar("_vkv"), KVar("_vd")),
                             KLit(True, "bool"), KVar("_vd"), KVar(vdim),
                             v_dt, bd_tile, swz_v_row, "al_v", thr_mq, bc_mq * d8_v, unpredicated=True,
@@ -6085,7 +6109,7 @@ def _lower_vector_fold(
                         KDeclScalar("_vkv", "i32", KBinOp("+", c_base_e, KVar("_vj"))),
                         KDeclScalar("_vd", "i32", KBinOp("+", d_base_e, KBinOp("<<", KVar("_vd8"), KLit(3, "i32")))),
                         KAsyncCopyG2S(
-                            "sV", None, KVar("_vj"), KVar("_vd8"),
+                            "sV", v_sl_e, KVar("_vj"), KVar("_vd8"),
                             v_tensor, _v_elem_off(KVar("_vkv"), KVar("_vd")),
                             KBinOp("<", KVar("_vkv"), seg_hi_e), KVar("_vd"), KVar(vdim),
                             v_dt, bd_tile, swz_v_row, "al_v", thr_mq, bc_mq * d8_v, unpredicated=False,
@@ -6375,7 +6399,7 @@ def _lower_vector_fold(
                             wm_tiles=1, wn_tiles=wn_o,
                             warp_m_off=KBinOp("*", KVar("wid"), KLit(16, "i32")),
                             warp_n_off=KLit(0, "i32"),
-                            slot_a=None, slot_b=None,
+                            slot_a=None, slot_b=(KVar("_k_slot") if kv_buf_mode == "dbl_4slab" else None),
                             swz_mask_a=0, swz_mask_b=swz_v_row,
                             use_ldmatrix=True, unroll_k=bc_mq // 16,
                             warp_size=32, warps_m=warps_mq, warps_n=1,
@@ -6383,57 +6407,114 @@ def _lower_vector_fold(
                             use_ldmatrix_x4_pingpong=True,
                         )
 
-                        # 3-Slab Cross-KV-Block Pipeline (`sK[2]` + `sV[1]`, 2 __syncthreads() per tile!)
-                        c_loop_b: List[KStmt] = [
-                            KDeclArray(s_acc_nm, "f32", [1, wn_s, 4]),
-                            KDeclScalar("c_len", "i32", KSelect(
-                                KBinOp("<", KBinOp("+", KVar("c0"), KLit(bc_mq, "i32")), seg_hi),
-                                KLit(bc_mq, "i32"), KBinOp("-", seg_hi, KVar("c0")),
-                            )),
-                            KDeclScalar("_c_next", "i32", KBinOp("+", KVar("c0"), KLit(bc_mq, "i32"))),
-                            KDeclScalar("_has_next", "bool", KBinOp("<", KVar("_c_next"), seg_hi)),
-                            # Step A (CTA-uniform): Issue cp.async(V[k] -> sV) to hide V behind QK^T + Softmax!
-                            *_emit_cp_v_split(KVar("c0"), KVar("d0"), seg_hi),
-                            KAsyncCommit(),
-                        ]
-                        # Step B (Warp-active guarded): GEMM 1 + Tight Softmax + In-Place P Pack
-                        if w_seg_hi is not None:
-                            c_loop_b.append(KIf(KBinOp("<", KVar("c0"), w_seg_hi), uniformity="warpUniform", then_body=gemm1_stmts))
-                        else:
-                            c_loop_b.extend(gemm1_stmts)
-                        # Step C (CTA-uniform): Wait V[k], barrier, issue cp.async(K[k+1] -> sK[nxt]) before PV!
-                        c_loop_b.extend([
-                            KAsyncWait(0),
-                            KCtaBarrier(),
-                            KDeclScalar("_k_nxt", "i32", KBinOp("^", KVar("_k_slot"), KLit(1, "i32"))),
-                            KIf(KVar("_has_next"), uniformity="ctaUniform", then_body=[
-                                *_emit_cp_k_split(KVar("_c_next"), KLit(0, "i32"), KVar("_k_nxt"), seg_hi),
+                        if kv_buf_mode == "sync_2slab":
+                            # 2-Slab Minimal-SMEM Pipeline (`sK[1]` + `sV[1]`): loads K[k] & V[k] synchronously per tile
+                            c_loop_b: List[KStmt] = [
+                                KDeclArray(s_acc_nm, "f32", [1, wn_s, 4]),
+                                KDeclScalar("c_len", "i32", KSelect(
+                                    KBinOp("<", KBinOp("+", KVar("c0"), KLit(bc_mq, "i32")), seg_hi),
+                                    KLit(bc_mq, "i32"), KBinOp("-", seg_hi, KVar("c0")),
+                                )),
+                                *_emit_cp_k_split(KVar("c0"), KLit(0, "i32"), KLit(0, "i32"), seg_hi),
+                                *_emit_cp_v_split(KVar("c0"), KVar("d0"), seg_hi, None),
                                 KAsyncCommit(),
-                            ]),
-                        ])
-                        # Step D (Warp-active guarded): GEMM 2 (P @ V)
-                        if w_seg_hi is not None:
-                            c_loop_b.append(KIf(KBinOp("<", KVar("c0"), w_seg_hi), uniformity="warpUniform", then_body=[gemm2_stmt]))
+                                KAsyncWait(0),
+                                KCtaBarrier(),
+                            ]
+                            if w_seg_hi is not None:
+                                c_loop_b.append(KIf(KBinOp("<", KVar("c0"), w_seg_hi), uniformity="warpUniform", then_body=gemm1_stmts + [gemm2_stmt]))
+                            else:
+                                c_loop_b.extend(gemm1_stmts + [gemm2_stmt])
+                            c_loop_b.append(KCtaBarrier())
+                            seg_exec: List[KStmt] = [
+                                KDeclScalar("_k_slot", "i32", KLit(0, "i32")),
+                                KLoop("c0", seg_lo, seg_hi, KLit(bc_mq, "i32"), c_loop_b, fold_monoid=minfo.name, fold_chunk_size=bc_mq),
+                            ]
+                        elif kv_buf_mode == "dbl_4slab":
+                            # 4-Slab Full Double-Buffered Pipeline (`sK[2]` + `sV[2]`): prefetches K[k+1] & V[k+1] together!
+                            c_loop_b = [
+                                KDeclArray(s_acc_nm, "f32", [1, wn_s, 4]),
+                                KDeclScalar("c_len", "i32", KSelect(
+                                    KBinOp("<", KBinOp("+", KVar("c0"), KLit(bc_mq, "i32")), seg_hi),
+                                    KLit(bc_mq, "i32"), KBinOp("-", seg_hi, KVar("c0")),
+                                )),
+                                KDeclScalar("_c_next", "i32", KBinOp("+", KVar("c0"), KLit(bc_mq, "i32"))),
+                                KDeclScalar("_has_next", "bool", KBinOp("<", KVar("_c_next"), seg_hi)),
+                                KDeclScalar("_k_nxt", "i32", KBinOp("^", KVar("_k_slot"), KLit(1, "i32"))),
+                                KIf(KVar("_has_next"), uniformity="ctaUniform", then_body=[
+                                    *_emit_cp_k_split(KVar("_c_next"), KLit(0, "i32"), KVar("_k_nxt"), seg_hi),
+                                    *_emit_cp_v_split(KVar("_c_next"), KVar("d0"), seg_hi, KVar("_k_nxt")),
+                                    KAsyncCommit(),
+                                ]),
+                            ]
+                            if w_seg_hi is not None:
+                                c_loop_b.append(KIf(KBinOp("<", KVar("c0"), w_seg_hi), uniformity="warpUniform", then_body=gemm1_stmts + [gemm2_stmt]))
+                            else:
+                                c_loop_b.extend(gemm1_stmts + [gemm2_stmt])
+                            c_loop_b.extend([
+                                KIf(KVar("_has_next"), uniformity="ctaUniform", then_body=[KAsyncWait(0), KCtaBarrier()]),
+                                KAssign(KVar("_k_slot"), KVar("_k_nxt")),
+                            ])
+                            seg_exec = [
+                                *_emit_cp_k_split(seg_lo, KLit(0, "i32"), KLit(0, "i32"), seg_hi),
+                                *_emit_cp_v_split(seg_lo, KVar("d0"), seg_hi, KLit(0, "i32")),
+                                KAsyncCommit(),
+                                KAsyncWait(0),
+                                KCtaBarrier(),
+                                KDeclScalar("_k_slot", "i32", KLit(0, "i32")),
+                                KLoop("c0", seg_lo, seg_hi, KLit(bc_mq, "i32"), c_loop_b, fold_monoid=minfo.name, fold_chunk_size=bc_mq),
+                                KCtaBarrier(),
+                            ]
                         else:
-                            c_loop_b.append(gemm2_stmt)
-                        # Step E (CTA-uniform): Wait K[k+1] + barrier (ensures sV free before next V[k+1]!)
-                        c_loop_b.extend([
-                            KIf(KVar("_has_next"), uniformity="ctaUniform", then_body=[KAsyncWait(0), KCtaBarrier()]),
-                            KAssign(KVar("_k_slot"), KVar("_k_nxt")),
-                        ])
+                            # 3-Slab Cross-KV-Block Pipeline (`sK[2]` + `sV[1]`, 2 __syncthreads() per tile!)
+                            c_loop_b = [
+                                KDeclArray(s_acc_nm, "f32", [1, wn_s, 4]),
+                                KDeclScalar("c_len", "i32", KSelect(
+                                    KBinOp("<", KBinOp("+", KVar("c0"), KLit(bc_mq, "i32")), seg_hi),
+                                    KLit(bc_mq, "i32"), KBinOp("-", seg_hi, KVar("c0")),
+                                )),
+                                KDeclScalar("_c_next", "i32", KBinOp("+", KVar("c0"), KLit(bc_mq, "i32"))),
+                                KDeclScalar("_has_next", "bool", KBinOp("<", KVar("_c_next"), seg_hi)),
+                                # Step A (CTA-uniform): Issue cp.async(V[k] -> sV) to hide V behind QK^T + Softmax!
+                                *_emit_cp_v_split(KVar("c0"), KVar("d0"), seg_hi, None),
+                                KAsyncCommit(),
+                            ]
+                            # Step B (Warp-active guarded): GEMM 1 + Tight Softmax + In-Place P Pack
+                            if w_seg_hi is not None:
+                                c_loop_b.append(KIf(KBinOp("<", KVar("c0"), w_seg_hi), uniformity="warpUniform", then_body=gemm1_stmts))
+                            else:
+                                c_loop_b.extend(gemm1_stmts)
+                            # Step C (CTA-uniform): Wait V[k], barrier, issue cp.async(K[k+1] -> sK[nxt]) before PV!
+                            c_loop_b.extend([
+                                KAsyncWait(0),
+                                KCtaBarrier(),
+                                KDeclScalar("_k_nxt", "i32", KBinOp("^", KVar("_k_slot"), KLit(1, "i32"))),
+                                KIf(KVar("_has_next"), uniformity="ctaUniform", then_body=[
+                                    *_emit_cp_k_split(KVar("_c_next"), KLit(0, "i32"), KVar("_k_nxt"), seg_hi),
+                                    KAsyncCommit(),
+                                ]),
+                            ])
+                            # Step D (Warp-active guarded): GEMM 2 (P @ V)
+                            if w_seg_hi is not None:
+                                c_loop_b.append(KIf(KBinOp("<", KVar("c0"), w_seg_hi), uniformity="warpUniform", then_body=[gemm2_stmt]))
+                            else:
+                                c_loop_b.append(gemm2_stmt)
+                            # Step E (CTA-uniform): Wait K[k+1] + barrier (ensures sV free before next V[k+1]!)
+                            c_loop_b.extend([
+                                KIf(KVar("_has_next"), uniformity="ctaUniform", then_body=[KAsyncWait(0), KCtaBarrier()]),
+                                KAssign(KVar("_k_slot"), KVar("_k_nxt")),
+                            ])
 
-                        seg_exec: List[KStmt] = [
-                            # Prologue: cp.async(K[seg_lo] -> sK[0])
-                            *_emit_cp_k_split(seg_lo, KLit(0, "i32"), KLit(0, "i32"), seg_hi),
-                            KAsyncCommit(),
-                            KAsyncWait(0),
-                            KCtaBarrier(),
-                            KDeclScalar("_k_slot", "i32", KLit(0, "i32")),
-                            KLoop("c0", seg_lo, seg_hi, KLit(bc_mq, "i32"), c_loop_b, fold_monoid=minfo.name, fold_chunk_size=bc_mq),
-                        ]
-                        if len(seg_records) > 1 or True:
-                            # Ensure sV/sK reads finish before any subsequent segment or d0 chunk!
-                            seg_exec.append(KCtaBarrier())
+                            seg_exec = [
+                                # Prologue: cp.async(K[seg_lo] -> sK[0])
+                                *_emit_cp_k_split(seg_lo, KLit(0, "i32"), KLit(0, "i32"), seg_hi),
+                                KAsyncCommit(),
+                                KAsyncWait(0),
+                                KCtaBarrier(),
+                                KDeclScalar("_k_slot", "i32", KLit(0, "i32")),
+                                KLoop("c0", seg_lo, seg_hi, KLit(bc_mq, "i32"), c_loop_b, fold_monoid=minfo.name, fold_chunk_size=bc_mq),
+                                KCtaBarrier(),
+                            ]
                         d0_b.append(KIf(KBinOp("<", seg_lo, seg_hi), uniformity="ctaUniform", then_body=seg_exec))
 
                     # Step 5: Direct Register-to-GMEM Packed 32-bit bf16x2/f16x2 Epilogue (with odd-D scalar fallback!)
@@ -6578,7 +6659,11 @@ def _lower_vector_fold(
                     grid_y_p4 = batch_grid_expr
 
                 if target == "cuda":
-                    if bd_tile == 64 and thr_mq == 128:
+                    if req_min_ctas > 0:
+                        min_ctas_p4 = req_min_ctas
+                    elif bd_tile == 32 and thr_mq == 128:
+                        min_ctas_p4 = 4
+                    elif bd_tile == 64 and thr_mq == 128:
                         min_ctas_p4 = 4
                     elif bd_tile == 64 and thr_mq == 256:
                         min_ctas_p4 = 2
@@ -7994,5 +8079,318 @@ def _lower_algorithmic(
         name=prog.name, target="cpu", program=prog,
         params=prog.all_params(), dim_args=tp.dims, launch=launch,
         body=body, sched_dict=sched, q_vec=list(q_vec),
+        output_ast_exprs=_collect_output_ast_exprs(tp),
+    )
+
+
+# ============================================================================
+# Pattern 6: First-Class Bounded Associative Prefix Scan (`tile_scan`)
+# ============================================================================
+
+_EXACT_IEEE_ASSOC_MONOID_COMPS = {"Max", "Min"}
+_SUPPORTED_SCAN_MONOID_COMPS = {"Sum", "Prod", "Max", "Min", "LinearRecurrence", "GRNDecay"}
+
+
+def _lower_tile_scan(
+    tp: TypedProgram,
+    outer_pars: List[ParStmt],
+    inner_body: List[Stmt],
+    scan_let: LetStmt,
+    target: str,
+    sched: Dict[str, Any],
+    q_vec: List[int],
+    hw_info: Optional[Any] = None,
+) -> KernelModule:
+    """Lower Pattern 6 (`tile_scan` / `scan_fold`) to CPU OpenMP, CUDA, or ROCm `KTileScan`.
+
+    Enforces proven associativity or explicitly permitted numerical reassociation (`math_mode="fast"`)
+    before applying parallel tree strategies (`kogge_stone`, `blelloch`), and preserves exact
+    left-to-right noncommutative operand order `(left) o (right)`.
+    """
+    prog = tp.program
+    sf = scan_let.rhs
+    assert isinstance(sf, ScanFoldExpr)
+    minfo = tp.monoids[sf.node_id]
+
+    for comp in minfo.components:
+        if comp not in _SUPPORTED_SCAN_MONOID_COMPS:
+            raise BeanCompileError(f"tile_scan lowering unsupported monoid component {comp!r}")
+
+    strategy = str(sched.get(f"{sf.node_id}.scan_strategy", "sequential"))
+    if strategy not in ("sequential", "kogge_stone", "blelloch"):
+        raise BeanCompileError(f"Unsupported tile_scan strategy {strategy!r}")
+    math_mode = str(sched.get(f"{sf.node_id}.math_mode", "ieee"))
+    fast_math = (math_mode == "fast")
+
+    # Enforce proven associativity or explicitly permitted numerical reassociation for parallel scans
+    is_ieee_exact_assoc = all(c in _EXACT_IEEE_ASSOC_MONOID_COMPS for c in minfo.components)
+    if strategy in ("kogge_stone", "blelloch") and not is_ieee_exact_assoc and not fast_math:
+        raise BeanCompileError(
+            f"Parallel tile_scan strategy {strategy!r} on floating-point monoid {minfo.name!r} "
+            f"requires explicitly permitted reassociation (math_mode='fast') or exact-associative monoid"
+        )
+
+    pre_stmts: List[Stmt] = []
+    post_stmts: List[Stmt] = []
+    seen = False
+    for st in inner_body:
+        if st is scan_let:
+            seen = True
+            continue
+        (post_stmts if seen else pre_stmts).append(st)
+
+    int_vars = _collect_prog_int_vars(tp) | {p.var for p in outer_pars} | {sf.var}
+    target_names = list(scan_let.targets)
+    target_set = set(target_names)
+
+    # Lower pre-scan scalar let bindings
+    pre_kstmts: List[KStmt] = []
+    for st in pre_stmts:
+        if not isinstance(st, LetStmt) or len(st.targets) != 1:
+            raise BeanCompileError("tile_scan pre-statements must be single-target let bindings")
+        dt = _infer_ml_scalar_dtype(st.rhs, tp, int_vars)
+        pre_kstmts.append(KDeclScalar(st.targets[0], dt, _lower_expr(st.rhs, tp, {}, {}, fast_math, int_vars=int_vars)))
+        if dt == "i32":
+            int_vars.add(st.targets[0])
+
+    # Lower scan body statements and monoid input expressions
+    body_int_vars = set(int_vars)
+    body_kstmts: List[KStmt] = []
+    for bst in sf.body_stmts:
+        if not isinstance(bst, LetStmt) or len(bst.targets) != 1:
+            raise BeanCompileError("tile_scan body must contain single-target let bindings")
+        dt = _infer_ml_scalar_dtype(bst.rhs, tp, body_int_vars)
+        body_kstmts.append(KDeclScalar(bst.targets[0], dt, _lower_expr(bst.rhs, tp, {}, {}, fast_math, int_vars=body_int_vars)))
+        if dt == "i32":
+            body_int_vars.add(bst.targets[0])
+
+    raw_res = sf.result.elems if isinstance(sf.result, TupleExpr) else [sf.result]
+    if len(raw_res) != minfo.input_arity:
+        raise BeanCompileError(f"tile_scan({minfo.name}) input arity mismatch: expected {minfo.input_arity}, got {len(raw_res)}")
+    input_kexprs = [_lower_expr(rx, tp, {}, {}, fast_math, int_vars=body_int_vars) for rx in raw_res]
+    reset_kexpr = (
+        _lower_expr(sf.reset_cond, tp, {}, {}, fast_math, int_vars=body_int_vars)
+        if sf.reset_cond is not None
+        else None
+    )
+
+    # Determine whether post_stmts is a per-element `par ep_var in 0..bound` accessing only `tgt[ep_var]`
+    def _expr_uses_scan_targets_only_at(e: Expr, allowed_var: str) -> bool:
+        if isinstance(e, IndexExpr):
+            if e.tensor in target_set:
+                return len(e.indices) == 1 and isinstance(e.indices[0], VarRef) and e.indices[0].name == allowed_var
+            return all(ix is None or _expr_uses_scan_targets_only_at(ix, allowed_var) for ix in e.indices)
+        if isinstance(e, VarRef):
+            return e.name not in target_set
+        if isinstance(e, UnaryOp):
+            return _expr_uses_scan_targets_only_at(e.arg, allowed_var)
+        if isinstance(e, BinOp):
+            return _expr_uses_scan_targets_only_at(e.lhs, allowed_var) and _expr_uses_scan_targets_only_at(e.rhs, allowed_var)
+        if isinstance(e, MaskExpr):
+            return (
+                _expr_uses_scan_targets_only_at(e.cond, allowed_var)
+                and _expr_uses_scan_targets_only_at(e.true_val, allowed_var)
+                and _expr_uses_scan_targets_only_at(e.false_val, allowed_var)
+            )
+        if isinstance(e, ClampExpr):
+            return (
+                _expr_uses_scan_targets_only_at(e.expr, allowed_var)
+                and _expr_uses_scan_targets_only_at(e.lo, allowed_var)
+                and _expr_uses_scan_targets_only_at(e.hi, allowed_var)
+            )
+        if isinstance(e, SafeIdxExpr):
+            return _expr_uses_scan_targets_only_at(e.expr, allowed_var)
+        if isinstance(e, GatherExpr):
+            return all(_expr_uses_scan_targets_only_at(ix, allowed_var) for ix in e.indices)
+        if isinstance(e, LetExpr):
+            return all(
+                isinstance(s, LetStmt) and _expr_uses_scan_targets_only_at(s.rhs, allowed_var) for s in e.stmts
+            ) and _expr_uses_scan_targets_only_at(e.result, allowed_var)
+        return True
+
+    def _stmts_use_scan_targets_only_at(stmts_in: List[Stmt], allowed_var: str) -> bool:
+        for st in stmts_in:
+            if isinstance(st, LetStmt):
+                if not _expr_uses_scan_targets_only_at(st.rhs, allowed_var):
+                    return False
+            elif isinstance(st, StoreStmt):
+                if not _expr_uses_scan_targets_only_at(st.rhs, allowed_var):
+                    return False
+                if not all(_expr_uses_scan_targets_only_at(ix, allowed_var) for ix in st.indices):
+                    return False
+            elif isinstance(st, IfStmt):
+                if not _expr_uses_scan_targets_only_at(st.cond, allowed_var):
+                    return False
+                if not (_stmts_use_scan_targets_only_at(st.then_body, allowed_var) and _stmts_use_scan_targets_only_at(st.else_body, allowed_var)):
+                    return False
+            elif isinstance(st, ParStmt):
+                if not _stmts_use_scan_targets_only_at(st.body, allowed_var):
+                    return False
+            else:
+                return False
+        return True
+
+    epilogue_mode = "full_buffer"
+    epilogue_var: Optional[str] = None
+    ep_ast_stmts: List[Stmt] = post_stmts
+    if (
+        len(post_stmts) == 1
+        and isinstance(post_stmts[0], ParStmt)
+        and post_stmts[0].bound == sf.bound
+        and _stmts_use_scan_targets_only_at(post_stmts[0].body, post_stmts[0].var)
+    ):
+        epilogue_mode = "per_elem"
+        epilogue_var = post_stmts[0].var
+        ep_ast_stmts = post_stmts[0].body
+
+    atomic_outs: Set[str] = set()
+    vec_env: Dict[str, KExpr] = {}
+
+    def _lower_scan_ep_expr(e: Expr, ivs: Set[str]) -> KExpr:
+        if isinstance(e, IndexExpr) and e.tensor in target_set:
+            assert len(e.indices) == 1 and e.indices[0] is not None
+            if epilogue_mode == "per_elem":
+                return KVar(f"__sc_val_{e.tensor}")
+            return KArrayRef(e.tensor, [_lower_scan_ep_expr(e.indices[0], ivs)])
+        if isinstance(e, UnaryOp):
+            return KUnOp(e.op, _lower_scan_ep_expr(e.arg, ivs))
+        if isinstance(e, BinOp):
+            return KBinOp(e.op, _lower_scan_ep_expr(e.lhs, ivs), _lower_scan_ep_expr(e.rhs, ivs))
+        if isinstance(e, MaskExpr):
+            return KSelect(
+                _lower_scan_ep_expr(e.cond, ivs),
+                _lower_scan_ep_expr(e.true_val, ivs),
+                _lower_scan_ep_expr(e.false_val, ivs),
+            )
+        if isinstance(e, ClampExpr):
+            return KBinOp(
+                "min",
+                KBinOp("max", _lower_scan_ep_expr(e.expr, ivs), _lower_scan_ep_expr(e.lo, ivs)),
+                _lower_scan_ep_expr(e.hi, ivs),
+            )
+        if isinstance(e, SafeIdxExpr):
+            return KSafeIdx(e.op, _lower_scan_ep_expr(e.expr, ivs), KVar(e.bound_dim))
+        if isinstance(e, GatherExpr):
+            gp = tp.input_map[e.tensor]
+            kix = [_lower_scan_ep_expr(ix, ivs) for ix in e.indices]
+            return KLoadGmem(e.tensor, _u64_offset(gp.shape, kix), dtype=gp.dtype)
+        if isinstance(e, IndexExpr) and e.tensor in tp.input_map:
+            ip = tp.input_map[e.tensor]
+            kix = [_lower_scan_ep_expr(ix, ivs) for ix in e.indices if ix is not None]
+            return KLoadGmem(e.tensor, _u64_offset(ip.shape, kix), dtype=ip.dtype)
+        return _lower_expr(e, tp, {}, vec_env, fast_math, int_vars=ivs)
+
+    def _lower_scan_ep_stmts(stmts_in: List[Stmt], ivs: Set[str]) -> List[KStmt]:
+        out_k: List[KStmt] = []
+        li = set(ivs)
+        for st in stmts_in:
+            if isinstance(st, LetStmt) and len(st.targets) == 1:
+                dt = _infer_ml_scalar_dtype(st.rhs, tp, li)
+                out_k.append(KDeclScalar(st.targets[0], dt, _lower_scan_ep_expr(st.rhs, li)))
+                if dt == "i32":
+                    li.add(st.targets[0])
+            elif isinstance(st, StoreStmt):
+                op = tp.output_map[st.target]
+                kix = [_lower_scan_ep_expr(ix, li) for ix in st.indices]
+                if st.is_atomic:
+                    atomic_outs.add(st.target)
+                out_k.append(KStoreGmem(
+                    tensor=st.target,
+                    offset_u64=_u64_offset(op.shape, kix),
+                    val=_lower_scan_ep_expr(st.rhs, li),
+                    dtype=op.dtype,
+                    is_atomic=st.is_atomic,
+                ))
+            elif isinstance(st, IfStmt):
+                out_k.append(KIf(
+                    _lower_scan_ep_expr(st.cond, li), "laneVarying",
+                    _lower_scan_ep_stmts(st.then_body, li),
+                    _lower_scan_ep_stmts(st.else_body, li),
+                ))
+            elif isinstance(st, ParStmt):
+                out_k.append(KLoop(
+                    var=st.var, start=KLit(0, "i32"), end=KVar(st.bound), step=KLit(1, "i32"),
+                    body=_lower_scan_ep_stmts(st.body, li | {st.var}),
+                ))
+            else:
+                raise BeanCompileError(f"Unsupported stmt inside tile_scan epilogue: {type(st).__name__}")
+        return out_k
+
+    ep_ivs = set(int_vars) | ({epilogue_var} if epilogue_var else set())
+    epilogue_kstmts = _lower_scan_ep_stmts(ep_ast_stmts, ep_ivs)
+
+    threads_per_cta = int(sched.get(f"{sf.node_id}.threads_per_cta", 256)) if target in ("cuda", "rocm") else 1
+    tile_scan_stmt = KTileScan(
+        scan_var=sf.var,
+        bound_dim=sf.bound,
+        monoid=minfo,
+        inclusive=sf.inclusive,
+        reverse=sf.reverse,
+        strategy=strategy,
+        fast_math=fast_math,
+        reset_expr=reset_kexpr,
+        body_stmts=body_kstmts,
+        input_exprs=input_kexprs,
+        target_names=target_names,
+        epilogue_mode=epilogue_mode,
+        epilogue_var=epilogue_var,
+        epilogue_stmts=epilogue_kstmts,
+        threads_per_cta=threads_per_cta,
+    )
+
+    if target == "cpu":
+        omp_threads = int(sched.get(f"{outer_pars[0].node_id}.threads", sched.get(f"{sf.node_id}.threads", 8))) if outer_pars else 1
+        cur_body: List[KStmt] = pre_kstmts + [tile_scan_stmt]
+        for idx_p in range(len(outer_pars) - 1, -1, -1):
+            op = outer_pars[idx_p]
+            cur_body = [KLoop(
+                var=op.var, start=KLit(0, "i32"), end=KVar(op.bound), step=KLit(1, "i32"),
+                body=cur_body, is_omp=(idx_p == 0), omp_threads=omp_threads,
+            )]
+        launch = LaunchMeta(
+            target="cpu", grid_expr=("1", "1", "1"), block_dims=(1, 1, 1),
+            dynamic_smem_bytes=0, threads_per_cta=1,
+            uses_atomic=len(atomic_outs) > 0, atomic_outputs=sorted(atomic_outs),
+        )
+        return KernelModule(
+            name=prog.name, target="cpu", program=prog,
+            params=prog.all_params(), dim_args=tp.dims, launch=launch,
+            body=cur_body, sched_dict=sched, q_vec=list(q_vec),
+            output_ast_exprs=_collect_output_ast_exprs(tp),
+        )
+
+    # CUDA / ROCm: 1 CTA per outer coordinate (or 1 CTA if 0 outer pars)
+    wave_size = int(sched.get(f"{outer_pars[0].node_id}.wave_size", sched.get(f"{sf.node_id}.wave_size", 64 if target == "rocm" else 32))) if outer_pars else (64 if target == "rocm" else 32)
+    gpu_body: List[KStmt] = []
+    if outer_pars:
+        grid_x = " * ".join(p.bound for p in outer_pars)
+        gpu_body.append(KDeclScalar("__row_id", "i32", KVar("blockIdx.x")))
+        rem_expr: KExpr = KVar("__row_id")
+        for idx_p in range(len(outer_pars) - 1, -1, -1):
+            op = outer_pars[idx_p]
+            if idx_p == 0:
+                gpu_body.append(KDeclScalar(op.var, "i32", rem_expr))
+            else:
+                gpu_body.append(KDeclScalar(op.var, "i32", KBinOp("%", rem_expr, KVar(op.bound))))
+                rem_expr = KBinOp("/", rem_expr, KVar(op.bound))
+    else:
+        grid_x = "1"
+    gpu_body.extend(pre_kstmts)
+    gpu_body.append(tile_scan_stmt)
+
+    launch = LaunchMeta(
+        target=target,
+        grid_expr=(grid_x, "1", "1"),
+        block_dims=(threads_per_cta, 1, 1),
+        dynamic_smem_bytes=0,
+        threads_per_cta=threads_per_cta,
+        uses_atomic=len(atomic_outs) > 0,
+        atomic_outputs=sorted(atomic_outs),
+        warp_size=wave_size,
+    )
+    return KernelModule(
+        name=prog.name, target=target, program=prog,
+        params=prog.all_params(), dim_args=tp.dims, launch=launch,
+        body=gpu_body, sched_dict=sched, q_vec=list(q_vec),
         output_ast_exprs=_collect_output_ast_exprs(tp),
     )

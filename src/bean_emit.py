@@ -17,7 +17,7 @@ from bean_kir import (
     KBinOp, KBlockReduce, KCtaBarrier, KDeclArray, KDeclScalar, KDeclSmem,
     KEarlyReturn, KExpr, KFma, KIf, KLetExpr, KLit, KLoadGmem, KLoadSmem,
     KLoop, KMonoidCombine, KMonoidInit, KOracleCall, KPopOp, KRand, KSafeIdx,
-    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaGrid, KTcMmaTile, KUnOp,
+    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaGrid, KTcMmaTile, KTileScan, KUnOp,
     KVar, KVecLoadPack, KVecStorePack, KWarpReduce, KernelModule, SwizzleSpec,
 )
 from bean_analyze import analyze_kernel_ir, kernel_ir_fingerprint
@@ -413,6 +413,7 @@ def _c_dtype(dt: str) -> str:
         "i8": "signed char",
         "u8": "unsigned char",
         "i4x2": "unsigned char",
+        "f4e2m1x2": "unsigned char",
         "i32": "int",
         "u32": "unsigned int",
         "u64": "u64",
@@ -420,9 +421,16 @@ def _c_dtype(dt: str) -> str:
     }[dt]
 
 
-_LOW_PREC_DTYPES = {"f8e4m3", "f8e5m2", "i8", "u8", "i4x2"}
-_LOW_PREC_UNOPS = {"f8e4m3", "f8e5m2", "i8", "u8", "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi"}
-_LOW_PREC_BINOPS = {"quant_f8e4m3", "quant_f8e5m2", "dequant", "pack_i4x2"}
+_LOW_PREC_DTYPES = {"f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2"}
+_LOW_PREC_UNOPS = {
+    "f8e4m3", "f8e5m2", "f4e2m1", "i8", "u8",
+    "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi", "unpack_f4_lo", "unpack_f4_hi",
+}
+_LOW_PREC_BINOPS = {
+    "quant_f8e4m3", "quant_f8e5m2", "quant_f4e2m1",
+    "dequant", "dequant_mxfp4", "dequant_nvfp4",
+    "pack_i4x2", "pack_f4e2m1x2",
+}
 
 
 def _kexpr_uses_low_prec(e: Optional[KExpr]) -> bool:
@@ -473,6 +481,14 @@ def _kstmts_uses_low_prec(stmts: List[KStmt]) -> bool:
             return True
         if isinstance(st, KMonoidCombine) and any(_kexpr_uses_low_prec(v) for v in st.src_vars):
             return True
+        if isinstance(st, KTileScan):
+            if (
+                _kexpr_uses_low_prec(st.reset_expr)
+                or _kstmts_uses_low_prec(st.body_stmts)
+                or any(_kexpr_uses_low_prec(e) for e in st.input_exprs)
+                or _kstmts_uses_low_prec(st.epilogue_stmts)
+            ):
+                return True
     return False
 
 
@@ -581,6 +597,63 @@ def _low_prec_helpers(is_gpu: bool) -> List[str]:
         f"  float lf = {rnd_fn}(lo); int l = ({'isnan(lf)' if is_gpu else 'std::isnan(lf)'}) ? 0 : ((lf < -8.0f) ? -8 : ((lf > 7.0f) ? 7 : (int)lf));",
         f"  float hf = {rnd_fn}(hi); int h = ({'isnan(hf)' if is_gpu else 'std::isnan(hf)'}) ? 0 : ((hf < -8.0f) ? -8 : ((hf > 7.0f) ? 7 : (int)hf));",
         "  return (l & 0xF) | ((h & 0xF) << 4);",
+        "}",
+        f"{qual} float bean_decode_e2m1(int code) {{",
+        "  static const float lut[16] = {",
+        "    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,",
+        "    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f",
+        "  };",
+        "  return lut[code & 0xF];",
+        "}",
+        f"{qual} int bean_encode_e2m1_rne(float x) {{",
+        f"  if ({'isnan(x)' if is_gpu else 'std::isnan(x)'}) return 0;",
+        f"  int sgn = ({'signbit(x)' if is_gpu else 'std::signbit(x)'}) ? 8 : 0;",
+        f"  float ax = {'fabsf(x)' if is_gpu else 'std::fabs(x)'};",
+        "  int mag = (ax <= 0.25f) ? 0 : (ax < 0.75f) ? 1 : (ax <= 1.25f) ? 2 : (ax < 1.75f) ? 3 : (ax <= 2.5f) ? 4 : (ax < 3.5f) ? 5 : (ax <= 5.0f) ? 6 : 7;",
+        "  return sgn | mag;",
+        "}",
+        f"{qual} float bean_unpack_f4_lo(int b) {{",
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)",
+        "  unsigned int h2 = 0u;",
+        "  unsigned short byte_val = (unsigned short)(b & 0xFF);",
+        '  asm("cvt.rn.f16x2.e2m1x2 %0, %1;" : "=r"(h2) : "h"(byte_val));',
+        "  return bean_f16_to_f32((unsigned short)(h2 & 0xFFFFu));",
+        "#else",
+        "  return bean_decode_e2m1(b & 0xF);",
+        "#endif",
+        "}",
+        f"{qual} float bean_unpack_f4_hi(int b) {{",
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)",
+        "  unsigned int h2 = 0u;",
+        "  unsigned short byte_val = (unsigned short)(b & 0xFF);",
+        '  asm("cvt.rn.f16x2.e2m1x2 %0, %1;" : "=r"(h2) : "h"(byte_val));',
+        "  return bean_f16_to_f32((unsigned short)((h2 >> 16) & 0xFFFFu));",
+        "#else",
+        "  return bean_decode_e2m1((b >> 4) & 0xF);",
+        "#endif",
+        "}",
+        f"{qual} int bean_pack_f4e2m1x2(float lo, float hi) {{",
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)",
+        "  unsigned short packed = 0u;",
+        '  asm("cvt.rn.satfinite.e2m1x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(hi), "f"(lo));',
+        "  return (int)(packed & 0xFFu);",
+        "#else",
+        "  return (bean_encode_e2m1_rne(lo) & 0xF) | ((bean_encode_e2m1_rne(hi) & 0xF) << 4);",
+        "#endif",
+        "}",
+        f"{qual} float bean_f4e2m1(float x) {{",
+        f"  if ({'isnan(x)' if is_gpu else 'std::isnan(x)'}) {{ unsigned int u = 0x7FC00000u; return {f32_from_u32}; }}",
+        "  return bean_decode_e2m1(bean_encode_e2m1_rne(x));",
+        "}",
+        f"{qual} float bean_quant_f4e2m1(float x, float s) {{",
+        f"  if (!(s > 0.0f) || !{'isfinite(s)' if is_gpu else 'std::isfinite(s)'} || {'isnan(x)' if is_gpu else 'std::isnan(x)'}) {{ unsigned int u = 0x7FC00000u; return {f32_from_u32}; }}",
+        "  return bean_decode_e2m1(bean_encode_e2m1_rne(x / s));",
+        "}",
+        f"{qual} float bean_dequant_mxfp4(float v, int e8m0) {{",
+        "  return v * bean_e8m0_scale(e8m0);",
+        "}",
+        f"{qual} float bean_dequant_nvfp4(float v, float s) {{",
+        "  return v * bean_f8e4m3_to_f32(bean_f32_to_f8e4m3(s));",
         "}",
         f"{qual} float bean_quant_f8e4m3(float x, float s) {{",
         f"  if (!(s > 0.0f) || !{'isfinite(s)' if is_gpu else 'std::isfinite(s)'} || !{'isfinite(x)' if is_gpu else 'std::isfinite(x)'}) {{ unsigned int u = 0x7FC00000u; return {f32_from_u32}; }}",
@@ -739,6 +812,12 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"bean_unpack_i4_lo((int)({a}))"
         if e.op == "unpack_i4_hi":
             return f"bean_unpack_i4_hi((int)({a}))"
+        if e.op == "unpack_f4_lo":
+            return f"bean_unpack_f4_lo((int)({a}))"
+        if e.op == "unpack_f4_hi":
+            return f"bean_unpack_f4_hi((int)({a}))"
+        if e.op == "f4e2m1":
+            return f"bean_f4e2m1((float)({a}))"
         if e.op == "sigmoid":
             return f"bean_sigmoid({a})"
         if e.op == "softplus":
@@ -849,6 +928,14 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"bean_dequant((float)({l}), (float)({r}))"
         if e.op == "pack_i4x2":
             return f"bean_pack_i4x2((float)({l}), (float)({r}))"
+        if e.op == "pack_f4e2m1x2":
+            return f"bean_pack_f4e2m1x2((float)({l}), (float)({r}))"
+        if e.op == "quant_f4e2m1":
+            return f"bean_quant_f4e2m1((float)({l}), (float)({r}))"
+        if e.op == "dequant_mxfp4":
+            return f"bean_dequant_mxfp4((float)({l}), (int)({r}))"
+        if e.op == "dequant_nvfp4":
+            return f"bean_dequant_nvfp4((float)({l}), (float)({r}))"
         if e.op == "straight_through":
             return f"({l})"
         if e.op == "floordiv":
@@ -905,7 +992,7 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"bean_f8e4m3_to_f32({e.tensor}[{off}])"
         if e.dtype == "f8e5m2":
             return f"bean_f8e5m2_to_f32({e.tensor}[{off}])"
-        if e.dtype in ("i8", "u8", "i4x2"):
+        if e.dtype in ("i8", "u8", "i4x2", "f4e2m1x2"):
             return f"((int){e.tensor}[{off}])"
         return f"{e.tensor}[{off}]"
     if isinstance(e, KLoadSmem):
@@ -927,7 +1014,7 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"bean_f8e4m3_to_f32({raw_ref})"
         if e.dtype == "f8e5m2":
             return f"bean_f8e5m2_to_f32({raw_ref})"
-        if e.dtype in ("i8", "u8", "i4x2"):
+        if e.dtype in ("i8", "u8", "i4x2", "f4e2m1x2"):
             return f"((int){raw_ref})"
         return raw_ref
     if isinstance(e, KRand):
@@ -1624,7 +1711,7 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                     val = f"(signed char)bean_f32_to_i8_i32((float)({val}))"
                 elif sdt == "u8":
                     val = f"(unsigned char)bean_f32_to_u8_i32((float)({val}))"
-                elif sdt == "i4x2":
+                elif sdt in ("i4x2", "f4e2m1x2"):
                     val = f"(unsigned char)((int)({val}) & 0xFF)"
                 if st.slot_expr is not None:
                     sl = _emit_kexpr(st.slot_expr, smem_offsets, True)
@@ -1705,7 +1792,7 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                     lines.append(f"{pad}{st.tensor}[{off}] = (signed char)bean_f32_to_i8_i32((float)({val}));")
                 elif st.dtype == "u8":
                     lines.append(f"{pad}{st.tensor}[{off}] = (unsigned char)bean_f32_to_u8_i32((float)({val}));")
-                elif st.dtype == "i4x2":
+                elif st.dtype in ("i4x2", "f4e2m1x2"):
                     lines.append(f"{pad}{st.tensor}[{off}] = (unsigned char)((int)({val}) & 0xFF);")
                 else:
                     lines.append(f"{pad}{st.tensor}[{off}] = {val};")
@@ -2340,6 +2427,8 @@ def _emit_gpu(km: KernelModule, kernel_name: str, dialect: str) -> str:
                         lines.append(f"{pad}{_emit_kexpr(sv, smem_offsets, True)} = {rd_c};")
                     # Post-broadcast barrier prevents WAR race on `sm_red` across back-to-back or looped block reductions
                     lines.append(f"{pad}__syncthreads();")
+            elif isinstance(st, KTileScan):
+                _emit_tile_scan_block(st, pad, ind, is_gpu=True, emit_stmts_cb=emit_stmts, lines=lines, smem_offsets=smem_offsets)
             else:
                 raise TypeError(f"Unsupported CUDA KStmt {type(st)}")
 
@@ -2361,9 +2450,20 @@ def emit_rocm(km: KernelModule, kernel_name: str) -> str:
 # 3. Generic CPU Emitter (Pure Walker Over Executable KernelIR + Generic ABI!)
 # ============================================================================
 
+def _kstmts_have_tile_scan(stmts: List[KStmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, KTileScan):
+            return True
+        if isinstance(st, KLoop) and _kstmts_have_tile_scan(st.body):
+            return True
+        if isinstance(st, KIf) and (_kstmts_have_tile_scan(st.then_body) or _kstmts_have_tile_scan(st.else_body)):
+            return True
+    return False
+
+
 def emit_cpu(km: KernelModule, fn_name: str) -> str:
     fp = kernel_ir_fingerprint(km)
-    is_alg = km.program.is_algorithmic
+    is_alg = km.program.is_algorithmic and not _kstmts_have_tile_scan(km.body)
     lines: List[str] = [
         f"// Auto-generated by Bean Generic KernelIR->CPU Backend (C++17 + OpenMP + AVX2/FMA)",
         f"// Program: {km.name} | KernelIR fingerprint: {fp}",
@@ -2772,7 +2872,7 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                         lines.append(f"{pad}{st.tensor}[{off}] = (signed char)bean_f32_to_i8_i32((float)({val}));")
                     elif st.dtype == "u8":
                         lines.append(f"{pad}{st.tensor}[{off}] = (unsigned char)bean_f32_to_u8_i32((float)({val}));")
-                    elif st.dtype == "i4x2":
+                    elif st.dtype in ("i4x2", "f4e2m1x2"):
                         lines.append(f"{pad}{st.tensor}[{off}] = (unsigned char)((int)({val}) & 0xFF);")
                     else:
                         lines.append(f"{pad}{st.tensor}[{off}] = {val};")
@@ -2814,6 +2914,8 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                     lines.append(f"{pad}for (int __dk = 0; __dk < {klen}; ++__dk) {acc} = std::fmaf({_rd_cpu(st.lhs_tensor, loff, st.lhs_dtype)}, {_rd_cpu(st.rhs_tensor, roff, st.rhs_dtype)}, {acc});")
                 else:
                     lines.append(f"{pad}{acc} += bean_dot_simd({st.lhs_tensor} + {loff}, {st.rhs_tensor} + {roff}, {klen}, {st.simd_width});")
+            elif isinstance(st, KTileScan):
+                _emit_tile_scan_block(st, pad, ind, is_gpu=False, emit_stmts_cb=emit_stmts, lines=lines, smem_offsets=smem_offsets)
             else:
                 raise TypeError(f"Unsupported CPU KStmt {type(st)}")
 
@@ -2849,3 +2951,559 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
     lines.append("}")
     lines.append("")
     return "\n".join(lines)
+
+
+# ============================================================================
+# 4. Generic KTileScan Emitter (CPU OpenMP + CUDA/ROCm Sequential / Kogge-Stone / Blelloch)
+# ============================================================================
+
+def _scan_slot_meta(components: Tuple[str, ...]) -> List[Tuple[str, str, str]]:
+    """Return per-state-scalar `(comp, init_lit, unpack_fmt)` metadata."""
+    meta: List[Tuple[str, str, str]] = []
+    for c in components:
+        if c == "Sum":
+            meta.append(("Sum", "0.0f", "{v}"))
+        elif c == "Prod":
+            meta.append(("Prod", "1.0f", "{v}"))
+        elif c == "Max":
+            meta.append(("Max", "-INFINITY", "((({v}) < -1e30f) ? -1e30f : ({v}))"))
+        elif c == "Min":
+            meta.append(("Min", "INFINITY", "((({v}) > 1e30f) ? 1e30f : ({v}))"))
+        elif c in ("LinearRecurrence", "GRNDecay"):
+            meta.append((c + "_a", "1.0f", "{v}"))
+            meta.append((c + "_b", "0.0f", "{v}"))
+        else:
+            raise ValueError(f"Unsupported scan monoid component {c}")
+    return meta
+
+
+def _scan_combine_stmts(
+    components: Tuple[str, ...],
+    has_reset: bool,
+    lf: str, lvals: List[str],
+    rf: str, rvals: List[str],
+    df: str, dvals: List[str],
+    pad: str,
+) -> List[str]:
+    """Emit exact left-to-right noncommutative associative combine `dst = left o right`."""
+    out: List[str] = []
+    spos = 0
+    for c in components:
+        if c == "Sum":
+            expr = f"(({lvals[spos]}) + ({rvals[spos]}))"
+            rhs = f"(({rf}) ? ({rvals[spos]}) : {expr})" if has_reset else expr
+            out.append(f"{pad}{dvals[spos]} = {rhs};")
+            spos += 1
+        elif c == "Prod":
+            expr = f"(({lvals[spos]}) * ({rvals[spos]}))"
+            rhs = f"(({rf}) ? ({rvals[spos]}) : {expr})" if has_reset else expr
+            out.append(f"{pad}{dvals[spos]} = {rhs};")
+            spos += 1
+        elif c == "Max":
+            expr = f"((({lvals[spos]}) >= ({rvals[spos]})) ? ({lvals[spos]}) : ({rvals[spos]}))"
+            rhs = f"(({rf}) ? ({rvals[spos]}) : {expr})" if has_reset else expr
+            out.append(f"{pad}{dvals[spos]} = {rhs};")
+            spos += 1
+        elif c == "Min":
+            expr = f"((({lvals[spos]}) <= ({rvals[spos]})) ? ({lvals[spos]}) : ({rvals[spos]}))"
+            rhs = f"(({rf}) ? ({rvals[spos]}) : {expr})" if has_reset else expr
+            out.append(f"{pad}{dvals[spos]} = {rhs};")
+            spos += 1
+        elif c in ("LinearRecurrence", "GRNDecay"):
+            la, lb = lvals[spos], lvals[spos + 1]
+            ra, rb = rvals[spos], rvals[spos + 1]
+            da, db = dvals[spos], dvals[spos + 1]
+            # (la, lb) o (ra, rb) = (ra * la, ra * lb + rb) -- strictly noncommutative!
+            out.append(f"{pad}{{ float __la = ({la}), __lb = ({lb}), __ra = ({ra}), __rb = ({rb});")
+            if has_reset:
+                out.append(f"{pad}  int __fr = ({rf});")
+                out.append(f"{pad}  {da} = __fr ? __ra : (__ra * __la);")
+                out.append(f"{pad}  {db} = __fr ? __rb : (__ra * __lb + __rb); }}")
+            else:
+                out.append(f"{pad}  {da} = __ra * __la;")
+                out.append(f"{pad}  {db} = __ra * __lb + __rb; }}")
+            spos += 2
+    if has_reset:
+        out.append(f"{pad}{df} = (({lf}) | ({rf}));")
+    return out
+
+
+def _scan_lift_stmts(
+    st: KTileScan,
+    dst_vals: List[str],
+    dst_flag: str,
+    smem_offsets: Dict[str, Tuple[int, int]],
+    is_gpu: bool,
+    pad: str,
+) -> List[str]:
+    """Evaluate `st.input_exprs` (and `reset_expr`) into lifted monoid registers `dst_vals`."""
+    out: List[str] = []
+    spos = 0
+    ipos = 0
+    for c in st.monoid.components:
+        if c in ("Sum", "Prod", "Max", "Min"):
+            ev = _emit_kexpr(st.input_exprs[ipos], smem_offsets, is_gpu)
+            out.append(f"{pad}{dst_vals[spos]} = (float)({ev});")
+            spos += 1
+            ipos += 1
+        elif c == "LinearRecurrence":
+            ea = _emit_kexpr(st.input_exprs[ipos], smem_offsets, is_gpu)
+            eb = _emit_kexpr(st.input_exprs[ipos + 1], smem_offsets, is_gpu)
+            out.append(f"{pad}{dst_vals[spos]} = (float)({ea});")
+            out.append(f"{pad}{dst_vals[spos + 1]} = (float)({eb});")
+            spos += 2
+            ipos += 2
+        elif c == "GRNDecay":
+            eg = _emit_kexpr(st.input_exprs[ipos], smem_offsets, is_gpu)
+            ex = _emit_kexpr(st.input_exprs[ipos + 1], smem_offsets, is_gpu)
+            out.append(f"{pad}{{ float __g = (float)({eg}), __x = (float)({ex}); {dst_vals[spos]} = __g; {dst_vals[spos + 1]} = (1.0f - __g) * __x; }}")
+            spos += 2
+            ipos += 2
+    if st.reset_expr is not None:
+        re_s = _emit_kexpr(st.reset_expr, smem_offsets, is_gpu)
+        out.append(f"{pad}{dst_flag} = ({re_s}) ? 1 : 0;")
+    return out
+
+
+def _emit_tile_scan_block(
+    st: KTileScan,
+    pad: str,
+    ind: int,
+    is_gpu: bool,
+    emit_stmts_cb: Any,
+    lines: List[str],
+    smem_offsets: Dict[str, Tuple[int, int]],
+) -> None:
+    comps = st.monoid.components
+    slot_meta = _scan_slot_meta(comps)
+    ns = len(slot_meta)
+    has_reset = st.reset_expr is not None
+    T = st.bound_dim
+    BS = st.threads_per_cta
+
+    if not is_gpu:
+        # ---- CPU OpenMP Backend: exact std::vector buffers for arbitrary T ----
+        lines.append(f"{pad}{{ // KTileScan ({st.strategy}, {'incl' if st.inclusive else 'excl'}, {'rev' if st.reverse else 'fwd'}, {st.monoid.name})")
+        p2 = pad + "  "
+        p4 = pad + "    "
+        for k, tgt in enumerate(st.target_names):
+            lines.append(f"{p2}std::vector<float> {tgt}((size_t)({T} > 0 ? {T} : 0), 0.0f);")
+        lines.append(f"{p2}if ({T} > 0) {{")
+        if st.strategy == "sequential":
+            for k, (_, init_lit, _) in enumerate(slot_meta):
+                lines.append(f"{p4}float __acc_{k} = {init_lit};")
+            lines.append(f"{p4}for (int __pos = 0; __pos < {T}; ++__pos) {{")
+            t_expr = f"({T} - 1 - __pos)" if st.reverse else "__pos"
+            lines.append(f"{p4}  int {st.scan_var} = {t_expr};")
+            if has_reset:
+                re_s = _emit_kexpr(st.reset_expr, smem_offsets, False)
+                lines.append(f"{p4}  if ({re_s}) {{")
+                for k, (_, init_lit, _) in enumerate(slot_meta):
+                    lines.append(f"{p4}    __acc_{k} = {init_lit};")
+                lines.append(f"{p4}  }}")
+            if not st.inclusive:
+                for k, (_, _, upk) in enumerate(slot_meta):
+                    lines.append(f"{p4}  {st.target_names[k]}[{st.scan_var}] = {upk.format(v=f'__acc_{k}')};")
+            emit_stmts_cb(st.body_stmts, ind + 6)
+            for k in range(ns):
+                lines.append(f"{p4}  float __in_{k} = 0.0f;")
+            if has_reset:
+                lines.append(f"{p4}  int __in_f = 0;")
+            lines.extend(_scan_lift_stmts(st, [f"__in_{k}" for k in range(ns)], "__in_f", smem_offsets, False, p4 + "  "))
+            lines.extend(_scan_combine_stmts(
+                comps, False,
+                "0", [f"__acc_{k}" for k in range(ns)],
+                "0", [f"__in_{k}" for k in range(ns)],
+                "__tmp_f", [f"__acc_{k}" for k in range(ns)],
+                p4 + "  ",
+            ))
+            if st.inclusive:
+                for k, (_, _, upk) in enumerate(slot_meta):
+                    lines.append(f"{p4}  {st.target_names[k]}[{st.scan_var}] = {upk.format(v=f'__acc_{k}')};")
+            lines.append(f"{p4}}}")
+        else:
+            # Parallel-order CPU tree scan (`kogge_stone` or `blelloch`) on exact power-of-2 / T arrays
+            lines.append(f"{p4}int __P = 1; while (__P < {T}) __P <<= 1;")
+            for k, (_, init_lit, _) in enumerate(slot_meta):
+                lines.append(f"{p4}std::vector<float> __orig_{k}(__P, {init_lit});")
+                lines.append(f"{p4}std::vector<float> __buf_{k}(__P, {init_lit});")
+            lines.append(f"{p4}std::vector<int> __orig_f(__P, 0);")
+            lines.append(f"{p4}std::vector<int> __buf_f(__P, 0);")
+            lines.append(f"{p4}for (int __pos = 0; __pos < {T}; ++__pos) {{")
+            t_expr = f"({T} - 1 - __pos)" if st.reverse else "__pos"
+            lines.append(f"{p4}  int {st.scan_var} = {t_expr};")
+            emit_stmts_cb(st.body_stmts, ind + 6)
+            for k in range(ns):
+                lines.append(f"{p4}  float __in_{k} = 0.0f;")
+            lines.append(f"{p4}  int __in_f = 0;")
+            lines.extend(_scan_lift_stmts(st, [f"__in_{k}" for k in range(ns)], "__in_f", smem_offsets, False, p4 + "  "))
+            for k in range(ns):
+                lines.append(f"{p4}  __orig_{k}[__pos] = __in_{k}; __buf_{k}[__pos] = __in_{k};")
+            lines.append(f"{p4}  __orig_f[__pos] = __in_f; __buf_f[__pos] = __in_f;")
+            lines.append(f"{p4}}}")
+            if st.strategy == "kogge_stone":
+                for k, (_, init_lit, _) in enumerate(slot_meta):
+                    lines.append(f"{p4}std::vector<float> __nxt_{k}(__P, {init_lit});")
+                lines.append(f"{p4}std::vector<int> __nxt_f(__P, 0);")
+                lines.append(f"{p4}for (int __d = 1; __d < {T}; __d <<= 1) {{")
+                lines.append(f"{p4}  for (int __i = 0; __i < {T}; ++__i) {{")
+                lines.append(f"{p4}    if (__i >= __d) {{")
+                lines.extend(_scan_combine_stmts(
+                    comps, has_reset,
+                    "__buf_f[__i - __d]", [f"__buf_{k}[__i - __d]" for k in range(ns)],
+                    "__buf_f[__i]", [f"__buf_{k}[__i]" for k in range(ns)],
+                    "__nxt_f[__i]", [f"__nxt_{k}[__i]" for k in range(ns)],
+                    p4 + "      ",
+                ))
+                lines.append(f"{p4}    }} else {{")
+                for k in range(ns):
+                    lines.append(f"{p4}      __nxt_{k}[__i] = __buf_{k}[__i];")
+                if has_reset:
+                    lines.append(f"{p4}      __nxt_f[__i] = __buf_f[__i];")
+                lines.append(f"{p4}    }}")
+                lines.append(f"{p4}  }}")
+                for k in range(ns):
+                    lines.append(f"{p4}  __buf_{k}.swap(__nxt_{k});")
+                if has_reset:
+                    lines.append(f"{p4}  __buf_f.swap(__nxt_f);")
+                lines.append(f"{p4}}}")
+                lines.append(f"{p4}for (int __pos = 0; __pos < {T}; ++__pos) {{")
+                t_expr = f"({T} - 1 - __pos)" if st.reverse else "__pos"
+                lines.append(f"{p4}  int __dst_t = {t_expr};")
+                if st.inclusive:
+                    for k, (_, _, upk) in enumerate(slot_meta):
+                        lines.append(f"{p4}  {st.target_names[k]}[__dst_t] = {upk.format(v=f'__buf_{k}[__pos]')};")
+                else:
+                    cond_id = "(__pos == 0 || __orig_f[__pos])" if has_reset else "(__pos == 0)"
+                    for k, (_, init_lit, upk) in enumerate(slot_meta):
+                        lines.append(f"{p4}  float __ev_{k} = {cond_id} ? ({init_lit}) : __buf_{k}[__pos - 1];")
+                        lines.append(f"{p4}  {st.target_names[k]}[__dst_t] = {upk.format(v=f'__ev_{k}')};")
+                lines.append(f"{p4}}}")
+            else:
+                # Blelloch work-efficient up-sweep + down-sweep preserving exact `(left) o (right)`!
+                lines.append(f"{p4}for (int __d = 1; __d < __P; __d <<= 1) {{")
+                lines.append(f"{p4}  int __step = __d << 1;")
+                lines.append(f"{p4}  for (int __i = 0; __i < __P; __i += __step) {{")
+                lines.append(f"{p4}    int __l = __i + __d - 1, __r = __i + __step - 1;")
+                lines.extend(_scan_combine_stmts(
+                    comps, has_reset,
+                    "__buf_f[__l]", [f"__buf_{k}[__l]" for k in range(ns)],
+                    "__buf_f[__r]", [f"__buf_{k}[__r]" for k in range(ns)],
+                    "__buf_f[__r]", [f"__buf_{k}[__r]" for k in range(ns)],
+                    p4 + "    ",
+                ))
+                lines.append(f"{p4}  }}")
+                lines.append(f"{p4}}}")
+                for k, (_, init_lit, _) in enumerate(slot_meta):
+                    lines.append(f"{p4}__buf_{k}[__P - 1] = {init_lit};")
+                lines.append(f"{p4}__buf_f[__P - 1] = 0;")
+                lines.append(f"{p4}for (int __d = __P >> 1; __d >= 1; __d >>= 1) {{")
+                lines.append(f"{p4}  int __step = __d << 1;")
+                lines.append(f"{p4}  for (int __i = 0; __i < __P; __i += __step) {{")
+                lines.append(f"{p4}    int __l = __i + __d - 1, __r = __i + __step - 1;")
+                for k in range(ns):
+                    lines.append(f"{p4}    float __tl_{k} = __buf_{k}[__l]; __buf_{k}[__l] = __buf_{k}[__r];")
+                lines.append(f"{p4}    int __tl_f = __buf_f[__l]; __buf_f[__l] = __buf_f[__r];")
+                lines.extend(_scan_combine_stmts(
+                    comps, has_reset,
+                    "__buf_f[__r]", [f"__buf_{k}[__r]" for k in range(ns)],
+                    "__tl_f", [f"__tl_{k}" for k in range(ns)],
+                    "__buf_f[__r]", [f"__buf_{k}[__r]" for k in range(ns)],
+                    p4 + "    ",
+                ))
+                lines.append(f"{p4}  }}")
+                lines.append(f"{p4}}}")
+                lines.append(f"{p4}for (int __pos = 0; __pos < {T}; ++__pos) {{")
+                t_expr = f"({T} - 1 - __pos)" if st.reverse else "__pos"
+                lines.append(f"{p4}  int __dst_t = {t_expr};")
+                if st.inclusive:
+                    for k in range(ns):
+                        lines.append(f"{p4}  float __inc_{k} = 0.0f;")
+                    lines.append(f"{p4}  int __inc_f = 0;")
+                    lines.extend(_scan_combine_stmts(
+                        comps, has_reset,
+                        "__buf_f[__pos]", [f"__buf_{k}[__pos]" for k in range(ns)],
+                        "__orig_f[__pos]", [f"__orig_{k}[__pos]" for k in range(ns)],
+                        "__inc_f", [f"__inc_{k}" for k in range(ns)],
+                        p4 + "  ",
+                    ))
+                    for k, (_, _, upk) in enumerate(slot_meta):
+                        lines.append(f"{p4}  {st.target_names[k]}[__dst_t] = {upk.format(v=f'__inc_{k}')};")
+                else:
+                    for k, (_, init_lit, upk) in enumerate(slot_meta):
+                        v_e = f"(__orig_f[__pos] ? ({init_lit}) : __buf_{k}[__pos])" if has_reset else f"__buf_{k}[__pos]"
+                        lines.append(f"{p4}  {st.target_names[k]}[__dst_t] = {upk.format(v=v_e)};")
+                lines.append(f"{p4}}}")
+        lines.append(f"{p2}}}")
+        # Execute post-scan epilogue on CPU
+        if st.epilogue_mode == "per_elem":
+            assert st.epilogue_var is not None
+            lines.append(f"{p2}for (int {st.epilogue_var} = 0; {st.epilogue_var} < {T}; ++{st.epilogue_var}) {{")
+            for tgt in st.target_names:
+                lines.append(f"{p4}float __sc_val_{tgt} = {tgt}[{st.epilogue_var}];")
+            emit_stmts_cb(st.epilogue_stmts, ind + 4)
+            lines.append(f"{p2}}}")
+        else:
+            emit_stmts_cb(st.epilogue_stmts, ind + 2)
+        lines.append(f"{pad}}}")
+        return
+
+    # ---- CUDA / ROCm Backend: Chunked CTA-per-Row Scan (Arbitrary T, Bounded SMEM) ----
+    lines.append(f"{pad}{{ // GPU KTileScan ({st.strategy}, BS={BS}, {'incl' if st.inclusive else 'excl'}, {'rev' if st.reverse else 'fwd'}, {st.monoid.name})")
+    p2 = pad + "  "
+    p4 = pad + "    "
+    lines.append(f"{p2}const int __tid = (int)threadIdx.x;")
+    for k in range(ns):
+        lines.append(f"{p2}__shared__ float __sh_orig_{k}[{BS}];")
+        lines.append(f"{p2}__shared__ float __sh_a_{k}[{BS}];")
+        if st.strategy == "kogge_stone":
+            lines.append(f"{p2}__shared__ float __sh_b_{k}[{BS}];")
+        if st.epilogue_mode == "full_buffer":
+            lines.append(f"{p2}__shared__ float {st.target_names[k]}[{BS}];")
+    lines.append(f"{p2}__shared__ int __sh_orig_f[{BS}];")
+    lines.append(f"{p2}__shared__ int __sh_af[{BS}];")
+    if st.strategy == "kogge_stone":
+        lines.append(f"{p2}__shared__ int __sh_bf[{BS}];")
+    for k, (_, init_lit, _) in enumerate(slot_meta):
+        lines.append(f"{p2}__shared__ float __carry_{k};")
+    lines.append(f"{p2}__shared__ int __carry_f;")
+    lines.append(f"{p2}if (__tid == 0) {{")
+    for k, (_, init_lit, _) in enumerate(slot_meta):
+        lines.append(f"{p4}__carry_{k} = {init_lit};")
+    lines.append(f"{p4}__carry_f = 0;")
+    lines.append(f"{p2}}}")
+    lines.append(f"{p2}__syncthreads();")
+
+    lines.append(f"{p2}for (int __c0 = 0; __c0 < {T}; __c0 += {BS}) {{")
+    lines.append(f"{p4}int __clen = ({T} - __c0 < {BS}) ? ({T} - __c0) : {BS};")
+    lines.append(f"{p4}int __pos = __c0 + __tid;")
+    t_expr_gpu = f"({T} - 1 - __pos)" if st.reverse else "__pos"
+    lines.append(f"{p4}if (__tid < __clen) {{")
+    lines.append(f"{p4}  int {st.scan_var} = {t_expr_gpu};")
+    emit_stmts_cb(st.body_stmts, ind + 6)
+    for k in range(ns):
+        lines.append(f"{p4}  float __in_{k} = 0.0f;")
+    lines.append(f"{p4}  int __in_f = 0;")
+    lines.extend(_scan_lift_stmts(st, [f"__in_{k}" for k in range(ns)], "__in_f", smem_offsets, True, p4 + "  "))
+    for k in range(ns):
+        lines.append(f"{p4}  __sh_orig_{k}[__tid] = __in_{k}; __sh_a_{k}[__tid] = __in_{k};")
+    lines.append(f"{p4}  __sh_orig_f[__tid] = __in_f; __sh_af[__tid] = __in_f;")
+    lines.append(f"{p4}}} else {{")
+    for k, (_, init_lit, _) in enumerate(slot_meta):
+        lines.append(f"{p4}  __sh_orig_{k}[__tid] = {init_lit}; __sh_a_{k}[__tid] = {init_lit};")
+    lines.append(f"{p4}  __sh_orig_f[__tid] = 0; __sh_af[__tid] = 0;")
+    lines.append(f"{p4}}}")
+    lines.append(f"{p4}__syncthreads();")
+
+    if st.strategy == "sequential":
+        lines.append(f"{p4}if (__tid == 0) {{")
+        for k in range(ns):
+            lines.append(f"{p4}  float __run_{k} = __carry_{k};")
+        lines.append(f"{p4}  int __run_f = __carry_f;")
+        lines.append(f"{p4}  for (int __j = 0; __j < __clen; ++__j) {{")
+        if has_reset:
+            lines.append(f"{p4}    if (__sh_orig_f[__j]) {{")
+            for k, (_, init_lit, _) in enumerate(slot_meta):
+                lines.append(f"{p4}      __run_{k} = {init_lit};")
+            lines.append(f"{p4}      __run_f = 1;")
+            lines.append(f"{p4}    }}")
+        if not st.inclusive:
+            for k in range(ns):
+                lines.append(f"{p4}    __sh_a_{k}[__j] = __run_{k};")
+        lines.extend(_scan_combine_stmts(
+            comps, False,
+            "0", [f"__run_{k}" for k in range(ns)],
+            "0", [f"__sh_orig_{k}[__j]" for k in range(ns)],
+            "__tmp_f", [f"__run_{k}" for k in range(ns)],
+            p4 + "    ",
+        ))
+        if st.inclusive:
+            for k in range(ns):
+                lines.append(f"{p4}    __sh_a_{k}[__j] = __run_{k};")
+        lines.append(f"{p4}  }}")
+        for k in range(ns):
+            lines.append(f"{p4}  __carry_{k} = __run_{k};")
+        lines.append(f"{p4}  __carry_f = __run_f;")
+        lines.append(f"{p4}}}")
+        lines.append(f"{p4}__syncthreads();")
+        # Final per-lane unpacked value is already in `__sh_a_k[__tid]`!
+        final_val_exprs = [slot_meta[k][2].format(v=f"__sh_a_{k}[__tid]") for k in range(ns)]
+
+    elif st.strategy == "kogge_stone":
+        lines.append(f"{p4}for (int __d = 1; __d < {BS}; __d <<= 1) {{")
+        lines.append(f"{p4}  if (__tid >= __d) {{")
+        lines.extend(_scan_combine_stmts(
+            comps, has_reset,
+            "__sh_af[__tid - __d]", [f"__sh_a_{k}[__tid - __d]" for k in range(ns)],
+            "__sh_af[__tid]", [f"__sh_a_{k}[__tid]" for k in range(ns)],
+            "__sh_bf[__tid]", [f"__sh_b_{k}[__tid]" for k in range(ns)],
+            p4 + "    ",
+        ))
+        lines.append(f"{p4}  }} else {{")
+        for k in range(ns):
+            lines.append(f"{p4}    __sh_b_{k}[__tid] = __sh_a_{k}[__tid];")
+        if has_reset:
+            lines.append(f"{p4}    __sh_bf[__tid] = __sh_af[__tid];")
+        lines.append(f"{p4}  }}")
+        lines.append(f"{p4}  __syncthreads();")
+        for k in range(ns):
+            lines.append(f"{p4}  __sh_a_{k}[__tid] = __sh_b_{k}[__tid];")
+        if has_reset:
+            lines.append(f"{p4}  __sh_af[__tid] = __sh_bf[__tid];")
+        lines.append(f"{p4}  __syncthreads();")
+        lines.append(f"{p4}}}")
+        # Combine incoming __carry with local inclusive prefix `__sh_a_k[__tid]` (or `[__tid - 1]` for exclusive)
+        for k, (_, init_lit, _) in enumerate(slot_meta):
+            lines.append(f"{p4}float __out_{k} = {init_lit};")
+        lines.append(f"{p4}int __out_f = 0;")
+        if st.inclusive:
+            lines.extend(_scan_combine_stmts(
+                comps, has_reset,
+                "__carry_f", [f"__carry_{k}" for k in range(ns)],
+                "__sh_af[__tid]", [f"__sh_a_{k}[__tid]" for k in range(ns)],
+                "__out_f", [f"__out_{k}" for k in range(ns)],
+                p4,
+            ))
+        else:
+            lines.append(f"{p4}if (__tid == 0) {{")
+            for k, (_, init_lit, _) in enumerate(slot_meta):
+                v_e = f"(__sh_orig_f[0] ? ({init_lit}) : __carry_{k})" if has_reset else f"__carry_{k}"
+                lines.append(f"{p4}  __out_{k} = {v_e};")
+            lines.append(f"{p4}}} else {{")
+            lines.extend(_scan_combine_stmts(
+                comps, has_reset,
+                "__carry_f", [f"__carry_{k}" for k in range(ns)],
+                "__sh_af[__tid - 1]", [f"__sh_a_{k}[__tid - 1]" for k in range(ns)],
+                "__out_f", [f"__out_{k}" for k in range(ns)],
+                p4 + "  ",
+            ))
+            if has_reset:
+                lines.append(f"{p4}  if (__sh_orig_f[__tid]) {{")
+                for k, (_, init_lit, _) in enumerate(slot_meta):
+                    lines.append(f"{p4}    __out_{k} = {init_lit};")
+                lines.append(f"{p4}  }}")
+            lines.append(f"{p4}}}")
+        lines.append(f"{p4}__syncthreads();")
+        lines.append(f"{p4}if (__tid == __clen - 1) {{")
+        for k in range(ns):
+            lines.append(f"{p4}  float __nc_{k} = 0.0f;")
+        lines.append(f"{p4}  int __nc_f = 0;")
+        lines.extend(_scan_combine_stmts(
+            comps, has_reset,
+            "__carry_f", [f"__carry_{k}" for k in range(ns)],
+            "__sh_af[__clen - 1]", [f"__sh_a_{k}[__clen - 1]" for k in range(ns)],
+            "__nc_f", [f"__nc_{k}" for k in range(ns)],
+            p4 + "  ",
+        ))
+        for k in range(ns):
+            lines.append(f"{p4}  __carry_{k} = __nc_{k};")
+        lines.append(f"{p4}  __carry_f = __nc_f;")
+        lines.append(f"{p4}}}")
+        lines.append(f"{p4}__syncthreads();")
+        final_val_exprs = [slot_meta[k][2].format(v=f"__out_{k}") for k in range(ns)]
+
+    else:
+        # GPU Blelloch work-efficient up-sweep + down-sweep on power-of-2 BS!
+        lines.append(f"{p4}for (int __d = 1; __d < {BS}; __d <<= 1) {{")
+        lines.append(f"{p4}  int __step = __d << 1;")
+        lines.append(f"{p4}  if (((__tid + 1) & (__step - 1)) == 0) {{")
+        lines.append(f"{p4}    int __l = __tid - __d;")
+        lines.extend(_scan_combine_stmts(
+            comps, has_reset,
+            "__sh_af[__l]", [f"__sh_a_{k}[__l]" for k in range(ns)],
+            "__sh_af[__tid]", [f"__sh_a_{k}[__tid]" for k in range(ns)],
+            "__sh_af[__tid]", [f"__sh_a_{k}[__tid]" for k in range(ns)],
+            p4 + "    ",
+        ))
+        lines.append(f"{p4}  }}")
+        lines.append(f"{p4}  __syncthreads();")
+        lines.append(f"{p4}}}")
+        for k in range(ns):
+            lines.append(f"{p4}float __ctot_{k} = 0.0f;")
+        lines.append(f"{p4}int __ctot_f = 0;")
+        lines.append(f"{p4}if (__tid == {BS - 1}) {{")
+        for k, (_, init_lit, _) in enumerate(slot_meta):
+            lines.append(f"{p4}  __ctot_{k} = __sh_a_{k}[{BS - 1}]; __sh_a_{k}[{BS - 1}] = {init_lit};")
+        lines.append(f"{p4}  __ctot_f = __sh_af[{BS - 1}]; __sh_af[{BS - 1}] = 0;")
+        lines.append(f"{p4}}}")
+        lines.append(f"{p4}__syncthreads();")
+        lines.append(f"{p4}for (int __d = {BS >> 1}; __d >= 1; __d >>= 1) {{")
+        lines.append(f"{p4}  int __step = __d << 1;")
+        lines.append(f"{p4}  if (((__tid + 1) & (__step - 1)) == 0) {{")
+        lines.append(f"{p4}    int __l = __tid - __d;")
+        for k in range(ns):
+            lines.append(f"{p4}    float __tl_{k} = __sh_a_{k}[__l]; __sh_a_{k}[__l] = __sh_a_{k}[__tid];")
+        lines.append(f"{p4}    int __tl_f = __sh_af[__l]; __sh_af[__l] = __sh_af[__tid];")
+        lines.extend(_scan_combine_stmts(
+            comps, has_reset,
+            "__sh_af[__tid]", [f"__sh_a_{k}[__tid]" for k in range(ns)],
+            "__tl_f", [f"__tl_{k}" for k in range(ns)],
+            "__sh_af[__tid]", [f"__sh_a_{k}[__tid]" for k in range(ns)],
+            p4 + "    ",
+        ))
+        lines.append(f"{p4}  }}")
+        lines.append(f"{p4}  __syncthreads();")
+        lines.append(f"{p4}}}")
+        # Combine incoming __carry with exclusive `__sh_a[__tid]` -> `__pre`, then inclusive or exclusive
+        for k in range(ns):
+            lines.append(f"{p4}float __pre_{k} = 0.0f; float __out_{k} = 0.0f;")
+        lines.append(f"{p4}int __pre_f = 0; int __out_f = 0;")
+        lines.extend(_scan_combine_stmts(
+            comps, has_reset,
+            "__carry_f", [f"__carry_{k}" for k in range(ns)],
+            "__sh_af[__tid]", [f"__sh_a_{k}[__tid]" for k in range(ns)],
+            "__pre_f", [f"__pre_{k}" for k in range(ns)],
+            p4,
+        ))
+        if st.inclusive:
+            lines.extend(_scan_combine_stmts(
+                comps, has_reset,
+                "__pre_f", [f"__pre_{k}" for k in range(ns)],
+                "__sh_orig_f[__tid]", [f"__sh_orig_{k}[__tid]" for k in range(ns)],
+                "__out_f", [f"__out_{k}" for k in range(ns)],
+                p4,
+            ))
+        else:
+            for k, (_, init_lit, _) in enumerate(slot_meta):
+                v_e = f"(__sh_orig_f[__tid] ? ({init_lit}) : __pre_{k})" if has_reset else f"__pre_{k}"
+                lines.append(f"{p4}__out_{k} = {v_e};")
+        lines.append(f"{p4}__syncthreads();")
+        lines.append(f"{p4}if (__tid == {BS - 1}) {{")
+        for k in range(ns):
+            lines.append(f"{p4}  float __nc_{k} = 0.0f;")
+        lines.append(f"{p4}  int __nc_f = 0;")
+        lines.extend(_scan_combine_stmts(
+            comps, has_reset,
+            "__carry_f", [f"__carry_{k}" for k in range(ns)],
+            "__ctot_f", [f"__ctot_{k}" for k in range(ns)],
+            "__nc_f", [f"__nc_{k}" for k in range(ns)],
+            p4 + "  ",
+        ))
+        for k in range(ns):
+            lines.append(f"{p4}  __carry_{k} = __nc_{k};")
+        lines.append(f"{p4}  __carry_f = __nc_f;")
+        lines.append(f"{p4}}}")
+        lines.append(f"{p4}__syncthreads();")
+        final_val_exprs = [slot_meta[k][2].format(v=f"__out_{k}") for k in range(ns)]
+
+    if st.epilogue_mode == "per_elem":
+        assert st.epilogue_var is not None
+        lines.append(f"{p4}if (__tid < __clen) {{")
+        lines.append(f"{p4}  int {st.epilogue_var} = {t_expr_gpu};")
+        for k, tgt in enumerate(st.target_names):
+            lines.append(f"{p4}  float __sc_val_{tgt} = {final_val_exprs[k]};")
+        emit_stmts_cb(st.epilogue_stmts, ind + 6)
+        lines.append(f"{p4}}}")
+        lines.append(f"{p4}__syncthreads();")
+        lines.append(f"{p2}}}")
+    else:
+        lines.append(f"{p4}if (__tid < __clen && {t_expr_gpu} < {BS}) {{")
+        for k, tgt in enumerate(st.target_names):
+            lines.append(f"{p4}  {tgt}[{t_expr_gpu}] = {final_val_exprs[k]};")
+        lines.append(f"{p4}}}")
+        lines.append(f"{p4}__syncthreads();")
+        lines.append(f"{p2}}}")
+        lines.append(f"{p2}if (__tid == 0) {{")
+        emit_stmts_cb(st.epilogue_stmts, ind + 4)
+        lines.append(f"{p2}}}")
+    lines.append(f"{pad}}}")

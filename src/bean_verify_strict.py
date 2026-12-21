@@ -136,7 +136,9 @@ def _dtype_to_lean(dt: str) -> str:
         "u64": "DType.u64",
         "bool": "DType.bool",
     }
-    return m.get(dt, "DType.f32")
+    if dt not in m:
+        raise ValueError(f"Unsupported DType in strict_v1 (fail-closed): {dt!r}")
+    return m[dt]
 
 
 def _precision_tag_to_lean(tag: str) -> str:

@@ -58,6 +58,7 @@ BEAN_TO_TORCH_DTYPE: Dict[str, torch.dtype] = {
     "i8": torch.int8,
     "u8": torch.uint8,
     "i4x2": torch.uint8,
+    "f4e2m1x2": torch.uint8,
     "i32": torch.int32,
 }
 
@@ -81,6 +82,7 @@ _BEAN_C_DTYPE: Dict[str, str] = {
     "i8": "signed char",
     "u8": "unsigned char",
     "i4x2": "unsigned char",
+    "f4e2m1x2": "unsigned char",
     "i32": "int",
 }
 
@@ -697,7 +699,6 @@ def register_bean_op(
 
         atomic_outs = set(km.launch.atomic_outputs)
         outs: List[torch.Tensor] = []
-        any_empty = False
         for p in out_params:
             shape = tuple(int(s) if s.isdigit() else int(dims[s]) for s in p.shape)
             dt = expected_out_torch_dtypes[p.name]
@@ -705,11 +706,12 @@ def register_bean_op(
                 ot = torch.zeros(shape, dtype=dt, device=dev)
             else:
                 ot = torch.empty(shape, dtype=dt, device=dev)
-            if ot.numel() == 0:
-                any_empty = True
             outs.append(ot)
 
-        if any_empty:
+        # Only short-circuit when EVERY output tensor is empty; if any output is
+        # non-empty (e.g. a [10] reduction alongside a [10, 0] tensor), we MUST
+        # execute the kernel so the non-empty outputs are properly initialised!
+        if outs and all(ot.numel() == 0 for ot in outs):
             return outs[0] if len(outs) == 1 else tuple(outs)
 
         keepalive: List[Any] = []

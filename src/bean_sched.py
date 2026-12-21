@@ -302,8 +302,29 @@ class ScheduleSchema:
 def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
     """Generate candidate per-node knobs strictly from TypedProgram AST structure."""
     prog = tp.program
+    # Allow top-level 1D `let ... = tile_scan ...; par ...` (even with `if` inside epilogue, e.g. stream compaction!)
+    top_scan_lets = [s for s in prog.body if isinstance(s, LetStmt) and isinstance(s.rhs, ScanFoldExpr)]
+    if top_scan_lets and not prog.states and not prog.oracles:
+        if len(top_scan_lets) != 1 or not isinstance(prog.body[-1], ParStmt):
+            raise BeanCompileError("Top-level tile_scan kernel must have 1 tile_scan followed by a par epilogue")
+        sf = top_scan_lets[0].rhs
+        assert isinstance(sf, ScanFoldExpr)
+        knobs: List[KnobSpec] = []
+        if target in ("cuda", "rocm"):
+            if target == "rocm":
+                knobs.append(KnobSpec(sf.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
+            knobs.append(KnobSpec(sf.node_id, "scan_strategy", ["sequential", "kogge_stone", "blelloch"], default_idx=0, scope=target))
+            knobs.append(KnobSpec(sf.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
+            knobs.append(KnobSpec(sf.node_id, "threads_per_cta", [64, 128, 256, 512], default_idx=2, scope=target))
+        else:
+            knobs.append(KnobSpec(sf.node_id, "scan_strategy", ["sequential", "kogge_stone", "blelloch"], default_idx=0, scope="cpu"))
+            knobs.append(KnobSpec(sf.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
+            knobs.append(KnobSpec(sf.node_id, "threads", [1, 4, 8, 16], default_idx=2, scope="cpu"))
+        return knobs
+
     if prog.is_algorithmic:
         return []
+
     if (
         not prog.body
         or not isinstance(prog.body[-1], ParStmt)
@@ -391,6 +412,25 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
 
     outer_pars, inner_body = unwrap_outer_pars(p0)
 
+    # Pattern 6: Batched `par ... { let ... = tile_scan ...; ... }`
+    scan_lets = [st for st in inner_body if isinstance(st, LetStmt) and isinstance(st.rhs, ScanFoldExpr)]
+    if scan_lets:
+        if len(scan_lets) != 1:
+            raise BeanCompileError(f"Expected 1 tile_scan per block, found {len(scan_lets)}")
+        sf = scan_lets[0].rhs
+        assert isinstance(sf, ScanFoldExpr)
+        if target in ("cuda", "rocm"):
+            if target == "rocm":
+                knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
+            knobs.append(KnobSpec(sf.node_id, "scan_strategy", ["sequential", "kogge_stone", "blelloch"], default_idx=0, scope=target))
+            knobs.append(KnobSpec(sf.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
+            knobs.append(KnobSpec(sf.node_id, "threads_per_cta", [64, 128, 256, 512], default_idx=2, scope=target))
+        else:
+            knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
+            knobs.append(KnobSpec(sf.node_id, "scan_strategy", ["sequential", "kogge_stone", "blelloch"], default_idx=0, scope="cpu"))
+            knobs.append(KnobSpec(sf.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope="cpu"))
+        return knobs
+
     # Pattern 4: Vector-valued tile_fold (OnlineSoftmax(D) / SumVec(D))
     vec_folds = [
         st.rhs for st in inner_body
@@ -418,7 +458,9 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             knobs.append(KnobSpec(p0.node_id, "cta_order", ["row", "persistent", "rev_causal", "gqa_swizzle"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
             if has_low_p4:
                 for f in vec_folds:
-                    knobs.append(KnobSpec(f.node_id, "head_dim_tile", [64, 128], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(f.node_id, "head_dim_tile", [64, 128, 32], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(f.node_id, "kv_buf_mode", ["pipe_3slab", "sync_2slab", "dbl_4slab"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                knobs.append(KnobSpec(p0.node_id, "launch_min_ctas", [0, 1, 2, 3, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
             for f in vec_folds:
@@ -619,7 +661,10 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
             for v in k.values:
                 s = dict(base)
                 s[k.key] = v
-                km = lower_typed_program(tp, target, s, [0] * len(raw_knobs))
+                try:
+                    km = lower_typed_program(tp, target, s, [0] * len(raw_knobs))
+                except BeanCompileError:
+                    continue
                 fps.add(kernel_ir_fingerprint(km))
             if len(fps) > 1:
                 is_active = True

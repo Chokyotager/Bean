@@ -426,6 +426,7 @@ class EvalRecord:
     novelty_score: float = 0.0
     coverage_gain: int = 0
     is_held_out: bool = False
+    equiv_status: str = "equivalent"  # "equivalent" | "non_equivalent" | "unknown_equivalence"
 
 
 @dataclass
@@ -3523,6 +3524,7 @@ class BeanFuzzEngine:
 
         _, sched_dict, q_vec = self.pop_b.materialize(tp, sched_ind, self.rng)
         km_orig = lower_typed_program(tp, compile_target, sched_dict, q_vec)
+        orig_code = self._emit_for_target(km_orig, target, prog.name)
         km_mut = copy.deepcopy(km_orig)
 
         applied_ops: List[str] = []
@@ -3576,12 +3578,27 @@ class BeanFuzzEngine:
         elif sb_res is not None and not sb_res.ok:
             max_diff = float("inf")
 
-        # Equivalence classification
-        if not applied_ops:
+        # Equivalence classification:
+        # 1. Detect restored/no-op mutations (e.g. applying an operand swap twice restores the
+        #    original KIR and emitted source identically!).
+        # 2. Never classify an unexecuted mutation as non-equivalent without independent evidence;
+        #    use `unknown_equivalence` so valid verifier acceptances do not become false counterexamples!
+        restored_identical = (km_mut == km_orig) and (gen_code == orig_code)
+        executed_ok = (sb_res is not None and sb_res.ok)
+        oracle_disagrees_pre = (
+            (bool(expected_outputs) and bool(actual_outputs) and max_diff > tol)
+            or (sb_res is not None and not sb_res.canary_ok)
+        )
+        if not applied_ops or restored_identical:
             is_equiv = True
+            equiv_status = "equivalent"
+        elif oracle_disagrees_pre:
+            is_equiv = False
+            equiv_status = "non_equivalent"
         elif all(op in EQUIVALENT_MUTATION_OPS for op in applied_ops) and max_diff <= tol:
             is_equiv = True
-        elif sb_res is not None and sb_res.ok and max_diff <= tol:
+            equiv_status = "equivalent"
+        elif executed_ok and max_diff <= tol:
             # Verify across a second distinct Pop F input shape to avoid accidental coincidence!
             inp2 = InputShapeIndividual("equiv_chk2", "prime_tiny", "normal", None, seed=inp_obj.seed + 997)
             dims2, inputs2 = self.pop_f.materialize_dims_and_inputs(tp, inp2, default_dims=src_ind.default_dims)
@@ -3590,8 +3607,15 @@ class BeanFuzzEngine:
             )
             is_equiv = eq_res.is_equivalent
             max_diff = max(max_diff, eq_res.max_abs_diff)
-        else:
+            equiv_status = "equivalent" if is_equiv else "non_equivalent"
+        elif sched_ind.invalid_probe:
             is_equiv = False
+            equiv_status = "non_equivalent"
+        else:
+            # Mutation was NOT successfully executed against the oracle (e.g. run_native_exec=False,
+            # target without local GPU/ROCm execution, or compile failure): equivalence is UNKNOWN!
+            is_equiv = False
+            equiv_status = "unknown_equivalence"
 
         # Run strict_v1 verifier (skip triton preview which has no Lean target cert -> fail-closed!)
         v_ok: Optional[bool] = None
@@ -3620,13 +3644,13 @@ class BeanFuzzEngine:
         defect_class = "benign_or_no_op"
         score = 10.0
 
-        if v_ok is True and (oracle_disagrees or (not is_equiv and applied_ops)):
-            # HIGHEST PRIORITY (1000.0): SOUNDNESS COUNTEREXAMPLE!
+        if v_ok is True and (oracle_disagrees or (equiv_status == "non_equivalent" and applied_ops and not restored_identical)):
+            # HIGHEST PRIORITY (1000.0): Independently established SOUNDNESS COUNTEREXAMPLE!
             defect_class = "soundness_counterexample"
             score = SCORE_SOUNDNESS_COUNTEREXAMPLE
             self.metrics.soundness_counterexamples += 1
             self.metrics.verifier_false_acceptances += 1
-            if not is_equiv and applied_ops:
+            if equiv_status == "non_equivalent" and applied_ops and not restored_identical:
                 self.metrics.non_equiv_mutations_tested += 1
                 self.metrics.surviving_non_equiv_mutations += 1
         elif timed_out or crashed or (not canary_ok):
@@ -3638,12 +3662,15 @@ class BeanFuzzEngine:
             score = SCORE_HIGH_SEVERITY
             self.metrics.high_severity_findings += 1
             self.metrics.verifier_false_acceptances += 1
-        elif applied_ops and is_equiv and v_ok is False and all(op in EQUIVALENT_MUTATION_OPS for op in applied_ops):
-            # Provably semantically equivalent commutative mutation rejected -> track false rejection!
+        elif applied_ops and is_equiv and v_ok is False and (restored_identical or all(op in EQUIVALENT_MUTATION_OPS for op in applied_ops)):
+            # Provably semantically equivalent mutation rejected -> track false rejection!
             defect_class = "equiv_false_rejection"
             score = SCORE_HIGH_SEVERITY
             self.metrics.verifier_false_rejections += 1
-        elif applied_ops and not is_equiv:
+        elif applied_ops and equiv_status == "unknown_equivalence":
+            defect_class = "unknown_equivalence_accepted" if v_ok is True else "unknown_equivalence_rejected"
+            score = 5.0
+        elif applied_ops and equiv_status == "non_equivalent":
             if v_ok is False:
                 self.metrics.non_equiv_mutations_tested += 1
                 self.metrics.non_equiv_mutations_killed += 1
@@ -3652,7 +3679,7 @@ class BeanFuzzEngine:
             else:
                 defect_class = "non_equiv_differential_divergence"
                 score = SCORE_MEDIUM_SEVERITY
-        elif not applied_ops and v_ok is True:
+        elif (not applied_ops or restored_identical) and v_ok is True:
             defect_class = "baseline_verified_ok"
             score = 25.0
 
@@ -3712,6 +3739,7 @@ class BeanFuzzEngine:
             novelty_score=nov,
             coverage_gain=cov_gain,
             is_held_out=is_held_out,
+            equiv_status=equiv_status,
         )
         return rec
 

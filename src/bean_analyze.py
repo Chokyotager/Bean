@@ -14,7 +14,7 @@ from bean_kir import (
     KBinOp, KBlockReduce, KCtaBarrier, KDeclArray, KDeclScalar, KDeclSmem,
     KEarlyReturn, KExpr, KFma, KIf, KLetExpr, KLit, KLoadGmem, KLoadSmem,
     KLoop, KMonoidCombine, KMonoidInit, KOracleCall, KPopOp, KRand, KSafeIdx,
-    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaGrid, KTcMmaTile, KUnOp,
+    KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaGrid, KTcMmaTile, KTileScan, KUnOp,
     KVar, KVecLoadPack, KVecStorePack, KWarpReduce, KernelModule,
     OutputOwnership, SwizzleSpec,
 )
@@ -278,6 +278,13 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                 wmask = "0xFFFFFFFFFFFFFFFF" if st.warp_size == 64 else "0xFFFFFFFF"
                 sync_ops.append(f"(.warpShuffle {wmask})")
                 record_prec(f"tc_mma_{st.dtype}", f"Multi-warp Matrix Core MMA ({st.mma_m}x{st.mma_n}x{st.mma_k}) uses {st.dtype} inputs with f32 accum")
+            elif isinstance(st, KTileScan):
+                if st.strategy in ("kogge_stone", "blelloch"):
+                    sync_ops.append("(.ctaBarrier .ctaUniform)")
+                    if st.fast_math:
+                        record_prec(f"tile_scan_{st.strategy}", f"Parallel {st.strategy} scan reassociates floating-point monoid {st.monoid.name}")
+                walk(st.body_stmts)
+                walk(st.epilogue_stmts)
             elif isinstance(st, KVecLoadPack):
                 vec_widths.add(st.vec_width)
             elif isinstance(st, KVecStorePack):

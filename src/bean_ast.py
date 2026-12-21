@@ -115,6 +115,8 @@ class ScanFoldExpr(Expr):
     body_stmts: List[Stmt]
     result: Expr
     reset_cond: Optional[Expr] = None
+    inclusive: bool = True
+    reverse: bool = False
 
 
 @dataclass(eq=True)
@@ -488,7 +490,7 @@ class BeanParser:
     def parse_expr(self) -> Expr:
         if self.peek().text == "tile_fold":
             return self.parse_tile_fold()
-        if self.peek().text == "scan_fold":
+        if self.peek().text in ("scan_fold", "tile_scan"):
             return self.parse_scan_fold()
         return self.parse_binop(1)
 
@@ -538,16 +540,31 @@ class BeanParser:
         return TileFoldExpr(nid, var, bound, monoid, body_stmts, res)
 
     def parse_scan_fold(self) -> ScanFoldExpr:
-        self.eat("scan_fold")
+        kw = self.eat("IDENT").text
+        if kw not in ("scan_fold", "tile_scan"):
+            raise BeanCompileError(f"Expected scan_fold or tile_scan, got {kw!r}")
         nid = self._fresh("sf")
+        inclusive = True
+        reverse = False
+        # Optional modifiers in either order: `inclusive` | `exclusive`, `forward` | `reverse`
+        while self.peek().text in ("inclusive", "exclusive", "forward", "reverse"):
+            mod = self.eat("IDENT").text
+            if mod == "inclusive":
+                inclusive = True
+            elif mod == "exclusive":
+                inclusive = False
+            elif mod == "forward":
+                reverse = False
+            elif mod == "reverse":
+                reverse = True
         var = self.eat("IDENT").text
         self.eat("in")
         self.eat("0")
         self.eat("DOTDOT")
         bound = self.eat("IDENT").text
         reset_cond: Optional[Expr] = None
-        if self.peek().text == "reset":
-            self.eat("reset")
+        if self.peek().text in ("reset", "reset_if"):
+            self.eat("IDENT")
             reset_cond = self.parse_binop(1)
         self.eat("using")
         monoid = self.parse_monoid_name()
@@ -557,7 +574,10 @@ class BeanParser:
             body_stmts.append(self.parse_stmt())
         res = self.parse_expr()
         self.eat("}")
-        return ScanFoldExpr(nid, var, bound, monoid, body_stmts, res, reset_cond=reset_cond)
+        return ScanFoldExpr(
+            nid, var, bound, monoid, body_stmts, res,
+            reset_cond=reset_cond, inclusive=inclusive, reverse=reverse,
+        )
 
     def parse_monoid_name(self) -> str:
         t = self.peek()
@@ -658,7 +678,9 @@ class BeanParser:
                     return SortExpr(name, args[0])
                 if name in (
                     "max", "min", "floordiv", "idiv", "mod", "pow",
-                    "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "dequant", "pack_i4x2",
+                    "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "quant_f4e2m1",
+                    "dequant", "dequant_mxfp4", "dequant_nvfp4",
+                    "pack_i4x2", "pack_f4e2m1x2",
                     "straight_through",
                     "bit_and", "bit_or", "bit_xor", "shl", "shr",
                 ):

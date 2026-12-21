@@ -149,11 +149,28 @@ def cmd_compile(args: argparse.Namespace) -> int:
         }
     tp = typecheck_program(prog)
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    valid_targets = ("cpu", "cuda", "rocm", "lean", "pytorch", "triton")
+    if not targets:
+        print(
+            "[beanc] ERROR: --targets must specify at least one compilation target "
+            f"(valid targets: {', '.join(valid_targets)}).",
+            file=sys.stderr,
+        )
+        return 1
+    unknown_tgts = [t for t in targets if t not in valid_targets]
+    if unknown_tgts:
+        print(
+            f"[beanc] ERROR: unknown compilation target(s) {unknown_tgts} "
+            f"(valid targets: {', '.join(valid_targets)}).",
+            file=sys.stderr,
+        )
+        return 1
     if getattr(args, "verify_strict", False):
         # Fail closed for any emitted target without a Lean 4 TargetValidator certificate!
-        if "pytorch" in targets:
+        if "pytorch" in targets or "triton" in targets:
+            bad = [t for t in targets if t in ("pytorch", "triton")]
             print(
-                "[beanc] STRICT VERIFICATION (strict_v1) FAILED: target 'pytorch' has no Lean 4 "
+                f"[beanc] STRICT VERIFICATION (strict_v1) FAILED: target(s) {bad} have no Lean 4 "
                 "TargetValidator certificate (fail-closed).",
                 file=sys.stderr,
             )
@@ -198,6 +215,13 @@ def cmd_compile(args: argparse.Namespace) -> int:
         py_path.write_text(emit_pytorch(tp), encoding="utf-8")
         manifest["targets"]["pytorch"] = {"path": str(py_path), "function": prog.name}
         print(f"[beanc] wrote PyTorch:     {py_path}")
+
+    if "triton" in targets:
+        from bean_emit_triton import emit_triton
+        tr_path = out_dir / f"{prog.name}_triton.py"
+        tr_path.write_text(emit_triton(tp, prog.name), encoding="utf-8")
+        manifest["targets"]["triton"] = {"path": str(tr_path), "function": f"run_{prog.name}"}
+        print(f"[beanc] wrote Triton:      {tr_path}")
 
     for et in exec_targets:
         schema = derive_schedule_schema(tp, target=et, prune_inactive=True)
@@ -363,6 +387,12 @@ def cmd_compile(args: argparse.Namespace) -> int:
                 for line in res.stdout.strip().splitlines():
                     print(f"        {line}")
 
+    if not manifest["targets"]:
+        print(
+            "[beanc] ERROR: compilation produced an empty target manifest; refusing to report success.",
+            file=sys.stderr,
+        )
+        return 1
     if opt_info is not None:
         manifest["optimization"] = opt_info
     manifest_path = out_dir / f"{prog.name}_manifest.json"

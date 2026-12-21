@@ -35,6 +35,7 @@ _TORCH_DTYPE = {
     "i8": "torch.int8",
     "u8": "torch.uint8",
     "i4x2": "torch.uint8",
+    "f4e2m1x2": "torch.uint8",
     "i32": "torch.int32",
 }
 
@@ -346,7 +347,7 @@ class _ParallelPyTorchEmitter:
         else:
             param = self.tp.input_map[e.tensor]
             base = f"{e.tensor}.float()" if param.dtype in ("f16", "bf16", "f32", "f8e4m3", "f8e5m2") else f"{e.tensor}.to(torch.int64)"
-            kind = "i32" if param.dtype in ("i32", "i8", "u8", "i4x2") else "f32"
+            kind = "i32" if param.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2") else "f32"
 
         # Fast path: all indices are distinct active loop variables, static ints, or trailing `:` slice
         simple_axes: List[str] = []
@@ -580,6 +581,18 @@ class _ParallelPyTorchEmitter:
             if e.op == "unpack_i4_hi":
                 t = self._to_tensor(ac, aa, ak)
                 return (f"((((({t}).to(torch.int32) >> 4) & 0xF) ^ 8) - 8)", aa, "i32")
+            if e.op == "unpack_f4_lo":
+                self.needs_tensor_helpers = True
+                t = self._to_tensor(ac, aa, ak)
+                return (f"_bean_decode_e2m1(({t}).to(torch.int64) & 0xF)", aa, "f32")
+            if e.op == "unpack_f4_hi":
+                self.needs_tensor_helpers = True
+                t = self._to_tensor(ac, aa, ak)
+                return (f"_bean_decode_e2m1((({t}).to(torch.int64) >> 4) & 0xF)", aa, "f32")
+            if e.op == "f4e2m1":
+                self.needs_tensor_helpers = True
+                t = self._to_tensor(ac, aa, ak)
+                return (f"_bean_f4e2m1({t})", aa, "f32")
             if e.op in ("isfinite", "isnan", "isinf"):
                 t = self._to_tensor(ac, aa, ak) if not aa else ac
                 return (f"torch.{e.op}({t})", aa, "bool")
@@ -751,6 +764,26 @@ class _ParallelPyTorchEmitter:
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
                 return (f"((torch.clamp(_bean_round(torch.where(torch.isnan(({lt}).float()), 0.0, ({lt}).float())), -8.0, 7.0).to(torch.int32) & 0xF) | ((torch.clamp(_bean_round(torch.where(torch.isnan(({rt}).float()), 0.0, ({rt}).float())), -8.0, 7.0).to(torch.int32) & 0xF) << 4))", out_ax, "i32")
+            if e.op == "pack_f4e2m1x2":
+                self.needs_tensor_helpers = True
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"_bean_pack_f4e2m1x2({lt}, {rt})", out_ax, "i32")
+            if e.op == "quant_f4e2m1":
+                self.needs_tensor_helpers = True
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"_bean_quant_f4e2m1({lt}, {rt})", out_ax, "f32")
+            if e.op == "dequant_mxfp4":
+                self.needs_tensor_helpers = True
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"(({lt}).float() * _bean_e8m0_scale({rt}))", out_ax, "f32")
+            if e.op == "dequant_nvfp4":
+                self.needs_tensor_helpers = True
+                lt = self._to_tensor(la_al, out_ax if la else (), lk)
+                rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
+                return (f"(({lt}).float() * torch.clamp(({rt}).float(), -448.0, 448.0).to(torch.float8_e4m3fn).float())", out_ax, "f32")
             if e.op == "straight_through":
                 lt = self._to_tensor(la_al, out_ax if la else (), lk)
                 rt = self._to_tensor(ra_al, out_ax if ra else (), rk)
@@ -1671,7 +1704,7 @@ class _ParallelPyTorchEmitter:
             if out_p.dtype == "u8":
                 self.needs_tensor_helpers = True
                 return f"torch.clamp(_bean_round(torch.where(torch.isnan(({expr_s}).float()), 0.0, ({expr_s}).float())), 0.0, 255.0).to({dt})"
-            if out_p.dtype == "i4x2":
+            if out_p.dtype in ("i4x2", "f4e2m1x2"):
                 return f"(({expr_s}).to(torch.int32) & 0xFF).to({dt})"
             return f"({expr_s}).to({dt})"
 
@@ -1699,63 +1732,140 @@ class _ParallelPyTorchEmitter:
         minfo = self.tp.monoids[sf.node_id]
         self.var_dim[sf.var] = sf.bound
         fold_axes = outer_axes + (sf.var,)
-        self.lines.append(f"    # scan_fold {sf.var} in 0..{sf.bound} using {sf.monoid}")
-        # Evaluate body expressions across full scan axis
+        self.lines.append(
+            f"    # tile_scan {'inclusive' if sf.inclusive else 'exclusive'} "
+            f"{'reverse' if sf.reverse else 'forward'} {sf.var} in 0..{sf.bound} using {sf.monoid}"
+        )
         for bst in sf.body_stmts:
             assert isinstance(bst, LetStmt)
             ec, ea, ek = self._emit_expr(bst.rhs, fold_axes)
             self.lines.append(f"    {bst.targets[0]} = {ec}")
             self.var_axes[bst.targets[0]] = ea
             self.var_kind[bst.targets[0]] = ek
-        rc, ra, rk = self._emit_expr(sf.result, fold_axes)
-        # Fast vectorized cumsum when unconditional Sum scan
-        if minfo.components == ("Sum",) and sf.reset_cond is None and sf.var in ra:
-            d_ax = ra.index(sf.var)
-            rem = tuple(ax for ax in ra if ax != sf.var)
-            self.lines.append(f"    {targets[0]} = torch.cumsum({rc}, dim={d_ax})")
-            if d_ax != len(ra) - 1:
-                self.lines.append(f"    {targets[0]} = {targets[0]}.movedim({d_ax}, -1)")
-            self.var_axes[targets[0]] = rem + ("__vec__",)
-            self.var_kind[targets[0]] = f"vec:{sf.bound}"
-            return
-        # General sequential segmented scan over 0..bound (handles reset_cond & Sum/Max/Min!)
+
+        # Collect input tensors per monoid input arity
+        res_exprs = sf.result.elems if isinstance(sf.result, TupleExpr) else [sf.result]
+        if len(res_exprs) != minfo.input_arity:
+            raise BeanCompileError(f"PyTorch tile_scan arity mismatch for {minfo.name}")
+
+        # Fast vectorized cumsum when unconditional forward inclusive Sum scan
+        if (
+            minfo.components == ("Sum",)
+            and sf.reset_cond is None
+            and sf.inclusive
+            and not sf.reverse
+        ):
+            rc, ra, rk = self._emit_expr(res_exprs[0], fold_axes)
+            if sf.var in ra:
+                d_ax = ra.index(sf.var)
+                rem = tuple(ax for ax in ra if ax != sf.var)
+                self.lines.append(f"    {targets[0]} = torch.cumsum({rc}, dim={d_ax})")
+                if d_ax != len(ra) - 1:
+                    self.lines.append(f"    {targets[0]} = {targets[0]}.movedim({d_ax}, -1)")
+                self.var_axes[targets[0]] = rem + ("__vec__",)
+                self.var_kind[targets[0]] = f"vec:{sf.bound}"
+                return
+
         self.needs_tensor_helpers = True
         full_ax = outer_axes + (sf.var,)
         sh_outer = _shape_tuple_str([self.var_dim[ax] for ax in outer_axes]) if outer_axes else "()"
-        x_al = self._to_tensor(self._align(rc, ra, full_ax), full_ax if ra else (), rk)
-        xv = self._fresh("_sc_x")
-        self.lines.append(f"    {xv} = {x_al}")
-        if len(ra) < len(full_ax):
-            sh_full = _shape_tuple_str([self.var_dim[ax] for ax in full_ax])
-            self.lines.append(f"    {xv} = {xv}.expand({sh_full})")
+        sh_full = _shape_tuple_str([self.var_dim[ax] for ax in full_ax])
+
+        in_vars: List[str] = []
+        for rex in res_exprs:
+            rc, ra, rk = self._emit_expr(rex, fold_axes)
+            x_al = self._to_tensor(self._align(rc, ra, full_ax), full_ax if ra else (), rk)
+            xv = self._fresh("_sc_x")
+            self.lines.append(f"    {xv} = ({x_al}).float()")
+            if len(ra) < len(full_ax):
+                self.lines.append(f"    {xv} = {xv}.expand({sh_full})")
+            in_vars.append(xv)
+
         rv = None
         if sf.reset_cond is not None:
             cc, ca, ck = self._emit_expr(sf.reset_cond, fold_axes)
             c_al = self._to_tensor(self._align(cc, ca, full_ax), full_ax if ca else (), ck)
             rv = self._fresh("_sc_rst")
-            sh_full = _shape_tuple_str([self.var_dim[ax] for ax in full_ax])
             self.lines.append(f"    {rv} = ({c_al}).bool().expand({sh_full})")
-        acc_v = self._fresh("_sc_acc")
-        out_l = self._fresh("_sc_out")
+
+        # Initialize state accumulators for every component
+        state_vars: List[str] = []
+        state_inits: List[str] = []
+        out_lists: List[str] = []
+        for comp in minfo.components:
+            if comp == "Sum":
+                state_inits.append("0.0")
+            elif comp == "Prod":
+                state_inits.append("1.0")
+            elif comp == "Max":
+                state_inits.append("float('-inf')")
+            elif comp == "Min":
+                state_inits.append("float('inf')")
+            elif comp in ("LinearRecurrence", "GRNDecay"):
+                state_inits.extend(["1.0", "0.0"])
+            else:
+                raise BeanCompileError(f"PyTorch tile_scan unsupported monoid component {comp}")
+        for init_v in state_inits:
+            av = self._fresh("_sc_acc")
+            ol = self._fresh("_sc_out")
+            self.lines.append(f"    {av} = _bean_fill({init_v}, {sh_outer}, _dev, torch.float32)")
+            self.lines.append(f"    {ol} = [None] * {sf.bound}")
+            state_vars.append(av)
+            out_lists.append(ol)
+
         ti = self._fresh("_sc_t")
-        init_v = "0.0" if minfo.components == ("Sum",) else ("float('-inf')" if minfo.components == ("Max",) else "float('inf')")
-        self.lines.append(f"    {acc_v} = _bean_fill({init_v}, {sh_outer}, _dev, torch.float32)")
-        self.lines.append(f"    {out_l} = []")
-        self.lines.append(f"    for {ti} in range({sf.bound}):")
+        rng_expr = f"range({sf.bound} - 1, -1, -1)" if sf.reverse else f"range({sf.bound})"
+        self.lines.append(f"    for {ti} in {rng_expr}:")
         if rv is not None:
-            self.lines.append(f"        {acc_v} = torch.where({rv}[..., {ti}], _bean_fill({init_v}, {sh_outer}, _dev, torch.float32), {acc_v})")
-        if minfo.components == ("Sum",):
-            self.lines.append(f"        {acc_v} = {acc_v} + {xv}[..., {ti}]")
-        elif minfo.components == ("Max",):
-            self.lines.append(f"        {acc_v} = torch.maximum({acc_v}, {xv}[..., {ti}])")
-        elif minfo.components == ("Min",):
-            self.lines.append(f"        {acc_v} = torch.minimum({acc_v}, {xv}[..., {ti}])")
-        else:
-            raise BeanCompileError(f"PyTorch scan_fold unsupported monoid {minfo.name}")
-        self.lines.append(f"        {out_l}.append({acc_v})")
-        self.lines.append(f"    {targets[0]} = torch.stack({out_l}, dim=-1)")
-        self.var_axes[targets[0]] = outer_axes + ("__vec__",)
-        self.var_kind[targets[0]] = f"vec:{sf.bound}"
+            for av, init_v in zip(state_vars, state_inits):
+                self.lines.append(
+                    f"        {av} = torch.where({rv}[..., {ti}], _bean_fill({init_v}, {sh_outer}, _dev, torch.float32), {av})"
+                )
+        if not sf.inclusive:
+            for av, ol in zip(state_vars, out_lists):
+                self.lines.append(f"        {ol}[{ti}] = {av}")
+        spos = 0
+        ipos = 0
+        for comp in minfo.components:
+            if comp == "Sum":
+                av = state_vars[spos]; xv = in_vars[ipos]
+                self.lines.append(f"        {av} = {av} + {xv}[..., {ti}]")
+                spos += 1; ipos += 1
+            elif comp == "Prod":
+                av = state_vars[spos]; xv = in_vars[ipos]
+                self.lines.append(f"        {av} = {av} * {xv}[..., {ti}]")
+                spos += 1; ipos += 1
+            elif comp == "Max":
+                av = state_vars[spos]; xv = in_vars[ipos]
+                self.lines.append(f"        {av} = torch.maximum({av}, {xv}[..., {ti}])")
+                spos += 1; ipos += 1
+            elif comp == "Min":
+                av = state_vars[spos]; xv = in_vars[ipos]
+                self.lines.append(f"        {av} = torch.minimum({av}, {xv}[..., {ti}])")
+                spos += 1; ipos += 1
+            elif comp in ("LinearRecurrence", "GRNDecay"):
+                aa_v, ab_v = state_vars[spos], state_vars[spos + 1]
+                xa_v, xb_v = in_vars[ipos], in_vars[ipos + 1]
+                fa_v = self._fresh("_sc_a")
+                fb_v = self._fresh("_sc_b")
+                self.lines.append(f"        {fa_v} = {xa_v}[..., {ti}]")
+                if comp == "GRNDecay":
+                    self.lines.append(f"        {fb_v} = (1.0 - {fa_v}) * {xb_v}[..., {ti}]")
+                else:
+                    self.lines.append(f"        {fb_v} = {xb_v}[..., {ti}]")
+                self.lines.append(f"        {ab_v} = {fa_v} * {ab_v} + {fb_v}")
+                self.lines.append(f"        {aa_v} = {fa_v} * {aa_v}")
+                spos += 2; ipos += 2
+        if sf.inclusive:
+            for av, ol in zip(state_vars, out_lists):
+                self.lines.append(f"        {ol}[{ti}] = {av}")
+
+        for tgt, ol in zip(targets, out_lists):
+            self.lines.append(
+                f"    {tgt} = torch.stack({ol}, dim=-1) if {sf.bound} > 0 else torch.empty({sh_full}, device=_dev, dtype=torch.float32)"
+            )
+            self.var_axes[tgt] = outer_axes + ("__vec__",)
+            self.var_kind[tgt] = f"vec:{sf.bound}"
 
     def _emit_stmts(self, stmts: List[Stmt], active: Tuple[str, ...]) -> None:
         for st in stmts:
@@ -1857,6 +1967,33 @@ class _ParallelPyTorchEmitter:
                 "    else:",
                 "        et_safe = et",
                 "    return torch.where(et_safe == 255, torch.tensor(float('nan'), device=et.device, dtype=torch.float32), torch.pow(2.0, et_safe.float() - 127.0))",
+                "",
+                "def _bean_decode_e2m1(code):",
+                "    ct = code.to(torch.int64) & 0xF if isinstance(code, torch.Tensor) else torch.tensor(int(code) & 0xF, dtype=torch.int64)",
+                "    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], device=ct.device, dtype=torch.float32)",
+                "    return lut[ct]",
+                "",
+                "def _bean_encode_e2m1_rne(x):",
+                "    xt = x.float() if isinstance(x, torch.Tensor) else torch.tensor(float(x), dtype=torch.float32)",
+                "    sgn = torch.where(torch.signbit(xt), torch.full_like(xt, 8, dtype=torch.int32), torch.zeros_like(xt, dtype=torch.int32))",
+                "    ax = torch.abs(xt)",
+                "    mag = torch.where(ax <= 0.25, 0, torch.where(ax < 0.75, 1, torch.where(ax <= 1.25, 2, torch.where(ax < 1.75, 3, torch.where(ax <= 2.5, 4, torch.where(ax < 3.5, 5, torch.where(ax <= 5.0, 6, 7))))))).to(torch.int32)",
+                "    return torch.where(torch.isnan(xt), torch.zeros_like(sgn), sgn | mag)",
+                "",
+                "def _bean_f4e2m1(x):",
+                "    xt = x.float() if isinstance(x, torch.Tensor) else torch.tensor(float(x), dtype=torch.float32)",
+                "    return torch.where(torch.isnan(xt), torch.tensor(float('nan'), device=xt.device, dtype=torch.float32), _bean_decode_e2m1(_bean_encode_e2m1_rne(xt)))",
+                "",
+                "def _bean_pack_f4e2m1x2(lo, hi):",
+                "    return (_bean_encode_e2m1_rne(lo) & 0xF) | ((_bean_encode_e2m1_rne(hi) & 0xF) << 4)",
+                "",
+                "def _bean_quant_f4e2m1(x, s):",
+                "    dev = x.device if isinstance(x, torch.Tensor) else (s.device if isinstance(s, torch.Tensor) else torch.device('cpu'))",
+                "    xt = _bean_to_tensor(x, dev, torch.float32)",
+                "    st = _bean_to_tensor(s, dev, torch.float32)",
+                "    bad = ~(st > 0.0) | ~torch.isfinite(st) | torch.isnan(xt)",
+                "    s_safe = torch.where(bad, torch.ones((), device=dev, dtype=torch.float32), st)",
+                "    return torch.where(bad, torch.tensor(float('nan'), device=dev, dtype=torch.float32), _bean_decode_e2m1(_bean_encode_e2m1_rne(xt / s_safe)))",
                 "",
                 "def _bean_quant_i8(x, s, mask=None):",
                 "    dev = x.device if isinstance(x, torch.Tensor) else (s.device if isinstance(s, torch.Tensor) else torch.device('cpu'))",
