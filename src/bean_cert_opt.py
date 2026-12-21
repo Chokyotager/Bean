@@ -1950,12 +1950,10 @@ def verify_lean_source(
     lean_dir: Optional[Union[str, Path]] = None,
     timeout_s: float = 120.0,
 ) -> LeanVerifyResult:
-    """Independently verify a Lean 4 certificate source string using `lake env lean`."""
+    """Independently verify a Lean 4 certificate source string using cached-env direct `lean`."""
+    from bean_lean_runner import run_lean
+
     ldir = Path(lean_dir) if lean_dir is not None else _default_lean_dir()
-    env = dict(os.environ)
-    elan_bin = "/home/hilbert/.elan/bin"
-    if elan_bin not in env.get("PATH", ""):
-        env["PATH"] = f"{elan_bin}:{env.get('PATH', '')}"
 
     t0 = time.perf_counter()
     with tempfile.NamedTemporaryFile(
@@ -1964,14 +1962,7 @@ def verify_lean_source(
         tf.write(lean_source)
         tmp_path = tf.name
     try:
-        pr = subprocess.run(
-            ["lake", "env", "lean", tmp_path],
-            cwd=str(ldir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
+        pr = run_lean([tmp_path], ldir, timeout_s=timeout_s)
         elapsed_s = time.perf_counter() - t0
         return LeanVerifyResult(
             ok=(pr.returncode == 0),

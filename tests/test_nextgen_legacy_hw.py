@@ -435,86 +435,66 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
 
     def test_sm90a_hopper_wgmma_ping_pong_attention_sass_and_dtypes(self):
         # 2-warpgroup ping-pong (384 threads: WG0 & WG1 consumers + WG2 TMA producer) across all 3 dtypes
-        for dtype, mma_pat in [
+        from bean_lean_runner import map_parallel
+        dtype_specs = [
             ("bf16", r"HGMMA\.64x64x16\.F32\.BF16"),
             ("f16", r"HGMMA\.64x64x16\.F32\b"),
             ("f8e4m3", r"QGMMA\.64x64x32\.F32\.E4M3\.E4M3"),
-        ]:
+        ]
+        sources = []
+        for dtype, mma_pat in dtype_specs:
             src = emit_hopper_wgmma_attention_cuda(dtype=dtype, ping_pong=True, warp_specialised=True)
             self.assertIn("setmaxnreg.dec.sync.aligned.u32 40", src)
             self.assertIn("setmaxnreg.inc.sync.aligned.u32 168", src)
             self.assertIn("ex2.approx.ftz.f32", src)
             self.assertIn("bar.sync 1, 256", src)
             self.assertIn("bar.arrive 1, 256", src)
-            res = cross_compile_and_audit(
-                src,
-                arch="sm_90a",
-                expected_sass_patterns=[
-                    mma_pat,
-                    r"UTMALDG\.2D",
-                    r"USETMAXREG\.TRY_ALLOC\.CTAPOOL",
-                    r"USETMAXREG\.DEALLOC\.CTAPOOL",
-                    r"MUFU\.EX2",
-                    r"WARPGROUP\.DEPBAR\.LE",
-                    r"BAR\.SYNC",
-                    r"BAR\.ARV",
-                ],
-                extra_nvcc_flags=["-O3"],
-            )
-            self.assertTrue(res["compiled"], f"dtype={dtype}: {res}")
-            self.assertTrue(res["sass_verified"], f"dtype={dtype}: {res}")
-            self.assertEqual(res["spill_bytes"], 0, f"dtype={dtype}: {res}")
-            self.assertEqual(res["verification_level"], STATUS_CROSS_COMPILED)
+            sources.append((dtype, mma_pat, src))
 
-        # Single-consumer warp-specialised mode (ping_pong=False, 160 threads, 232 consumer regs)
         src_nopp = emit_hopper_wgmma_attention_cuda(dtype="bf16", ping_pong=False, warp_specialised=True)
         self.assertIn("__launch_bounds__(160, 1)", src_nopp)
         self.assertIn("setmaxnreg.inc.sync.aligned.u32 232", src_nopp)
-        res_nopp = cross_compile_and_audit(
-            src_nopp,
-            arch="sm_90a",
-            expected_sass_patterns=[
-                r"HGMMA\.64x64x16\.F32\.BF16",
-                r"UTMALDG\.2D",
-                r"USETMAXREG\.TRY_ALLOC\.CTAPOOL",
-                r"USETMAXREG\.DEALLOC\.CTAPOOL",
-                r"MUFU\.EX2",
-            ],
-            extra_nvcc_flags=["-O3"],
-        )
-        self.assertTrue(res_nopp["compiled"], res_nopp)
-        self.assertTrue(res_nopp["sass_verified"], res_nopp)
-        self.assertEqual(res_nopp["spill_bytes"], 0, res_nopp)
-
-        # Dynamic SMEM path (head_dim=128, ping_pong=True) and portable <sm_90 fallbacks (sm_86, sm_61)
         src_d128 = emit_hopper_wgmma_attention_cuda(head_dim=128, dtype="bf16", ping_pong=True)
-        res_d128 = cross_compile_and_audit(
-            src_d128,
-            arch="sm_90a",
-            expected_sass_patterns=[r"HGMMA\.64x64x16\.F32\.BF16", r"UTMALDG\.2D", r"USETMAXREG"],
-            extra_nvcc_flags=["-O3"],
-        )
-        self.assertTrue(res_d128["compiled"], res_d128)
-        self.assertTrue(res_d128["sass_verified"], res_d128)
-        self.assertEqual(res_d128["spill_bytes"], 0, res_d128)
-
         tc = detect_toolchain(probe_python_pkgs=False)
         fb_arches = [a for a in ("sm_86", "sm_61") if tc.supports_cuda_arch(a)]
-        for fb_arch in fb_arches:
-            res_fb = cross_compile_and_audit(
-                emit_hopper_wgmma_attention_cuda(dtype="bf16", ping_pong=True),
-                arch=fb_arch,
-                expected_sass_patterns=[r"FFMA"],
-                extra_nvcc_flags=["-O3"],
+
+        jobs = [
+            (
+                f"dtype={dtype}",
+                src,
+                "sm_90a",
+                [mma_pat, r"UTMALDG\.2D", r"USETMAXREG\.TRY_ALLOC\.CTAPOOL", r"USETMAXREG\.DEALLOC\.CTAPOOL", r"MUFU\.EX2", r"WARPGROUP\.DEPBAR\.LE", r"BAR\.SYNC", r"BAR\.ARV"],
+                True,
             )
-            self.assertTrue(res_fb["compiled"], f"{fb_arch}: {res_fb}")
-            self.assertEqual(res_fb["spill_bytes"], 0, f"{fb_arch}: {res_fb}")
+            for dtype, mma_pat, src in sources
+        ] + [
+            ("nopp", src_nopp, "sm_90a", [r"HGMMA\.64x64x16\.F32\.BF16", r"UTMALDG\.2D", r"USETMAXREG\.TRY_ALLOC\.CTAPOOL", r"USETMAXREG\.DEALLOC\.CTAPOOL", r"MUFU\.EX2"], False),
+            ("d128", src_d128, "sm_90a", [r"HGMMA\.64x64x16\.F32\.BF16", r"UTMALDG\.2D", r"USETMAXREG"], False),
+        ] + [
+            (fb_arch, emit_hopper_wgmma_attention_cuda(dtype="bf16", ping_pong=True), fb_arch, [r"FFMA"], False)
+            for fb_arch in fb_arches
+        ]
+        results = map_parallel(
+            lambda j: cross_compile_and_audit(j[1], arch=j[2], expected_sass_patterns=j[3], extra_nvcc_flags=["-O3"]),
+            jobs,
+        )
+        for (lbl, _, arch_j, _, check_lvl), res in zip(jobs, results):
+            self.assertTrue(res["compiled"], f"{lbl}: {res}")
+            if arch_j == "sm_90a":
+                self.assertTrue(res["sass_verified"], f"{lbl}: {res}")
+            self.assertEqual(res["spill_bytes"], 0, f"{lbl}: {res}")
+            if check_lvl:
+                self.assertEqual(res["verification_level"], STATUS_CROSS_COMPILED)
 
     def test_sm90a_hopper_wgmma_gemm_sass_and_dtypes(self):
         sm86 = get_hardware_profile("sm_86")
         with self.assertRaises(ValueError):
             emit_hopper_wgmma_gemm_cuda(target_hw=sm86, require_native_hw=True)
 
+        from bean_lean_runner import map_parallel
+        tc = detect_toolchain(probe_python_pkgs=False)
+        fb_arches = [a for a in ("sm_86", "sm_61") if tc.supports_cuda_arch(a)]
+        gemm_jobs = []
         for dtype, mma_pat in [
             ("bf16", r"HGMMA\.64x64x16\.F32\.BF16"),
             ("f16", r"HGMMA\.64x64x16\.F32\b"),
@@ -523,35 +503,26 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
             src = emit_hopper_wgmma_gemm_cuda(bm=64, bn=64, bk=64, stages=2, dtype=dtype, warp_specialised=True)
             self.assertIn("setmaxnreg.dec.sync.aligned.u32 40", src)
             self.assertIn("setmaxnreg.inc.sync.aligned.u32 232", src)
-            res = cross_compile_and_audit(
+            gemm_jobs.append((
+                f"gemm dtype={dtype}",
                 src,
-                arch="sm_90a",
-                expected_sass_patterns=[
-                    mma_pat,
-                    r"UTMALDG\.2D",
-                    r"USETMAXREG\.TRY_ALLOC\.CTAPOOL",
-                    r"USETMAXREG\.DEALLOC\.CTAPOOL",
-                    r"WARPGROUP\.DEPBAR\.LE",
-                ],
-                extra_nvcc_flags=["-O3"],
-            )
-            self.assertTrue(res["compiled"], f"gemm dtype={dtype}: {res}")
-            self.assertTrue(res["sass_verified"], f"gemm dtype={dtype}: {res}")
-            self.assertEqual(res["spill_bytes"], 0, f"gemm dtype={dtype}: {res}")
-            self.assertEqual(res["verification_level"], STATUS_CROSS_COMPILED)
-
-        # Portable <sm_90 fallback compiles cleanly on supported pre-Hopper arches (e.g. sm_86, and sm_61 on CUDA <=12)
-        tc = detect_toolchain(probe_python_pkgs=False)
-        fb_arches = [a for a in ("sm_86", "sm_61") if tc.supports_cuda_arch(a)]
+                "sm_90a",
+                [mma_pat, r"UTMALDG\.2D", r"USETMAXREG\.TRY_ALLOC\.CTAPOOL", r"USETMAXREG\.DEALLOC\.CTAPOOL", r"WARPGROUP\.DEPBAR\.LE"],
+                True,
+            ))
         for fb_arch in fb_arches:
-            res_fb = cross_compile_and_audit(
-                emit_hopper_wgmma_gemm_cuda(dtype="bf16"),
-                arch=fb_arch,
-                expected_sass_patterns=[r"FFMA"],
-                extra_nvcc_flags=["-O3"],
-            )
-            self.assertTrue(res_fb["compiled"], f"gemm {fb_arch}: {res_fb}")
-            self.assertEqual(res_fb["spill_bytes"], 0, f"gemm {fb_arch}: {res_fb}")
+            gemm_jobs.append((f"gemm {fb_arch}", emit_hopper_wgmma_gemm_cuda(dtype="bf16"), fb_arch, [r"FFMA"], False))
+        gemm_results = map_parallel(
+            lambda j: cross_compile_and_audit(j[1], arch=j[2], expected_sass_patterns=j[3], extra_nvcc_flags=["-O3"]),
+            gemm_jobs,
+        )
+        for (lbl, _, arch_j, _, check_lvl), res in zip(gemm_jobs, gemm_results):
+            self.assertTrue(res["compiled"], f"{lbl}: {res}")
+            if arch_j == "sm_90a":
+                self.assertTrue(res["sass_verified"], f"{lbl}: {res}")
+            self.assertEqual(res["spill_bytes"], 0, f"{lbl}: {res}")
+            if check_lvl:
+                self.assertEqual(res["verification_level"], STATUS_CROSS_COMPILED)
 
     def test_blackwell_sm100a_tcgen05_and_sm120a_mma_guards(self):
         for mode, scale_vec, sm120_scale_dt in [

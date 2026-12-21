@@ -40,6 +40,7 @@ py-modules = [
     "bean_interp",
     "bean_interval",
     "bean_kir",
+    "bean_lean_runner",
     "bean_lower",
     "bean_meta",
     "bean_opt",

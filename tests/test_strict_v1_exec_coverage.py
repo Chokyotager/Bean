@@ -28,6 +28,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -49,6 +50,8 @@ from bean_lower import lower_typed_program
 from bean_sched import derive_schedule_schema
 from bean_typecheck import typecheck_program
 from bean_verify_strict import ALLOWED_LEAN_AXIOMS, verify_ml_strict
+
+_GPU_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -287,12 +290,13 @@ extern "C" int launch_{kname}(
         fn = getattr(lib, f"launch_{kname}")
         fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         fn.restype = ctypes.c_int
-        A_t = torch.from_numpy(A_np).cuda().contiguous()
-        B_t = torch.from_numpy(B_np).cuda().contiguous()
-        C_t = torch.zeros((B, M, N), dtype=torch.float32, device="cuda")
-        rc = fn(A_t.data_ptr(), B_t.data_ptr(), C_t.data_ptr(), B, M, K, N)
-        assert rc == 0, f"CUDA launch error {rc}"
-        return C_t.cpu().numpy()
+        with _GPU_LOCK:
+            A_t = torch.from_numpy(A_np).cuda().contiguous()
+            B_t = torch.from_numpy(B_np).cuda().contiguous()
+            C_t = torch.zeros((B, M, N), dtype=torch.float32, device="cuda")
+            rc = fn(A_t.data_ptr(), B_t.data_ptr(), C_t.data_ptr(), B, M, K, N)
+            assert rc == 0, f"CUDA launch error {rc}"
+            return C_t.cpu().numpy()
 
 
 def _run_cuda_moe(km, cu_code: str, kname: str, arch: str, X_np: np.ndarray, W_np: np.ndarray, eids_np: np.ndarray) -> np.ndarray:
@@ -329,13 +333,14 @@ extern "C" int launch_{kname}(
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ]
         fn.restype = ctypes.c_int
-        X_t = torch.from_numpy(X_np).cuda().contiguous()
-        W_t = torch.from_numpy(W_np).cuda().contiguous()
-        e_t = torch.from_numpy(eids_np).cuda().contiguous()
-        Y_t = torch.zeros((T, N), dtype=torch.float32, device="cuda")
-        rc = fn(X_t.data_ptr(), W_t.data_ptr(), e_t.data_ptr(), Y_t.data_ptr(), T, K, E, N)
-        assert rc == 0, f"CUDA launch error {rc}"
-        return Y_t.cpu().numpy()
+        with _GPU_LOCK:
+            X_t = torch.from_numpy(X_np).cuda().contiguous()
+            W_t = torch.from_numpy(W_np).cuda().contiguous()
+            e_t = torch.from_numpy(eids_np).cuda().contiguous()
+            Y_t = torch.zeros((T, N), dtype=torch.float32, device="cuda")
+            rc = fn(X_t.data_ptr(), W_t.data_ptr(), e_t.data_ptr(), Y_t.data_ptr(), T, K, E, N)
+            assert rc == 0, f"CUDA launch error {rc}"
+            return Y_t.cpu().numpy()
 
 
 # ---------------------------------------------------------------------------
@@ -967,14 +972,12 @@ def test_suite_5_uniform_warp_collectives(counts: Dict[str, int]) -> None:
 
 def test_suite_6_axiom_audit() -> None:
     print("[SUITE 6] Lean 4 EndToEnd axiom audit...")
+    from bean_lean_runner import run_lean
     with tempfile.NamedTemporaryFile("w", suffix=".lean", delete=False) as f:
         f.write("import Bean.Verified.EndToEnd\n#print axioms Bean.Verified.end_to_end_ml_sound\n")
         fname = f.name
     try:
-        p = subprocess.run(
-            ["lake", "env", "lean", fname],
-            cwd=str(LEAN_DIR), capture_output=True, text=True, timeout=60,
-        )
+        p = run_lean([fname], LEAN_DIR, timeout_s=60)
         assert p.returncode == 0, f"Axiom check failed: {p.stdout}\n{p.stderr}"
         out = p.stdout.strip()
         assert "sorryAx" not in out
@@ -987,13 +990,26 @@ def test_suite_6_axiom_audit() -> None:
 
 
 if __name__ == "__main__":
-    counts = {"pos": 0, "neg": 0}
+    from bean_lean_runner import map_parallel
     has_gpu, gpu_arch = _has_nvcc_and_cuda_gpu()
     print(f"Hardware: CPU g++ enabled, CUDA GPU={has_gpu} ({gpu_arch or 'N/A'})")
-    test_suite_1_early_returns(counts, has_gpu, gpu_arch)
-    test_suite_2_store_guards(counts, has_gpu, gpu_arch)
-    test_suite_3_grid_coverage(counts, has_gpu, gpu_arch)
-    test_suite_4_reduction_strides(counts, has_gpu, gpu_arch)
-    test_suite_5_uniform_warp_collectives(counts)
-    test_suite_6_axiom_audit()
+
+    def _run_suite_item(fn):
+        local_counts = {"pos": 0, "neg": 0}
+        fn(local_counts)
+        return local_counts
+
+    suite_fns = [
+        lambda c: test_suite_1_early_returns(c, has_gpu, gpu_arch),
+        lambda c: test_suite_2_store_guards(c, has_gpu, gpu_arch),
+        lambda c: test_suite_3_grid_coverage(c, has_gpu, gpu_arch),
+        lambda c: test_suite_4_reduction_strides(c, has_gpu, gpu_arch),
+        lambda c: test_suite_5_uniform_warp_collectives(c),
+        lambda c: test_suite_6_axiom_audit(),
+    ]
+    per_suite = map_parallel(_run_suite_item, suite_fns)
+    counts = {
+        "pos": sum(d["pos"] for d in per_suite),
+        "neg": sum(d["neg"] for d in per_suite),
+    }
     print(f"\nALL STRICT_V1 EXEC-COVERAGE & UNIFORM-COLLECTIVE TESTS PASSED! (positive={counts['pos']}, negative={counts['neg']})")

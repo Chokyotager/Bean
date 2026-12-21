@@ -4701,7 +4701,9 @@ def generate_vjp_lean_proof(res: GradResult, theorem_prefix: str = "BeanVJP") ->
 
 
 def verify_vjp_lean(res: GradResult, timeout_s: int = 60) -> Tuple[bool, List[str], str]:
-    """Verify the generated Lean 4 VJP proof certificate via `lake env lean` and audit axioms."""
+    """Verify the generated Lean 4 VJP proof certificate via direct `lean` (`bean_lean_runner`) and audit axioms."""
+    from bean_lean_runner import run_lean
+
     lean_root = Path(__file__).resolve().parent.parent / "lean"
     prefix = re.sub(r"[^A-Za-z0-9_]", "_", f"BeanVJP_{res.backward_program.name}")
     lean_src = generate_vjp_lean_proof(res, theorem_prefix=prefix)
@@ -4711,15 +4713,7 @@ def verify_vjp_lean(res: GradResult, timeout_s: int = 60) -> Tuple[bool, List[st
         tmp_path = Path(tf.name)
 
     try:
-        env = dict(os.environ)
-        proc = subprocess.run(
-            ["lake", "env", "lean", str(tmp_path)],
-            cwd=str(lean_root),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=env,
-        )
+        proc = run_lean([str(tmp_path)], lean_root, timeout_s=timeout_s)
         combined = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
         axioms: Set[str] = set()
         for m in re.finditer(r"depends on axioms:\s*\[([^\]]*)\]", proc.stdout or "", flags=re.S):

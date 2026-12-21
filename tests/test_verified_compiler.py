@@ -256,11 +256,17 @@ def test_suite_2_positive_flagship_ml():
         ("flce_bwd_dh", "cpu", "auto", "auto", None),
         ("flce_bwd_dh", "cuda", "auto", "auto", None),
     ]
-    for name, tgt, fp_c, hw_c, ov in cases:
+    from bean_lean_runner import map_parallel
+
+    def _run_case(item):
+        name, tgt, fp_c, hw_c, ov = item
         prog, _, km, code = _compile_ml(name, tgt, sched_overrides=ov)
         res = verify_ml_strict(
             prog, km, code, kernel_name=name, fp_contract=fp_c, hw_contract=hw_c
         )
+        return name, tgt, res
+
+    for name, tgt, res in map_parallel(_run_case, cases):
         assert res.ok, f"Strict ML verification failed on {name} [{tgt}]: {res.error}"
         assert set(res.axioms).issubset(ALLOWED_LEAN_AXIOMS), f"Bad axioms: {res.axioms}"
         assert "sorryAx" not in res.axioms
@@ -273,11 +279,14 @@ def test_suite_2_positive_flagship_ml():
 
 def test_suite_3_positive_algorithmic_gbean():
     print("[Suite 3] Positive End-to-End Lean 4 Proofs (Compositional .gbean Algorithmic Genomes)...")
+    from bean_lean_runner import map_parallel
     base_prog = parse_bean_file(EXAMPLES / "meta_anneal_opt.bean")
     rng = random.Random(2026)
     n_genomes = 8
-    for i in range(n_genomes):
-        gbytes = bytes(rng.randrange(256) for _ in range(32))
+    raw_genomes = [(i, bytes(rng.randrange(256) for _ in range(32))) for i in range(n_genomes)]
+
+    def _run_alg(item):
+        i, gbytes = item
         bc = decode_algorithmic_bytecode(
             base_prog.inputs, base_prog.outputs, base_prog.states, base_prog.oracles, list(gbytes)
         )
@@ -293,6 +302,9 @@ def test_suite_3_positive_algorithmic_gbean():
         res = verify_alg_strict(
             prog, bc, km, code, genome_bytes=gbytes, packed_words=words, kernel_name=f"alg_v_{i}"
         )
+        return i, res
+
+    for i, res in map_parallel(_run_alg, raw_genomes):
         assert res.ok, f"Strict Alg verification failed on genome {i}: {res.error}"
         assert set(res.axioms).issubset(ALLOWED_LEAN_AXIOMS)
     print(f"  PASS: {n_genomes}/{n_genomes} random compositional .gbean genomes proved via end_to_end_alg_sound")
@@ -1878,17 +1890,22 @@ bean bf16_bwd_dq(Q: bf16[N, D], K: bf16[M, D], V: bf16[M, D], dO: bf16[N, D], ls
 
 
 def main() -> int:
-    test_suite_1_lean_axiom_audit()
-    test_suite_2_positive_flagship_ml()
-    test_suite_3_positive_algorithmic_gbean()
-    test_suite_4_adversarial_mutations()
-    test_suite_5_opt_in_cli_and_compat()
-    test_suite_6_v03_loop_stride_and_control_flow_mutations()
-    test_suite_7_v03_gbean_v2_letexpr_alg_opt_and_exec_sim()
-    test_suite_8_v03_abi_precision_reduction_and_sched_compat()
-    test_suite_9_v03_exact_floats_tc_mma_and_boundary_audit()
-    test_suite_10_v03_multiwarp_tc_async_and_search_space()
-    test_suite_11_v03_release_blockers_1_through_5()
+    from bean_lean_runner import map_parallel
+    # All 11 suites are pure CPU/Lean with independent temporary files; run in parallel!
+    suites = [
+        test_suite_1_lean_axiom_audit,
+        test_suite_2_positive_flagship_ml,
+        test_suite_3_positive_algorithmic_gbean,
+        test_suite_4_adversarial_mutations,
+        test_suite_5_opt_in_cli_and_compat,
+        test_suite_6_v03_loop_stride_and_control_flow_mutations,
+        test_suite_7_v03_gbean_v2_letexpr_alg_opt_and_exec_sim,
+        test_suite_8_v03_abi_precision_reduction_and_sched_compat,
+        test_suite_9_v03_exact_floats_tc_mma_and_boundary_audit,
+        test_suite_10_v03_multiwarp_tc_async_and_search_space,
+        test_suite_11_v03_release_blockers_1_through_5,
+    ]
+    map_parallel(lambda fn: fn(), suites)
     print("\nALL 11 FORMAL VERIFICATION & ADVERSARIAL MUTATION SUITES PASSED (0 sorry, standard axioms only)!")
     return 0
 

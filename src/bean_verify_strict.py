@@ -4715,20 +4715,16 @@ def serialize_target_module(scan: Dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 def _run_lean_certificate(lean_src: str, theorem_name: str, timeout_s: int = 90) -> Tuple[bool, List[str], str]:
-    """Run `lake env lean` on a generated certificate and enforce strict axiom hygiene."""
+    """Run Lean 4 (`bean_lean_runner.run_lean`) on a generated certificate and enforce strict axiom hygiene."""
+    from bean_lean_runner import run_lean
+
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".lean", prefix="bean_strict_", dir="/tmp", delete=False
     ) as tf:
         tf.write(lean_src)
         cert_path = Path(tf.name)
     try:
-        proc = subprocess.run(
-            ["lake", "env", "lean", str(cert_path)],
-            cwd=str(LEAN_DIR),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
+        proc = run_lean([str(cert_path)], LEAN_DIR, timeout_s=timeout_s)
         combined = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode != 0:
             return False, [], f"Lean 4 verification failed (exit {proc.returncode}):\n{combined[:1500]}"
@@ -4752,6 +4748,22 @@ def _run_lean_certificate(lean_src: str, theorem_name: str, timeout_s: int = 90)
             cert_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def verify_ml_strict_batch(
+    requests: Sequence[Dict[str, Any]],
+    *,
+    max_workers: Optional[int] = None,
+) -> List["StrictVerifyResult"]:
+    """Verify multiple independent ML compilation requests in parallel across Lean 4 worker processes.
+
+    Each element of `requests` is a kwargs dict forwarded directly to `verify_ml_strict(...)`.
+    Preserves exact per-certificate Lean kernel checks and `#print axioms` audits while scaling
+    across CPU cores.
+    """
+    from bean_lean_runner import map_parallel
+
+    return map_parallel(lambda kw: verify_ml_strict(**kw), requests, max_workers=max_workers)
 
 
 # ---------------------------------------------------------------------------

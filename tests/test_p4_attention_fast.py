@@ -24,6 +24,7 @@ from bean_emit import emit_cuda, emit_rocm
 from bean_emit_triton import emit_triton
 from bean_hw import detect_toolchain
 from bean_interp import interpret_bean
+from bean_lean_runner import map_parallel
 from bean_lower import lower_typed_program
 from bean_sched import derive_schedule_schema
 from bean_typecheck import typecheck_program
@@ -225,22 +226,27 @@ class TestTinyFixesAndSchema(unittest.TestCase):
         q = schema.pack(s)
         km = lower_typed_program(tp, "cuda", schema.unpack(q), q)
         cu = emit_cuda(km, "gqa_reg_strict_fast")
-        res = verify_ml_strict(prog, km, cu, kernel_name="gqa_reg_strict_fast", fp_contract="fast_math")
-        self.assertTrue(res.ok, f"strict_v1 must certify q_resident='reg' fast_math path: {res.error}")
-        self.assertTrue(set(res.axioms).issubset(std_axioms), f"Unexpected axioms: {res.axioms}")
-        self.assertNotIn("sorryAx", res.axioms)
-
-        # Honest FP contract: math_mode="fast" (bean_exp2_approx_ftz) MUST FAIL under mixed_bf16
-        res_bad_fp = verify_ml_strict(prog, km, cu, kernel_name="gqa_reg_strict_fast", fp_contract="mixed_bf16")
-        self.assertFalse(res_bad_fp.ok, "strict_v1 must reject fast exp2 intrinsic under mixed_bf16")
-
         # 2. pipe_3slab + math_mode="ieee" under fp_contract="mixed_bf16"
         s_ieee = dict(s)
         s_ieee["f0.math_mode"] = "ieee"
         q_ieee = schema.pack(s_ieee)
         km_ieee = lower_typed_program(tp, "cuda", schema.unpack(q_ieee), q_ieee)
         cu_ieee = emit_cuda(km_ieee, "gqa_reg_strict_ieee")
-        res_ieee = verify_ml_strict(prog, km_ieee, cu_ieee, kernel_name="gqa_reg_strict_ieee", fp_contract="mixed_bf16")
+
+        # Execute all 3 independent Lean 4 kernel certificates in parallel (identical `by decide` checks)
+        res, res_bad_fp, res_ieee = map_parallel(
+            lambda kw: verify_ml_strict(**kw),
+            [
+                dict(prog=prog, km=km, target_code=cu, kernel_name="gqa_reg_strict_fast", fp_contract="fast_math"),
+                dict(prog=prog, km=km, target_code=cu, kernel_name="gqa_reg_strict_fast", fp_contract="mixed_bf16"),
+                dict(prog=prog, km=km_ieee, target_code=cu_ieee, kernel_name="gqa_reg_strict_ieee", fp_contract="mixed_bf16"),
+            ],
+        )
+        self.assertTrue(res.ok, f"strict_v1 must certify q_resident='reg' fast_math path: {res.error}")
+        self.assertTrue(set(res.axioms).issubset(std_axioms), f"Unexpected axioms: {res.axioms}")
+        self.assertNotIn("sorryAx", res.axioms)
+        # Honest FP contract: math_mode="fast" (bean_exp2_approx_ftz) MUST FAIL under mixed_bf16
+        self.assertFalse(res_bad_fp.ok, "strict_v1 must reject fast exp2 intrinsic under mixed_bf16")
         self.assertTrue(res_ieee.ok, f"strict_v1 must certify q_resident='reg' ieee/mixed_bf16 path: {res_ieee.error}")
         self.assertTrue(set(res_ieee.axioms).issubset(std_axioms), f"Unexpected axioms: {res_ieee.axioms}")
         self.assertNotIn("sorryAx", res_ieee.axioms)
@@ -261,51 +267,34 @@ class TestTinyFixesAndSchema(unittest.TestCase):
 
         # 1. Corrupt hoisted base pointer _Kh offset (K + ... -> K + 0ULL)
         m1 = re.sub(r"(const unsigned short\* __restrict__ _Kh = K \+ )[^;]+;", r"\g<1>0ULL;", cu, count=1)
-        self.assertNotEqual(m1, cu)
-        self.assertFalse(
-            verify_ml_strict(prog, km, m1, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
-            "Corrupted hoisted _Kh base pointer offset must be rejected",
-        )
-
         # 2a. Corrupt _s_mult expression (* -> +)
         m2a = re.sub(r"(float _s_mult = \([^;]+)\*(?=[^;]+;)", r"\g<1>+", cu, count=1)
-        self.assertNotEqual(m2a, cu)
-        self.assertFalse(
-            verify_ml_strict(prog, km, m2a, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
-            "Corrupted _s_mult expression must be rejected",
-        )
-
         # 2b. Flip _need_mask to false
         m2b = re.sub(r"bool _need_mask = [^;]+;", "bool _need_mask = false;", cu, count=1)
-        self.assertNotEqual(m2b, cu)
-        self.assertFalse(
-            verify_ml_strict(prog, km, m2b, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
-            "Flipped _need_mask guard must be rejected",
-        )
-
         # 3. Corrupt ldmatrix.x4 ping-pong / MMA operand (__kv[__cur][2] -> __kv[__cur][0])
         m3 = cu.replace("__kv[__cur][2]", "__kv[__cur][0]", 1)
-        self.assertNotEqual(m3, cu)
-        self.assertFalse(
-            verify_ml_strict(prog, km, m3, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
-            "Corrupted ldmatrix.x4 ping-pong MMA operand must be rejected",
-        )
-
         # 4a. Corrupt cp.async unpredicated target (sK_c0 -> sV)
         m4a = re.sub(r"(bean_cp_async_cg_16_unpred\(&)sK_c0(\[)", r"\g<1>sV\g<2>", cu, count=1)
-        self.assertNotEqual(m4a, cu)
-        self.assertFalse(
-            verify_ml_strict(prog, km, m4a, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
-            "Corrupted unpredicated cp.async SMEM target must be rejected",
-        )
-
         # 4b. Remove bean_cp_async_wait<0>();
         m4b = cu.replace("bean_cp_async_wait<0>();", "", 1)
-        self.assertNotEqual(m4b, cu)
-        self.assertFalse(
-            verify_ml_strict(prog, km, m4b, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
-            "Removed bean_cp_async_wait<0>() barrier must be rejected",
+
+        muts = [
+            (m1, "Corrupted hoisted _Kh base pointer offset must be rejected"),
+            (m2a, "Corrupted _s_mult expression must be rejected"),
+            (m2b, "Flipped _need_mask guard must be rejected"),
+            (m3, "Corrupted ldmatrix.x4 ping-pong MMA operand must be rejected"),
+            (m4a, "Corrupted unpredicated cp.async SMEM target must be rejected"),
+            (m4b, "Removed bean_cp_async_wait<0>() barrier must be rejected"),
+        ]
+        for mut_src, _ in muts:
+            self.assertNotEqual(mut_src, cu)
+
+        results = map_parallel(
+            lambda item: verify_ml_strict(prog, km, item[0], kernel_name="gqa_reg_adv", fp_contract="fast_math"),
+            muts,
         )
+        for res, (_, msg) in zip(results, muts):
+            self.assertFalse(res.ok, msg)
 
 
 class TestPattern4SixLeversAuditAndGPU(unittest.TestCase):
@@ -361,15 +350,23 @@ class TestPattern4SixLeversAuditAndGPU(unittest.TestCase):
             self.skipTest("No supported CUDA architectures available in nvcc toolchain")
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
-            for arch in audit_arches:
-                _, stderr64 = _compile_cuda_so(cu64, arch, tdp, f"d64_{arch}")
+            compile_jobs = [(cu64, arch, f"d64_{arch}") for arch in audit_arches] + [
+                (cu128, arch, f"d128_{arch}") for arch in audit_arches
+            ]
+            compiled = map_parallel(
+                lambda job: _compile_cuda_so(job[0], job[1], tdp, job[2]),
+                compile_jobs,
+            )
+            n_a = len(audit_arches)
+            for idx, arch in enumerate(audit_arches):
+                _, stderr64 = compiled[idx]
                 regs64 = int(re.search(r"Used (\d+) registers", stderr64).group(1))
                 sp64 = re.search(r"(\d+) bytes spill stores", stderr64)
                 spill64 = int(sp64.group(1)) if sp64 else 0
                 if arch in ("sm_86", "sm_89"):
                     self.assertLessEqual(regs64, 128, f"{arch} D=64 regs={regs64} > 128")
                     self.assertEqual(spill64, 0, f"{arch} D=64 spill={spill64}B != 0")
-                _, stderr128 = _compile_cuda_so(cu128, arch, tdp, f"d128_{arch}")
+                _, stderr128 = compiled[n_a + idx]
                 sp128 = re.search(r"(\d+) bytes spill stores", stderr128)
                 spill128 = int(sp128.group(1)) if sp128 else 0
                 self.assertEqual(spill128, 0, f"{arch} D=128 spill={spill128}B != 0")
@@ -400,15 +397,21 @@ class TestPattern4SixLeversAuditAndGPU(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             tdp = pathlib.Path(td)
-            for label, ov, B, H, Hkv, N, M, D, causal, custom_scales in cases:
+            # Lower & nvcc-compile all 7 matrix kernels in parallel, then run sequentially on GPU
+            def _prep_case(item):
+                label, ov = item[0], item[1]
+                s = schema.unpack(schema.default_vector())
+                s.update({"f0.mma_mode": "tc_mma", "f0.smem_prec": "native", "f0.q_resident": "reg"})
+                s.update(ov)
+                q = schema.pack(s)
+                km = lower_typed_program(tp, "cuda", schema.unpack(q), q)
+                cu = emit_cuda(km, f"k_{label}")
+                so_p, _ = _compile_cuda_so(_build_gqa_launcher(km, cu, f"k_{label}"), arch, tdp, label)
+                return so_p
+
+            so_paths = map_parallel(_prep_case, cases)
+            for (label, ov, B, H, Hkv, N, M, D, causal, custom_scales), so_p in zip(cases, so_paths):
                 with self.subTest(case=label):
-                    s = schema.unpack(schema.default_vector())
-                    s.update({"f0.mma_mode": "tc_mma", "f0.smem_prec": "native", "f0.q_resident": "reg"})
-                    s.update(ov)
-                    q = schema.pack(s)
-                    km = lower_typed_program(tp, "cuda", schema.unpack(q), q)
-                    cu = emit_cuda(km, f"k_{label}")
-                    so_p, _ = _compile_cuda_so(_build_gqa_launcher(km, cu, f"k_{label}"), arch, tdp, label)
                     lib = ctypes.CDLL(str(so_p))
                     fn = getattr(lib, f"launch_k_{label}")
                     fn.restype = ctypes.c_int
@@ -809,6 +812,7 @@ extern "C" int launch_dense(
                 torch.cuda.synchronize()
                 dense_outs[sinks] = (Od, LSEd)
 
+            variant_specs = []
             for order_name, pred in (
                 ("sinks_first", "kv < sinks || (kv >= q - window && kv <= q)"),
                 ("window_first", "(kv >= q - window && kv <= q) || kv < sinks"),
@@ -818,25 +822,24 @@ extern "C" int launch_dense(
                 sch = derive_schedule_schema(tp, "cuda")
                 for q_res, kv_modes in (("reg", ("sync_2slab", "pipe_3slab", "dbl_4slab")), ("smem", ("pipe_3slab",))):
                     for kv_mode in kv_modes:
-                        with self.subTest(order=order_name, q_res=q_res, kv_mode=kv_mode):
-                            s = sch.unpack(sch.default_vector())
-                            s.update({
-                                "p0.tile_q": 64, "f0.tile_chunk": 32, "f0.mma_mode": "tc_mma",
-                                "f0.smem_prec": "native", "f0.q_resident": q_res, "f0.head_dim_tile": 64,
-                                "f0.math_mode": "fast", "p0.cta_order": "gqa_swizzle",
-                                "f0.kv_buf_mode": kv_mode, "f0.pipe_stages": (1 if kv_mode == "sync_2slab" else 2),
-                            })
-                            qvec = sch.pack(s)
-                            km = lower_typed_program(tp, "cuda", sch.unpack(qvec), qvec)
-                            kname = f"k_{order_name}_{q_res}_{kv_mode}"
-                            cu = emit_cuda(km, kname)
-                            # Confirm disjoint IntervalSkip actually emitted 2 segments!
-                            self.assertIn("_bseg_lo_0", cu)
-                            self.assertIn("_bseg_lo_1", cu)
-                            gx, gy, gz = km.launch.grid_expr
-                            bx, by, bz = km.launch.block_dims
-                            smem = km.launch.dynamic_smem_bytes
-                            wrap = cu + f"""
+                        s = sch.unpack(sch.default_vector())
+                        s.update({
+                            "p0.tile_q": 64, "f0.tile_chunk": 32, "f0.mma_mode": "tc_mma",
+                            "f0.smem_prec": "native", "f0.q_resident": q_res, "f0.head_dim_tile": 64,
+                            "f0.math_mode": "fast", "p0.cta_order": "gqa_swizzle",
+                            "f0.kv_buf_mode": kv_mode, "f0.pipe_stages": (1 if kv_mode == "sync_2slab" else 2),
+                        })
+                        qvec = sch.pack(s)
+                        km = lower_typed_program(tp, "cuda", sch.unpack(qvec), qvec)
+                        kname = f"k_{order_name}_{q_res}_{kv_mode}"
+                        cu = emit_cuda(km, kname)
+                        # Confirm disjoint IntervalSkip actually emitted 2 segments!
+                        self.assertIn("_bseg_lo_0", cu)
+                        self.assertIn("_bseg_lo_1", cu)
+                        gx, gy, gz = km.launch.grid_expr
+                        bx, by, bz = km.launch.block_dims
+                        smem = km.launch.dynamic_smem_bytes
+                        wrap = cu + f"""
 extern "C" int launch_{kname}(
     const unsigned short* Q, const unsigned short* K, const unsigned short* V,
     const float* head_scale, int gqa_groups, int sinks, int window,
@@ -849,39 +852,47 @@ extern "C" int launch_{kname}(
   return (int)cudaGetLastError();
 }}
 """
-                            so_p, _ = _compile_cuda_so(wrap, arch, tdp, kname)
-                            lib = ctypes.CDLL(str(so_p))
-                            fn = getattr(lib, f"launch_{kname}")
-                            fn.restype = ctypes.c_int
-                            fn.argtypes = [ctypes.c_void_p]*4 + [ctypes.c_int]*3 + [ctypes.c_void_p]*2 + [ctypes.c_int]*6
-                            for sinks in (0, 4):
-                                O = torch.full_like(Q, -99.0)
-                                LSE = torch.full((B, H, N), -99.0, device="cuda", dtype=torch.float32)
-                                self.assertEqual(
-                                    fn(Q.data_ptr(), K.data_ptr(), V.data_ptr(), hs.data_ptr(), H // Hkv, sinks, 64, O.data_ptr(), LSE.data_ptr(), B, H, N, D, Hkv, M),
-                                    0,
-                                )
-                                torch.cuda.synchronize()
-                                Ke = K.repeat_interleave(H // Hkv, dim=1).double()
-                                Ve = V.repeat_interleave(H // Hkv, dim=1).double()
-                                raw = torch.matmul(Q.double(), Ke.transpose(-1, -2)) * hs.double().view(1, H, 1, 1)
-                                qi = torch.arange(N, device="cuda")[:, None]
-                                ki = torch.arange(M, device="cuda")[None, :]
-                                act = (ki < sinks) | ((ki >= qi - 64) & (ki <= qi))
-                                sc_t = raw.masked_fill(~act, float("-inf"))
-                                ref_o = torch.matmul(torch.softmax(sc_t, dim=-1), Ve).float()
-                                ref_lse = torch.logsumexp(sc_t, dim=-1).float()
-                                err_lo = (O[:, :, :128, :].float() - ref_o[:, :, :128, :]).abs().max().item()
-                                err_hi = (O[:, :, 128:, :].float() - ref_o[:, :, 128:, :]).abs().max().item()
-                                lse_err = (LSE - ref_lse).abs().max().item()
-                                Od, LSEd = dense_outs[sinks]
-                                dense_diff = (O.float() - Od.float()).abs().max().item()
-                                dense_lse_diff = (LSE - LSEd).abs().max().item()
-                                self.assertLess(err_lo, 0.015, f"{kname} sinks={sinks} q<128 O err={err_lo}")
-                                self.assertLess(err_hi, 0.015, f"{kname} sinks={sinks} q>=128 O err={err_hi}")
-                                self.assertLess(lse_err, 0.015, f"{kname} sinks={sinks} LSE err={lse_err}")
-                                self.assertLess(dense_diff, 0.015, f"{kname} sinks={sinks} vs dense O diff={dense_diff}")
-                                self.assertLess(dense_lse_diff, 0.015, f"{kname} sinks={sinks} vs dense LSE diff={dense_lse_diff}")
+                        variant_specs.append((order_name, q_res, kv_mode, kname, wrap))
+
+            # Compile all 8 disjoint-skip variants in parallel, then run sequentially on GPU
+            compiled_vars = map_parallel(
+                lambda item: _compile_cuda_so(item[4], arch, tdp, item[3])[0],
+                variant_specs,
+            )
+            for (order_name, q_res, kv_mode, kname, _), so_p in zip(variant_specs, compiled_vars):
+                with self.subTest(order=order_name, q_res=q_res, kv_mode=kv_mode):
+                    lib = ctypes.CDLL(str(so_p))
+                    fn = getattr(lib, f"launch_{kname}")
+                    fn.restype = ctypes.c_int
+                    fn.argtypes = [ctypes.c_void_p]*4 + [ctypes.c_int]*3 + [ctypes.c_void_p]*2 + [ctypes.c_int]*6
+                    for sinks in (0, 4):
+                        O = torch.full_like(Q, -99.0)
+                        LSE = torch.full((B, H, N), -99.0, device="cuda", dtype=torch.float32)
+                        self.assertEqual(
+                            fn(Q.data_ptr(), K.data_ptr(), V.data_ptr(), hs.data_ptr(), H // Hkv, sinks, 64, O.data_ptr(), LSE.data_ptr(), B, H, N, D, Hkv, M),
+                            0,
+                        )
+                        torch.cuda.synchronize()
+                        Ke = K.repeat_interleave(H // Hkv, dim=1).double()
+                        Ve = V.repeat_interleave(H // Hkv, dim=1).double()
+                        raw = torch.matmul(Q.double(), Ke.transpose(-1, -2)) * hs.double().view(1, H, 1, 1)
+                        qi = torch.arange(N, device="cuda")[:, None]
+                        ki = torch.arange(M, device="cuda")[None, :]
+                        act = (ki < sinks) | ((ki >= qi - 64) & (ki <= qi))
+                        sc_t = raw.masked_fill(~act, float("-inf"))
+                        ref_o = torch.matmul(torch.softmax(sc_t, dim=-1), Ve).float()
+                        ref_lse = torch.logsumexp(sc_t, dim=-1).float()
+                        err_lo = (O[:, :, :128, :].float() - ref_o[:, :, :128, :]).abs().max().item()
+                        err_hi = (O[:, :, 128:, :].float() - ref_o[:, :, 128:, :]).abs().max().item()
+                        lse_err = (LSE - ref_lse).abs().max().item()
+                        Od, LSEd = dense_outs[sinks]
+                        dense_diff = (O.float() - Od.float()).abs().max().item()
+                        dense_lse_diff = (LSE - LSEd).abs().max().item()
+                        self.assertLess(err_lo, 0.015, f"{kname} sinks={sinks} q<128 O err={err_lo}")
+                        self.assertLess(err_hi, 0.015, f"{kname} sinks={sinks} q>=128 O err={err_hi}")
+                        self.assertLess(lse_err, 0.015, f"{kname} sinks={sinks} LSE err={lse_err}")
+                        self.assertLess(dense_diff, 0.015, f"{kname} sinks={sinks} vs dense O diff={dense_diff}")
+                        self.assertLess(dense_lse_diff, 0.015, f"{kname} sinks={sinks} vs dense LSE diff={dense_lse_diff}")
 
 
 if __name__ == "__main__":

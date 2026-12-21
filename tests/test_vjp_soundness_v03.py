@@ -94,7 +94,8 @@ class TestVJPSoundnessV03(unittest.TestCase):
             "Custom `axiom` declarations are forbidden in VJP.lean!",
         )
 
-        # Verify `#print axioms Bean.Verified.VJP.validateVJPCertificate_sound` directly via `lake env lean`
+        # Verify `#print axioms Bean.Verified.VJP.validateVJPCertificate_sound` directly via `bean_lean_runner`
+        from bean_lean_runner import run_lean
         with tempfile.NamedTemporaryFile("w", suffix=".lean", delete=False, encoding="utf-8") as tf:
             tf.write(
                 "import Bean.Verified.VJP\n"
@@ -102,13 +103,7 @@ class TestVJPSoundnessV03(unittest.TestCase):
             )
             tmp_path = Path(tf.name)
         try:
-            proc = subprocess.run(
-                ["lake", "env", "lean", str(tmp_path)],
-                cwd=str(ROOT / "lean"),
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            proc = run_lean([str(tmp_path)], ROOT / "lean", timeout_s=30)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", proc.stdout)
             self.assertIsNotNone(m, f"Missing axioms printout:\n{proc.stdout}")

@@ -350,81 +350,62 @@ def test_3_fp8_gqa_flash_attn_strict_and_adversarial() -> None:
         ("e4m3_f16_tuple_absent_reg_sm89", _make_fp8_gqa_attn("f8e4m3", "f16", "tuple_absent"), reg_tc_sched, "cuda_sm89", True),
         ("e4m3_f16_neg1e30_reg_sm89", _make_fp8_gqa_attn("f8e4m3", "f16", "neg1e30"), reg_tc_sched, "cuda_sm89", True),
     ]
+    from bean_lean_runner import map_parallel
+    compiled_pos = []
     base_prog = base_km = base_code = None
     for label, src, sched, hw_c, expect_fp8_ptx in pos_cases:
         p, _, km, code = _compile(src, "cuda", sched)
         has_ptx = "mma.sync.aligned.m16n8k32.row.col.f32." in code
         assert has_ptx == expect_fp8_ptx, f"[{label}] expected FP8 m16n8k32 PTX={expect_fp8_ptx}, got {has_ptx}"
-        res = verify_ml_strict(p, km, code, kernel_name=p.name, fp_contract="auto", hw_contract=hw_c)
-        _assert_strict_ok(res, label)
+        compiled_pos.append((label, p, km, code, hw_c))
         if label == "e4m3_f16_score_absent_reg_sm89":
             base_prog, base_km, base_code = p, km, code
 
     assert base_prog is not None and base_km is not None and base_code is not None
 
-    # Adversarial 3a: FP8 kernel MUST be rejected under strict `exact` or `ieee` FPContract!
-    assert not verify_ml_strict(
-        base_prog, base_km, base_code, kernel_name=base_prog.name, fp_contract="exact", hw_contract="cuda_sm89"
-    ).ok, "FP8 kernel must be rejected under fp_contract='exact'!"
-    assert not verify_ml_strict(
-        base_prog, base_km, base_code, kernel_name=base_prog.name, fp_contract="ieee", hw_contract="cuda_sm89"
-    ).ok, "FP8 kernel must be rejected under fp_contract='ieee'!"
-
-    # Adversarial 3b: Corrupting FP8 PTX dtype (`e4m3.e4m3` -> `e5m2.e5m2`) MUST be rejected!
+    # Build all 10 adversarial mutations upfront and run all 18 FP8 Lean 4 checks in parallel!
     bad_ptx = base_code.replace("e4m3.e4m3", "e5m2.e5m2", 1)
     assert bad_ptx != base_code
-    assert not verify_ml_strict(
-        base_prog, base_km, bad_ptx, kernel_name=base_prog.name, fp_contract="auto", hw_contract="cuda_sm89"
-    ).ok, "Must reject mutated FP8 PTX operand dtype e4m3->e5m2!"
-
-    # Adversarial 3c: Corrupting `_Qh` pointer type (`unsigned char*` -> `unsigned short*`) MUST be rejected!
     bad_qptr = base_code.replace("const unsigned char* __restrict__ _Qh", "const unsigned short* __restrict__ _Qh", 1)
     assert bad_qptr != base_code
-    assert not verify_ml_strict(
-        base_prog, base_km, bad_qptr, kernel_name=base_prog.name, fp_contract="auto", hw_contract="cuda_sm89"
-    ).ok, "Must reject mutated _Qh pointer width (u8x4_raw vs u16x2_raw)!"
-
-    # Adversarial 3d: Corrupting `__kt` shift in FP8 QMMA (`(__ks >> 5)` -> `(__ks >> 4)`) MUST be rejected!
     bad_kt = base_code.replace("int __kt = (__ks >> 5);", "int __kt = (__ks >> 4);", 1)
     assert bad_kt != base_code
-    assert not verify_ml_strict(
-        base_prog, base_km, bad_kt, kernel_name=base_prog.name, fp_contract="auto", hw_contract="cuda_sm89"
-    ).ok, "Must reject mutated FP8 __kt shift!"
-
-    # Adversarial 3e: Corrupting warp shuffle mask (`0xFFFFFFFFu` -> `0x0000FFFFu`) MUST be rejected!
     bad_shfl = base_code.replace("__shfl_sync(0xFFFFFFFFu, _pa2", "__shfl_sync(0x0000FFFFu, _pa2", 1)
     assert bad_shfl != base_code
-    assert not verify_ml_strict(
-        base_prog, base_km, bad_shfl, kernel_name=base_prog.name, fp_contract="auto", hw_contract="cuda_sm89"
-    ).ok, "Must reject corrupted lane mask in FP8 _p_frag shuffle!"
-
-    # Adversarial 3f: Corrupting transposed-V 4-byte pack offset (`__k0B + 16` -> `__k0B + 8`) MUST be rejected!
     bad_vpack = base_code.replace("(__k0B + 16)", "(__k0B + 8)", 1)
     assert bad_vpack != base_code
-    assert not verify_ml_strict(
-        base_prog, base_km, bad_vpack, kernel_name=base_prog.name, fp_contract="auto", hw_contract="cuda_sm89"
-    ).ok, "Must reject corrupted transposed-V byte pack offset!"
-
-    # Adversarial 3g: Corrupting causal mask (`kv <= q` -> `kv < q`) against original source MUST be rejected!
-    alt_src = _make_fp8_gqa_attn("f8e4m3", "f16", "score_absent").replace("kv <= q", "kv < q", 1)
-    alt_prog = parse_bean_source(alt_src)
-    assert not verify_ml_strict(
-        alt_prog, base_km, base_code, kernel_name=base_prog.name, fp_contract="auto", hw_contract="cuda_sm89"
-    ).ok, "Must reject causal mask mismatch (kv <= q vs kv < q)!"
-
-    # Adversarial 3h: Dropping `head_scale` multiplication (`* hs`) against original source MUST be rejected!
-    noscale_src = _make_fp8_gqa_attn("f8e4m3", "f16", "score_absent").replace(") * hs", ")", 1)
-    noscale_prog = parse_bean_source(noscale_src)
-    assert not verify_ml_strict(
-        noscale_prog, base_km, base_code, kernel_name=base_prog.name, fp_contract="auto", hw_contract="cuda_sm89"
-    ).ok, "Must reject head_scale scaling mismatch!"
-
-    # Adversarial 3i: Dropping softmax normalization `/ l_acc[0]` in output store MUST be rejected!
+    alt_prog = parse_bean_source(_make_fp8_gqa_attn("f8e4m3", "f16", "score_absent").replace("kv <= q", "kv < q", 1))
+    noscale_prog = parse_bean_source(_make_fp8_gqa_attn("f8e4m3", "f16", "score_absent").replace(") * hs", ")", 1))
     bad_ostore = base_code.replace("((O_acc[0][0][0]) / (l_acc[0]))", "(O_acc[0][0][0])", 1)
     assert bad_ostore != base_code
-    assert not verify_ml_strict(
-        base_prog, base_km, bad_ostore, kernel_name=base_prog.name, fp_contract="auto", hw_contract="cuda_sm89"
-    ).ok, "Must reject dropped output normalization `/ l_acc[0]`!"
+
+    adv_jobs = [
+        ("FP8 kernel must be rejected under fp_contract='exact'!", base_prog, base_km, base_code, "exact"),
+        ("FP8 kernel must be rejected under fp_contract='ieee'!", base_prog, base_km, base_code, "ieee"),
+        ("Must reject mutated FP8 PTX operand dtype e4m3->e5m2!", base_prog, base_km, bad_ptx, "auto"),
+        ("Must reject mutated _Qh pointer width (u8x4_raw vs u16x2_raw)!", base_prog, base_km, bad_qptr, "auto"),
+        ("Must reject mutated FP8 __kt shift!", base_prog, base_km, bad_kt, "auto"),
+        ("Must reject corrupted lane mask in FP8 _p_frag shuffle!", base_prog, base_km, bad_shfl, "auto"),
+        ("Must reject corrupted transposed-V byte pack offset!", base_prog, base_km, bad_vpack, "auto"),
+        ("Must reject causal mask mismatch (kv <= q vs kv < q)!", alt_prog, base_km, base_code, "auto"),
+        ("Must reject head_scale scaling mismatch!", noscale_prog, base_km, base_code, "auto"),
+        ("Must reject dropped output normalization `/ l_acc[0]`!", base_prog, base_km, bad_ostore, "auto"),
+    ]
+
+    all_jobs = [
+        (True, label, p, km, code, "auto", hw_c) for label, p, km, code, hw_c in compiled_pos
+    ] + [
+        (False, msg, p, km, code, fp_c, "cuda_sm89") for msg, p, km, code, fp_c in adv_jobs
+    ]
+    all_res = map_parallel(
+        lambda j: verify_ml_strict(j[2], j[3], j[4], kernel_name=j[2].name, fp_contract=j[5], hw_contract=j[6]),
+        all_jobs,
+    )
+    for (expect_ok, msg, *_), res in zip(all_jobs, all_res):
+        if expect_ok:
+            _assert_strict_ok(res, msg)
+        else:
+            assert not res.ok, msg
 
     print("  [PASS] FP8 GQA FlashAttention positive & 9 adversarial checks OK")
 
@@ -435,14 +416,12 @@ def test_3_fp8_gqa_flash_attn_strict_and_adversarial() -> None:
 
 def test_4_lean_axiom_audit() -> None:
     print("[TEST 4] Lean 4 EndToEnd axiom audit...")
+    from bean_lean_runner import run_lean
     with tempfile.NamedTemporaryFile("w", suffix=".lean", delete=False) as f:
         f.write("import Bean.Verified.EndToEnd\n#print axioms Bean.Verified.end_to_end_ml_sound\n")
         fname = f.name
     try:
-        p = subprocess.run(
-            ["lake", "env", "lean", fname],
-            cwd=str(LEAN_DIR), capture_output=True, text=True, timeout=60,
-        )
+        p = run_lean([fname], LEAN_DIR, timeout_s=60)
         assert p.returncode == 0, f"Axiom check failed: {p.stdout}\n{p.stderr}"
         out = p.stdout.strip()
         assert "sorryAx" not in out, f"sorryAx detected: {out}"
@@ -457,8 +436,14 @@ def test_4_lean_axiom_audit() -> None:
 
 
 if __name__ == "__main__":
-    test_1_batched_gemm_strict_and_adversarial()
-    test_2_moe_grouped_gemm_strict_and_adversarial()
-    test_3_fp8_gqa_flash_attn_strict_and_adversarial()
-    test_4_lean_axiom_audit()
+    from bean_lean_runner import map_parallel
+    map_parallel(
+        lambda fn: fn(),
+        [
+            test_1_batched_gemm_strict_and_adversarial,
+            test_2_moe_grouped_gemm_strict_and_adversarial,
+            test_3_fp8_gqa_flash_attn_strict_and_adversarial,
+            test_4_lean_axiom_audit,
+        ],
+    )
     print("\nALL STRICT_V1 BATCHED-GEMM / MOE / FP8 FLASHATTENTION TESTS PASSED!")
