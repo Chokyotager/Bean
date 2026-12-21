@@ -101,12 +101,13 @@ class KLetExpr(KExpr):
 @dataclass(eq=True)
 class KLoadGmem(KExpr):
     tensor: str
-    offset_u64: KExpr           # Always computed in u64!
+    offset_u64: KExpr           # Always computed in u64 unless use_i32_offset=True on a CTA-hoisted base pointer!
     dtype: str = "f32"
     vec_width: int = 1
     lane_idx: int = 0           # 0..vec_width-1 when unpacked from a vector load
     aligned_guard: Optional[str] = None
     bound_limit: Optional[str] = None
+    use_i32_offset: bool = False
 
 
 @dataclass(eq=True)
@@ -166,6 +167,16 @@ class KDeclScalar(KStmt):
     name: str
     dtype: str                  # 'f32' | 'i32' | 'u64' | 'bool'
     init: Optional[KExpr] = None
+
+
+@dataclass(eq=True)
+class KDeclPtr(KStmt):
+    """CTA-hoisted typed slice pointer `const T* __restrict__ name = base_tensor + offset_u64;`."""
+    name: str
+    base_tensor: str
+    offset_u64: KExpr
+    dtype: str
+    is_const: bool = True
 
 
 @dataclass(eq=True)
@@ -233,6 +244,7 @@ class KStoreGmem(KStmt):
     vec_width: int = 1
     aligned_guard: Optional[str] = None
     ownership: Optional[OutputOwnership] = None
+    use_i32_offset: bool = False
 
 
 @dataclass(eq=True)
@@ -272,6 +284,7 @@ class KAsyncCopyG2S(KStmt):
     coop_threads: int = 0
     coop_elems: int = 0
     unpredicated: bool = False   # When True, emits unpredicated 16B cp.async.cg (caller guarantees full in-bounds & 16B alignment)
+    use_i32_offset: bool = False
 
 
 @dataclass(eq=True)
@@ -349,6 +362,7 @@ class KVecStorePack(KStmt):
     aligned_guard: str
     ownership: Optional[OutputOwnership] = None
     dtype: str = "f32"
+    use_i32_offset: bool = False
 
 
 @dataclass(eq=True)
@@ -419,6 +433,7 @@ class KTcMmaGrid(KStmt):
     dtype_b: Optional[str] = None      # Optional distinct B dtype for mixed-precision MMA (e.g. f8e4m3 x f8e5m2)
     use_ldmatrix_x4_pingpong: bool = False  # 2-slot u32[2][4] ping-pong B buffer with ldmatrix.x4 / ldmatrix.x4.trans!
     reg_a_from_f32_acc: Optional[str] = None  # Optional in-place packed A inside f32 S_acc[0][tn][0/2] (frees 16 regs!)
+    use_cdna_mfma: bool = False        # When True on ROCm, emit #if defined(__gfx90a__)||defined(__gfx942__) native __builtin_amdgcn_mfma_*!
 
 
 @dataclass(eq=True)
@@ -472,3 +487,5 @@ class KernelModule:
     q_vec: List[int]
     # Exact lowered output AST expressions (for Lean expression-binding certificate!)
     output_ast_exprs: List[Tuple[str, Any]] = field(default_factory=list)
+    # Optional capability-gated Hopper sm_90a WGMMA+TMA hook emitted alongside Pattern-4 KIR
+    hopper_wgmma_cuda: Optional[str] = None

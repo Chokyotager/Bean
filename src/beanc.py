@@ -238,6 +238,15 @@ def cmd_compile(args: argparse.Namespace) -> int:
                 if k in cur:
                     cur[k] = v
             q = schema.pack(cur)
+        if getattr(args, "auto_sched", False) and not overrides and et not in g_scheds:
+            from bean_sched_ir import select_adaptive_schedule
+            auto_sel = select_adaptive_schedule(tp, target=et)
+            if auto_sel["q_vec"]:
+                q = auto_sel["q_vec"]
+                print(
+                    f"[beanc] auto-sched [{et}]: family={auto_sel['family']}, "
+                    f"pred={auto_sel['predicted_latency_us']:.2f}us ({auto_sel['bottleneck']})"
+                )
         q = schema.canonicalize(q)
         sched = schema.unpack(q)
         km = lower_typed_program(tp, et, sched, q)
@@ -249,7 +258,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
             cu_code = emit_cuda(km, f"bean_{prog.name}_cuda")
             cu_path = out_dir / f"{prog.name}_cuda.cu"
             cu_path.write_text(cu_code, encoding="utf-8")
-            manifest["targets"]["cuda"] = {
+            cu_entry: Dict[str, Any] = {
                 "path": str(cu_path),
                 "kernel": f"bean_{prog.name}_cuda",
                 "q": q,
@@ -261,6 +270,24 @@ def cmd_compile(args: argparse.Namespace) -> int:
                 "uses_atomic": km.launch.uses_atomic,
                 "atomic_outputs": list(km.launch.atomic_outputs),
             }
+            max_sp = getattr(args, "max_spill_bytes", None)
+            if getattr(args, "zero_spill", False):
+                max_sp = 0
+            if max_sp is not None:
+                from bean_hw import check_cuda_spill_gate
+                sg = check_cuda_spill_gate(cu_code, arch=(getattr(args, "cuda_arch", "") or None), max_spill_bytes=int(max_sp))
+                cu_entry["spill_gate"] = {
+                    "ok": sg.ok, "arch": sg.arch, "registers": sg.registers,
+                    "stack_frame_bytes": sg.stack_frame_bytes,
+                    "spill_store_bytes": sg.spill_store_bytes,
+                    "spill_load_bytes": sg.spill_load_bytes,
+                    "max_spill_bytes": sg.max_spill_bytes,
+                }
+                if not sg.ok:
+                    print(f"[beanc] SPILL GATE FAILED: {sg.error}", file=sys.stderr)
+                    return 1
+                print(f"[beanc] SPILL GATE PASSED ({sg.arch}): regs={sg.registers}, spill_stores={sg.spill_store_bytes}B, spill_loads={sg.spill_load_bytes}B <= {sg.max_spill_bytes}B")
+            manifest["targets"]["cuda"] = cu_entry
             print(f"[beanc] wrote CUDA kernel: {cu_path}  (fp={fp}, {schema.summary(q)})")
 
         if et == "rocm":
@@ -446,6 +473,46 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_hw_info(args: argparse.Namespace) -> int:
+    from bean_sched_ir import calibrate_hardware_spec, discover_hardware_spec
+    hw = discover_hardware_spec(args.target, device_index=args.device)
+    if args.calibrate and not hw.synthetic:
+        hw = calibrate_hardware_spec(hw, run_live_bench=True)
+    info = {
+        "backend": hw.backend,
+        "arch": hw.arch,
+        "device_name": hw.device_name,
+        "sm_count": hw.sm_count,
+        "max_smem_optin_bytes": hw.max_smem_per_block_optin,
+        "hbm_bandwidth_gbps": round(hw.hbm_bandwidth_gbps, 2),
+        "fp32_tflops": round(hw.fp32_tflops, 2),
+        "fp16_tflops": round(hw.fp16_tflops, 2),
+        "bf16_tflops": round(hw.bf16_tflops, 2),
+        "measured": hw.measured,
+        "synthetic": hw.synthetic,
+        "calibration_source": hw.calibration_source,
+    }
+    print(json.dumps(info, indent=2))
+    return 0
+
+
+def cmd_certify_opt(args: argparse.Namespace) -> int:
+    from bean_cert_opt import certify_workload_near_optimal
+    eps_num = int(round(args.eps * 100))
+    rep = certify_workload_near_optimal(
+        args.workload,
+        hw_name=args.hw,
+        eps_num=eps_num,
+        eps_den=100,
+        verify_lean=args.verify_lean,
+        timeout_s=args.timeout,
+    )
+    print(json.dumps(rep, indent=2, default=str))
+    if args.verify_lean and not rep["lean_verified"]:
+        return 1
+    return 0 if rep["certified"] else 2
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="beanc", description="Bean Semantics-Driven Lean4+CUDA+ROCm+CPU+PyTorch Compiler")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -485,6 +552,10 @@ def main() -> int:
     sp_co.add_argument("bean_file")
     sp_co.add_argument("--targets", default="lean,cuda,cpu")
     sp_co.add_argument("--sched", default="")
+    sp_co.add_argument("--auto-sched", action="store_true", help="Select hardware-adaptive schedule via ScheduleIR + AnalyticalPerfModel")
+    sp_co.add_argument("--zero-spill", action="store_true", help="Hard compile gate: fail if CUDA ptxas spill_stores > 0 or spill_loads > 0")
+    sp_co.add_argument("--max-spill-bytes", type=int, default=None, help="Fail if CUDA ptxas spill bytes exceed N (0 = zero spill)")
+    sp_co.add_argument("--cuda-arch", default="", help="Optional CUDA arch for --zero-spill / --max-spill-bytes (e.g. sm_86, sm_89)")
     sp_co.add_argument("--out-dir", default="out")
     sp_co.add_argument("--opt", action="store_true", help="Apply semantics-preserving optimization before lowering")
     sp_co.add_argument("--check-lean", action="store_true")
@@ -503,6 +574,20 @@ def main() -> int:
     sp_bu.add_argument("--fp-contract", choices=["auto", "exact", "ieee", "mixed", "fast"], default="auto")
     sp_bu.add_argument("--hw-contract", choices=["auto", "cpu", "cuda", "rocm_cdna", "rocm_rdna"], default="auto")
     sp_bu.set_defaults(func=cmd_bundle)
+
+    sp_hw = sub.add_parser("hw-info", help="Discover and optionally calibrate live or synthetic HardwareSpec (JSON)")
+    sp_hw.add_argument("--target", default="auto", help="auto | cuda | cpu | sm_86 | sm_89 | sm_90a | sm_120 | gfx942")
+    sp_hw.add_argument("--device", type=int, default=None, help="Physical GPU index")
+    sp_hw.add_argument("--calibrate", action="store_true", help="Run live CUDA/cuBLAS microbenchmark calibration")
+    sp_hw.set_defaults(func=cmd_hw_info)
+
+    sp_cert = sub.add_parser("certify-opt", help="Run proof-producing CertifiedOpt near-optimality search (default 1.01x)")
+    sp_cert.add_argument("--workload", choices=["reduction", "gemm", "attention"], required=True)
+    sp_cert.add_argument("--hw", choices=["rtx3090", "rtx4080super", "rtx5070", "h100", "b200", "mi300x", "gtx1070ti"], default="rtx3090")
+    sp_cert.add_argument("--eps", type=float, default=1.01, help="Approximation factor (e.g. 1.01 or 1.00)")
+    sp_cert.add_argument("--timeout", type=float, default=10.0)
+    sp_cert.add_argument("--verify-lean", action="store_true", help="Independently check generated certificate via Lean 4")
+    sp_cert.set_defaults(func=cmd_certify_opt)
 
     args = ap.parse_args()
     return args.func(args)

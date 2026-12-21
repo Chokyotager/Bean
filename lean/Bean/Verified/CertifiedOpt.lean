@@ -90,6 +90,32 @@ theorem max_le_max {a1 a2 b1 b2 : Nat} (ha : a1 ≤ a2) (hb : b1 ≤ b2) :
     max a1 b1 ≤ max a2 b2 :=
   Nat.max_le.2 ⟨Nat.le_trans ha (Nat.le_max_left a2 b2), Nat.le_trans hb (Nat.le_max_right a2 b2)⟩
 
+theorem min_le_min {a1 a2 b1 b2 : Nat} (ha : a1 ≤ a2) (hb : b1 ≤ b2) :
+    min a1 b1 ≤ min a2 b2 :=
+  Nat.le_min.2 ⟨Nat.le_trans (Nat.min_le_left a1 b1) ha, Nat.le_trans (Nat.min_le_right a1 b1) hb⟩
+
+/-- Capped occupancy division: `if usage == 0 then maxCap else min maxCap (limit / usage)`.
+    Unconditionally anti-monotonic in `usage`. -/
+def capDiv (limit usage maxCap : Nat) : Nat :=
+  if usage == 0 then maxCap else min maxCap (limit / usage)
+
+theorem capDiv_anti_usage {limit u1 u2 maxCap : Nat} (h : u1 ≤ u2) :
+    capDiv limit u2 maxCap ≤ capDiv limit u1 maxCap := by
+  unfold capDiv
+  cases u1 with
+  | zero =>
+    simp only [beq_self_eq_true, ↓reduceIte]
+    split
+    · exact Nat.le_refl _
+    · exact Nat.min_le_left _ _
+  | succ k1 =>
+    cases u2 with
+    | zero => omega
+    | succ k2 =>
+      simp only [Nat.succ_ne_zero, beq_iff_eq, ↓reduceIte]
+      have hdiv : limit / (k2 + 1) ≤ limit / (k1 + 1) := div_anti_right (by omega) h
+      exact min_le_min (Nat.le_refl maxCap) hdiv
+
 /-! ==========================================================================
     2. Hardware Contract, Workload Families, Schedule Points & Axis Boxes
     ========================================================================== -/
@@ -101,24 +127,37 @@ inductive WorkloadKind where
   | attention
   deriving DecidableEq, Repr, BEq
 
+/-- Per-architecture matrix MMA hardware execution backend. -/
+inductive MmaBackend where
+  | fma
+  | mmaSync
+  | wgmmaTma
+  | tcgen05
+  | mfma
+  deriving DecidableEq, Repr, BEq
+
 /-- Hardware performance and resource contract in exact integer units. -/
 structure HWContract where
-  smCount          : Nat   -- active SMs / CUs
-  maxSmemPerBlock  : Nat   -- per-CTA shared memory limit (bytes)
-  maxSmemPerSm     : Nat   -- per-SM shared memory capacity (bytes)
-  maxThreadsPerCta : Nat   -- maximum threads per CTA
-  maxWarpsPerCta   : Nat   -- maximum warps per CTA
-  maxWarpsPerSm    : Nat   -- maximum resident warps per SM
-  warpSize         : Nat   -- threads per warp / wavefront (32 or 64)
-  maxRegsPerBlock  : Nat   -- register file capacity per CTA/SM (32-bit regs)
-  maxRegsPerThread : Nat   -- architectural register cap per thread (e.g. 255)
-  memBwBytesPerUs  : Nat   -- effective memory bandwidth (bytes / microsecond)
-  peakOpsPerUs     : Nat   -- peak matrix / TC throughput (ops / microsecond)
-  scalarOpsPerUs   : Nat   -- peak scalar / SFU throughput (ops / microsecond)
-  launchOverheadNs : Nat   -- fixed kernel launch floor (nanoseconds, > 0)
-  syncCostNs       : Nat   -- per-barrier / CTA sync latency (nanoseconds)
-  supportsTcMma    : Bool  -- Tensor Core / MFMA matrix capability
-  supportsCpAsync  : Bool  -- asynchronous global-to-SMEM copy capability
+  smCount            : Nat        -- active SMs / CUs
+  maxSmemPerBlock    : Nat        -- per-CTA shared memory limit (bytes)
+  maxSmemPerSm       : Nat        -- per-SM shared memory capacity (bytes)
+  maxThreadsPerCta   : Nat        -- maximum threads per CTA
+  maxWarpsPerCta     : Nat        -- maximum warps per CTA
+  maxWarpsPerSm      : Nat        -- maximum resident warps per SM
+  warpSize           : Nat        -- threads per warp / wavefront (32 or 64)
+  maxRegsPerBlock    : Nat        -- register file capacity per CTA/SM (32-bit regs)
+  maxRegsPerThread   : Nat        -- architectural register cap per thread (e.g. 255)
+  memBwBytesPerUs    : Nat        -- effective memory bandwidth (bytes / microsecond)
+  peakOpsPerUs       : Nat        -- peak matrix / TC throughput (ops / microsecond)
+  scalarOpsPerUs     : Nat        -- peak scalar / SFU throughput (ops / microsecond)
+  launchOverheadNs   : Nat        -- fixed kernel launch floor (nanoseconds, > 0)
+  syncCostNs         : Nat        -- per-barrier / CTA sync latency (nanoseconds)
+  supportsTcMma      : Bool       -- Tensor Core / MFMA matrix capability
+  supportsCpAsync    : Bool       -- asynchronous global-to-SMEM copy capability
+  maxBlocksPerSm     : Nat        -- max resident CTAs/WGs per SM/CU (e.g. 16, 24, 32)
+  mmaBackend         : MmaBackend -- per-architecture MMA backend (.fma/.mmaSync/.wgmmaTma/.tcgen05/.mfma)
+  mmaBackendBoostPct : Nat        -- backend throughput efficiency factor in % (e.g. 100/115/165/200)
+  pipeLatencyNs      : Nat        -- unhidden global-to-SMEM pipeline stall latency per tile (ns)
   deriving DecidableEq, Repr, BEq
 
 /-- Hardware contract positivity invariant (ensures well-defined rates and positive cost floor). -/
@@ -130,7 +169,11 @@ def hwValid (hw : HWContract) : Bool :=
   decide (0 < hw.memBwBytesPerUs) &&
   decide (0 < hw.peakOpsPerUs) &&
   decide (0 < hw.scalarOpsPerUs) &&
-  decide (0 < hw.launchOverheadNs)
+  decide (0 < hw.launchOverheadNs) &&
+  decide (0 < hw.maxBlocksPerSm) &&
+  decide (0 < hw.maxWarpsPerSm) &&
+  decide (0 < hw.maxRegsPerBlock) &&
+  decide (0 < hw.mmaBackendBoostPct)
 
 /-- Workload specification parameterized across the three workload families:
     - `.reduction`: `dim0 = rows`, `dim1 = cols`, `dim2 = 1`,   `dim3 = 1`
@@ -250,6 +293,44 @@ theorem rangeHasPow2_sound {x : Nat} {r : AxisRange}
   simp only [rangeHasPow2, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
   omega
 
+/-- Bean Pattern-4 FlashAttention legal `BR` tile sizes (`{16, 32, 64, 128}`). -/
+def isLegalAttnBR (x : Nat) : Bool :=
+  x == 16 || x == 32 || x == 64 || x == 128
+
+/-- Decidable check whether closed range `r` contains a legal Pattern-4 `BR` tile. -/
+def rangeHasAttnBR (r : AxisRange) : Bool :=
+  (decide (r.lo ≤ 16) && decide (16 ≤ r.hi)) ||
+  (decide (r.lo ≤ 32) && decide (32 ≤ r.hi)) ||
+  (decide (r.lo ≤ 64) && decide (64 ≤ r.hi)) ||
+  (decide (r.lo ≤ 128) && decide (128 ≤ r.hi))
+
+theorem rangeHasAttnBR_sound {x : Nat} {r : AxisRange}
+    (hIn : inRange x r = true) (hBR : isLegalAttnBR x = true) :
+    rangeHasAttnBR r = true := by
+  simp only [inRange, Bool.and_eq_true, decide_eq_true_eq] at hIn
+  simp only [isLegalAttnBR, Bool.or_eq_true, beq_iff_eq] at hBR
+  simp only [rangeHasAttnBR, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+/-- Bean Pattern-4 FlashAttention legal `BC` tile sizes (`{16, 32, 64}`).
+    Rejects illegal non-kernel-supported tiles such as `BC = 48`, `BC = 80`, or `BC = 128`. -/
+def isLegalAttnBC (x : Nat) : Bool :=
+  x == 16 || x == 32 || x == 64
+
+/-- Decidable check whether closed range `r` contains a legal Pattern-4 `BC` tile. -/
+def rangeHasAttnBC (r : AxisRange) : Bool :=
+  (decide (r.lo ≤ 16) && decide (16 ≤ r.hi)) ||
+  (decide (r.lo ≤ 32) && decide (32 ≤ r.hi)) ||
+  (decide (r.lo ≤ 64) && decide (64 ≤ r.hi))
+
+theorem rangeHasAttnBC_sound {x : Nat} {r : AxisRange}
+    (hIn : inRange x r = true) (hBC : isLegalAttnBC x = true) :
+    rangeHasAttnBC r = true := by
+  simp only [inRange, Bool.and_eq_true, decide_eq_true_eq] at hIn
+  simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
+  simp only [rangeHasAttnBC, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
 /-- Decidable check whether closed range `r` contains at least one multiple of `step > 0`. -/
 def rangeHasMultiple (r : AxisRange) (step : Nat) : Bool :=
   if step == 0 then false
@@ -297,7 +378,7 @@ def smemBytes (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
   | .reduction => (s.p1 / hw.warpSize) * 8
   | .gemm      => s.p3 * (s.p0 * s.p2 + s.p2 * s.p1) * w.elemBytes
   | .attention =>
-      (s.p5 + 1) * 2 * s.p1 * s.p2 * w.elemBytes +
+      (s.p5 + 2) * s.p1 * s.p2 * w.elemBytes +
       (1 - s.p4) * s.p0 * s.p2 * w.elemBytes +
       s.p0 * 8
 
@@ -307,7 +388,7 @@ def smemBytesLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
   | .reduction => (b.r1.lo / hw.warpSize) * 8
   | .gemm      => b.r3.lo * (b.r0.lo * b.r2.lo + b.r2.lo * b.r1.lo) * w.elemBytes
   | .attention =>
-      (b.r5.lo + 1) * 2 * b.r1.lo * b.r2.lo * w.elemBytes +
+      (b.r5.lo + 2) * b.r1.lo * b.r2.lo * w.elemBytes +
       (1 - b.r4.hi) * b.r0.lo * b.r2.lo * w.elemBytes +
       b.r0.lo * 8
 
@@ -326,11 +407,11 @@ theorem smemBytesLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : S
       Nat.add_le_add hA hB
     exact Nat.mul_le_mul_right w.elemBytes (mul_le_mul_both h3l hSum)
   · simp only [smemBytesLB, smemBytes, hk]
-    have h1 : (b.r5.lo + 1) * 2 * b.r1.lo * b.r2.lo * w.elemBytes ≤
-              (s.p5 + 1) * 2 * s.p1 * s.p2 * w.elemBytes := by
-      have t1 : (b.r5.lo + 1) * 2 ≤ (s.p5 + 1) * 2 := Nat.mul_le_mul_right 2 (by omega)
-      have t2 : (b.r5.lo + 1) * 2 * b.r1.lo ≤ (s.p5 + 1) * 2 * s.p1 := mul_le_mul_both t1 h1l
-      have t3 : (b.r5.lo + 1) * 2 * b.r1.lo * b.r2.lo ≤ (s.p5 + 1) * 2 * s.p1 * s.p2 :=
+    have h1 : (b.r5.lo + 2) * b.r1.lo * b.r2.lo * w.elemBytes ≤
+              (s.p5 + 2) * s.p1 * s.p2 * w.elemBytes := by
+      have t1 : b.r5.lo + 2 ≤ s.p5 + 2 := by omega
+      have t2 : (b.r5.lo + 2) * b.r1.lo ≤ (s.p5 + 2) * s.p1 := mul_le_mul_both t1 h1l
+      have t3 : (b.r5.lo + 2) * b.r1.lo * b.r2.lo ≤ (s.p5 + 2) * s.p1 * s.p2 :=
         mul_le_mul_both t2 h2l
       exact Nat.mul_le_mul_right w.elemBytes t3
     have h2 : (1 - b.r4.hi) * b.r0.lo * b.r2.lo * w.elemBytes ≤
@@ -349,7 +430,7 @@ def regsPerThread (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
   | .reduction => 16 + 4 * s.p3 + 2 * s.p2
   | .gemm      => 24 + ceilDiv (s.p0 * s.p1) (s.p4 * hw.warpSize) + 2 * s.p3
   | .attention =>
-      24 + ceilDiv (s.p0 * (s.p2 + s.p1) + s.p4 * s.p0 * s.p2) (s.p3 * hw.warpSize) + 4 * s.p5
+      24 + ceilDiv (s.p0 * (s.p2 + s.p1) + (s.p4 * s.p0 * s.p2 * w.elemBytes) / 4) (s.p3 * hw.warpSize) + 4 * s.p5
 
 /-- Sound lower bound on `regsPerThread` over a `SchedBox`. -/
 def regsPerThreadLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
@@ -357,7 +438,7 @@ def regsPerThreadLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
   | .reduction => 16 + 4 * b.r3.lo + 2 * b.r2.lo
   | .gemm      => 24 + ceilDiv (b.r0.lo * b.r1.lo) (b.r4.hi * hw.warpSize) + 2 * b.r3.lo
   | .attention =>
-      24 + ceilDiv (b.r0.lo * (b.r2.lo + b.r1.lo) + b.r4.lo * b.r0.lo * b.r2.lo)
+      24 + ceilDiv (b.r0.lo * (b.r2.lo + b.r1.lo) + (b.r4.lo * b.r0.lo * b.r2.lo * w.elemBytes) / 4)
                    (b.r3.hi * hw.warpSize) + 4 * b.r5.lo
 
 /-- Threads per CTA for a schedule point. -/
@@ -373,6 +454,20 @@ def threadsPerCtaLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
   | .reduction => b.r1.lo
   | .gemm      => b.r4.lo * hw.warpSize
   | .attention => b.r3.lo * hw.warpSize
+
+/-- Warps per CTA for a schedule point. -/
+def warpsPerCta (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
+  match w.kind with
+  | .reduction => s.p1 / hw.warpSize
+  | .gemm      => s.p4
+  | .attention => s.p3
+
+/-- Sound lower bound on `warpsPerCta` over a `SchedBox`. -/
+def warpsPerCtaLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
+  match w.kind with
+  | .reduction => b.r1.lo / hw.warpSize
+  | .gemm      => b.r4.lo
+  | .attention => b.r3.lo
 
 /-- Exact hardware & resource legality check for a schedule point. -/
 def isFeasible (hw : HWContract) (w : Workload) (s : SchedPoint) : Bool :=
@@ -401,15 +496,15 @@ def isFeasible (hw : HWContract) (w : Workload) (s : SchedPoint) : Bool :=
       decide (s.p4 * hw.warpSize ≤ hw.maxThreadsPerCta) &&
       decide (1 ≤ s.p5) && decide (s.p5 ≤ 8)
   | .attention =>
-      decide (16 ≤ s.p0) && decide (s.p0 % 16 == 0) &&
-      decide (16 ≤ s.p1) && decide (s.p1 % 16 == 0) &&
+      isLegalAttnBR s.p0 &&
+      isLegalAttnBC s.p1 &&
       decide (16 ≤ s.p2) && decide (s.p2 % 16 == 0) &&
       decide (s.p2 ≤ w.dim3) && decide (w.dim3 % s.p2 == 0) &&
       decide (1 ≤ s.p3) && decide (s.p3 ≤ hw.maxWarpsPerCta) &&
       decide (s.p3 * hw.warpSize ≤ hw.maxThreadsPerCta) &&
       decide (s.p4 ≤ 1) &&
       decide (s.p5 ≤ 2) &&
-      (decide (s.p5 < 2) || hw.supportsCpAsync)
+      (decide (s.p5 == 0) || hw.supportsCpAsync)
 
 theorem regsPerThreadLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : SchedPoint)
     (hIn : inBox s b = true) (hFeas : isFeasible hw w s = true) :
@@ -418,7 +513,7 @@ theorem regsPerThreadLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s
   rcases hIn with ⟨⟨⟨⟨⟨⟨h0l, _⟩, ⟨h1l, _⟩⟩, ⟨h2l, _⟩⟩, ⟨h3l, h3h⟩⟩, ⟨h4l, h4h⟩⟩, ⟨h5l, _⟩⟩
   simp only [isFeasible, hwValid, Bool.and_eq_true, decide_eq_true_eq] at hFeas
   rcases hFeas with ⟨⟨⟨⟨⟨⟨hHw, _⟩, _⟩, _⟩, _⟩, _⟩, hKind⟩
-  rcases hHw with ⟨⟨⟨⟨⟨⟨⟨_, hWarpPos⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+  rcases hHw with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hWarpPos⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
   cases hk : w.kind
   · simp only [regsPerThreadLB, regsPerThread, hk]
     omega
@@ -436,15 +531,16 @@ theorem regsPerThreadLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s
     have hp3Pos : 0 < s.p3 := by omega
     have hDenPos : 0 < s.p3 * hw.warpSize := Nat.mul_pos hp3Pos hWarpPos
     have hDenLe : s.p3 * hw.warpSize ≤ b.r3.hi * hw.warpSize := Nat.mul_le_mul_right hw.warpSize h3h
-    have hNumLe : b.r0.lo * (b.r2.lo + b.r1.lo) + b.r4.lo * b.r0.lo * b.r2.lo ≤
-                  s.p0 * (s.p2 + s.p1) + s.p4 * s.p0 * s.p2 := by
+    have hNumLe : b.r0.lo * (b.r2.lo + b.r1.lo) + (b.r4.lo * b.r0.lo * b.r2.lo * w.elemBytes) / 4 ≤
+                  s.p0 * (s.p2 + s.p1) + (s.p4 * s.p0 * s.p2 * w.elemBytes) / 4 := by
       have t1 : b.r0.lo * (b.r2.lo + b.r1.lo) ≤ s.p0 * (s.p2 + s.p1) :=
         mul_le_mul_both h0l (Nat.add_le_add h2l h1l)
-      have t2 : b.r4.lo * b.r0.lo * b.r2.lo ≤ s.p4 * s.p0 * s.p2 :=
-        mul_le_mul_both (mul_le_mul_both h4l h0l) h2l
+      have t2a : b.r4.lo * b.r0.lo * b.r2.lo * w.elemBytes ≤ s.p4 * s.p0 * s.p2 * w.elemBytes :=
+        Nat.mul_le_mul_right w.elemBytes (mul_le_mul_both (mul_le_mul_both h4l h0l) h2l)
+      have t2 := div_mono_left (b := 4) t2a
       exact Nat.add_le_add t1 t2
     have hc1 := ceilDiv_mono_left (b := b.r3.hi * hw.warpSize) hNumLe
-    have hc2 := ceilDiv_anti_right (a := s.p0 * (s.p2 + s.p1) + s.p4 * s.p0 * s.p2) hDenPos hDenLe
+    have hc2 := ceilDiv_anti_right (a := s.p0 * (s.p2 + s.p1) + (s.p4 * s.p0 * s.p2 * w.elemBytes) / 4) hDenPos hDenLe
     have hc := Nat.le_trans hc1 hc2
     simp only [regsPerThreadLB, regsPerThread, hk]
     omega
@@ -458,6 +554,112 @@ theorem threadsPerCtaLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s
   · simp only [threadsPerCtaLB, threadsPerCta, hk]; exact h1l
   · simp only [threadsPerCtaLB, threadsPerCta, hk]; exact Nat.mul_le_mul_right hw.warpSize h4l
   · simp only [threadsPerCtaLB, threadsPerCta, hk]; exact Nat.mul_le_mul_right hw.warpSize h3l
+
+theorem warpsPerCtaLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : SchedPoint)
+    (hIn : inBox s b = true) :
+    warpsPerCtaLB hw w b ≤ warpsPerCta hw w s := by
+  simp only [inBox, inRange, Bool.and_eq_true, decide_eq_true_eq] at hIn
+  rcases hIn with ⟨⟨⟨⟨⟨_, ⟨h1l, _⟩⟩, _⟩, ⟨h3l, _⟩⟩, ⟨h4l, _⟩⟩, _⟩
+  cases hk : w.kind
+  · simp only [warpsPerCtaLB, warpsPerCta, hk]; exact div_mono_left h1l
+  · simp only [warpsPerCtaLB, warpsPerCta, hk]; exact h4l
+  · simp only [warpsPerCtaLB, warpsPerCta, hk]; exact h3l
+
+/-- Discrete resident CTAs per SM limited by architectural block cap, SMEM, registers, and warps. -/
+def ctasPerSm (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
+  let smemCap := capDiv hw.maxSmemPerSm (smemBytes hw w s) hw.maxBlocksPerSm
+  let regCap  := capDiv hw.maxRegsPerBlock (threadsPerCta hw w s * regsPerThread hw w s) hw.maxBlocksPerSm
+  let warpCap := capDiv hw.maxWarpsPerSm (warpsPerCta hw w s) hw.maxBlocksPerSm
+  max 1 (min hw.maxBlocksPerSm (min smemCap (min regCap warpCap)))
+
+/-- Sound upper bound on `ctasPerSm` over a `SchedBox`. -/
+def ctasPerSmUB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
+  let smemCap := capDiv hw.maxSmemPerSm (smemBytesLB hw w b) hw.maxBlocksPerSm
+  let regCap  := capDiv hw.maxRegsPerBlock (threadsPerCtaLB hw w b * regsPerThreadLB hw w b) hw.maxBlocksPerSm
+  let warpCap := capDiv hw.maxWarpsPerSm (warpsPerCtaLB hw w b) hw.maxBlocksPerSm
+  max 1 (min hw.maxBlocksPerSm (min smemCap (min regCap warpCap)))
+
+theorem ctasPerSmUB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : SchedPoint)
+    (hIn : inBox s b = true) (hFeas : isFeasible hw w s = true) :
+    ctasPerSm hw w s ≤ ctasPerSmUB hw w b := by
+  have hSmem := smemBytesLB_sound hw w b s hIn
+  have hRegs := regsPerThreadLB_sound hw w b s hIn hFeas
+  have hThr  := threadsPerCtaLB_sound hw w b s hIn
+  have hWarp := warpsPerCtaLB_sound hw w b s hIn
+  have hCtaR := mul_le_mul_both hThr hRegs
+  have c1 := capDiv_anti_usage (limit := hw.maxSmemPerSm) (maxCap := hw.maxBlocksPerSm) hSmem
+  have c2 := capDiv_anti_usage (limit := hw.maxRegsPerBlock) (maxCap := hw.maxBlocksPerSm) hCtaR
+  have c3 := capDiv_anti_usage (limit := hw.maxWarpsPerSm) (maxCap := hw.maxBlocksPerSm) hWarp
+  unfold ctasPerSm ctasPerSmUB
+  exact max_le_max (Nat.le_refl 1) (min_le_min (Nat.le_refl hw.maxBlocksPerSm) (min_le_min c1 (min_le_min c2 c3)))
+
+/-- Total CTAs launched by a schedule point. -/
+def numCtas (w : Workload) (s : SchedPoint) : Nat :=
+  match w.kind with
+  | .reduction => w.dim0 * ceilDiv w.dim1 (s.p1 * s.p3)
+  | .gemm      => ceilDiv w.dim0 s.p0 * ceilDiv w.dim1 s.p1 * s.p5
+  | .attention => w.dim0 * ceilDiv w.dim1 s.p0
+
+/-- Sound lower bound on `numCtas` over a `SchedBox`. -/
+def minCtasLB (w : Workload) (b : SchedBox) : Nat :=
+  match w.kind with
+  | .reduction => w.dim0 * ceilDiv w.dim1 (b.r1.hi * b.r3.hi)
+  | .gemm      => ceilDiv w.dim0 b.r0.hi * ceilDiv w.dim1 b.r1.hi * b.r5.lo
+  | .attention => w.dim0 * ceilDiv w.dim1 b.r0.hi
+
+theorem minCtasLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : SchedPoint)
+    (hIn : inBox s b = true) (hFeas : isFeasible hw w s = true) :
+    minCtasLB w b ≤ numCtas w s := by
+  simp only [inBox, inRange, Bool.and_eq_true, decide_eq_true_eq] at hIn
+  rcases hIn with ⟨⟨⟨⟨⟨⟨_, h0h⟩, ⟨_, h1h⟩⟩, _⟩, ⟨_, h3h⟩⟩, _⟩, ⟨h5l, _⟩⟩
+  simp only [isFeasible, hwValid, Bool.and_eq_true, decide_eq_true_eq] at hFeas
+  rcases hFeas with ⟨⟨⟨⟨⟨⟨hHw, _⟩, _⟩, _⟩, _⟩, _⟩, hKind⟩
+  rcases hHw with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hWarpPos⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+  cases hk : w.kind
+  · simp only [hk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
+    have hp1Pos : 0 < s.p1 := by omega
+    have hp3Pos : 0 < s.p3 := by omega
+    simp only [minCtasLB, numCtas, hk]
+    exact Nat.mul_le_mul_left w.dim0 (ceilDiv_anti_right (Nat.mul_pos hp1Pos hp3Pos) (mul_le_mul_both h1h h3h))
+  · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
+    have hp0Pos : 0 < s.p0 := by omega
+    have hp1Pos : 0 < s.p1 := by omega
+    have hm := ceilDiv_anti_right (a := w.dim0) hp0Pos h0h
+    have hn := ceilDiv_anti_right (a := w.dim1) hp1Pos h1h
+    simp only [minCtasLB, numCtas, hk]
+    exact mul_le_mul_both (mul_le_mul_both hm hn) h5l
+  · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    simp only [isLegalAttnBR, Bool.or_eq_true, beq_iff_eq] at hBR
+    have hp0Pos : 0 < s.p0 := by omega
+    simp only [minCtasLB, numCtas, hk]
+    exact Nat.mul_le_mul_left w.dim0 (ceilDiv_anti_right hp0Pos h0h)
+
+/-- Discrete GPU execution waves: `⌈numCtas / (smCount * ctasPerSm)⌉`. -/
+def execWaves (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
+  ceilDiv (numCtas w s) (hw.smCount * ctasPerSm hw w s)
+
+/-- Sound lower bound on `execWaves` over a `SchedBox`. -/
+def execWavesLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
+  ceilDiv (minCtasLB w b) (hw.smCount * ctasPerSmUB hw w b)
+
+theorem execWavesLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : SchedPoint)
+    (hIn : inBox s b = true) (hFeas : isFeasible hw w s = true) :
+    execWavesLB hw w b ≤ execWaves hw w s := by
+  have hMinCtas := minCtasLB_sound hw w b s hIn hFeas
+  have hCtaUB   := ctasPerSmUB_sound hw w b s hIn hFeas
+  have hFeas' := hFeas
+  simp only [isFeasible, hwValid, Bool.and_eq_true, decide_eq_true_eq] at hFeas'
+  rcases hFeas' with ⟨⟨⟨⟨⟨⟨hHw, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+  rcases hHw with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hSmPos, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+  have hCtaPos : 0 < ctasPerSm hw w s := by
+    unfold ctasPerSm
+    exact Nat.lt_of_lt_of_le (by omega) (Nat.le_max_left 1 _)
+  have hDenPos : 0 < hw.smCount * ctasPerSm hw w s := Nat.mul_pos hSmPos hCtaPos
+  have hDenLe  : hw.smCount * ctasPerSm hw w s ≤ hw.smCount * ctasPerSmUB hw w b :=
+    Nat.mul_le_mul_left hw.smCount hCtaUB
+  unfold execWavesLB execWaves
+  exact Nat.le_trans (ceilDiv_mono_left hMinCtas) (ceilDiv_anti_right hDenPos hDenLe)
 
 /-- Decidable check whether a `SchedBox` is empty (`lo > hi` on any axis). -/
 def isBoxEmpty (b : SchedBox) : Bool :=
@@ -495,15 +697,15 @@ def boxAllInfeasible (hw : HWContract) (w : Workload) (b : SchedBox) : Bool :=
       decide (hw.maxThreadsPerCta < b.r4.lo * hw.warpSize) ||
       decide (b.r5.hi < 1) || decide (8 < b.r5.lo)
   | .attention =>
-      !rangeHasMultiple b.r0 16 || decide (b.r0.hi < 16) ||
-      !rangeHasMultiple b.r1 16 || decide (b.r1.hi < 16) ||
+      !rangeHasAttnBR b.r0 || decide (b.r0.hi < 16) || decide (128 < b.r0.lo) ||
+      !rangeHasAttnBC b.r1 || decide (b.r1.hi < 16) || decide (64 < b.r1.lo) ||
       !rangeHasMultiple b.r2 16 || decide (b.r2.hi < 16) ||
       decide (w.dim3 < b.r2.lo) ||
       decide (b.r3.hi < 1) || decide (hw.maxWarpsPerCta < b.r3.lo) ||
       decide (hw.maxThreadsPerCta < b.r3.lo * hw.warpSize) ||
       decide (1 < b.r4.lo) ||
       decide (2 < b.r5.lo) ||
-      (decide (2 ≤ b.r5.lo) && !hw.supportsCpAsync)
+      (decide (1 ≤ b.r5.lo) && !hw.supportsCpAsync)
 
 theorem boxAllInfeasible_sound (hw : HWContract) (w : Workload) (b : SchedBox)
     (hInf : boxAllInfeasible hw w b = true) :
@@ -606,18 +808,22 @@ theorem boxAllInfeasible_sound (hw : HWContract) (w : Workload) (b : SchedBox)
         · omega
       · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
         simp only [hk, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hKindInf
-        rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h0ge, h0m⟩, h1ge⟩, h1m⟩, h2ge⟩, h2m⟩, h2leD⟩, _⟩, h3ge⟩, h3le⟩, h3thr⟩, h4le⟩, h5le⟩, h5as⟩
-        have hM0 : rangeHasMultiple b.r0 16 = true :=
-          rangeHasMultiple_sound (by omega) (by simp [inRange, h0l, h0h]) h0m
-        have hM1 : rangeHasMultiple b.r1 16 = true :=
-          rangeHasMultiple_sound (by omega) (by simp [inRange, h1l, h1h]) h1m
+        rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, hBC⟩, h2ge⟩, h2m⟩, h2leD⟩, _⟩, h3ge⟩, h3le⟩, h3thr⟩, h4le⟩, h5le⟩, h5as⟩
+        have hR0 : rangeHasAttnBR b.r0 = true :=
+          rangeHasAttnBR_sound (by simp [inRange, h0l, h0h]) hBR
+        have hR1 : rangeHasAttnBC b.r1 = true :=
+          rangeHasAttnBC_sound (by simp [inRange, h1l, h1h]) hBC
         have hM2 : rangeHasMultiple b.r2 16 = true :=
           rangeHasMultiple_sound (by omega) (by simp [inRange, h2l, h2h]) h2m
+        simp only [isLegalAttnBR, Bool.or_eq_true, beq_iff_eq] at hBR
+        simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
         have hThrM : b.r3.lo * hw.warpSize ≤ s.p3 * hw.warpSize := Nat.mul_le_mul_right hw.warpSize h3l
-        rcases hKindInf with (((((((((((h|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h
-        · rw [hM0] at h; cases h
+        rcases hKindInf with (((((((((((((h|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h)|h
+        · rw [hR0] at h; cases h
         · omega
-        · rw [hM1] at h; cases h
+        · omega
+        · rw [hR1] at h; cases h
+        · omega
         · omega
         · rw [hM2] at h; cases h
         · omega
@@ -628,7 +834,7 @@ theorem boxAllInfeasible_sound (hw : HWContract) (w : Workload) (b : SchedBox)
         · omega
         · omega
         · rcases h with ⟨h5lo, hNoAs⟩
-          rcases h5as with hlt | hSup
+          rcases h5as with heq | hSup
           · omega
           · rw [hSup] at hNoAs; cases hNoAs
 
@@ -636,17 +842,101 @@ theorem boxAllInfeasible_sound (hw : HWContract) (w : Workload) (b : SchedBox)
     5. Analytical Cost Model (`evalCost`) & Sound Region Lower Bounds (`regionLB`)
     ========================================================================== -/
 
-/-- Effective matrix/compute ops rate per microsecond. -/
+/-- Effective matrix/compute ops rate per microsecond, incorporating per-architecture
+    MMA backend throughput scaling (`mmaBackendBoostPct / 100`). -/
 def effPeakOps (hw : HWContract) (w : Workload) : Nat :=
-  if w.requireTc then hw.peakOpsPerUs else hw.scalarOpsPerUs
+  if w.requireTc then
+    max 1 (hw.peakOpsPerUs * hw.mmaBackendBoostPct / 100)
+  else
+    hw.scalarOpsPerUs
+
+/-- Attention KV-pipeline unhidden stall factor (out of 20):
+    - `kvBufMode = 0` (`sync_2slab`): `20/20 = 100%` unhidden stall,
+    - `kvBufMode = 1` (`pipe_3slab`): `5/20  = 25%`  unhidden stall,
+    - `kvBufMode ≥ 2` (`dbl_4slab`):  `2/20  = 10%`  unhidden stall. -/
+def attnPipeFactor (kvBufMode : Nat) : Nat :=
+  match kvBufMode with
+  | 0 => 20
+  | 1 => 5
+  | _ => 2
+
+theorem attnPipeFactor_anti {m1 m2 : Nat} (h : m1 ≤ m2) :
+    attnPipeFactor m2 ≤ attnPipeFactor m1 := by
+  unfold attnPipeFactor
+  cases m1 with
+  | zero =>
+    cases m2 with
+    | zero => simp
+    | succ k2 => cases k2 <;> simp
+  | succ k1 =>
+    cases k1 with
+    | zero =>
+      cases m2 with
+      | zero => omega
+      | succ k2 => cases k2 <;> simp
+    | succ _ =>
+      cases m2 with
+      | zero => omega
+      | succ k2 =>
+        cases k2 with
+        | zero => omega
+        | succ _ => simp
+
+/-- Per-KV-tile unhidden pipeline stall latency (ns) for `.attention`. -/
+def attnPipeStallNs (hw : HWContract) (kvBufMode : Nat) : Nat :=
+  hw.pipeLatencyNs * attnPipeFactor kvBufMode / 20
+
+theorem attnPipeStallNs_anti (hw : HWContract) {m1 m2 : Nat} (h : m1 ≤ m2) :
+    attnPipeStallNs hw m2 ≤ attnPipeStallNs hw m1 :=
+  div_mono_left (Nat.mul_le_mul_left hw.pipeLatencyNs (attnPipeFactor_anti h))
+
+/-- GEMM multi-stage pipeline unhidden stall factor (out of 20). -/
+def gemmPipeFactor (stages : Nat) : Nat :=
+  match stages with
+  | 0 => 20
+  | 1 => 20
+  | 2 => 10
+  | 3 => 4
+  | _ => 2
+
+theorem gemmPipeFactor_anti {s1 s2 : Nat} (h : s1 ≤ s2) :
+    gemmPipeFactor s2 ≤ gemmPipeFactor s1 := by
+  unfold gemmPipeFactor
+  cases s1 with
+  | zero =>
+    cases s2 with
+    | zero => simp
+    | succ k2 => cases k2 with | zero => simp | succ k3 => cases k3 with | zero => simp | succ k4 => cases k4 <;> simp
+  | succ a1 =>
+    cases a1 with
+    | zero =>
+      cases s2 with
+      | zero => omega
+      | succ k2 => cases k2 with | zero => simp | succ k3 => cases k3 with | zero => simp | succ k4 => cases k4 <;> simp
+    | succ a2 =>
+      cases a2 with
+      | zero =>
+        cases s2 with
+        | zero => omega
+        | succ k2 => cases k2 with | zero => omega | succ k3 => cases k3 with | zero => simp | succ k4 => cases k4 <;> simp
+      | succ a3 =>
+        cases a3 with
+        | zero =>
+          cases s2 with
+          | zero => omega
+          | succ k2 => cases k2 with | zero => omega | succ k3 => cases k3 with | zero => omega | succ k4 => cases k4 <;> simp
+        | succ _ =>
+          cases s2 with
+          | zero => omega
+          | succ k2 => cases k2 with | zero => omega | succ k3 => cases k3 with | zero => omega | succ k4 => cases k4 with | zero => omega | succ _ => simp
 
 /-- Communication / memory-traffic cost in nanoseconds. -/
 def commCost (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
   match w.kind with
   | .reduction =>
       let totalElems := w.dim0 * w.dim1
-      let numCtas := w.dim0 * ceilDiv w.dim1 (s.p1 * s.p3)
-      let totalBytes := totalElems * w.elemBytes + numCtas * w.elemBytes * 2
+      let nCtas := w.dim0 * ceilDiv w.dim1 (s.p1 * s.p3)
+      let totalBytes := totalElems * w.elemBytes + nCtas * w.elemBytes * 2
       let vecPen := totalBytes * (4 - s.p0) / 16
       ceilDiv ((totalBytes + vecPen) * 1000) hw.memBwBytesPerUs
   | .gemm =>
@@ -662,10 +952,11 @@ def commCost (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
       let kvTiles := ceilDiv nkv s.p1
       let dTiles := ceilDiv d s.p2
       let qoBytes := 2 * bh * nq * d * w.elemBytes
-      let kvBytes := 2 * bh * qTiles * nkv * d * w.elemBytes
+      let kvFloor := 2 * bh * nkv * d * w.elemBytes
+      let kvTileTraffic := 2 * bh * (qTiles - 1) * nkv * d * w.elemBytes / 4
       let qReload := (1 - s.p4) * bh * nq * d * kvTiles * w.elemBytes / 16
       let dReload := (dTiles - 1) * bh * nq * d * w.elemBytes / 2
-      ceilDiv ((qoBytes + kvBytes + qReload + dReload) * 1000) hw.memBwBytesPerUs
+      ceilDiv ((qoBytes + kvFloor + kvTileTraffic + qReload + dReload) * 1000) hw.memBwBytesPerUs
 
 /-- Sound box lower bound on `commCost`. -/
 def commCostLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
@@ -689,10 +980,11 @@ def commCostLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
       let minKvTiles := ceilDiv nkv b.r1.hi
       let minDTiles := ceilDiv d b.r2.hi
       let qoBytes := 2 * bh * nq * d * w.elemBytes
-      let minKvBytes := 2 * bh * minQTiles * nkv * d * w.elemBytes
+      let kvFloor := 2 * bh * nkv * d * w.elemBytes
+      let minKvTileTraffic := 2 * bh * (minQTiles - 1) * nkv * d * w.elemBytes / 4
       let minQReload := (1 - b.r4.hi) * bh * nq * d * minKvTiles * w.elemBytes / 16
       let minDReload := (minDTiles - 1) * bh * nq * d * w.elemBytes / 2
-      ceilDiv ((qoBytes + minKvBytes + minQReload + minDReload) * 1000) hw.memBwBytesPerUs
+      ceilDiv ((qoBytes + kvFloor + minKvTileTraffic + minQReload + minDReload) * 1000) hw.memBwBytesPerUs
 
 /-- Compute / roofline cost in nanoseconds. -/
 def computeCost (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
@@ -712,10 +1004,12 @@ def computeCost (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
       let bh := w.dim0; let nq := w.dim1; let nkv := w.dim2; let d := w.dim3
       let baseOps := 4 * bh * nq * nkv * d
       let kvTiles := ceilDiv nkv s.p1
-      let kvPipeOps := (baseOps / 12) * (2 - s.p5) / 2
+      let dTiles := ceilDiv d s.p2
+      let kvPipeOps := (baseOps / 12) * attnPipeFactor s.p5 / 20
       let tileEffOps := (baseOps / 16) * ((64 - s.p0) + (64 - s.p1)) / 128
+      let dSplitOps := (baseOps / 8) * (dTiles - 1)
       let softmaxOps := 6 * bh * nq * nkv + 4 * bh * nq * d * kvTiles
-      ceilDiv ((baseOps + kvPipeOps + tileEffOps) * 1000) (effPeakOps hw w) +
+      ceilDiv ((baseOps + kvPipeOps + tileEffOps + dSplitOps) * 1000) (effPeakOps hw w) +
       ceilDiv (softmaxOps * 1000) hw.scalarOpsPerUs
 
 /-- Sound box lower bound on `computeCost`. -/
@@ -736,10 +1030,12 @@ def computeCostLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
       let bh := w.dim0; let nq := w.dim1; let nkv := w.dim2; let d := w.dim3
       let baseOps := 4 * bh * nq * nkv * d
       let minKvTiles := ceilDiv nkv b.r1.hi
-      let minKvPipeOps := (baseOps / 12) * (2 - b.r5.hi) / 2
+      let minDTiles := ceilDiv d b.r2.hi
+      let minKvPipeOps := (baseOps / 12) * attnPipeFactor b.r5.hi / 20
       let minTileEffOps := (baseOps / 16) * ((64 - b.r0.hi) + (64 - b.r1.hi)) / 128
+      let minDSplitOps := (baseOps / 8) * (minDTiles - 1)
       let minSoftmaxOps := 6 * bh * nq * nkv + 4 * bh * nq * d * minKvTiles
-      ceilDiv ((baseOps + minKvPipeOps + minTileEffOps) * 1000) (effPeakOps hw w) +
+      ceilDiv ((baseOps + minKvPipeOps + minTileEffOps + minDSplitOps) * 1000) (effPeakOps hw w) +
       ceilDiv (minSoftmaxOps * 1000) hw.scalarOpsPerUs
 
 /-- Dependency critical path cost in nanoseconds. -/
@@ -753,7 +1049,7 @@ def critPathCost (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
   | .attention =>
       let kvTiles := ceilDiv w.dim2 s.p1
       let dTiles := ceilDiv w.dim3 s.p2
-      kvTiles * dTiles * hw.syncCostNs * 2
+      kvTiles * dTiles * (hw.syncCostNs * 2 + attnPipeStallNs hw s.p5)
 
 /-- Sound box lower bound on `critPathCost`. -/
 def critPathCostLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
@@ -766,59 +1062,81 @@ def critPathCostLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
   | .attention =>
       let minKvTiles := ceilDiv w.dim2 b.r1.hi
       let minDTiles := ceilDiv w.dim3 b.r2.hi
-      minKvTiles * minDTiles * hw.syncCostNs * 2
+      minKvTiles * minDTiles * (hw.syncCostNs * 2 + attnPipeStallNs hw b.r5.hi)
 
-/-- Occupancy & resource efficiency penalty in nanoseconds. -/
+/-- Occupancy, discrete wave quantization, and pipeline-stall penalty in nanoseconds. -/
 def occPenalty (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
   match w.kind with
   | .reduction =>
-      let numCtas := w.dim0 * ceilDiv w.dim1 (s.p1 * s.p3)
+      let nCtas := numCtas w s
+      let waves := execWaves hw w s
       let regPen := ceilDiv (regsPerThread hw w s * 2000) hw.maxRegsPerThread
-      let idlePen := (hw.smCount - numCtas) * 40
-      let schedPen := numCtas * 2
+      let idlePen := (hw.smCount - nCtas) * 40
+      let schedPen := nCtas * 2
+      let wavePen := waves * hw.syncCostNs
       let warpPen := (8 - s.p1 / hw.warpSize) * 150
-      regPen + idlePen + schedPen + warpPen
+      regPen + idlePen + schedPen + wavePen + warpPen
   | .gemm =>
-      let numCtas := ceilDiv w.dim0 s.p0 * ceilDiv w.dim1 s.p1 * s.p5
-      let idlePen := (hw.smCount - numCtas) * 120
+      let nCtas := numCtas w s
+      let waves := execWaves hw w s
+      let kIters := ceilDiv w.dim2 (s.p2 * s.p5)
+      let idlePen := (hw.smCount - nCtas) * 120
+      let wavePen := waves * hw.syncCostNs * 4
+      let pipePen := waves * kIters * (hw.pipeLatencyNs * gemmPipeFactor s.p3 / 20) / 4
       let smemPen := ceilDiv (smemBytes hw w s * 4000) hw.maxSmemPerSm
       let regPen := ceilDiv (regsPerThread hw w s * 3000) hw.maxRegsPerThread
       let warpPen := (8 - s.p4) * 250 + s.p4 * 80
-      idlePen + smemPen + regPen + warpPen
+      idlePen + wavePen + pipePen + smemPen + regPen + warpPen
   | .attention =>
-      let numCtas := w.dim0 * ceilDiv w.dim1 s.p0
-      let idlePen := (hw.smCount - numCtas) * 120
+      let nCtas := numCtas w s
+      let waves := execWaves hw w s
+      let kvTiles := ceilDiv w.dim2 s.p1
+      let dTiles := ceilDiv w.dim3 s.p2
+      let idlePen := (hw.smCount - nCtas) * 120
+      let wavePen := waves * hw.syncCostNs * 30
+      let pipePen := waves * kvTiles * dTiles * attnPipeStallNs hw s.p5
       let smemPen := ceilDiv (smemBytes hw w s * 4000) hw.maxSmemPerSm
       let regPen := ceilDiv (regsPerThread hw w s * 3000) hw.maxRegsPerThread
       let warpPen := (8 - s.p3) * 200 + s.p3 * 70
-      idlePen + smemPen + regPen + warpPen
+      idlePen + wavePen + pipePen + smemPen + regPen + warpPen
 
-/-- Sound box lower bound on `occPenalty`. Uses `max 1 lo` in `maxCtas` denominators so
-    the bound remains unconditionally sound even for boxes whose lower corner is 0. -/
+/-- Sound box lower bound on `occPenalty`. Uses `max 1 lo` in `maxCtas` denominators and
+    `execWavesLB` via `ctasPerSmUB` so the bound remains unconditionally sound. -/
 def occPenaltyLB (hw : HWContract) (w : Workload) (b : SchedBox) : Nat :=
   match w.kind with
   | .reduction =>
-      let minCtas := w.dim0 * ceilDiv w.dim1 (b.r1.hi * b.r3.hi)
+      let minCtas := minCtasLB w b
       let maxCtas := w.dim0 * ceilDiv w.dim1 (max 1 b.r1.lo * max 1 b.r3.lo)
+      let wavesLB := execWavesLB hw w b
       let regPen := ceilDiv (regsPerThreadLB hw w b * 2000) hw.maxRegsPerThread
       let idlePen := (hw.smCount - maxCtas) * 40
       let schedPen := minCtas * 2
+      let wavePen := wavesLB * hw.syncCostNs
       let warpPen := (8 - b.r1.hi / hw.warpSize) * 150
-      regPen + idlePen + schedPen + warpPen
+      regPen + idlePen + schedPen + wavePen + warpPen
   | .gemm =>
       let maxCtas := ceilDiv w.dim0 (max 1 b.r0.lo) * ceilDiv w.dim1 (max 1 b.r1.lo) * b.r5.hi
+      let wavesLB := execWavesLB hw w b
+      let minKIters := ceilDiv w.dim2 (b.r2.hi * b.r5.hi)
       let idlePen := (hw.smCount - maxCtas) * 120
+      let wavePen := wavesLB * hw.syncCostNs * 4
+      let pipePen := wavesLB * minKIters * (hw.pipeLatencyNs * gemmPipeFactor b.r3.hi / 20) / 4
       let smemPen := ceilDiv (smemBytesLB hw w b * 4000) hw.maxSmemPerSm
       let regPen := ceilDiv (regsPerThreadLB hw w b * 3000) hw.maxRegsPerThread
       let warpPen := (8 - b.r4.hi) * 250 + b.r4.lo * 80
-      idlePen + smemPen + regPen + warpPen
+      idlePen + wavePen + pipePen + smemPen + regPen + warpPen
   | .attention =>
       let maxCtas := w.dim0 * ceilDiv w.dim1 (max 1 b.r0.lo)
+      let wavesLB := execWavesLB hw w b
+      let minKvTiles := ceilDiv w.dim2 b.r1.hi
+      let minDTiles := ceilDiv w.dim3 b.r2.hi
       let idlePen := (hw.smCount - maxCtas) * 120
+      let wavePen := wavesLB * hw.syncCostNs * 30
+      let pipePen := wavesLB * minKvTiles * minDTiles * attnPipeStallNs hw b.r5.hi
       let smemPen := ceilDiv (smemBytesLB hw w b * 4000) hw.maxSmemPerSm
       let regPen := ceilDiv (regsPerThreadLB hw w b * 3000) hw.maxRegsPerThread
       let warpPen := (8 - b.r3.hi) * 200 + b.r3.lo * 70
-      idlePen + smemPen + regPen + warpPen
+      idlePen + wavePen + pipePen + smemPen + regPen + warpPen
 
 /-- Exact integer analytical schedule cost (nanoseconds). -/
 def evalCost (hw : HWContract) (w : Workload) (s : SchedPoint) : Nat :=
@@ -841,7 +1159,7 @@ theorem commCostLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : Sc
   rcases hIn with ⟨⟨⟨⟨⟨⟨_, h0h⟩, ⟨_, h1h⟩⟩, ⟨_, h2h⟩⟩, ⟨_, h3h⟩⟩, ⟨_, h4h⟩⟩, ⟨h5l, _⟩⟩
   simp only [isFeasible, hwValid, Bool.and_eq_true, decide_eq_true_eq] at hFeas
   rcases hFeas with ⟨⟨⟨⟨⟨⟨hHw, _⟩, _⟩, _⟩, _⟩, _⟩, hKind⟩
-  rcases hHw with ⟨⟨⟨⟨⟨⟨⟨_, hWarpPos⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+  rcases hHw with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hWarpPos⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
   cases hk : w.kind
   · simp only [hk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
     have hp1Pos : 0 < s.p1 := by omega
@@ -880,17 +1198,20 @@ theorem commCostLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : Sc
     simp only [commCostLB, commCost, hk]
     exact ceilDiv_mono_left (Nat.mul_le_mul_right 1000 (Nat.add_le_add_left hTr _))
   · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    simp only [isLegalAttnBR, Bool.or_eq_true, beq_iff_eq] at hBR
+    simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
     have hp0Pos : 0 < s.p0 := by omega
     have hp1Pos : 0 < s.p1 := by omega
     have hp2Pos : 0 < s.p2 := by omega
     have hQT : ceilDiv w.dim1 b.r0.hi ≤ ceilDiv w.dim1 s.p0 := ceilDiv_anti_right hp0Pos h0h
     have hKT : ceilDiv w.dim2 b.r1.hi ≤ ceilDiv w.dim2 s.p1 := ceilDiv_anti_right hp1Pos h1h
     have hDT : ceilDiv w.dim3 b.r2.hi ≤ ceilDiv w.dim3 s.p2 := ceilDiv_anti_right hp2Pos h2h
-    have hKV : 2 * w.dim0 * ceilDiv w.dim1 b.r0.hi * w.dim2 * w.dim3 * w.elemBytes ≤
-               2 * w.dim0 * ceilDiv w.dim1 s.p0 * w.dim2 * w.dim3 * w.elemBytes := by
-      have t1 : 2 * w.dim0 * ceilDiv w.dim1 b.r0.hi ≤ 2 * w.dim0 * ceilDiv w.dim1 s.p0 :=
-        Nat.mul_le_mul_left (2 * w.dim0) hQT
-      exact Nat.mul_le_mul_right w.elemBytes (Nat.mul_le_mul_right w.dim3 (Nat.mul_le_mul_right w.dim2 t1))
+    have hKV : 2 * w.dim0 * (ceilDiv w.dim1 b.r0.hi - 1) * w.dim2 * w.dim3 * w.elemBytes / 4 ≤
+               2 * w.dim0 * (ceilDiv w.dim1 s.p0 - 1) * w.dim2 * w.dim3 * w.elemBytes / 4 := by
+      have t1 : 2 * w.dim0 * (ceilDiv w.dim1 b.r0.hi - 1) ≤ 2 * w.dim0 * (ceilDiv w.dim1 s.p0 - 1) :=
+        Nat.mul_le_mul_left (2 * w.dim0) (by omega)
+      exact div_mono_left (Nat.mul_le_mul_right w.elemBytes (Nat.mul_le_mul_right w.dim3 (Nat.mul_le_mul_right w.dim2 t1)))
     have hQR : (1 - b.r4.hi) * w.dim0 * w.dim1 * w.dim3 * ceilDiv w.dim2 b.r1.hi * w.elemBytes / 16 ≤
                (1 - s.p4) * w.dim0 * w.dim1 * w.dim3 * ceilDiv w.dim2 s.p1 * w.elemBytes / 16 := by
       have t0 : (1 - b.r4.hi) * w.dim0 * w.dim1 * w.dim3 ≤ (1 - s.p4) * w.dim0 * w.dim1 * w.dim3 :=
@@ -933,20 +1254,28 @@ theorem computeCostLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s :
     exact ceilDiv_mono_left (Nat.mul_le_mul_right 1000
       (Nat.add_le_add (Nat.add_le_add (Nat.add_le_add_left hK _) hTile) hPipe))
   · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
     have hp1Pos : 0 < s.p1 := by omega
+    have hp2Pos : 0 < s.p2 := by omega
     have hKT : ceilDiv w.dim2 b.r1.hi ≤ ceilDiv w.dim2 s.p1 := ceilDiv_anti_right hp1Pos h1h
-    have hPipe : (4 * w.dim0 * w.dim1 * w.dim2 * w.dim3 / 12) * (2 - b.r5.hi) / 2 ≤
-                 (4 * w.dim0 * w.dim1 * w.dim2 * w.dim3 / 12) * (2 - s.p5) / 2 :=
-      div_mono_left (Nat.mul_le_mul_left _ (sub_anti_right h5h))
+    have hDT : ceilDiv w.dim3 b.r2.hi ≤ ceilDiv w.dim3 s.p2 := ceilDiv_anti_right hp2Pos h2h
+    have hPipe : (4 * w.dim0 * w.dim1 * w.dim2 * w.dim3 / 12) * attnPipeFactor b.r5.hi / 20 ≤
+                 (4 * w.dim0 * w.dim1 * w.dim2 * w.dim3 / 12) * attnPipeFactor s.p5 / 20 :=
+      div_mono_left (Nat.mul_le_mul_left _ (attnPipeFactor_anti h5h))
     have hTile : (4 * w.dim0 * w.dim1 * w.dim2 * w.dim3 / 16) * ((64 - b.r0.hi) + (64 - b.r1.hi)) / 128 ≤
                  (4 * w.dim0 * w.dim1 * w.dim2 * w.dim3 / 16) * ((64 - s.p0) + (64 - s.p1)) / 128 :=
       div_mono_left (Nat.mul_le_mul_left _ (Nat.add_le_add (sub_anti_right h0h) (sub_anti_right h1h)))
+    have hDSplit : (4 * w.dim0 * w.dim1 * w.dim2 * w.dim3 / 8) * (ceilDiv w.dim3 b.r2.hi - 1) ≤
+                   (4 * w.dim0 * w.dim1 * w.dim2 * w.dim3 / 8) * (ceilDiv w.dim3 s.p2 - 1) :=
+      Nat.mul_le_mul_left _ (by omega)
     have hSoft : 6 * w.dim0 * w.dim1 * w.dim2 + 4 * w.dim0 * w.dim1 * w.dim3 * ceilDiv w.dim2 b.r1.hi ≤
                  6 * w.dim0 * w.dim1 * w.dim2 + 4 * w.dim0 * w.dim1 * w.dim3 * ceilDiv w.dim2 s.p1 :=
       Nat.add_le_add_left (Nat.mul_le_mul_left _ hKT) _
     simp only [computeCostLB, computeCost, hk]
     exact Nat.add_le_add
-      (ceilDiv_mono_left (Nat.mul_le_mul_right 1000 (Nat.add_le_add (Nat.add_le_add_left hPipe _) hTile)))
+      (ceilDiv_mono_left (Nat.mul_le_mul_right 1000
+        (Nat.add_le_add (Nat.add_le_add (Nat.add_le_add_left hPipe _) hTile) hDSplit)))
       (ceilDiv_mono_left (Nat.mul_le_mul_right 1000 hSoft))
 
 theorem critPathCostLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : SchedPoint)
@@ -979,45 +1308,49 @@ theorem critPathCostLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s 
     simp only [critPathCostLB, critPathCost, hk]
     exact Nat.add_le_add hK hSk
   · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
     have hp1Pos : 0 < s.p1 := by omega
     have hp2Pos : 0 < s.p2 := by omega
     have hKT : ceilDiv w.dim2 b.r1.hi ≤ ceilDiv w.dim2 s.p1 := ceilDiv_anti_right hp1Pos h1h
     have hDT : ceilDiv w.dim3 b.r2.hi ≤ ceilDiv w.dim3 s.p2 := ceilDiv_anti_right hp2Pos h2h
+    have hStall : hw.syncCostNs * 2 + attnPipeStallNs hw b.r5.hi ≤
+                  hw.syncCostNs * 2 + attnPipeStallNs hw s.p5 :=
+      Nat.add_le_add_left (attnPipeStallNs_anti hw h5h) _
     simp only [critPathCostLB, critPathCost, hk]
-    exact Nat.mul_le_mul_right 2 (Nat.mul_le_mul_right hw.syncCostNs (mul_le_mul_both hKT hDT))
+    exact mul_le_mul_both (mul_le_mul_both hKT hDT) hStall
 
 theorem occPenaltyLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : SchedPoint)
     (hIn : inBox s b = true) (hFeas : isFeasible hw w s = true) :
     occPenaltyLB hw w b ≤ occPenalty hw w s := by
-  have hSmemLB := smemBytesLB_sound hw w b s hIn
-  have hRegsLB := regsPerThreadLB_sound hw w b s hIn hFeas
+  have hSmemLB  := smemBytesLB_sound hw w b s hIn
+  have hRegsLB  := regsPerThreadLB_sound hw w b s hIn hFeas
+  have hWavesLB := execWavesLB_sound hw w b s hIn hFeas
+  have hMinCtas := minCtasLB_sound hw w b s hIn hFeas
   simp only [inBox, inRange, Bool.and_eq_true, decide_eq_true_eq] at hIn
-  rcases hIn with ⟨⟨⟨⟨⟨⟨h0l, _⟩, ⟨h1l, h1h⟩⟩, _⟩, ⟨h3l, h3h⟩⟩, ⟨h4l, h4h⟩⟩, ⟨_, h5h⟩⟩
+  rcases hIn with ⟨⟨⟨⟨⟨⟨h0l, _⟩, ⟨h1l, h1h⟩⟩, ⟨_, h2h⟩⟩, ⟨h3l, h3h⟩⟩, ⟨h4l, h4h⟩⟩, ⟨_, h5h⟩⟩
   simp only [isFeasible, hwValid, Bool.and_eq_true, decide_eq_true_eq] at hFeas
   rcases hFeas with ⟨⟨⟨⟨⟨⟨hHw, _⟩, _⟩, _⟩, _⟩, _⟩, hKind⟩
-  rcases hHw with ⟨⟨⟨⟨⟨⟨⟨_, hWarpPos⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+  rcases hHw with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hWarpPos⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
   cases hk : w.kind
   · simp only [hk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
-    have hp1Pos : 0 < s.p1 := by omega
-    have hp3Pos : 0 < s.p3 := by omega
-    have hMinCtas : w.dim0 * ceilDiv w.dim1 (b.r1.hi * b.r3.hi) ≤ w.dim0 * ceilDiv w.dim1 (s.p1 * s.p3) :=
-      Nat.mul_le_mul_left _ (ceilDiv_anti_right (Nat.mul_pos hp1Pos hp3Pos) (mul_le_mul_both h1h h3h))
     have hm1Pos : 0 < max 1 b.r1.lo := by omega
     have hm3Pos : 0 < max 1 b.r3.lo := by omega
     have hm1Le : max 1 b.r1.lo ≤ s.p1 := by omega
     have hm3Le : max 1 b.r3.lo ≤ s.p3 := by omega
-    have hMaxCtas : w.dim0 * ceilDiv w.dim1 (s.p1 * s.p3) ≤
-                    w.dim0 * ceilDiv w.dim1 (max 1 b.r1.lo * max 1 b.r3.lo) :=
-      Nat.mul_le_mul_left _ (ceilDiv_anti_right (Nat.mul_pos hm1Pos hm3Pos) (mul_le_mul_both hm1Le hm3Le))
+    have hMaxCtas : numCtas w s ≤ w.dim0 * ceilDiv w.dim1 (max 1 b.r1.lo * max 1 b.r3.lo) := by
+      simp only [numCtas, hk]
+      exact Nat.mul_le_mul_left _ (ceilDiv_anti_right (Nat.mul_pos hm1Pos hm3Pos) (mul_le_mul_both hm1Le hm3Le))
     have hReg : ceilDiv (regsPerThreadLB hw w b * 2000) hw.maxRegsPerThread ≤
                 ceilDiv (regsPerThread hw w s * 2000) hw.maxRegsPerThread :=
       ceilDiv_mono_left (Nat.mul_le_mul_right 2000 hRegsLB)
     have hIdle : (hw.smCount - w.dim0 * ceilDiv w.dim1 (max 1 b.r1.lo * max 1 b.r3.lo)) * 40 ≤
-                 (hw.smCount - w.dim0 * ceilDiv w.dim1 (s.p1 * s.p3)) * 40 :=
+                 (hw.smCount - numCtas w s) * 40 :=
       Nat.mul_le_mul_right 40 (sub_anti_right hMaxCtas)
-    have hSched : w.dim0 * ceilDiv w.dim1 (b.r1.hi * b.r3.hi) * 2 ≤
-                  w.dim0 * ceilDiv w.dim1 (s.p1 * s.p3) * 2 :=
+    have hSched : minCtasLB w b * 2 ≤ numCtas w s * 2 :=
       Nat.mul_le_mul_right 2 hMinCtas
+    have hWave : execWavesLB hw w b * hw.syncCostNs ≤ execWaves hw w s * hw.syncCostNs :=
+      Nat.mul_le_mul_right hw.syncCostNs hWavesLB
     have hWarp : (8 - b.r1.hi / hw.warpSize) * 150 ≤ (8 - s.p1 / hw.warpSize) * 150 :=
       Nat.mul_le_mul_right 150 (sub_anti_right (div_mono_left h1h))
     simp only [occPenaltyLB, occPenalty, hk]
@@ -1027,14 +1360,29 @@ theorem occPenaltyLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : 
     have hm1Pos : 0 < max 1 b.r1.lo := by omega
     have hm0Le : max 1 b.r0.lo ≤ s.p0 := by omega
     have hm1Le : max 1 b.r1.lo ≤ s.p1 := by omega
+    have hp2Pos : 0 < s.p2 := by omega
+    have hp5Pos : 0 < s.p5 := by omega
     have htM : ceilDiv w.dim0 s.p0 ≤ ceilDiv w.dim0 (max 1 b.r0.lo) := ceilDiv_anti_right hm0Pos hm0Le
     have htN : ceilDiv w.dim1 s.p1 ≤ ceilDiv w.dim1 (max 1 b.r1.lo) := ceilDiv_anti_right hm1Pos hm1Le
-    have hMaxCtas : ceilDiv w.dim0 s.p0 * ceilDiv w.dim1 s.p1 * s.p5 ≤
-                    ceilDiv w.dim0 (max 1 b.r0.lo) * ceilDiv w.dim1 (max 1 b.r1.lo) * b.r5.hi :=
-      mul_le_mul_both (mul_le_mul_both htM htN) h5h
+    have hMaxCtas : numCtas w s ≤
+                    ceilDiv w.dim0 (max 1 b.r0.lo) * ceilDiv w.dim1 (max 1 b.r1.lo) * b.r5.hi := by
+      simp only [numCtas, hk]
+      exact mul_le_mul_both (mul_le_mul_both htM htN) h5h
     have hIdle : (hw.smCount - ceilDiv w.dim0 (max 1 b.r0.lo) * ceilDiv w.dim1 (max 1 b.r1.lo) * b.r5.hi) * 120 ≤
-                 (hw.smCount - ceilDiv w.dim0 s.p0 * ceilDiv w.dim1 s.p1 * s.p5) * 120 :=
+                 (hw.smCount - numCtas w s) * 120 :=
       Nat.mul_le_mul_right 120 (sub_anti_right hMaxCtas)
+    have hWave : execWavesLB hw w b * hw.syncCostNs * 4 ≤ execWaves hw w s * hw.syncCostNs * 4 :=
+      Nat.mul_le_mul_right 4 (Nat.mul_le_mul_right hw.syncCostNs hWavesLB)
+    have hKIters : ceilDiv w.dim2 (b.r2.hi * b.r5.hi) ≤ ceilDiv w.dim2 (s.p2 * s.p5) :=
+      ceilDiv_anti_right (Nat.mul_pos hp2Pos hp5Pos) (mul_le_mul_both h2h h5h)
+    have hGPipe : hw.pipeLatencyNs * gemmPipeFactor b.r3.hi / 20 ≤
+                  hw.pipeLatencyNs * gemmPipeFactor s.p3 / 20 :=
+      div_mono_left (Nat.mul_le_mul_left hw.pipeLatencyNs (gemmPipeFactor_anti h3h))
+    have hPipe : execWavesLB hw w b * ceilDiv w.dim2 (b.r2.hi * b.r5.hi) *
+                   (hw.pipeLatencyNs * gemmPipeFactor b.r3.hi / 20) / 4 ≤
+                 execWaves hw w s * ceilDiv w.dim2 (s.p2 * s.p5) *
+                   (hw.pipeLatencyNs * gemmPipeFactor s.p3 / 20) / 4 :=
+      div_mono_left (mul_le_mul_both (mul_le_mul_both hWavesLB hKIters) hGPipe)
     have hSmem : ceilDiv (smemBytesLB hw w b * 4000) hw.maxSmemPerSm ≤
                  ceilDiv (smemBytes hw w s * 4000) hw.maxSmemPerSm :=
       ceilDiv_mono_left (Nat.mul_le_mul_right 4000 hSmemLB)
@@ -1045,14 +1393,28 @@ theorem occPenaltyLB_sound (hw : HWContract) (w : Workload) (b : SchedBox) (s : 
     simp only [occPenaltyLB, occPenalty, hk]
     omega
   · simp only [hk, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hKind
+    rcases hKind with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBR, hBC⟩, h2ge⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    simp only [isLegalAttnBR, Bool.or_eq_true, beq_iff_eq] at hBR
+    simp only [isLegalAttnBC, Bool.or_eq_true, beq_iff_eq] at hBC
     have hm0Pos : 0 < max 1 b.r0.lo := by omega
     have hm0Le : max 1 b.r0.lo ≤ s.p0 := by omega
+    have hp1Pos : 0 < s.p1 := by omega
+    have hp2Pos : 0 < s.p2 := by omega
     have hQT : ceilDiv w.dim1 s.p0 ≤ ceilDiv w.dim1 (max 1 b.r0.lo) := ceilDiv_anti_right hm0Pos hm0Le
-    have hMaxCtas : w.dim0 * ceilDiv w.dim1 s.p0 ≤ w.dim0 * ceilDiv w.dim1 (max 1 b.r0.lo) :=
-      Nat.mul_le_mul_left w.dim0 hQT
+    have hMaxCtas : numCtas w s ≤ w.dim0 * ceilDiv w.dim1 (max 1 b.r0.lo) := by
+      simp only [numCtas, hk]
+      exact Nat.mul_le_mul_left w.dim0 hQT
     have hIdle : (hw.smCount - w.dim0 * ceilDiv w.dim1 (max 1 b.r0.lo)) * 120 ≤
-                 (hw.smCount - w.dim0 * ceilDiv w.dim1 s.p0) * 120 :=
+                 (hw.smCount - numCtas w s) * 120 :=
       Nat.mul_le_mul_right 120 (sub_anti_right hMaxCtas)
+    have hWave : execWavesLB hw w b * hw.syncCostNs * 30 ≤ execWaves hw w s * hw.syncCostNs * 30 :=
+      Nat.mul_le_mul_right 30 (Nat.mul_le_mul_right hw.syncCostNs hWavesLB)
+    have hKT : ceilDiv w.dim2 b.r1.hi ≤ ceilDiv w.dim2 s.p1 := ceilDiv_anti_right hp1Pos h1h
+    have hDT : ceilDiv w.dim3 b.r2.hi ≤ ceilDiv w.dim3 s.p2 := ceilDiv_anti_right hp2Pos h2h
+    have hStall : attnPipeStallNs hw b.r5.hi ≤ attnPipeStallNs hw s.p5 := attnPipeStallNs_anti hw h5h
+    have hPipe : execWavesLB hw w b * ceilDiv w.dim2 b.r1.hi * ceilDiv w.dim3 b.r2.hi * attnPipeStallNs hw b.r5.hi ≤
+                 execWaves hw w s * ceilDiv w.dim2 s.p1 * ceilDiv w.dim3 s.p2 * attnPipeStallNs hw s.p5 :=
+      mul_le_mul_both (mul_le_mul_both (mul_le_mul_both hWavesLB hKT) hDT) hStall
     have hSmem : ceilDiv (smemBytesLB hw w b * 4000) hw.maxSmemPerSm ≤
                  ceilDiv (smemBytes hw w s * 4000) hw.maxSmemPerSm :=
       ceilDiv_mono_left (Nat.mul_le_mul_right 4000 hSmemLB)

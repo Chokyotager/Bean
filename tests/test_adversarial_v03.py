@@ -193,17 +193,22 @@ bean edge_guard(X: f32[N], S: u8[N]) -> (Y: f32[N]) {
         and audit rank correlation & discrepancy honestly without hiding model error."""
         if not torch.cuda.is_available():
             self.skipTest("CUDA unavailable")
-        # Pick RTX 3090 (PCI device 1 if 2 GPUs, else 0)
+        # Pick first sm_70+ GPU in PyTorch runtime order (works on any Ampere/Ada/Hopper/Blackwell GPU regardless of CUDA_DEVICE_ORDER)
+        torch_idx = next(
+            (i for i in range(torch.cuda.device_count()) if torch.cuda.get_device_capability(i) >= (7, 0)),
+            None,
+        )
+        if torch_idx is None:
+            self.skipTest("No sm_70+ CUDA GPU available for BF16 benchmark")
+        torch_name = torch.cuda.get_device_name(torch_idx)
         devs = detect_all_cuda_devices()
-        rtx_idx = next((i for i, d in enumerate(devs) if "3090" in d.device_name or d.arch == "sm_86"), None)
-        if rtx_idx is None:
-            self.skipTest("RTX 3090 not present")
-        hw = calibrate_hardware_spec(discover_hardware_spec("cuda", device_index=rtx_idx), run_live_bench=True)
+        hw_idx = next((i for i, d in enumerate(devs) if d.device_name == torch_name), 0)
+        hw = calibrate_hardware_spec(discover_hardware_spec("cuda", device_index=hw_idx), run_live_bench=True)
         self.assertTrue(hw.measured)
         model = AnalyticalPerfModel()
 
-        # Measure real GEMM timings across 3 sizes on RTX 3090 vs AnalyticalPerfModel predictions
-        torch_dev = torch.device(f"cuda:{rtx_idx}")
+        # Measure real GEMM timings across 3 sizes vs AnalyticalPerfModel predictions
+        torch_dev = torch.device(f"cuda:{torch_idx}")
         portfolio = build_schedule_portfolio("gemm", size=12)
         ratios = []
         for N in (512, 1024, 2048):

@@ -13,7 +13,7 @@ Covers:
   4. `bean_fuzz.py` false soundness counterexamples — double operand swap restoring original program
      is classified as `equivalent`, and unexecuted mutations are classified as `unknown_equivalence`
      rather than false `soundness_counterexample`.
-  5. `bean_torch_ops.py` multi-output empty tensors — a `[10, 0]` output alongside a `[10]` reduction
+  5. Multi-output empty tensor handling — a `[10, 0]` output alongside a `[10]` reduction
      MUST still execute and properly initialise the `[10]` output on CPU (and CUDA when available).
   6. `pip install .`, CLI empty/unknown `--targets` rejection, Triton absent-mask unwrapping,
      unknown FP contract rejection, and downstream kernel specification OptSound checks.
@@ -244,14 +244,14 @@ class TestSection1CorrectnessFixes(unittest.TestCase):
         self.assertEqual(engine.metrics.soundness_counterexamples, 0)
 
     # ------------------------------------------------------------------
-    # 5. bean_torch_ops.py Multi-Output Empty Tensor Handling
+    # 5. Multi-Output Empty Tensor Handling (PyTorch Emitter)
     # ------------------------------------------------------------------
-    def test_5_torch_ops_multi_output_empty_tensor(self):
+    def test_5_multi_output_empty_tensor_handling(self):
         try:
             import torch
         except ImportError:
             self.skipTest("PyTorch not installed")
-        from bean_torch_ops import register_bean_op
+        from bean_emit_pytorch import emit_pytorch
 
         spec = """
         bean row_sum_and_copy(X: f32[B, D]) -> (Y: f32[B, D], S: f32[B]) {
@@ -264,12 +264,15 @@ class TestSection1CorrectnessFixes(unittest.TestCase):
           }
         }
         """
-        targets = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
-        reg = register_bean_op(parse_bean_source(spec), op_name="test_multi_empty_s1", targets=targets, allow_fallback=False)
-        for dev in targets:
+        tp = typecheck_program(parse_bean_source(spec))
+        ns = {}
+        exec(emit_pytorch(tp, "row_sum_and_copy"), ns)
+        fn = ns["row_sum_and_copy"]
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
             with self.subTest(device=dev):
                 x = torch.empty((10, 0), dtype=torch.float32, device=dev)
-                y, s = reg(x)
+                y, s = fn(x)
                 self.assertEqual(tuple(y.shape), (10, 0))
                 self.assertEqual(tuple(s.shape), (10,))
                 # Empty Sum identity is 0.0, so S[b] := 0.0 + 1.0 == 1.0 for ALL 10 rows!

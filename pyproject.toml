@@ -47,7 +47,6 @@ py-modules = [
     "bean_scan",
     "bean_sched",
     "bean_sched_ir",
-    "bean_torch_ops",
     "bean_typecheck",
     "bean_verify_strict",
     "beanc",

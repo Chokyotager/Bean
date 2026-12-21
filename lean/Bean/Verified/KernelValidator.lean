@@ -1596,6 +1596,8 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
     | some (.tileBase d _), some .ctaThread      => some (.fullDim d)
     | some (.tileBase d _), some .warpLane       => some (.fullDim d)
     | some (.tileBase d _), some .warpId         => some (.fullDim d)
+    | some (.segBound d), some .localOff         => some (.fullDim d)
+    | some .localOff, some (.segBound d)         => some (.fullDim d)
     | some .localOff, some (.tileBase d _)       => some (.fullDim d)
     | some .ctaThread, some (.tileBase d _)      => some (.fullDim d)
     | some .warpLane, some (.tileBase d _)       => some (.fullDim d)
@@ -1678,12 +1680,15 @@ def inferCoordInfo (kir : KProgram) (cEnv : List (String × CoordInfo))
         | some .ctaThread => if w == kir.launch.warpSize then some .warpId else some .localOff
         | some .localOff | some .warpLane | some .warpId => some .localOff
         | _ => none
-    | _, _ =>
+    | _, some w =>
       match inferCoordInfo kir cEnv arrCEnv l with
-      | some .ctaThread =>
-        match isPow2Log sh with
-        | some w => if w == kir.launch.warpSize then some .warpId else some .localOff
-        | none => some .localOff
+      | some (.fullDim d) => some (.vecIdx d w)
+      | some .ctaThread => if w == kir.launch.warpSize then some .warpId else some .localOff
+      | some .localOff | some .warpLane | some .warpId => some .localOff
+      | _ => none
+    | _, none =>
+      match inferCoordInfo kir cEnv arrCEnv l with
+      | some .ctaThread => some .localOff
       | some .localOff | some .warpLane | some .warpId => some .localOff
       | _ => none
   | .binop "&" l (.litI mask) _ =>
@@ -1948,6 +1953,40 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
     | _ => .loadIdx tn aoff
   | _ => .unknown
 
+/-- Combine a CTA-hoisted `KDeclPtr` base offset `((((pref) * R + 0) * C) + 0)` with a
+    pointer-relative 2D offset `(row * C + col)` into the exact flat row-major `AddrExpr`
+    `(((pref) * R + row) * C) + col` (exact algebraic identity on `Int`!). -/
+def combinePtrAddr (baseOff localOff : AddrExpr) : AddrExpr :=
+  match baseOff, localOff with
+  | .add (.mul (.add (.mul pref dimRow) (.const 0)) dimCol) (.const 0),
+    .add (.mul rowA dimCol') colA =>
+    if addrExprEq dimCol dimCol' then
+      .add (.mul (.add (.mul pref dimRow) rowA) dimCol) colA
+    else .add baseOff localOff
+  | .add (.mul (.add (.mul pref dimRow) (.const 0)) dimCol) (.const 0),
+    .add (.add (.mul rowA dimCol') (.const 0)) (.add (.mul (.const _) dimCol'') colA) =>
+    if addrExprEq dimCol dimCol' && addrExprEq dimCol dimCol'' then
+      .add (.mul (.add (.mul pref dimRow) rowA) dimCol) colA
+    else .add baseOff localOff
+  | .add (.mul (.add (.mul pref dimRow) (.const 0)) dimCol) (.const 0),
+    .add (.add (.add (.mul rowA dimCol') (.const 0)) (.add (.mul (.const _) dimCol'') colA)) dimCol''' =>
+    if addrExprEq dimCol dimCol' && addrExprEq dimCol dimCol'' && addrExprEq dimCol dimCol''' then
+      .add (.mul (.add (.mul pref dimRow) rowA) dimCol) colA
+    else .add baseOff localOff
+  | .add (.mul (.add (.mul pref dimRow) (.const 0)) dimCol) (.const 0),
+    .mul rowA dimCol' =>
+    if addrExprEq dimCol dimCol' then
+      .add (.mul (.add (.mul pref dimRow) rowA) dimCol) (.const 0)
+    else .add baseOff localOff
+  | _, .const 0 => baseOff
+  | .const 0, _ => localOff
+  | _, _ => .add baseOff localOff
+
+def lookupPtrEnv (ptrEnv : List (String × String × AddrExpr)) (nm : String) : Option (String × AddrExpr) :=
+  match ptrEnv.find? (fun p => p.1 == nm) with
+  | some (_, base, off) => some (base, off)
+  | none => none
+
 /-- Evaluate a `KVecLoadPack` / `KVecStorePack` address (`base_offset_u64 + vec_idx * W`) into `AddrExpr`. -/
 def evalKVecAddr (kir : KProgram) (cEnv : List (String × CoordInfo))
     (arrCEnv : List ((String × List AddrExpr) × CoordInfo))
@@ -1965,6 +2004,10 @@ def evalKVecAddr (kir : KProgram) (cEnv : List (String × CoordInfo))
       match lookupAssoc cEnv nm with
       | some (.vecIdx d w) => if w == vw then .coord d else .unknown
       | _ => .unknown
+    | .binop ">>" inner (.litI sh) _ =>
+      match isPow2Log sh, inferCoordInfo kir cEnv arrCEnv inner with
+      | some w, some (.fullDim d) => if w == vw then .coord d else .unknown
+      | _, _ => .unknown
     | _ => .unknown
   match vCoord with
   | .unknown =>
@@ -2065,7 +2108,8 @@ def extractKIRKExpr (kir : KProgram) (env : List (String × CanonMLExpr))
     (arrEnv : List ((String × List AddrExpr) × CanonMLExpr))
     (smemEnv : List (String × CanonMLExpr))
     (cEnv : List (String × CoordInfo))
-    (arrCEnv : List ((String × List AddrExpr) × CoordInfo)) : KExpr → CanonMLExpr
+    (arrCEnv : List ((String × List AddrExpr) × CoordInfo))
+    (ptrEnv : List (String × String × AddrExpr) := []) : KExpr → CanonMLExpr
   | .litF r => .lit r
   | .litI n => .lit ⟨n, 1⟩
   | .litB true  => .cmp .eq (.lit ⟨1, 1⟩) (.lit ⟨1, 1⟩)
@@ -2092,17 +2136,17 @@ def extractKIRKExpr (kir : KProgram) (env : List (String × CanonMLExpr))
   | .unop "i32" (.litF r) _ =>
     if r.denom == 1 then .lit r else .unop .toI32 (.lit r)
   | .unop op a _ =>
-    let ca := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv a
+    let ca := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv a
     match parseKUnOpFull op with
     | some uop => .unop uop ca
     | none     => .unknown
   | .binop op l r pt =>
     if op == "&&" then
-      .logic .and (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv l)
-                  (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv r)
+      .logic .and (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv l)
+                  (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv r)
     else if op == "||" then
-      .logic .or (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv l)
-                 (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv r)
+      .logic .or (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv l)
+                 (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv r)
     else
       match parseKCmpOp op with
       | some cop =>
@@ -2111,9 +2155,9 @@ def extractKIRKExpr (kir : KProgram) (env : List (String × CanonMLExpr))
           .unknown  -- FAIL CLOSED: implicit i32 -> f32 promotion corrupts exact integer comparison!
         else
           let cl := extractKIRCmpOperand kir env cEnv arrCEnv l
-                      (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv l)
+                      (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv l)
           let cr := extractKIRCmpOperand kir env cEnv arrCEnv r
-                      (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv r)
+                      (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv r)
           .cmp cop cl cr
       | none =>
         let coordOpt : Option String :=
@@ -2125,43 +2169,76 @@ def extractKIRKExpr (kir : KProgram) (env : List (String × CanonMLExpr))
         match coordOpt with
         | some d => .coord d
         | none =>
-          match parseKBinOp op with
-          | some bop =>
-            .binop bop (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv l)
-                       (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv r)
-          | none => .unknown
+          -- Deferred positive-scale epilogue recovery: `m_acc[i] * _m_ep_scale` == scaled `m`
+          -- ONLY when `_m_ep_scale` was genuinely bound as `mask(rs > 0, rs, 1.0)`!
+          let epScaleOpt : Option CanonMLExpr :=
+            if op == "*" then
+              match r with
+              | .var "_m_ep_scale" =>
+                match extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv l, lookupAssoc env "_m_ep_scale" with
+                | .foldState fi (.onlineSoftmax d) 0,
+                  some (.mask (.cmp .gt rs1 (.lit z)) rs2 (.lit o)) =>
+                  if z == ⟨0, 1⟩ && o == ⟨1, 1⟩ && canonExprEq rs1 rs2 then
+                    some (.foldState fi (.onlineSoftmax d) 0)
+                  else none
+                | _, _ => none
+              | _ => none
+            else none
+          match epScaleOpt with
+          | some me => me
+          | none =>
+            match parseKBinOp op with
+            | some bop =>
+              .binop bop (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv l)
+                         (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv r)
+            | none => .unknown
   | .fma a b c _ =>
-    let ca := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv a
-    let cb := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv b
-    let cc := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv c
+    let ca := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv a
+    let cb := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv b
+    let cc := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv c
     .binop .add (.binop .mul ca cb) cc
   | .select (.binop ">=" idx1 (.litI 0) _) (.loadGmem tn idx2 _ _ _) _ =>
     -- Compiler-inserted OOB guard `select(idx >= 0, tn[idx], default)` on hoisted 1D load
     if kIdxExprEq idx1 idx2 then .load tn (evalKAddrExpr kir cEnv arrCEnv idx2)
     else .unknown
   | .select c t f =>
-    let cc := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv c
-    let ct := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv t
-    let cf := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv f
-    match cc with
-    | .cmp .eq (.lit a) (.lit b) => if a == b then ct else cf
-    | .cmp .ne (.lit a) (.lit b) => if a != b then ct else cf
-    | .cmp .ne (.mask inner (.lit a) (.lit b)) (.lit z) =>
+    let cc := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv c
+    let ct := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv t
+    let cf := extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv f
+    match cc, ct, cf with
+    | .cmp .eq (.lit a) (.lit b), _, _ => if a == b then ct else cf
+    | .cmp .ne (.lit a) (.lit b), _, _ => if a != b then ct else cf
+    | .cmp .ne (.mask inner (.lit a) (.lit b)) (.lit z), _, _ =>
       if a != z && b == z then .mask inner ct cf else .mask cc ct cf
-    | _ => .mask cc ct cf
+    | .cmp .gt (.foldState fi1 (.onlineSoftmax d1) 1) (.lit z),
+      .foldState fi2 (.onlineSoftmax d2) 0,
+      .lit neg30 =>
+      if fi1 == fi2 && d1 == d2 && z == ⟨0, 1⟩ && neg30 == ⟨-1000000000000000000000000000000, 1⟩ then
+        .foldState fi1 (.onlineSoftmax d1) 0
+      else .mask cc ct cf
+    | _, _, _ => .mask cc ct cf
   | .letExpr _ bs res =>
     let rec goBinds (curEnv : List (String × CanonMLExpr)) (acc : List (String × CanonMLExpr)) :
         List (String × DType × KExpr) → (List (String × CanonMLExpr) × List (String × CanonMLExpr))
       | [] => (acc.reverse, curEnv)
       | (nm, _, rhs) :: rest =>
-        let ce := extractKIRKExpr kir curEnv arrEnv smemEnv cEnv arrCEnv rhs
+        let ce := extractKIRKExpr kir curEnv arrEnv smemEnv cEnv arrCEnv ptrEnv rhs
         goBinds ((nm, .localVar nm) :: curEnv) ((nm, ce) :: acc) rest
     let (cbs, env') := goBinds env [] bs
-    .letExpr cbs (extractKIRKExpr kir env' arrEnv smemEnv cEnv arrCEnv res)
+    .letExpr cbs (extractKIRKExpr kir env' arrEnv smemEnv cEnv arrCEnv ptrEnv res)
   | .safeIdx op a bd =>
-    .safeIdx op (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv a)
+    .safeIdx op (extractKIRKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv a)
                 (evalKAddrExpr kir cEnv arrCEnv bd)
-  | .loadGmem tn off _ _ _ => .load tn (evalKAddrExpr kir cEnv arrCEnv off)
+  | .loadGmem tn off _ _ _ =>
+    let la := evalKAddrExpr kir cEnv arrCEnv off
+    match lookupPtrEnv ptrEnv tn with
+    | some (baseTn, baseOff) => .load baseTn (combinePtrAddr baseOff la)
+    | none => .load tn la
+  | .loadGmemRaw tn off _ _ _ =>
+    let la := evalKAddrExpr kir cEnv arrCEnv off
+    match lookupPtrEnv ptrEnv tn with
+    | some (baseTn, baseOff) => .load baseTn (combinePtrAddr baseOff la)
+    | none => .load tn la
   | .loadSmem buf _ _ _ _ _ =>
     match lookupAssoc smemEnv buf with
     | some e => e
@@ -2201,9 +2278,15 @@ def extractLoadedTensorAddrKExpr (kir : KProgram) (env : List (String × CanonML
     (arrEnv : List ((String × List AddrExpr) × CanonMLExpr))
     (smemEnv : List (String × CanonMLExpr))
     (cEnv : List (String × CoordInfo))
-    (arrCEnv : List ((String × List AddrExpr) × CoordInfo)) :
+    (arrCEnv : List ((String × List AddrExpr) × CoordInfo))
+    (ptrEnv : List (String × String × AddrExpr) := []) :
     KExpr → Option (String × AddrExpr)
-  | .loadGmem tn off _ _ _ => some (tn, evalKAddrExpr kir cEnv arrCEnv off)
+  | .loadGmem tn off _ _ _
+  | .loadGmemRaw tn off _ _ _ =>
+    let la := evalKAddrExpr kir cEnv arrCEnv off
+    match lookupPtrEnv ptrEnv tn with
+    | some (baseTn, baseOff) => some (baseTn, combinePtrAddr baseOff la)
+    | none => some (tn, la)
   | .loadSmem buf _ _ _ _ _ =>
     match lookupAssoc smemEnv buf with
     | some (.load tn addr) => some (tn, addr)
@@ -2216,8 +2299,8 @@ def extractLoadedTensorAddrKExpr (kir : KProgram) (env : List (String × CanonML
     match lookupArrEnv arrEnv nm (idxs.map (evalKLocalIdx cEnv)) with
     | some ce => extractLoadedTensorAddr ce
     | none    => none
-  | .unop _ a _ => extractLoadedTensorAddrKExpr kir env arrEnv smemEnv cEnv arrCEnv a
-  | .select _ t _ => extractLoadedTensorAddrKExpr kir env arrEnv smemEnv cEnv arrCEnv t
+  | .unop _ a _ => extractLoadedTensorAddrKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv a
+  | .select _ t _ => extractLoadedTensorAddrKExpr kir env arrEnv smemEnv cEnv arrCEnv ptrEnv t
   | _ => none
 
 /-- Extract the element-level `CanonMLExpr` inputs from a `KMonoidCombine` `srcs` list according
@@ -2239,10 +2322,34 @@ def isBareFoldState : CanonMLExpr → Bool
 /-- Checks whether a `KExpr` loads from global memory (e.g. hoisted `target` index tensor). -/
 def kExprHasGmemLoad : KExpr → Bool
   | .loadGmem _ _ _ _ _ => true
+  | .loadGmemRaw _ _ _ _ _ => true
   | .unop _ a _ => kExprHasGmemLoad a
   | .binop _ l r _ => kExprHasGmemLoad l || kExprHasGmemLoad r
   | .select c t f => kExprHasGmemLoad c || kExprHasGmemLoad t || kExprHasGmemLoad f
   | _ => false
+
+/-- Infer common contraction dimension `d` from two 2D/4D flat `AddrExpr`s ending in `* dim d + coord d`. -/
+def inferCommonKDimAddr (a1 a2 : AddrExpr) : Option String :=
+  match a1, a2 with
+  | .add (.mul _ (.dim d1)) (.coord d1'), .add (.mul _ (.dim d2)) (.coord d2') =>
+    if d1 == d1' && d2 == d2' && d1 == d2 then some d1 else none
+  | _, _ => none
+
+/-- Extract the tensor and flat address loaded into a register-resident Q fragment `_q_frag[kt][r]`
+    from `select((row < N) && (col < D), loadGmemRaw(_Qh, rowOff + col, ...), 0)` (or bitwise-OR pair). -/
+def extractRegQFragLoad (kir : KProgram) (cEnv : List (String × CoordInfo))
+    (arrCEnv : List ((String × List AddrExpr) × CoordInfo))
+    (ptrEnv : List (String × String × AddrExpr)) : KExpr → Option (String × AddrExpr)
+  | .select (.binop "&&" _ (.binop "<" _ (.var d) _) _) (.loadGmemRaw tn (.binop "+" rowOff _ _) _ _ _) _ =>
+    if kir.dimArgs.contains d then
+      let rA := evalKAddrExpr kir cEnv arrCEnv rowOff
+      let fullLocal := match rA with | .unknown => .unknown | _ => .add rA (.coord d)
+      match lookupPtrEnv ptrEnv tn with
+      | some (baseTn, baseOff) => some (baseTn, combinePtrAddr baseOff fullLocal)
+      | none => some (tn, fullLocal)
+    else none
+  | .binop "|" l _ _ => extractRegQFragLoad kir cEnv arrCEnv ptrEnv l
+  | _ => none
 
 structure KExtractState where
   env             : List (String × CanonMLExpr) := []
@@ -2250,6 +2357,7 @@ structure KExtractState where
   smemEnv         : List (String × CanonMLExpr) := []
   coordEnv        : List (String × CoordInfo) := []
   arrCoordEnv     : List ((String × List AddrExpr) × CoordInfo) := []
+  ptrEnv          : List (String × String × AddrExpr) := []
   foldIdx         : Nat := 0
   inFold          : Option (Nat × MonoidKind × String) := none
   activeDotDim    : Option String := none
@@ -2259,54 +2367,67 @@ structure KExtractState where
   splitKDims      : List String := []
   monoidArrFolds  : List (String × Nat) := []
   p4ScoreExpr     : Option CanonMLExpr := none
+  p4MaskCond      : Option (CanonMLExpr × Option CanonMLExpr) := none
 
 /-- Value/contraction/fold assignment helper (strictly updates `env` or index-keyed `arrEnv`). -/
-def extractKIRValAssign (kir : KProgram) (env : List (String × CanonMLExpr))
-    (arrEnv : List ((String × List AddrExpr) × CanonMLExpr))
-    (smemEnv : List (String × CanonMLExpr))
-    (coordEnv : List (String × CoordInfo))
-    (arrCoordEnv : List ((String × List AddrExpr) × CoordInfo))
-    (foldIdx : Nat) (inFold : Option (Nat × MonoidKind × String)) (activeDotDim : Option String)
-    (stores : List (String × Bool × AddrExpr × CanonMLExpr))
-    (folds : List (MonoidKind × String × List CanonMLExpr))
-    (contracts : List (String × AddrExpr × String × AddrExpr × String))
-    (splitKDims : List String) (monoidArrFolds : List (String × Nat)) (p4ScoreExpr : Option CanonMLExpr)
-    (lhs : KExpr) (rhs : KExpr) : KExtractState :=
+def extractKIRValAssign (kir : KProgram) (st : KExtractState) (lhs : KExpr) (rhs : KExpr) : KExtractState :=
+  let env := st.env
+  let arrEnv := st.arrEnv
+  let smemEnv := st.smemEnv
+  let coordEnv := st.coordEnv
+  let arrCoordEnv := st.arrCoordEnv
+  let ptrEnv := st.ptrEnv
+  let inFold := st.inFold
+  let activeDotDim := st.activeDotDim
+  let folds := st.folds
+  let contracts := st.contracts
+  let p4ScoreExpr := st.p4ScoreExpr
   let bindVal (v : CanonMLExpr) (fo' : List (MonoidKind × String × List CanonMLExpr))
       (co' : List (String × AddrExpr × String × AddrExpr × String))
-      (p4Sc' : Option CanonMLExpr := p4ScoreExpr) : KExtractState :=
+      (p4Sc' : Option CanonMLExpr := p4ScoreExpr)
+      (sm' : List (String × CanonMLExpr) := smemEnv) : KExtractState :=
     match lhs with
     | .var nm =>
-      ⟨(nm, v) :: env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, fo', co', splitKDims, monoidArrFolds, p4Sc'⟩
+      { st with env := (nm, v) :: env, smemEnv := sm', folds := fo', contracts := co', p4ScoreExpr := p4Sc' }
     | .arrayRef nm idxs =>
       let lIdxs := idxs.map (evalKLocalIdx coordEnv)
-      ⟨env, ((nm, lIdxs), v) :: arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, fo', co', splitKDims, monoidArrFolds, p4Sc'⟩
+      { st with arrEnv := ((nm, lIdxs), v) :: arrEnv, smemEnv := sm', folds := fo', contracts := co', p4ScoreExpr := p4Sc' }
     | _ =>
-      ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, fo', co', splitKDims, monoidArrFolds, p4Sc'⟩
+      { st with smemEnv := sm', folds := fo', contracts := co', p4ScoreExpr := p4Sc' }
   match kExprVarName lhs with
-  | none =>
-    ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+  | none => st
   | some nm =>
+    -- 0. Register-resident Q fragment load (`_q_frag[kt][r] = select(..., loadGmemRaw(_Qh, ...), 0)`):
+    if nm == "_q_frag" then
+      match extractRegQFragLoad kir coordEnv arrCoordEnv ptrEnv rhs with
+      | some (qTn, qAddr) =>
+        let qLoad := CanonMLExpr.load qTn qAddr
+        bindVal qLoad folds contracts p4ScoreExpr (("_q_frag", qLoad) :: smemEnv)
+      | none => st
+    else
     -- 1. Check contraction accumulation (`acc = fma(a, b, acc)` or `acc = acc + a * b`)
     let contractOpt : Option (String × AddrExpr × String × AddrExpr) := match rhs with
       | .fma a b c _ =>
         if kExprVarName c == some nm then
-          match extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv a,
-                extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv b with
+          match extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv a,
+                extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv b with
           | some (ltn, la), some (rtn, ra) => some (ltn, la, rtn, ra)
           | _, _ => none
         else none
       | .binop "+" c (.binop "*" a b _) _ =>
         if kExprVarName c == some nm then
-          match extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv a,
-                extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv b with
+          match extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv a,
+                extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv b with
           | some (ltn, la), some (rtn, ra) => some (ltn, la, rtn, ra)
           | _, _ => none
         else none
       | _ => none
     match contractOpt with
     | some (ltn, la, rtn, ra) =>
-      match activeDotDim with
+      let effKDim := match activeDotDim with
+        | some kd => some kd
+        | none => inferCommonKDimAddr la ra
+      match effKDim with
       | some kDim =>
         let lRow := extractRowFromFlatAddr kDim la
         let rRow := extractRowFromFlatAddr kDim ra
@@ -2321,7 +2442,7 @@ def extractKIRValAssign (kir : KProgram) (env : List (String × CanonMLExpr))
           match c with
           | .binop "*" vEl _ _ =>
             let scE := match lookupAssoc env "sc_j" with | some e => e | none => .unknown
-            let vE := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv vEl
+            let vE := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv vEl
             let (scOut, vOut) := match lookupAssoc smemEnv "sm_act" with
               | some (.mask actCond _ _) => (.mask actCond (.unop .liftLSE scE) .absent, .mask actCond vE .absent)
               | _ => (scE, vE)
@@ -2332,38 +2453,56 @@ def extractKIRValAssign (kir : KProgram) (env : List (String × CanonMLExpr))
         else if nm == "l_acc" then
           bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 1) folds contracts
         else
-          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs) folds contracts
+          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv rhs) folds contracts
       | some (fi, .onlineSoftmax d, _), _ =>
-        let ce := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs
-        if nm == "_sc_buf" then
-          bindVal ce folds contracts (some ce)
-        else if nm == "m_acc" then
-          bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 0) folds contracts
-        else if nm == "l_acc" then
-          bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 1) folds contracts
-        else
-          match ce with
-          | .binop .max _ _ => bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 0) folds contracts
-          | .mask _ (.binop .max _ _) _ => bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 0) folds contracts
-          | _ => bindVal ce folds contracts
+        -- In-place BF16/FP16 P-packing (`S_acc_c0[...] = u32_as_f32(pack_bf16x2(...))`) or mask overwrite
+        -- preserves `p4ScoreExpr` and `S_acc_c0` binding!
+        match rhs with
+        | .unop "u32_as_f32" (.binop "pack_bf16x2" _ _ _) _
+        | .unop "u32_as_f32" (.binop "pack_f16x2" _ _ _) _
+        | .var "_neg_inf"
+        | .var "_mask_sent" => st
+        | .binop "*" (.arrayRef sNm _) (.var "_raw_scale") _ =>
+          if sNm == nm then
+            let ce := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv rhs
+            bindVal ce folds contracts (some ce)
+          else
+            let ce := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv rhs
+            bindVal ce folds contracts
+        | _ =>
+          let ce := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv rhs
+          if nm == "_sc_buf" then
+            bindVal ce folds contracts (some ce)
+          else if nm == "m_acc" then
+            bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 0) folds contracts
+          else if nm == "l_acc" then
+            bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 1) folds contracts
+          else if nm == "O_acc" then
+            -- Rescaling `O_acc = O_acc * _alpha` keeps `O_acc` bound to foldState 2!
+            st
+          else
+            match ce with
+            | .binop .max _ _ => bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 0) folds contracts
+            | .mask _ (.binop .max _ _) _ => bindVal (CanonMLExpr.foldState fi (.onlineSoftmax d) 0) folds contracts
+            | _ => bindVal ce folds contracts
       | some (fi, .sumVec d, dimSym), .binop "+" a vEl _ =>
         if kExprVarName a == some nm then
-          let vE := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv vEl
+          let vE := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv vEl
           bindVal (CanonMLExpr.foldState fi (.sumVec d) 0)
             ((.sumVec d, dimSym, [vE]) :: folds) contracts
         else
-          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs) folds contracts
+          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv rhs) folds contracts
       | none, .binop "+" a vEl _ =>
         let inTileLoop := coordEnv.any (fun p => match p.2 with | .tileOff _ _ => true | _ => false)
         let isZeroInit := match lookupAssoc env nm with
           | some (.lit { num := 0, denom := 1 }) => true
           | _ => false
         if inTileLoop && kExprVarName a == some nm && isZeroInit then
-          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv vEl) folds contracts
+          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv vEl) folds contracts
         else
-          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs) folds contracts
+          bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv rhs) folds contracts
       | _, _ =>
-        bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs) folds contracts
+        bindVal (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv rhs) folds contracts
 
 /-- Classify structural tile/lane bounds guards inside `KIf` so they are never treated as
     semantic `absent` masks around fold updates. Top-level `def` (not `let rec`) so kernel
@@ -2405,94 +2544,121 @@ def isStructuralIfGuard (kir : KProgram) (coordEnv : List (String × CoordInfo))
 -- Direct non-mutual Nat-depth + List.foldl symbolic walk over executable `KProgram.body`
 -- (ZERO metadata; avoids `mutual`/`brecOn` exponential kernel `whnf` blowup on long SSA blocks!)
 def extractKIRStmt (kir : KProgram)
-    (recStmts : KExtractState → List KStmt → KExtractState) :
-    KExtractState → KStmt → KExtractState
-  | ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩, stmt =>
-    match stmt with
+    (recStmts : KExtractState → List KStmt → KExtractState)
+    (st : KExtractState) (stmt : KStmt) : KExtractState :=
+  let env := st.env
+  let arrEnv := st.arrEnv
+  let smemEnv := st.smemEnv
+  let coordEnv := st.coordEnv
+  let arrCoordEnv := st.arrCoordEnv
+  let ptrEnv := st.ptrEnv
+  let foldIdx := st.foldIdx
+  let inFold := st.inFold
+  let activeDotDim := st.activeDotDim
+  let stores := st.stores
+  let folds := st.folds
+  let contracts := st.contracts
+  let splitKDims := st.splitKDims
+  let monoidArrFolds := st.monoidArrFolds
+  let p4ScoreExpr := st.p4ScoreExpr
+  let p4MaskCond := st.p4MaskCond
+  match stmt with
     | .earlyReturn cond _ =>
-      match applyEarlyReturnGuard kir coordEnv cond with
-      | [] => ⟨env, arrEnv, smemEnv, [], arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-      | c :: cs => ⟨env, arrEnv, smemEnv, c :: cs, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+      { st with coordEnv := applyEarlyReturnGuard kir coordEnv cond }
+    | .declPtr nm base off _ _ =>
+      let baseAddr := evalKAddrExpr kir coordEnv arrCoordEnv off
+      { st with ptrEnv := (nm, base, baseAddr) :: ptrEnv }
     | .declScalar nm dt (some init) =>
       match dt with
       | .bool =>
-        if nm == "__bean_fault" then
-          ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+        if nm == "__bean_fault" then st
         else
-          ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
-            arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+          { st with env := (nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv init) :: env }
       | .i32 =>
         match inferCoordInfo kir coordEnv arrCoordEnv init with
         | some ci =>
           if !kExprHasGmemLoad init then
-            ⟨env, arrEnv, smemEnv, (nm, ci) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+            { st with coordEnv := (nm, ci) :: coordEnv }
           else
-            ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
-              arrEnv, smemEnv, (nm, ci) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+            { st with
+              env := (nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv init) :: env
+              coordEnv := (nm, ci) :: coordEnv }
         | none =>
           match evalKAddrExpr kir coordEnv arrCoordEnv init with
           | .unknown =>
-            let ev := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init
+            let ev := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv init
             match ev with
-            | .unknown =>
-              ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-            | _ =>
-              ⟨(nm, ev) :: env,
-                arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+            | .unknown => st
+            | _ => { st with env := (nm, ev) :: env }
           | ae =>
-            ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
-              arrEnv, smemEnv, (nm, .addrVal ae) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+            { st with
+              env := (nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv init) :: env
+              coordEnv := (nm, .addrVal ae) :: coordEnv }
       | .u64 =>
         let cEnv' :=
           match evalKAddrExpr kir coordEnv arrCoordEnv init with
           | .unknown => coordEnv
           | ae       => (nm, .addrVal ae) :: coordEnv
-        ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
-          arrEnv, smemEnv, cEnv', arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+        { st with
+          env := (nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv init) :: env
+          coordEnv := cEnv' }
       | _ =>
-        ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv init) :: env,
-          arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-    | .declScalar _ _ none =>
-      ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+        { st with env := (nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv init) :: env }
+    | .declScalar _ _ none => st
     | .assign lhs rhs =>
       match lhs with
       | .var nm =>
         match inferCoordInfo kir coordEnv arrCoordEnv rhs with
         | some ci =>
           if !kExprHasGmemLoad rhs then
-            ⟨env, arrEnv, smemEnv, (nm, ci) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+            { st with coordEnv := (nm, ci) :: coordEnv }
           else
-            ⟨(nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs) :: env,
-              arrEnv, smemEnv, (nm, ci) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-        | none =>
-          extractKIRValAssign kir env arrEnv smemEnv coordEnv arrCoordEnv foldIdx inFold activeDotDim stores folds contracts splitKDims monoidArrFolds p4ScoreExpr lhs rhs
+            { st with
+              env := (nm, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv rhs) :: env
+              coordEnv := (nm, ci) :: coordEnv }
+        | none => extractKIRValAssign kir st lhs rhs
       | .arrayRef nm idxs =>
         match inferCoordInfo kir coordEnv arrCoordEnv rhs with
         | some ci =>
           let lIdxs := idxs.map (evalKLocalIdx coordEnv)
           if !kExprHasGmemLoad rhs then
-            ⟨env, arrEnv, smemEnv, coordEnv, ((nm, lIdxs), ci) :: arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+            { st with arrCoordEnv := ((nm, lIdxs), ci) :: arrCoordEnv }
           else
-            ⟨env, ((nm, lIdxs), extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv rhs) :: arrEnv,
-              smemEnv, coordEnv, ((nm, lIdxs), ci) :: arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-        | none =>
-          extractKIRValAssign kir env arrEnv smemEnv coordEnv arrCoordEnv foldIdx inFold activeDotDim stores folds contracts splitKDims monoidArrFolds p4ScoreExpr lhs rhs
-      | _ =>
-        ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+            { st with
+              arrEnv := ((nm, lIdxs), extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv rhs) :: arrEnv
+              arrCoordEnv := ((nm, lIdxs), ci) :: arrCoordEnv }
+        | none => extractKIRValAssign kir st lhs rhs
+      | _ => st
     | .vecLoadPack tn baseOff vecIdx vw dsts _ =>
-      let addr := evalKVecAddr kir coordEnv arrCoordEnv baseOff vecIdx vw
-      let binds := dsts.map (fun d => (d, CanonMLExpr.load tn addr))
-      ⟨binds ++ env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+      let rawAddr := evalKVecAddr kir coordEnv arrCoordEnv baseOff vecIdx vw
+      let (effTn, effAddr) := match lookupPtrEnv ptrEnv tn with
+        | some (baseTn, baseOffA) => (baseTn, combinePtrAddr baseOffA rawAddr)
+        | none => (tn, rawAddr)
+      let binds := dsts.map (fun d => (d, CanonMLExpr.load effTn effAddr))
+      { st with env := binds ++ env }
     | .storeSmem buf _ _ val _ _ _ _ =>
-      let smVal := match extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv val with
+      let smVal := match extractLoadedTensorAddrKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv val with
         | some (tn, addr) => CanonMLExpr.load tn addr
-        | none            => extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv val
-      ⟨env, arrEnv, (buf, smVal) :: smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-    | .asyncCopyG2S buf _ _ _ tn goff _ _ _ _ _ _ _ _ _ =>
-      let addr := evalKAddrExpr kir coordEnv arrCoordEnv goff
-      ⟨env, arrEnv, (buf, CanonMLExpr.load tn addr) :: smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-    | .asyncCommit | .asyncWait _ =>
-      ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+        | none            => extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv val
+      { st with smemEnv := (buf, smVal) :: smemEnv }
+    | .asyncCopyG2S buf _ _ _ tn goff _ _ cbd _ _ _ _ _ _ _ _ =>
+      let localAddr :=
+        match evalKAddrExpr kir coordEnv arrCoordEnv goff with
+        | .unknown =>
+          match goff, cbd with
+          | .binop "+" rowMul (.var _) _, .var d =>
+            if kir.dimArgs.contains d then
+              match evalKAddrExpr kir coordEnv arrCoordEnv rowMul with
+              | .unknown => .unknown
+              | ra => .add ra (.coord d)
+            else .unknown
+          | _, _ => .unknown
+        | a => a
+      let (effTn, effAddr) := match lookupPtrEnv ptrEnv tn with
+        | some (baseTn, baseOffA) => (baseTn, combinePtrAddr baseOffA localAddr)
+        | none => (tn, localAddr)
+      { st with smemEnv := (buf, CanonMLExpr.load effTn effAddr) :: smemEnv }
+    | .asyncCommit | .asyncWait _ => st
     | .monoidInit km svars =>
       let mk := kMonoidToKind km
       let firstArrName : Option String := match svars with
@@ -2519,19 +2685,16 @@ def extractKIRStmt (kir : KProgram)
         | _ :: rest => bindSvars (i + 1) e ae rest
       match bindSvars 0 env arrEnv svars with
       | (env', arrEnv') =>
-        ⟨env', arrEnv', smemEnv, coordEnv, arrCoordEnv, nextIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, maf', p4ScoreExpr⟩
+        { st with env := env', arrEnv := arrEnv', foldIdx := nextIdx, monoidArrFolds := maf' }
     | .monoidCombine km _ srcs _ =>
       match inFold with
       | some (_, mk, dimSym) =>
-        let rawSrcs := srcs.map (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv)
+        let rawSrcs := srcs.map (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv)
         let bodyInputs := extractMonoidSrcInputs km.components rawSrcs
         if !bodyInputs.isEmpty && !(bodyInputs.all isBareFoldState) then
-          ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores,
-            (mk, dimSym, bodyInputs) :: folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-        else
-          ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-      | none =>
-        ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+          { st with folds := (mk, dimSym, bodyInputs) :: folds }
+        else st
+      | none => st
     | .avx2DotAccum acc ltn lhsOff rtn rhsOff kLen _ _ _ =>
       let coveredKDim : Option String := match kLen with
         | .var kn =>
@@ -2549,13 +2712,11 @@ def extractKIRStmt (kir : KProgram)
         | none => (.unknown, .unknown, contracts)
       let ce := CanonMLExpr.contract ltn lRow rtn rRow
       match acc with
-      | .var nm =>
-        ⟨(nm, ce) :: env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts', splitKDims, monoidArrFolds, p4ScoreExpr⟩
+      | .var nm => { st with env := (nm, ce) :: env, contracts := contracts' }
       | .arrayRef nm idxs =>
         let lIdxs := idxs.map (evalKLocalIdx coordEnv)
-        ⟨env, ((nm, lIdxs), ce) :: arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts', splitKDims, monoidArrFolds, p4ScoreExpr⟩
-      | _ =>
-        ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts', splitKDims, monoidArrFolds, p4ScoreExpr⟩
+        { st with arrEnv := ((nm, lIdxs), ce) :: arrEnv, contracts := contracts' }
+      | _ => { st with contracts := contracts' }
     | .tcMmaTile accs sA sB _ _ _ _ _ =>
       let (ltn, la) := match lookupAssoc smemEnv sA with | some (.load t a) => (t, a) | _ => (sA, .unknown)
       let (rtn, ra) := match lookupAssoc smemEnv sB with | some (.load t a) => (t, a) | _ => (sB, .unknown)
@@ -2565,41 +2726,35 @@ def extractKIRStmt (kir : KProgram)
         let rRow := extractRowFromFlatAddr kd ra
         let ce := CanonMLExpr.contract ltn lRow rtn rRow
         let binds := accs.map (fun nm => (nm, ce))
-        ⟨binds ++ env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds,
-          (ltn, lRow, rtn, rRow, kd) :: contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+        { st with env := binds ++ env, contracts := (ltn, lRow, rtn, rRow, kd) :: contracts }
       | none =>
         let ce := CanonMLExpr.contract ltn .unknown rtn .unknown
         let binds := accs.map (fun nm => (nm, ce))
-        ⟨binds ++ env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-    | .tcMmaGrid accArr sA sB _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ regA _ _ =>
+        { st with env := binds ++ env }
+    | .tcMmaGrid accArr sA sB _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ regA _ _ _ regAF32 =>
       let bindAcc (ce : CanonMLExpr) :=
         ((accArr, [.localIdx "__tc_grid_any"]), ce) :: arrEnv.filter (fun p => p.1.1 != accArr)
-      let inferCommonKDim (a1 a2 : AddrExpr) : Option String :=
-        match a1, a2 with
-        | .add (.mul _ (.dim d1)) (.coord d1'), .add (.mul _ (.dim d2)) (.coord d2') =>
-          if d1 == d1' && d2 == d2' && d1 == d2 then some d1 else none
-        | _, _ => none
+      let aSrcKey := if !regA.isEmpty then regA else sA
       let effDotDim : Option String :=
         match activeDotDim with
         | some kd => some kd
         | none =>
-          if regA.isEmpty then
-            match lookupAssoc smemEnv sA, lookupAssoc smemEnv sB with
-            | some (.load _ la), some (.load _ ra) => inferCommonKDim la ra
+          if regAF32.isEmpty then
+            match lookupAssoc smemEnv aSrcKey, lookupAssoc smemEnv sB with
+            | some (.load _ la), some (.load _ ra) => inferCommonKDimAddr la ra
             | _, _ => none
           else none
       match effDotDim, inFold with
       | some kd, _ =>
-        let (ltn, la) := match lookupAssoc smemEnv sA with | some (.load t a) => (t, a) | _ => (sA, .unknown)
+        let (ltn, la) := match lookupAssoc smemEnv aSrcKey with | some (.load t a) => (t, a) | _ => (aSrcKey, .unknown)
         let (rtn, ra) := match lookupAssoc smemEnv sB with | some (.load t a) => (t, a) | _ => (sB, .unknown)
         let lRow := extractRowFromFlatAddr kd la
         let rRow := extractRowFromFlatAddr kd ra
         let ce := CanonMLExpr.contract ltn lRow rtn rRow
-        ⟨env, bindAcc ce, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds,
-          (ltn, lRow, rtn, rRow, kd) :: contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+        { st with arrEnv := bindAcc ce, contracts := (ltn, lRow, rtn, rRow, kd) :: contracts }
       | none, some (fi, .onlineSoftmax d, dimSym) =>
         let pScoreOpt : Option CanonMLExpr :=
-          if !regA.isEmpty then p4ScoreExpr
+          if !regA.isEmpty || !regAF32.isEmpty then p4ScoreExpr
           else
             match lookupAssoc smemEnv sA with
             | some (.unop .exp (.binop .sub scE _)) => some scE
@@ -2608,46 +2763,73 @@ def extractKIRStmt (kir : KProgram)
         match pScoreOpt, lookupAssoc smemEnv sB with
         | some scE, some vE =>
           let ce := CanonMLExpr.foldState fi (.onlineSoftmax d) 2
-          let (scOut, vOut) := match lookupAssoc env "_is_a" with
-            | some (.cmp .eq (.lit a) (.lit b)) =>
-              if a == b then (.unop .liftLSE scE, vE)
-              else (.mask (.cmp .eq (.lit a) (.lit b)) (.unop .liftLSE scE) .absent,
-                    .mask (.cmp .eq (.lit a) (.lit b)) vE .absent)
-            | some actCond => (.mask actCond (.unop .liftLSE scE) .absent, .mask actCond vE .absent)
-            | none => (.unop .liftLSE scE, vE)
-          ⟨env, bindAcc ce, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores,
-            (.onlineSoftmax d, dimSym, [scOut, vOut]) :: folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+          let (scOut, vOut) :=
+            match p4MaskCond with
+            | some (actCond, none) =>
+              (.mask actCond (.unop .liftLSE scE) .absent, .mask actCond vE .absent)
+            | some (actCond, some sentV) =>
+              (.unop .liftLSE (.mask actCond scE sentV), vE)
+            | none =>
+              match lookupAssoc env "_is_a" with
+              | some (.cmp .eq (.lit a) (.lit b)) =>
+                if a == b then (.unop .liftLSE scE, vE)
+                else (.mask (.cmp .eq (.lit a) (.lit b)) (.unop .liftLSE scE) .absent,
+                      .mask (.cmp .eq (.lit a) (.lit b)) vE .absent)
+              | some actCond => (.mask actCond (.unop .liftLSE scE) .absent, .mask actCond vE .absent)
+              | none => (.unop .liftLSE scE, vE)
+          { st with arrEnv := bindAcc ce, folds := (.onlineSoftmax d, dimSym, [scOut, vOut]) :: folds }
         | _, _ =>
           let ce := CanonMLExpr.contract sA .unknown sB .unknown
-          ⟨env, bindAcc ce, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+          { st with arrEnv := bindAcc ce }
       | none, some (fi, .sumVec d, dimSym) =>
         match lookupAssoc smemEnv sA, lookupAssoc smemEnv sB with
         | some wE, some vE =>
           let ce := CanonMLExpr.foldState fi (.sumVec d) 0
-          ⟨env, bindAcc ce, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores,
-            (.sumVec d, dimSym, [.binop .mul vE wE]) :: folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+          { st with arrEnv := bindAcc ce, folds := (.sumVec d, dimSym, [.binop .mul vE wE]) :: folds }
         | _, _ =>
           let ce := CanonMLExpr.contract sA .unknown sB .unknown
-          ⟨env, bindAcc ce, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+          { st with arrEnv := bindAcc ce }
       | none, _ =>
         let ce := CanonMLExpr.contract sA .unknown sB .unknown
-        ⟨env, bindAcc ce, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-    | .storeGmem tn off val _ isAt _ _ =>
-      if kir.isOutput tn then
-        let ce := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv val
-        let addr := evalKAddrExpr kir coordEnv arrCoordEnv off
-        ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim,
-          (tn, isAt, addr, ce) :: stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-      else ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-    | .vecStorePack tn baseOff vecIdx vw vals own _ =>
-      if kir.isOutput tn then
+        { st with arrEnv := bindAcc ce }
+    | .storeGmem tn off val _ isAt _ _
+    | .storeGmemPtr tn off val _ isAt _ _ =>
+      let rawAddr := evalKAddrExpr kir coordEnv arrCoordEnv off
+      let (effTn, effAddr) := match lookupPtrEnv ptrEnv tn with
+        | some (baseTn, baseOffA) => (baseTn, combinePtrAddr baseOffA rawAddr)
+        | none => (tn, rawAddr)
+      if kir.isOutput effTn then
+        let ce := extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv val
+        { st with stores := (effTn, isAt, effAddr, ce) :: stores }
+      else st
+    | .vecStorePack tn baseOff vecIdx vw vals own _ _ =>
+      let rawAddr := evalKVecAddr kir coordEnv arrCoordEnv baseOff vecIdx vw
+      let (effTn, effAddr) := match lookupPtrEnv ptrEnv tn with
+        | some (baseTn, baseOffA) => (baseTn, combinePtrAddr baseOffA rawAddr)
+        | none => (tn, rawAddr)
+      if kir.isOutput effTn then
         let isAt := match own with | some o => o.isAtomic | none => false
-        let addr := evalKVecAddr kir coordEnv arrCoordEnv baseOff vecIdx vw
-        let sts := vals.map (fun v => (tn, isAt, addr, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv v))
-        ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim,
-          sts.reverse ++ stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
-      else ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+        let sts := vals.map (fun v => (effTn, isAt, effAddr, extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv v))
+        { st with stores := sts.reverse ++ stores }
+      else st
     | .ifStmt cond _ tb eb =>
+      -- Detect Pattern-4 `q_resident="reg"` score masking predicates (both `absent` & sentinel)!
+      let p4Mask' : Option (CanonMLExpr × Option CanonMLExpr) :=
+        if inFold.isSome then
+          match cond, tb, eb with
+          | .unop "!" (.binop "&&" (.binop "<" _ (.var "c_len") _) maskCond _) _,
+            [.assign (.arrayRef _ _) (.var "_neg_inf")], [] =>
+            some (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv maskCond, none)
+          | .unop "!" (.binop "<" _ (.var "c_len") _) _,
+            [.assign (.arrayRef _ _) (.var "_neg_inf")],
+            [.ifStmt (.unop "!" maskCond _) _ [.assign (.arrayRef _ _) (.var "_mask_sent")] []] =>
+            let sentVal := match lookupAssoc env "_mask_sent" with
+              | some (.mask _ _ sv) => sv
+              | some sv => sv
+              | none => .unknown
+            some (extractKIRKExpr kir env arrEnv smemEnv coordEnv arrCoordEnv ptrEnv maskCond, some sentVal)
+          | _, _, _ => p4MaskCond
+        else p4MaskCond
       let coordEnvT := match cond with
         | .binop "<" (.var v) (.var nv) _ =>
           match lookupAssoc coordEnv nv with
@@ -2659,27 +2841,35 @@ def extractKIRStmt (kir : KProgram)
               | _ => coordEnv
             else coordEnv
         | _ => coordEnv
-      match recStmts ⟨env, arrEnv, smemEnv, coordEnvT, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩ tb with
-      | ⟨envT, arrT, smT, cT, arrCT, fT, ifT, adT, stT, foT, coT, skT, mafT, p4T⟩ =>
-        let foT' :=
-          if eb.isEmpty && inFold.isSome && foT.length > folds.length && !isStructuralIfGuard kir coordEnv arrCoordEnv cond then
-            let rawCond := extractKIRKExpr kir env arrEnv smemEnv coordEnvT arrCoordEnv cond
-            let condC := match rawCond with
-              | .cmp .ne (.mask innerC (.lit { num := 1, denom := 1 }) (.lit { num := 0, denom := 1 })) (.lit { num := 0, denom := 1 }) => innerC
-              | _ => rawCond
-            let nNew := foT.length - folds.length
-            let wrapFold : (MonoidKind × String × List CanonMLExpr) → (MonoidKind × String × List CanonMLExpr)
-              | (mk, bd, bs) => (mk, bd, bs.map (fun b =>
-                  match b with
-                  | .mask _ _ .absent => b
-                  | _ => .mask condC b .absent))
-            (foT.take nNew).map wrapFold ++ foT.drop nNew
-          else foT
-        if eb.isEmpty then ⟨envT, arrT, smT, cT, arrCT, fT, ifT, adT, stT, foT', coT, skT, mafT, p4T⟩
-        else
-          match recStmts ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stT, foT', coT, skT, mafT, p4T⟩ eb with
-          | ⟨_, arrE, smE, _, _, _, _, _, stE, foE, coE, skE, mafE, p4E⟩ =>
-            ⟨env, arrE ++ arrT, smE ++ smT, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stE, foE, coE, skE, mafE, p4E.orElse (fun _ => p4T)⟩
+      let stT := recStmts { st with coordEnv := coordEnvT, p4MaskCond := p4Mask' } tb
+      let foT' :=
+        if eb.isEmpty && inFold.isSome && stT.folds.length > folds.length && !isStructuralIfGuard kir coordEnv arrCoordEnv cond then
+          let rawCond := extractKIRKExpr kir env arrEnv smemEnv coordEnvT arrCoordEnv ptrEnv cond
+          let condC := match rawCond with
+            | .cmp .ne (.mask innerC (.lit { num := 1, denom := 1 }) (.lit { num := 0, denom := 1 })) (.lit { num := 0, denom := 1 }) => innerC
+            | _ => rawCond
+          let nNew := stT.folds.length - folds.length
+          let wrapFold : (MonoidKind × String × List CanonMLExpr) → (MonoidKind × String × List CanonMLExpr)
+            | (mk, bd, bs) => (mk, bd, bs.map (fun b =>
+                match b with
+                | .mask _ _ .absent => b
+                | _ => .mask condC b .absent))
+          (stT.folds.take nNew).map wrapFold ++ stT.folds.drop nNew
+        else stT.folds
+      if eb.isEmpty then
+        { stT with folds := foT', p4MaskCond := stT.p4MaskCond.orElse (fun _ => p4Mask') }
+      else
+        let stE := recStmts { st with
+          stores := stT.stores, folds := foT', contracts := stT.contracts,
+          splitKDims := stT.splitKDims, monoidArrFolds := stT.monoidArrFolds,
+          p4ScoreExpr := stT.p4ScoreExpr, p4MaskCond := stT.p4MaskCond.orElse (fun _ => p4Mask') } eb
+        { st with
+          arrEnv := stE.arrEnv.take (stE.arrEnv.length - st.arrEnv.length) ++ stT.arrEnv,
+          smemEnv := stE.smemEnv.take (stE.smemEnv.length - st.smemEnv.length) ++ stT.smemEnv,
+          stores := stE.stores, folds := stE.folds, contracts := stE.contracts,
+          splitKDims := stE.splitKDims, monoidArrFolds := stE.monoidArrFolds,
+          p4ScoreExpr := stE.p4ScoreExpr.orElse (fun _ => stT.p4ScoreExpr),
+          p4MaskCond := stE.p4MaskCond.orElse (fun _ => stT.p4MaskCond.orElse (fun _ => p4Mask')) }
     | .loop lvar startE endE stepE body _ _ fm _ dk =>
       match analyzeKLoopDomain kir coordEnv startE endE stepE with
       | some (dimSym, ci) =>
@@ -2695,17 +2885,18 @@ def extractKIRStmt (kir : KProgram)
           | some _, _               => (some dimSym, splitKDims, ci)
           | none, .tileCount _ _    => (some dimSym, splitKDims, ci)
           | _, _                    => (activeDotDim, splitKDims, ci)
-        match recStmts ⟨env, arrEnv, smemEnv, (lvar, loopCi) :: coordEnv, arrCoordEnv, nextBase, inFold', activeDot', stores, folds, contracts, splitKDims', monoidArrFolds, p4ScoreExpr⟩ body with
-        | ⟨envB, arrB, smB, _, arrCB, fB, _, _, stB, foB, coB, skB, mafB, p4B⟩ =>
-          ⟨envB, arrB, smB, coordEnv, arrCB, fB, inFold, activeDotDim, stB, foB, coB, skB, mafB, p4B⟩
+        let stB := recStmts { st with
+          coordEnv := (lvar, loopCi) :: coordEnv,
+          foldIdx := nextBase, inFold := inFold', activeDotDim := activeDot',
+          splitKDims := splitKDims' } body
+        { stB with coordEnv := coordEnv, inFold := inFold, activeDotDim := activeDotDim }
       | none =>
         let isValidH := isValidHelperLoop kir coordEnv startE endE stepE
         let lci := if isValidH then CoordInfo.localOff else CoordInfo.badLoop
         let stores0 := if isValidH then stores else ("__bad_loop__", false, .unknown, .unknown) :: stores
-        match recStmts ⟨env, arrEnv, smemEnv, (lvar, lci) :: coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores0, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩ body with
-        | ⟨envB, arrB, smB, _, arrCB, fB, _, _, stB, foB, coB, skB, mafB, p4B⟩ =>
-          ⟨envB, arrB, smB, coordEnv, arrCB, fB, inFold, activeDotDim, stB, foB, coB, skB, mafB, p4B⟩
-    | _ => ⟨env, arrEnv, smemEnv, coordEnv, arrCoordEnv, foldIdx, inFold, activeDotDim, stores, folds, contracts, splitKDims, monoidArrFolds, p4ScoreExpr⟩
+        let stB := recStmts { st with coordEnv := (lvar, lci) :: coordEnv, stores := stores0 } body
+        { stB with coordEnv := coordEnv, inFold := inFold, activeDotDim := activeDotDim }
+    | _ => st
 
 def extractKIRStmts (kir : KProgram) : Nat → KExtractState → List KStmt → KExtractState
   | 0, st, _ => st
@@ -2930,7 +3121,7 @@ def inferVecTailCoord (_kir : KProgram) (cEnv : List (String × CoordInfo)) : KE
   | _ => none
 
 /-- Extract the vectorised dimension symbol from `vecIdx` of a `KVecStorePack`. -/
-def extractVecStoreDim (cEnv : List (String × CoordInfo)) (vw : Nat) : KExpr → Option String
+def extractVecStoreDim (kir : KProgram) (cEnv : List (String × CoordInfo)) (vw : Nat) : KExpr → Option String
   | .var nm =>
     match lookupAssoc cEnv nm with
     | some (.vecIdx d w) => if w == vw then some d else none
@@ -2939,6 +3130,10 @@ def extractVecStoreDim (cEnv : List (String × CoordInfo)) (vw : Nat) : KExpr �
     match lookupAssoc cEnv nm with
     | some (.vecIdx d w) => if w == vw then some d else none
     | _ => none
+  | .binop ">>" inner (.litI sh) _ =>
+    match isPow2Log sh, inferCoordInfo kir cEnv [] inner with
+    | some w, some (.fullDim d) => if w == vw then some d else none
+    | _, _ => none
   | _ => none
 
 /-- Sound static detection of unreachable/disabled boolean guards (rejects `if (false)`,
@@ -3004,6 +3199,7 @@ def disabledTailVarsFromGuard (tailVars : List String) (dimArgs : List String) :
 
 structure VecAuditState where
   coordEnv    : List (String × CoordInfo) := []
+  ptrBaseEnv  : List (String × String) := []           -- hoisted ptr name -> base tensor name
   tailEnv     : List (String × (String × Nat)) := []   -- var -> (dim, vw) for verified scalar-tail coords
   deadTailVars: List String := []                      -- tail vars under inverted/disabled guards
   laneEnv     : List (String × LaneTag) := []
@@ -3025,6 +3221,8 @@ def auditKIRStmtVec (kir : KProgram)
   match stmt with
   | .earlyReturn cond _ =>
     { st with coordEnv := applyEarlyReturnGuard kir st.coordEnv cond }
+  | .declPtr nm base _ _ _ =>
+    { st with ptrBaseEnv := (nm, base) :: st.ptrBaseEnv }
   | .declScalar nm dt (some init) =>
     match dt with
     | .bool =>
@@ -3063,9 +3261,10 @@ def auditKIRStmtVec (kir : KProgram)
       let hasConflict := laneTags.any (fun t => t == .conflict)
       { st with foldLanes := newLanes ++ st.foldLanes, foldLaneOk := st.foldLaneOk && !hasConflict }
     else st
-  | .vecStorePack tn _ vecIdx vw vals own _ =>
-    if kir.isOutput tn then
-      let dimOpt := extractVecStoreDim st.coordEnv vw vecIdx
+  | .vecStorePack tn _ vecIdx vw vals own _ _ =>
+    let effTn := (lookupAssoc st.ptrBaseEnv tn).getD tn
+    if kir.isOutput effTn then
+      let dimOpt := extractVecStoreDim kir st.coordEnv vw vecIdx
       let lanesOk :=
         (vw > 0) && (vals.length == vw) &&
         ((List.range vw).all fun k =>
@@ -3077,13 +3276,15 @@ def auditKIRStmtVec (kir : KProgram)
             | .lane idx w => idx == k && w == vw
             | .conflict => false)
       let isAt := match own with | some o => o.isAtomic | none => false
-      let at' := if isAt then (tn, vecIdx, st.branchPath, false) :: st.atomicSts else st.atomicSts
+      let at' := if isAt then (effTn, vecIdx, st.branchPath, false) :: st.atomicSts else st.atomicSts
       { st with
-        vecStores := (tn, dimOpt, vw, st.branchPath, st.activeDivs, lanesOk) :: st.vecStores,
+        vecStores := (effTn, dimOpt, vw, st.branchPath, st.activeDivs, lanesOk) :: st.vecStores,
         atomicSts := at' }
     else st
-  | .storeGmem tn off _ _ isAt _ _ =>
-    if kir.isOutput tn then
+  | .storeGmem tn off _ _ isAt _ _
+  | .storeGmemPtr tn off _ _ isAt _ _ =>
+    let effTn := (lookupAssoc st.ptrBaseEnv tn).getD tn
+    if kir.isOutput effTn then
       -- Check if offset uses a verified, REACHABLE scalar-tail coordinate `tailEnv`
       let lookupReachableTail (v : String) : Option (String × Nat) :=
         if st.deadTailVars.contains v then none else lookupAssoc st.tailEnv v
@@ -3093,9 +3294,9 @@ def auditKIRStmtVec (kir : KProgram)
         | .binop "+" (.var v) _ _ => lookupReachableTail (stripU64Prefix v)
         | _ => inferVecTailCoord kir st.coordEnv off
       let ts' := match tailHit with
-        | some (d, w) => (tn, d, w, st.branchPath) :: st.tailStores
+        | some (d, w) => (effTn, d, w, st.branchPath) :: st.tailStores
         | none => st.tailStores
-      let at' := if isAt then (tn, off, st.branchPath, tailHit.isSome) :: st.atomicSts else st.atomicSts
+      let at' := if isAt then (effTn, off, st.branchPath, tailHit.isSome) :: st.atomicSts else st.atomicSts
       { st with tailStores := ts', atomicSts := at' }
     else st
   | .ifStmt cond _ tb eb =>

@@ -39,6 +39,8 @@ sys.path.insert(0, str(ROOT / "src"))
 from bean_cert_opt import (
     AxisRange,
     CertOptResult,
+    LEGAL_ATTN_BC,
+    LEGAL_ATTN_BR,
     LeafFeasible,
     LeafInfeasible,
     PruneByDom,
@@ -47,21 +49,35 @@ from bean_cert_opt import (
     SchedPoint,
     Split,
     attention_workload,
+    box_all_infeasible,
     box_dominated_by,
     certify_near_optimal,
+    ctas_per_sm,
+    ctas_per_sm_ub,
     default_attention_domain,
     default_gemm_domain,
     default_reduction_domain,
     dominates,
+    eff_peak_ops,
     eval_cost,
+    exec_waves,
+    exec_waves_lb,
     export_lean_certificate,
     export_lean_certificate_from_parts,
     gemm_workload,
+    hw_b200,
+    hw_from_gpu_info,
+    hw_from_spec,
     hw_gtx1070ti,
     hw_h100,
+    hw_mi300x,
     hw_rtx3090,
+    hw_rtx4080_super,
+    hw_rtx5070,
     in_box,
     is_feasible,
+    is_legal_attn_bc,
+    is_legal_attn_br,
     reduction_workload,
     region_lb,
     verify_cert,
@@ -105,6 +121,10 @@ class TestLeanCertifiedOptModuleAndAxioms(unittest.TestCase):
 
         axiom_script = """
 import Bean.Verified.CertifiedOpt
+#print axioms Bean.Verified.CertifiedOpt.rangeHasAttnBC_sound
+#print axioms Bean.Verified.CertifiedOpt.rangeHasAttnBR_sound
+#print axioms Bean.Verified.CertifiedOpt.ctasPerSmUB_sound
+#print axioms Bean.Verified.CertifiedOpt.execWavesLB_sound
 #print axioms Bean.Verified.CertifiedOpt.regionLB_sound
 #print axioms Bean.Verified.CertifiedOpt.boxAllInfeasible_sound
 #print axioms Bean.Verified.CertifiedOpt.dominates_sound
@@ -140,7 +160,7 @@ import Bean.Verified.CertifiedOpt
                 ax_part = ln.split("[", 1)[1].split("]", 1)[0]
                 used = {a.strip() for a in ax_part.split(",") if a.strip()}
                 self.assertTrue(used.issubset(allowed), f"Unexpected axioms: {ln}")
-        self.assertEqual(checked_lines, 7, f"Expected 7 axiom lines, got {checked_lines}:\n{out}")
+        self.assertEqual(checked_lines, 11, f"Expected 11 axiom lines, got {checked_lines}:\n{out}")
 
 
 class TestCertifiedNearOptimalityThreeFamilies(unittest.TestCase):
@@ -234,11 +254,122 @@ class TestCertifiedNearOptimalityThreeFamilies(unittest.TestCase):
 
         # Also test H100 with head_dim=128
         hw_hop = hw_h100()
+        self.assertEqual(hw_hop.mma_backend, "wgmmaTma")
+        self.assertEqual(hw_hop.mma_backend_boost_pct, 165)
         wl128 = attention_workload(
             batch_heads=32, seq_q=4096, seq_kv=4096, head_dim=128, elem_bytes=2, require_tc=True
         )
         res128 = certify_near_optimal(hw_hop, wl128, default_attention_domain(head_dim=128))
         self._assert_certified_and_lean_verified(res128, "attention_p4_d128_h100")
+        self.assertIn(res64.best_schedule.p1, LEGAL_ATTN_BC)
+        self.assertIn(res64.best_schedule.p5, (1, 2))
+        self.assertEqual(res128.best_schedule.p1, 64)
+        self.assertIn(res128.best_schedule.p5, (1, 2))
+
+    def test_05_attention_bc_legality_and_discrete_occupancy_waves(self):
+        """Verify Bean Pattern-4 BC in {16,32,64} legality, discrete occupancy ctasPerSm/waves
+        bounds, and Ada/5070/H100/B200/MI300X backend contracts."""
+        hw_4080s = hw_rtx4080_super()
+        hw_5070 = hw_rtx5070()
+        hw_hop = hw_h100()
+        wl64 = attention_workload(
+            batch_heads=16, seq_q=2048, seq_kv=2048, head_dim=64, elem_bytes=2, require_tc=True
+        )
+        wl128 = attention_workload(
+            batch_heads=32, seq_q=4096, seq_kv=4096, head_dim=128, elem_bytes=2, require_tc=True
+        )
+
+        # 1. Illegal BC tiles (48, 80, 96, 128) and illegal BR tiles (48, 80, 96) MUST be infeasible
+        for bad_bc in (48, 80, 96, 128):
+            self.assertFalse(is_legal_attn_bc(bad_bc))
+            pt_bad = SchedPoint(64, bad_bc, 64, 4, 1, 1)
+            self.assertFalse(is_feasible(hw_4080s, wl64, pt_bad))
+        for bad_br in (48, 80, 96):
+            self.assertFalse(is_legal_attn_br(bad_br))
+            pt_bad = SchedPoint(bad_br, 64, 64, 4, 1, 1)
+            self.assertFalse(is_feasible(hw_4080s, wl64, pt_bad))
+        for good_bc in (16, 32, 64):
+            self.assertTrue(is_legal_attn_bc(good_bc))
+            self.assertTrue(is_feasible(hw_4080s, wl64, SchedPoint(64, good_bc, 64, 4, 1, 1)))
+
+        # Box-level infeasibility rejects pure illegal BC ranges (e.g. [48,48], [65,128], [33,63])
+        base_dom = default_attention_domain(head_dim=64)
+        for bad_rng in (AxisRange(48, 48), AxisRange(65, 128), AxisRange(33, 63)):
+            bad_box = base_dom.set_axis(1, bad_rng)
+            self.assertTrue(box_all_infeasible(hw_4080s, wl64, bad_box))
+
+        # 2. Discrete occupancy step on Ada 100 KiB SMEM/SM for D=128, BR=64, BC=64, BK=128, q_res=1:
+        #    pipe_3slab (49.7 KiB) -> 2 CTAs/SM; dbl_4slab (66.0 KiB) -> 1 CTA/SM (waves double!)
+        p_pipe3 = SchedPoint(64, 64, 128, 4, 1, 1)
+        p_dbl4 = SchedPoint(64, 64, 128, 4, 1, 2)
+        self.assertTrue(is_feasible(hw_4080s, wl128, p_pipe3))
+        self.assertTrue(is_feasible(hw_4080s, wl128, p_dbl4))
+        self.assertEqual(ctas_per_sm(hw_4080s, wl128, p_pipe3), 2)
+        self.assertEqual(ctas_per_sm(hw_4080s, wl128, p_dbl4), 1)
+        self.assertLess(exec_waves(hw_4080s, wl128, p_pipe3), exec_waves(hw_4080s, wl128, p_dbl4))
+
+        # Exhaustive soundness check of ctasPerSmUB and execWavesLB over default_attention_domain
+        dom64 = default_attention_domain(head_dim=64)
+        ub_ctas = ctas_per_sm_ub(hw_4080s, wl64, dom64)
+        lb_waves = exec_waves_lb(hw_4080s, wl64, dom64)
+        for br in LEGAL_ATTN_BR:
+            for bc in LEGAL_ATTN_BC:
+                for bk in (16, 32, 64):
+                    for w in range(2, 9):
+                        for qr in (0, 1):
+                            for kv in (0, 1, 2):
+                                pt = SchedPoint(br, bc, bk, w, qr, kv)
+                                if is_feasible(hw_4080s, wl64, pt):
+                                    self.assertLessEqual(ctas_per_sm(hw_4080s, wl64, pt), ub_ctas)
+                                    self.assertLessEqual(lb_waves, exec_waves(hw_4080s, wl64, pt))
+                                    self.assertLessEqual(region_lb(hw_4080s, wl64, dom64), eval_cost(hw_4080s, wl64, pt))
+
+        # 3. Ada RTX 4080 SUPER (80 SMs) & Consumer Blackwell RTX 5070 (48 SMs):
+        #    MUST certify legal BC in {16,32,64} and pipe_3slab/dbl_4slab (NEVER sync_2slab!) in Lean 4
+        res_4080s = certify_near_optimal(hw_4080s, wl64, dom64)
+        self._assert_certified_and_lean_verified(res_4080s, "attention_p4_d64_rtx4080s")
+        self.assertIn(res_4080s.best_schedule.p1, LEGAL_ATTN_BC)
+        self.assertIn(res_4080s.best_schedule.p5, (1, 2))
+
+        res_5070 = certify_near_optimal(hw_5070, wl64, dom64)
+        self._assert_certified_and_lean_verified(res_5070, "attention_p4_d64_rtx5070")
+        self.assertIn(res_5070.best_schedule.p1, LEGAL_ATTN_BC)
+        self.assertIn(res_5070.best_schedule.p5, (1, 2))
+
+        # 4. Architecture MMA backend rate scaling & HardwareSpec/GpuHardwareInfo integration
+        from bean_hw import get_hardware_profile
+        from bean_sched_ir import discover_hardware_spec
+
+        hw_spec_89 = hw_from_spec(discover_hardware_spec("sm_89"))
+        hw_spec_90a = hw_from_spec(discover_hardware_spec("sm_90a"))
+        hw_spec_100 = hw_from_spec(discover_hardware_spec("sm_100"))
+        hw_spec_120 = hw_from_spec(discover_hardware_spec("sm_120"))
+        hw_spec_cdna = hw_from_gpu_info(get_hardware_profile("gfx942"))
+
+        self.assertEqual(hw_spec_89.mma_backend, "mmaSync")
+        self.assertEqual(hw_spec_89.mma_backend_boost_pct, 100)
+        self.assertEqual(hw_spec_90a.mma_backend, "wgmmaTma")
+        self.assertEqual(hw_spec_90a.mma_backend_boost_pct, 165)
+        self.assertEqual(hw_spec_100.mma_backend, "tcgen05")
+        self.assertEqual(hw_spec_100.mma_backend_boost_pct, 200)
+        self.assertEqual(hw_spec_120.mma_backend, "mmaSync")
+        self.assertEqual(hw_spec_120.mma_backend_boost_pct, 100)
+        self.assertEqual(hw_spec_cdna.mma_backend, "mfma")
+        self.assertEqual(hw_spec_cdna.mma_backend_boost_pct, 115)
+
+        # wgmmaTma & tcgen05 boost eff_peak_ops over raw peak_ops_per_us when require_tc=True
+        self.assertGreater(eff_peak_ops(hw_hop, wl64), hw_hop.peak_ops_per_us)
+        self.assertGreater(eff_peak_ops(hw_b200(), wl64), hw_b200().peak_ops_per_us)
+        self.assertGreater(eff_peak_ops(hw_mi300x(), wl64), hw_mi300x().peak_ops_per_us)
+
+        # Legacy Pascal without cp.async rejects kv_buf_mode >= 1 and forces sync_2slab (0)
+        hw_old = hw_gtx1070ti()
+        wl_old_attn = attention_workload(
+            batch_heads=8, seq_q=512, seq_kv=512, head_dim=64, elem_bytes=2, require_tc=False
+        )
+        self.assertFalse(is_feasible(hw_old, wl_old_attn, SchedPoint(64, 32, 64, 4, 1, 1)))
+        self.assertFalse(is_feasible(hw_old, wl_old_attn, SchedPoint(64, 32, 64, 4, 1, 2)))
+        self.assertTrue(is_feasible(hw_old, wl_old_attn, SchedPoint(64, 32, 64, 4, 1, 0)))
 
     def test_04_exhaustive_bruteforce_soundness_and_dominance_check(self):
         """Cross-check certified optimum against exhaustive enumeration of every feasible point
@@ -436,6 +567,26 @@ class TestAdversarialNegativeCertificates(unittest.TestCase):
             eps_den=100,
             tree=self.base_res.cert_tree,
         )
+
+    def test_neg7_illegal_attention_bc48_rejected_by_python_and_lean(self):
+        """Adversarial #7: Attention schedule with illegal BC=48 (not in {16,32,64}) -> Lean rejects."""
+        hw = hw_rtx4080_super()
+        wl = attention_workload(
+            batch_heads=16, seq_q=2048, seq_kv=2048, head_dim=64, elem_bytes=2, require_tc=True
+        )
+        dom = default_attention_domain(head_dim=64)
+        res = certify_near_optimal(hw, wl, dom)
+        self.assertTrue(res.certified and res.cert_tree is not None)
+        bad_best = SchedPoint(64, 48, 64, 4, 1, 1)
+        self.assertTrue(in_box(bad_best, dom))
+        self.assertFalse(is_feasible(hw, wl, bad_best))
+        self.assertFalse(verify_cert(hw, wl, dom, bad_best, res.lower_bound_L, 101, 100, res.cert_tree))
+        src = export_lean_certificate_from_parts(
+            hw, wl, dom, bad_best, res.lower_bound_L, 101, 100, res.cert_tree, "neg7_illegal_bc48"
+        )
+        lv = verify_lean_source(src, lean_dir=LEAN_DIR)
+        self.assertFalse(lv.ok, f"Lean unexpectedly accepted illegal BC=48!\n{lv.stdout}\n{lv.stderr}")
+        print(f"  [PASS-REJECTED] neg7_illegal_bc48: Lean rejected (rc={lv.returncode}, {lv.elapsed_s:.3f}s)")
 
 
 if __name__ == "__main__":

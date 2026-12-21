@@ -1752,3 +1752,62 @@ def dispatch_schedule_for_hardware(
     score_fn = scorer or _default_capability_priority
     best = min(legal_cands, key=lambda c: float(score_fn(c, hw)))
     return best, evaluated
+
+
+def select_adaptive_schedule(
+    tp: TypedProgram,
+    target: str = "cuda",
+    dims: Optional[Dict[str, int]] = None,
+    calibrate: bool = False,
+    device_index: Optional[int] = None,
+    require_zero_spill: bool = False,
+) -> Dict[str, Any]:
+    """Select a hardware-adaptive `ScheduleIR` and canonical schedule vector for `tp`."""
+    from bean_ast import BeanCompileError
+    from bean_emit import emit_cuda
+    from bean_lower import lower_typed_program
+    from bean_perf_model import WorkloadDesc, select_best_schedule
+    from bean_sched import derive_schedule_schema
+
+    hw = discover_hardware_spec(target, device_index=device_index)
+    if calibrate and not hw.synthetic:
+        hw = calibrate_hardware_spec(hw, run_live_bench=True)
+    schema = derive_schedule_schema(tp, target="cuda" if target.startswith("sm_") else target)
+    has_attn = any(m.components == ("OnlineSoftmax",) for m in tp.monoids.values())
+    has_contract = bool(tp.contracts)
+    fam = "attention" if has_attn else ("gemm" if has_contract else ("reduction" if tp.monoids else "elementwise"))
+    eff_dims = dict(dims or {})
+    if not eff_dims:
+        eff_dims = (
+            {"B": 2, "H": 16, "H_kv": 8, "S": 1024, "D": 64} if fam == "attention"
+            else {"M": 1024, "N": 1024, "K": 1024} if fam == "gemm"
+            else {"M": 1024, "N": 1024} if fam == "reduction"
+            else {"N": 1048576}
+        )
+    dt = next((p.dtype for p in tp.program.inputs if p.dtype in ("bf16", "f16", "f32")), "f32")
+    wl = WorkloadDesc(tp.program.name, fam, eff_dims, dtype=dt)
+    best_ir, pred, _ = select_best_schedule(wl, hw)
+    legacy_dict = to_legacy_schedule_dict(best_ir, tp, schema.target)
+    q_vec = schema.canonicalize(schema.pack(legacy_dict)) if schema.dim > 0 else []
+    out: Dict[str, Any] = {
+        "hardware": hw.to_dict(),
+        "family": fam,
+        "schedule_ir": best_ir.to_dict(),
+        "legacy_sched": schema.unpack(q_vec) if schema.dim > 0 else {},
+        "q_vec": q_vec,
+        "predicted_latency_us": pred.latency_us,
+        "bottleneck": pred.bottleneck,
+    }
+    if require_zero_spill and schema.target == "cuda":
+        from bean_hw import check_cuda_spill_gate
+        km_chk = lower_typed_program(tp, "cuda", out["legacy_sched"], q_vec)
+        cu_chk = emit_cuda(km_chk, tp.program.name)
+        sg = check_cuda_spill_gate(cu_chk, arch=(hw.arch if hw.arch and hw.arch.startswith("sm_") else None), max_spill_bytes=0)
+        out["spill_gate"] = {
+            "ok": sg.ok, "arch": sg.arch, "registers": sg.registers,
+            "spill_store_bytes": sg.spill_store_bytes, "spill_load_bytes": sg.spill_load_bytes,
+            "error": sg.error,
+        }
+        if not sg.ok:
+            raise BeanCompileError(f"Zero-spill compile gate failed: {sg.error}")
+    return out

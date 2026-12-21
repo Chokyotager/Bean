@@ -565,10 +565,16 @@ def emit_fp4_gemm_cuda(
 ) -> str:
     """Emit a CUDA/CPU block-scaled FP4 GEMM kernel (`mode='mxfp4'` or `'nvfp4'`).
 
-    - Under `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)`:
-      Emits Blackwell block-scaled MMA PTX (`mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`
-      for NVFP4 and `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::1X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0`
-      for MXFP4, alongside `tcgen05` descriptor metadata).
+    - Under `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)`:
+      Emits consumer Blackwell (`sm_120a`) warp-level block-scaled MMA PTX
+      (`mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3`
+      for NVFP4 and `.scale_vec::2X...ue8m0` for MXFP4).
+    - Under `#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)`:
+      Emits datacenter Blackwell (`sm_100a`, B100/B200/GB200) CTA-level 5th-gen Tensor Core TMEM
+      lifecycle PTX (`tcgen05.alloc.cta_group::1`, `tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale`,
+      `tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64`, `tcgen05.ld.sync.aligned.32x32b.x4.b32`,
+      `tcgen05.dealloc.cta_group::1`). Note: `sm_100a` cross-compilation requires PTX ISA 8.7+
+      (CUDA 12.9+ / 13.x).
     - Under `#else`:
       Emits exact bit-accurate E2M1 LUT unpack + block-scale FP32 FMA emulation executable on
       RTX 3090 (`sm_86`), GTX 1070 Ti (`sm_61`), and CPU with 0 B register spill.
@@ -582,19 +588,27 @@ def emit_fp4_gemm_cuda(
     block_size = MXFP4_BLOCK_SIZE if m == "mxfp4" else NVFP4_BLOCK_SIZE
     bytes_per_block = block_size // 2
     if m == "nvfp4":
+        # NVFP4: block_size=16 -> 4 ue4m3 scale factors across K=64 -> .scale_vec::4X on consumer Blackwell sm_120a
         ptx_mma = (
-            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X."
+            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X."
             "m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3"
         )
-        tcgen05_desc = "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::2X"
+        tcgen05_desc = "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::4X"
+        tcgen05_idesc = "0x10400810u"  # M=64, N=64, K=64, A/B=E2M1, scale=UE4M3, scale_vec::4X
         scale_decode_fn = "bean_decode_ue4m3"
+        scales_per_k64 = 4
+        scale_id_byte = "0x38u"  # UE4M3 1.0
     else:
+        # MXFP4: block_size=32 -> 2 ue8m0 scale factors across K=64 -> .scale_vec::2X on consumer Blackwell sm_120a
         ptx_mma = (
-            "mma.sync.aligned.kind::mxf4.block_scale.scale_vec::1X."
+            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X."
             "m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0"
         )
-        tcgen05_desc = "tcgen05.mma.cta_group::1.kind::mxf4.block_scale.scale_vec::1X"
+        tcgen05_desc = "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::2X"
+        tcgen05_idesc = "0x10400410u"  # M=64, N=64, K=64, A/B=E2M1, scale=UE8M0, scale_vec::2X
         scale_decode_fn = "bean_decode_e8m0"
+        scales_per_k64 = 2
+        scale_id_byte = "0x7Fu"  # E8M0 2^0 = 1.0
 
     host_launcher = ""
     if include_host_launcher:
@@ -746,9 +760,9 @@ extern "C" __global__ void {kernel_name}(
     int M, int N, int K,
     float global_scale)
 {{
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-    // Native NVIDIA Blackwell (sm_100 / sm_120) block-scaled FP4 Tensor Core path
-    // Uses {ptx_mma} (warp-level m16n8k64; CTA-level uses {tcgen05_desc})
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    // Native consumer NVIDIA Blackwell (sm_120a) warp-level block-scaled FP4 Tensor Core path.
+    // Datacenter Blackwell sm_100a uses the CTA-level tcgen05 + TMEM branch below.
     const int lane = threadIdx.x & 31;
     const int tile_m = blockIdx.y * 16;
     const int tile_n = blockIdx.x * 8;
@@ -778,8 +792,14 @@ extern "C" __global__ void {kernel_name}(
             b1 = *reinterpret_cast<const uint32_t*>(B_fp4 + (size_t)row_b0 * k_bytes + kb_off + 16);
         }}
         const int blk_idx = k / {block_size};
-        uint32_t sfa = (row_a0 < M && blk_idx < num_blocks) ? (uint32_t)A_scales[(size_t)row_a0 * num_blocks + blk_idx] : 0x7Fu;
-        uint32_t sfb = (row_b0 < N && blk_idx < num_blocks) ? (uint32_t)B_scales[(size_t)row_b0 * num_blocks + blk_idx] : 0x7Fu;
+        uint32_t sfa = 0u, sfb = 0u;
+        #pragma unroll
+        for (int sb = 0; sb < {scales_per_k64}; ++sb) {{
+            uint32_t sa_b = (row_a0 < M && blk_idx + sb < num_blocks) ? (uint32_t)A_scales[(size_t)row_a0 * num_blocks + blk_idx + sb] : {scale_id_byte};
+            uint32_t sb_b = (row_b0 < N && blk_idx + sb < num_blocks) ? (uint32_t)B_scales[(size_t)row_b0 * num_blocks + blk_idx + sb] : {scale_id_byte};
+            sfa |= (sa_b << (sb * 8));
+            sfb |= (sb_b << (sb * 8));
+        }}
         asm volatile(
             "{ptx_mma} "
             "{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}}, %10, {{0, 0}}, %11, {{0, 0}};"
@@ -796,6 +816,145 @@ extern "C" __global__ void {kernel_name}(
     if (out_r0 + 8 < M && out_c0 + 1 < N) {{
         C[(size_t)(out_r0 + 8) * N + out_c0]     = d2 * global_scale;
         C[(size_t)(out_r0 + 8) * N + out_c0 + 1] = d3 * global_scale;
+    }}
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+    // Native datacenter NVIDIA Blackwell (sm_100a, B100/B200/GB200) CTA-level 5th-gen Tensor Core
+    // tcgen05.mma + TMEM lifecycle. Requires PTX ISA 8.7+ (CUDA 12.9+ / 13.x) for sm_100a compilation.
+    const int tid = (int)(threadIdx.y * blockDim.x + threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int tile_m = (int)blockIdx.y * 64;
+    const int tile_n = (int)blockIdx.x * 64;
+    if (tile_m >= M || tile_n >= N) return;
+
+    alignas(128) __shared__ uint8_t sA[64 * 32];
+    alignas(128) __shared__ uint8_t sB[64 * 32];
+    __shared__ alignas(8) uint64_t mbar_tcgen05;
+    __shared__ alignas(4) uint32_t tmem_base_smem;
+
+    constexpr uint32_t TMEM_COLS = 64u;
+    constexpr uint32_t TMEM_SFA_OFF = 32u;
+    constexpr uint32_t TMEM_SFB_OFF = 48u;
+    const uint32_t tmem_ptr_smem = static_cast<uint32_t>(__cvta_generic_to_shared(&tmem_base_smem));
+    const uint32_t mbar_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_tcgen05));
+
+    // 1. Allocate 64 TMEM columns (0..31 accumulators, 32..47 A scales, 48..63 B scales)
+    if (wid == 0) {{
+        asm volatile(
+            "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
+            :: "r"(tmem_ptr_smem), "r"(TMEM_COLS) : "memory"
+        );
+    }}
+    if (tid == 0) {{
+        asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mbar_addr), "r"(1u) : "memory");
+    }}
+    __syncthreads();
+
+    const uint32_t tmem_d = tmem_base_smem;
+    const uint32_t tmem_sfa = tmem_d + TMEM_SFA_OFF;
+    const uint32_t tmem_sfb = tmem_d + TMEM_SFB_OFF;
+    const uint32_t k_bytes = (uint32_t)(K / 2);
+    const int num_blocks = K / {block_size};
+
+    const uint32_t sa_smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(sA));
+    const uint32_t sb_smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(sB));
+    const uint64_t desc_a = ((uint64_t)((sa_smem_addr & 0x3FFFFu) >> 4)) | (2ull << 16) | (16ull << 32);
+    const uint64_t desc_b = ((uint64_t)((sb_smem_addr & 0x3FFFFu) >> 4)) | (2ull << 16) | (16ull << 32);
+    const uint32_t idesc = {tcgen05_idesc};
+
+    uint32_t parity = 0u;
+    for (int k = 0; k < K; k += 64) {{
+        // Stage packed FP4 tiles into 128B-aligned shared memory
+        for (int idx = tid; idx < 64 * 32; idx += (int)(blockDim.x * blockDim.y)) {{
+            const int r = idx >> 5;
+            const int kb = idx & 31;
+            const int g_kb = (k >> 1) + kb;
+            sA[idx] = (tile_m + r < M && g_kb < (int)k_bytes) ? A_fp4[(size_t)(tile_m + r) * k_bytes + g_kb] : 0u;
+            sB[idx] = (tile_n + r < N && g_kb < (int)k_bytes) ? B_fp4[(size_t)(tile_n + r) * k_bytes + g_kb] : 0u;
+        }}
+        // Pack and stage block scale factors into TMEM scale columns
+        if (wid == 0) {{
+            const int blk_idx = k / {block_size};
+            uint32_t sfa_pack = 0u, sfb_pack = 0u;
+            #pragma unroll
+            for (int sb = 0; sb < {scales_per_k64}; ++sb) {{
+                uint32_t sa_b = (tile_m + lane < M && blk_idx + sb < num_blocks)
+                    ? (uint32_t)A_scales[(size_t)(tile_m + lane) * num_blocks + blk_idx + sb] : {scale_id_byte};
+                uint32_t sb_b = (tile_n + lane < N && blk_idx + sb < num_blocks)
+                    ? (uint32_t)B_scales[(size_t)(tile_n + lane) * num_blocks + blk_idx + sb] : {scale_id_byte};
+                sfa_pack |= (sa_b << (sb * 8));
+                sfb_pack |= (sb_b << (sb * 8));
+            }}
+            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {{%1}};" :: "r"(tmem_sfa), "r"(sfa_pack) : "memory");
+            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {{%1}};" :: "r"(tmem_sfb), "r"(sfb_pack) : "memory");
+            asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+        }}
+        __syncthreads();
+
+        // 2. Single-thread elected CTA-level tcgen05.mma + mbarrier commit
+        if (tid == 0) {{
+            const uint32_t enable_d = (k == 0) ? 0u : 1u;
+            asm volatile(
+                "{{\\n\\t"
+                ".reg .pred p;\\n\\t"
+                "setp.ne.u32 p, %6, 0;\\n\\t"
+                "{tcgen05_desc} [%0], %1, %2, %3, [%4], [%5], p;\\n\\t"
+                "}}\\n\\t"
+                :: "r"(tmem_d), "l"(desc_a), "l"(desc_b), "r"(idesc),
+                   "r"(tmem_sfa), "r"(tmem_sfb), "r"(enable_d)
+                : "memory"
+            );
+            asm volatile(
+                "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];"
+                :: "r"(mbar_addr) : "memory"
+            );
+        }}
+
+        // Wait for tcgen05.mma completion on mbarrier
+        uint32_t done = 0u;
+        while (!done) {{
+            asm volatile(
+                "{{\\n\\t"
+                ".reg .pred p;\\n\\t"
+                "mbarrier.try_wait.parity.shared.b64 p, [%1], %2;\\n\\t"
+                "selp.b32 %0, 1, 0, p;\\n\\t"
+                "}}\\n\\t"
+                : "=r"(done) : "r"(mbar_addr), "r"(parity) : "memory"
+            );
+        }}
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        parity ^= 1u;
+        __syncthreads();
+    }}
+
+    // 3. Load FP32 accumulators from TMEM into registers and write epilogue
+    if (wid < 4) {{
+        uint32_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
+        const uint32_t col_addr = tmem_d + (uint32_t)(wid * 4);
+        asm volatile(
+            "tcgen05.ld.sync.aligned.32x32b.x4.b32 {{%0, %1, %2, %3}}, [%4];"
+            : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+            : "r"(col_addr)
+            : "memory"
+        );
+        asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+        const int out_r = tile_m + lane;
+        const int out_c = tile_n + wid * 4;
+        if (out_r < M) {{
+            if (out_c + 0 < N) C[(size_t)out_r * N + out_c + 0] = __uint_as_float(r0) * global_scale;
+            if (out_c + 1 < N) C[(size_t)out_r * N + out_c + 1] = __uint_as_float(r1) * global_scale;
+            if (out_c + 2 < N) C[(size_t)out_r * N + out_c + 2] = __uint_as_float(r2) * global_scale;
+            if (out_c + 3 < N) C[(size_t)out_r * N + out_c + 3] = __uint_as_float(r3) * global_scale;
+        }}
+    }}
+    __syncthreads();
+
+    // 4. Release allocated TMEM columns before kernel exit
+    if (wid == 0) {{
+        asm volatile(
+            "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
+            :: "r"(tmem_d), "r"(TMEM_COLS) : "memory"
+        );
     }}
 #else
     // Bit-accurate <sm_100 emulation path (runs natively on sm_86 RTX 3090 & sm_61 GTX 1070 Ti)
@@ -944,6 +1103,83 @@ extern "C" __global__ void {kernel_name}(
 """
 
 
+def _hopper_wgmma_dtype_spec(dtype: str) -> Dict[str, Any]:
+    """Return PTX / CUDA element specification for Hopper sm_90a WGMMA precisions."""
+    dt = (dtype or "bf16").strip().lower()
+    if dt == "bf16":
+        return {
+            "dtype": "bf16",
+            "elem_bytes": 2,
+            "c_type": "unsigned short",
+            "wgmma_k": 16,
+            "wgmma_inst": "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16",
+            "wgmma_imms": "1, 1, 1, 0, 0",
+            "cvt_fn": "bean_bf16_bits_to_f32",
+        }
+    if dt == "f16":
+        return {
+            "dtype": "f16",
+            "elem_bytes": 2,
+            "c_type": "unsigned short",
+            "wgmma_k": 16,
+            "wgmma_inst": "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16",
+            "wgmma_imms": "1, 1, 1, 0, 0",
+            "cvt_fn": "bean_f16_bits_to_f32",
+        }
+    if dt == "f8e4m3":
+        return {
+            "dtype": "f8e4m3",
+            "elem_bytes": 1,
+            "c_type": "uint8_t",
+            "wgmma_k": 32,
+            "wgmma_inst": "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3",
+            "wgmma_imms": "1, 1, 1",
+            "cvt_fn": "bean_f8e4m3_bits_to_f32",
+        }
+    raise ValueError(f"Unsupported Hopper WGMMA dtype {dtype!r}; expected 'bf16', 'f16', or 'f8e4m3'")
+
+
+_HOPPER_COMMON_HELPERS = """
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
+#define BEAN_GRID_CONST __grid_constant__
+#else
+#define BEAN_GRID_CONST
+#endif
+
+__device__ __forceinline__ uint64_t bean_wgmma_desc(const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    // Hopper WGMMA shared-memory matrix descriptor (128B swizzle-free canonical encoding)
+    uint64_t desc = (uint64_t)((addr & 0x3FFFFu) >> 4);
+    desc |= ((uint64_t)8ull << 16);   // leading dimension byte offset >> 4
+    desc |= ((uint64_t)64ull << 32);  // stride dimension byte offset >> 4
+    return desc;
+}
+
+__device__ __forceinline__ float bean_bf16_bits_to_f32(unsigned short b) {
+    return __uint_as_float(((uint32_t)b) << 16);
+}
+
+__device__ __forceinline__ float bean_f16_bits_to_f32(unsigned short b) {
+    return __half2float(__ushort_as_half(b));
+}
+
+__device__ __forceinline__ float bean_f8e4m3_bits_to_f32(uint8_t b) {
+    const uint32_t sign = (b >> 7) & 1u;
+    const uint32_t exp = (b >> 3) & 0xFu;
+    const uint32_t mant = b & 0x7u;
+    if (exp == 0xFu && mant == 0x7u) return 0.0f;
+    float val;
+    if (exp == 0u) {
+        val = (float)mant * (1.0f / 512.0f);
+    } else {
+        const uint32_t bits = ((exp + 120u) << 23) | (mant << 20);
+        val = __uint_as_float(bits);
+    }
+    return sign ? -val : val;
+}
+"""
+
+
 def emit_hopper_wgmma_attention_cuda(
     kernel_name: str = "bean_hopper_wgmma_attn_tile",
     br: int = 64,
@@ -951,75 +1187,215 @@ def emit_hopper_wgmma_attention_cuda(
     head_dim: int = 64,
     stages: int = 2,
     warp_specialised: bool = True,
+    ping_pong: bool = True,
+    dtype: str = "bf16",
     target_hw: Optional[GpuHardwareInfo] = None,
     require_native_hw: bool = False,
 ) -> str:
-    """Extensible Hopper `sm_90a` TMA + WGMMA + Warp-Specialised Attention Hook.
+    """Hopper `sm_90a` TMA + WGMMA + Warp-Specialised Ping-Pong Attention Kernel.
 
     On `sm_90a` (Hopper):
-      - Producer warp (`warp_id == 4` when `warp_specialised=True`) issues 2D TMA bulk
-        tensor loads (`cp.async.bulk.tensor.2d`) into 128B-aligned staged SMEM slabs with
-        `mbarrier` phase tracking (`mbarrier.arrive.expect_tx` / `mbarrier.try_wait.parity`).
-      - Consumer warpgroup (`warps 0..3`, 128 threads) executes `wgmma.fence.sync.aligned`,
-        `wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16` over `Q @ K^T` tiles,
-        `wgmma.commit_group.sync.aligned`, and `wgmma.wait_group.sync.aligned 0`.
+      - Producer/consumer warp specialization with dynamic register reallocation:
+        * `ping_pong=True` & `warp_specialised=True` (3 warpgroups = 384 threads):
+          WG2 TMA producer calls `setmaxnreg.dec.sync.aligned.u32 40`, while WG0 & WG1
+          consumer warpgroups call `setmaxnreg.inc.sync.aligned.u32 168` and overlap
+          WG0 `wgmma.mma_async` with WG1 softmax `ex2.approx.ftz.f32` via named
+          `bar.sync`/`bar.arrive` ping-pong handoff.
+        * `ping_pong=False` & `warp_specialised=True` (160 threads):
+          Producer warp 4 calls `setmaxnreg.dec.sync.aligned.u32 40`, while WG0 consumer
+          calls `setmaxnreg.inc.sync.aligned.u32 232`.
+      - Supports `dtype` in `("bf16", "f16", "f8e4m3")` selecting `.bf16.bf16` (m64n64k16),
+        `.f16.f16` (m64n64k16), or `.e4m3.e4m3` (m64n64k32) WGMMA instructions.
     On `< sm_90`:
-      - Portable synchronous FMA fallback preserving the exact mathematical tile contract.
-    NOTE: Physical Hopper (`sm_90a`) execution requires H100/H200 hardware; without it,
-    `cross_compile_and_audit(..., target_arch="sm_90a")` reports `STATUS_CROSS_COMPILED`
-    with SASS verification (`WGMMA` / `UTMA` / `MBAR`) and never claims physical runs.
+      - Portable synchronous FMA + exact exp2f fallback runnable on RTX 3090 (`sm_86`)
+        and GTX 1070 Ti (`sm_61`) with 0 B register spill.
     """
     if require_native_hw and target_hw is not None:
         validate_tma_capability(target_hw)
     if br != 64 or bc != 64 or head_dim not in (64, 128):
-        raise ValueError(f"Hopper WGMMA attention hook requires br=64, bc=64, head_dim in (64,128), got ({br},{bc},{head_dim})")
+        raise ValueError(
+            f"Hopper WGMMA attention requires br=64, bc=64, head_dim in (64,128), got ({br},{bc},{head_dim})"
+        )
     if stages not in (1, 2, 3):
         raise ValueError(f"stages must be 1..3, got {stages}")
-    k_tile_bytes = bc * head_dim * 2
-    q_tile_bytes = br * head_dim * 2
+    spec = _hopper_wgmma_dtype_spec(dtype)
+    elem_bytes = spec["elem_bytes"]
+    c_type = spec["c_type"]
+    wgmma_k = spec["wgmma_k"]
+    wgmma_inst = spec["wgmma_inst"]
+    wgmma_imms = spec["wgmma_imms"]
+    cvt_fn = spec["cvt_fn"]
+
+    use_ping_pong = bool(ping_pong and warp_specialised)
+    q_slabs = 2 if use_ping_pong else 1
+    k_tile_bytes = bc * head_dim * elem_bytes
+    q_tile_bytes = br * head_dim * elem_bytes
     if (k_tile_bytes % 128 != 0) or (q_tile_bytes % 128 != 0):
         raise ValueError("Hopper TMA requires 128-byte aligned SMEM tiles")
-    threads = 160 if warp_specialised else 128
-    return f"""// Auto-generated by Bean (bean_fp4.py) — Hopper sm_90a TMA + WGMMA + Warp-Specialised Attention Hook
-// Geometry: BR={br}, BC={bc}, D={head_dim}, stages={stages}, warp_specialised={warp_specialised}, threads={threads}
-#include <cuda.h>
-#include <cuda_runtime.h>
-#include <cuda_bf16.h>
-#include <stdint.h>
+    if head_dim % wgmma_k != 0:
+        raise ValueError(f"head_dim={head_dim} must be divisible by WGMMA K={wgmma_k}")
 
-__device__ __forceinline__ uint64_t bean_wgmma_desc(const void* smem_ptr) {{
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    // Hopper WGMMA shared-memory matrix descriptor (128B swizzle-free canonical encoding)
-    uint64_t desc = (uint64_t)((addr & 0x3FFFFu) >> 4);
-    desc |= ((uint64_t)8ull << 16);   // leading dimension byte offset >> 4
-    desc |= ((uint64_t)64ull << 32);  // stride dimension byte offset >> 4
-    return desc;
-}}
+    if use_ping_pong:
+        threads = 384
+        consumer_regs = 168
+    elif warp_specialised:
+        threads = 160
+        consumer_regs = 232
+    else:
+        threads = 128
+        consumer_regs = 0
 
-extern "C" __global__ __launch_bounds__({threads}, 1) void {kernel_name}(
-    const __grid_constant__ CUtensorMap q_map,
-    const __grid_constant__ CUtensorMap k_map,
-    const unsigned short* __restrict__ Q_fb,
-    const unsigned short* __restrict__ K_fb,
-    float* __restrict__ S_out,
-    int N, int M)
-{{
-    constexpr int BR = {br};
-    constexpr int BC = {bc};
-    constexpr int D  = {head_dim};
-    constexpr int STAGES = {stages};
-    constexpr uint32_t Q_BYTES = {q_tile_bytes}u;
-    constexpr uint32_t K_BYTES = {k_tile_bytes}u;
-    const int tid = (int)threadIdx.x;
-    const int wid = tid >> 5;
-    const int q_blk = (int)blockIdx.x * BR;
-    const int k_blk = (int)blockIdx.y * BC;
+    total_smem_bytes = q_slabs * q_tile_bytes + stages * k_tile_bytes
+    use_dyn_smem = total_smem_bytes > 45056
+    if use_dyn_smem:
+        smem_decl = f"""    struct alignas(128) BeanDynSmemChunk {{ uint8_t bytes[128]; }};
+    extern __shared__ BeanDynSmemChunk smem_dyn[];
+    uint8_t* smem_raw = reinterpret_cast<uint8_t*>(smem_dyn);
+    {c_type}* sQ_base = reinterpret_cast<{c_type}*>(smem_raw);
+    {c_type}* sK_base = reinterpret_cast<{c_type}*>(smem_raw + {q_slabs} * Q_BYTES);"""
+    else:
+        smem_decl = f"""    alignas(128) __shared__ {c_type} sQ_arr[{q_slabs} * BR * D];
+    alignas(128) __shared__ {c_type} sK_arr[STAGES * BC * D];
+    {c_type}* sQ_base = sQ_arr;
+    {c_type}* sK_base = sK_arr;"""
 
-    alignas(128) __shared__ unsigned short sQ[BR * D];
-    alignas(128) __shared__ unsigned short sK[STAGES][BC * D];
+    if use_ping_pong:
+        sm90_body = f"""    __shared__ alignas(8) uint64_t mbar_q[2];
+    __shared__ alignas(8) uint64_t mbar_k[STAGES];
+    if (tid == 0) {{
+        for (int q = 0; q < 2; ++q) {{
+            uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q[q]));
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mq), "r"(1u));
+        }}
+        for (int s = 0; s < STAGES; ++s) {{
+            uint32_t mk = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[s]));
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mk), "r"(1u));
+        }}
+    }}
+    __syncthreads();
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    __shared__ alignas(8) uint64_t mbar_q;
+    const int wg_id = tid >> 7;
+    if (wg_id == 2) {{
+        // WG2: TMA producer warpgroup releases registers to CTA pool
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
+        if ((tid & 127) == 0) {{
+            for (int q = 0; q < 2; ++q) {{
+                uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q[q]));
+                uint32_t sq = static_cast<uint32_t>(__cvta_generic_to_shared(sQ_base + q * BR * D));
+                asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mq), "r"(Q_BYTES));
+                asm volatile(
+                    "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+                    "[%0], [%1, {{%2, %3}}], [%4];"
+                    :: "r"(sq), "l"(&q_map), "r"(0), "r"(q_blk + q * BR), "r"(mq) : "memory"
+                );
+            }}
+            for (int s = 0; s < STAGES; ++s) {{
+                uint32_t mk = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[s]));
+                uint32_t sk = static_cast<uint32_t>(__cvta_generic_to_shared(sK_base + s * BC * D));
+                asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mk), "r"(K_BYTES));
+                asm volatile(
+                    "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+                    "[%0], [%1, {{%2, %3}}], [%4];"
+                    :: "r"(sk), "l"(&k_map), "r"(0), "r"(k_blk + s * BC), "r"(mk) : "memory"
+                );
+            }}
+        }}
+    }} else {{
+        // WG0 & WG1: Ping-pong consumer warpgroups claim 168 regs each
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 {consumer_regs};");
+        const int wg_tid = tid & 127;
+        uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q[wg_id]));
+        uint32_t done = 0u;
+        while (!done) {{
+            asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], 0;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
+                         : "=r"(done) : "r"(mq) : "memory");
+        }}
+
+        const float scale_log2e = 1.4426950408889634f * rsqrtf((float)D);
+        float row_max = -1e20f;
+        float row_sum = 0.0f;
+        float acc[32];
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+
+        for (int s = 0; s < STAGES; ++s) {{
+            uint32_t mk = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[s]));
+            done = 0u;
+            while (!done) {{
+                asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], 0;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
+                             : "=r"(done) : "r"(mk) : "memory");
+            }}
+
+            // Ping-pong WGMMA entry barrier: overlaps WG0 WGMMA with WG1 ex2 softmax
+            if (wg_id == 0) {{
+                if (s > 0) asm volatile("bar.sync 2, 256;" ::: "memory");
+            }} else {{
+                asm volatile("bar.sync 1, 256;" ::: "memory");
+            }}
+
+            float d[32];
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) d[i] = 0.0f;
+
+            asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+            #pragma unroll
+            for (int kk = 0; kk < D; kk += {wgmma_k}) {{
+                uint64_t desc_a = bean_wgmma_desc(sQ_base + wg_id * BR * D + kk);
+                uint64_t desc_b = bean_wgmma_desc(sK_base + s * BC * D + kk);
+                asm volatile(
+                    "{wgmma_inst} "
+                    "{{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+                    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}}, "
+                    "%32, %33, {wgmma_imms};"
+                    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+                      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+                      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+                      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+                    : "l"(desc_a), "l"(desc_b)
+                    : "memory"
+                );
+            }}
+            asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+            asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+
+            // Ping-pong handoff: release WGMMA unit to peer warpgroup before running softmax ex2
+            if (wg_id == 0) {{
+                asm volatile("bar.arrive 1, 256;" ::: "memory");
+            }} else if (s + 1 < STAGES) {{
+                asm volatile("bar.arrive 2, 256;" ::: "memory");
+            }}
+
+            // Online softmax rescale using hardware MUFU ex2.approx.ftz.f32
+            float local_max = d[0];
+            #pragma unroll
+            for (int i = 1; i < 32; ++i) local_max = fmaxf(local_max, d[i]);
+            float new_max = fmaxf(row_max, local_max);
+            float alpha = 0.0f;
+            asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(alpha) : "f"((row_max - new_max) * scale_log2e));
+            row_sum *= alpha;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {{
+                float p_val = 0.0f;
+                asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(p_val) : "f"((d[i] - new_max) * scale_log2e));
+                acc[i] = acc[i] * alpha + p_val;
+                row_sum += p_val;
+            }}
+            row_max = new_max;
+        }}
+
+        const float inv_sum = 1.0f / fmaxf(row_sum, 1e-20f);
+        for (int i = 0; i < 32; ++i) {{
+            int flat = wg_tid * 32 + i;
+            int r = q_blk + wg_id * BR + (flat / BC);
+            int c = k_blk + (flat % BC);
+            if (r < N && c < M) S_out[(size_t)r * M + c] = acc[i] * inv_sum;
+        }}
+    }}"""
+    else:
+        reg_dec = '        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");\n' if warp_specialised else ""
+        reg_inc = f'        asm volatile("setmaxnreg.inc.sync.aligned.u32 {consumer_regs};");\n' if warp_specialised else ""
+        prod_cond = "(wid == 4)" if warp_specialised else "(wid == 0)"
+        sm90_body = f"""    __shared__ alignas(8) uint64_t mbar_q;
     __shared__ alignas(8) uint64_t mbar_k[STAGES];
     if (tid == 0) {{
         uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q));
@@ -1031,56 +1407,373 @@ extern "C" __global__ __launch_bounds__({threads}, 1) void {kernel_name}(
     }}
     __syncthreads();
 
-    // Warp-specialised Producer (warp 4) vs Consumer Warpgroup (warps 0..3)
-    const bool is_producer = {'(wid == 4)' if warp_specialised else '(wid == 0)'};
-    if (is_producer && ((tid & 31) == 0)) {{
-        uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q));
-        uint32_t sq_addr = static_cast<uint32_t>(__cvta_generic_to_shared(sQ));
-        asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mq), "r"(Q_BYTES));
-        asm volatile(
-            "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
-            "[%0], [%1, {{%2, %3}}], [%4];"
-            :: "r"(sq_addr), "l"(&q_map), "r"(0), "r"(q_blk), "r"(mq) : "memory"
-        );
-        uint32_t mk0 = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[0]));
-        uint32_t sk0 = static_cast<uint32_t>(__cvta_generic_to_shared(sK[0]));
-        asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mk0), "r"(K_BYTES));
-        asm volatile(
-            "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
-            "[%0], [%1, {{%2, %3}}], [%4];"
-            :: "r"(sk0), "l"(&k_map), "r"(0), "r"(k_blk), "r"(mk0) : "memory"
-        );
+    if ({prod_cond}) {{
+{reg_dec}        if ((tid & 31) == 0) {{
+            uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q));
+            uint32_t sq_addr = static_cast<uint32_t>(__cvta_generic_to_shared(sQ_base));
+            asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mq), "r"(Q_BYTES));
+            asm volatile(
+                "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+                "[%0], [%1, {{%2, %3}}], [%4];"
+                :: "r"(sq_addr), "l"(&q_map), "r"(0), "r"(q_blk), "r"(mq) : "memory"
+            );
+            for (int s = 0; s < STAGES; ++s) {{
+                uint32_t mk = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[s]));
+                uint32_t sk = static_cast<uint32_t>(__cvta_generic_to_shared(sK_base + s * BC * D));
+                asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mk), "r"(K_BYTES));
+                asm volatile(
+                    "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+                    "[%0], [%1, {{%2, %3}}], [%4];"
+                    :: "r"(sk), "l"(&k_map), "r"(0), "r"(k_blk + s * BC), "r"(mk) : "memory"
+                );
+            }}
+        }}
     }}
-    __syncthreads();
-
     if (wid < 4) {{
-        uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q));
-        uint32_t mk0 = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[0]));
+{reg_inc}        uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q));
         uint32_t done = 0u;
         while (!done) {{
             asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], 0;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
                          : "=r"(done) : "r"(mq) : "memory");
         }}
-        done = 0u;
-        while (!done) {{
-            asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], 0;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
-                         : "=r"(done) : "r"(mk0) : "memory");
+
+        const float scale_log2e = 1.4426950408889634f * rsqrtf((float)D);
+        float row_max = -1e20f;
+        float row_sum = 0.0f;
+        float acc[32];
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+
+        for (int s = 0; s < STAGES; ++s) {{
+            uint32_t mk = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[s]));
+            done = 0u;
+            while (!done) {{
+                asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], 0;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
+                             : "=r"(done) : "r"(mk) : "memory");
+            }}
+
+            float d[32];
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) d[i] = 0.0f;
+
+            asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+            #pragma unroll
+            for (int kk = 0; kk < D; kk += {wgmma_k}) {{
+                uint64_t desc_a = bean_wgmma_desc(sQ_base + kk);
+                uint64_t desc_b = bean_wgmma_desc(sK_base + s * BC * D + kk);
+                asm volatile(
+                    "{wgmma_inst} "
+                    "{{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+                    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}}, "
+                    "%32, %33, {wgmma_imms};"
+                    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+                      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+                      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+                      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+                    : "l"(desc_a), "l"(desc_b)
+                    : "memory"
+                );
+            }}
+            asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+            asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+
+            float local_max = d[0];
+            #pragma unroll
+            for (int i = 1; i < 32; ++i) local_max = fmaxf(local_max, d[i]);
+            float new_max = fmaxf(row_max, local_max);
+            float alpha = 0.0f;
+            asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(alpha) : "f"((row_max - new_max) * scale_log2e));
+            row_sum *= alpha;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {{
+                float p_val = 0.0f;
+                asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(p_val) : "f"((d[i] - new_max) * scale_log2e));
+                acc[i] = acc[i] * alpha + p_val;
+                row_sum += p_val;
+            }}
+            row_max = new_max;
         }}
 
+        const float inv_sum = 1.0f / fmaxf(row_sum, 1e-20f);
+        for (int i = 0; i < 32; ++i) {{
+            int flat = tid * 32 + i;
+            int r = q_blk + (flat / BC);
+            int c = k_blk + (flat % BC);
+            if (r < N && c < M) S_out[(size_t)r * M + c] = acc[i] * inv_sum;
+        }}
+    }}"""
+
+    return f"""// Auto-generated by Bean (bean_fp4.py) — Hopper sm_90a TMA + WGMMA + Warp-Specialised Attention
+// Geometry: BR={br}, BC={bc}, D={head_dim}, stages={stages}, dtype={spec['dtype']},
+//           warp_specialised={warp_specialised}, ping_pong={use_ping_pong}, threads={threads}
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <stdint.h>
+{_HOPPER_COMMON_HELPERS}
+extern "C" __global__ __launch_bounds__({threads}, 1) void {kernel_name}(
+    const BEAN_GRID_CONST CUtensorMap q_map,
+    const BEAN_GRID_CONST CUtensorMap k_map,
+    const {c_type}* __restrict__ Q_fb,
+    const {c_type}* __restrict__ K_fb,
+    float* __restrict__ S_out,
+    int N, int M)
+{{
+    constexpr int BR = {br};
+    constexpr int BC = {bc};
+    constexpr int D  = {head_dim};
+    constexpr int STAGES = {stages};
+    constexpr int Q_SLABS = {q_slabs};
+    constexpr uint32_t Q_BYTES = {q_tile_bytes}u;
+    constexpr uint32_t K_BYTES = {k_tile_bytes}u;
+    (void)STAGES; (void)Q_BYTES; (void)K_BYTES;
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    (void)wid;
+    const int q_blk = (int)blockIdx.x * (Q_SLABS * BR);
+    const int k_blk = (int)blockIdx.y * BC;
+
+{smem_decl}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+{sm90_body}
+#else
+    // Portable <sm_90 synchronous {spec['dtype'].upper()}->FP32 FMA fallback (runs on sm_86 RTX 3090 & sm_61 GTX 1070 Ti)
+    const int total_q_rows = Q_SLABS * BR;
+    for (int idx = tid; idx < total_q_rows * D; idx += {threads}) {{
+        int r = q_blk + idx / D, c = idx % D;
+        sQ_base[idx] = (r < N) ? Q_fb[(size_t)r * D + c] : ({c_type})0;
+    }}
+    for (int idx = tid; idx < BC * D; idx += {threads}) {{
+        int r = k_blk + idx / D, c = idx % D;
+        sK_base[idx] = (r < M) ? K_fb[(size_t)r * D + c] : ({c_type})0;
+    }}
+    __syncthreads();
+    for (int idx = tid; idx < total_q_rows * BC; idx += {threads}) {{
+        int r = idx / BC, c = idx % BC;
+        if (q_blk + r < N && k_blk + c < M) {{
+            float acc = 0.0f;
+            for (int kk = 0; kk < D; ++kk) {{
+                acc = fmaf({cvt_fn}(sQ_base[r * D + kk]), {cvt_fn}(sK_base[c * D + kk]), acc);
+            }}
+            S_out[(size_t)(q_blk + r) * M + (k_blk + c)] = acc;
+        }}
+    }}
+#endif
+}}
+"""
+
+
+def emit_hopper_wgmma_gemm_cuda(
+    kernel_name: str = "bean_hopper_wgmma_gemm",
+    bm: int = 64,
+    bn: int = 64,
+    bk: int = 64,
+    stages: int = 2,
+    dtype: str = "bf16",
+    warp_specialised: bool = True,
+    target_hw: Optional[GpuHardwareInfo] = None,
+    require_native_hw: bool = False,
+) -> str:
+    """Emit a Hopper `sm_90a` TMA + WGMMA + Warp-Specialised GEMM kernel (`C = A @ B^T`).
+
+    On `sm_90a` (Hopper):
+      - Uses `CUtensorMap` + `cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes`
+        with multi-stage `mbar_full`/`mbar_empty` ring-buffer `mbarrier` handshaking.
+      - When `warp_specialised=True` (2 warpgroups = 256 threads):
+        WG1 TMA producer calls `setmaxnreg.dec.sync.aligned.u32 40`, while WG0 consumer calls
+        `setmaxnreg.inc.sync.aligned.u32 232`.
+      - Executes `wgmma.fence.sync.aligned`, `wgmma.mma_async.sync.aligned.m64n64k{16,32}.f32.{bf16,f16,e4m3}`,
+        `wgmma.commit_group.sync.aligned`, and `wgmma.wait_group.sync.aligned 0`.
+    On `< sm_90`:
+      - Portable exact FMA fallback runnable on RTX 3090 (`sm_86`) and GTX 1070 Ti (`sm_61`).
+    """
+    if require_native_hw and target_hw is not None:
+        validate_tma_capability(target_hw)
+    spec = _hopper_wgmma_dtype_spec(dtype)
+    elem_bytes = spec["elem_bytes"]
+    c_type = spec["c_type"]
+    wgmma_k = spec["wgmma_k"]
+    wgmma_inst = spec["wgmma_inst"]
+    wgmma_imms = spec["wgmma_imms"]
+    cvt_fn = spec["cvt_fn"]
+
+    if bm != 64 or bn != 64:
+        raise ValueError(f"Hopper WGMMA GEMM requires bm=64, bn=64, got ({bm}, {bn})")
+    if bk <= 0 or (bk % wgmma_k != 0):
+        raise ValueError(f"Hopper WGMMA GEMM requires bk > 0 divisible by {wgmma_k}, got bk={bk}")
+    if stages not in (1, 2, 3, 4):
+        raise ValueError(f"stages must be 1..4, got {stages}")
+
+    a_tile_bytes = bm * bk * elem_bytes
+    b_tile_bytes = bn * bk * elem_bytes
+    if (a_tile_bytes % 128 != 0) or (b_tile_bytes % 128 != 0):
+        raise ValueError("Hopper TMA GEMM requires 128-byte aligned SMEM tiles")
+
+    threads = 256 if warp_specialised else 128
+    total_smem_bytes = stages * (a_tile_bytes + b_tile_bytes)
+    use_dyn_smem = total_smem_bytes > 45056
+    if use_dyn_smem:
+        smem_decl = f"""    struct alignas(128) BeanDynSmemChunk {{ uint8_t bytes[128]; }};
+    extern __shared__ BeanDynSmemChunk smem_dyn[];
+    uint8_t* smem_raw = reinterpret_cast<uint8_t*>(smem_dyn);
+    {c_type}* sA_base = reinterpret_cast<{c_type}*>(smem_raw);
+    {c_type}* sB_base = reinterpret_cast<{c_type}*>(smem_raw + STAGES * A_BYTES);"""
+    else:
+        smem_decl = f"""    alignas(128) __shared__ {c_type} sA_arr[STAGES * BM * BK];
+    alignas(128) __shared__ {c_type} sB_arr[STAGES * BN * BK];
+    {c_type}* sA_base = sA_arr;
+    {c_type}* sB_base = sB_arr;"""
+
+    if warp_specialised:
+        sm90_gemm_body = f"""    __shared__ alignas(8) uint64_t mbar_full[STAGES];
+    __shared__ alignas(8) uint64_t mbar_empty[STAGES];
+    if (tid == 0) {{
+        for (int s = 0; s < STAGES; ++s) {{
+            uint32_t mf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_full[s]));
+            uint32_t me = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_empty[s]));
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mf), "r"(1u));
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(me), "r"(1u));
+        }}
+    }}
+    __syncthreads();
+
+    const int wg_id = tid >> 7;
+    const int num_k_tiles = (K + BK - 1) / BK;
+    if (wg_id == 1) {{
+        // WG1: TMA producer warpgroup releases registers to CTA pool
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
+        if ((tid & 127) == 0) {{
+            for (int kt = 0; kt < num_k_tiles; ++kt) {{
+                const int s = kt % STAGES;
+                const uint32_t phase = (uint32_t)((kt / STAGES) & 1);
+                if (kt >= STAGES) {{
+                    uint32_t me = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_empty[s]));
+                    uint32_t done = 0u;
+                    while (!done) {{
+                        asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], %2;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
+                                     : "=r"(done) : "r"(me), "r"(phase ^ 1u) : "memory");
+                    }}
+                }}
+                uint32_t mf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_full[s]));
+                uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sA_base + s * BM * BK));
+                uint32_t sb = static_cast<uint32_t>(__cvta_generic_to_shared(sB_base + s * BN * BK));
+                asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mf), "r"(A_BYTES + B_BYTES));
+                asm volatile(
+                    "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+                    "[%0], [%1, {{%2, %3}}], [%4];"
+                    :: "r"(sa), "l"(&a_map), "r"(kt * BK), "r"(m_blk), "r"(mf) : "memory"
+                );
+                asm volatile(
+                    "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+                    "[%0], [%1, {{%2, %3}}], [%4];"
+                    :: "r"(sb), "l"(&b_map), "r"(kt * BK), "r"(n_blk), "r"(mf) : "memory"
+                );
+            }}
+        }}
+    }} else {{
+        // WG0: WGMMA consumer warpgroup claims 232 regs
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 232;");
         float d[32];
         #pragma unroll
         for (int i = 0; i < 32; ++i) d[i] = 0.0f;
 
+        for (int kt = 0; kt < num_k_tiles; ++kt) {{
+            const int s = kt % STAGES;
+            const uint32_t phase = (uint32_t)((kt / STAGES) & 1);
+            uint32_t mf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_full[s]));
+            uint32_t done = 0u;
+            while (!done) {{
+                asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], %2;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
+                             : "=r"(done) : "r"(mf), "r"(phase) : "memory");
+            }}
+
+            asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
+            #pragma unroll
+            for (int kk = 0; kk < BK; kk += {wgmma_k}) {{
+                uint64_t desc_a = bean_wgmma_desc(sA_base + s * BM * BK + kk);
+                uint64_t desc_b = bean_wgmma_desc(sB_base + s * BN * BK + kk);
+                asm volatile(
+                    "{wgmma_inst} "
+                    "{{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+                    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}}, "
+                    "%32, %33, {wgmma_imms};"
+                    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+                      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+                      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+                      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+                    : "l"(desc_a), "l"(desc_b)
+                    : "memory"
+                );
+            }}
+            asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+            asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+
+            asm volatile("bar.sync 1, 128;" ::: "memory");
+            if (tid == 0) {{
+                uint32_t me = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_empty[s]));
+                asm volatile("mbarrier.arrive.shared.b64 _, [%0];" :: "r"(me) : "memory");
+            }}
+        }}
+
+        for (int i = 0; i < 32; ++i) {{
+            int flat = tid * 32 + i;
+            int r = m_blk + (flat / BN);
+            int c = n_blk + (flat % BN);
+            if (r < M && c < N) C_out[(size_t)r * N + c] = d[i];
+        }}
+    }}"""
+    else:
+        sm90_gemm_body = f"""    __shared__ alignas(8) uint64_t mbar_full[STAGES];
+    if (tid == 0) {{
+        for (int s = 0; s < STAGES; ++s) {{
+            uint32_t mf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_full[s]));
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mf), "r"(1u));
+        }}
+    }}
+    __syncthreads();
+
+    float d[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) d[i] = 0.0f;
+
+    const int num_k_tiles = (K + BK - 1) / BK;
+    for (int kt = 0; kt < num_k_tiles; ++kt) {{
+        const int s = kt % STAGES;
+        const uint32_t phase = (uint32_t)((kt / STAGES) & 1);
+        uint32_t mf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_full[s]));
+        if (tid == 0) {{
+            uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sA_base + s * BM * BK));
+            uint32_t sb = static_cast<uint32_t>(__cvta_generic_to_shared(sB_base + s * BN * BK));
+            asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mf), "r"(A_BYTES + B_BYTES));
+            asm volatile(
+                "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+                "[%0], [%1, {{%2, %3}}], [%4];"
+                :: "r"(sa), "l"(&a_map), "r"(kt * BK), "r"(m_blk), "r"(mf) : "memory"
+            );
+            asm volatile(
+                "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+                "[%0], [%1, {{%2, %3}}], [%4];"
+                :: "r"(sb), "l"(&b_map), "r"(kt * BK), "r"(n_blk), "r"(mf) : "memory"
+            );
+        }}
+        uint32_t done = 0u;
+        while (!done) {{
+            asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], %2;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
+                         : "=r"(done) : "r"(mf), "r"(phase) : "memory");
+        }}
+
         asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
         #pragma unroll
-        for (int kk = 0; kk < D; kk += 16) {{
-            uint64_t desc_a = bean_wgmma_desc(&sQ[kk]);
-            uint64_t desc_b = bean_wgmma_desc(&sK[0][kk]);
+        for (int kk = 0; kk < BK; kk += {wgmma_k}) {{
+            uint64_t desc_a = bean_wgmma_desc(sA_base + s * BM * BK + kk);
+            uint64_t desc_b = bean_wgmma_desc(sB_base + s * BN * BK + kk);
             asm volatile(
-                "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+                "{wgmma_inst} "
                 "{{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
                 "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}}, "
-                "%32, %33, 1, 1, 1, 0, 0;"
+                "%32, %33, {wgmma_imms};"
                 : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
                   "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
                   "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
@@ -1091,36 +1784,60 @@ extern "C" __global__ __launch_bounds__({threads}, 1) void {kernel_name}(
         }}
         asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
         asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
+        __syncthreads();
+    }}
 
-        // Store warpgroup accumulator tile to S_out
-        for (int i = 0; i < 32; ++i) {{
-            int flat = tid * 32 + i;
-            int r = q_blk + (flat / BC);
-            int c = k_blk + (flat % BC);
-            if (r < N && c < M) S_out[(size_t)r * M + c] = d[i];
-        }}
-    }}
+    for (int i = 0; i < 32; ++i) {{
+        int flat = tid * 32 + i;
+        int r = m_blk + (flat / BN);
+        int c = n_blk + (flat % BN);
+        if (r < M && c < N) C_out[(size_t)r * N + c] = d[i];
+    }}"""
+
+    return f"""// Auto-generated by Bean (bean_fp4.py) — Hopper sm_90a TMA + WGMMA GEMM
+// Tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, dtype={spec['dtype']},
+//       warp_specialised={warp_specialised}, threads={threads}
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <stdint.h>
+{_HOPPER_COMMON_HELPERS}
+extern "C" __global__ __launch_bounds__({threads}, 1) void {kernel_name}(
+    const BEAN_GRID_CONST CUtensorMap a_map,
+    const BEAN_GRID_CONST CUtensorMap b_map,
+    const {c_type}* __restrict__ A_fb,
+    const {c_type}* __restrict__ B_fb,
+    float* __restrict__ C_out,
+    int M, int N, int K)
+{{
+    constexpr int BM = {bm};
+    constexpr int BN = {bn};
+    constexpr int BK = {bk};
+    constexpr int STAGES = {stages};
+    constexpr uint32_t A_BYTES = {a_tile_bytes}u;
+    constexpr uint32_t B_BYTES = {b_tile_bytes}u;
+    (void)BK; (void)STAGES; (void)A_BYTES; (void)B_BYTES;
+    const int tid = (int)threadIdx.x;
+    const int m_blk = (int)blockIdx.y * BM;
+    const int n_blk = (int)blockIdx.x * BN;
+
+{smem_decl}
+    (void)sA_base; (void)sB_base;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+{sm90_gemm_body}
 #else
-    // Portable <sm_90 synchronous BF16->FP32 FMA fallback
-    for (int idx = tid; idx < BR * D; idx += {threads}) {{
-        int r = q_blk + idx / D, c = idx % D;
-        sQ[idx] = (r < N) ? Q_fb[(size_t)r * D + c] : (unsigned short)0;
-    }}
-    for (int idx = tid; idx < BC * D; idx += {threads}) {{
-        int r = k_blk + idx / D, c = idx % D;
-        sK[0][idx] = (r < M) ? K_fb[(size_t)r * D + c] : (unsigned short)0;
-    }}
-    __syncthreads();
-    for (int idx = tid; idx < BR * BC; idx += {threads}) {{
-        int r = idx / BC, c = idx % BC;
-        if (q_blk + r < N && k_blk + c < M) {{
+    // Portable <sm_90 exact FMA fallback (C = A @ B^T, runs on sm_86 RTX 3090 & sm_61 GTX 1070 Ti)
+    for (int idx = tid; idx < BM * BN; idx += {threads}) {{
+        const int r = m_blk + (idx / BN);
+        const int c = n_blk + (idx % BN);
+        if (r < M && c < N) {{
             float acc = 0.0f;
-            for (int kk = 0; kk < D; ++kk) {{
-                uint32_t uq = ((uint32_t)sQ[r * D + kk]) << 16;
-                uint32_t uk = ((uint32_t)sK[0][c * D + kk]) << 16;
-                acc = fmaf(__uint_as_float(uq), __uint_as_float(uk), acc);
+            for (int k = 0; k < K; ++k) {{
+                acc = fmaf({cvt_fn}(A_fb[(size_t)r * K + k]), {cvt_fn}(B_fb[(size_t)c * K + k]), acc);
             }}
-            S_out[(size_t)(q_blk + r) * M + (k_blk + c)] = acc;
+            C_out[(size_t)r * N + c] = acc;
         }}
     }}
 #endif

@@ -140,12 +140,22 @@ def _compile_and_run_cuda(prog, inputs, dims, sched_overrides=None, device_idx=0
     km = lower_typed_program(tp, "cuda", sd, q)
     code = emit_cuda(km, prog.name)
 
-    # Build tiny self-contained C++ CUDA driver wrapper
-    devs = detect_all_cuda_devices()
-    if not devs:
-        return None, km, code
-    dev = devs[device_idx] if device_idx < len(devs) else devs[0]
-    sm = dev.arch.replace("sm_", "")
+    # Query the exact SM of the CUDA runtime device `device_idx` so compilation
+    # always matches `cudaSetDevice(device_idx)` regardless of CUDA_DEVICE_ORDER.
+    sm = None
+    try:
+        import torch
+        if torch.cuda.is_available() and device_idx < torch.cuda.device_count():
+            maj, mn = torch.cuda.get_device_capability(device_idx)
+            sm = f"{maj}{mn}"
+    except Exception:
+        sm = None
+    if sm is None:
+        devs = detect_all_cuda_devices()
+        if not devs:
+            return None, km, code
+        dev = devs[device_idx] if device_idx < len(devs) else devs[0]
+        sm = dev.arch.replace("sm_", "")
     grid_x = eval(km.launch.grid_expr[0], {}, dims)
     grid_y = eval(km.launch.grid_expr[1], {}, dims)
     grid_z = eval(km.launch.grid_expr[2], {}, dims)
@@ -191,6 +201,11 @@ extern "C" int run_gpu(int dev_id, {', '.join(c_params)}) {{
   dim3 block({bx}, {by}, {bz});
   if (grid.x > 0 && grid.y > 0 && grid.z > 0) {{
     {prog.name}<<<grid, block>>>({', '.join(k_args)});
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {{
+{chr(10).join(d_frees)}
+      return (int)e;
+    }}
   }}
   e = cudaDeviceSynchronize();
 {chr(10).join(d_copies_back)}

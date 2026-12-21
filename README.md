@@ -73,7 +73,7 @@ def flce_fwd(H: torch.Tensor, W: torch.Tensor, target: torch.Tensor):
 
 [`examples/`](examples/) includes paired `.bean` and `.gbean` implementations covering **ML kernels** (FLCE forward/backward, RMSNorm + SwiGLU forward/backward, FlashAttention & 4D GQA FlashAttention, LayerNorm + GELU, BF16 Tensor Core linear + GELU, online Softmax, fused SwiGLU linear, 4D RoPE, and 3D GroupNorm) as well as **bounded stateful meta-optimisers** (`meta_anneal_opt`, `meta_pop_opt`). The universal ISA also supports FlexAttention masks with `absent`, sparse `TopK(K)` FFNs, segmented `scan_fold` recurrences, `Welford`/`Min`/`ArgMin`/`ArgMax`/`Entropy`/N-ary `Product(...)` monoids, stable nonlinearities, quantisation (`quant_i8`), bitwise ops, `outer`/`permute`/`sort`, and gradient primitives (`stop_grad`, `straight_through`, `scatter_add`).
 
-Hardware schedules (`@cuda`, `@rocm`, `@cpu`) are cleanly separated from mathematical semantics and expose evolvable multi-warp Tensor Core CTA tiling (`16×16` up to `128×128`), native BF16/FP16 shared memory with XOR bank-conflict swizzles, 1–4 stage `cp.async` + `ldmatrix` pipelines (with portable `<sm_80`/ROCm fallbacks), Split-K, persistent/swizzled CTA traversal, vectorised SMEM epilogues, multi-query dual-TC FlashAttention/GQA, automatic inactive-knob pruning, canonicalisation, and pre-compilation hardware resource gating. See [`benchmarks/BENCHMARK_REPORT_V03.md`](benchmarks/BENCHMARK_REPORT_V03.md) for the hardware support matrix, Compute Sanitizer audit, and reproducible RTX 3090 benchmarks.
+Hardware schedules (`@cuda`, `@rocm`, `@cpu`) are cleanly separated from mathematical semantics and expose multi-warp Tensor Core CTA tiling (`16×16` up to `128×128`), native BF16/FP16/FP8 shared memory with XOR bank-conflict swizzles, 1–4 stage `cp.async` + `ldmatrix` pipelines (with portable `<sm_80`/ROCm fallbacks and CDNA MFMA / Hopper WGMMA+TMA / Blackwell FP4 backends), Split-K and Pattern-2 Split-V, persistent/swizzled CTA traversal, vectorised SMEM epilogues, register-resident Pattern-4 FlashAttention/GQA, automatic inactive-knob pruning, canonicalisation, zero-spill compile gating, and pre-compilation hardware resource gating. See [`docs/COMPLETION_MATRIX_V03.md`](docs/COMPLETION_MATRIX_V03.md) for the formal verification and hardware support matrix.
 
 ## Usage
 
@@ -112,7 +112,7 @@ python3 src/beanc.py bundle examples/gqa_flash_attn.bean --target cpu --dtypes f
 python3 src/beanc.py schema examples/fused_swiglu_linear.bean --target rocm
 ```
 
-See [`VERIFICATION_REPORT.md`](VERIFICATION_REPORT.md) for the machine-checked Lean 4 `strict_v1` verification coverage (pinned to [`lean/lean-toolchain`](lean/lean-toolchain)), adversarial mutation tests, and trusted computing boundary.
+See [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md) for the machine-checked Lean 4 `strict_v1` verification coverage (pinned to [`lean/lean-toolchain`](lean/lean-toolchain)), adversarial mutation tests, and trusted computing boundary.
 
 ## Licence
 

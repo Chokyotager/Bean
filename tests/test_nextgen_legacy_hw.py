@@ -45,6 +45,8 @@ from bean_fp4 import (
     emit_cdna_mfma_gemm_hip,
     emit_fp4_gemm_cuda,
     emit_hopper_tma_gemm_cuda,
+    emit_hopper_wgmma_attention_cuda,
+    emit_hopper_wgmma_gemm_cuda,
     emit_volta_wmma_gemm_cuda,
     encode_e2m1_rne,
     encode_e8m0,
@@ -280,11 +282,12 @@ class TestFP4DifferentialCPUAndPhysicalGPUs(unittest.TestCase):
             M, N = 24, 20
             A_p, A_s, B_p, B_s, gs, ref_C = self._make_problem(mode, M, N, K, seed=7)
             src = emit_fp4_gemm_cuda(mode=mode, kernel_name=f"test_{mode}", include_host_launcher=True)
-            # Confirm Blackwell PTX is emitted inside the sm_100+ guard
+            # Confirm consumer Blackwell sm_120a PTX is emitted with exact scale_vec modifiers
             if mode == "nvfp4":
-                self.assertIn("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3", src)
+                self.assertIn("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3", src)
             else:
-                self.assertIn("mma.sync.aligned.kind::mxf4.block_scale.scale_vec::1X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0", src)
+                self.assertIn("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0", src)
+            self.assertIn("__CUDA_ARCH__ >= 1200", src)
 
             with tempfile.TemporaryDirectory(prefix=f"bean_cpu_{mode}_") as tmp:
                 so = Path(tmp) / f"lib{mode}_cpu.so"
@@ -389,6 +392,159 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
         self.assertTrue(res["sass_verified"], res)
         self.assertEqual(res["spill_bytes"], 0, res)
         self.assertEqual(res["verification_level"], STATUS_CROSS_COMPILED)
+
+    def test_sm90a_hopper_wgmma_ping_pong_attention_sass_and_dtypes(self):
+        # 2-warpgroup ping-pong (384 threads: WG0 & WG1 consumers + WG2 TMA producer) across all 3 dtypes
+        for dtype, mma_pat in [
+            ("bf16", r"HGMMA\.64x64x16\.F32\.BF16"),
+            ("f16", r"HGMMA\.64x64x16\.F32\b"),
+            ("f8e4m3", r"QGMMA\.64x64x32\.F32\.E4M3\.E4M3"),
+        ]:
+            src = emit_hopper_wgmma_attention_cuda(dtype=dtype, ping_pong=True, warp_specialised=True)
+            self.assertIn("setmaxnreg.dec.sync.aligned.u32 40", src)
+            self.assertIn("setmaxnreg.inc.sync.aligned.u32 168", src)
+            self.assertIn("ex2.approx.ftz.f32", src)
+            self.assertIn("bar.sync 1, 256", src)
+            self.assertIn("bar.arrive 1, 256", src)
+            res = cross_compile_and_audit(
+                src,
+                arch="sm_90a",
+                expected_sass_patterns=[
+                    mma_pat,
+                    r"UTMALDG\.2D",
+                    r"USETMAXREG\.TRY_ALLOC\.CTAPOOL",
+                    r"USETMAXREG\.DEALLOC\.CTAPOOL",
+                    r"MUFU\.EX2",
+                    r"WARPGROUP\.DEPBAR\.LE",
+                    r"BAR\.SYNC",
+                    r"BAR\.ARV",
+                ],
+                extra_nvcc_flags=["-O3"],
+            )
+            self.assertTrue(res["compiled"], f"dtype={dtype}: {res}")
+            self.assertTrue(res["sass_verified"], f"dtype={dtype}: {res}")
+            self.assertEqual(res["spill_bytes"], 0, f"dtype={dtype}: {res}")
+            self.assertEqual(res["verification_level"], STATUS_CROSS_COMPILED)
+
+        # Single-consumer warp-specialised mode (ping_pong=False, 160 threads, 232 consumer regs)
+        src_nopp = emit_hopper_wgmma_attention_cuda(dtype="bf16", ping_pong=False, warp_specialised=True)
+        self.assertIn("__launch_bounds__(160, 1)", src_nopp)
+        self.assertIn("setmaxnreg.inc.sync.aligned.u32 232", src_nopp)
+        res_nopp = cross_compile_and_audit(
+            src_nopp,
+            arch="sm_90a",
+            expected_sass_patterns=[
+                r"HGMMA\.64x64x16\.F32\.BF16",
+                r"UTMALDG\.2D",
+                r"USETMAXREG\.TRY_ALLOC\.CTAPOOL",
+                r"USETMAXREG\.DEALLOC\.CTAPOOL",
+                r"MUFU\.EX2",
+            ],
+            extra_nvcc_flags=["-O3"],
+        )
+        self.assertTrue(res_nopp["compiled"], res_nopp)
+        self.assertTrue(res_nopp["sass_verified"], res_nopp)
+        self.assertEqual(res_nopp["spill_bytes"], 0, res_nopp)
+
+        # Dynamic SMEM path (head_dim=128, ping_pong=True) and portable <sm_90 fallbacks (sm_86, sm_61)
+        src_d128 = emit_hopper_wgmma_attention_cuda(head_dim=128, dtype="bf16", ping_pong=True)
+        res_d128 = cross_compile_and_audit(
+            src_d128,
+            arch="sm_90a",
+            expected_sass_patterns=[r"HGMMA\.64x64x16\.F32\.BF16", r"UTMALDG\.2D", r"USETMAXREG"],
+            extra_nvcc_flags=["-O3"],
+        )
+        self.assertTrue(res_d128["compiled"], res_d128)
+        self.assertTrue(res_d128["sass_verified"], res_d128)
+        self.assertEqual(res_d128["spill_bytes"], 0, res_d128)
+
+        for fb_arch in ("sm_86", "sm_61"):
+            res_fb = cross_compile_and_audit(
+                emit_hopper_wgmma_attention_cuda(dtype="bf16", ping_pong=True),
+                arch=fb_arch,
+                expected_sass_patterns=[r"FFMA"],
+                extra_nvcc_flags=["-O3"],
+            )
+            self.assertTrue(res_fb["compiled"], f"{fb_arch}: {res_fb}")
+            self.assertEqual(res_fb["spill_bytes"], 0, f"{fb_arch}: {res_fb}")
+
+    def test_sm90a_hopper_wgmma_gemm_sass_and_dtypes(self):
+        sm86 = get_hardware_profile("sm_86")
+        with self.assertRaises(ValueError):
+            emit_hopper_wgmma_gemm_cuda(target_hw=sm86, require_native_hw=True)
+
+        for dtype, mma_pat in [
+            ("bf16", r"HGMMA\.64x64x16\.F32\.BF16"),
+            ("f16", r"HGMMA\.64x64x16\.F32\b"),
+            ("f8e4m3", r"QGMMA\.64x64x32\.F32\.E4M3\.E4M3"),
+        ]:
+            src = emit_hopper_wgmma_gemm_cuda(bm=64, bn=64, bk=64, stages=2, dtype=dtype, warp_specialised=True)
+            self.assertIn("setmaxnreg.dec.sync.aligned.u32 40", src)
+            self.assertIn("setmaxnreg.inc.sync.aligned.u32 232", src)
+            res = cross_compile_and_audit(
+                src,
+                arch="sm_90a",
+                expected_sass_patterns=[
+                    mma_pat,
+                    r"UTMALDG\.2D",
+                    r"USETMAXREG\.TRY_ALLOC\.CTAPOOL",
+                    r"USETMAXREG\.DEALLOC\.CTAPOOL",
+                    r"WARPGROUP\.DEPBAR\.LE",
+                ],
+                extra_nvcc_flags=["-O3"],
+            )
+            self.assertTrue(res["compiled"], f"gemm dtype={dtype}: {res}")
+            self.assertTrue(res["sass_verified"], f"gemm dtype={dtype}: {res}")
+            self.assertEqual(res["spill_bytes"], 0, f"gemm dtype={dtype}: {res}")
+            self.assertEqual(res["verification_level"], STATUS_CROSS_COMPILED)
+
+        # Portable <sm_90 fallback compiles cleanly on RTX 3090 (sm_86) and GTX 1070 Ti (sm_61)
+        for fb_arch in ("sm_86", "sm_61"):
+            res_fb = cross_compile_and_audit(
+                emit_hopper_wgmma_gemm_cuda(dtype="bf16"),
+                arch=fb_arch,
+                expected_sass_patterns=[r"FFMA"],
+                extra_nvcc_flags=["-O3"],
+            )
+            self.assertTrue(res_fb["compiled"], f"gemm {fb_arch}: {res_fb}")
+            self.assertEqual(res_fb["spill_bytes"], 0, f"gemm {fb_arch}: {res_fb}")
+
+    def test_blackwell_sm100a_tcgen05_and_sm120a_mma_guards(self):
+        for mode, scale_vec, sm120_scale_dt in [
+            ("nvfp4", "scale_vec::4X", "ue4m3"),
+            ("mxfp4", "scale_vec::2X", "ue8m0"),
+        ]:
+            src = emit_fp4_gemm_cuda(mode=mode)
+            # Consumer Blackwell sm_120a guard
+            self.assertIn("#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)", src)
+            self.assertIn(
+                f"mma.sync.aligned.kind::mxf4nvf4.block_scale.{scale_vec}.m16n8k64.row.col.f32.e2m1.e2m1.f32.{sm120_scale_dt}",
+                src,
+            )
+            # Datacenter Blackwell sm_100a guard & full tcgen05 TMEM lifecycle
+            self.assertIn("#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)", src)
+            self.assertIn("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32", src)
+            self.assertIn(f"tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.{scale_vec}", src)
+            self.assertIn("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64", src)
+            self.assertIn("tcgen05.ld.sync.aligned.32x32b.x4.b32", src)
+            self.assertIn("tcgen05.dealloc.cta_group::1.sync.aligned.b32", src)
+            # Ensure guard ordering: >= 1200 precedes >= 1000 && < 1200 precedes #else
+            idx_120 = src.index("__CUDA_ARCH__ >= 1200")
+            idx_100 = src.index("(__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)")
+            idx_else = src.index("#else\n    // Bit-accurate <sm_100")
+            self.assertLess(idx_120, idx_100)
+            self.assertLess(idx_100, idx_else)
+
+        # Honest toolchain check for sm_100a
+        tc = detect_toolchain(probe_python_pkgs=False)
+        res_100a = cross_compile_and_audit(emit_fp4_gemm_cuda(mode="nvfp4"), "sm_100a", [r"MMA"])
+        if not tc.supports_cuda_arch("sm_100a"):
+            self.assertFalse(res_100a["compiled"])
+            self.assertEqual(res_100a["status"], "toolchain_unavailable")
+            self.assertEqual(res_100a["verification_level"], STATUS_EMULATED)
+        else:
+            self.assertTrue(res_100a["compiled"], res_100a)
+            self.assertEqual(res_100a["verification_level"], STATUS_CROSS_COMPILED)
 
 
 class TestVoltaWMMAPhysicalDualGPUExecution(unittest.TestCase):

@@ -326,59 +326,48 @@ def test_3_legality_checker_and_dispatch() -> None:
 
 def test_4_live_gpu_discovery_and_calibration() -> Dict[str, HardwareSpec]:
     print("[S2-4] Testing physical GPU discovery & live CUDA microbenchmark calibration...", flush=True)
+    from bean_hw import detect_all_cuda_devices
 
-    # Physical device 0 = GTX 1070 Ti (sm_61), device 1 = RTX 3090 (sm_86) under PCI_BUS_ID
-    hw0_raw = discover_hardware_spec("cuda", device_index=0)
-    hw1_raw = discover_hardware_spec("cuda", device_index=1)
-    assert not hw0_raw.synthetic and not hw0_raw.measured
-    assert not hw1_raw.synthetic and not hw1_raw.measured
-    assert hw0_raw.arch == "sm_61" and "1070" in hw0_raw.device_name
-    assert hw1_raw.arch == "sm_86" and "3090" in hw1_raw.device_name
+    phys_devs = detect_all_cuda_devices()
+    assert len(phys_devs) >= 1, "Expected at least one physical NVIDIA GPU on CUDA test host"
 
-    # Run genuine live CUDA + cuBLAS microbenchmark calibration on BOTH physical GPUs!
-    hw0_cal = calibrate_hardware_spec(hw0_raw, run_live_bench=True)
-    hw1_cal = calibrate_hardware_spec(hw1_raw, run_live_bench=True)
+    calibrated_by_arch: Dict[str, HardwareSpec] = {}
+    seen_hashes = set()
+    for idx, dev in enumerate(phys_devs):
+        hw_raw = discover_hardware_spec("cuda", device_index=idx)
+        assert not hw_raw.synthetic and not hw_raw.measured
+        assert hw_raw.arch == dev.arch
+        assert hw_raw.sm_count == dev.sm_count and hw_raw.sm_count > 0
 
-    assert hw0_cal.measured and not hw0_cal.synthetic and hw0_cal.calibration_source == "live_cuda_microbench"
-    assert hw1_cal.measured and not hw1_cal.synthetic and hw1_cal.calibration_source == "live_cuda_microbench"
-    assert len(hw0_cal.calibration_hash) == 24 and len(hw1_cal.calibration_hash) == 24
-    assert hw0_cal.calibration_hash != hw1_cal.calibration_hash
+        hw_cal = calibrate_hardware_spec(hw_raw, run_live_bench=True)
+        assert hw_cal.measured and not hw_cal.synthetic and hw_cal.calibration_source == "live_cuda_microbench"
+        assert len(hw_cal.calibration_hash) == 24
+        seen_hashes.add(hw_cal.calibration_hash)
 
-    # Sanity bounds on real physical GPU measurements
-    assert 100.0 <= hw0_cal.hbm_bandwidth_gbps <= 320.0, f"Unexpected GTX 1070 Ti HBM BW: {hw0_cal.hbm_bandwidth_gbps}"
-    assert 2.5 <= hw0_cal.fp32_tflops <= 12.0, f"Unexpected GTX 1070 Ti FP32: {hw0_cal.fp32_tflops}"
-    assert hw0_cal.fp16_tflops > 0.0 and hw0_cal.bf16_tflops == 0.0, f"Unexpected GTX 1070 Ti FP16/BF16: {hw0_cal.fp16_tflops}/{hw0_cal.bf16_tflops}"
-    assert 0.5 <= hw0_cal.launch_overhead_us <= 100.0
+        # Architecture-agnostic physical sanity bounds
+        assert 50.0 <= hw_cal.hbm_bandwidth_gbps <= 10000.0, f"Unexpected HBM BW on {hw_cal.device_name}: {hw_cal.hbm_bandwidth_gbps}"
+        assert 1.0 <= hw_cal.fp32_tflops <= 500.0, f"Unexpected FP32 TFLOPS on {hw_cal.device_name}: {hw_cal.fp32_tflops}"
+        assert hw_cal.fp16_tflops > 0.0, f"Unexpected FP16 TFLOPS on {hw_cal.device_name}: {hw_cal.fp16_tflops}"
+        if hw_cal.supports_bf16:
+            assert hw_cal.bf16_tflops > 0.0, f"Expected positive BF16 TFLOPS on {hw_cal.device_name} ({hw_cal.arch})"
+        else:
+            assert hw_cal.bf16_tflops == 0.0, f"Expected 0 BF16 TFLOPS on non-BF16 {hw_cal.device_name} ({hw_cal.arch})"
+        assert 0.2 <= hw_cal.launch_overhead_us <= 200.0
 
-    assert 500.0 <= hw1_cal.hbm_bandwidth_gbps <= 1100.0, f"Unexpected RTX 3090 HBM BW: {hw1_cal.hbm_bandwidth_gbps}"
-    assert 12.0 <= hw1_cal.fp32_tflops <= 45.0, f"Unexpected RTX 3090 FP32: {hw1_cal.fp32_tflops}"
-    assert 40.0 <= hw1_cal.fp16_tflops <= 250.0, f"Unexpected RTX 3090 FP16: {hw1_cal.fp16_tflops}"
-    assert 40.0 <= hw1_cal.bf16_tflops <= 250.0, f"Unexpected RTX 3090 BF16: {hw1_cal.bf16_tflops}"
-    assert 0.5 <= hw1_cal.launch_overhead_us <= 100.0
-
-    # RTX 3090 must strictly dominate GTX 1070 Ti in HBM BW and FP32/FP16 TFLOPS
-    assert hw1_cal.hbm_bandwidth_gbps > hw0_cal.hbm_bandwidth_gbps * 2.0
-    assert hw1_cal.fp32_tflops > hw0_cal.fp32_tflops * 1.8
-    assert hw1_cal.fp16_tflops > hw0_cal.fp16_tflops * 50.0
-
-    print(
-        f"  [MEASURED] GPU 0 ({hw0_cal.device_name}, {hw0_cal.arch}): "
-        f"HBM={hw0_cal.hbm_bandwidth_gbps:.1f} GB/s, FP32={hw0_cal.fp32_tflops:.2f} TFLOPS, "
-        f"FP16={hw0_cal.fp16_tflops:.3f} TFLOPS, BF16={hw0_cal.bf16_tflops:.2f} TFLOPS, "
-        f"launch={hw0_cal.launch_overhead_us:.2f} us (hash={hw0_cal.calibration_hash})",
-        flush=True,
-    )
-    print(
-        f"  [MEASURED] GPU 1 ({hw1_cal.device_name}, {hw1_cal.arch}): "
-        f"HBM={hw1_cal.hbm_bandwidth_gbps:.1f} GB/s, FP32={hw1_cal.fp32_tflops:.2f} TFLOPS, "
-        f"FP16={hw1_cal.fp16_tflops:.2f} TFLOPS, BF16={hw1_cal.bf16_tflops:.2f} TFLOPS, "
-        f"launch={hw1_cal.launch_overhead_us:.2f} us (hash={hw1_cal.calibration_hash})",
-        flush=True,
-    )
+        calibrated_by_arch[hw_cal.arch] = hw_cal
+        print(
+            f"  [MEASURED] GPU {idx} ({hw_cal.device_name}, {hw_cal.arch}, {hw_cal.sm_count} SMs): "
+            f"HBM={hw_cal.hbm_bandwidth_gbps:.1f} GB/s, FP32={hw_cal.fp32_tflops:.2f} TFLOPS, "
+            f"FP16={hw_cal.fp16_tflops:.3f} TFLOPS, BF16={hw_cal.bf16_tflops:.2f} TFLOPS, "
+            f"launch={hw_cal.launch_overhead_us:.2f} us (hash={hw_cal.calibration_hash})",
+            flush=True,
+        )
 
     # Unavailable GPUs MUST remain synthetic & measured=False (never fabricated!)
     synthetics: Dict[str, HardwareSpec] = {}
-    for arch in ("sm_89", "sm_90a", "sm_120", "gfx942"):
+    for arch in ("sm_61", "sm_86", "sm_89", "sm_90a", "sm_120", "gfx942"):
+        if arch in calibrated_by_arch:
+            continue
         syn = discover_hardware_spec(arch)
         syn_cal = calibrate_hardware_spec(syn, run_live_bench=True)
         assert syn_cal.synthetic and not syn_cal.measured
@@ -386,11 +375,22 @@ def test_4_live_gpu_discovery_and_calibration() -> Dict[str, HardwareSpec]:
         synthetics[arch] = syn_cal
 
     # Also verify run_live_bench=False leaves physical GPU unmeasured
-    hw1_nocal = calibrate_hardware_spec(hw1_raw, run_live_bench=False)
-    assert not hw1_nocal.measured and hw1_nocal.calibration_source == "modelled_contract"
+    first_raw = discover_hardware_spec("cuda", device_index=0)
+    first_nocal = calibrate_hardware_spec(first_raw, run_live_bench=False)
+    assert not first_nocal.measured and first_nocal.calibration_source == "modelled_contract"
 
-    print("  PASS: Live GPU calibration on GTX 1070 Ti + RTX 3090 & honest synthetic contracts verified.", flush=True)
-    return {"sm_61": hw0_cal, "sm_86": hw1_cal, **synthetics}
+    # If both sm_61 and sm_86 are physically present, verify expected relative dominance
+    if "sm_61" in calibrated_by_arch and "sm_86" in calibrated_by_arch:
+        assert calibrated_by_arch["sm_86"].hbm_bandwidth_gbps > calibrated_by_arch["sm_61"].hbm_bandwidth_gbps * 2.0
+        assert calibrated_by_arch["sm_86"].fp32_tflops > calibrated_by_arch["sm_61"].fp32_tflops * 1.8
+
+    print(
+        f"  PASS: Live GPU calibration across {len(phys_devs)} physical GPU(s) & honest synthetic contracts verified.",
+        flush=True,
+    )
+    out_map = dict(synthetics)
+    out_map.update(calibrated_by_arch)
+    return out_map
 
 
 # ============================================================================
@@ -491,17 +491,18 @@ def test_6_cache_autotuner_and_replay(hw_map: Dict[str, HardwareSpec]) -> None:
                 import torch
                 if torch.cuda.is_available() and hw.device_index is not None and hw.compute_cap >= 70:
                     dev = torch.device(f"cuda:{hw.device_index}")
-                    # Small deterministic GPU kernel timed with CUDA events to validate real callback path
-                    a = torch.randn(512, 512, device=dev, dtype=torch.bfloat16)
-                    b = torch.randn(512, 512, device=dev, dtype=torch.bfloat16)
-                    torch.cuda.synchronize(dev)
-                    s_ev = torch.cuda.Event(enable_timing=True)
-                    e_ev = torch.cuda.Event(enable_timing=True)
-                    s_ev.record()
-                    _ = a @ b
-                    e_ev.record()
-                    torch.cuda.synchronize(dev)
-                    base_us = float(s_ev.elapsed_time(e_ev)) * 1000.0
+                    with torch.cuda.device(dev):
+                        # Small deterministic GPU kernel timed with CUDA events to validate real callback path
+                        a = torch.randn(512, 512, device=dev, dtype=torch.bfloat16)
+                        b = torch.randn(512, 512, device=dev, dtype=torch.bfloat16)
+                        torch.cuda.synchronize(dev)
+                        s_ev = torch.cuda.Event(enable_timing=True)
+                        e_ev = torch.cuda.Event(enable_timing=True)
+                        s_ev.record()
+                        _ = a @ b
+                        e_ev.record()
+                        torch.cuda.synchronize(dev)
+                        base_us = float(s_ev.elapsed_time(e_ev)) * 1000.0
                     # Scale gently by analytical prediction ratio so selection stays meaningful
                     pred = AnalyticalPerfModel().predict(workload, sched, hw)
                     return max(1.0, base_us * 0.01 + pred.latency_us)

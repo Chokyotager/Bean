@@ -298,6 +298,18 @@ class ScheduleSchema:
         s = self.unpack(q)
         return " ".join(f"{k}={v}" for k, v in s.items())
 
+    def to_schedule_ir(self, tp: TypedProgram, q: Optional[List[int]] = None):
+        """Convert a schedule vector into the typed, serialisable `ScheduleIR` representation."""
+        from bean_sched_ir import from_legacy_schedule
+        qv = self.default_vector() if q is None else q
+        return from_legacy_schedule(tp, self.target, self.unpack(qv))
+
+    def from_schedule_ir(self, tp: TypedProgram, sched_ir) -> List[int]:
+        """Convert a typed `ScheduleIR` back into a canonical schedule vector for this schema."""
+        from bean_sched_ir import to_legacy_schedule_dict
+        d = to_legacy_schedule_dict(sched_ir, tp, self.target)
+        return self.canonicalize(self.pack(d))
+
 
 def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
     """Generate candidate per-node knobs strictly from TypedProgram AST structure."""
@@ -446,7 +458,7 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 knobs.append(KnobSpec(f.node_id, "math_mode", ["ieee", "fast"], default_idx=0, scope=target))
             # v0.3 Multi-Query FlashAttention-2 + Tensor Core + Pipelining knobs (v0.2 compat at idx 0!)
             knobs.append(KnobSpec(p0.node_id, "tile_q", [1, 16, 32, 64, 128], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-            has_low_p4 = any(p.dtype in ("bf16", "f16") for p in tp.program.inputs)
+            has_low_p4 = any(p.dtype in ("bf16", "f16", "f8e4m3", "f8e5m2") for p in tp.program.inputs)
             for f in vec_folds:
                 if has_low_p4:
                     knobs.append(KnobSpec(f.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
@@ -532,6 +544,8 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 if not all_1b_p2:
                     knobs.append(KnobSpec(c0_p2, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                 knobs.append(KnobSpec(p0.node_id, "cta_order", ["row", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                for f in contract_folds:
+                    knobs.append(KnobSpec(f.node_id, "split_v", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
         else:
             knobs.append(KnobSpec(p0.node_id, "threads", [1, 4, 8, 16, 32], default_idx=3, scope="cpu"))
             knobs.append(KnobSpec(p0.node_id, "tile_m", [4, 8, 16, 32], default_idx=2, scope="cpu"))

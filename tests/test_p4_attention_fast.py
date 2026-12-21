@@ -202,17 +202,103 @@ class TestTinyFixesAndSchema(unittest.TestCase):
         s2.update({"f0.p_reuse": "reg_frag", "f0.pipe_stages": 3})
         self.assertEqual(schema.canonicalize(schema.pack(s1)), schema.canonicalize(schema.pack(s2)))
 
-    def test_strict_v1_fails_closed_on_reg_path(self):
+    def test_strict_v1_certifies_reg_path_positive(self):
+        std_axioms = {"propext", "Classical.choice", "Quot.sound"}
+        prog = parse_bean_file(ROOT / "examples/gqa_flash_attn_absent.bean")
+        tp = typecheck_program(prog)
+        schema = derive_schedule_schema(tp, "cuda")
+
+        # 1. pipe_3slab + math_mode="fast" under fp_contract="fast_math"
+        s = schema.unpack(schema.default_vector())
+        s.update({
+            "p0.tile_q": 64, "f0.tile_chunk": 64, "f0.mma_mode": "tc_mma",
+            "f0.smem_prec": "native", "f0.q_resident": "reg",
+            "f0.head_dim_tile": 64, "f0.kv_buf_mode": "pipe_3slab", "f0.math_mode": "fast",
+        })
+        q = schema.pack(s)
+        km = lower_typed_program(tp, "cuda", schema.unpack(q), q)
+        cu = emit_cuda(km, "gqa_reg_strict_fast")
+        res = verify_ml_strict(prog, km, cu, kernel_name="gqa_reg_strict_fast", fp_contract="fast_math")
+        self.assertTrue(res.ok, f"strict_v1 must certify q_resident='reg' fast_math path: {res.error}")
+        self.assertTrue(set(res.axioms).issubset(std_axioms), f"Unexpected axioms: {res.axioms}")
+        self.assertNotIn("sorryAx", res.axioms)
+
+        # Honest FP contract: math_mode="fast" (bean_exp2_approx_ftz) MUST FAIL under mixed_bf16
+        res_bad_fp = verify_ml_strict(prog, km, cu, kernel_name="gqa_reg_strict_fast", fp_contract="mixed_bf16")
+        self.assertFalse(res_bad_fp.ok, "strict_v1 must reject fast exp2 intrinsic under mixed_bf16")
+
+        # 2. pipe_3slab + math_mode="ieee" under fp_contract="mixed_bf16"
+        s_ieee = dict(s)
+        s_ieee["f0.math_mode"] = "ieee"
+        q_ieee = schema.pack(s_ieee)
+        km_ieee = lower_typed_program(tp, "cuda", schema.unpack(q_ieee), q_ieee)
+        cu_ieee = emit_cuda(km_ieee, "gqa_reg_strict_ieee")
+        res_ieee = verify_ml_strict(prog, km_ieee, cu_ieee, kernel_name="gqa_reg_strict_ieee", fp_contract="mixed_bf16")
+        self.assertTrue(res_ieee.ok, f"strict_v1 must certify q_resident='reg' ieee/mixed_bf16 path: {res_ieee.error}")
+        self.assertTrue(set(res_ieee.axioms).issubset(std_axioms), f"Unexpected axioms: {res_ieee.axioms}")
+        self.assertNotIn("sorryAx", res_ieee.axioms)
+
+    def test_strict_v1_rejects_adversarial_reg_mutations(self):
         prog = parse_bean_file(ROOT / "examples/gqa_flash_attn_absent.bean")
         tp = typecheck_program(prog)
         schema = derive_schedule_schema(tp, "cuda")
         s = schema.unpack(schema.default_vector())
-        s.update({"p0.tile_q": 64, "f0.tile_chunk": 64, "f0.mma_mode": "tc_mma", "f0.smem_prec": "native", "f0.q_resident": "reg", "f0.head_dim_tile": 64, "f0.math_mode": "fast"})
+        s.update({
+            "p0.tile_q": 64, "f0.tile_chunk": 64, "f0.mma_mode": "tc_mma",
+            "f0.smem_prec": "native", "f0.q_resident": "reg",
+            "f0.head_dim_tile": 64, "f0.kv_buf_mode": "pipe_3slab", "f0.math_mode": "fast",
+        })
         q = schema.pack(s)
         km = lower_typed_program(tp, "cuda", schema.unpack(q), q)
-        cu = emit_cuda(km, "gqa_reg_fail_closed")
-        res = verify_ml_strict(prog, km, cu, kernel_name="gqa_reg_fail_closed", fp_contract="fast_math")
-        self.assertFalse(res.ok, "Strict verification must fail closed on unmodeled q_resident='reg' PTX primitives")
+        cu = emit_cuda(km, "gqa_reg_adv")
+
+        # 1. Corrupt hoisted base pointer _Kh offset (K + ... -> K + 0ULL)
+        m1 = re.sub(r"(const unsigned short\* __restrict__ _Kh = K \+ )[^;]+;", r"\g<1>0ULL;", cu, count=1)
+        self.assertNotEqual(m1, cu)
+        self.assertFalse(
+            verify_ml_strict(prog, km, m1, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
+            "Corrupted hoisted _Kh base pointer offset must be rejected",
+        )
+
+        # 2a. Corrupt _s_mult expression (* -> +)
+        m2a = re.sub(r"(float _s_mult = \([^;]+)\*(?=[^;]+;)", r"\g<1>+", cu, count=1)
+        self.assertNotEqual(m2a, cu)
+        self.assertFalse(
+            verify_ml_strict(prog, km, m2a, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
+            "Corrupted _s_mult expression must be rejected",
+        )
+
+        # 2b. Flip _need_mask to false
+        m2b = re.sub(r"bool _need_mask = [^;]+;", "bool _need_mask = false;", cu, count=1)
+        self.assertNotEqual(m2b, cu)
+        self.assertFalse(
+            verify_ml_strict(prog, km, m2b, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
+            "Flipped _need_mask guard must be rejected",
+        )
+
+        # 3. Corrupt ldmatrix.x4 ping-pong / MMA operand (__kv[__cur][2] -> __kv[__cur][0])
+        m3 = cu.replace("__kv[__cur][2]", "__kv[__cur][0]", 1)
+        self.assertNotEqual(m3, cu)
+        self.assertFalse(
+            verify_ml_strict(prog, km, m3, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
+            "Corrupted ldmatrix.x4 ping-pong MMA operand must be rejected",
+        )
+
+        # 4a. Corrupt cp.async unpredicated target (sK_c0 -> sV)
+        m4a = re.sub(r"(bean_cp_async_cg_16_unpred\(&)sK_c0(\[)", r"\g<1>sV\g<2>", cu, count=1)
+        self.assertNotEqual(m4a, cu)
+        self.assertFalse(
+            verify_ml_strict(prog, km, m4a, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
+            "Corrupted unpredicated cp.async SMEM target must be rejected",
+        )
+
+        # 4b. Remove bean_cp_async_wait<0>();
+        m4b = cu.replace("bean_cp_async_wait<0>();", "", 1)
+        self.assertNotEqual(m4b, cu)
+        self.assertFalse(
+            verify_ml_strict(prog, km, m4b, kernel_name="gqa_reg_adv", fp_contract="fast_math").ok,
+            "Removed bean_cp_async_wait<0>() barrier must be rejected",
+        )
 
 
 class TestPattern4SixLeversAuditAndGPU(unittest.TestCase):

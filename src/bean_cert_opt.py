@@ -46,11 +46,29 @@ def nat_sub(a: int, b: int) -> int:
     return a - b if a >= b else 0
 
 
+def cap_div(limit: int, usage: int, max_cap: int) -> int:
+    """Capped occupancy division mirroring Lean `capDiv`."""
+    if usage == 0:
+        return max_cap
+    return min(max_cap, limit // usage)
+
+
 ALLOWED_POW2: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
+LEGAL_ATTN_BR: Tuple[int, ...] = (16, 32, 64, 128)
+LEGAL_ATTN_BC: Tuple[int, ...] = (16, 32, 64)
+VALID_MMA_BACKENDS: Tuple[str, ...] = ("fma", "mmaSync", "wgmmaTma", "tcgen05", "mfma")
 
 
 def is_allowed_pow2(x: int) -> bool:
     return x in ALLOWED_POW2
+
+
+def is_legal_attn_br(x: int) -> bool:
+    return x in LEGAL_ATTN_BR
+
+
+def is_legal_attn_bc(x: int) -> bool:
+    return x in LEGAL_ATTN_BC
 
 
 # =============================================================================
@@ -81,6 +99,16 @@ class HWContract:
     sync_cost_ns: int
     supports_tc_mma: bool
     supports_cp_async: bool
+    max_blocks_per_sm: int = 16
+    mma_backend: str = "mmaSync"
+    mma_backend_boost_pct: int = 100
+    pipe_latency_ns: int = 380
+
+    def __post_init__(self) -> None:
+        if self.mma_backend not in VALID_MMA_BACKENDS:
+            raise ValueError(
+                f"Unsupported mma_backend: {self.mma_backend!r}; expected one of {VALID_MMA_BACKENDS}"
+            )
 
     def to_lean(self) -> str:
         tc = "true" if self.supports_tc_mma else "false"
@@ -102,7 +130,11 @@ class HWContract:
             f"launchOverheadNs := {self.launch_overhead_ns}, "
             f"syncCostNs := {self.sync_cost_ns}, "
             f"supportsTcMma := {tc}, "
-            f"supportsCpAsync := {ca}"
+            f"supportsCpAsync := {ca}, "
+            f"maxBlocksPerSm := {self.max_blocks_per_sm}, "
+            f"mmaBackend := .{self.mma_backend}, "
+            f"mmaBackendBoostPct := {self.mma_backend_boost_pct}, "
+            f"pipeLatencyNs := {self.pipe_latency_ns}"
             " }"
         )
 
@@ -249,7 +281,7 @@ class SchedBox:
 # Preset Hardware Contracts & Workload / Domain Builders
 
 def hw_rtx3090() -> HWContract:
-    """NVIDIA RTX 3090 (Ampere sm_86) exact integer hardware contract."""
+    """NVIDIA RTX 3090 (Ampere sm_86, 82 SMs, mma.sync) exact integer hardware contract."""
     return HWContract(
         sm_count=82,
         max_smem_per_block=101376,
@@ -267,11 +299,67 @@ def hw_rtx3090() -> HWContract:
         sync_cost_ns=120,
         supports_tc_mma=True,
         supports_cp_async=True,
+        max_blocks_per_sm=16,
+        mma_backend="mmaSync",
+        mma_backend_boost_pct=100,
+        pipe_latency_ns=380,
+    )
+
+
+def hw_rtx4080_super() -> HWContract:
+    """NVIDIA RTX 4080 SUPER (Ada sm_89, 80 SMs, mma.sync) exact integer hardware contract."""
+    return HWContract(
+        sm_count=80,
+        max_smem_per_block=101376,
+        max_smem_per_sm=102400,
+        max_threads_per_cta=1024,
+        max_warps_per_cta=32,
+        max_warps_per_sm=48,
+        warp_size=32,
+        max_regs_per_block=65536,
+        max_regs_per_thread=255,
+        mem_bw_bytes_per_us=736000,
+        peak_ops_per_us=209000000,
+        scalar_ops_per_us=52200000,
+        launch_overhead_ns=1800,
+        sync_cost_ns=110,
+        supports_tc_mma=True,
+        supports_cp_async=True,
+        max_blocks_per_sm=24,
+        mma_backend="mmaSync",
+        mma_backend_boost_pct=100,
+        pipe_latency_ns=380,
+    )
+
+
+def hw_rtx5070() -> HWContract:
+    """NVIDIA RTX 5070 (Consumer Blackwell sm_120, 48 SMs, mma.sync) exact integer hardware contract."""
+    return HWContract(
+        sm_count=48,
+        max_smem_per_block=101376,
+        max_smem_per_sm=102400,
+        max_threads_per_cta=1024,
+        max_warps_per_cta=32,
+        max_warps_per_sm=48,
+        warp_size=32,
+        max_regs_per_block=65536,
+        max_regs_per_thread=255,
+        mem_bw_bytes_per_us=672000,
+        peak_ops_per_us=123000000,
+        scalar_ops_per_us=30800000,
+        launch_overhead_ns=1800,
+        sync_cost_ns=110,
+        supports_tc_mma=True,
+        supports_cp_async=True,
+        max_blocks_per_sm=24,
+        mma_backend="mmaSync",
+        mma_backend_boost_pct=100,
+        pipe_latency_ns=380,
     )
 
 
 def hw_h100() -> HWContract:
-    """NVIDIA H100 SXM5 (Hopper sm_90) exact integer hardware contract."""
+    """NVIDIA H100 SXM5 (Hopper sm_90a, 132 SMs, wgmma+TMA) exact integer hardware contract."""
     return HWContract(
         sm_count=132,
         max_smem_per_block=232448,
@@ -289,6 +377,62 @@ def hw_h100() -> HWContract:
         sync_cost_ns=100,
         supports_tc_mma=True,
         supports_cp_async=True,
+        max_blocks_per_sm=32,
+        mma_backend="wgmmaTma",
+        mma_backend_boost_pct=165,
+        pipe_latency_ns=350,
+    )
+
+
+def hw_b200() -> HWContract:
+    """NVIDIA B200 (Datacenter Blackwell sm_100a, 148 SMs, tcgen05) exact integer hardware contract."""
+    return HWContract(
+        sm_count=148,
+        max_smem_per_block=232448,
+        max_smem_per_sm=233472,
+        max_threads_per_cta=1024,
+        max_warps_per_cta=32,
+        max_warps_per_sm=64,
+        warp_size=32,
+        max_regs_per_block=65536,
+        max_regs_per_thread=255,
+        mem_bw_bytes_per_us=8000000,
+        peak_ops_per_us=2250000000,
+        scalar_ops_per_us=90000000,
+        launch_overhead_ns=1600,
+        sync_cost_ns=90,
+        supports_tc_mma=True,
+        supports_cp_async=True,
+        max_blocks_per_sm=32,
+        mma_backend="tcgen05",
+        mma_backend_boost_pct=200,
+        pipe_latency_ns=320,
+    )
+
+
+def hw_mi300x() -> HWContract:
+    """AMD Instinct MI300X (CDNA3 gfx942, 304 CUs, wave64, MFMA) exact integer hardware contract."""
+    return HWContract(
+        sm_count=304,
+        max_smem_per_block=65536,
+        max_smem_per_sm=65536,
+        max_threads_per_cta=1024,
+        max_warps_per_cta=16,
+        max_warps_per_sm=32,
+        warp_size=64,
+        max_regs_per_block=65536,
+        max_regs_per_thread=256,
+        mem_bw_bytes_per_us=5300000,
+        peak_ops_per_us=1307000000,
+        scalar_ops_per_us=163000000,
+        launch_overhead_ns=2200,
+        sync_cost_ns=130,
+        supports_tc_mma=True,
+        supports_cp_async=False,
+        max_blocks_per_sm=32,
+        mma_backend="mfma",
+        mma_backend_boost_pct=115,
+        pipe_latency_ns=400,
     )
 
 
@@ -311,7 +455,98 @@ def hw_gtx1070ti() -> HWContract:
         sync_cost_ns=150,
         supports_tc_mma=False,
         supports_cp_async=False,
+        max_blocks_per_sm=32,
+        mma_backend="fma",
+        mma_backend_boost_pct=100,
+        pipe_latency_ns=420,
     )
+
+
+def _select_mma_backend(
+    backend: str,
+    arch: str,
+    compute_cap: int,
+    supports_tc_mma: bool,
+    supports_mfma: bool,
+    supports_tma: bool = False,
+) -> Tuple[str, int, int]:
+    """Return `(mma_backend, mma_backend_boost_pct, pipe_latency_ns)` for a hardware target."""
+    b = (backend or "").strip().lower()
+    a = (arch or "").strip().lower()
+    if b in ("rocm", "hip") and (supports_mfma or a.startswith("gfx9")):
+        return ("mfma", 115, 400)
+    if b == "cuda":
+        if compute_cap >= 120:
+            # Consumer Blackwell (sm_120, e.g. RTX 5070/5090): uses mma.sync, not datacenter tcgen05
+            return ("mmaSync", 100, 380)
+        if compute_cap >= 100:
+            # Datacenter Blackwell (sm_100 / sm_100a, e.g. B200): tcgen05.mma
+            return ("tcgen05", 200, 320)
+        if compute_cap >= 90 or supports_tma:
+            # Hopper (sm_90 / sm_90a, e.g. H100): wgmma + TMA
+            return ("wgmmaTma", 165, 350)
+        if supports_tc_mma or compute_cap >= 80:
+            return ("mmaSync", 100, 380)
+        return ("fma", 100, 420)
+    return ("fma", 100, 420)
+
+
+def hw_from_spec(spec: Any) -> HWContract:
+    """Build an exact integer `HWContract` from a `bean_sched_ir.HardwareSpec`."""
+    ws = max(1, int(getattr(spec, "wave_size", 32)))
+    max_thr_cta = max(ws, int(getattr(spec, "max_threads_per_cta", 1024)))
+    max_thr_sm = max(max_thr_cta, int(getattr(spec, "max_threads_per_sm", 1536)))
+    cc = int(getattr(spec, "compute_cap", 0))
+    backend = str(getattr(spec, "backend", "cuda"))
+    arch = str(getattr(spec, "arch", ""))
+    supports_tc = bool(getattr(spec, "supports_tc_mma", False))
+    supports_async = bool(getattr(spec, "supports_cp_async", False))
+    supports_mfma = bool(getattr(spec, "supports_mfma", False))
+    supports_tma = bool(getattr(spec, "supports_tma", False))
+    mma_backend, boost_pct, pipe_lat = _select_mma_backend(
+        backend, arch, cc, supports_tc, supports_mfma, supports_tma
+    )
+
+    hbm_gbps = float(getattr(spec, "hbm_bandwidth_gbps", 256.0))
+    fp32_tflops = float(getattr(spec, "fp32_tflops", 8.0))
+    fp16_tflops = float(getattr(spec, "fp16_tflops", fp32_tflops))
+    bf16_tflops = float(getattr(spec, "bf16_tflops", 0.0))
+    peak_tflops = max(fp16_tflops, bf16_tflops, fp32_tflops, 0.1)
+    launch_us = float(getattr(spec, "launch_overhead_us", 2.0))
+    sync_ns = 90 if cc >= 100 and cc < 120 else (100 if cc >= 90 and cc < 100 else (110 if cc >= 89 else (120 if cc >= 80 else 150)))
+    if backend in ("rocm", "hip"):
+        sync_ns = 130
+
+    return HWContract(
+        sm_count=max(1, int(getattr(spec, "sm_count", 1))),
+        max_smem_per_block=max(1024, int(getattr(spec, "max_smem_per_block_optin", 49152))),
+        max_smem_per_sm=max(1024, int(getattr(spec, "max_smem_per_sm", 65536))),
+        max_threads_per_cta=max_thr_cta,
+        max_warps_per_cta=max(1, max_thr_cta // ws),
+        max_warps_per_sm=max(1, max_thr_sm // ws),
+        warp_size=ws,
+        max_regs_per_block=max(1024, int(getattr(spec, "max_regs_per_block", 65536))),
+        max_regs_per_thread=max(32, int(getattr(spec, "max_regs_per_thread", 255))),
+        mem_bw_bytes_per_us=max(1000, int(round(hbm_gbps * 1000.0))),
+        peak_ops_per_us=max(1000, int(round(peak_tflops * 1_000_000.0))),
+        scalar_ops_per_us=max(1000, int(round(max(fp32_tflops, 0.1) * 1_000_000.0))),
+        launch_overhead_ns=max(500, int(round(launch_us * 1000.0))),
+        sync_cost_ns=sync_ns,
+        supports_tc_mma=supports_tc,
+        supports_cp_async=supports_async,
+        max_blocks_per_sm=max(1, int(getattr(spec, "max_blocks_per_sm", 16))),
+        mma_backend=mma_backend,
+        mma_backend_boost_pct=boost_pct,
+        pipe_latency_ns=pipe_lat,
+    )
+
+
+def hw_from_gpu_info(info: Any) -> HWContract:
+    """Build an exact integer `HWContract` from a `bean_hw.GpuHardwareInfo` via `HardwareSpec`."""
+    from bean_sched_ir import _spec_from_gpu_info
+
+    spec = _spec_from_gpu_info(info, synthetic=not bool(getattr(info, "available", False)))
+    return hw_from_spec(spec)
 
 
 def reduction_workload(rows: int, cols: int, elem_bytes: int = 4) -> Workload:
@@ -405,6 +640,10 @@ def hw_valid(hw: HWContract) -> bool:
         and hw.peak_ops_per_us > 0
         and hw.scalar_ops_per_us > 0
         and hw.launch_overhead_ns > 0
+        and hw.max_blocks_per_sm > 0
+        and hw.max_warps_per_sm > 0
+        and hw.max_regs_per_block > 0
+        and hw.mma_backend_boost_pct > 0
     )
 
 
@@ -438,6 +677,14 @@ def range_has_pow2(r: AxisRange) -> bool:
     return any(r.lo <= v <= r.hi for v in ALLOWED_POW2)
 
 
+def range_has_attn_br(r: AxisRange) -> bool:
+    return any(r.lo <= v <= r.hi for v in LEGAL_ATTN_BR)
+
+
+def range_has_attn_bc(r: AxisRange) -> bool:
+    return any(r.lo <= v <= r.hi for v in LEGAL_ATTN_BC)
+
+
 def range_has_multiple(r: AxisRange, step: int) -> bool:
     if step == 0:
         return False
@@ -451,7 +698,7 @@ def smem_bytes(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     if w.kind == WORKLOAD_GEMM:
         return s.p3 * (s.p0 * s.p2 + s.p2 * s.p1) * w.elem_bytes
     return (
-        (s.p5 + 1) * 2 * s.p1 * s.p2 * w.elem_bytes
+        (s.p5 + 2) * s.p1 * s.p2 * w.elem_bytes
         + nat_sub(1, s.p4) * s.p0 * s.p2 * w.elem_bytes
         + s.p0 * 8
     )
@@ -463,7 +710,7 @@ def smem_bytes_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     if w.kind == WORKLOAD_GEMM:
         return b.r3.lo * (b.r0.lo * b.r2.lo + b.r2.lo * b.r1.lo) * w.elem_bytes
     return (
-        (b.r5.lo + 1) * 2 * b.r1.lo * b.r2.lo * w.elem_bytes
+        (b.r5.lo + 2) * b.r1.lo * b.r2.lo * w.elem_bytes
         + nat_sub(1, b.r4.hi) * b.r0.lo * b.r2.lo * w.elem_bytes
         + b.r0.lo * 8
     )
@@ -476,7 +723,7 @@ def regs_per_thread(hw: HWContract, w: Workload, s: SchedPoint) -> int:
         return 24 + ceil_div(s.p0 * s.p1, s.p4 * hw.warp_size) + 2 * s.p3
     return (
         24
-        + ceil_div(s.p0 * (s.p2 + s.p1) + s.p4 * s.p0 * s.p2, s.p3 * hw.warp_size)
+        + ceil_div(s.p0 * (s.p2 + s.p1) + (s.p4 * s.p0 * s.p2 * w.elem_bytes) // 4, s.p3 * hw.warp_size)
         + 4 * s.p5
     )
 
@@ -489,7 +736,7 @@ def regs_per_thread_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     return (
         24
         + ceil_div(
-            b.r0.lo * (b.r2.lo + b.r1.lo) + b.r4.lo * b.r0.lo * b.r2.lo,
+            b.r0.lo * (b.r2.lo + b.r1.lo) + (b.r4.lo * b.r0.lo * b.r2.lo * w.elem_bytes) // 4,
             b.r3.hi * hw.warp_size,
         )
         + 4 * b.r5.lo
@@ -510,6 +757,62 @@ def threads_per_cta_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     if w.kind == WORKLOAD_GEMM:
         return b.r4.lo * hw.warp_size
     return b.r3.lo * hw.warp_size
+
+
+def warps_per_cta(hw: HWContract, w: Workload, s: SchedPoint) -> int:
+    if w.kind == WORKLOAD_REDUCTION:
+        return s.p1 // hw.warp_size
+    if w.kind == WORKLOAD_GEMM:
+        return s.p4
+    return s.p3
+
+
+def warps_per_cta_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
+    if w.kind == WORKLOAD_REDUCTION:
+        return b.r1.lo // hw.warp_size
+    if w.kind == WORKLOAD_GEMM:
+        return b.r4.lo
+    return b.r3.lo
+
+
+def ctas_per_sm(hw: HWContract, w: Workload, s: SchedPoint) -> int:
+    smem_cap = cap_div(hw.max_smem_per_sm, smem_bytes(hw, w, s), hw.max_blocks_per_sm)
+    reg_cap = cap_div(hw.max_regs_per_block, threads_per_cta(hw, w, s) * regs_per_thread(hw, w, s), hw.max_blocks_per_sm)
+    warp_cap = cap_div(hw.max_warps_per_sm, warps_per_cta(hw, w, s), hw.max_blocks_per_sm)
+    return max(1, min(hw.max_blocks_per_sm, min(smem_cap, min(reg_cap, warp_cap))))
+
+
+def ctas_per_sm_ub(hw: HWContract, w: Workload, b: SchedBox) -> int:
+    smem_cap = cap_div(hw.max_smem_per_sm, smem_bytes_lb(hw, w, b), hw.max_blocks_per_sm)
+    reg_cap = cap_div(
+        hw.max_regs_per_block, threads_per_cta_lb(hw, w, b) * regs_per_thread_lb(hw, w, b), hw.max_blocks_per_sm
+    )
+    warp_cap = cap_div(hw.max_warps_per_sm, warps_per_cta_lb(hw, w, b), hw.max_blocks_per_sm)
+    return max(1, min(hw.max_blocks_per_sm, min(smem_cap, min(reg_cap, warp_cap))))
+
+
+def num_ctas(w: Workload, s: SchedPoint) -> int:
+    if w.kind == WORKLOAD_REDUCTION:
+        return w.dim0 * ceil_div(w.dim1, s.p1 * s.p3)
+    if w.kind == WORKLOAD_GEMM:
+        return ceil_div(w.dim0, s.p0) * ceil_div(w.dim1, s.p1) * s.p5
+    return w.dim0 * ceil_div(w.dim1, s.p0)
+
+
+def min_ctas_lb(w: Workload, b: SchedBox) -> int:
+    if w.kind == WORKLOAD_REDUCTION:
+        return w.dim0 * ceil_div(w.dim1, b.r1.hi * b.r3.hi)
+    if w.kind == WORKLOAD_GEMM:
+        return ceil_div(w.dim0, b.r0.hi) * ceil_div(w.dim1, b.r1.hi) * b.r5.lo
+    return w.dim0 * ceil_div(w.dim1, b.r0.hi)
+
+
+def exec_waves(hw: HWContract, w: Workload, s: SchedPoint) -> int:
+    return ceil_div(num_ctas(w, s), hw.sm_count * ctas_per_sm(hw, w, s))
+
+
+def exec_waves_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
+    return ceil_div(min_ctas_lb(w, b), hw.sm_count * ctas_per_sm_ub(hw, w, b))
 
 
 def is_feasible(hw: HWContract, w: Workload, s: SchedPoint) -> bool:
@@ -551,15 +854,15 @@ def is_feasible(hw: HWContract, w: Workload, s: SchedPoint) -> bool:
         )
     # attention
     return (
-        s.p0 >= 16 and s.p0 % 16 == 0
-        and s.p1 >= 16 and s.p1 % 16 == 0
+        is_legal_attn_br(s.p0)
+        and is_legal_attn_bc(s.p1)
         and s.p2 >= 16 and s.p2 % 16 == 0
         and s.p2 <= w.dim3 and (w.dim3 % s.p2 == 0)
         and 1 <= s.p3 <= hw.max_warps_per_cta
         and s.p3 * hw.warp_size <= hw.max_threads_per_cta
         and s.p4 <= 1
         and s.p5 <= 2
-        and (s.p5 < 2 or hw.supports_cp_async)
+        and (s.p5 == 0 or hw.supports_cp_async)
     )
 
 
@@ -606,27 +909,51 @@ def box_all_infeasible(hw: HWContract, w: Workload, b: SchedBox) -> bool:
         )
     # attention
     return (
-        not range_has_multiple(b.r0, 16) or b.r0.hi < 16
-        or not range_has_multiple(b.r1, 16) or b.r1.hi < 16
+        not range_has_attn_br(b.r0) or b.r0.hi < 16 or b.r0.lo > 128
+        or not range_has_attn_bc(b.r1) or b.r1.hi < 16 or b.r1.lo > 64
         or not range_has_multiple(b.r2, 16) or b.r2.hi < 16
         or b.r2.lo > w.dim3
         or b.r3.hi < 1 or b.r3.lo > hw.max_warps_per_cta
         or b.r3.lo * hw.warp_size > hw.max_threads_per_cta
         or b.r4.lo > 1
         or b.r5.lo > 2
-        or (b.r5.lo >= 2 and not hw.supports_cp_async)
+        or (b.r5.lo >= 1 and not hw.supports_cp_async)
     )
 
 
 def eff_peak_ops(hw: HWContract, w: Workload) -> int:
-    return hw.peak_ops_per_us if w.require_tc else hw.scalar_ops_per_us
+    if w.require_tc:
+        return max(1, (hw.peak_ops_per_us * hw.mma_backend_boost_pct) // 100)
+    return hw.scalar_ops_per_us
+
+
+def attn_pipe_factor(kv_buf_mode: int) -> int:
+    if kv_buf_mode == 0:
+        return 20
+    if kv_buf_mode == 1:
+        return 5
+    return 2
+
+
+def attn_pipe_stall_ns(hw: HWContract, kv_buf_mode: int) -> int:
+    return (hw.pipe_latency_ns * attn_pipe_factor(kv_buf_mode)) // 20
+
+
+def gemm_pipe_factor(stages: int) -> int:
+    if stages <= 1:
+        return 20
+    if stages == 2:
+        return 10
+    if stages == 3:
+        return 4
+    return 2
 
 
 def comm_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     if w.kind == WORKLOAD_REDUCTION:
         total_elems = w.dim0 * w.dim1
-        num_ctas = w.dim0 * ceil_div(w.dim1, s.p1 * s.p3)
-        total_bytes = total_elems * w.elem_bytes + num_ctas * w.elem_bytes * 2
+        n_ctas = w.dim0 * ceil_div(w.dim1, s.p1 * s.p3)
+        total_bytes = total_elems * w.elem_bytes + n_ctas * w.elem_bytes * 2
         vec_pen = (total_bytes * nat_sub(4, s.p0)) // 16
         return ceil_div((total_bytes + vec_pen) * 1000, hw.mem_bw_bytes_per_us)
     if w.kind == WORKLOAD_GEMM:
@@ -644,10 +971,11 @@ def comm_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     kv_tiles = ceil_div(nkv, s.p1)
     d_tiles = ceil_div(d, s.p2)
     qo_bytes = 2 * bh * nq * d * w.elem_bytes
-    kv_bytes = 2 * bh * q_tiles * nkv * d * w.elem_bytes
+    kv_floor = 2 * bh * nkv * d * w.elem_bytes
+    kv_tile_traffic = (2 * bh * nat_sub(q_tiles, 1) * nkv * d * w.elem_bytes) // 4
     q_reload = (nat_sub(1, s.p4) * bh * nq * d * kv_tiles * w.elem_bytes) // 16
     d_reload = (nat_sub(d_tiles, 1) * bh * nq * d * w.elem_bytes) // 2
-    return ceil_div((qo_bytes + kv_bytes + q_reload + d_reload) * 1000, hw.mem_bw_bytes_per_us)
+    return ceil_div((qo_bytes + kv_floor + kv_tile_traffic + q_reload + d_reload) * 1000, hw.mem_bw_bytes_per_us)
 
 
 def comm_cost_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
@@ -672,10 +1000,14 @@ def comm_cost_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     min_kv_tiles = ceil_div(nkv, b.r1.hi)
     min_d_tiles = ceil_div(d, b.r2.hi)
     qo_bytes = 2 * bh * nq * d * w.elem_bytes
-    min_kv_bytes = 2 * bh * min_q_tiles * nkv * d * w.elem_bytes
+    kv_floor = 2 * bh * nkv * d * w.elem_bytes
+    min_kv_tile_traffic = (2 * bh * nat_sub(min_q_tiles, 1) * nkv * d * w.elem_bytes) // 4
     min_q_reload = (nat_sub(1, b.r4.hi) * bh * nq * d * min_kv_tiles * w.elem_bytes) // 16
     min_d_reload = (nat_sub(min_d_tiles, 1) * bh * nq * d * w.elem_bytes) // 2
-    return ceil_div((qo_bytes + min_kv_bytes + min_q_reload + min_d_reload) * 1000, hw.mem_bw_bytes_per_us)
+    return ceil_div(
+        (qo_bytes + kv_floor + min_kv_tile_traffic + min_q_reload + min_d_reload) * 1000,
+        hw.mem_bw_bytes_per_us,
+    )
 
 
 def compute_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
@@ -693,11 +1025,13 @@ def compute_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     bh, nq, nkv, d = w.dim0, w.dim1, w.dim2, w.dim3
     base_ops = 4 * bh * nq * nkv * d
     kv_tiles = ceil_div(nkv, s.p1)
-    kv_pipe_ops = ((base_ops // 12) * nat_sub(2, s.p5)) // 2
+    d_tiles = ceil_div(d, s.p2)
+    kv_pipe_ops = ((base_ops // 12) * attn_pipe_factor(s.p5)) // 20
     tile_eff_ops = ((base_ops // 16) * (nat_sub(64, s.p0) + nat_sub(64, s.p1))) // 128
+    d_split_ops = (base_ops // 8) * nat_sub(d_tiles, 1)
     softmax_ops = 6 * bh * nq * nkv + 4 * bh * nq * d * kv_tiles
     return (
-        ceil_div((base_ops + kv_pipe_ops + tile_eff_ops) * 1000, eff_peak_ops(hw, w))
+        ceil_div((base_ops + kv_pipe_ops + tile_eff_ops + d_split_ops) * 1000, eff_peak_ops(hw, w))
         + ceil_div(softmax_ops * 1000, hw.scalar_ops_per_us)
     )
 
@@ -722,11 +1056,13 @@ def compute_cost_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     bh, nq, nkv, d = w.dim0, w.dim1, w.dim2, w.dim3
     base_ops = 4 * bh * nq * nkv * d
     min_kv_tiles = ceil_div(nkv, b.r1.hi)
-    min_kv_pipe_ops = ((base_ops // 12) * nat_sub(2, b.r5.hi)) // 2
+    min_d_tiles = ceil_div(d, b.r2.hi)
+    min_kv_pipe_ops = ((base_ops // 12) * attn_pipe_factor(b.r5.hi)) // 20
     min_tile_eff_ops = ((base_ops // 16) * (nat_sub(64, b.r0.hi) + nat_sub(64, b.r1.hi))) // 128
+    min_d_split_ops = (base_ops // 8) * nat_sub(min_d_tiles, 1)
     min_softmax_ops = 6 * bh * nq * nkv + 4 * bh * nq * d * min_kv_tiles
     return (
-        ceil_div((base_ops + min_kv_pipe_ops + min_tile_eff_ops) * 1000, eff_peak_ops(hw, w))
+        ceil_div((base_ops + min_kv_pipe_ops + min_tile_eff_ops + min_d_split_ops) * 1000, eff_peak_ops(hw, w))
         + ceil_div(min_softmax_ops * 1000, hw.scalar_ops_per_us)
     )
 
@@ -743,7 +1079,7 @@ def crit_path_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
         return k_iters * hw.sync_cost_ns + nat_sub(s.p5, 1) * hw.sync_cost_ns * 4
     kv_tiles = ceil_div(w.dim2, s.p1)
     d_tiles = ceil_div(w.dim3, s.p2)
-    return kv_tiles * d_tiles * hw.sync_cost_ns * 2
+    return kv_tiles * d_tiles * (hw.sync_cost_ns * 2 + attn_pipe_stall_ns(hw, s.p5))
 
 
 def crit_path_cost_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
@@ -758,54 +1094,76 @@ def crit_path_cost_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
         return min_k_iters * hw.sync_cost_ns + nat_sub(b.r5.lo, 1) * hw.sync_cost_ns * 4
     min_kv_tiles = ceil_div(w.dim2, b.r1.hi)
     min_d_tiles = ceil_div(w.dim3, b.r2.hi)
-    return min_kv_tiles * min_d_tiles * hw.sync_cost_ns * 2
+    return min_kv_tiles * min_d_tiles * (hw.sync_cost_ns * 2 + attn_pipe_stall_ns(hw, b.r5.hi))
 
 
 def occ_penalty(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     if w.kind == WORKLOAD_REDUCTION:
-        num_ctas = w.dim0 * ceil_div(w.dim1, s.p1 * s.p3)
+        n_ctas = num_ctas(w, s)
+        waves = exec_waves(hw, w, s)
         reg_pen = ceil_div(regs_per_thread(hw, w, s) * 2000, hw.max_regs_per_thread)
-        idle_pen = nat_sub(hw.sm_count, num_ctas) * 40
-        sched_pen = num_ctas * 2
+        idle_pen = nat_sub(hw.sm_count, n_ctas) * 40
+        sched_pen = n_ctas * 2
+        wave_pen = waves * hw.sync_cost_ns
         warp_pen = nat_sub(8, s.p1 // hw.warp_size) * 150
-        return reg_pen + idle_pen + sched_pen + warp_pen
+        return reg_pen + idle_pen + sched_pen + wave_pen + warp_pen
     if w.kind == WORKLOAD_GEMM:
-        num_ctas = ceil_div(w.dim0, s.p0) * ceil_div(w.dim1, s.p1) * s.p5
-        idle_pen = nat_sub(hw.sm_count, num_ctas) * 120
+        n_ctas = num_ctas(w, s)
+        waves = exec_waves(hw, w, s)
+        k_iters = ceil_div(w.dim2, s.p2 * s.p5)
+        idle_pen = nat_sub(hw.sm_count, n_ctas) * 120
+        wave_pen = waves * hw.sync_cost_ns * 4
+        pipe_pen = (waves * k_iters * ((hw.pipe_latency_ns * gemm_pipe_factor(s.p3)) // 20)) // 4
         smem_pen = ceil_div(smem_bytes(hw, w, s) * 4000, hw.max_smem_per_sm)
         reg_pen = ceil_div(regs_per_thread(hw, w, s) * 3000, hw.max_regs_per_thread)
         warp_pen = nat_sub(8, s.p4) * 250 + s.p4 * 80
-        return idle_pen + smem_pen + reg_pen + warp_pen
-    num_ctas = w.dim0 * ceil_div(w.dim1, s.p0)
-    idle_pen = nat_sub(hw.sm_count, num_ctas) * 120
+        return idle_pen + wave_pen + pipe_pen + smem_pen + reg_pen + warp_pen
+    n_ctas = num_ctas(w, s)
+    waves = exec_waves(hw, w, s)
+    kv_tiles = ceil_div(w.dim2, s.p1)
+    d_tiles = ceil_div(w.dim3, s.p2)
+    idle_pen = nat_sub(hw.sm_count, n_ctas) * 120
+    wave_pen = waves * hw.sync_cost_ns * 30
+    pipe_pen = waves * kv_tiles * d_tiles * attn_pipe_stall_ns(hw, s.p5)
     smem_pen = ceil_div(smem_bytes(hw, w, s) * 4000, hw.max_smem_per_sm)
     reg_pen = ceil_div(regs_per_thread(hw, w, s) * 3000, hw.max_regs_per_thread)
     warp_pen = nat_sub(8, s.p3) * 200 + s.p3 * 70
-    return idle_pen + smem_pen + reg_pen + warp_pen
+    return idle_pen + wave_pen + pipe_pen + smem_pen + reg_pen + warp_pen
 
 
 def occ_penalty_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     if w.kind == WORKLOAD_REDUCTION:
-        min_ctas = w.dim0 * ceil_div(w.dim1, b.r1.hi * b.r3.hi)
+        min_ctas = min_ctas_lb(w, b)
         max_ctas = w.dim0 * ceil_div(w.dim1, max(1, b.r1.lo) * max(1, b.r3.lo))
+        waves_lb = exec_waves_lb(hw, w, b)
         reg_pen = ceil_div(regs_per_thread_lb(hw, w, b) * 2000, hw.max_regs_per_thread)
         idle_pen = nat_sub(hw.sm_count, max_ctas) * 40
         sched_pen = min_ctas * 2
+        wave_pen = waves_lb * hw.sync_cost_ns
         warp_pen = nat_sub(8, b.r1.hi // hw.warp_size) * 150
-        return reg_pen + idle_pen + sched_pen + warp_pen
+        return reg_pen + idle_pen + sched_pen + wave_pen + warp_pen
     if w.kind == WORKLOAD_GEMM:
         max_ctas = ceil_div(w.dim0, max(1, b.r0.lo)) * ceil_div(w.dim1, max(1, b.r1.lo)) * b.r5.hi
+        waves_lb = exec_waves_lb(hw, w, b)
+        min_k_iters = ceil_div(w.dim2, b.r2.hi * b.r5.hi)
         idle_pen = nat_sub(hw.sm_count, max_ctas) * 120
+        wave_pen = waves_lb * hw.sync_cost_ns * 4
+        pipe_pen = (waves_lb * min_k_iters * ((hw.pipe_latency_ns * gemm_pipe_factor(b.r3.hi)) // 20)) // 4
         smem_pen = ceil_div(smem_bytes_lb(hw, w, b) * 4000, hw.max_smem_per_sm)
         reg_pen = ceil_div(regs_per_thread_lb(hw, w, b) * 3000, hw.max_regs_per_thread)
         warp_pen = nat_sub(8, b.r4.hi) * 250 + b.r4.lo * 80
-        return idle_pen + smem_pen + reg_pen + warp_pen
+        return idle_pen + wave_pen + pipe_pen + smem_pen + reg_pen + warp_pen
     max_ctas = w.dim0 * ceil_div(w.dim1, max(1, b.r0.lo))
+    waves_lb = exec_waves_lb(hw, w, b)
+    min_kv_tiles = ceil_div(w.dim2, b.r1.hi)
+    min_d_tiles = ceil_div(w.dim3, b.r2.hi)
     idle_pen = nat_sub(hw.sm_count, max_ctas) * 120
+    wave_pen = waves_lb * hw.sync_cost_ns * 30
+    pipe_pen = waves_lb * min_kv_tiles * min_d_tiles * attn_pipe_stall_ns(hw, b.r5.hi)
     smem_pen = ceil_div(smem_bytes_lb(hw, w, b) * 4000, hw.max_smem_per_sm)
     reg_pen = ceil_div(regs_per_thread_lb(hw, w, b) * 3000, hw.max_regs_per_thread)
     warp_pen = nat_sub(8, b.r3.hi) * 200 + b.r3.lo * 70
-    return idle_pen + smem_pen + reg_pen + warp_pen
+    return idle_pen + wave_pen + pipe_pen + smem_pen + reg_pen + warp_pen
 
 
 def eval_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
@@ -1075,9 +1433,10 @@ def _valid_axis_values(w: Workload, axis: int, r: AxisRange) -> List[int]:
             return list(range(start, r.hi + 1, 16))
         return list(range(r.lo, r.hi + 1))
     # attention
-    if axis in (0, 1):
-        start = max(16, ceil_div(r.lo, 16) * 16)
-        return list(range(start, r.hi + 1, 16))
+    if axis == 0:
+        return [v for v in LEGAL_ATTN_BR if r.lo <= v <= r.hi]
+    if axis == 1:
+        return [v for v in LEGAL_ATTN_BC if r.lo <= v <= r.hi]
     if axis == 2:
         start = max(16, ceil_div(r.lo, 16) * 16)
         return [v for v in range(start, min(r.hi, w.dim3) + 1, 16) if w.dim3 % v == 0]
@@ -1636,3 +1995,59 @@ def verify_lean_certificate(
     """Export `result` to a temporary `.lean` file and independently verify it with `lake env lean`."""
     lean_src = export_lean_certificate(result, theorem_name)
     return verify_lean_source(lean_src, lean_dir=lean_dir, timeout_s=timeout_s)
+
+
+def certify_workload_near_optimal(
+    workload_kind: str,
+    hw_name: str = "rtx3090",
+    dims: Optional[Dict[str, int]] = None,
+    eps_num: int = 101,
+    eps_den: int = 100,
+    verify_lean: bool = False,
+    timeout_s: float = 10.0,
+) -> Dict[str, Any]:
+    """Run proof-producing `CertifiedOpt` near-optimality search and optional Lean 4 verification."""
+    hw_map = {
+        "rtx3090": hw_rtx3090,
+        "rtx4080super": hw_rtx4080_super,
+        "rtx5070": hw_rtx5070,
+        "h100": hw_h100,
+        "b200": hw_b200,
+        "mi300x": hw_mi300x,
+        "gtx1070ti": hw_gtx1070ti,
+    }
+    hw_fn = hw_map.get(hw_name.lower(), hw_rtx3090)
+    hw = hw_fn()
+    d = dims or {}
+    if workload_kind == "reduction":
+        wl = reduction_workload(rows=int(d.get("rows", 1)), cols=int(d.get("cols", 1024 * 1024)))
+        dom = default_reduction_domain()
+    elif workload_kind == "gemm":
+        wl = gemm_workload(m=int(d.get("M", 2048)), n=int(d.get("N", 2048)), k=int(d.get("K", 2048)))
+        dom = default_gemm_domain()
+    elif workload_kind == "attention":
+        hd = int(d.get("D", 64))
+        wl = attention_workload(
+            batch_heads=int(d.get("BH", 32)),
+            seq_q=int(d.get("N", 1024)),
+            seq_kv=int(d.get("M", 1024)),
+            head_dim=hd,
+        )
+        dom = default_attention_domain(head_dim=hd)
+    else:
+        raise ValueError(f"Unsupported workload_kind {workload_kind!r}; expected reduction|gemm|attention")
+
+    res = certify_near_optimal(hw, wl, dom, eps_num=eps_num, eps_den=eps_den, timeout_s=timeout_s)
+    lean_ok: Optional[bool] = None
+    if verify_lean and res.certified:
+        lean_ok = verify_lean_certificate(res, f"cert_{workload_kind}").ok
+    return {
+        "status": res.status,
+        "certified": res.certified,
+        "lean_verified": lean_ok,
+        "upper_bound_U": res.upper_bound_U,
+        "lower_bound_L": res.lower_bound_L,
+        "achieved_ratio": res.achieved_ratio,
+        "nodes_explored": res.nodes_explored,
+        "best_schedule": res.best_schedule,
+    }

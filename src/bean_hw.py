@@ -409,6 +409,61 @@ def _default_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _query_live_cuda_attrs_by_pci(pci_bus_id: str) -> Dict[str, int]:
+    """Query live CUDA device attributes directly via libcuda.so using PCI bus ID.
+
+    Immune to CUDA_DEVICE_ORDER vs nvidia-smi ordering differences, avoids static
+    ARCH_PROFILES sm_count fallbacks (e.g. RTX 4070 Ti SUPER 66 SMs / 4080 SUPER 80 SMs
+    vs RTX 4090 128 SMs), and requires no PyTorch dependency.
+    """
+    if not pci_bus_id:
+        return {}
+    try:
+        import ctypes as ct
+        lib = None
+        for soname in ("libcuda.so.1", "libcuda.so"):
+            try:
+                lib = ct.CDLL(soname)
+                break
+            except OSError:
+                continue
+        if lib is None:
+            return {}
+        if lib.cuInit(ct.c_uint(0)) != 0:
+            return {}
+        dev = ct.c_int(0)
+        # nvidia-smi emits e.g. "00000000:01:00.0"; cuDeviceGetByPCIBusId accepts it directly
+        rc = lib.cuDeviceGetByPCIBusId(ct.byref(dev), pci_bus_id.encode("ascii"))
+        if rc != 0 and len(pci_bus_id) > 12 and pci_bus_id.startswith("0000"):
+            rc = lib.cuDeviceGetByPCIBusId(ct.byref(dev), pci_bus_id[4:].encode("ascii"))
+        if rc != 0:
+            return {}
+
+        def _attr(attr_id: int) -> Optional[int]:
+            v = ct.c_int(0)
+            return int(v.value) if lib.cuDeviceGetAttribute(ct.byref(v), ct.c_int(attr_id), dev) == 0 else None
+
+        attr_map = {
+            "sm_count": 16,                 # CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+            "max_threads_per_cta": 1,       # CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK
+            "max_smem_bytes": 8,            # CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK
+            "max_regs_per_block": 12,       # CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK
+            "l2_cache_bytes": 38,           # CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE
+            "max_threads_per_sm": 39,       # CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR
+            "max_smem_per_sm": 81,          # CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR
+            "max_smem_per_block_optin": 97, # CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
+            "max_blocks_per_sm": 106,       # CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR
+        }
+        out_attrs: Dict[str, int] = {}
+        for k, aid in attr_map.items():
+            val = _attr(aid)
+            if val is not None and val > 0:
+                out_attrs[k] = val
+        return out_attrs
+    except Exception:
+        return {}
+
+
 def detect_cuda_hardware(root: Optional[Path] = None) -> GpuHardwareInfo:
     """Detect NVIDIA CUDA hardware and built Bean CUDA runtime binaries."""
     r = root or _default_root()
@@ -425,7 +480,7 @@ def detect_cuda_hardware(root: Optional[Path] = None) -> GpuHardwareInfo:
         )
     try:
         pr = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"],
+            ["nvidia-smi", "--query-gpu=name,compute_cap,pci.bus_id", "--format=csv,noheader"],
             capture_output=True, text=True, timeout=5,
         )
     except Exception as exc:
@@ -447,7 +502,7 @@ def detect_cuda_hardware(root: Optional[Path] = None) -> GpuHardwareInfo:
             runner_path=runner_s, vm_lib_path=vmlib_s,
             detail="No NVIDIA GPUs detected",
         )
-    best_name, best_cc = "", -1
+    best_name, best_cc, best_pci = "", -1, ""
     for row in rows:
         parts = [x.strip() for x in row.split(",")]
         if len(parts) >= 2:
@@ -457,10 +512,14 @@ def detect_cuda_hardware(root: Optional[Path] = None) -> GpuHardwareInfo:
                 if cc > best_cc:
                     best_cc = cc
                     best_name = parts[0]
+                    best_pci = parts[2] if len(parts) >= 3 else ""
             except ValueError:
                 pass
     arch = f"sm_{best_cc}" if best_cc > 0 else ""
     caps = _cuda_arch_caps(best_cc, best_name)
+    live = _query_live_cuda_attrs_by_pci(best_pci)
+    max_thr = live.pop("max_threads_per_cta", 1024)
+    caps.update(live)
     return GpuHardwareInfo(
         backend="cuda",
         available=True,
@@ -470,10 +529,10 @@ def detect_cuda_hardware(root: Optional[Path] = None) -> GpuHardwareInfo:
         wave_size=32,
         supported_wave_sizes=(32,),
         max_smem_bytes=caps["max_smem_bytes"],
-        max_threads_per_cta=1024,
+        max_threads_per_cta=max_thr,
         runner_path=runner_s,
         vm_lib_path=vmlib_s,
-        detail=f"{len(rows)} NVIDIA GPU(s), best={best_name} ({arch})",
+        detail=f"{len(rows)} NVIDIA GPU(s), best={best_name} ({arch}, {caps['sm_count']} SMs)",
         **{k: v for k, v in caps.items() if k != "max_smem_bytes"},
     )
 
@@ -489,7 +548,7 @@ def detect_all_cuda_devices(root: Optional[Path] = None) -> list[GpuHardwareInfo
         return []
     try:
         pr = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,name,compute_cap", "--format=csv,noheader"],
+            ["nvidia-smi", "--query-gpu=index,name,compute_cap,pci.bus_id", "--format=csv,noheader"],
             capture_output=True, text=True, timeout=5,
         )
     except Exception:
@@ -506,7 +565,11 @@ def detect_all_cuda_devices(root: Optional[Path] = None) -> list[GpuHardwareInfo
             cc = int(maj) * 10 + int(mn)
         except ValueError:
             continue
+        pci = parts[3] if len(parts) >= 4 else ""
         caps = _cuda_arch_caps(cc, parts[1])
+        live = _query_live_cuda_attrs_by_pci(pci)
+        max_thr = live.pop("max_threads_per_cta", 1024)
+        caps.update(live)
         out.append(GpuHardwareInfo(
             backend="cuda",
             available=True,
@@ -516,10 +579,10 @@ def detect_all_cuda_devices(root: Optional[Path] = None) -> list[GpuHardwareInfo
             wave_size=32,
             supported_wave_sizes=(32,),
             max_smem_bytes=caps["max_smem_bytes"],
-            max_threads_per_cta=1024,
+            max_threads_per_cta=max_thr,
             runner_path=runner_s,
             vm_lib_path=vmlib_s,
-            detail=f"GPU {parts[0]}: {parts[1]} (sm_{cc})",
+            detail=f"GPU {parts[0]}: {parts[1]} (sm_{cc}, {caps['sm_count']} SMs)",
             **{k: v for k, v in caps.items() if k != "max_smem_bytes"},
         ))
     return out
@@ -1184,3 +1247,76 @@ def detect_gpu_hardware(target: str = "auto", root: Optional[Path] = None) -> Gp
             detail=f"No CUDA or ROCm GPU detected (cuda: {cu.detail}; rocm: {ro.detail})",
         )
     raise ValueError(f"Unsupported GPU hardware target {target!r}")
+
+
+@dataclass(frozen=True)
+class SpillGateResult:
+    ok: bool
+    arch: str
+    registers: int = 0
+    stack_frame_bytes: int = 0
+    spill_store_bytes: int = 0
+    spill_load_bytes: int = 0
+    max_spill_bytes: int = 0
+    error: str = ""
+
+
+def check_cuda_spill_gate(
+    cuda_source: str,
+    arch: Optional[str] = None,
+    max_spill_bytes: int = 0,
+    timeout_s: float = 60.0,
+) -> SpillGateResult:
+    """Compile `cuda_source` with `nvcc --ptxas-options=-v` and enforce a hard register-spill gate.
+
+    Default `max_spill_bytes=0` enforces `spill_store_bytes == 0 and spill_load_bytes == 0`.
+    Fails closed if `nvcc` is unavailable or compilation fails.
+    """
+    import tempfile as _tf
+    nvcc = shutil.which("nvcc")
+    if nvcc is None:
+        return SpillGateResult(ok=False, arch=arch or "", max_spill_bytes=max_spill_bytes, error="nvcc not found on PATH")
+    eff_arch = arch
+    if not eff_arch:
+        cu = detect_cuda_hardware()
+        eff_arch = cu.arch if (cu.available and cu.arch) else "sm_80"
+    with _tf.TemporaryDirectory(prefix="bean_spill_gate_") as td:
+        cu_path = Path(td) / "kernel.cu"
+        cubin_path = Path(td) / "kernel.cubin"
+        cu_path.write_text(cuda_source)
+        pr = subprocess.run(
+            [nvcc, "-O3", f"-arch={eff_arch}", "--ptxas-options=-v", "-cubin", str(cu_path), "-o", str(cubin_path)],
+            capture_output=True, text=True, timeout=timeout_s,
+        )
+        if pr.returncode != 0:
+            return SpillGateResult(
+                ok=False, arch=eff_arch, max_spill_bytes=max_spill_bytes,
+                error=f"nvcc compile failed for {eff_arch}: {(pr.stderr or pr.stdout).strip()[:400]}",
+            )
+        regs = 0
+        stack_b = 0
+        spill_st = 0
+        spill_ld = 0
+        for ln in (pr.stderr + "\n" + pr.stdout).splitlines():
+            m_reg = re.search(r"Used\s+(\d+)\s+registers", ln)
+            if m_reg:
+                regs = max(regs, int(m_reg.group(1)))
+            m_sp = re.search(
+                r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads",
+                ln,
+            )
+            if m_sp:
+                stack_b = max(stack_b, int(m_sp.group(1)))
+                spill_st = max(spill_st, int(m_sp.group(2)))
+                spill_ld = max(spill_ld, int(m_sp.group(3)))
+        ok = (spill_st <= max_spill_bytes) and (spill_ld <= max_spill_bytes) and (stack_b <= max_spill_bytes)
+        err = "" if ok else (
+            f"Register spill gate violated on {eff_arch}: "
+            f"spill_stores={spill_st}B, spill_loads={spill_ld}B, stack={stack_b}B, regs={regs} "
+            f"(limit={max_spill_bytes}B)"
+        )
+        return SpillGateResult(
+            ok=ok, arch=eff_arch, registers=regs,
+            stack_frame_bytes=stack_b, spill_store_bytes=spill_st,
+            spill_load_bytes=spill_ld, max_spill_bytes=max_spill_bytes, error=err,
+        )
