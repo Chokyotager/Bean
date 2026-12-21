@@ -1648,3 +1648,310 @@ def evaluate_portfolio_transfer(
         ),
         per_workload=tuple(items),
     )
+
+
+# ============================================================================
+# 6. Megakernel Compositional Cost Model & GPU Telemetry Summary (Bean v0.4)
+# ============================================================================
+
+@dataclass(frozen=True)
+class MegaNodeCost:
+    """Analytical per-node cost estimate inside a composed megakernel."""
+    node_id: str
+    op_name: str
+    num_tiles: int
+    compute_us: float
+    memory_us: float
+    sync_us: float
+    total_us: float
+    bytes_transferred: int
+    est_regs: int
+    smem_bytes: int
+    occupancy_blocks_per_sm: int
+
+
+@dataclass(frozen=True)
+class MegaCostPrediction:
+    """Compositional analytical cost prediction for a `MegaGraph` + schedule.
+
+    Strictly separates `evidence_kind="analytical_estimate"` from Lean-certified
+    model bounds (`certified_model_bound`) and physical GPU measurements
+    (`physical_measurement`).
+    """
+    graph_name: str
+    arch: str
+    scheduling_mode: str
+    num_ctas: int
+    num_layers: int
+    evidence_kind: str                          # Always "analytical_estimate" here
+    critical_path_us: float
+    total_work_us: float
+    sync_overhead_us: float
+    inter_task_comm_bytes: int
+    standalone_baseline_us: float               # Estimated standalone multi-kernel + launch overhead
+    predicted_speedup_vs_standalone: float
+    bottleneck_regime: str                      # "memory_bound" | "compute_bound" | "sync_bound" | "occupancy_bound"
+    max_tile_regs: int
+    max_tile_smem_bytes: int
+    estimated_blocks_per_sm: int
+    per_node: Tuple[MegaNodeCost, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "graph_name": self.graph_name,
+            "arch": self.arch,
+            "scheduling_mode": self.scheduling_mode,
+            "num_ctas": self.num_ctas,
+            "num_layers": self.num_layers,
+            "evidence_kind": self.evidence_kind,
+            "critical_path_us": round(self.critical_path_us, 3),
+            "total_work_us": round(self.total_work_us, 3),
+            "sync_overhead_us": round(self.sync_overhead_us, 3),
+            "inter_task_comm_bytes": self.inter_task_comm_bytes,
+            "standalone_baseline_us": round(self.standalone_baseline_us, 3),
+            "predicted_speedup_vs_standalone": round(self.predicted_speedup_vs_standalone, 4),
+            "bottleneck_regime": self.bottleneck_regime,
+            "max_tile_regs": self.max_tile_regs,
+            "max_tile_smem_bytes": self.max_tile_smem_bytes,
+            "estimated_blocks_per_sm": self.estimated_blocks_per_sm,
+            "per_node": [asdict(n) for n in self.per_node],
+        }
+
+
+def predict_megakernel_cost(
+    graph: Any,
+    dims: Dict[str, int],
+    hw: HardwareSpec,
+    *,
+    tile_contracts: Optional[Dict[str, Dict[str, Any]]] = None,
+    scheduling_mode: str = "static",
+    num_ctas: Optional[int] = None,
+    launch_overhead_us: float = 4.5,
+) -> MegaCostPrediction:
+    """Analytical compositional cost model over `MegaGraph` + `HardwareSpec`.
+
+    Models per-node compute/memory/register/SMEM occupancy, cross-CTA
+    release/acquire sync latency, DAG critical path, L2/GMEM inter-task
+    communication traffic, and multi-layer launch-overhead amortisation.
+    """
+    topo = graph.validate()
+    nmap = graph.node_map()
+    bmap = graph.buffer_map()
+    contracts = tile_contracts or {}
+
+    def _eval_d(v: Any) -> int:
+        if isinstance(v, int):
+            return max(1, v)
+        s = str(v).strip()
+        if s.lstrip("-").isdigit():
+            return max(1, int(s))
+        if s in dims:
+            return max(1, int(dims[s]))
+        ns = {"__builtins__": {}, "cdiv": lambda a, b: (int(a) + int(b) - 1) // max(1, int(b))}
+        ns.update({k: int(val) for k, val in dims.items()})
+        return max(1, int(eval(s, ns, {})))
+
+    max_regs = 32
+    max_smem = 0
+    block_threads = 128
+    for c in contracts.values():
+        max_regs = max(max_regs, int(c.get("est_regs_per_thread", 32)))
+        max_smem = max(max_smem, int(c.get("smem_bytes", 0)))
+        block_threads = int(c.get("block_threads", block_threads))
+
+    # Linked-kernel occupancy is constrained by the worst-case tile register & SMEM footprint
+    regs_per_cta = max(1, block_threads * max_regs)
+    blks_by_regs = max(1, int(getattr(hw, "max_regs_per_block", 65536)) // regs_per_cta)
+    blks_by_thr = max(1, int(hw.max_threads_per_sm) // max(1, block_threads))
+    blks_by_smem = max(1, int(hw.max_smem_per_sm) // max(1, max_smem)) if max_smem > 0 else int(hw.max_blocks_per_sm)
+    est_blks_per_sm = max(1, min(int(hw.max_blocks_per_sm), blks_by_regs, blks_by_thr, blks_by_smem))
+    eff_ctas = int(num_ctas) if (num_ctas is not None and num_ctas > 0) else (est_blks_per_sm * max(1, int(hw.sm_count)))
+
+    bw_bytes_per_us = max(1.0, float(hw.hbm_bandwidth_gbps) * 1e3)  # GB/s == bytes/ns -> *1e3 = bytes/us
+    peak_flops_per_us = max(1.0, float(hw.bf16_tflops or hw.fp32_tflops or 10.0) * 1e6)
+
+    # Cross-CTA sync cost model (GPU-scope fence + atomicAdd + spin latency)
+    per_edge_sync_us = 1.2 if scheduling_mode == "static" else 1.8
+    in_dep_count: Dict[str, int] = {nid: 0 for nid in topo}
+    inter_task_bytes = 0
+    for e in graph.edges:
+        if e.kind == "tile_dep":
+            in_dep_count[e.dst_node] += 1
+            buf = bmap[e.buffer]
+            inter_task_bytes += buf.num_bytes_concrete(dims)
+
+    num_layers = 1
+    loop_nodes: set[str] = set()
+    for lp in graph.layer_loops:
+        num_layers = max(num_layers, _eval_d(lp.num_layers_dim))
+        loop_nodes.update(lp.body_node_ids)
+
+    node_costs: List[MegaNodeCost] = []
+    node_cost_map: Dict[str, MegaNodeCost] = {}
+    for nid in topo:
+        n = nmap[nid]
+        gx, gy, gz = _eval_d(n.grid_dims[0]), _eval_d(n.grid_dims[1]), _eval_d(n.grid_dims[2])
+        ntiles = gx * gy * gz
+        n_bytes = 0
+        for b_bind in list(n.input_bindings.values()) + list(n.output_bindings.values()):
+            n_bytes += bmap[b_bind.buffer].num_bytes_concrete(dims)
+        # Wave quantization across persistent CTAs
+        waves = math.ceil(ntiles / max(1, eff_ctas))
+        util = min(1.0, float(ntiles) / max(1.0, float(waves * eff_ctas)))
+        # Approximate compute intensity from bytes (conservative 4 ops/byte baseline unless GEMM-like)
+        c_dict = contracts.get(n.op_name, {})
+        est_r = int(c_dict.get("est_regs_per_thread", max_regs))
+        est_sm = int(c_dict.get("smem_bytes", 0))
+        mem_us = (n_bytes / bw_bytes_per_us) / max(0.25, util)
+        # Estimate FLOPs conservatively from input/output volume
+        flops = float(n_bytes) * 8.0
+        comp_us = (flops / peak_flops_per_us) / max(0.25, util)
+        sync_us = per_edge_sync_us * in_dep_count[nid]
+        tot_us = max(mem_us, comp_us) + sync_us
+        nc = MegaNodeCost(
+            node_id=nid,
+            op_name=n.op_name,
+            num_tiles=ntiles,
+            compute_us=comp_us,
+            memory_us=mem_us,
+            sync_us=sync_us,
+            total_us=tot_us,
+            bytes_transferred=n_bytes,
+            est_regs=est_r,
+            smem_bytes=est_sm,
+            occupancy_blocks_per_sm=est_blks_per_sm,
+        )
+        node_costs.append(nc)
+        node_cost_map[nid] = nc
+
+    # Critical path across single layer / DAG via longest-path DP
+    dp: Dict[str, float] = {}
+    preds: Dict[str, List[str]] = {nid: [] for nid in topo}
+    for e in graph.edges:
+        preds[e.dst_node].append(e.src_node)
+    for nid in topo:
+        pmax = max((dp[p] for p in preds[nid]), default=0.0)
+        dp[nid] = pmax + node_cost_map[nid].total_us
+
+    single_pass_cp = max(dp.values(), default=0.0)
+    layer_mult = float(num_layers) if loop_nodes else 1.0
+    total_cp_us = launch_overhead_us + single_pass_cp * layer_mult
+    total_work_us = sum(nc.total_us for nc in node_costs) * layer_mult
+    total_sync_us = sum(nc.sync_us for nc in node_costs) * layer_mult
+
+    # Standalone multi-kernel baseline: every node pays kernel launch overhead + GMEM round-trip
+    standalone_launches = len(topo) * (num_layers if loop_nodes else 1)
+    standalone_us = standalone_launches * launch_overhead_us + sum(
+        max(nc.memory_us, nc.compute_us) for nc in node_costs
+    ) * layer_mult
+    speedup = standalone_us / max(1e-6, total_cp_us)
+
+    sum_mem = sum(nc.memory_us for nc in node_costs)
+    sum_comp = sum(nc.compute_us for nc in node_costs)
+    sum_sync = sum(nc.sync_us for nc in node_costs)
+    if est_blks_per_sm <= 1 and max_regs >= 128:
+        regime = "occupancy_bound"
+    elif sum_sync > 0.35 * max(1e-6, sum_mem + sum_comp):
+        regime = "sync_bound"
+    elif sum_mem >= sum_comp:
+        regime = "memory_bound"
+    else:
+        regime = "compute_bound"
+
+    return MegaCostPrediction(
+        graph_name=graph.name,
+        arch=hw.arch,
+        scheduling_mode=scheduling_mode,
+        num_ctas=eff_ctas,
+        num_layers=num_layers,
+        evidence_kind="analytical_estimate",
+        critical_path_us=total_cp_us,
+        total_work_us=total_work_us,
+        sync_overhead_us=total_sync_us,
+        inter_task_comm_bytes=inter_task_bytes * (num_layers if loop_nodes else 1),
+        standalone_baseline_us=standalone_us,
+        predicted_speedup_vs_standalone=speedup,
+        bottleneck_regime=regime,
+        max_tile_regs=max_regs,
+        max_tile_smem_bytes=max_smem,
+        estimated_blocks_per_sm=est_blks_per_sm,
+        per_node=tuple(node_costs),
+    )
+
+
+@dataclass(frozen=True)
+class MegaTelemetrySummary:
+    """Aggregated physical GPU telemetry summary from `BeanMegaTelemetryRecord` arrays."""
+    evidence_kind: str                          # Always "physical_measurement"
+    num_records: int
+    total_wall_cycles: int
+    total_active_cycles: int
+    total_wait_cycles: int
+    wait_fraction: float
+    cta_load_balance_ratio: float               # min_cta_cycles / max_cta_cycles
+    per_node_avg_cycles: Dict[int, float]
+    per_cta_task_counts: Dict[int, int]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "evidence_kind": self.evidence_kind,
+            "num_records": self.num_records,
+            "total_wall_cycles": self.total_wall_cycles,
+            "total_active_cycles": self.total_active_cycles,
+            "total_wait_cycles": self.total_wait_cycles,
+            "wait_fraction": round(self.wait_fraction, 6),
+            "cta_load_balance_ratio": round(self.cta_load_balance_ratio, 6),
+            "per_node_avg_cycles": {str(k): round(v, 2) for k, v in sorted(self.per_node_avg_cycles.items())},
+            "per_cta_task_counts": {str(k): v for k, v in sorted(self.per_cta_task_counts.items())},
+        }
+
+
+def summarize_mega_telemetry(records: Sequence[Dict[str, int]]) -> MegaTelemetrySummary:
+    """Aggregate raw per-task GPU `clock64()` telemetry records."""
+    if not records:
+        return MegaTelemetrySummary(
+            evidence_kind="physical_measurement",
+            num_records=0,
+            total_wall_cycles=0,
+            total_active_cycles=0,
+            total_wait_cycles=0,
+            wait_fraction=0.0,
+            cta_load_balance_ratio=1.0,
+            per_node_avg_cycles={},
+            per_cta_task_counts={},
+        )
+    min_s = min(int(r["start_cycle"]) for r in records)
+    max_e = max(int(r["end_cycle"]) for r in records)
+    wall = max(0, max_e - min_s)
+    tot_act = 0
+    tot_wait = 0
+    by_node: Dict[int, List[int]] = {}
+    by_cta_cyc: Dict[int, int] = {}
+    by_cta_cnt: Dict[int, int] = {}
+    for r in records:
+        dur = max(0, int(r["end_cycle"]) - int(r["start_cycle"]))
+        w = max(0, int(r.get("wait_cycles", 0)))
+        nid = int(r["node_idx"])
+        cid = int(r["cta_id"])
+        tot_act += dur
+        tot_wait += w
+        by_node.setdefault(nid, []).append(dur)
+        by_cta_cyc[cid] = by_cta_cyc.get(cid, 0) + dur
+        by_cta_cnt[cid] = by_cta_cnt.get(cid, 0) + 1
+
+    per_node_avg = {nid: sum(vs) / float(len(vs)) for nid, vs in by_node.items()}
+    cta_vals = list(by_cta_cyc.values())
+    balance = (min(cta_vals) / float(max(cta_vals))) if (cta_vals and max(cta_vals) > 0) else 1.0
+    wait_frac = tot_wait / float(max(1, tot_act + tot_wait))
+    return MegaTelemetrySummary(
+        evidence_kind="physical_measurement",
+        num_records=len(records),
+        total_wall_cycles=wall,
+        total_active_cycles=tot_act,
+        total_wait_cycles=tot_wait,
+        wait_fraction=wait_frac,
+        cta_load_balance_ratio=balance,
+        per_node_avg_cycles=per_node_avg,
+        per_cta_task_counts=by_cta_cnt,
+    )
+

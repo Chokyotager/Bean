@@ -992,6 +992,472 @@ extern "C" __global__ void {kernel_name}(
 """
 
 
+def emit_fp4_decode_gemv_cuda(
+    mode: str = "nvfp4",
+    split_k: int = 1,
+    kernel_name: str = "bean_fp4_decode_gemv",
+    warps_per_cta: int = 4,
+    m_tile: int = 4,
+    target_hw: Optional[GpuHardwareInfo] = None,
+    require_native_hw: bool = False,
+    include_host_launcher: bool = False,
+) -> str:
+    """Emit a high-bandwidth Split-K Decode GEMV / Skinny GEMM (`M = 1..16`) CUDA kernel
+    for NVFP4 (`block_size=16`, UE4M3 scales + FP32 `global_scale`) or MXFP4
+    (`block_size=32`, E8M0 scales).
+
+    Features:
+      - 128-bit vectorized `uint4` packed FP4 weight/activation loads along `K` with
+        16B alignment guards and clean 64-bit/byte tail handling for odd `K / 16` blocks.
+      - Register-blocked `m_tile` rows per CTA (default 4) so each 128-bit weight vector
+        is loaded once and reused across up to `m_tile` activation rows in registers.
+      - In-register block-scaled E2M1 dequantization (UE4M3 for NVFP4, E8M0 for MXFP4)
+        with 0 B local-memory register spills.
+      - Warp-butterfly `__shfl_xor_sync` K-reduction across all 32 warp lanes.
+      - Optional Split-K (`split_k > 1`) across `blockIdx.z` with FP32 `atomicAdd`.
+      - Blackwell `sm_120+` native block-scaled MMA branch + portable `<sm_120`
+        high-bandwidth CUDA path executable on RTX 3090 (`sm_86`) and GTX 1070 Ti (`sm_61`).
+    """
+    m = (mode or "").strip().lower()
+    if m not in ("mxfp4", "nvfp4"):
+        raise ValueError(f"mode must be 'mxfp4' or 'nvfp4', got {mode!r}")
+    sk = int(split_k)
+    if sk < 1:
+        raise ValueError(f"split_k must be >= 1, got {split_k!r}")
+    w_cta = int(warps_per_cta)
+    if w_cta not in (1, 2, 4, 8, 16):
+        raise ValueError(f"warps_per_cta must be in {{1, 2, 4, 8, 16}}, got {warps_per_cta!r}")
+    mt = int(m_tile)
+    if mt < 1 or mt > 16:
+        raise ValueError(f"m_tile must be in [1, 16], got {m_tile!r}")
+    if require_native_hw and target_hw is not None:
+        validate_fp4_mma_capability(target_hw, mode=m)
+
+    block_size = MXFP4_BLOCK_SIZE if m == "mxfp4" else NVFP4_BLOCK_SIZE
+    bytes_per_block = block_size // 2
+    thr_cta = w_cta * 32
+    if m == "nvfp4":
+        ptx_mma = (
+            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X."
+            "m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3"
+        )
+        scale_decode_fn = "bean_decode_ue4m3"
+        scales_per_k64 = 4
+        scale_id_byte = "0x38u"
+        is_nvfp4 = 1
+    else:
+        ptx_mma = (
+            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X."
+            "m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0"
+        )
+        scale_decode_fn = "bean_decode_e8m0"
+        scales_per_k64 = 2
+        scale_id_byte = "0x7Fu"
+        is_nvfp4 = 0
+
+    store_expr = (
+        "atomicAdd(&C[(size_t)(m_base + rm) * N + n], val);"
+        if sk > 1
+        else "C[(size_t)(m_base + rm) * N + n] = val;"
+    )
+    memset_stmt = (
+        "    if ((err = cudaMemset(dC, 0, c_bytes)) != cudaSuccess) "
+        "{ cudaFree(dA); cudaFree(dB); cudaFree(dSA); cudaFree(dSB); cudaFree(dC); return (int)err; }\n"
+        if sk > 1
+        else ""
+    )
+
+    host_launcher = ""
+    if include_host_launcher:
+        host_launcher = f"""
+extern "C" void {kernel_name}_cpu(
+    const uint8_t* A_fp4,
+    const uint8_t* A_scales,
+    const uint8_t* B_fp4,
+    const uint8_t* B_scales,
+    float* C,
+    int M, int N, int K,
+    float global_scale)
+{{
+    const int block_size = {block_size};
+    const int bytes_per_block = {bytes_per_block};
+    const int num_blocks = K / block_size;
+    const int k_bytes = K / 2;
+    for (int m = 0; m < M; ++m) {{
+        for (int n = 0; n < N; ++n) {{
+            float acc = 0.0f;
+            const uint8_t* a_row = A_fp4 + (size_t)m * k_bytes;
+            const uint8_t* b_row = B_fp4 + (size_t)n * k_bytes;
+            const uint8_t* sa_row = A_scales + (size_t)m * num_blocks;
+            const uint8_t* sb_row = B_scales + (size_t)n * num_blocks;
+            for (int blk = 0; blk < num_blocks; ++blk) {{
+                float block_dot = 0.0f;
+                const int base = blk * bytes_per_block;
+                for (int j = 0; j < bytes_per_block; ++j) {{
+                    const uint8_t ab = a_row[base + j];
+                    const uint8_t bb = b_row[base + j];
+                    block_dot += bean_decode_e2m1(ab & 0xFu) * bean_decode_e2m1(bb & 0xFu);
+                    block_dot += bean_decode_e2m1((ab >> 4) & 0xFu) * bean_decode_e2m1((bb >> 4) & 0xFu);
+                }}
+                const float sc = {scale_decode_fn}(sa_row[blk]) * {scale_decode_fn}(sb_row[blk]);
+                acc += block_dot * sc;
+            }}
+            C[(size_t)m * N + n] = acc * global_scale;
+        }}
+    }}
+}}
+
+#ifdef __CUDACC__
+extern "C" int launch_{kernel_name}(
+    const uint8_t* hA_fp4,
+    const uint8_t* hA_scales,
+    const uint8_t* hB_fp4,
+    const uint8_t* hB_scales,
+    float* hC,
+    int M, int N, int K,
+    float global_scale,
+    int device_id,
+    float* out_elapsed_ms)
+{{
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return (int)err;
+    const size_t a_bytes = (size_t)M * (K / 2);
+    const size_t b_bytes = (size_t)N * (K / 2);
+    const size_t sa_bytes = (size_t)M * (K / {block_size});
+    const size_t sb_bytes = (size_t)N * (K / {block_size});
+    const size_t c_bytes = (size_t)M * N * sizeof(float);
+
+    uint8_t *dA = nullptr, *dB = nullptr, *dSA = nullptr, *dSB = nullptr;
+    float *dC = nullptr;
+    if ((err = cudaMalloc(&dA, a_bytes)) != cudaSuccess) return (int)err;
+    if ((err = cudaMalloc(&dB, b_bytes)) != cudaSuccess) {{ cudaFree(dA); return (int)err; }}
+    if ((err = cudaMalloc(&dSA, sa_bytes)) != cudaSuccess) {{ cudaFree(dA); cudaFree(dB); return (int)err; }}
+    if ((err = cudaMalloc(&dSB, sb_bytes)) != cudaSuccess) {{ cudaFree(dA); cudaFree(dB); cudaFree(dSA); return (int)err; }}
+    if ((err = cudaMalloc(&dC, c_bytes)) != cudaSuccess) {{ cudaFree(dA); cudaFree(dB); cudaFree(dSA); cudaFree(dSB); return (int)err; }}
+
+    cudaMemcpy(dA, hA_fp4, a_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dB, hB_fp4, b_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dSA, hA_scales, sa_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dSB, hB_scales, sb_bytes, cudaMemcpyHostToDevice);
+{memset_stmt}
+    dim3 block({thr_cta}, 1, 1);
+    dim3 grid((N + {w_cta - 1}) / {w_cta}, (M + {mt - 1}) / {mt}, {sk});
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+    cudaEventRecord(ev0);
+    {kernel_name}<<<grid, block>>>(dA, dSA, dB, dSB, dC, M, N, K, global_scale);
+    cudaEventRecord(ev1);
+    err = cudaGetLastError();
+    if (err == cudaSuccess) err = cudaDeviceSynchronize();
+    if (err == cudaSuccess && out_elapsed_ms != nullptr) {{
+        cudaEventElapsedTime(out_elapsed_ms, ev0, ev1);
+    }}
+    if (err == cudaSuccess) {{
+        err = cudaMemcpy(hC, dC, c_bytes, cudaMemcpyDeviceToHost);
+    }}
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaFree(dA); cudaFree(dB); cudaFree(dSA); cudaFree(dSB); cudaFree(dC);
+    return (int)err;
+}}
+#endif
+"""
+
+    return f"""// Auto-generated by Bean (bean_fp4.py) — Decode GEMV / Skinny GEMM
+// mode={m.upper()}, block_size={block_size}, split_k={sk}, warps_per_cta={w_cta}, m_tile={mt}
+// Blackwell native PTX: {ptx_mma}
+#include <stdint.h>
+#include <stddef.h>
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#define BEAN_HD __host__ __device__ __forceinline__
+#else
+#define BEAN_HD static inline
+#endif
+
+BEAN_HD float bean_decode_e2m1(uint32_t code) {{
+    static const float lut[16] = {{
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    }};
+    return lut[code & 0xFu];
+}}
+
+BEAN_HD float bean_decode_e8m0(uint8_t e) {{
+    if (e == 255u) return 0.0f;
+    uint32_t bits = (e == 0u) ? 0x00400000u : ((uint32_t)e << 23);
+    union {{ uint32_t u; float f; }} cvt;
+    cvt.u = bits;
+    return cvt.f;
+}}
+
+BEAN_HD float bean_decode_ue4m3(uint8_t b) {{
+    const uint32_t exp = (b >> 3) & 0xFu;
+    const uint32_t mant = b & 0x7u;
+    if (exp == 0xFu && mant == 0x7u) return 0.0f;
+    if (exp == 0u) {{
+        return (float)mant * (1.0f / 512.0f);
+    }}
+    const uint32_t f32_exp = (exp + 120u) << 23;
+    const uint32_t f32_mant = mant << 20;
+    union {{ uint32_t u; float f; }} cvt;
+    cvt.u = f32_exp | f32_mant;
+    return cvt.f;
+}}
+
+BEAN_HD float bean_fp4_dot_u32(uint32_t a_pack, uint32_t b_pack) {{
+    float s = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {{
+        const float fa = bean_decode_e2m1((a_pack >> (i * 4)) & 0xFu);
+        const float fb = bean_decode_e2m1((b_pack >> (i * 4)) & 0xFu);
+        s = fmaf(fa, fb, s);
+    }}
+    return s;
+}}
+
+BEAN_HD float bean_fp4_dot_bytes(const uint8_t* a_ptr, const uint8_t* b_ptr, int nbytes) {{
+    float s = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < nbytes; ++j) {{
+        const uint8_t ab = a_ptr[j];
+        const uint8_t bb = b_ptr[j];
+        s = fmaf(bean_decode_e2m1(ab & 0xFu), bean_decode_e2m1(bb & 0xFu), s);
+        s = fmaf(bean_decode_e2m1((ab >> 4) & 0xFu), bean_decode_e2m1((bb >> 4) & 0xFu), s);
+    }}
+    return s;
+}}
+
+#ifdef __CUDACC__
+extern "C" __global__ void __launch_bounds__({thr_cta}) {kernel_name}(
+    const uint8_t* __restrict__ A_fp4,
+    const uint8_t* __restrict__ A_scales,
+    const uint8_t* __restrict__ B_fp4,
+    const uint8_t* __restrict__ B_scales,
+    float* __restrict__ C,
+    int M, int N, int K,
+    float global_scale)
+{{
+    constexpr int M_TILE = {mt};
+    constexpr int WARPS_PER_CTA = {w_cta};
+    constexpr int BLOCK_SIZE = {block_size};
+    constexpr int BYTES_PER_BLOCK = {bytes_per_block};
+    constexpr int SPLIT_K = {sk};
+    constexpr int IS_NVFP4 = {is_nvfp4};
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n = (int)blockIdx.x * WARPS_PER_CTA + wid;
+    const int m_base = (int)blockIdx.y * M_TILE;
+    if (n >= N || m_base >= M) return;
+
+    const int m_rem = (m_base + M_TILE <= M) ? M_TILE : (M - m_base);
+    const int k_bytes = K >> 1;
+    const int num_blocks = K / BLOCK_SIZE;
+
+    const int sk_id = (SPLIT_K > 1) ? (int)blockIdx.z : 0;
+    const int raw_per = (num_blocks + SPLIT_K - 1) / SPLIT_K;
+    // For NVFP4 (block=16), align split-K slice starts to 2 blocks (= 16 bytes = uint4)!
+    const int blk_per = (IS_NVFP4 && SPLIT_K > 1) ? ((raw_per + 1) & ~1) : raw_per;
+    const int blk_beg = sk_id * blk_per;
+    const int blk_end = (blk_beg + blk_per < num_blocks) ? (blk_beg + blk_per) : num_blocks;
+    if (blk_beg >= blk_end) return;
+
+    const uint8_t* b_row = B_fp4 + (size_t)n * k_bytes;
+    const uint8_t* sb_row = B_scales + (size_t)n * num_blocks;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    // Native consumer Blackwell (sm_120a) warp-level block-scaled FP4 MMA decode path
+    // when K slice is 64-element aligned; falls through to 128-bit in-register path on tails.
+    if ((((blk_end - blk_beg) * BLOCK_SIZE) & 63) == 0 && ((blk_beg * BLOCK_SIZE) & 63) == 0) {{
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        const int k_start = blk_beg * BLOCK_SIZE;
+        const int k_stop = blk_end * BLOCK_SIZE;
+        for (int k = k_start; k < k_stop; k += 64) {{
+            const int row_a0 = m_base + (lane >> 2);
+            const int row_a1 = row_a0 + 8;
+            const int kb_off = (k >> 1) + (lane & 3) * 4;
+            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+            uint32_t b0 = 0u, b1 = 0u;
+            if (row_a0 < m_base + m_rem && kb_off + 19 < k_bytes) {{
+                a0 = *reinterpret_cast<const uint32_t*>(A_fp4 + (size_t)row_a0 * k_bytes + kb_off);
+                a2 = *reinterpret_cast<const uint32_t*>(A_fp4 + (size_t)row_a0 * k_bytes + kb_off + 16);
+            }}
+            if (row_a1 < m_base + m_rem && kb_off + 19 < k_bytes) {{
+                a1 = *reinterpret_cast<const uint32_t*>(A_fp4 + (size_t)row_a1 * k_bytes + kb_off);
+                a3 = *reinterpret_cast<const uint32_t*>(A_fp4 + (size_t)row_a1 * k_bytes + kb_off + 16);
+            }}
+            if (lane < 4 && kb_off + 19 < k_bytes) {{
+                b0 = *reinterpret_cast<const uint32_t*>(b_row + kb_off);
+                b1 = *reinterpret_cast<const uint32_t*>(b_row + kb_off + 16);
+            }}
+            const int blk_idx = k / BLOCK_SIZE;
+            uint32_t sfa = 0u, sfb = 0u;
+            #pragma unroll
+            for (int sb = 0; sb < {scales_per_k64}; ++sb) {{
+                uint32_t sa_b = (row_a0 < m_base + m_rem && blk_idx + sb < num_blocks)
+                    ? (uint32_t)A_scales[(size_t)row_a0 * num_blocks + blk_idx + sb] : {scale_id_byte};
+                uint32_t sb_b = (blk_idx + sb < num_blocks)
+                    ? (uint32_t)sb_row[blk_idx + sb] : {scale_id_byte};
+                sfa |= (sa_b << (sb * 8));
+                sfb |= (sb_b << (sb * 8));
+            }}
+            asm volatile(
+                "{ptx_mma} "
+                "{{%0, %1, %2, %3}}, {{%4, %5, %6, %7}}, {{%8, %9}}, {{%0, %1, %2, %3}}, %10, {{0, 0}}, %11, {{0, 0}};"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
+            );
+        }}
+        if ((lane & 3) == 0) {{
+            const int rm0 = lane >> 2;
+            if (rm0 < m_rem) {{
+                const int rm = rm0;
+                const float val = d0 * global_scale;
+                {store_expr}
+            }}
+            const int rm1 = rm0 + 8;
+            if (rm1 < m_rem) {{
+                const int rm = rm1;
+                const float val = d2 * global_scale;
+                {store_expr}
+            }}
+        }}
+        return;
+    }}
+#endif
+
+    // Portable high-bandwidth <sm_120 (RTX 3090 sm_86, GTX 1070 Ti sm_61, & tail) path:
+    // 128-bit uint4 vectorized packed FP4 loads + in-register block-scaled dequant + warp butterfly!
+    float acc[M_TILE];
+    #pragma unroll
+    for (int rm = 0; rm < M_TILE; ++rm) acc[rm] = 0.0f;
+
+    uintptr_t align_or = reinterpret_cast<uintptr_t>(b_row);
+    #pragma unroll
+    for (int rm = 0; rm < M_TILE; ++rm) {{
+        if (rm < m_rem) {{
+            align_or |= reinterpret_cast<uintptr_t>(A_fp4 + (size_t)(m_base + rm) * k_bytes);
+        }}
+    }}
+    const bool aligned_16 = ((align_or & 15u) == 0u);
+
+    if (IS_NVFP4) {{
+        // NVFP4: 16 elements = 8 bytes per block -> 1 uint4 (16 bytes) = 2 NVFP4 blocks!
+        if (aligned_16) {{
+            const int pair_beg = blk_beg >> 1;
+            const int pair_end = blk_end >> 1;
+            const uint4* b_u4 = reinterpret_cast<const uint4*>(b_row);
+            for (int p = pair_beg + lane; p < pair_end; p += 32) {{
+                const uint4 bv = b_u4[p];
+                const int b0 = p << 1;
+                const float sb0 = {scale_decode_fn}(sb_row[b0]);
+                const float sb1 = {scale_decode_fn}(sb_row[b0 + 1]);
+                #pragma unroll
+                for (int rm = 0; rm < M_TILE; ++rm) {{
+                    if (rm < m_rem) {{
+                        const uint4* a_u4 = reinterpret_cast<const uint4*>(A_fp4 + (size_t)(m_base + rm) * k_bytes);
+                        const uint8_t* sa_row = A_scales + (size_t)(m_base + rm) * num_blocks;
+                        const uint4 av = a_u4[p];
+                        const float dot0 = bean_fp4_dot_u32(av.x, bv.x) + bean_fp4_dot_u32(av.y, bv.y);
+                        const float dot1 = bean_fp4_dot_u32(av.z, bv.z) + bean_fp4_dot_u32(av.w, bv.w);
+                        acc[rm] = fmaf(dot0, {scale_decode_fn}(sa_row[b0]) * sb0, acc[rm]);
+                        acc[rm] = fmaf(dot1, {scale_decode_fn}(sa_row[b0 + 1]) * sb1, acc[rm]);
+                    }}
+                }}
+            }}
+            const int tail_blk = pair_end << 1;
+            if (tail_blk < blk_end && lane == 0) {{
+                const float sb = {scale_decode_fn}(sb_row[tail_blk]);
+                const uint8_t* bp = b_row + (size_t)tail_blk * BYTES_PER_BLOCK;
+                #pragma unroll
+                for (int rm = 0; rm < M_TILE; ++rm) {{
+                    if (rm < m_rem) {{
+                        const uint8_t* ap = A_fp4 + (size_t)(m_base + rm) * k_bytes + (size_t)tail_blk * BYTES_PER_BLOCK;
+                        const float sa = {scale_decode_fn}(A_scales[(size_t)(m_base + rm) * num_blocks + tail_blk]);
+                        const float dot = bean_fp4_dot_bytes(ap, bp, BYTES_PER_BLOCK);
+                        acc[rm] = fmaf(dot, sa * sb, acc[rm]);
+                    }}
+                }}
+            }}
+        }} else {{
+            // Unaligned row start fallback (e.g. odd row when K % 32 == 16): exact 8-byte block loads
+            for (int blk = blk_beg + lane; blk < blk_end; blk += 32) {{
+                const float sb = {scale_decode_fn}(sb_row[blk]);
+                const uint8_t* bp = b_row + (size_t)blk * BYTES_PER_BLOCK;
+                #pragma unroll
+                for (int rm = 0; rm < M_TILE; ++rm) {{
+                    if (rm < m_rem) {{
+                        const uint8_t* ap = A_fp4 + (size_t)(m_base + rm) * k_bytes + (size_t)blk * BYTES_PER_BLOCK;
+                        const float sa = {scale_decode_fn}(A_scales[(size_t)(m_base + rm) * num_blocks + blk]);
+                        const float dot = bean_fp4_dot_bytes(ap, bp, BYTES_PER_BLOCK);
+                        acc[rm] = fmaf(dot, sa * sb, acc[rm]);
+                    }}
+                }}
+            }}
+        }}
+    }} else {{
+        // MXFP4: 32 elements = 16 bytes per block -> 1 uint4 (16 bytes) = 1 MXFP4 block!
+        if (aligned_16) {{
+            const uint4* b_u4 = reinterpret_cast<const uint4*>(b_row);
+            for (int blk = blk_beg + lane; blk < blk_end; blk += 32) {{
+                const uint4 bv = b_u4[blk];
+                const float sb = {scale_decode_fn}(sb_row[blk]);
+                #pragma unroll
+                for (int rm = 0; rm < M_TILE; ++rm) {{
+                    if (rm < m_rem) {{
+                        const uint4* a_u4 = reinterpret_cast<const uint4*>(A_fp4 + (size_t)(m_base + rm) * k_bytes);
+                        const float sa = {scale_decode_fn}(A_scales[(size_t)(m_base + rm) * num_blocks + blk]);
+                        const uint4 av = a_u4[blk];
+                        const float dot = (bean_fp4_dot_u32(av.x, bv.x) + bean_fp4_dot_u32(av.y, bv.y))
+                                        + (bean_fp4_dot_u32(av.z, bv.z) + bean_fp4_dot_u32(av.w, bv.w));
+                        acc[rm] = fmaf(dot, sa * sb, acc[rm]);
+                    }}
+                }}
+            }}
+        }} else {{
+            for (int blk = blk_beg + lane; blk < blk_end; blk += 32) {{
+                const float sb = {scale_decode_fn}(sb_row[blk]);
+                const uint8_t* bp = b_row + (size_t)blk * BYTES_PER_BLOCK;
+                #pragma unroll
+                for (int rm = 0; rm < M_TILE; ++rm) {{
+                    if (rm < m_rem) {{
+                        const uint8_t* ap = A_fp4 + (size_t)(m_base + rm) * k_bytes + (size_t)blk * BYTES_PER_BLOCK;
+                        const float sa = {scale_decode_fn}(A_scales[(size_t)(m_base + rm) * num_blocks + blk]);
+                        const float dot = bean_fp4_dot_bytes(ap, bp, BYTES_PER_BLOCK);
+                        acc[rm] = fmaf(dot, sa * sb, acc[rm]);
+                    }}
+                }}
+            }}
+        }}
+    }}
+
+    // Warp-butterfly K reduction across all 32 lanes
+    #pragma unroll
+    for (int rm = 0; rm < M_TILE; ++rm) {{
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {{
+            acc[rm] += __shfl_xor_sync(0xFFFFFFFFu, acc[rm], off);
+        }}
+    }}
+
+    if (lane == 0) {{
+        #pragma unroll
+        for (int rm = 0; rm < M_TILE; ++rm) {{
+            if (rm < m_rem) {{
+                const float val = acc[rm] * global_scale;
+                {store_expr}
+            }}
+        }}
+    }}
+}}
+#endif
+{host_launcher}
+"""
+
+
 # ============================================================================
 # 3. Hopper sm_90 / sm_90a TMA (`cp.async.bulk.tensor` + `mbarrier`) Lowering
 # ============================================================================
