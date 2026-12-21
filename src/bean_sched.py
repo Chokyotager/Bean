@@ -21,7 +21,305 @@ from bean_lower import (
     lower_typed_program, unwrap_outer_pars,
 )
 from bean_analyze import kernel_ir_fingerprint
-from bean_kir import KIf, KLoop, KStmt, KVecLoadPack, KVecStorePack
+from bean_kir import KDeclArray, KDeclScalar, KDeclSmem, KIf, KLoop, KStmt, KTcMmaGrid, KTcMmaTile, KVecLoadPack, KVecStorePack, KernelModule
+from bean_hw import gpu_info_for_arch
+
+
+# ============================================================================
+# Bean v0.4 Resource-Constrained Lowering: MegaEnvelope
+# ============================================================================
+
+@dataclass(frozen=True)
+class EnvelopeCheckResult:
+    """Pre-compilation feasibility check result (register counts are predictions!)."""
+
+    feasible: bool
+    block_threads: int
+    smem_bytes: int
+    est_regs_per_thread: int                    # Analytical pre-compilation prediction only
+    is_reg_prediction: bool = True
+    reasons: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "feasible": self.feasible,
+            "block_threads": self.block_threads,
+            "smem_bytes": self.smem_bytes,
+            "est_regs_per_thread": self.est_regs_per_thread,
+            "is_reg_prediction": self.is_reg_prediction,
+            "reasons": list(self.reasons),
+        }
+
+
+@dataclass(frozen=True)
+class EnvelopePostCompileReport:
+    """Post-compilation hardware resource validation from real `nvcc --ptxas-options=-v`."""
+
+    compliant: bool
+    compiled: bool
+    arch: str
+    kernel_name: str
+    block_threads: int
+    actual_regs: int
+    max_regs: int
+    actual_spill_bytes: int
+    zero_spill: bool
+    actual_smem_bytes: int                      # dynamic_smem_bytes + ptxas static smem
+    max_smem_bytes: int
+    theoretical_blocks_per_sm: int
+    max_resident_ctas: int
+    reasons: Tuple[str, ...] = ()
+    error: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "compliant": self.compliant,
+            "compiled": self.compiled,
+            "arch": self.arch,
+            "kernel_name": self.kernel_name,
+            "block_threads": self.block_threads,
+            "actual_regs": self.actual_regs,
+            "max_regs": self.max_regs,
+            "actual_spill_bytes": self.actual_spill_bytes,
+            "zero_spill": self.zero_spill,
+            "actual_smem_bytes": self.actual_smem_bytes,
+            "max_smem_bytes": self.max_smem_bytes,
+            "theoretical_blocks_per_sm": self.theoretical_blocks_per_sm,
+            "max_resident_ctas": self.max_resident_ctas,
+            "reasons": list(self.reasons),
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
+class MegaEnvelope:
+    """Uniform CTA geometry and resource budget enforced across a composed megakernel.
+
+    Pre-compilation checks enforce exact `block_threads` and SMEM feasibility, and treat
+    estimated register counts strictly as predictions. Post-compilation validation inspects
+    actual `nvcc --ptxas-options=-v` registers, spills, static+dynamic SMEM, and occupancy.
+    """
+
+    block_threads: int
+    max_regs: int
+    max_smem_bytes: int
+    arch: str = "sm_86"
+    zero_spill: bool = True
+    max_blocks_per_sm: int = 16
+
+    def __post_init__(self) -> None:
+        if self.block_threads <= 0 or (self.block_threads % 32) != 0 or self.block_threads > 1024:
+            raise BeanCompileError(
+                f"MegaEnvelope.block_threads must be a multiple of 32 in [32, 1024], got {self.block_threads}"
+            )
+        if self.max_regs <= 0 or self.max_regs > 255:
+            raise BeanCompileError(f"MegaEnvelope.max_regs must be in [1, 255], got {self.max_regs}")
+        if self.max_smem_bytes < 0:
+            raise BeanCompileError(f"MegaEnvelope.max_smem_bytes must be >= 0, got {self.max_smem_bytes}")
+
+    @classmethod
+    def for_arch(
+        cls,
+        arch: str,
+        *,
+        block_threads: int = 128,
+        max_regs: int = 128,
+        max_smem_bytes: Optional[int] = None,
+        zero_spill: bool = True,
+    ) -> "MegaEnvelope":
+        """Build a hardware-specific `MegaEnvelope` from Bean's unified arch capability table."""
+        info = gpu_info_for_arch(arch)
+        smem_cap = int(info.max_smem_per_block_optin)
+        chosen_smem = min(smem_cap, int(max_smem_bytes)) if max_smem_bytes is not None else min(smem_cap, 49152)
+        return cls(
+            block_threads=int(block_threads),
+            max_regs=int(max_regs),
+            max_smem_bytes=int(chosen_smem),
+            arch=info.arch or arch,
+            zero_spill=bool(zero_spill),
+            max_blocks_per_sm=int(info.max_blocks_per_sm),
+        )
+
+    def suggest_fallback(self) -> "MegaEnvelope":
+        """Graceful fallback envelope relaxing register/spill limits while preserving HW caps."""
+        info = gpu_info_for_arch(self.arch)
+        return MegaEnvelope(
+            block_threads=min(self.block_threads, 128),
+            max_regs=min(255, max(self.max_regs, 168)),
+            max_smem_bytes=min(int(info.max_smem_per_block_optin), max(self.max_smem_bytes, 49152)),
+            arch=self.arch,
+            zero_spill=False,
+            max_blocks_per_sm=self.max_blocks_per_sm,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "block_threads": self.block_threads,
+            "max_regs": self.max_regs,
+            "max_smem_bytes": self.max_smem_bytes,
+            "arch": self.arch,
+            "zero_spill": self.zero_spill,
+            "max_blocks_per_sm": self.max_blocks_per_sm,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "MegaEnvelope":
+        return cls(
+            block_threads=int(d["block_threads"]),
+            max_regs=int(d["max_regs"]),
+            max_smem_bytes=int(d["max_smem_bytes"]),
+            arch=str(d.get("arch", "sm_86")),
+            zero_spill=bool(d.get("zero_spill", True)),
+            max_blocks_per_sm=int(d.get("max_blocks_per_sm", 16)),
+        )
+
+    def check_pre_compile(self, km: KernelModule) -> EnvelopeCheckResult:
+        """Pre-compilation feasibility check against `KernelModule` (regs are analytical predictions)."""
+        reasons: List[str] = []
+        thr = int(km.launch.threads_per_cta)
+        if thr != self.block_threads:
+            reasons.append(f"CTA threads_per_cta={thr} != envelope.block_threads={self.block_threads}")
+
+        # Sum all SMEM declarations (both dynamic & static carved into caller smem_base)
+        smem_bytes = 0
+        est_regs = 24
+
+        def _walk(stmts: List[KStmt]) -> None:
+            nonlocal smem_bytes, est_regs
+            for st in stmts:
+                if isinstance(st, KDeclSmem):
+                    eb = 1 if st.dtype in ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2") else (
+                        2 if st.dtype in ("bf16", "f16") else 4
+                    )
+                    smem_bytes = ((smem_bytes + 127) & ~127) + st.stages * st.elems_per_stage * eb
+                elif isinstance(st, KDeclScalar):
+                    est_regs += 2 if st.dtype == "u64" else 1
+                elif isinstance(st, KDeclArray):
+                    tot = 1
+                    for d in st.dims:
+                        tot *= max(1, int(d))
+                    est_regs += tot
+                elif isinstance(st, KTcMmaGrid):
+                    est_regs += st.wm_tiles * st.wn_tiles * 4 + 16
+                elif isinstance(st, KTcMmaTile):
+                    est_regs += 16
+                elif isinstance(st, KLoop):
+                    _walk(st.body)
+                elif isinstance(st, KIf):
+                    _walk(st.then_body)
+                    _walk(st.else_body)
+
+        _walk(km.body)
+        smem_bytes = max(int(km.launch.dynamic_smem_bytes), ((smem_bytes + 127) & ~127) if smem_bytes > 0 else 0)
+        est_regs = min(255, max(24, est_regs))
+
+        if smem_bytes > self.max_smem_bytes:
+            reasons.append(f"Tile SMEM {smem_bytes} B > envelope.max_smem_bytes={self.max_smem_bytes} B")
+        if self.block_threads * self.max_regs > 65536:
+            reasons.append(
+                f"Envelope block_threads({self.block_threads}) * max_regs({self.max_regs}) > 65536 regs/block"
+            )
+        return EnvelopeCheckResult(
+            feasible=(len(reasons) == 0),
+            block_threads=thr,
+            smem_bytes=smem_bytes,
+            est_regs_per_thread=est_regs,
+            is_reg_prediction=True,
+            reasons=tuple(reasons),
+        )
+
+    def validate_compiled(
+        self,
+        cu_src: str,
+        kernel_name: str,
+        *,
+        dynamic_smem_bytes: int = 0,
+        enforce_maxrregcount: bool = False,
+    ) -> EnvelopePostCompileReport:
+        """Validate ACTUAL post-compilation registers, spills, SMEM, and occupancy via `nvcc`."""
+        from bean_mega_verify import inspect_cuda_ptxas_resources
+
+        rep = inspect_cuda_ptxas_resources(
+            cu_src,
+            kernel_name,
+            arch=self.arch,
+            maxrregcount=(self.max_regs if enforce_maxrregcount else None),
+        )
+        info = gpu_info_for_arch(self.arch)
+        if not rep.compiled:
+            return EnvelopePostCompileReport(
+                compliant=False,
+                compiled=False,
+                arch=self.arch,
+                kernel_name=kernel_name,
+                block_threads=self.block_threads,
+                actual_regs=0,
+                max_regs=self.max_regs,
+                actual_spill_bytes=0,
+                zero_spill=self.zero_spill,
+                actual_smem_bytes=dynamic_smem_bytes,
+                max_smem_bytes=self.max_smem_bytes,
+                theoretical_blocks_per_sm=0,
+                max_resident_ctas=0,
+                reasons=("nvcc compilation failed",),
+                error=rep.error,
+            )
+
+        reasons: List[str] = []
+        tot_smem = int(dynamic_smem_bytes) + int(rep.smem_static_bytes)
+        if rep.registers > self.max_regs:
+            reasons.append(f"Actual registers {rep.registers} > envelope.max_regs {self.max_regs}")
+        if self.zero_spill and rep.total_spill_bytes > 0:
+            reasons.append(f"Spills detected ({rep.total_spill_bytes} B) with zero_spill=True")
+        if tot_smem > self.max_smem_bytes:
+            reasons.append(f"Total SMEM {tot_smem} B > envelope.max_smem_bytes {self.max_smem_bytes} B")
+
+        # Theoretical occupancy (resident CTAs/SM) from real hardware limits
+        # NVIDIA allocates registers per warp rounded up to 8 regs/thread granularity
+        reg_gran = ((max(1, rep.registers) + 7) // 8) * 8
+        blks_regs = max(0, int(info.max_regs_per_block) // max(1, self.block_threads * reg_gran))
+        blks_thr = max(0, int(info.max_threads_per_sm) // max(1, self.block_threads))
+        blks_smem = (
+            max(0, int(info.max_smem_per_sm) // max(1, tot_smem))
+            if tot_smem > 0
+            else int(info.max_blocks_per_sm)
+        )
+        theo_blks = min(int(info.max_blocks_per_sm), self.max_blocks_per_sm, blks_regs, blks_thr, blks_smem)
+        max_res = theo_blks * max(1, int(info.sm_count))
+
+        return EnvelopePostCompileReport(
+            compliant=(len(reasons) == 0),
+            compiled=True,
+            arch=self.arch,
+            kernel_name=kernel_name,
+            block_threads=self.block_threads,
+            actual_regs=rep.registers,
+            max_regs=self.max_regs,
+            actual_spill_bytes=rep.total_spill_bytes,
+            zero_spill=self.zero_spill,
+            actual_smem_bytes=tot_smem,
+            max_smem_bytes=self.max_smem_bytes,
+            theoretical_blocks_per_sm=theo_blks,
+            max_resident_ctas=max_res,
+            reasons=tuple(reasons),
+        )
+
+
+def validate_compiled_mega_envelope(
+    cu_src: str,
+    kernel_name: str,
+    envelope: MegaEnvelope,
+    *,
+    dynamic_smem_bytes: int = 0,
+    enforce_maxrregcount: bool = False,
+) -> EnvelopePostCompileReport:
+    """Convenience wrapper validating a compiled CUDA kernel against `MegaEnvelope`."""
+    return envelope.validate_compiled(
+        cu_src,
+        kernel_name,
+        dynamic_smem_bytes=dynamic_smem_bytes,
+        enforce_maxrregcount=enforce_maxrregcount,
+    )
 
 
 def _kir_has_lowp_vec_pack(stmts: List[KStmt]) -> bool:
@@ -621,9 +919,37 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
     return knobs
 
 
-def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactive: bool = True) -> ScheduleSchema:
-    """Derive a per-node ScheduleSchema and automatically eliminate inactive coordinates!"""
+def derive_schedule_schema(
+    tp: TypedProgram,
+    target: str = "cuda",
+    prune_inactive: bool = True,
+    mega_envelope: Optional[MegaEnvelope] = None,
+) -> ScheduleSchema:
+    """Derive a per-node ScheduleSchema and automatically eliminate inactive coordinates!
+
+    When `mega_envelope` is supplied, constrains candidate thread/CTA geometry knobs to
+    match `mega_envelope.block_threads` and filters out schedules that violate
+    `mega_envelope.max_smem_bytes` or uniform CTA geometry.
+    """
     raw_knobs = _candidate_knobs(tp, target)
+    if mega_envelope is not None and target in ("cuda", "rocm"):
+        constrained: List[KnobSpec] = []
+        for k in raw_knobs:
+            if k.field in ("threads", "block_size"):
+                constrained.append(
+                    KnobSpec(
+                        k.node_id,
+                        k.field,
+                        [int(mega_envelope.block_threads)],
+                        default_idx=0,
+                        scope=k.scope,
+                        is_v03_ext=k.is_v03_ext,
+                        v02_compat_idx=0,
+                    )
+                )
+            else:
+                constrained.append(k)
+        raw_knobs = constrained
     if not prune_inactive:
         return ScheduleSchema(tp.program.name, target, raw_knobs)
 
@@ -687,7 +1013,7 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
                 s = dict(base)
                 s[k.key] = v
                 try:
-                    km = lower_typed_program(tp, target, s, [0] * len(raw_knobs))
+                    km = lower_typed_program(tp, target, s, [0] * len(raw_knobs), mega_envelope=mega_envelope)
                 except BeanCompileError as exc:
                     if first_compile_err is None:
                         first_compile_err = exc
@@ -744,6 +1070,16 @@ def derive_schedule_schema(tp: TypedProgram, target: str = "cuda", prune_inactiv
     # structured `BeanCompileError` rather than `KeyError: 'p0.threads'` / `'p0.block_size'`.
     if not any_lower_succeeded and raw_knobs:
         return ScheduleSchema(tp.program.name, target, raw_knobs, pruned_knobs=[])
+
+    # Under MegaEnvelope, ensure uniform thread knob stays explicitly addressable in schema
+    if mega_envelope is not None and target in ("cuda", "rocm"):
+        existing_keys = {k.key for k in active_v02} | {k.key for k in active_v03}
+        for rk in raw_knobs:
+            if rk.field in ("threads", "block_size") and rk.key not in existing_keys:
+                active_v02.insert(0, rk)
+                if rk.key in pruned:
+                    pruned.remove(rk.key)
+                break
 
     active = active_v02 + active_v03
     legacy_dim = len(active_v02) if active_v03 else None

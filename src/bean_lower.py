@@ -1484,14 +1484,125 @@ def _resolve_nonscalar_expr(e: Expr, tp: TypedProgram, ns: _NonScalarEnv, depth:
     return e
 
 
+def _compute_km_envelope_smem_bytes(km: KernelModule) -> int:
+    """Compute exact aligned SMEM byte footprint (both dynamic & static KDeclSmem)."""
+    cur = 0
+    def _walk(stmts: List[KStmt]) -> None:
+        nonlocal cur
+        for st in stmts:
+            if isinstance(st, KDeclSmem):
+                eb = 1 if st.dtype in ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2") else (
+                    2 if st.dtype in ("bf16", "f16") else 4
+                )
+                cur = ((cur + 127) & ~127) + st.stages * st.elems_per_stage * eb
+            elif isinstance(st, KLoop):
+                _walk(st.body)
+            elif isinstance(st, KIf):
+                _walk(st.then_body)
+                _walk(st.else_body)
+    _walk(km.body)
+    return max(int(km.launch.dynamic_smem_bytes), ((cur + 127) & ~127) if cur > 0 else 0)
+
+
+def _mega_envelope_sched_candidates(sched: Dict[str, Any], envelope: Any) -> List[Dict[str, Any]]:
+    """Generate candidate schedule adaptations enforcing `envelope.block_threads` uniformly."""
+    bt = int(envelope.block_threads)
+    warps = max(1, bt // 32)
+    base = dict(sched)
+    for k in list(base.keys()):
+        if k.endswith(".threads") or k.endswith(".block_size"):
+            base[k] = bt
+
+    cands: List[Dict[str, Any]] = [base]
+
+    # Candidate 2: adapt multi-warp TC-MMA / Pattern-4 warp counts to exactly `warps`
+    tc_cand = dict(base)
+    wm = 1
+    wn = warps
+    for cand_wm in (2, 4, 1, 8):
+        if warps % cand_wm == 0:
+            wm = cand_wm
+            wn = warps // cand_wm
+            break
+    for k in list(tc_cand.keys()):
+        if k.endswith(".warps_m"):
+            tc_cand[k] = wm
+        elif k.endswith(".warps_n"):
+            tc_cand[k] = wn
+        elif k.endswith(".tile_q"):
+            tc_cand[k] = min(128, max(16, warps * 16))
+        elif k.endswith(".tile_m") and tc_cand.get(k.replace(".tile_m", ".mma_mode")) == "tc_mma":
+            tc_cand[k] = max(int(tc_cand[k]), wm * 16)
+        elif k.endswith(".tile_n") and tc_cand.get(k.replace(".tile_n", ".mma_mode")) == "tc_mma":
+            tc_cand[k] = max(int(tc_cand[k]), wn * 16)
+    cands.append(tc_cand)
+
+    # Candidate 3: FMA 2D tile geometry matching `tile_m * tile_n == block_threads`
+    fma_cand = dict(base)
+    tm_f, tn_f = 16, max(1, bt // 16)
+    if bt == 64:
+        tm_f, tn_f = 8, 8
+    elif bt == 128:
+        tm_f, tn_f = 16, 8
+    elif bt == 256:
+        tm_f, tn_f = 16, 16
+    elif bt == 512:
+        tm_f, tn_f = 32, 16
+    for k in list(fma_cand.keys()):
+        if k.endswith(".mma_mode"):
+            fma_cand[k] = "fma"
+        elif k.endswith(".tile_m"):
+            fma_cand[k] = tm_f
+        elif k.endswith(".tile_n"):
+            fma_cand[k] = tn_f
+        elif k.endswith(".warps_m"):
+            fma_cand[k] = wm
+        elif k.endswith(".warps_n"):
+            fma_cand[k] = wn
+        elif k.endswith(".pipe_stages"):
+            fma_cand[k] = 1
+        elif k.endswith(".tile_k"):
+            fma_cand[k] = min(int(fma_cand[k]), 16)
+    cands.append(fma_cand)
+    return cands
+
+
 def lower_typed_program(
     tp: TypedProgram,
     target: str,
     sched: Dict[str, Any],
     q_vec: List[int],
     hw_info: Optional[GpuHardwareInfo] = None,
+    mega_envelope: Optional[Any] = None,
 ) -> KernelModule:
-    """Lower ANY valid TypedProgram -> Executable KernelModule without operator-name dispatch."""
+    """Lower ANY valid TypedProgram -> Executable KernelModule without operator-name dispatch.
+
+    When optional `mega_envelope` (`MegaEnvelope`) is supplied on CUDA/ROCm, enforces
+    uniform CTA geometry (`threads_per_cta == mega_envelope.block_threads`) and SMEM
+    feasibility (`smem_bytes <= mega_envelope.max_smem_bytes`), falling back cleanly
+    across envelope-compatible warp/tile decompositions before failing closed with a
+    structured `BeanCompileError`.
+    """
+    if mega_envelope is not None and target in ("cuda", "rocm"):
+        last_err: Optional[str] = None
+        for cand_sched in _mega_envelope_sched_candidates(sched, mega_envelope):
+            try:
+                km = lower_typed_program(tp, target, cand_sched, q_vec, hw_info=hw_info, mega_envelope=None)
+            except BeanCompileError as exc:
+                last_err = str(exc)
+                continue
+            thr = int(km.launch.threads_per_cta)
+            smem = _compute_km_envelope_smem_bytes(km)
+            if thr == int(mega_envelope.block_threads) and smem <= int(mega_envelope.max_smem_bytes):
+                return km
+            last_err = (
+                f"Infeasible under MegaEnvelope(block_threads={mega_envelope.block_threads}, "
+                f"max_smem={mega_envelope.max_smem_bytes}): got threads_per_cta={thr}, smem={smem}B"
+            )
+        raise BeanCompileError(
+            f"Cannot lower {tp.program.name!r} within MegaEnvelope: {last_err or 'no feasible schedule'}"
+        )
+
     orig_prog = tp.program
     tp = _sanitize_reserved_user_vars(tp)
     prog = tp.program

@@ -1998,8 +1998,14 @@ def certify_workload_near_optimal(
     eps_den: int = 100,
     verify_lean: bool = False,
     timeout_s: float = 10.0,
+    mega_envelope: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Run proof-producing `CertifiedOpt` near-optimality search and optional Lean 4 verification."""
+    """Run proof-producing `CertifiedOpt` near-optimality search and optional Lean 4 verification.
+
+    When `mega_envelope` (`MegaEnvelope`) is supplied, constrains the hardware contract
+    and schedule search domain to match the uniform megakernel CTA geometry, SMEM ceiling,
+    and register budget (`block_threads`, `max_smem_bytes`, `max_regs`).
+    """
     hw_map = {
         "rtx3090": hw_rtx3090,
         "rtx4080super": hw_rtx4080_super,
@@ -2015,13 +2021,29 @@ def certify_workload_near_optimal(
             f"Unknown hw_name {hw_name!r}; expected one of {sorted(hw_map)}"
         )
     hw = hw_map[hw_key]()
+    if mega_envelope is not None:
+        env_thr = max(hw.warp_size, int(mega_envelope.block_threads))
+        env_warps = max(1, env_thr // max(1, hw.warp_size))
+        hw = replace(
+            hw,
+            max_threads_per_cta=min(hw.max_threads_per_cta, env_thr),
+            max_warps_per_cta=min(hw.max_warps_per_cta, env_warps),
+            max_smem_per_block=min(hw.max_smem_per_block, int(mega_envelope.max_smem_bytes)),
+            max_regs_per_thread=min(hw.max_regs_per_thread, int(mega_envelope.max_regs)),
+        )
     d = dims or {}
     if workload_kind == "reduction":
         wl = reduction_workload(rows=int(d.get("rows", 1)), cols=int(d.get("cols", 1024 * 1024)))
         dom = default_reduction_domain()
+        if mega_envelope is not None:
+            thr = int(mega_envelope.block_threads)
+            dom = replace(dom, r1=AxisRange(thr, thr))
     elif workload_kind == "gemm":
         wl = gemm_workload(m=int(d.get("M", 2048)), n=int(d.get("N", 2048)), k=int(d.get("K", 2048)))
         dom = default_gemm_domain()
+        if mega_envelope is not None:
+            env_warps = max(1, int(mega_envelope.block_threads) // max(1, hw.warp_size))
+            dom = replace(dom, r4=AxisRange(env_warps, env_warps))
     elif workload_kind == "attention":
         hd = int(d.get("D", 64))
         wl = attention_workload(
@@ -2031,6 +2053,9 @@ def certify_workload_near_optimal(
             head_dim=hd,
         )
         dom = default_attention_domain(head_dim=hd)
+        if mega_envelope is not None:
+            env_warps = max(1, int(mega_envelope.block_threads) // max(1, hw.warp_size))
+            dom = replace(dom, r3=AxisRange(env_warps, env_warps))
     else:
         raise ValueError(f"Unsupported workload_kind {workload_kind!r}; expected reduction|gemm|attention")
 
@@ -2047,4 +2072,5 @@ def certify_workload_near_optimal(
         "achieved_ratio": res.achieved_ratio,
         "nodes_explored": res.nodes_explored,
         "best_schedule": res.best_schedule,
+        "evidence_kind": "certified_model_bound" if res.certified else "analytical_estimate",
     }
