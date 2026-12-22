@@ -1590,10 +1590,27 @@ def test_suite_10_v03_multiwarp_tc_async_and_search_space():
     })
     res_epi = verify_ml_strict(gelu, km_epi, code_epi, kernel_name=gelu.name)
     assert res_epi.ok, f"M36 FAILED: smem_vec epilogue should now pass strict_v1: {res_epi.error}"
+    assert set(res_epi.axioms).issubset(ALLOWED_LEAN_AXIOMS)
     assert not verify_ml_strict(gelu, km_epi, code_epi.replace("erff(", "sinf(", 1), kernel_name=gelu.name).ok, (
         "M36 FAILED: accepted corrupted smem_vec epilogue"
     )
-    print("  [M36 PASS] 12 multi-warp TC/async adversarial mutations + SMEM contract + smem_vec checks VERIFIED")
+    # Corrupted KIR with alias_offset_zero=True WITHOUT separating barrier must be rejected fail-closed
+    km_epi_nobar = copy.deepcopy(km_epi)
+    bar_idx = next(i for i, st in enumerate(km_epi_nobar.body) if isinstance(st, kir_mod.KCtaBarrier))
+    km_epi_nobar.body.pop(bar_idx)
+    assert not verify_ml_strict(gelu, km_epi_nobar, emit_cuda(km_epi_nobar, gelu.name), kernel_name=gelu.name).ok, (
+        "M36 FAILED: accepted offset-0 aliased sEpi KIR without separating barrier"
+    )
+    # Corrupted KIR forcing sB_c0 to alias_offset_zero=True while live alongside sA_c0 must be rejected
+    km_epi_sba = copy.deepcopy(km_epi)
+    for st in km_epi_sba.body:
+        if isinstance(st, kir_mod.KDeclSmem) and st.name == "sB_c0":
+            st.alias_offset_zero = True
+    km_epi_sba.launch.dynamic_smem_bytes = 16384
+    assert not verify_ml_strict(gelu, km_epi_sba, emit_cuda(km_epi_sba, gelu.name), kernel_name=gelu.name).ok, (
+        "M36 FAILED: accepted KIR with live sB_c0 forced to alias_offset_zero=True"
+    )
+    print("  [M36 PASS] 14 multi-warp TC/async/alias0 adversarial mutations + SMEM contract + smem_vec checks VERIFIED")
 
     # M37: Search-space hygiene (diversity audit, KIR dedup, v0.2 migration, HW resource gating)
     tp_g = typecheck_program(gelu)

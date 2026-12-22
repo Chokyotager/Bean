@@ -568,7 +568,14 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
     smem_p = str(prim.get("smem_prec", "f32"))
     swz = int(prim.get("swz_B", 0))
     p_reuse = str(prim.get("p_reuse", "none"))
-    buf_reuse = "reg_frag" if p_reuse == "reg_frag" else ("smem" if p_reuse == "smem" else "none")
+    ep_mode = str(prim.get("epilogue_mode", "direct"))
+    buf_reuse = (
+        "reg_frag" if p_reuse == "reg_frag" else (
+            "smem" if p_reuse == "smem" else (
+                "epilogue_alias" if ep_mode == "smem_vec" else "none"
+            )
+        )
+    )
     residency = ResidencyStrategy(
         q_resident=q_res,
         o_resident="reg",
@@ -1582,7 +1589,7 @@ def estimate_schedule_smem_bytes(
             total_gemm = max(ab_bytes, fp8_ep) + amax_slot
         else:
             ab_bytes = stages * (bm * bk + bk * bn) * elem_b
-            ep_bytes = (bm * bn * 4) if (v.packed_epilogue or fo.epilogue_fusion == "smem_vec") else 0
+            ep_bytes = (bm * bn * elem_b) if (v.packed_epilogue or fo.epilogue_fusion == "smem_vec") else 0
             if r.buffer_reuse == "epilogue_alias":
                 total_gemm = max(ab_bytes, ep_bytes)
             else:

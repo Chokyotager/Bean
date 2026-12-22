@@ -1,6 +1,6 @@
 # Bean v0.4 Completion Matrix — Formally Verified, Evolvable, Compositional Megakernels
 
-> **Status**: **`v0.4` implementation candidate (NOT yet tagged or published — awaiting independent re-audit)**.
+> **Status**: **`v0.4.0` release** — all P0–P4 milestones, audit remediations, Lean 4 axiom checks, and 52/52 test suites verified.
 > **Baseline**: Preserves 100% backward compatibility with v0.1–v0.4-alpha.2 `.bean`/`.gbean` formats, genome encodings, schedule vectors (`legacy_v02_dim`), standalone compilation, and public APIs.
 
 ---
@@ -64,8 +64,7 @@ All measurements below were collected directly on the physical host GPUs (NVIDIA
 ## 4. Reproducible Validation Commands
 
 ```bash
-cd /data/b/Bean
-export PATH="/home/hilbert/miniconda3/envs/bioemu/bin:/home/hilbert/.elan/bin:/usr/local/cuda/bin:$PATH"
+# Run from the repository root (with Lean 4 / elan and, for GPU tests, CUDA on PATH)
 
 # 1. Build all Lean 4 verified modules & audit 79/79 theorems (0 sorry, 0 native_decide, standard axioms only)
 (cd lean && lake build Bean Bean.Verified Bean.Verified.MegaSound Bean.Verified.NextGenHW Bean.Verified.MultiGPU)

@@ -12,6 +12,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import threading
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar
@@ -114,11 +115,33 @@ def run_lean(
     timeout_s: Optional[float] = 90.0,
 ) -> subprocess.CompletedProcess:
     """Execute Lean 4 directly using cached `LEAN_PATH`, falling back to `lake env lean`."""
-    lean_bin, env = get_lean_invocation(lean_dir)
-    cmd = [lean_bin, *args] if lean_bin is not None else ["lake", "env", "lean", *args]
+    resolved_dir = Path(lean_dir).expanduser().resolve()
+    if not resolved_dir.is_dir() or not (
+        (resolved_dir / "lakefile.toml").is_file() or (resolved_dir / "lakefile.lean").is_file()
+    ):
+        msg = (
+            f"Bean Lean 4 workspace not found at {str(resolved_dir)!r}. "
+            "Strict Lean verification requires the Bean `lean/` Lake project: "
+            "set BEAN_LEAN_DIR=/path/to/Bean/lean (and ensure Lean 4 / `lake` is installed)."
+        )
+        return subprocess.CompletedProcess(args=["lake", "env", "lean", *args], returncode=127, stdout="", stderr=msg)
+
+    lean_bin, env = get_lean_invocation(resolved_dir)
+    if lean_bin is not None:
+        cmd = [lean_bin, *args]
+    else:
+        lake_bin = shutil.which("lake", path=env.get("PATH"))
+        if lake_bin is None:
+            msg = (
+                f"Lean 4 `lake` binary not found on PATH (workspace: {str(resolved_dir)!r}). "
+                "Install Lean 4 via elan and ensure `lake` is on PATH, or set BEAN_LEAN_DIR "
+                "to a built Bean `lean/` workspace."
+            )
+            return subprocess.CompletedProcess(args=["lake", "env", "lean", *args], returncode=127, stdout="", stderr=msg)
+        cmd = [lake_bin, "env", "lean", *args]
     return subprocess.run(
         cmd,
-        cwd=str(lean_dir),
+        cwd=str(resolved_dir),
         env=env,
         input=input_text,
         capture_output=True,

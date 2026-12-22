@@ -1122,9 +1122,11 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False, ptr_dtypes: Opti
         init_s = _lean_opt(None if st.init_val is None else _kexpr_to_lean(st.init_val, prefer_512, ptr_dtypes))
         return f"(KStmt.declArray {_lean_str(st.name)} {_dtype_to_lean(st.dtype)} {dims} {init_s})"
     if isinstance(st, kir_mod.KDeclSmem):
+        alias0 = "true" if getattr(st, "alias_offset_zero", False) else "false"
         return (
             f"(KStmt.declSmem {_lean_str(st.name)} {_dtype_to_lean(st.dtype)} "
-            f"{st.elems_per_stage} {st.stages} {_kswizzle_to_lean(st.swizzle)} {'true' if st.dynamic else 'false'})"
+            f"{st.elems_per_stage} {st.stages} {_kswizzle_to_lean(st.swizzle)} "
+            f"{'true' if st.dynamic else 'false'} {alias0})"
         )
     if isinstance(st, kir_mod.KAssign):
         return f"(KStmt.assign {_kexpr_to_lean(st.lhs, prefer_512, ptr_dtypes)} {_kexpr_to_lean(st.rhs, prefer_512, ptr_dtypes)})"
@@ -2822,7 +2824,7 @@ def _parse_tc_mma_grid_ptx(lines: List[str], arch_min: int = 800) -> Optional[Tu
 
     # Branch A: `ldmatrix.x4` / `ldmatrix.x4.trans` 2-slot ping-pong (`unsigned int __kv[2][4];`)
     if not has_fb_arr:
-        if idx + 22 != n:
+        if idx + 22 != n and idx + 24 != n:
             return None
         if clean[idx] != "unsigned int __kv[2][4];":
             return None
@@ -2889,14 +2891,31 @@ def _parse_tc_mma_grid_ptx(lines: List[str], arch_min: int = 800) -> Optional[Tu
         pp_cur_l = parse_target_expr_to_lean(m_cur.group(1))
         idx += 1
 
-        # Two consecutive 3-line `asm volatile` MMA calls + closing `}`
-        t1 = _parse_mma_triple(idx)
-        t2 = _parse_mma_triple(idx + 3)
-        if t1 is None or t2 is None or clean[idx + 6] != "}":
+        # Either direct two consecutive 3-line `asm volatile` MMA calls (`wm_t == 1`)
+        # OR wrapped inside `for (int __tm = 0; __tm < wm_t; ++__tm) { ... }` (`wm_t > 1`).
+        if idx + 7 == n:
+            pp_m_loop_s = zero_hdr
+            t1 = _parse_mma_triple(idx)
+            t2 = _parse_mma_triple(idx + 3)
+            if t1 is None or t2 is None or clean[idx + 6] != "}":
+                return None
+            ptx_asm, m_outs, m_ins = t1
+            ptx_asm2, m_outs2, m_ins2 = t2
+            m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[0\]\[2 \* __tp\]\[0\]$", m_outs[0])
+        elif idx + 9 == n:
+            pp_m_loop = _parse_for_line(clean[idx], expect_brace=True)
+            if pp_m_loop is None:
+                return None
+            pp_m_loop_s = _lean_loop_hdr(pp_m_loop)
+            t1 = _parse_mma_triple(idx + 1)
+            t2 = _parse_mma_triple(idx + 4)
+            if t1 is None or t2 is None or clean[idx + 7] != "}" or clean[idx + 8] != "}":
+                return None
+            ptx_asm, m_outs, m_ins = t1
+            ptx_asm2, m_outs2, m_ins2 = t2
+            m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[__tm\]\[2 \* __tp\]\[0\]$", m_outs[0])
+        else:
             return None
-        ptx_asm, m_outs, m_ins = t1
-        ptx_asm2, m_outs2, m_ins2 = t2
-        m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[0\]\[2 \* __tp\]\[0\]$", m_outs[0])
         if not m_acc:
             return None
         acc_arr = m_acc.group(1)
@@ -2905,7 +2924,7 @@ def _parse_tc_mma_grid_ptx(lines: List[str], arch_min: int = 800) -> Optional[Tu
         return wm_t, wn_t, (
             f"{{ useLdmatrix := true, aRegs := {a_regs}, bRegs := {b_regs}, "
             f"aLoop := {a_loop_s}, bLoop := {zero_hdr}, "
-            f"mmaOuter := {zero_hdr}, mmaInner := {zero_hdr}, "
+            f"mmaOuter := {zero_hdr}, mmaInner := {pp_m_loop_s}, "
             f"rAExpr := {rA_l}, k8AExpr := {k8A_l}, ldmAFn := {_lean_str(ldmA_fn)}, ldmADst := {_lean_str(ldmA_dst)}, "
             f"aLoadBuf := {_lean_str(a_buf)}, aLoadIdx := {a_idx_l}, "
             f"rBExpr := {rB_l}, k8BExpr := {k8B_l}, ldmBFn := {_lean_str(ldmB_fn)}, ldmBDst := {_lean_str(ldmB_dst)}, "
@@ -3286,6 +3305,87 @@ def _is_canonical_boilerplate_line(ln: str) -> bool:
     return False
 
 
+def _split_lean_binop(expr_s: str, expected_op: str) -> Optional[Tuple[str, str]]:
+    """Split `(TargetExpr.binop "<expected_op>" <lhs> <rhs>)` into `(lhs, rhs)` by balanced parens."""
+    prefix = f'(TargetExpr.binop "{expected_op}" '
+    if not (expr_s.startswith(prefix) and expr_s.endswith(")")):
+        return None
+    inner = expr_s[len(prefix):-1]
+    parts: List[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        while i < n and inner[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        if inner[i] == "(":
+            depth = 0
+            in_str = False
+            while i < n:
+                ch = inner[i]
+                if in_str:
+                    if ch == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == '"':
+                        in_str = False
+                else:
+                    if ch == '"':
+                        in_str = True
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            i += 1
+                            break
+                i += 1
+            if depth != 0:
+                return None
+            parts.append(inner[start:i])
+        else:
+            while i < n and not inner[i].isspace():
+                i += 1
+            parts.append(inner[start:i])
+    if len(parts) != 2:
+        return None
+    return parts[0], parts[1]
+
+
+def _expand_direct_u4_smem_lanes(sm_buf: str, sm_base_s: str, sm_dt: str) -> Optional[List[str]]:
+    """Verify 16-byte alignment of `sm_base_s` for a direct `*reinterpret_cast<const uint4*>(&S[sm_base])`
+    BF16/FP16 SMEM->GMEM copy and expand it into the 8 contiguous `TargetExpr` lane reads
+    `(TargetExpr.cast "from_{bf16|f16}" (TargetExpr.index S (row*stride + ((col<<sh) + li))))`."""
+    if sm_dt not in ("bf16", "f16"):
+        return None
+    sm_base_l = parse_target_expr_to_lean(sm_base_s, in_offset=False)
+    if "TargetExpr.unknown" in sm_base_l:
+        return None
+    add_parts = _split_lean_binop(sm_base_l, "+")
+    if add_parts is None:
+        return None
+    lhs_l, rhs_l = add_parts
+    mul_parts = _split_lean_binop(lhs_l, "*")
+    shl_parts = _split_lean_binop(rhs_l, "<<")
+    if mul_parts is None or shl_parts is None:
+        return None
+    m_stride = re.match(r"^\(TargetExpr\.litI (\d+)\)$", mul_parts[1])
+    m_shift = re.match(r"^\(TargetExpr\.litI (\d+)\)$", shl_parts[1])
+    if not (m_stride and m_shift):
+        return None
+    stride_v, shift_v = int(m_stride.group(1)), int(m_shift.group(1))
+    if stride_v <= 0 or (stride_v % 8 != 0) or shift_v < 3:
+        return None
+    from_cast = "from_bf16" if sm_dt == "bf16" else "from_f16"
+    lanes: List[str] = []
+    for li in range(8):
+        idx_li = f'(TargetExpr.binop "+" {lhs_l} (TargetExpr.binop "+" {rhs_l} (TargetExpr.litI {li})))'
+        lanes.append(f'(TargetExpr.cast "{from_cast}" (TargetExpr.index {_lean_str(sm_buf)} {idx_li}))')
+    return lanes
+
+
 class _TargetStmtParser:
     """Fail-closed structured statement parser for emitted CPU C++ / CUDA `.cu` / ROCm `.hip`
     kernel bodies -> Lean `List TargetStmt`."""
@@ -3296,10 +3396,14 @@ class _TargetStmtParser:
         launch_wave_size: int,
         prefer_512: bool = False,
         byte_ptrs: Optional[Set[str]] = None,
+        u16_ptrs: Optional[Set[str]] = None,
     ):
         self.gmem_names = set(gmem_names)
         self.smem_names: Set[str] = set()
+        self.u16_smem: Set[str] = set()
+        self.smem_fp16_kind: Dict[str, str] = {}
         self.byte_ptrs: Set[str] = set(byte_ptrs) if byte_ptrs else set()
+        self.u16_ptrs: Set[str] = set(u16_ptrs) if u16_ptrs else set()
         self.launch_wave_size = launch_wave_size
         self.prefer_512 = prefer_512
 
@@ -3316,14 +3420,22 @@ class _TargetStmtParser:
             # 1. Dynamic SMEM declaration: `float* nm = __bean_dyn_smem + off;`
             #    OR typed 16B-aligned: `<T>* nm = reinterpret_cast<T*>(__bean_dyn_smem_raw + off);`
             m_dsm = re.match(r"^float\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*__bean_dyn_smem\s*\+\s*(\d+)\s*;$", ln)
-            if not m_dsm:
-                m_dsm = re.match(
-                    r"^(?:unsigned\s+short|unsigned\s+char|signed\s+char|float)\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*reinterpret_cast<(?:unsigned\s+short|unsigned\s+char|signed\s+char|float)\*>\s*\(\s*__bean_dyn_smem_raw\s*\+\s*(\d+)\s*\)\s*;$",
-                    ln,
-                )
             if m_dsm:
                 nm, dyn_off = m_dsm.group(1), int(m_dsm.group(2))
                 self.smem_names.add(nm)
+                out.append(f"(TargetStmt.declSmem {_lean_str(nm)} true {dyn_off})")
+                i += 1
+                continue
+            m_dsm_t = re.match(
+                r"^(unsigned\s+short|unsigned\s+char|signed\s+char|float)\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*reinterpret_cast<(unsigned\s+short|unsigned\s+char|signed\s+char|float)\*>\s*\(\s*__bean_dyn_smem_raw\s*\+\s*(\d+)\s*\)\s*;$",
+                ln,
+            )
+            if m_dsm_t and re.sub(r"\s+", " ", m_dsm_t.group(1)) == re.sub(r"\s+", " ", m_dsm_t.group(3)):
+                tty_d = re.sub(r"\s+", " ", m_dsm_t.group(1))
+                nm, dyn_off = m_dsm_t.group(2), int(m_dsm_t.group(4))
+                self.smem_names.add(nm)
+                if tty_d == "unsigned short":
+                    self.u16_smem.add(nm)
                 out.append(f"(TargetStmt.declSmem {_lean_str(nm)} true {dyn_off})")
                 i += 1
                 continue
@@ -3376,10 +3488,12 @@ class _TargetStmtParser:
                 continue
 
             # 2. Static SMEM declaration: `__shared__ <T> nm[N];`
-            m_ssm = re.match(r"^__shared__\s+(?:unsigned\s+short|unsigned\s+char|signed\s+char|float|int|u64|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]\s*;$", ln)
+            m_ssm = re.match(r"^__shared__\s+(unsigned\s+short|unsigned\s+char|signed\s+char|float|int|u64|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(\d+)\s*\]\s*;$", ln)
             if m_ssm:
-                nm, elems = m_ssm.group(1), int(m_ssm.group(2))
+                tty_s, nm, elems = re.sub(r"\s+", " ", m_ssm.group(1)), m_ssm.group(2), int(m_ssm.group(3))
                 self.smem_names.add(nm)
+                if tty_s == "unsigned short":
+                    self.u16_smem.add(nm)
                 out.append(f"(TargetStmt.declSmem {_lean_str(nm)} false {elems})")
                 i += 1
                 continue
@@ -3564,6 +3678,36 @@ class _TargetStmtParser:
                             )
                             i += 1
                             continue
+                out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
+                i += 1
+                continue
+
+            # 5b. Direct 128-bit SMEM->GMEM uint4 copy for BF16/FP16 epilogue:
+            #     `reinterpret_cast<uint4*>(T + base)[vidx] = *reinterpret_cast<const uint4*>(&S[sm_base]);`
+            m_vs_sm = re.match(
+                r"^reinterpret_cast<uint4\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[([^\]]+)\]\s*=\s*\*reinterpret_cast<const\s+uint4\*>\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\]\s*\)\s*;$",
+                ln,
+            )
+            if m_vs_sm:
+                tn, base_s, vidx_s, sm_buf, sm_base_s = (
+                    m_vs_sm.group(1),
+                    m_vs_sm.group(2).strip(),
+                    m_vs_sm.group(3).strip(),
+                    m_vs_sm.group(4),
+                    m_vs_sm.group(5).strip(),
+                )
+                sm_dt = self.smem_fp16_kind.get(sm_buf)
+                if tn in self.u16_ptrs and sm_buf in self.u16_smem and sm_dt in ("bf16", "f16"):
+                    base_l = parse_target_expr_to_lean(base_s, in_offset=True)
+                    vidx_l = parse_target_expr_to_lean(vidx_s, in_offset=False)
+                    lanes_l = _expand_direct_u4_smem_lanes(sm_buf, sm_base_s, sm_dt)
+                    if lanes_l is not None and base_l != "TargetExpr.unknown" and vidx_l != "TargetExpr.unknown":
+                        out.append(
+                            f"(TargetStmt.vecStore {_lean_str(tn)} {base_l} {vidx_l} "
+                            f"{_lean_list(lanes_l)} {_dtype_to_lean(sm_dt)})"
+                        )
+                        i += 1
+                        continue
                 out.append(f"(TargetStmt.unknownStmt {_lean_str(ln[:80])})")
                 i += 1
                 continue
@@ -3983,6 +4127,8 @@ class _TargetStmtParser:
             self.gmem_names.add(nm)
             if tty in ("unsigned char", "signed char"):
                 self.byte_ptrs.add(nm)
+            if tty == "unsigned short" and not is_const and base_tn in self.u16_ptrs:
+                self.u16_ptrs.add(nm)
             return (
                 f"(TargetStmt.declPtr {_lean_str(tty)} {'true' if is_const else 'false'} "
                 f"{_lean_str(nm)} {_lean_str(base_tn)} {off_l})"
@@ -4167,6 +4313,17 @@ class _TargetStmtParser:
                             f"{parse_target_expr_to_lean(rhs_s, prefer_512=False, in_offset=False)})"
                         )
                     if tn in self.smem_names:
+                        if tn in self.u16_smem:
+                            m_fk = re.match(r"^bean_f32_to_(bf16|f16)\s*\(", rhs_s)
+                            if m_fk:
+                                fk = m_fk.group(1)
+                                prev_fk = self.smem_fp16_kind.get(tn)
+                                if prev_fk is None:
+                                    self.smem_fp16_kind[tn] = fk
+                                elif prev_fk != fk:
+                                    self.smem_fp16_kind[tn] = "__CONFLICT__"
+                            else:
+                                self.smem_fp16_kind[tn] = "__CONFLICT__"
                         return (
                             f"(TargetStmt.storeSmem {_lean_str(tn)} "
                             f"{parse_target_expr_to_lean(off_s, in_offset=True)} "
@@ -4212,6 +4369,7 @@ def parse_target_body_to_lean(
     launch_wave_size: int,
     prefer_512: bool = False,
     byte_ptrs: Optional[Set[str]] = None,
+    u16_ptrs: Optional[Set[str]] = None,
 ) -> List[str]:
     """Parse an entire C++/CUDA/ROCm kernel body string into a list of Lean `TargetStmt` terms."""
     parser = _TargetStmtParser(
@@ -4219,6 +4377,7 @@ def parse_target_body_to_lean(
         launch_wave_size=launch_wave_size,
         prefer_512=prefer_512,
         byte_ptrs=byte_ptrs,
+        u16_ptrs=u16_ptrs,
     )
     return parser.parse_block(body.splitlines())
 
@@ -4366,6 +4525,9 @@ def scan_target_module(
     decls: List[Tuple[str, str]] = []              # (varName, exprLean)
     out_set = set(output_names)
     ptr_to_base: Dict[str, str] = {}
+    u16_ptrs: Set[str] = {nm for ty, nm in abi_params if ty == "unsigned short*"}
+    u16_smem: Set[str] = set()
+    smem_fp16_kind: Dict[str, str] = {}
     lines = body.splitlines()
     for idx_line, raw_line in enumerate(lines):
         line = raw_line.strip()
@@ -4373,11 +4535,49 @@ def scan_target_module(
             continue
         # Track CTA-hoisted pointer aliases (`_Oh_1 = O + ...`) so output stores via `_Oh_1` map to `O`
         m_pdecl = re.match(
-            r"^(?:const\s+)?(?:unsigned\s+short|unsigned\s+int|unsigned\s+char|signed\s+char|float|int|u64|bool)\*\s*__restrict__\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+",
+            r"^(const\s+)?(unsigned\s+short|unsigned\s+int|unsigned\s+char|signed\s+char|float|int|u64|bool)\*\s*__restrict__\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+",
             line,
         )
         if m_pdecl:
-            ptr_to_base[m_pdecl.group(1)] = m_pdecl.group(2)
+            p_const = m_pdecl.group(1) is not None
+            p_ty = re.sub(r"\s+", " ", m_pdecl.group(2))
+            p_nm, p_base = m_pdecl.group(3), m_pdecl.group(4)
+            ptr_to_base[p_nm] = p_base
+            if p_ty == "unsigned short" and not p_const and p_base in u16_ptrs:
+                u16_ptrs.add(p_nm)
+            continue
+        # Track declared unsigned short SMEM buffers and their written bf16/f16 element dtype
+        m_u16_dsm = re.match(
+            r"^unsigned\s+short\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*reinterpret_cast<unsigned\s+short\*>\s*\(\s*__bean_dyn_smem_raw\s*\+\s*\d+\s*\)\s*;$",
+            line,
+        )
+        if m_u16_dsm:
+            u16_smem.add(m_u16_dsm.group(1))
+            continue
+        m_u16_ssm = re.match(r"^__shared__\s+unsigned\s+short\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*\d+\s*\]\s*;$", line)
+        if m_u16_ssm:
+            u16_smem.add(m_u16_ssm.group(1))
+            continue
+        m_sm_wr = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\[", line)
+        if m_sm_wr and m_sm_wr.group(1) in u16_smem:
+            sm_nm = m_sm_wr.group(1)
+            try:
+                _, sm_rb = _extract_balanced_brackets(line, m_sm_wr.end() - 1)
+                sm_rest = line[sm_rb + 1 :].strip()
+                if sm_rest.startswith("=") and not sm_rest.startswith("=="):
+                    sm_rhs = sm_rest[1:].rstrip(";").strip()
+                    m_fk = re.match(r"^bean_f32_to_(bf16|f16)\s*\(", sm_rhs)
+                    if m_fk:
+                        fk = m_fk.group(1)
+                        prev_fk = smem_fp16_kind.get(sm_nm)
+                        if prev_fk is None:
+                            smem_fp16_kind[sm_nm] = fk
+                        elif prev_fk != fk:
+                            smem_fp16_kind[sm_nm] = "__CONFLICT__"
+                    else:
+                        smem_fp16_kind[sm_nm] = "__CONFLICT__"
+            except ValueError:
+                pass
             continue
         # (a) atomicAdd(&out[<off>], <rhs>); or bean_atomic_add_{bf16,f16}(&out[<off>], <rhs>);
         m_at = re.match(r"(atomicAdd|bean_atomic_add_bf16|bean_atomic_add_f16)\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", line)
@@ -4453,6 +4653,39 @@ def scan_target_module(
                         stores.append((tn, False, off_lean, lane_l))
                 else:
                     stores.append((tn, False, off_lean, "TargetExpr.unknown"))
+            else:
+                stores.append((tn, False, off_lean, "TargetExpr.unknown"))
+            continue
+        # (b2) Direct 128-bit SMEM->GMEM uint4 copy for BF16/FP16 epilogue:
+        #      `reinterpret_cast<uint4*>(T + base)[vidx] = *reinterpret_cast<const uint4*>(&S[sm_base]);`
+        m_vs_sm = re.match(
+            r"^reinterpret_cast<uint4\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[([^\]]+)\]\s*=\s*\*reinterpret_cast<const\s+uint4\*>\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\]\s*\)\s*;$",
+            line,
+        )
+        if m_vs_sm and ptr_to_base.get(m_vs_sm.group(1), m_vs_sm.group(1)) in out_set:
+            t_raw = m_vs_sm.group(1)
+            tn = ptr_to_base.get(t_raw, t_raw)
+            base_s, vi_s, sm_buf, sm_base_s = (
+                m_vs_sm.group(2).strip(),
+                m_vs_sm.group(3).strip(),
+                m_vs_sm.group(4),
+                m_vs_sm.group(5).strip(),
+            )
+            off_lean = (
+                f"(TargetExpr.binop {_lean_str('+')} "
+                f"{parse_target_expr_to_lean(base_s, in_offset=True)} "
+                f"{parse_target_expr_to_lean(vi_s, in_offset=True)})"
+            )
+            sm_dt = smem_fp16_kind.get(sm_buf)
+            lanes_l = (
+                _expand_direct_u4_smem_lanes(sm_buf, sm_base_s, sm_dt)
+                if (t_raw in u16_ptrs and sm_buf in u16_smem and sm_dt in ("bf16", "f16"))
+                else None
+            )
+            if lanes_l is not None:
+                to_cast = "to_bf16" if sm_dt == "bf16" else "to_f16"
+                for lane_l in lanes_l:
+                    stores.append((tn, False, off_lean, f'(TargetExpr.cast "{to_cast}" {lane_l})'))
             else:
                 stores.append((tn, False, off_lean, "TargetExpr.unknown"))
             continue
@@ -4671,12 +4904,17 @@ def scan_target_module(
         nm for ty, nm in abi_params
         if ty in ("const unsigned char*", "unsigned char*", "const signed char*", "signed char*")
     }
+    init_u16_ptrs = {
+        nm for ty, nm in abi_params
+        if ty == "unsigned short*"
+    }
     body_stmts = parse_target_body_to_lean(
         body,
         gmem_names=set(param_names),
         launch_wave_size=launch_wave_size,
         prefer_512=prefer_512,
         byte_ptrs=init_byte_ptrs,
+        u16_ptrs=init_u16_ptrs,
     )
     return {
         "arch": _target_arch_to_lean(target),

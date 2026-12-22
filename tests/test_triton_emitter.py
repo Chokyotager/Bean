@@ -35,11 +35,12 @@ from bean_verify_strict import StrictVerifyResult
 
 
 def _get_rtx_device() -> torch.device:
-    assert torch.cuda.is_available(), "CUDA GPU is required for RTX 3090 tests"
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("CUDA GPU is not available on this host; skipping live Triton GPU execution")
     for idx in range(torch.cuda.device_count()):
         if torch.cuda.get_device_capability(idx) >= (7, 0):
             return torch.device("cuda", idx)
-    raise AssertionError("No sm_70+ CUDA GPU found")
+    raise unittest.SkipTest("No sm_70+ CUDA GPU found; skipping live Triton GPU execution")
 
 
 def _run_pytorch_ref(tp, *args):

@@ -399,6 +399,9 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
         self.assertEqual(res["verification_level"], STATUS_CROSS_COMPILED)
 
     def test_sm89_ada_hmma_16816_and_fp8_qmma(self):
+        tc = detect_toolchain(probe_python_pkgs=False)
+        if not tc.supports_cuda_arch("sm_89"):
+            self.skipTest("nvcc toolchain unavailable or does not support sm_89")
         res_f16 = cross_compile_and_audit(
             emit_volta_wmma_gemm_cuda(),
             arch="sm_89",
@@ -418,6 +421,9 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
         self.assertEqual(res_fp8["spill_bytes"], 0, res_fp8)
 
     def test_sm90a_hopper_tma_sass_utmaldg_and_mbarrier(self):
+        tc = detect_toolchain(probe_python_pkgs=False)
+        if not tc.supports_cuda_arch("sm_90a"):
+            self.skipTest("nvcc toolchain unavailable or does not support sm_90a")
         src = emit_hopper_tma_gemm_cuda(tile_m=16, tile_n=16)
         res = cross_compile_and_audit(
             src,
@@ -456,6 +462,8 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
         self.assertIn("setmaxnreg.inc.sync.aligned.u32 232", src_nopp)
         src_d128 = emit_hopper_wgmma_attention_cuda(head_dim=128, dtype="bf16", ping_pong=True)
         tc = detect_toolchain(probe_python_pkgs=False)
+        if not tc.supports_cuda_arch("sm_90a"):
+            self.skipTest("nvcc toolchain unavailable or does not support sm_90a")
         fb_arches = [a for a in ("sm_86", "sm_61") if tc.supports_cuda_arch(a)]
 
         jobs = [
@@ -493,6 +501,8 @@ class TestCrossCompilationAndSASSDisassembly(unittest.TestCase):
 
         from bean_lean_runner import map_parallel
         tc = detect_toolchain(probe_python_pkgs=False)
+        if not tc.supports_cuda_arch("sm_90a"):
+            self.skipTest("nvcc toolchain unavailable or does not support sm_90a")
         fb_arches = [a for a in ("sm_86", "sm_61") if tc.supports_cuda_arch(a)]
         gemm_jobs = []
         for dtype, mma_pat in [

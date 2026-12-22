@@ -1228,6 +1228,102 @@ int main() {{
                 self.assertLess((dX_out.float() - ref_dX.float()).abs().max().item(), 0.125)
                 self.assertLess((dW_out.float() - ref_dW.float()).abs().max().item(), 0.125)
 
+    # ------------------------------------------------------------------
+    # 10. strict_v1 End-to-End Lean 4 Certification of 4x2-warp 128x128x32_s3
+    #     BF16 NT (`use_ldmatrix_x4_pingpong` wm_t=2/wn_t=8 + `sEpi` alias0 + direct uint4)
+    # ------------------------------------------------------------------
+    def test_11_strict_v1_128x128_4x2_x4pp_u4_sepi_and_adversarial(self) -> None:
+        """Standalone 4x2-warp 128x128x32_s3 BF16 NT (direct uint4 sEpi + alias_offset_zero=True
+        + ldmatrix.x4 ping-pong with wm_t=2, wn_t=8) passes full Lean 4 `verify_ml_strict`
+        (both row and persistent CTA orders) and rejects adversarial CUDA & KIR mutations."""
+        import copy
+        import bean_kir as kir_mod
+        from bean_verify_strict import ALLOWED_LEAN_AXIOMS, verify_ml_strict
+
+        fwd_src = (
+            "bean fwd_nt_128x128(X: bf16[M, K], W: bf16[N, K]) -> (Y: bf16[M, N]) {\n"
+            "  par m in 0..M { par n in 0..N { Y[m, n] := contract(X[m, :], W[n, :]) } }\n"
+            "}\n"
+        )
+        prog = parse_bean_source(fwd_src)
+        tp = typecheck_program(prog)
+        schema = derive_schedule_schema(tp, "cuda")
+        q = schema.default_vector()
+        base_ov = {
+            "p0.tile_m": 128, "p1.tile_n": 128, "p0.warps_m": 4, "p1.warps_n": 2,
+            "c0.mma_mode": "tc_mma", "c0.smem_prec": "native", "c0.tile_k": 32,
+            "c0.pipe_stages": 3, "c0.swz_B": 3, "p1.epilogue_mode": "smem_vec",
+        }
+
+        # (a) Positive: row-order 4x2 128x128x32_s3 BF16 NT passes full strict_v1!
+        sched_row = schema.unpack(q)
+        sched_row.update(base_ov)
+        km_row = lower_typed_program(tp, "cuda", sched_row, q)
+        cu_row = emit_cuda(km_row, prog.name)
+        self.assertEqual(km_row.launch.dynamic_smem_bytes, 49152)
+        self.assertIn("*reinterpret_cast<const uint4*>(&sEpi[", cu_row)
+        self.assertIn("for (int __tm = 0; __tm < 2; ++__tm) {", cu_row)
+        res_row = verify_ml_strict(prog, km_row, cu_row, kernel_name=prog.name, hw_contract="cuda_ampere")
+        self.assertTrue(res_row.ok, f"128x128 4x2 row strict_v1 failed: {res_row.error}")
+        self.assertTrue(set(res_row.axioms).issubset(ALLOWED_LEAN_AXIOMS))
+
+        # (b) Positive: persistent-CTA 4x2 128x128x32_s3 BF16 NT (barrier-separated sEpi reuse) passes strict_v1!
+        sched_pers = schema.unpack(q)
+        sched_pers.update(base_ov)
+        sched_pers["p0.cta_order"] = "persistent"
+        km_pers = lower_typed_program(tp, "cuda", sched_pers, q)
+        cu_pers = emit_cuda(km_pers, prog.name)
+        res_pers = verify_ml_strict(prog, km_pers, cu_pers, kernel_name=prog.name, hw_contract="cuda_ampere")
+        self.assertTrue(res_pers.ok, f"128x128 4x2 persistent strict_v1 failed: {res_pers.error}")
+        self.assertTrue(set(res_pers.axioms).issubset(ALLOWED_LEAN_AXIOMS))
+
+        # (c) Adversarial CUDA mutations must ALL be rejected fail-closed!
+        pre, mk, kbody = cu_row.rpartition('extern "C" __global__')
+        self.assertTrue(bool(mk))
+        cuda_muts = [
+            ("x4pp_tm_bound", "for (int __tm = 0; __tm < 2; ++__tm) {", "for (int __tm = 0; __tm < 1; ++__tm) {"),
+            ("x4pp_fa_reg_swap", '"r"(__fA[__tm][0]), "r"(__fA[__tm][1])', '"r"(__fA[__tm][1]), "r"(__fA[__tm][0])'),
+            ("x4pp_kv_reg_swap", '"r"(__kv[__cur][0]), "r"(__kv[__cur][1])', '"r"(__kv[__cur][1]), "r"(__kv[__cur][0])'),
+            ("x4pp_acc_swap", '"+f"(acc_c0[__tm][2 * __tp][0]), "+f"(acc_c0[__tm][2 * __tp][1])', '"+f"(acc_c0[__tm][2 * __tp][1]), "+f"(acc_c0[__tm][2 * __tp][0])'),
+            ("u4_smem_idx", "*reinterpret_cast<const uint4*>(&sEpi[((((_er) * (128))) + (((_ecv) << (3))))])", "*reinterpret_cast<const uint4*>(&sEpi[((((_er) * (64))) + (((_ecv) << (3))))])"),
+            ("u4_smem_unaligned", "*reinterpret_cast<const uint4*>(&sEpi[((((_er) * (128))) + (((_ecv) << (3))))])", "*reinterpret_cast<const uint4*>(&sEpi[((((_er) * (128))) + (((_ecv) << (2))))])"),
+            ("u4_smem_buf_swap", "*reinterpret_cast<const uint4*>(&sEpi[", "*reinterpret_cast<const uint4*>(&sA_c0["),
+            ("sepi_offset_mut", "unsigned short* sEpi = reinterpret_cast<unsigned short*>(__bean_dyn_smem_raw + 0);", "unsigned short* sEpi = reinterpret_cast<unsigned short*>(__bean_dyn_smem_raw + 24576);"),
+        ]
+        for label, old, new in cuda_muts:
+            self.assertIn(old, kbody, f"Missing target snippet for mutation {label}")
+            bad_cu = pre + mk + kbody.replace(old, new, 1)
+            r_bad = verify_ml_strict(prog, km_row, bad_cu, kernel_name=prog.name, hw_contract="cuda_ampere")
+            self.assertFalse(r_bad.ok, f"strict_v1 ACCEPTED adversarial CUDA mutation {label}!")
+
+        # (d) Adversarial KIR mutations on offset-0 aliasing & barrier separation must be rejected fail-closed!
+        km_nobar = copy.deepcopy(km_row)
+        idx_bar = next(i for i, st in enumerate(km_nobar.body) if isinstance(st, kir_mod.KCtaBarrier))
+        km_nobar.body.pop(idx_bar)
+        self.assertFalse(
+            verify_ml_strict(prog, km_nobar, emit_cuda(km_nobar, prog.name), kernel_name=prog.name, hw_contract="cuda_ampere").ok,
+            "strict_v1 ACCEPTED offset-0 sEpi KIR without separating barrier!",
+        )
+
+        km_sb0 = copy.deepcopy(km_row)
+        for st in km_sb0.body:
+            if isinstance(st, kir_mod.KDeclSmem) and st.name == "sB_c0":
+                st.alias_offset_zero = True
+        km_sb0.launch.dynamic_smem_bytes = 32768
+        self.assertFalse(
+            verify_ml_strict(prog, km_sb0, emit_cuda(km_sb0, prog.name), kernel_name=prog.name, hw_contract="cuda_ampere").ok,
+            "strict_v1 ACCEPTED KIR with live sB_c0 aliased to offset 0!",
+        )
+
+        km_pers_nobar = copy.deepcopy(km_pers)
+        ptile_loop = [st for st in km_pers_nobar.body if isinstance(st, kir_mod.KLoop) and st.var == "_ptile"][0]
+        self.assertIsInstance(ptile_loop.body[-1], kir_mod.KCtaBarrier)
+        ptile_loop.body.pop()
+        self.assertFalse(
+            verify_ml_strict(prog, km_pers_nobar, emit_cuda(km_pers_nobar, prog.name), kernel_name=prog.name, hw_contract="cuda_ampere").ok,
+            "strict_v1 ACCEPTED persistent KIR missing trailing barrier before offset-0 SMEM reuse!",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

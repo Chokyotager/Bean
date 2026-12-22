@@ -135,7 +135,7 @@ inductive KStmt where
                   (dtype : DType) (isConst : Bool := true)
   | declArray     (name : String) (dtype : DType) (dims : List Nat) (initVal : Option KExpr)
   | declSmem      (name : String) (dtype : DType) (elemsPerStage stages : Nat)
-                  (swz : Option KSwizzle) (dynamic : Bool)
+                  (swz : Option KSwizzle) (dynamic : Bool) (aliasOffsetZero : Bool := false)
   | assign        (lhs rhs : KExpr)
   | earlyReturn   (cond : KExpr) (uniformity : Bean.Uniformity)
   | ifStmt        (cond : KExpr) (uniformity : Bean.Uniformity)
@@ -602,7 +602,7 @@ def kStmtDivCheckD (ws : Nat) (rec : KDivState → List KStmt → KDivState)
       { st1 with ok := st.ok && eOk }
     | .declArray nm _ _ none =>
       kRecordDecl st nm (kCurDivLv st) false
-    | .declSmem _ _ _ _ _ _ => st
+    | .declSmem _ _ _ _ _ _ _ => st
     | .assign l r =>
       let eOk := kExprUniformCollectives st.inWarpDiv l && kExprUniformCollectives st.inWarpDiv r
       let st1 := kTaintAssign ws st l r
@@ -871,7 +871,7 @@ def derivePrecStmt : KStmt → List PrecisionTag
   | .declPtr _ _ off _ _ => derivePrecExpr off
   | .declArray _ _ _ (some init) => derivePrecExpr init
   | .declArray _ _ _ none => []
-  | .declSmem _ _ _ _ _ _ => []
+  | .declSmem _ _ _ _ _ _ _ => []
   | .assign l r => derivePrecExpr l ++ derivePrecExpr r
   | .earlyReturn c _ => derivePrecExpr c
   | .ifStmt c _ tb eb => derivePrecExpr c ++ derivePrecStmts tb ++ derivePrecStmts eb
@@ -1003,7 +1003,7 @@ theorem checkKSwizzleValid_aligned (sw : KSwizzle) (h : checkKSwizzleValid sw = 
 
 def collectSmemDeclStmtD (rec : List KStmt → List (String × Nat × Nat × Option KSwizzle)) :
     KStmt → List (String × Nat × Nat × Option KSwizzle)
-  | .declSmem nm _ eps stg sw _ => [(nm, eps, stg, sw)]
+  | .declSmem nm _ eps stg sw _ _ => [(nm, eps, stg, sw)]
   | .ifStmt _ _ tb eb => rec tb ++ rec eb
   | .loop _ _ _ _ body _ _ _ _ _ => rec body
   | _ => []
@@ -1054,8 +1054,8 @@ def checkSmemStmtD (decls : List (String × Nat × Nat × Option KSwizzle))
   | .declPtr _ _ off _ _ => checkSmemExpr decls off
   | .declArray _ _ _ (some e) => checkSmemExpr decls e
   | .declArray _ _ _ none => true
-  | .declSmem _ _ eps stg sw _ =>
-    eps > 0 && stg ≥ 1 && match sw with | none => true | some s => checkKSwizzleValid s
+  | .declSmem _ _ eps stg sw dyn alias0 =>
+    eps > 0 && stg ≥ 1 && (!alias0 || dyn) && match sw with | none => true | some s => checkKSwizzleValid s
   | .assign l r => checkSmemExpr decls l && checkSmemExpr decls r
   | .earlyReturn c _ => checkSmemExpr decls c
   | .ifStmt c _ tb eb => checkSmemExpr decls c && rec tb && rec eb
@@ -1137,17 +1137,25 @@ def isSubWordDType : DType → Bool
 def computeDynSmemBytesKIR (stmts : List KStmt) : Nat :=
   let dynDecls := stmts.filterMap fun s =>
     match s with
-    | .declSmem _ dt eps stg _ true => some (dt, eps, stg)
+    | .declSmem _ dt eps stg _ true alias0 => some (dt, eps, stg, alias0)
     | _ => none
   if dynDecls.isEmpty then 0
   else
-    let usesTyped := dynDecls.any fun (dt, _, _) => isSubWordDType dt
+    let usesTyped := dynDecls.any fun (dt, _, _, _) => isSubWordDType dt
     if !usesTyped then
-      dynDecls.foldl (fun acc (_, eps, stg) => acc + eps * stg * 4) 0
+      let seqF := dynDecls.foldl (fun acc (_, eps, stg, a0) => if a0 then acc else acc + eps * stg) 0
+      let ovF  := dynDecls.foldl (fun acc (_, eps, stg, a0) => if a0 then max acc (eps * stg) else acc) 0
+      max seqF ovF * 4
     else
-      dynDecls.foldl (fun acc (dt, eps, stg) =>
-        let aligned := ((acc + 15) / 16) * 16
-        aligned + eps * stg * smemDTypeBytes dt) 0
+      let (_, maxB) := dynDecls.foldl (fun (cur, maxB) (dt, eps, stg, a0) =>
+        let slabB := eps * stg * smemDTypeBytes dt
+        if a0 then
+          (cur, max maxB slabB)
+        else
+          let aligned := ((cur + 15) / 16) * 16
+          let nextCur := aligned + slabB
+          (nextCur, max maxB nextCur)) (0, 0)
+      maxB
 
 /-! Direct in-Lean async pipeline lifetime, ordering & per-buffer/slot RAW/WAR barrier verifier!
     Tracks `(inFlight, condInFlight, dirtyBufs, readBufs)` across `asyncCopyG2S`, `asyncCommit`,
@@ -1372,10 +1380,213 @@ def checkAsyncPipelineKIR (decls : List (String × Nat × Nat × Option KSwizzle
   | some st => st.inFlight == 0 && st.condInFlight.isEmpty
   | _ => false
 
+/-! Direct in-Lean barrier-separation verifier for offset-0 aliased dynamic SMEM slabs
+    (`KStmt.declSmem ... dynamic=true aliasOffsetZero=true`, e.g. `sEpi` reusing `sA`/`sB` SMEM).
+    Enforces that any `aliasOffsetZero = true` dynamic slab is strictly separated by
+    `KAsyncWait 0` (when async copies are in flight) + CTA-uniform `KCtaBarrier` from every
+    access to any conflicting dynamic SMEM slab, including across loop back-edges (e.g. persistent CTAs). -/
+mutual
+def collectKExprSmemBufs : KExpr → List String
+  | .litF _ | .litI _ | .litB _ | .var _ => []
+  | .arrayRef _ idxs => collectKExprListSmemBufs idxs
+  | .unop _ a _ => collectKExprSmemBufs a
+  | .binop _ l r _ => collectKExprSmemBufs l ++ collectKExprSmemBufs r
+  | .fma a b c _ => collectKExprSmemBufs a ++ collectKExprSmemBufs b ++ collectKExprSmemBufs c
+  | .select c t f => collectKExprSmemBufs c ++ collectKExprSmemBufs t ++ collectKExprSmemBufs f
+  | .letExpr _ bs r => collectKExprBindsSmemBufs bs ++ collectKExprSmemBufs r
+  | .loadGmem _ o _ _ _ => collectKExprSmemBufs o
+  | .loadGmemRaw _ o _ _ _ => collectKExprSmemBufs o
+  | .loadSmem buf slot idx _ _ _ =>
+    buf :: (match slot with | some s => collectKExprSmemBufs s | none => []) ++ collectKExprSmemBufs idx
+  | .rand _ sd sm sp bd =>
+    collectKExprSmemBufs sd ++ collectKExprSmemBufs sm ++ collectKExprSmemBufs sp ++
+    (match bd with | some b => collectKExprSmemBufs b | none => [])
+  | .safeIdx _ e b => collectKExprSmemBufs e ++ collectKExprSmemBufs b
+  | .popOp _ _ l a =>
+    collectKExprSmemBufs l ++ (match a with | some ae => collectKExprSmemBufs ae | none => [])
+  | .oracleCall _ _ bo vl _ => collectKExprSmemBufs bo ++ collectKExprSmemBufs vl
+
+def collectKExprListSmemBufs : List KExpr → List String
+  | [] => []
+  | e :: rest => collectKExprSmemBufs e ++ collectKExprListSmemBufs rest
+
+def collectKExprBindsSmemBufs : List (String × DType × KExpr) → List String
+  | [] => []
+  | (_, _, e) :: rest => collectKExprSmemBufs e ++ collectKExprBindsSmemBufs rest
+end
+
+def collectDynSmemAliasInfoD : Nat → List KStmt → List (String × Bool)
+  | 0, _ => []
+  | d + 1, stmts => stmts.foldl (fun acc s =>
+    match s with
+    | .declSmem nm _ _ _ _ true a0 => acc ++ [(nm, a0)]
+    | .ifStmt _ _ tb eb => acc ++ collectDynSmemAliasInfoD d tb ++ collectDynSmemAliasInfoD d eb
+    | .loop _ _ _ _ b _ _ _ _ _ => acc ++ collectDynSmemAliasInfoD d b
+    | _ => acc) []
+
+structure AliasDynState where
+  activeBufs       : List String := []
+  asyncBufs        : List String := []
+  inFlight         : Nat := 0
+  waitNeedsBarrier : Bool := false
+  deriving Repr
+
+private def dynBufConflicts (dynInfo : List (String × Bool)) (a b : String) : Bool :=
+  if a == b then false
+  else
+    let isDynA := dynInfo.any (fun p => p.1 == a)
+    let isDynB := dynInfo.any (fun p => p.1 == b)
+    if !isDynA || !isDynB then false
+    else
+      let isA0 := dynInfo.any (fun p => p.1 == a && p.2)
+      let isB0 := dynInfo.any (fun p => p.1 == b && p.2)
+      isA0 || isB0
+
+private def aliasDynAccessOne (dynInfo : List (String × Bool)) (isAsyncWrite : Bool)
+    (st : AliasDynState) (buf : String) : Option AliasDynState :=
+  if !(dynInfo.any (fun p => p.1 == buf)) then some st
+  else
+    let isA0 := dynInfo.any (fun p => p.1 == buf && p.2)
+    if isA0 && (st.inFlight > 0 || st.waitNeedsBarrier) then none
+    else if st.activeBufs.any (dynBufConflicts dynInfo buf) ||
+            st.asyncBufs.any (dynBufConflicts dynInfo buf) then none
+    else
+      let act' := addUniqueStrK buf st.activeBufs
+      let asy' := if isAsyncWrite then addUniqueStrK buf st.asyncBufs else st.asyncBufs
+      some { st with activeBufs := act', asyncBufs := asy' }
+
+private def aliasDynAccessList (dynInfo : List (String × Bool))
+    (st : AliasDynState) (bufs : List String) : Option AliasDynState :=
+  bufs.foldl (fun acc b =>
+    match acc with
+    | none => none
+    | some st' => aliasDynAccessOne dynInfo false st' b) (some st)
+
+private def joinAliasDynState (a b : AliasDynState) : AliasDynState :=
+  { activeBufs       := mergeStrsK a.activeBufs b.activeBufs
+    asyncBufs        := mergeStrsK a.asyncBufs b.asyncBufs
+    inFlight         := max a.inFlight b.inFlight
+    waitNeedsBarrier := a.waitNeedsBarrier || b.waitNeedsBarrier }
+
+def checkAliasDynStmtD
+    (dynInfo : List (String × Bool))
+    (rec : Bool → AliasDynState → List KStmt → Option AliasDynState)
+    (inLV : Bool) (st : AliasDynState) : KStmt → Option AliasDynState
+  | .declScalar _ _ (some e) => aliasDynAccessList dynInfo st (collectKExprSmemBufs e)
+  | .declScalar _ _ none => some st
+  | .declPtr _ _ off _ _ => aliasDynAccessList dynInfo st (collectKExprSmemBufs off)
+  | .declArray _ _ _ (some e) => aliasDynAccessList dynInfo st (collectKExprSmemBufs e)
+  | .declArray _ _ _ none => some st
+  | .declSmem _ _ _ _ _ _ _ => some st
+  | .assign l r => aliasDynAccessList dynInfo st (collectKExprSmemBufs l ++ collectKExprSmemBufs r)
+  | .earlyReturn c _ => aliasDynAccessList dynInfo st (collectKExprSmemBufs c)
+  | .storeGmem _ off v _ _ _ _ =>
+    aliasDynAccessList dynInfo st (collectKExprSmemBufs off ++ collectKExprSmemBufs v)
+  | .storeGmemPtr _ off v _ _ _ _ =>
+    aliasDynAccessList dynInfo st (collectKExprSmemBufs off ++ collectKExprSmemBufs v)
+  | .storeSmem buf slot idx v _ _ _ _ =>
+    let bufs :=
+      (match slot with | some se => collectKExprSmemBufs se | none => []) ++
+      collectKExprSmemBufs idx ++ collectKExprSmemBufs v
+    match aliasDynAccessList dynInfo st bufs with
+    | none => none
+    | some st1 => aliasDynAccessOne dynInfo false st1 buf
+  | .asyncCopyG2S buf slot row vc _ goff rv cb cbd _ _ _ _ _ _ _ _ =>
+    let bufs :=
+      (match slot with | some se => collectKExprSmemBufs se | none => []) ++
+      collectKExprSmemBufs row ++ collectKExprSmemBufs vc ++
+      collectKExprSmemBufs goff ++ collectKExprSmemBufs rv ++
+      collectKExprSmemBufs cb ++ collectKExprSmemBufs cbd
+    match aliasDynAccessList dynInfo st bufs with
+    | none => none
+    | some st1 => aliasDynAccessOne dynInfo true st1 buf
+  | .asyncCommit => some { st with inFlight := st.inFlight + 1 }
+  | .asyncWait n =>
+    if n == 0 then some { st with inFlight := 0, waitNeedsBarrier := true }
+    else some { st with inFlight := min st.inFlight n, waitNeedsBarrier := true }
+  | .ctaBarrier =>
+    if inLV then some st
+    else if st.inFlight == 0 then
+      some { st with activeBufs := [], asyncBufs := [], waitNeedsBarrier := false }
+    else
+      some { st with activeBufs := st.asyncBufs, waitNeedsBarrier := false }
+  | .monoidInit _ sv => aliasDynAccessList dynInfo st (collectKExprListSmemBufs sv)
+  | .monoidCombine _ dv sv _ =>
+    aliasDynAccessList dynInfo st (collectKExprListSmemBufs dv ++ collectKExprListSmemBufs sv)
+  | .warpReduce _ sv _ _ _ => aliasDynAccessList dynInfo st (collectKExprListSmemBufs sv)
+  | .blockReduce _ sv buf _ _ _ _ =>
+    match aliasDynAccessList dynInfo st (collectKExprListSmemBufs sv) with
+    | none => none
+    | some st1 => aliasDynAccessOne dynInfo false st1 buf
+  | .vecLoadPack _ bo vi _ _ _ =>
+    aliasDynAccessList dynInfo st (collectKExprSmemBufs bo ++ collectKExprSmemBufs vi)
+  | .vecStorePack _ bo vi _ vals _ _ _ =>
+    aliasDynAccessList dynInfo st
+      (collectKExprSmemBufs bo ++ collectKExprSmemBufs vi ++ collectKExprListSmemBufs vals)
+  | .avx2DotAccum acc _ lo _ ro kl _ _ _ =>
+    aliasDynAccessList dynInfo st
+      (collectKExprSmemBufs acc ++ collectKExprSmemBufs lo ++
+       collectKExprSmemBufs ro ++ collectKExprSmemBufs kl)
+  | .tcMmaTile _ sA sB _ _ wm wn _ =>
+    let bufs := collectKExprSmemBufs wm ++ collectKExprSmemBufs wn ++ [sA, sB]
+    aliasDynAccessList dynInfo st bufs
+  | .tcMmaGrid _ sA sB _ _ _ _ _ _ _ wm wn slA slB _ _ _ _ _ _ _ _ _ _ _ regA _ _ _ regAF32 =>
+    let hasRegA := !regA.isEmpty || !regAF32.isEmpty
+    let exprBufs :=
+      collectKExprSmemBufs wm ++ collectKExprSmemBufs wn ++
+      (match slA with | some e => collectKExprSmemBufs e | none => []) ++
+      (match slB with | some e => collectKExprSmemBufs e | none => [])
+    let mmaBufs := if hasRegA then [sB] else [sA, sB]
+    aliasDynAccessList dynInfo st (exprBufs ++ mmaBufs)
+  | .ifStmt cond u tb eb =>
+    match aliasDynAccessList dynInfo st (collectKExprSmemBufs cond) with
+    | none => none
+    | some stC =>
+      let lv' := inLV || (u == .laneVarying)
+      if eb.isEmpty then
+        match rec lv' stC tb with
+        | none => none
+        | some stT => some (joinAliasDynState stC stT)
+      else
+        match rec lv' stC tb, rec lv' stC eb with
+        | some stT, some stE => some (joinAliasDynState stT stE)
+        | _, _ => none
+  | .loop _ s e sp body _ _ _ _ _ =>
+    match aliasDynAccessList dynInfo st
+            (collectKExprSmemBufs s ++ collectKExprSmemBufs e ++ collectKExprSmemBufs sp) with
+    | none => none
+    | some stH =>
+      match rec inLV stH body with
+      | none => none
+      | some stB1 =>
+        let stBack := joinAliasDynState stH stB1
+        match rec inLV stBack body with
+        | none => none
+        | some stB2 => some (joinAliasDynState stBack stB2)
+
+def checkAliasDynStmtsD (dynInfo : List (String × Bool)) :
+    Nat → Bool → AliasDynState → List KStmt → Option AliasDynState
+  | 0, _, _, _ => none
+  | d + 1, inLV, st, stmts =>
+    stmts.foldl (fun acc s =>
+      match acc with
+      | none => none
+      | some st' => checkAliasDynStmtD dynInfo (checkAliasDynStmtsD dynInfo d) inLV st' s)
+      (some st)
+
+def checkAliasDynSmemKIR (kir : KProgram) : Bool :=
+  let dynInfo := collectDynSmemAliasInfoD 32 kir.body
+  if !(dynInfo.any (fun p => p.2)) then true
+  else
+    match checkAliasDynStmtsD dynInfo 32 false {} kir.body with
+    | some _ => true
+    | none   => false
+
 def checkSmemSwizzleKIR (kir : KProgram) (hw : HWContract) : Bool :=
   let decls := collectSmemDecls kir.body
   checkSmemStmts decls kir.body &&
   checkAsyncPipelineKIR decls kir &&
+  checkAliasDynSmemKIR kir &&
   (kir.launch.dynamicSmemBytes == computeDynSmemBytesKIR kir.body) &&
   kir.launch.dynamicSmemBytes ≤ hw.maxSmemBytes
 
@@ -1658,7 +1869,7 @@ def checkBoundsStmtD (kir : KProgram) (hw : HWContract)
     let bSwzLim := if transB then bn / chunkElems else bk / chunkElems
     let swzAOk := if hasRegA then swzA == 0 else swzA < bk / chunkElems
     let swzBOk := swzB < bSwzLim
-    let x4Ok := !useX4PP || (wmT == 1 && wnT ≥ 2 && wnT % 2 == 0 && mK == 16 && uLdm && (sdt == .bf16 || sdt == .f16))
+    let x4Ok := !useX4PP || ((wmT == 1 || wnT ≥ 8) && wnT ≥ 2 && wnT % 2 == 0 && mK == 16 && uLdm && (sdt == .bf16 || sdt == .f16))
     if dtValid && dtBValid &&
        (sdt == dt || sdt == .f32) &&
        mM == 16 && mN == 8 && mKValid &&

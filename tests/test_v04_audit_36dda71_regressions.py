@@ -917,6 +917,408 @@ bean bshd_dkv_bwd(
         )
         self.assertNotEqual(res_bad.status, "proven_safe", f"Colliding BSHD head-0 write falsely accepted: {res_bad}")
 
+    def test_item3_inplace_kir_soundness_bugs_abc(self) -> None:
+        from types import SimpleNamespace
+        from bean_ast import parse_bean_source
+        from bean_kir import (
+            KAssign, KBinOp, KDeclScalar, KIf, KLit, KLoadGmem, KStoreGmem,
+            KVar, KVecLoadPack, KVecStorePack,
+        )
+        from bean_lower import lower_typed_program
+        from bean_mega_emit import analyze_inplace_kir_safety
+        from bean_sched import derive_schedule_schema
+        from bean_typecheck import typecheck_program
+        from test_v04_alpha2_p2_mutable import ADAMW_F32_SRC
+
+        def _mk_km(body):
+            return SimpleNamespace(name="synth_inplace", body=body)
+
+        # --- Bug A, Counterexample 1: sequential non-exclusive scalar KIfs with shifted addresses ---
+        # `if (tid < N) A_out[tid] = 0; if (tid + 1 < N) { v = A[tid+1]; A_out[tid+1] = v + 1; }`
+        km_bug_a1 = _mk_km([
+            KDeclScalar("tid", "i32", KVar("threadIdx.x")),
+            KIf(
+                KBinOp("<", KVar("tid"), KVar("N")),
+                uniformity="laneVarying",
+                then_body=[
+                    KStoreGmem("A_out", KVar("tid"), KLit(0.0, "f32"), "f32"),
+                ],
+            ),
+            KIf(
+                KBinOp("<", KBinOp("+", KVar("tid"), KLit(1, "i32")), KVar("N")),
+                uniformity="laneVarying",
+                then_body=[
+                    KDeclScalar("v", "f32", KLoadGmem("A", KBinOp("+", KVar("tid"), KLit(1, "i32")), "f32")),
+                    KStoreGmem(
+                        "A_out",
+                        KBinOp("+", KVar("tid"), KLit(1, "i32")),
+                        KBinOp("+", KVar("v"), KLit(1.0, "f32")),
+                        "f32",
+                    ),
+                ],
+            ),
+        ])
+        res_a1 = analyze_inplace_kir_safety(
+            km_bug_a1, [("A", "A_out")], tile_contained=True, grid_vals=(1, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertFalse(res_a1["is_safe"], f"Bug A counterexample 1 (cross-KIf scalar race) MUST be rejected: {res_a1}")
+
+        # --- Bug A, Counterexample 1b: reversed order (WAR/WAW across non-exclusive KIfs) ---
+        km_bug_a1b = _mk_km([
+            KDeclScalar("tid", "i32", KVar("threadIdx.x")),
+            KIf(
+                KBinOp("<", KBinOp("+", KVar("tid"), KLit(1, "i32")), KVar("N")),
+                uniformity="laneVarying",
+                then_body=[
+                    KDeclScalar("v", "f32", KLoadGmem("A", KBinOp("+", KVar("tid"), KLit(1, "i32")), "f32")),
+                    KStoreGmem(
+                        "A_out",
+                        KBinOp("+", KVar("tid"), KLit(1, "i32")),
+                        KBinOp("+", KVar("v"), KLit(1.0, "f32")),
+                        "f32",
+                    ),
+                ],
+            ),
+            KIf(
+                KBinOp("<", KVar("tid"), KVar("N")),
+                uniformity="laneVarying",
+                then_body=[
+                    KDeclScalar("w", "f32", KLoadGmem("A", KVar("tid"), "f32")),
+                    KStoreGmem("A_out", KVar("tid"), KBinOp("+", KVar("w"), KLit(2.0, "f32")), "f32"),
+                ],
+            ),
+        ])
+        res_a1b = analyze_inplace_kir_safety(
+            km_bug_a1b, [("A", "A_out")], tile_contained=True, grid_vals=(1, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertFalse(res_a1b["is_safe"], f"Bug A counterexample 1b (WAR/WAW cross-KIf) MUST be rejected: {res_a1b}")
+
+        # --- Bug A, Counterexample 2: vector store in if0 followed by scalar RMW on A[0] in if1 ---
+        km_bug_a2 = _mk_km([
+            KDeclScalar("tid", "i32", KVar("threadIdx.x")),
+            KDeclScalar("_n_vecs", "i32", KBinOp(">>", KVar("N"), KLit(2, "i32"))),
+            KIf(
+                KBinOp("<", KVar("tid"), KVar("_n_vecs")),
+                uniformity="laneVarying",
+                then_body=[
+                    KVecLoadPack("A", KLit(0, "u64"), KVar("tid"), 4, ["v0", "v1", "v2", "v3"], aligned_guard="al_ew_4", dtype="f32"),
+                    KVecStorePack("A_out", KLit(0, "u64"), KVar("tid"), 4, [KVar("v0"), KVar("v1"), KVar("v2"), KVar("v3")], aligned_guard="al_ew_4", dtype="f32"),
+                ],
+            ),
+            KIf(
+                KBinOp("==", KVar("tid"), KLit(0, "i32")),
+                uniformity="laneVarying",
+                then_body=[
+                    KDeclScalar("v", "f32", KLoadGmem("A", KLit(0, "i32"), "f32")),
+                    KStoreGmem("A_out", KLit(0, "i32"), KBinOp("+", KVar("v"), KLit(1.0, "f32")), "f32"),
+                ],
+            ),
+        ])
+        res_a2 = analyze_inplace_kir_safety(
+            km_bug_a2, [("A", "A_out")], tile_contained=True, grid_vals=(1, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertFalse(res_a2["is_safe"], f"Bug A counterexample 2 (vec store + scalar RMW on A[0]) MUST be rejected: {res_a2}")
+
+        # Positive control for Bug A: vec_width=4 AdamW (both exact and grid_stride_sm) MUST pass!
+        for gm in ("exact", "grid_stride_sm"):
+            tp_aw = typecheck_program(parse_bean_source(ADAMW_F32_SRC))
+            sc_aw = derive_schedule_schema(tp_aw, target="cuda")
+            cfg_aw = sc_aw.unpack(sc_aw.default_vector())
+            cfg_aw["p0.vec_width"] = 4
+            cfg_aw["p0.grid_mode"] = gm
+            q_aw = sc_aw.pack(cfg_aw)
+            km_aw = lower_typed_program(tp_aw, "cuda", cfg_aw, q_aw)
+            res_aw = analyze_inplace_kir_safety(
+                km_aw,
+                [("P", "P_out"), ("M", "M_out"), ("V", "V_out")],
+                tile_contained=True,
+                grid_vals=(4, 1, 1),
+                intra_node_writes_disjoint=True,
+            )
+            self.assertTrue(res_aw["is_safe"], f"vec_width=4 AdamW ({gm}) MUST pass: {res_aw}")
+            self.assertEqual(res_aw["mode"], "pointwise")
+
+        # --- Bug B: loop-carried barrier phase inside `p0.rows_per_cta = 4` CTA-uniform KLoop ---
+        rpc4_src = """
+bean row_rpc4_inplace(X: f32[R, C], V: f32[C]) -> (V_out: f32[R], dW_out: f32[C]) {
+  par r in 0..R {
+    let s = tile_fold c in 0..C using Sum { V[c] + X[r, c] }
+    V_out[r] := s
+    par c in 0..C {
+      scatter_add dW_out[c] += X[r, c]
+    }
+  }
+}
+"""
+        tp_b = typecheck_program(parse_bean_source(rpc4_src))
+        sc_b = derive_schedule_schema(tp_b, target="cuda")
+        cfg_b = sc_b.unpack(sc_b.default_vector())
+        cfg_b["p0.rows_per_cta"] = 4
+        q_b = tuple(sc_b.pack(cfg_b))
+        km_b = lower_typed_program(tp_b, "cuda", cfg_b, list(q_b))
+        res_b = analyze_inplace_kir_safety(
+            km_b, [("V", "V_out")], tile_contained=True, grid_vals=(1, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertFalse(res_b["is_safe"], f"Bug B (rows_per_cta=4 loop-carried barrier race) MUST be rejected: {res_b}")
+        self.assertFalse(res_b["snapshot_barrier_valid"], f"Bug B MUST NOT claim snapshot_barrier_valid: {res_b}")
+
+        # Full MegaGraph emission with rows_per_cta=4 in-place V->V_out MUST also fail closed!
+        g_rpc4 = MegaGraph(
+            name="bug_b_rpc4_inplace",
+            dim_args=("R", "C"),
+            buffers=[
+                MegaBuffer("X", "f32", ("R", "C"), kind="input"),
+                MegaBuffer("V", "f32", ("R",), kind="weight", mutable=True, access_mode="read_write"),
+                MegaBuffer("dW_out", "f32", ("C",), kind="output"),
+            ],
+            nodes=[
+                MegaNode(
+                    node_id="n_rpc4",
+                    op_name="row_rpc4_inplace",
+                    bean_source=rpc4_src,
+                    sched_q=q_b,
+                    grid_dims=("auto", "auto", "auto"),
+                    input_bindings={"X": BufferBinding("X", 0), "V": BufferBinding("V", 0)},
+                    output_bindings={"V_out": BufferBinding("V", 1), "dW_out": BufferBinding("dW_out", 1)},
+                )
+            ],
+        )
+        env_b = MegaEnvelope(block_threads=256, max_regs=128, max_smem_bytes=16384, zero_spill=True)
+        with self.assertRaises(MegaIRValidationError):
+            emit_mega_cuda(g_rpc4, {"R": 4, "C": 4}, envelope=env_b, scheduling_mode="static", num_ctas=1)
+
+        # --- Bug C: KAssign SSA collision (`idx = tid; v = A[idx]; idx = tid + 1; A_out[idx] = v`) ---
+        km_bug_c1 = _mk_km([
+            KDeclScalar("tid", "i32", KVar("threadIdx.x")),
+            KDeclScalar("idx", "i32", KVar("tid")),
+            KDeclScalar("v", "f32", KLoadGmem("A", KVar("idx"), "f32")),
+            KAssign(KVar("idx"), KBinOp("+", KVar("tid"), KLit(1, "i32"))),
+            KStoreGmem("A_out", KVar("idx"), KVar("v"), "f32"),
+        ])
+        res_c1 = analyze_inplace_kir_safety(
+            km_bug_c1, [("A", "A_out")], tile_contained=True, grid_vals=(1, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertFalse(res_c1["is_safe"], f"Bug C (KAssign SSA collision) MUST be rejected: {res_c1}")
+
+        # Bug C variant: uninitialized `idx` (not in local_env prior to KAssign)
+        km_bug_c2 = _mk_km([
+            KDeclScalar("tid", "i32", KVar("threadIdx.x")),
+            KDeclScalar("idx", "i32", None),
+            KDeclScalar("v", "f32", KLoadGmem("A", KVar("idx"), "f32")),
+            KAssign(KVar("idx"), KBinOp("+", KVar("tid"), KLit(1, "i32"))),
+            KStoreGmem("A_out", KVar("idx"), KVar("v"), "f32"),
+        ])
+        res_c2 = analyze_inplace_kir_safety(
+            km_bug_c2, [("A", "A_out")], tile_contained=True, grid_vals=(1, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertFalse(res_c2["is_safe"], f"Bug C (uninit KAssign SSA collision) MUST be rejected: {res_c2}")
+
+        # Bug C variant: conditional reassignment inside KIf before store
+        km_bug_c3 = _mk_km([
+            KDeclScalar("tid", "i32", KVar("threadIdx.x")),
+            KDeclScalar("idx", "i32", KVar("tid")),
+            KDeclScalar("v", "f32", KLoadGmem("A", KVar("idx"), "f32")),
+            KIf(
+                KBinOp("<", KVar("tid"), KVar("N")),
+                uniformity="laneVarying",
+                then_body=[KAssign(KVar("idx"), KBinOp("+", KVar("tid"), KLit(1, "i32")))],
+            ),
+            KStoreGmem("A_out", KVar("idx"), KVar("v"), "f32"),
+        ])
+        res_c3 = analyze_inplace_kir_safety(
+            km_bug_c3, [("A", "A_out")], tile_contained=True, grid_vals=(1, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertFalse(res_c3["is_safe"], f"Bug C (KIf-scoped KAssign SSA collision) MUST be rejected: {res_c3}")
+
+        # Positive control for Bug C: load & store BOTH after the same KAssign
+        km_c_ok = _mk_km([
+            KDeclScalar("tid", "i32", KVar("threadIdx.x")),
+            KDeclScalar("idx", "i32", KVar("tid")),
+            KAssign(KVar("idx"), KBinOp("+", KVar("tid"), KLit(1, "i32"))),
+            KDeclScalar("v", "f32", KLoadGmem("A", KVar("idx"), "f32")),
+            KStoreGmem("A_out", KVar("idx"), KBinOp("+", KVar("v"), KLit(1.0, "f32")), "f32"),
+        ])
+        res_c_ok = analyze_inplace_kir_safety(
+            km_c_ok, [("A", "A_out")], tile_contained=True, grid_vals=(1, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertTrue(res_c_ok["is_safe"], f"Post-KAssign same-SSA pointwise RMW MUST pass: {res_c_ok}")
+
+    def test_item4_structural_pt_audit_cross_table_overlap_and_floordiv(self) -> None:
+        env = MegaEnvelope(block_threads=128, max_regs=128, max_smem_bytes=32768, arch="sm_86", zero_spill=True)
+        dims = {"NUM_PARAMS": 3, "N": 4096}
+        g = _build_adamw_pt_graph_with_grid(("auto", "auto", "auto"), name="item4_pt_audit")
+        em_st = emit_mega_cuda(g, dims, envelope=env, scheduling_mode="static", num_ctas=4)
+        em_fb = emit_mega_cuda(g, dims, envelope=env, scheduling_mode="fallback_multikernel", num_ctas=4)
+
+        # Positive control: clean persistent & fallback sources pass verification
+        for label, mode, em in (("static", "static", em_st), ("fallback", "fallback_multikernel", em_fb)):
+            ver_ok = verify_mega_end_to_end_strict(
+                g, em.cu_source, dims, env,
+                scheduling_mode=mode, num_ctas=4,
+                run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+            )
+            self.assertTrue(ver_ok.passed, f"Clean {label} failed verification: {ver_ok.errors}")
+
+        # 4a. Guarded `if (__bean_pt_valid == 0) return;` in BOTH persistent & fallback kernels MUST fail closed!
+        for guard_wrap in (
+            "if (0) { if (__bean_pt_valid == 0) return; }",
+            "if (threadIdx.x == 0) { if (__bean_pt_valid == 0) return; }",
+            "if (0) if (__bean_pt_valid == 0) return;",
+        ):
+            mut_st = em_st.cu_source.replace("  if (__bean_pt_valid == 0) return;", f"  {guard_wrap}", 1)
+            self.assertNotEqual(mut_st, em_st.cu_source)
+            ver_bad_st = verify_mega_end_to_end_strict(
+                g, mut_st, dims, env,
+                scheduling_mode="static", num_ctas=4,
+                run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+            )
+            self.assertFalse(ver_bad_st.passed, f"Persistent kernel accepted guarded exit: {guard_wrap}")
+
+            fb_pos = em_fb.cu_source.find(f"bean_mega_fb_{g.name}_n_adamw(")
+            self.assertGreater(fb_pos, 0)
+            mut_fb = (
+                em_fb.cu_source[:fb_pos]
+                + em_fb.cu_source[fb_pos:].replace("  if (__bean_pt_valid == 0) return;", f"  {guard_wrap}", 1)
+            )
+            self.assertNotEqual(mut_fb, em_fb.cu_source)
+            ver_bad_fb = verify_mega_end_to_end_strict(
+                g, mut_fb, dims, env,
+                scheduling_mode="fallback_multikernel", num_ctas=4,
+                run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+            )
+            self.assertFalse(ver_bad_fb.passed, f"Fallback kernel accepted guarded exit: {guard_wrap}")
+
+        # 4b. Guarded validation block / guarded `__syncthreads()` MUST fail closed!
+        mut_blk_guard = em_st.cu_source.replace("  __syncthreads();\n  {\n    int __pt_ok = 0;", "  __syncthreads();\n  if (0) {\n    int __pt_ok = 0;", 1)
+        self.assertNotEqual(mut_blk_guard, em_st.cu_source)
+        ver_blk_guard = verify_mega_end_to_end_strict(
+            g, mut_blk_guard, dims, env,
+            scheduling_mode="static", num_ctas=4,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertFalse(ver_blk_guard.passed, "Guarded `if (0) { int __pt_ok = 0; ... }` MUST be rejected!")
+
+        mut_sync_guard = em_st.cu_source.replace(
+            "  __syncthreads();\n  if (__bean_pt_valid == 0) return;",
+            "  if (threadIdx.x == 0) { __syncthreads(); }\n  if (__bean_pt_valid == 0) return;",
+            1,
+        )
+        self.assertNotEqual(mut_sync_guard, em_st.cu_source)
+        ver_sync_guard = verify_mega_end_to_end_strict(
+            g, mut_sync_guard, dims, env,
+            scheduling_mode="static", num_ctas=4,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertFalse(ver_sync_guard.passed, "Guarded `if (threadIdx.x == 0) { __syncthreads(); }` MUST be rejected!")
+
+        # 4c. Injected `if (num_params >= 0) return 0;` in `bean_validate_param_table_device` AND
+        #     `bean_validate_param_tables_cross_device` MUST fail closed!
+        for fn_hdr in (
+            "const void* const* ptrs, const int* lengths, int num_params, int elem_bytes) {\n",
+            "const int* lengths, int num_params) {\n",
+        ):
+            self.assertIn(fn_hdr, em_st.cu_source)
+            mut_ret = em_st.cu_source.replace(fn_hdr, fn_hdr + "  if (num_params >= 0) return 0;\n", 1)
+            ver_ret = verify_mega_end_to_end_strict(
+                g, mut_ret, dims, env,
+                scheduling_mode="static", num_ctas=4,
+                run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+            )
+            self.assertFalse(ver_ret.passed, f"Injected early `return 0;` in validator MUST be rejected: {fn_hdr}")
+
+        # 4d. Dropping a cross-table check (`P` vs `M`) MUST fail closed in persistent & fallback kernels!
+        cross_pm_stmt = (
+            "    if (__pt_ok == 0) __pt_ok = bean_validate_param_tables_cross_device("
+            "reinterpret_cast<const void* const*>(P), 4, reinterpret_cast<const void* const*>(M), 4, param_lengths, NUM_PARAMS);"
+        )
+        self.assertIn(cross_pm_stmt, em_st.cu_source)
+        mut_drop_cross_st = em_st.cu_source.replace(cross_pm_stmt, "    /* dropped P-vs-M cross check */", 1)
+        ver_drop_st = verify_mega_end_to_end_strict(
+            g, mut_drop_cross_st, dims, env,
+            scheduling_mode="static", num_ctas=4,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertFalse(ver_drop_st.passed, "Dropping cross-table (P, M) check in persistent kernel MUST be rejected!")
+
+        fb_pos = em_fb.cu_source.find(f"bean_mega_fb_{g.name}_n_adamw(")
+        mut_drop_cross_fb = (
+            em_fb.cu_source[:fb_pos]
+            + em_fb.cu_source[fb_pos:].replace(cross_pm_stmt, "    /* dropped P-vs-M cross check */", 1)
+        )
+        self.assertNotEqual(mut_drop_cross_fb, em_fb.cu_source)
+        ver_drop_fb = verify_mega_end_to_end_strict(
+            g, mut_drop_cross_fb, dims, env,
+            scheduling_mode="fallback_multikernel", num_ctas=4,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertFalse(ver_drop_fb.passed, "Dropping cross-table (P, M) check in fallback kernel MUST be rejected!")
+
+        # 4e. Live GPU test: cross-table P[0] == M[1] overlap MUST abort WITHOUT modifying P or M
+        #     in BOTH persistent static kernel AND fallback kernel!
+        if _has_sm80_gpu():
+            import torch
+            torch.cuda.set_device(0)
+            for mode_lbl, em_gpu in (("static", em_st), ("fallback", em_fb)):
+                with tempfile.TemporaryDirectory(prefix=f"bean_item4_cross_{mode_lbl}_") as td:
+                    cu_p = Path(td) / "k.cu"
+                    so_p = Path(td) / "k.so"
+                    cu_p.write_text(em_gpu.cu_source, encoding="utf-8")
+                    subprocess.run(
+                        ["nvcc", "-std=c++17", "-O3", "-arch=sm_86", "--shared", "-Xcompiler", "-fPIC", str(cu_p), "-o", str(so_p)],
+                        check=True,
+                    )
+                    lib = ct.CDLL(str(so_p))
+                    fn = getattr(lib, em_gpu.launcher_name)
+                    fn.argtypes = [ct.c_void_p] * 6 + [ct.c_int] + [ct.c_void_p] * 3 + [ct.c_int, ct.c_int, ct.c_void_p]
+                    fn.restype = ct.c_int
+
+                    # P[0] and P[1] are distinct; M[0] and M[1] are distinct;
+                    # BUT M[1] aliases P[0] (cross-table overlap)!
+                    p0 = torch.full((256,), 5.25, device="cuda:0", dtype=torch.float32)
+                    p1 = torch.full((256,), 3.50, device="cuda:0", dtype=torch.float32)
+                    g0 = torch.ones((256,), device="cuda:0", dtype=torch.float32)
+                    g1 = torch.ones((256,), device="cuda:0", dtype=torch.float32)
+                    m0 = torch.zeros((256,), device="cuda:0", dtype=torch.float32)
+                    v0 = torch.zeros((256,), device="cuda:0", dtype=torch.float32)
+                    v1 = torch.zeros((256,), device="cuda:0", dtype=torch.float32)
+                    p_ptrs = torch.tensor([p0.data_ptr(), p1.data_ptr()], device="cuda:0", dtype=torch.int64)
+                    g_ptrs = torch.tensor([g0.data_ptr(), g1.data_ptr()], device="cuda:0", dtype=torch.int64)
+                    m_ptrs = torch.tensor([m0.data_ptr(), p0.data_ptr()], device="cuda:0", dtype=torch.int64)
+                    v_ptrs = torch.tensor([v0.data_ptr(), v1.data_ptr()], device="cuda:0", dtype=torch.int64)
+                    lens = torch.tensor([256, 256], device="cuda:0", dtype=torch.int32)
+                    hp = torch.tensor([1e-2, 0.9, 0.999, 1e-8, 0.01, 10.0, 1000.0, 1.0], device="cuda:0", dtype=torch.float32)
+                    ctrs = torch.zeros(64, device="cuda:0", dtype=torch.int32)
+                    curs = torch.zeros(256, device="cuda:0", dtype=torch.int32)
+
+                    rc = fn(
+                        p_ptrs.data_ptr(), g_ptrs.data_ptr(), m_ptrs.data_ptr(), v_ptrs.data_ptr(),
+                        hp.data_ptr(), lens.data_ptr(), 2,
+                        ctrs.data_ptr(), curs.data_ptr(), None, 0, 4, None,
+                    )
+                    self.assertEqual(rc, 0)
+                    torch.cuda.synchronize()
+                    self.assertTrue(
+                        torch.equal(p0, torch.full_like(p0, 5.25)),
+                        f"{mode_lbl} kernel modified cross-table overlapping P[0]/M[1] buffer instead of aborting!",
+                    )
+                    self.assertTrue(
+                        torch.equal(p1, torch.full_like(p1, 3.50)),
+                        f"{mode_lbl} kernel modified P[1] despite cross-table P[0]/M[1] overlap!",
+                    )
+
+        # 4f. Reject `//` (Python FloorDiv / C++ line comment) in grid expressions!
+        for bad_fdiv in ("(N + 127) // 128", "(N + 127) / (256 // 2)", "cdiv(N, 256 // 2)"):
+            self.assertNotEqual(
+                canonicalize_param_table_grid_expr(bad_fdiv, "N", dims),
+                "cdiv(N,128)",
+                f"FloorDiv `//` expression {bad_fdiv!r} MUST NOT canonicalize to cdiv(N,128)!",
+            )
+            ok_fd, _iss_fd = check_param_table_grid_completeness((bad_fdiv, 1, 1), ("cdiv(N, 128)", 1, 1), "N", dims)
+            self.assertFalse(ok_fd, f"check_param_table_grid_completeness MUST reject {bad_fdiv!r}")
+            g_fd = _build_adamw_pt_graph_with_grid((bad_fdiv, 1, 1), name="item4_bad_floordiv")
+            with self.assertRaises(MegaIRValidationError):
+                emit_mega_cuda(g_fd, dims, envelope=env, scheduling_mode="static", num_ctas=4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

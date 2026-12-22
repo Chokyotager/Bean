@@ -1,0 +1,5 @@
+include LICENSE README.md pyproject.toml
+graft lean
+graft runtime
+prune lean/.lake
+global-exclude *.pyc __pycache__ *.so *.o *.cubin

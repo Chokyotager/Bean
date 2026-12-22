@@ -3922,8 +3922,8 @@ def _prove_symbolic_affine_disjoint(
                 a_max_v = _sym_max_val(sa, grid_dims)
                 b_min_v = _sym_min_val(sb, grid_dims)
                 b_max_v = _sym_max_val(sb, grid_dims)
-                a_max = (a_max_v + pa.elem_span_bytes) if a_max_v is not None else None
-                b_max = (b_max_v + pb.elem_span_bytes) if b_max_v is not None else None
+                a_max = sa.upper_bound if (sa.upper_bound is not None) else ((a_max_v + pa.elem_span_bytes) if a_max_v is not None else None)
+                b_max = sb.upper_bound if (sb.upper_bound is not None) else ((b_max_v + pb.elem_span_bytes) if b_max_v is not None else None)
                 if (
                     a_min_v is not None and a_max is not None and b_min_v is not None and b_max is not None
                     and (a_max <= b_min_v or b_max <= a_min_v)

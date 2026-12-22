@@ -29,7 +29,7 @@ import hashlib
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import Param, parse_bean_file, parse_bean_source
 from bean_mega_footprint import (
@@ -292,8 +292,8 @@ def analyze_inplace_kir_safety(
     Otherwise fails closed (`is_safe = False`).
     """
     from bean_kir import (
-        KAssign, KBlockReduce, KCtaBarrier, KDeclScalar, KIf, KLoop,
-        KMonoidCombine, KMonoidInit, KStoreGmem, KVecLoadPack, KVecStorePack,
+        KAssign, KBinOp, KBlockReduce, KCtaBarrier, KDeclScalar, KIf, KLit, KLoop,
+        KMonoidCombine, KMonoidInit, KStoreGmem, KUnOp, KVar, KVecLoadPack, KVecStorePack,
         KWarpReduce,
     )
     if not aliased_pairs:
@@ -305,6 +305,13 @@ def analyze_inplace_kir_safety(
             "reasons": [],
         }
 
+    _BASE_NONNEG_VARS = frozenset({
+        "threadIdx.x", "threadIdx.y", "threadIdx.z",
+        "blockIdx.x", "blockIdx.y", "blockIdx.z",
+        "blockDim.x", "blockDim.y", "blockDim.z",
+        "gridDim.x", "gridDim.y", "gridDim.z",
+    })
+
     def _scopes_mutually_exclusive(s1: Tuple[str, ...], s2: Tuple[str, ...]) -> bool:
         for a, b in zip(s1, s2):
             if a == b:
@@ -315,6 +322,216 @@ def analyze_inplace_kir_safety(
                 if ka == kb and {ba, bb} == {"then", "else"}:
                     return True
             return False
+        return False
+
+    def _norm_int_key(e: Any) -> Any:
+        """Dtype-normalized structural key for integer offset/bound matching."""
+        if e is None:
+            return None
+        if isinstance(e, KLit):
+            if isinstance(e.value, int) and not isinstance(e.value, bool):
+                return ("ilit", int(e.value))
+            return ("lit", e.value, getattr(e, "dtype", ""))
+        if isinstance(e, KVar):
+            return ("ivar", e.name)
+        if isinstance(e, KBinOp):
+            lk = _norm_int_key(e.lhs)
+            rk = _norm_int_key(e.rhs)
+            if e.op in ("+", "*", "&", "|", "^", "==", "!="):
+                if repr(rk) < repr(lk):
+                    lk, rk = rk, lk
+            return ("bin", e.op, lk, rk)
+        if isinstance(e, KUnOp):
+            return ("un", e.op, _norm_int_key(e.arg))
+        return _kexpr_struct_key(e)
+
+    def _is_zero_lit(e: Any) -> bool:
+        return isinstance(e, KLit) and isinstance(e.value, int) and not isinstance(e.value, bool) and int(e.value) == 0
+
+    def _is_proven_nonneg(e: Any, nonneg_vars: FrozenSet[str]) -> bool:
+        """Conservatively return True iff integer KExpr `e` is provably >= 0 across all threads/CTAs."""
+        if isinstance(e, KLit):
+            return isinstance(e.value, int) and not isinstance(e.value, bool) and int(e.value) >= 0
+        if isinstance(e, KVar):
+            return e.name in nonneg_vars
+        if isinstance(e, KBinOp):
+            if e.op in ("+", "*"):
+                return _is_proven_nonneg(e.lhs, nonneg_vars) and _is_proven_nonneg(e.rhs, nonneg_vars)
+            if e.op in (">>", "<<", "/"):
+                if isinstance(e.rhs, KLit) and isinstance(e.rhs.value, int) and not isinstance(e.rhs.value, bool):
+                    rv = int(e.rhs.value)
+                    if e.op == "/" and rv > 0:
+                        return _is_proven_nonneg(e.lhs, nonneg_vars)
+                    if e.op in (">>", "<<") and 0 <= rv <= 30:
+                        return _is_proven_nonneg(e.lhs, nonneg_vars)
+                return False
+            if e.op == "%":
+                if isinstance(e.rhs, KLit) and isinstance(e.rhs.value, int) and not isinstance(e.rhs.value, bool) and int(e.rhs.value) > 0:
+                    return _is_proven_nonneg(e.lhs, nonneg_vars)
+                return False
+        return False
+
+    def _is_proven_pos_step(e: Any, nonneg_vars: FrozenSet[str]) -> bool:
+        """Conservatively return True iff loop step `e` is provably > 0."""
+        if isinstance(e, KLit):
+            return isinstance(e.value, int) and not isinstance(e.value, bool) and int(e.value) > 0
+        if isinstance(e, KVar):
+            return e.name in ("blockDim.x", "blockDim.y", "blockDim.z", "gridDim.x", "gridDim.y", "gridDim.z")
+        if isinstance(e, KBinOp) and e.op == "*":
+            return _is_proven_pos_step(e.lhs, nonneg_vars) and _is_proven_pos_step(e.rhs, nonneg_vars)
+        return False
+
+    def _flatten_add_terms(e: Any) -> List[Any]:
+        if isinstance(e, KBinOp) and e.op == "+":
+            return _flatten_add_terms(e.lhs) + _flatten_add_terms(e.rhs)
+        return [e]
+
+    def _extract_conjunct_guards(cond_e: Any) -> List[Tuple[Any, str, Any]]:
+        """Extract upper/lower bound conjuncts `(lhs, op, rhs)` from a `KIf` condition."""
+        if isinstance(cond_e, KBinOp):
+            if cond_e.op == "&&":
+                return _extract_conjunct_guards(cond_e.lhs) + _extract_conjunct_guards(cond_e.rhs)
+            if cond_e.op in ("<", "<=", ">", ">="):
+                return [(cond_e.lhs, cond_e.op, cond_e.rhs)]
+        return []
+
+    def _vec_end_keys_for(n_vecs_e: Any, vec_w: int) -> Tuple[Set[Any], Optional[Any]]:
+        """Return `(keys_equal_to_n_vecs_times_W, optional_N_bound)` for vector count `n_vecs_e` and width `vec_w`."""
+        nk = _norm_int_key(n_vecs_e)
+        keys: Set[Any] = set()
+        # n_vecs * W (commutative normalized)
+        w_lit = ("ilit", int(vec_w))
+        keys.add(("bin", "*", nk, w_lit) if repr(nk) <= repr(w_lit) else ("bin", "*", w_lit, nk))
+        n_bound: Optional[Any] = None
+        is_pow2 = (vec_w > 0) and ((vec_w & (vec_w - 1)) == 0)
+        shift = (vec_w.bit_length() - 1) if is_pow2 else -1
+        if is_pow2:
+            keys.add(("bin", "<<", nk, ("ilit", shift)))
+        # If n_vecs_e is N >> shift or N / W, also record equivalent N-based expressions and N bound
+        if isinstance(n_vecs_e, KBinOp):
+            if is_pow2 and n_vecs_e.op == ">>" and isinstance(n_vecs_e.rhs, KLit) and not isinstance(n_vecs_e.rhs.value, bool) and int(n_vecs_e.rhs.value) == shift:
+                n_bound = n_vecs_e.lhs
+                nk_div = ("bin", "/", _norm_int_key(n_bound), w_lit)
+                keys.add(("bin", "*", nk_div, w_lit) if repr(nk_div) <= repr(w_lit) else ("bin", "*", w_lit, nk_div))
+                keys.add(("bin", "<<", nk_div, ("ilit", shift)))
+            elif n_vecs_e.op == "/" and isinstance(n_vecs_e.rhs, KLit) and not isinstance(n_vecs_e.rhs.value, bool) and int(n_vecs_e.rhs.value) == vec_w:
+                n_bound = n_vecs_e.lhs
+                if is_pow2:
+                    nk_sh = ("bin", ">>", _norm_int_key(n_bound), ("ilit", shift))
+                    keys.add(("bin", "<<", nk_sh, ("ilit", shift)))
+                    keys.add(("bin", "*", nk_sh, w_lit) if repr(nk_sh) <= repr(w_lit) else ("bin", "*", w_lit, nk_sh))
+        return keys, n_bound
+
+    def _events_provably_range_disjoint(e1: Any, e2: Any) -> bool:
+        """Prove range disjointness across ALL CTA threads for non-exclusive scopes in the same phase.
+
+        Soundly proves ONLY the main vector pack `[base, base + n_vecs * W)` vs scalar tail
+        `[base + n_vecs * W, base + N)` partition (where `0 <= vec_idx < n_vecs` and
+        `tail_idx = base + n_vecs * W + delta` with `delta >= 0` and `tail_idx < N`).
+        All other cross-`KIf` / overlapping patterns fail closed (return False)!
+        """
+        if e1[5] == e2[5]:
+            return False
+        ve, se = (e1, e2) if e1[5] else (e2, e1)
+        vec_w = int(ve[6])
+        if vec_w < 2 or int(se[6]) != 1:
+            return False
+        v_info = ve[7]
+        s_info = se[7]
+        if not (isinstance(v_info, tuple) and v_info[0] == "vec" and isinstance(s_info, tuple) and s_info[0] == "scalar"):
+            return False
+        _, base_e, vidx_e, _vw = v_info
+        _, off_e = s_info
+        ve_guards, ve_nonneg = ve[8], ve[9]
+        se_guards, se_nonneg = se[8], se[9]
+
+        # 1. Vector index must be provably non-negative (`vidx_e >= 0`)
+        if not _is_proven_nonneg(vidx_e, ve_nonneg):
+            return False
+
+        # 2. Vector event must have an enclosing upper-bound guard `vidx_e < n_vecs_e`
+        vidx_k = _norm_int_key(vidx_e)
+        cand_n_vecs: List[Any] = []
+        for g_lhs, g_op, g_rhs in ve_guards:
+            if g_op == "<" and _norm_int_key(g_lhs) == vidx_k:
+                cand_n_vecs.append(g_rhs)
+            elif g_op == ">" and _norm_int_key(g_rhs) == vidx_k:
+                cand_n_vecs.append(g_lhs)
+        if not cand_n_vecs:
+            return False
+
+        # 3. Decompose scalar offset into additive terms; match `base_e` (if non-zero),
+        #    match `n_vecs_e * W` (or `n_vecs_e << shift`), and prove all remaining terms >= 0.
+        s_terms = _flatten_add_terms(off_e)
+        rem_terms = list(s_terms)
+        if not _is_zero_lit(base_e):
+            base_terms = _flatten_add_terms(base_e)
+            for bt in base_terms:
+                bt_k = _norm_int_key(bt)
+                found_idx = -1
+                for idx_t, rt in enumerate(rem_terms):
+                    if _norm_int_key(rt) == bt_k:
+                        found_idx = idx_t
+                        break
+                if found_idx < 0:
+                    return False
+                rem_terms.pop(found_idx)
+
+        off_k = _norm_int_key(off_e)
+        for n_vecs_e in cand_n_vecs:
+            vec_end_keys, n_bound = _vec_end_keys_for(n_vecs_e, vec_w)
+            match_idx = -1
+            for idx_t, rt in enumerate(rem_terms):
+                if _norm_int_key(rt) in vec_end_keys:
+                    match_idx = idx_t
+                    break
+            if match_idx < 0:
+                continue
+            delta_terms = [rt for i_rt, rt in enumerate(rem_terms) if i_rt != match_idx]
+            if not all(_is_proven_nonneg(dt, se_nonneg) for dt in delta_terms):
+                continue
+            # Also require scalar tail to be upper-bounded (`off_e < N`) when n_vecs_e is derived from N,
+            # guaranteeing `0 <= vidx * W + lane < n_vecs * W <= off_e < N` without signed wraparound.
+            if n_bound is not None:
+                nb_k = _norm_int_key(n_bound)
+                has_tail_bound = False
+                for g_lhs, g_op, g_rhs in se_guards:
+                    if g_op == "<" and _norm_int_key(g_lhs) == off_k and _norm_int_key(g_rhs) == nb_k:
+                        has_tail_bound = True
+                        break
+                    if g_op == ">" and _norm_int_key(g_rhs) == off_k and _norm_int_key(g_lhs) == nb_k:
+                        has_tail_bound = True
+                        break
+                if not has_tail_bound:
+                    continue
+            return True
+        return False
+
+    def _collect_assigned_vars(stmts: Sequence[Any]) -> Set[str]:
+        out_v: Set[str] = set()
+        for st in stmts:
+            if isinstance(st, KAssign):
+                out_v.add(st.lhs.name if hasattr(st.lhs, "name") else str(st.lhs))
+            elif isinstance(st, KIf):
+                out_v.update(_collect_assigned_vars(st.then_body))
+                out_v.update(_collect_assigned_vars(st.else_body))
+            elif isinstance(st, KLoop):
+                out_v.update(_collect_assigned_vars(st.body))
+        return out_v
+
+    def _expr_has_loopmut(e: Any) -> bool:
+        if e is None or isinstance(e, (int, float, str, bool)):
+            return False
+        if isinstance(e, KVar):
+            return e.name.startswith("__loopmut_")
+        if isinstance(e, KBinOp):
+            return _expr_has_loopmut(e.lhs) or _expr_has_loopmut(e.rhs)
+        if isinstance(e, KUnOp):
+            return _expr_has_loopmut(e.arg)
+        for attr in ("a", "b", "c", "expr", "bound_expr", "cond", "true_val", "false_val", "idx"):
+            sub = getattr(e, attr, None)
+            if sub is not None and _expr_has_loopmut(sub):
+                return True
         return False
 
     reasons: List[str] = []
@@ -329,18 +546,29 @@ def analyze_inplace_kir_safety(
 
     for in_p, out_p in aliased_pairs:
         target_in = {in_p}
-        # Events: (seq_ord, phase, scope_path, kind 'load'|'store', addr_key, is_vec, vec_w)
-        events: List[Tuple[int, int, Tuple[str, ...], str, Any, bool, int]] = []
+        # Events: (seq_ord, phase, scope_path, kind, addr_key, is_vec, vec_w, raw_addr_info, guards, nonneg_vars)
+        events: List[Tuple[int, int, Tuple[str, ...], str, Any, bool, int, Any, Tuple[Tuple[Any, str, Any], ...], FrozenSet[str]]] = []
         seq_ctr = [0]
         phase = [0]
         if_ctr = [0]
+        loop_ctr = [0]
         unsupported = [False]
 
-        def _walk(stmts: Sequence[Any], env: Dict[str, Any], scope: Tuple[str, ...], in_uniform: bool) -> None:
+        def _walk(
+            stmts: Sequence[Any],
+            env: Dict[str, Any],
+            scope: Tuple[str, ...],
+            in_uniform: bool,
+            loop_depth: int,
+            guards: Tuple[Tuple[Any, str, Any], ...],
+            nonneg_vars: FrozenSet[str],
+        ) -> Set[str]:
             local_env = dict(env)
+            mutated_here: Set[str] = set()
             for st in stmts:
                 if isinstance(st, KCtaBarrier):
-                    if in_uniform:
+                    # Bug B fix: ONLY advance barrier phase when CTA-uniform AND outside all loops (`loop_depth == 0`)!
+                    if in_uniform and loop_depth == 0:
                         phase[0] += 1
                     continue
                 if isinstance(st, KBlockReduce):
@@ -349,35 +577,53 @@ def analyze_inplace_kir_safety(
                         loads: List[Tuple[str, Any]] = []
                         _kexpr_collect_loads_gmem(sv, target_in, local_env, loads)
                         for _t, off_e in loads:
-                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                            if _expr_has_loopmut(off_e):
+                                unsupported[0] = True
+                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
                             seq_ctr[0] += 1
-                    if in_uniform:
+                    # Bug B fix: ONLY advance barrier phase when CTA-uniform AND outside all loops (`loop_depth == 0`)!
+                    if in_uniform and loop_depth == 0:
                         phase[0] += 1
                     continue
                 if isinstance(st, KDeclScalar):
                     loads = []
                     _kexpr_collect_loads_gmem(st.init, target_in, local_env, loads)
                     for _t, off_e in loads:
-                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                        if _expr_has_loopmut(off_e):
+                            unsupported[0] = True
+                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
                         seq_ctr[0] += 1
                     if st.init is not None and not loads:
                         local_env[st.name] = _kexpr_subst_vars(st.init, local_env)
+                    else:
+                        seq_ctr[0] += 1
+                        local_env[st.name] = KVar(f"__decl_{st.name}_{seq_ctr[0]}")
                     continue
                 if isinstance(st, KAssign):
                     loads = []
                     _kexpr_collect_loads_gmem(st.rhs, target_in, local_env, loads)
+                    if not isinstance(st.lhs, KVar):
+                        _kexpr_collect_loads_gmem(st.lhs, target_in, local_env, loads)
                     for _t, off_e in loads:
-                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                        if _expr_has_loopmut(off_e):
+                            unsupported[0] = True
+                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
                         seq_ctr[0] += 1
+                    # Bug C fix: SSA-version every reassignment with a fresh unique symbolic KVar so
+                    # pre-assignment and post-assignment uses of `lhs_nm` NEVER collide!
                     lhs_nm = st.lhs.name if hasattr(st.lhs, "name") else str(st.lhs)
-                    local_env.pop(lhs_nm, None)
+                    seq_ctr[0] += 1
+                    local_env[lhs_nm] = KVar(f"__mut_{lhs_nm}_{seq_ctr[0]}")
+                    mutated_here.add(lhs_nm)
                     continue
                 if isinstance(st, (KMonoidInit, KWarpReduce)):
                     for sv in getattr(st, "state_vars", ()):
                         loads = []
                         _kexpr_collect_loads_gmem(sv, target_in, local_env, loads)
                         for _t, off_e in loads:
-                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                            if _expr_has_loopmut(off_e):
+                                unsupported[0] = True
+                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
                             seq_ctr[0] += 1
                     continue
                 if isinstance(st, KMonoidCombine):
@@ -385,15 +631,20 @@ def analyze_inplace_kir_safety(
                         loads = []
                         _kexpr_collect_loads_gmem(ex, target_in, local_env, loads)
                         for _t, off_e in loads:
-                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                            if _expr_has_loopmut(off_e):
+                                unsupported[0] = True
+                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
                             seq_ctr[0] += 1
                     continue
                 if isinstance(st, KVecLoadPack):
                     if st.tensor in target_in:
                         off_e = _kexpr_subst_vars(st.base_offset_u64, local_env)
                         vidx_e = _kexpr_subst_vars(st.vec_idx, local_env)
+                        if _expr_has_loopmut(off_e) or _expr_has_loopmut(vidx_e):
+                            unsupported[0] = True
+                        vw = int(getattr(st, "vec_width", 1))
                         addr_k = ("vec_addr", _kexpr_struct_key(off_e), _kexpr_struct_key(vidx_e))
-                        events.append((seq_ctr[0], phase[0], scope, "load", addr_k, True, int(getattr(st, "vec_width", 1))))
+                        events.append((seq_ctr[0], phase[0], scope, "load", addr_k, True, vw, ("vec", off_e, vidx_e, vw), guards, nonneg_vars))
                         seq_ctr[0] += 1
                     continue
                 if isinstance(st, KVecStorePack):
@@ -401,13 +652,18 @@ def analyze_inplace_kir_safety(
                         loads = []
                         _kexpr_collect_loads_gmem(ve, target_in, local_env, loads)
                         for _t, off_e in loads:
-                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                            if _expr_has_loopmut(off_e):
+                                unsupported[0] = True
+                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
                             seq_ctr[0] += 1
                     if st.tensor == out_p:
                         off_e = _kexpr_subst_vars(st.base_offset_u64, local_env)
                         vidx_e = _kexpr_subst_vars(st.vec_idx, local_env)
+                        if _expr_has_loopmut(off_e) or _expr_has_loopmut(vidx_e):
+                            unsupported[0] = True
+                        vw = int(getattr(st, "vec_width", 1))
                         addr_k = ("vec_addr", _kexpr_struct_key(off_e), _kexpr_struct_key(vidx_e))
-                        events.append((seq_ctr[0], phase[0], scope, "store", addr_k, True, int(getattr(st, "vec_width", 1))))
+                        events.append((seq_ctr[0], phase[0], scope, "store", addr_k, True, vw, ("vec", off_e, vidx_e, vw), guards, nonneg_vars))
                         seq_ctr[0] += 1
                     continue
                 if isinstance(st, KStoreGmem):
@@ -415,36 +671,83 @@ def analyze_inplace_kir_safety(
                     _kexpr_collect_loads_gmem(st.val, target_in, local_env, loads)
                     _kexpr_collect_loads_gmem(st.offset_u64, target_in, local_env, loads)
                     for _t, off_e in loads:
-                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                        if _expr_has_loopmut(off_e):
+                            unsupported[0] = True
+                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
                         seq_ctr[0] += 1
                     if st.tensor == out_p:
                         off_e = _kexpr_subst_vars(st.offset_u64, local_env)
-                        events.append((seq_ctr[0], phase[0], scope, "store", _kexpr_struct_key(off_e), False, 1))
+                        if _expr_has_loopmut(off_e):
+                            unsupported[0] = True
+                        events.append((seq_ctr[0], phase[0], scope, "store", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
                         seq_ctr[0] += 1
                     continue
                 if isinstance(st, KIf):
                     loads = []
                     _kexpr_collect_loads_gmem(st.cond, target_in, local_env, loads)
                     for _t, off_e in loads:
-                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                        if _expr_has_loopmut(off_e):
+                            unsupported[0] = True
+                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
                         seq_ctr[0] += 1
                     cond_u = in_uniform and (getattr(st, "uniformity", "laneVarying") == "ctaUniform")
+                    cond_subst = _kexpr_subst_vars(st.cond, local_env)
+                    then_guards = guards + tuple(_extract_conjunct_guards(cond_subst))
                     bid = if_ctr[0]
                     if_ctr[0] += 1
-                    _walk(st.then_body, local_env, scope + (f"if{bid}:then",), cond_u)
+                    m_then = _walk(st.then_body, local_env, scope + (f"if{bid}:then",), cond_u, loop_depth, then_guards, nonneg_vars)
+                    m_else: Set[str] = set()
                     if st.else_body:
-                        _walk(st.else_body, local_env, scope + (f"if{bid}:else",), cond_u)
+                        m_else = _walk(st.else_body, local_env, scope + (f"if{bid}:else",), cond_u, loop_depth, guards, nonneg_vars)
+                    # Propagate SSA invalidation for any variable reassigned inside either branch
+                    for mv in sorted(m_then | m_else):
+                        seq_ctr[0] += 1
+                        local_env[mv] = KVar(f"__mut_{mv}_{seq_ctr[0]}")
+                        mutated_here.add(mv)
                     continue
                 if isinstance(st, KLoop):
+                    for lex in (st.start, st.end, st.step):
+                        loads = []
+                        _kexpr_collect_loads_gmem(lex, target_in, local_env, loads)
+                        for _t, off_e in loads:
+                            if _expr_has_loopmut(off_e):
+                                unsupported[0] = True
+                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1, ("scalar", off_e), guards, nonneg_vars))
+                            seq_ctr[0] += 1
                     loop_u = in_uniform and (getattr(st, "uniformity", "ctaUniform") == "ctaUniform")
-                    _walk(st.body, local_env, scope + (f"loop:{st.var}",), loop_u)
+                    lid = loop_ctr[0]
+                    loop_ctr[0] += 1
+                    start_s = _kexpr_subst_vars(st.start, local_env)
+                    end_s = _kexpr_subst_vars(st.end, local_env)
+                    step_s = _kexpr_subst_vars(st.step, local_env)
+                    loop_env = dict(local_env)
+                    # Fresh loop-var binding so nested/sequential loops never collide on variable name
+                    lv_sym_name = f"__lv_{lid}_{st.var}"
+                    lv_sym = KVar(lv_sym_name)
+                    loop_env[st.var] = lv_sym
+                    loop_nonneg = nonneg_vars
+                    loop_guards = guards
+                    if _is_proven_nonneg(start_s, nonneg_vars) and _is_proven_pos_step(step_s, nonneg_vars):
+                        loop_nonneg = nonneg_vars | frozenset({lv_sym_name})
+                        loop_guards = guards + ((lv_sym, "<", end_s),)
+                    # Pre-invalidate loop-carried KAssign targets so loop-carried address mutations fail closed
+                    body_assigned = _collect_assigned_vars(st.body)
+                    for mv in sorted(body_assigned):
+                        seq_ctr[0] += 1
+                        loop_env[mv] = KVar(f"__loopmut_{mv}_{seq_ctr[0]}")
+                    m_loop = _walk(st.body, loop_env, scope + (f"loop{lid}:{st.var}",), loop_u, loop_depth + 1, loop_guards, loop_nonneg)
+                    for mv in sorted(m_loop | body_assigned):
+                        seq_ctr[0] += 1
+                        local_env[mv] = KVar(f"__mut_{mv}_{seq_ctr[0]}")
+                        mutated_here.add(mv)
                     continue
                 # Any other statement referencing target_in/out_p -> fail closed!
                 s_repr = repr(st)
                 if (f"'{in_p}'" in s_repr or f'"{in_p}"' in s_repr) or (f"'{out_p}'" in s_repr or f'"{out_p}"' in s_repr):
                     unsupported[0] = True
+            return mutated_here
 
-        _walk(km.body, {}, (), True)
+        _walk(km.body, {}, (), True, 0, (), _BASE_NONNEG_VARS)
         if unsupported[0]:
             overall_thread_safe = False
             overall_snap_valid = False
@@ -461,13 +764,29 @@ def analyze_inplace_kir_safety(
         min_store_phase = min(e[1] for e in store_evts)
         snap_barrier_ok = (max_load_phase < min_store_phase) and tile_contained and intra_node_writes_disjoint
 
-        # Helper: check strict per-thread pointwise ownership for a subset of loads against same-phase stores
+        # Helper: check strict per-thread pointwise ownership for a subset of loads against same-phase stores,
+        # AND reject overlapping store address patterns across non-exclusive scopes in the same phase (Bug A fix).
         def _loads_pointwise_in_phase(cand_loads: Sequence[Any]) -> bool:
             by_phase: Dict[int, List[Any]] = {}
             for le in cand_loads:
                 by_phase.setdefault(le[1], []).append(le)
+            stores_by_phase: Dict[int, List[Any]] = {}
+            for se in store_evts:
+                stores_by_phase.setdefault(se[1], []).append(se)
+            # Reject overlapping store address patterns across non-exclusive scopes in the same phase
+            for _p, p_stores in stores_by_phase.items():
+                for i in range(len(p_stores)):
+                    s1 = p_stores[i]
+                    for j in range(i + 1, len(p_stores)):
+                        s2 = p_stores[j]
+                        if _scopes_mutually_exclusive(s1[2], s2[2]):
+                            continue
+                        if (s1[2], s1[4], s1[5], s1[6]) == (s2[2], s2[4], s2[5], s2[6]):
+                            continue
+                        if not _events_provably_range_disjoint(s1, s2):
+                            return False
             for p, p_loads in by_phase.items():
-                p_stores = [se for se in store_evts if se[1] == p]
+                p_stores = stores_by_phase.get(p, [])
                 p_store_keys = {(se[2], se[4], se[5], se[6]) for se in p_stores}
                 p_store_addrs = {se[4] for se in p_stores}
                 p_load_addrs = {le[4] for le in p_loads}
@@ -476,14 +795,18 @@ def analyze_inplace_kir_safety(
                 for le in p_loads:
                     if (le[2], le[4], le[5], le[6]) not in p_store_keys:
                         return False
-                    earlier_stores = [
-                        se for se in p_stores
-                        if se[0] < le[0]
-                        and not _scopes_mutually_exclusive(se[2], le[2])
-                        and (se[4] == le[4] or (se[5] == le[5] and se[2] == le[2]))
-                    ]
-                    if earlier_stores:
-                        return False
+                    for se in p_stores:
+                        if _scopes_mutually_exclusive(se[2], le[2]):
+                            continue
+                        if (se[2], se[4], se[5], se[6]) == (le[2], le[4], le[5], le[6]):
+                            # Same scope & identical address: load MUST strictly precede store
+                            if se[0] < le[0]:
+                                return False
+                        else:
+                            # Non-exclusive different scope or different address in the same phase:
+                            # ONLY exempt when (se, le) is PROVABLY range-disjoint across ALL CTA threads!
+                            if not _events_provably_range_disjoint(se, le):
+                                return False
             return True
 
         # Check Case 1: Strict pointwise per-thread ownership across ALL loads
@@ -643,6 +966,9 @@ def canonicalize_param_table_grid_expr(
     s = _strip_outer_parens(re.sub(r"\s+", " ", str(expr).strip()))
     if not s:
         return ""
+    # Reject C++ line-comment token `//` (Python FloorDiv): emitting `//` in CUDA comments out the rest of the line!
+    if "//" in s:
+        return s
 
     def _has_len_dim(node: _ast.AST) -> bool:
         for sub in _ast.walk(node):
@@ -680,7 +1006,7 @@ def canonicalize_param_table_grid_expr(
                 return lv - rv
             if isinstance(node.op, _ast.Mult):
                 return lv * rv
-            if isinstance(node.op, (_ast.Div, _ast.FloorDiv)):
+            if isinstance(node.op, _ast.Div):
                 if rv <= 0 or lv < 0:
                     return None
                 return lv // rv
@@ -707,8 +1033,8 @@ def canonicalize_param_table_grid_expr(
                     if sub_c is not None:
                         return sub_c * c_val
                 return None
-        # Form B: (A + (C - 1)) / C  (with strict AST precedence: left-associative `/`!)
-        if isinstance(node, _ast.BinOp) and isinstance(node.op, (_ast.Div, _ast.FloorDiv)):
+        # Form B: (A + (C - 1)) / C  (with strict AST precedence: left-associative `/` ONLY; reject `//`!)
+        if isinstance(node, _ast.BinOp) and isinstance(node.op, _ast.Div):
             c_val = _eval_int_const(node.right)
             if c_val is not None and c_val > 0:
                 if c_val == 1:
@@ -760,6 +1086,12 @@ def check_param_table_grid_completeness(
     """
     issues: List[str] = []
     for ax in range(3):
+        if "//" in str(res_grid[ax]):
+            issues.append(
+                f"axis {ax} grid override {str(res_grid[ax])!r} contains forbidden '//' "
+                f"(C++ line-comment token in CUDA source; use integer division '/' or 'cdiv(...)')"
+            )
+            continue
         c_res = canonicalize_param_table_grid_expr(res_grid[ax], length_dim_name, dims)
         c_req = canonicalize_param_table_grid_expr(req_grid[ax], length_dim_name, dims)
         if c_res != c_req:
@@ -4154,6 +4486,34 @@ def emit_mega_cuda(
         lines.append(f"{ind}  }}")
         lines.append(f"{ind}}}")
 
+    def _required_pt_cross_pairs(
+        pt_loops_in: Sequence[MegaParamTableLoop],
+    ) -> List[Tuple[str, int, str, int, str, str]]:
+        """Deduplicated cross-table pairwise disjointness checks for every distinct pair of table
+        buffers in a MegaParamTableLoop where at least one buffer is writable."""
+        out_pairs: List[Tuple[str, int, str, int, str, str]] = []
+        seen_pairs: Set[Tuple[str, int, str, int, str, str]] = set()
+        for pt_i in pt_loops_in:
+            np_e = str(pt_i.num_params_dim)
+            tbs = list(pt_i.table_buffers)
+            for ia in range(len(tbs)):
+                ta = tbs[ia]
+                ba = bmap[ta]
+                for ib in range(ia + 1, len(tbs)):
+                    tb = tbs[ib]
+                    bb = bmap[tb]
+                    if ta == tb:
+                        continue
+                    if not (ba.is_writable or bb.is_writable):
+                        continue
+                    pk = (ta, ba.elem_bytes, tb, bb.elem_bytes, pt_i.lengths_buffer, np_e)
+                    if pk not in seen_pairs:
+                        seen_pairs.add(pk)
+                        out_pairs.append(pk)
+        return out_pairs
+
+    all_cross_pt_pairs = _required_pt_cross_pairs(ordered_pt_loops) if ordered_pt_loops else []
+
     # P0-2: Device-side heterogeneous parameter-table runtime validator (disjointness, bounds, null, overflow)
     # Parallelized across blockDim.x threads in each CTA so O(P^2) checks complete in <0.1 ms even at P=146+!
     if ordered_pt_loops:
@@ -4161,13 +4521,14 @@ def emit_mega_cuda(
             "__device__ __noinline__ int bean_validate_param_table_device(",
             "    const void* const* ptrs, const int* lengths, int num_params, int elem_bytes) {",
             "  if (num_params <= 0 || elem_bytes <= 0 || ptrs == nullptr || lengths == nullptr) return -1;",
+            "  unsigned long long max_len = (~0ULL) / (unsigned long long)elem_bytes;",
             "  for (int i = (int)threadIdx.x; i < num_params; i += (int)blockDim.x) {",
             "    int li = lengths[i];",
             "    if (li < 0) return -2;",
             "    if (li == 0) continue;",
             "    if (ptrs[i] == nullptr) return -3;",
+            "    if ((unsigned long long)li > max_len) return -4;",
             "    unsigned long long bytes_i = (unsigned long long)li * (unsigned long long)elem_bytes;",
-            "    if (bytes_i / (unsigned long long)elem_bytes != (unsigned long long)li) return -4;",
             "    unsigned long long a0 = (unsigned long long)(uintptr_t)ptrs[i];",
             "    unsigned long long a1 = a0 + bytes_i;",
             "    if (a1 < a0) return -4;",
@@ -4175,9 +4536,45 @@ def emit_mega_cuda(
             "      int lj = lengths[j];",
             "      if (lj <= 0) continue;",
             "      if (ptrs[j] == nullptr) return -3;",
+            "      if ((unsigned long long)lj > max_len) return -4;",
             "      unsigned long long bytes_j = (unsigned long long)lj * (unsigned long long)elem_bytes;",
             "      unsigned long long b0 = (unsigned long long)(uintptr_t)ptrs[j];",
             "      unsigned long long b1 = b0 + bytes_j;",
+            "      if (b1 < b0) return -4;",
+            "      if (a0 < b1 && b0 < a1) return -5;",
+            "    }",
+            "  }",
+            "  return 0;",
+            "}",
+            "",
+        ])
+    if all_cross_pt_pairs:
+        lines.extend([
+            "__device__ __noinline__ int bean_validate_param_tables_cross_device(",
+            "    const void* const* ptrs_a, int elem_bytes_a,",
+            "    const void* const* ptrs_b, int elem_bytes_b,",
+            "    const int* lengths, int num_params) {",
+            "  if (num_params <= 0 || elem_bytes_a <= 0 || elem_bytes_b <= 0 || ptrs_a == nullptr || ptrs_b == nullptr || lengths == nullptr) return -1;",
+            "  unsigned long long max_len_a = (~0ULL) / (unsigned long long)elem_bytes_a;",
+            "  unsigned long long max_len_b = (~0ULL) / (unsigned long long)elem_bytes_b;",
+            "  for (int i = (int)threadIdx.x; i < num_params; i += (int)blockDim.x) {",
+            "    int li = lengths[i];",
+            "    if (li < 0) return -2;",
+            "    if (li == 0) continue;",
+            "    if (ptrs_a[i] == nullptr) return -3;",
+            "    if ((unsigned long long)li > max_len_a) return -4;",
+            "    unsigned long long bytes_a = (unsigned long long)li * (unsigned long long)elem_bytes_a;",
+            "    unsigned long long a0 = (unsigned long long)(uintptr_t)ptrs_a[i];",
+            "    unsigned long long a1 = a0 + bytes_a;",
+            "    if (a1 < a0) return -4;",
+            "    for (int j = 0; j < num_params; ++j) {",
+            "      int lj = lengths[j];",
+            "      if (lj <= 0) continue;",
+            "      if (ptrs_b[j] == nullptr) return -3;",
+            "      if ((unsigned long long)lj > max_len_b) return -4;",
+            "      unsigned long long bytes_b = (unsigned long long)lj * (unsigned long long)elem_bytes_b;",
+            "      unsigned long long b0 = (unsigned long long)(uintptr_t)ptrs_b[j];",
+            "      unsigned long long b1 = b0 + bytes_b;",
             "      if (b1 < b0) return -4;",
             "      if (a0 < b1 && b0 < a1) return -5;",
             "    }",
@@ -4234,6 +4631,12 @@ def emit_mega_cuda(
                     f"    if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device("
                     f"reinterpret_cast<const void* const*>({tb}), {pt.lengths_buffer}, {np_expr}, {eb});"
                 )
+        for ta, eb_a, tb, eb_b, lbuf, np_expr in all_cross_pt_pairs:
+            lines.append(
+                f"    if (__pt_ok == 0) __pt_ok = bean_validate_param_tables_cross_device("
+                f"reinterpret_cast<const void* const*>({ta}), {eb_a}, "
+                f"reinterpret_cast<const void* const*>({tb}), {eb_b}, {lbuf}, {np_expr});"
+            )
         lines.append("    if (__pt_ok != 0) atomicExch(&__bean_pt_valid, 0);")
         lines.append("  }")
         lines.append("  __syncthreads();")
@@ -4375,6 +4778,12 @@ def emit_mega_cuda(
                 lines.append(
                     f"    if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device("
                     f"reinterpret_cast<const void* const*>({tb}), {pt_for_n.lengths_buffer}, {pt_for_n.num_params_dim}, {eb});"
+                )
+            for ta, eb_a, tb, eb_b, lbuf, np_expr in _required_pt_cross_pairs([pt_for_n]):
+                lines.append(
+                    f"    if (__pt_ok == 0) __pt_ok = bean_validate_param_tables_cross_device("
+                    f"reinterpret_cast<const void* const*>({ta}), {eb_a}, "
+                    f"reinterpret_cast<const void* const*>({tb}), {eb_b}, {lbuf}, {np_expr});"
                 )
             lines.append("    if (__pt_ok != 0) atomicExch(&__bean_pt_valid, 0);")
             lines.append("  }")

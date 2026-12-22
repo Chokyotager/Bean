@@ -264,7 +264,7 @@ theorem targetExprEq_sound {V : Type} (M : ArithModel V) (env : TargetValEnv V)
 
 mutual
 def collectSmemStridesStmt : KStmt → List (String × Nat)
-  | .declSmem nm _ elems _ _ _ => [(nm, elems)]
+  | .declSmem nm _ elems _ _ _ _ => [(nm, elems)]
   | .loop _ _ _ _ body _ _ _ _ _ => collectSmemStridesStmts body
   | .ifStmt _ _ tb eb => collectSmemStridesStmts tb ++ collectSmemStridesStmts eb
   | _ => []
@@ -280,12 +280,14 @@ def collectSmemStrides (stmts : List KStmt) : List (String × Nat) :=
 def collectDynSmemOffsets (stmts : List KStmt) : List (String × Nat) :=
   let usesTyped := stmts.any fun s =>
     match s with
-    | .declSmem _ dt _ _ _ true => isSubWordDType dt
+    | .declSmem _ dt _ _ _ true _ => isSubWordDType dt
     | _ => false
   let rec go (cursor : Nat) : List KStmt → List (String × Nat)
     | [] => []
-    | .declSmem nm dt elems stages _ true :: rest =>
-      if usesTyped then
+    | .declSmem nm dt elems stages _ true alias0 :: rest =>
+      if alias0 then
+        (nm, 0) :: go cursor rest
+      else if usesTyped then
         let aligned := ((cursor + 15) / 16) * 16
         (nm, aligned) :: go (aligned + elems * stages * smemDTypeBytes dt) rest
       else
@@ -1801,7 +1803,7 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
   let useRegA := (!regA.isEmpty && (sdt == .bf16 || sdt == .f16 || is1B)) || (!regAF32.isEmpty && !is1B)
   let expUseLdm := (sdt == .bf16 || sdt == .f16 || is1B) && useLdm
   let expPtxUseLdm := expUseLdm && !(useRegA && transB && is1B)
-  let expX4PP := useX4PP && wmT == 1 && wnT ≥ 2 && wnT % 2 == 0 && mK == 16 && (sdt == .bf16 || sdt == .f16) && useLdm && !is1B
+  let expX4PP := useX4PP && (wmT == 1 || wnT ≥ 8) && wnT ≥ 2 && wnT % 2 == 0 && mK == 16 && (sdt == .bf16 || sdt == .f16) && useLdm && !is1B
   let outerOk :=
     (tSpec.ksVar == "__ks") &&
     targetExprEq (.litI 0) tSpec.ksStart &&
@@ -1920,20 +1922,28 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
         let expX4Idx : TargetExpr :=
           if transB then expectedTcGridLdmatrixTransIdx ss sb slB "__rB" "__n8B" bn swzB
           else expectedTcGridLdmatrixIdx ss sb slB "__rB" "__k8B" bk swzB
+        let mIdxStr : String := if wmT == 1 then "0" else "__tm"
         let expOuts1 : List String := [
-          accArr ++ "[0][2 * __tp][0]", accArr ++ "[0][2 * __tp][1]",
-          accArr ++ "[0][2 * __tp][2]", accArr ++ "[0][2 * __tp][3]"
+          accArr ++ "[" ++ mIdxStr ++ "][2 * __tp][0]", accArr ++ "[" ++ mIdxStr ++ "][2 * __tp][1]",
+          accArr ++ "[" ++ mIdxStr ++ "][2 * __tp][2]", accArr ++ "[" ++ mIdxStr ++ "][2 * __tp][3]"
         ]
         let expOuts2 : List String := [
-          accArr ++ "[0][2 * __tp + 1][0]", accArr ++ "[0][2 * __tp + 1][1]",
-          accArr ++ "[0][2 * __tp + 1][2]", accArr ++ "[0][2 * __tp + 1][3]"
+          accArr ++ "[" ++ mIdxStr ++ "][2 * __tp + 1][0]", accArr ++ "[" ++ mIdxStr ++ "][2 * __tp + 1][1]",
+          accArr ++ "[" ++ mIdxStr ++ "][2 * __tp + 1][2]", accArr ++ "[" ++ mIdxStr ++ "][2 * __tp + 1][3]"
         ]
         let expIns1 : List String := [
-          "__fA[0][0]", "__fA[0][1]", "__fA[0][2]", "__fA[0][3]", "__kv[__cur][0]", "__kv[__cur][1]"
+          "__fA[" ++ mIdxStr ++ "][0]", "__fA[" ++ mIdxStr ++ "][1]",
+          "__fA[" ++ mIdxStr ++ "][2]", "__fA[" ++ mIdxStr ++ "][3]",
+          "__kv[__cur][0]", "__kv[__cur][1]"
         ]
         let expIns2 : List String := [
-          "__fA[0][0]", "__fA[0][1]", "__fA[0][2]", "__fA[0][3]", "__kv[__cur][2]", "__kv[__cur][3]"
+          "__fA[" ++ mIdxStr ++ "][0]", "__fA[" ++ mIdxStr ++ "][1]",
+          "__fA[" ++ mIdxStr ++ "][2]", "__fA[" ++ mIdxStr ++ "][3]",
+          "__kv[__cur][2]", "__kv[__cur][3]"
         ]
+        let ppMLoopOk : Bool :=
+          if wmT == 1 then ptx.mmaInner.var.isEmpty
+          else checkTargetLoopHdr ptx.mmaInner "__tm" wmT
         (ptx.ptxArchMin == expArchMin) &&
         ptx.useLdmatrix &&
         ptx.useLdmatrixX4PingPong &&
@@ -1952,6 +1962,7 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
         (ptx.ppPrefetchDst == "__kv[(__tp + 1) & 1]") &&
         targetExprEq expX4Idx ptx.ppPrefetchIdx &&
         targetExprEq (.binop "&" (.var "__tp") (.litI 1)) ptx.ppCurExpr &&
+        ppMLoopOk &&
         (ptx.ptxAsm == expAsm) &&
         (ptx.ptxAsm2 == expAsm) &&
         (ptx.accArray == accArr) &&
@@ -2139,7 +2150,7 @@ def checkTargetBodyList (arch : TargetArch) (isGpu : Bool) (ss dynOffs : List (S
     (sub : List KStmt → List TargetStmt → Bool) :
     List KStmt → List TargetStmt → Bool
   | [], [] => true
-  | .declSmem nm _ elems stages _ dyn :: ksRest, .declSmem tnm tdyn telems :: tsRest =>
+  | .declSmem nm _ elems stages _ dyn _ :: ksRest, .declSmem tnm tdyn telems :: tsRest =>
     let offOrElemsOk :=
       if dyn then telems == lookupSmemStride dynOffs nm
       else telems == elems * stages
@@ -3720,7 +3731,7 @@ private theorem checkTargetBodyDepth_exec_sound {V : Type} (M : ArithModel V)
             · simp only [↓reduceIte]; exact ihk tRest st hRestDir hRest
           | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
       | declPtr _ _ _ _ _ | storeGmemPtr _ _ _ _ _ _ _
-      | declArray _ _ _ _ | declSmem _ _ _ _ _ _ | ctaBarrier | storeSmem _ _ _ _ _ _ _ _
+      | declArray _ _ _ _ | declSmem _ _ _ _ _ _ _ | ctaBarrier | storeSmem _ _ _ _ _ _ _ _
       | asyncCopyG2S _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ | asyncCommit | asyncWait _
       | vecLoadPack _ _ _ _ _ _ | vecStorePack _ _ _ _ _ _ _ | monoidInit _ _ | monoidCombine _ _ _ _
       | avx2DotAccum _ _ _ _ _ _ _ _ _ | warpReduce _ _ _ _ _ | blockReduce _ _ _ _ _ _ _

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parallel test runner for Bean v0.3 separating CPU/Lean suites from physical-GPU suites.
+"""Parallel test runner for Bean v0.4 separating CPU/Lean suites from physical-GPU suites.
 
 Runs all independent CPU/Lean verification suites concurrently across worker processes while
 executing physical-GPU and Compute Sanitizer suites sequentially on a dedicated GPU lane so
@@ -103,7 +103,7 @@ def _run_suite(rel_path: str, env: Dict[str, str]) -> Tuple[str, int, float, str
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run Bean v0.3 CPU/Lean suites in parallel alongside a serialized GPU lane.")
+    ap = argparse.ArgumentParser(description="Run Bean v0.4 CPU/Lean suites in parallel alongside a serialized GPU lane.")
     ap.add_argument("--build-lean", action="store_true", help="Run `lake build Bean.Verified` before tests.")
     ap.add_argument("--cpu-jobs", type=int, default=4, help="Max concurrent CPU/Lean test suites (default: 4).")
     ap.add_argument("--inner-workers", type=int, default=4, help="BEAN_TEST_WORKERS per suite (default: 4).")

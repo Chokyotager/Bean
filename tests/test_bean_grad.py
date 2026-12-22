@@ -12,6 +12,7 @@ Validates `src/bean_grad.py` and `lean/Bean/Verified/VJP.lean` against:
 from __future__ import annotations
 import json
 import math
+import os
 import random
 import subprocess
 import sys
@@ -102,6 +103,20 @@ def assert_roundtrip_and_lean(res: GradResult, label: str) -> None:
     assert not bad, f"[{label}] Non-standard Lean axioms detected: {bad}"
 
 
+def _cuda_exec_available() -> bool:
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+        return False
+    if not (ROOT / "build" / "bean_run_cuda").is_file():
+        return False
+    return bool(torch.cuda.is_available())
+
+
+def _effective_targets(targets: Tuple[str, ...]) -> Tuple[str, ...]:
+    if "cuda" in targets and not _cuda_exec_available():
+        return tuple(t for t in targets if t != "cuda")
+    return targets
+
+
 def assert_native_cpu_cuda(
     res: GradResult,
     label: str,
@@ -110,19 +125,21 @@ def assert_native_cpu_cuda(
     tol: float = 5e-3,
     input_domains: Optional[Dict[str, IntDomain]] = None,
 ) -> None:
+    eff_targets = _effective_targets(targets)
     with tempfile.TemporaryDirectory(prefix=f"bean_grad_{label}_") as td:
         bpath = Path(td) / f"{res.backward_program.name}.bean"
         bpath.write_text(res.backward_source, encoding="utf-8")
         rep = verify_compiler_lowering(
             str(bpath),
             dim_cases=dim_cases,
-            targets=targets,
+            targets=eff_targets,
             tol=tol,
             check_lean=False,
             input_domains=input_domains,
         )
-        assert rep["passed"], f"[{label}] Native HW ({targets}) lowering failed:\n{rep}"
-        print(f"    [HW PASS] {label} on {targets}: max_abs_err={rep['max_abs_err']:.2e}")
+        assert rep["passed"], f"[{label}] Native HW ({eff_targets}) lowering failed:\n{rep}"
+        skip_note = " (CUDA skipped: no GPU visible)" if eff_targets != targets else ""
+        print(f"    [HW PASS] {label} on {eff_targets}: max_abs_err={rep['max_abs_err']:.2e}{skip_note}")
 
 
 def assert_native_cpu_cuda_on_inputs(
@@ -165,7 +182,8 @@ def assert_native_cpu_cuda_on_inputs(
             ref_files[p.name] = fp
 
         worst = 0.0
-        for tgt in targets:
+        eff_targets = _effective_targets(targets)
+        for tgt in eff_targets:
             tmeta = manifest["targets"][tgt]
             atomic_outs = set(tmeta.get("atomic_outputs", []))
             if tgt == "cuda":
@@ -981,7 +999,10 @@ def main() -> None:
     test_6_flce_backward()
     test_7_flash_attention_backward()
     test_8_embedding_gather_scatter()
-    print("\nALL 8 `bean_grad` TEST SUITES PASSED 100% (PyTorch + FiniteDiff + Lean 4 + Native CPU & CUDA)!")
+    if _cuda_exec_available():
+        print("\nALL 8 `bean_grad` TEST SUITES PASSED 100% (PyTorch + FiniteDiff + Lean 4 + Native CPU & CUDA)!")
+    else:
+        print("\nALL 8 `bean_grad` TEST SUITES PASSED (PyTorch + FiniteDiff + Lean 4 + Native CPU; [SKIP] CUDA GPU execution unavailable)!")
 
 
 if __name__ == "__main__":

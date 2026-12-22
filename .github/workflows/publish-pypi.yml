@@ -36,17 +36,19 @@ jobs:
       - name: Verify release tag matches pyproject.toml version
         if: github.event_name == 'release'
         run: |
+          python3 -m pip install --quiet packaging
           python3 - <<'PY'
           import os, tomllib
+          from packaging.version import Version
           with open("pyproject.toml", "rb") as f:
               pkg_ver = tomllib.load(f)["project"]["version"]
-          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
-          # Allow PEP 440 normalisation (e.g. v0.4.0-alpha.2 == 0.4.0a2, v0.4.0-rc1 == 0.4.0rc1)
-          norm = lambda s: s.replace("-alpha.", "a").replace("-beta.", "b").replace("-rc.", "rc").replace("-rc", "rc")
-          assert norm(tag) == norm(pkg_ver), (
-              f"Release tag {os.environ['GITHUB_REF_NAME']!r} does not match pyproject.toml version {pkg_ver!r}"
+          raw_tag = os.environ["GITHUB_REF_NAME"]
+          tag_v = Version(raw_tag.lstrip("v"))
+          pkg_v = Version(pkg_ver)
+          assert tag_v == pkg_v, (
+              f"Release tag {raw_tag!r} ({tag_v}) does not match pyproject.toml version {pkg_ver!r} ({pkg_v})"
           )
-          print(f"[PASS] Tag {os.environ['GITHUB_REF_NAME']} matches bean-lang=={pkg_ver}")
+          print(f"[PASS] Tag {raw_tag} matches bean-lang=={pkg_ver}")
           PY
 
       - name: Read pinned Lean toolchain
@@ -59,7 +61,7 @@ jobs:
           path: |
             ~/.elan
             lean/.lake/build
-          key: lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-${{ hashFiles('lean/lakefile.lean', 'lean/Bean/**/*.lean') }}
+          key: lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml', 'lean/lake-manifest.json', 'lean/Bean.lean', 'lean/Bean/**/*.lean') }}
           restore-keys: |
             lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-
 
@@ -86,11 +88,31 @@ jobs:
           cd /tmp
           /tmp/bean_release_smoke/bin/beanc --help >/dev/null
           /tmp/bean_release_smoke/bin/python - <<'PY'
-          import importlib, pathlib, tomllib
+          import importlib, pathlib, subprocess, tempfile, tomllib
           mods = tomllib.loads((pathlib.Path("${{ github.workspace }}") / "pyproject.toml").read_text())["tool"]["setuptools"]["py-modules"]
           for m in mods:
               importlib.import_module(m)
           print(f"[PASS] Clean stdlib-only wheel imported all {len(mods)}/{len(mods)} bean-lang modules!")
+          with tempfile.TemporaryDirectory() as td:
+              spec = pathlib.Path(td) / "smoke.bean"
+              spec.write_text("bean smoke(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := X[i] * 2.0 + 1.0 } }\n")
+              out_dir = pathlib.Path(td) / "out"
+              r = subprocess.run(
+                  ["/tmp/bean_release_smoke/bin/beanc", "compile", str(spec), "--targets", "cpu,cuda,rocm,pytorch", "--out-dir", str(out_dir)],
+                  capture_output=True, text=True,
+              )
+              assert r.returncode == 0, f"beanc compile failed:\n{r.stdout}\n{r.stderr}"
+              # Strict verification outside a repo without BEAN_LEAN_DIR must fail cleanly (no raw FileNotFoundError)
+              env_clean = {k: v for k, v in __import__("os").environ.items() if k != "BEAN_LEAN_DIR"}
+              rs = subprocess.run(
+                  ["/tmp/bean_release_smoke/bin/beanc", "compile", str(spec), "--targets", "cpu", "--verify-strict", "--out-dir", str(pathlib.Path(td) / "out_strict")],
+                  capture_output=True, text=True, env=env_clean,
+              )
+              combined = (rs.stdout + "\n" + rs.stderr)
+              assert rs.returncode != 0, "Expected --verify-strict without BEAN_LEAN_DIR to fail closed"
+              assert "BEAN_LEAN_DIR" in combined, f"Expected BEAN_LEAN_DIR hint, got:\n{combined}"
+              assert "FileNotFoundError" not in combined, f"Expected clean error (no FileNotFoundError traceback), got:\n{combined}"
+              print("[PASS] Clean wheel `beanc compile` (cpu,cuda,rocm,pytorch) & graceful BEAN_LEAN_DIR error verified!")
           PY
 
       - name: Upload built distributions

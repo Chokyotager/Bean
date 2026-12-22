@@ -39,7 +39,7 @@ jobs:
           path: |
             ~/.elan
             lean/.lake/build
-          key: lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-${{ hashFiles('lean/lakefile.lean', 'lean/Bean/**/*.lean') }}
+          key: lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml', 'lean/lake-manifest.json', 'lean/Bean.lean', 'lean/Bean/**/*.lean') }}
           restore-keys: |
             lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-
 
@@ -169,7 +169,12 @@ jobs:
           python3 tests/test_bean_opt.py
           python3 tests/test_bean_extensions.py
           python3 tests/test_bean_scans.py
+          python3 tests/test_bean_grad.py
           python3 tests/test_numerical_unification.py
+          python3 tests/test_hw_and_bundles_v03.py
+          python3 tests/test_nextgen_legacy_hw.py
+          python3 tests/test_sched_ir_and_perf_v03.py
+          python3 tests/test_tile_scan_and_fp4_v03.py
           python3 tests/test_v04_m4_genome_and_cache.py
           python3 tests/test_v04_m5_companion_lowerings.py
           python3 tests/test_v04_m6_llama_e2e_bench.py
@@ -233,6 +238,10 @@ jobs:
           python3 tests/test_release_gate_v03.py
           python3 tests/test_gbean_v2.py
           python3 tests/test_gbean_v2_differential.py
+          python3 tests/test_p4_attention_fast.py
+          python3 tests/test_triton_emitter.py
+          python3 tests/test_universal_perf_and_backends_v03.py
+          python3 tests/test_ws7_gpu_lowering.py
 
   # ---------------------------------------------------------------------------
   # 5. Adversarial Correctness Regressions (Every push and PR, 3 parallel shards)
@@ -296,6 +305,7 @@ jobs:
               python3 tests/test_section1_correctness_v03.py
               ;;
             strict-v03)
+              python3 tests/test_audit_v03.py
               python3 tests/test_v03_extensions.py
               python3 tests/test_strict_v1_exec_coverage.py
               python3 tests/test_strict_v1_batched_moe_fp8.py

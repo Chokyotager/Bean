@@ -1898,6 +1898,92 @@ def _has_unauthorized_early_exit(
     return issues
 
 
+def _split_top_level_cpp_stmts(src: str) -> Optional[List[str]]:
+    """Split a comment-stripped C++ block interior into top-level statements/compound blocks.
+
+    Returns `None` on unbalanced braces/parentheses so callers fail closed.
+    Preserves `if (...) { ... }` as a single top-level guarded statement (distinct from a bare
+    `{ ... }` block or an unguarded `if (__bean_pt_valid == 0) return;`).
+    """
+    stmts: List[str] = []
+    n = len(src)
+    i = 0
+    start = 0
+    brace_depth = 0
+    paren_depth = 0
+    in_str: Optional[str] = None
+    while i < n:
+        ch = src[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth -= 1
+            if paren_depth < 0:
+                return None
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return None
+            if brace_depth == 0 and paren_depth == 0:
+                seg = src[start : i + 1].strip()
+                if seg:
+                    stmts.append(seg)
+                start = i + 1
+        elif ch == ";" and brace_depth == 0 and paren_depth == 0:
+            seg = src[start : i + 1].strip()
+            if seg:
+                stmts.append(seg)
+            start = i + 1
+        i += 1
+    if brace_depth != 0 or paren_depth != 0 or in_str is not None:
+        return None
+    tail = src[start:].strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def _required_pt_cross_pairs_verify(
+    pt_loops: Sequence[MegaParamTableLoop],
+    bmap: Dict[str, Any],
+) -> List[Tuple[str, int, str, int, str, str]]:
+    """Independently compute required cross-table disjointness check pairs for `pt_loops`."""
+    out: List[Tuple[str, int, str, int, str, str]] = []
+    seen: Set[Tuple[str, int, str, int, str, str]] = set()
+    for pt in pt_loops:
+        np_expr = str(pt.num_params_dim)
+        tbs = list(pt.table_buffers)
+        for ia in range(len(tbs)):
+            ta = tbs[ia]
+            ba = bmap[ta]
+            for ib in range(ia + 1, len(tbs)):
+                tb = tbs[ib]
+                bb = bmap[tb]
+                if ta == tb:
+                    continue
+                if not (ba.is_writable or bb.is_writable):
+                    continue
+                pk = (ta, ba.elem_bytes, tb, bb.elem_bytes, pt.lengths_buffer, np_expr)
+                if pk not in seen:
+                    seen.add(pk)
+                    out.append(pk)
+    return out
+
+
 def _check_kernel_pt_disjoint_prologue(
     body_src: str,
     pt_loops: Sequence[MegaParamTableLoop],
@@ -1905,65 +1991,119 @@ def _check_kernel_pt_disjoint_prologue(
     *,
     kernel_label: str,
 ) -> Tuple[bool, List[str]]:
-    """Verify exact value-flow of device-side param-table disjointness prologue (Audit Finding 3).
+    """Structurally verify device-side param-table disjointness prologue at top-level depth (Audit Finding 3).
 
-    Checks strictly ordered, tamper-proof value flow BEFORE any tile loop or tile invocation:
+    Parses top-level C++ statements of the kernel body before any tile loop/call and verifies
+    an UNGUARDED, strictly ordered sequence at kernel brace depth 0:
+      0. Only benign `__shared__` declarations before the prologue
       1. `__shared__ int __bean_pt_valid;`
       2. `if (threadIdx.x == 0) __bean_pt_valid = 1;`
       3. `__syncthreads();`
-      4. `int __pt_ok = 0;`
-      5. Every required `if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device(...);`
-      6. Exact failure propagation setting `__bean_pt_valid` to literal `0` (rejects `= 1`,
-         `atomicExch(&__bean_pt_valid, 1)`, missing negation, or post-check overwrites!)
-      7. `__syncthreads();`
-      8. `if (__bean_pt_valid == 0) return;`
+      4. Bare unguarded `{ ... }` compound block containing ONLY:
+         - `int __pt_ok = 0;` (first)
+         - Every required `if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device(...);`
+           and cross-table `if (__pt_ok == 0) __pt_ok = bean_validate_param_tables_cross_device(...);`
+         - `if (__pt_ok != 0) atomicExch(&__bean_pt_valid, 0);` (last)
+      5. `__syncthreads();`
+      6. `if (__bean_pt_valid == 0) return;`
+    Any enclosing `if (0) { ... }`, `if (threadIdx.x == 0) { ... }`, guard mutation, dropped
+    barrier, or missing single/cross-table check fails closed!
     """
     issues: List[str] = []
     if not pt_loops:
         return True, []
 
-    # Locate the prologue prefix strictly before the first `for (` loop or `_tile(` call
-    first_for = re.search(r"\bfor\s*\(", body_src)
-    first_tile = re.search(r"\b[A-Za-z_][A-Za-z0-9_]*_tile\s*\(", body_src)
-    cut_positions = [m.start() for m in (first_for, first_tile) if m is not None]
-    prologue_raw = body_src[: min(cut_positions)] if cut_positions else body_src
-    pn = _norm_ws(prologue_raw)
-
-    m_decl = re.search(r"__shared__\s+int\s+__bean_pt_valid\s*;", pn)
-    m_init = re.search(r"if\s*\(\s*threadIdx\.x\s*==\s*0\s*\)\s*__bean_pt_valid\s*=\s*1\s*;", pn)
-    m_pt_ok = re.search(r"int\s+__pt_ok\s*=\s*0\s*;", pn)
-    m_exit = re.search(r"if\s*\(\s*__bean_pt_valid\s*==\s*0\s*\)\s*return\s*;", pn)
-    if not (m_decl and m_init and m_pt_ok and m_exit):
-        issues.append(f"{kernel_label} missing required __bean_pt_valid / __pt_ok prologue structure")
-        return False, issues
-    if not (m_decl.end() <= m_init.start() and m_init.end() < m_pt_ok.start() and m_pt_ok.end() < m_exit.start()):
-        issues.append(f"{kernel_label} has out-of-order __bean_pt_valid prologue statements")
+    clean_body = _strip_cpp_comments(body_src)
+    top_stmts = _split_top_level_cpp_stmts(clean_body)
+    if top_stmts is None:
+        issues.append(f"{kernel_label} has unbalanced braces/parentheses in body; failing closed")
         return False, issues
 
-    # Sync barrier strictly between init and validation block
-    between_init_val = pn[m_init.end() : m_pt_ok.start()]
-    if "__syncthreads();" not in between_init_val:
-        issues.append(f"{kernel_label} missing __syncthreads() after __bean_pt_valid = 1 init")
+    # Locate the top-level `__shared__ int __bean_pt_valid;` declaration
+    decl_idx = -1
+    for idx, st in enumerate(top_stmts):
+        stn = _norm_ws(st)
+        if re.fullmatch(r"__shared__\s+int\s+__bean_pt_valid\s*;", stn):
+            decl_idx = idx
+            break
+        # Reject any executable control flow, tile calls, or returns BEFORE the disjointness prologue!
+        if not re.fullmatch(r"(?:extern\s+)?__shared__\s+[^;{}]+;", stn):
+            issues.append(
+                f"{kernel_label} has non-__shared__ statement before __bean_pt_valid prologue: {stn[:80]!r}"
+            )
+            return False, issues
+
+    if decl_idx < 0 or decl_idx + 5 >= len(top_stmts):
+        issues.append(f"{kernel_label} missing required top-level __bean_pt_valid prologue sequence")
         return False, issues
 
-    # Region between `int __pt_ok = 0;` and `if (__bean_pt_valid == 0) return;`
-    val_region = pn[m_pt_ok.end() : m_exit.start()]
+    st_init = _norm_ws(top_stmts[decl_idx + 1])
+    st_sync1 = _norm_ws(top_stmts[decl_idx + 2])
+    st_val_blk_raw = top_stmts[decl_idx + 3].strip()
+    st_sync2 = _norm_ws(top_stmts[decl_idx + 4])
+    st_exit = _norm_ws(top_stmts[decl_idx + 5])
 
-    # Verify strict error propagation: `if (__pt_ok != 0) atomicExch(&__bean_pt_valid, 0);`
-    # (or equivalent setting literal 0 on `__pt_ok != 0` / `__pt_ok < 0`).
-    m_prop = re.search(
-        r"if\s*\(\s*__pt_ok\s*(?:!=\s*0|<\s*0)\s*\)\s*(?:atomicExch\s*\(\s*&__bean_pt_valid\s*,\s*0\s*\)|__bean_pt_valid\s*=\s*0)\s*;",
-        val_region,
-    )
-    if m_prop is None:
+    if not re.fullmatch(r"if\s*\(\s*threadIdx\.x\s*==\s*0\s*\)\s*__bean_pt_valid\s*=\s*1\s*;", st_init):
+        issues.append(f"{kernel_label} missing top-level `if (threadIdx.x == 0) __bean_pt_valid = 1;`, got: {st_init[:80]!r}")
+        return False, issues
+
+    if not re.fullmatch(r"__syncthreads\s*\(\s*\)\s*;", st_sync1):
+        issues.append(f"{kernel_label} missing top-level unguarded `__syncthreads();` after init, got: {st_sync1[:80]!r}")
+        return False, issues
+
+    # Must be a BARE compound block `{ ... }` (rejects `if (0) { ... }`, `if (threadIdx.x == 0) { ... }`, etc.!)
+    if not (st_val_blk_raw.startswith("{") and st_val_blk_raw.endswith("}")):
         issues.append(
-            f"{kernel_label} missing valid error propagation setting __bean_pt_valid to 0 when __pt_ok != 0 "
-            f"(broken flag propagation / guard mutation rejected)"
+            f"{kernel_label} validation block must be a bare unguarded `{{ ... }}` block at top level, "
+            f"got: {_norm_ws(st_val_blk_raw)[:80]!r}"
         )
         return False, issues
 
-    # Verify every required table buffer is validated strictly BEFORE error propagation!
-    pre_prop = val_region[: m_prop.start()]
+    if not re.fullmatch(r"__syncthreads\s*\(\s*\)\s*;", st_sync2):
+        issues.append(f"{kernel_label} missing top-level unguarded `__syncthreads();` before exit check, got: {st_sync2[:80]!r}")
+        return False, issues
+
+    if not re.fullmatch(r"if\s*\(\s*__bean_pt_valid\s*==\s*0\s*\)\s*return\s*;", st_exit):
+        issues.append(
+            f"{kernel_label} missing top-level unguarded `if (__bean_pt_valid == 0) return;` "
+            f"(guarded/nested exit rejected), got: {st_exit[:80]!r}"
+        )
+        return False, issues
+
+    # Parse interior of the bare validation block `{ ... }` structurally
+    val_stmts = _split_top_level_cpp_stmts(st_val_blk_raw[1:-1])
+    if val_stmts is None or len(val_stmts) < 3:
+        issues.append(f"{kernel_label} malformed validation block interior")
+        return False, issues
+
+    if not re.fullmatch(r"int\s+__pt_ok\s*=\s*0\s*;", _norm_ws(val_stmts[0])):
+        issues.append(f"{kernel_label} validation block must start with `int __pt_ok = 0;`, got: {_norm_ws(val_stmts[0])[:80]!r}")
+        return False, issues
+
+    if not re.fullmatch(
+        r"if\s*\(\s*__pt_ok\s*(?:!=\s*0|<\s*0)\s*\)\s*(?:atomicExch\s*\(\s*&__bean_pt_valid\s*,\s*0\s*\)|__bean_pt_valid\s*=\s*0)\s*;",
+        _norm_ws(val_stmts[-1]),
+    ):
+        issues.append(
+            f"{kernel_label} missing valid unguarded error propagation setting __bean_pt_valid to 0 when __pt_ok != 0 "
+            f"(broken flag propagation / guard mutation rejected), got: {_norm_ws(val_stmts[-1])[:80]!r}"
+        )
+        return False, issues
+
+    # Every middle statement MUST be a plain unguarded validator call (no `if (0) { ... }`, no `__pt_ok = 0;`, no overwrites!)
+    middle_norm: List[str] = []
+    allowed_call_re = re.compile(
+        r"^if\s*\(\s*__pt_ok\s*==\s*0\s*\)\s*__pt_ok\s*=\s*bean_validate_param_tables?(?:_cross)?_device\s*\([^;{}]+\)\s*;$"
+    )
+    for mst in val_stmts[1:-1]:
+        mn = _norm_ws(mst)
+        if not allowed_call_re.fullmatch(mn):
+            issues.append(f"{kernel_label} unauthorized/guarded statement inside param-table validation block: {mn[:90]!r}")
+            return False, issues
+        middle_norm.append(mn)
+    middle_set = set(middle_norm)
+
+    # Verify every required single-table check is present
     seen_req: Set[Tuple[str, str, str, int]] = set()
     for pt in pt_loops:
         np_expr = str(pt.num_params_dim)
@@ -1973,38 +2113,101 @@ def _check_kernel_pt_disjoint_prologue(
             if ck in seen_req:
                 continue
             seen_req.add(ck)
-            expected_stmt = (
+            expected_stmt = _norm_ws(
                 f"if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device("
                 f"reinterpret_cast<const void* const*>({tb}), {pt.lengths_buffer}, {np_expr}, {eb});"
             )
-            if expected_stmt not in pre_prop:
-                issues.append(f"{kernel_label} missing validated call for table buffer {tb!r} before error propagation")
+            if expected_stmt not in middle_set:
+                issues.append(f"{kernel_label} missing validated single-table call for table buffer {tb!r}")
                 return False, issues
 
-    # Reject ANY statement overwriting `__bean_pt_valid` with a non-zero value after init!
-    after_init = pn[m_init.end() : m_exit.start()]
-    for m_ae in re.finditer(r"atomicExch\s*\(\s*&__bean_pt_valid\s*,\s*([^)]+)\)", after_init):
-        if m_ae.group(1).strip() != "0":
-            issues.append(f"{kernel_label} sets __bean_pt_valid to non-zero ({m_ae.group(1).strip()!r}) via atomicExch after init")
+    # Verify every required cross-table pairwise disjointness check is present
+    for ta, eb_a, tb, eb_b, lbuf, np_expr in _required_pt_cross_pairs_verify(pt_loops, bmap):
+        expected_cross_ab = _norm_ws(
+            f"if (__pt_ok == 0) __pt_ok = bean_validate_param_tables_cross_device("
+            f"reinterpret_cast<const void* const*>({ta}), {eb_a}, "
+            f"reinterpret_cast<const void* const*>({tb}), {eb_b}, {lbuf}, {np_expr});"
+        )
+        expected_cross_ba = _norm_ws(
+            f"if (__pt_ok == 0) __pt_ok = bean_validate_param_tables_cross_device("
+            f"reinterpret_cast<const void* const*>({tb}), {eb_b}, "
+            f"reinterpret_cast<const void* const*>({ta}), {eb_a}, {lbuf}, {np_expr});"
+        )
+        if expected_cross_ab not in middle_set and expected_cross_ba not in middle_set:
+            issues.append(
+                f"{kernel_label} missing validated cross-table disjointness call for ({ta!r}, {tb!r})"
+            )
             return False, issues
-    for m_as in re.finditer(r"__bean_pt_valid\s*=\s*([^;]+);", after_init):
-        if m_as.group(1).strip() != "0":
-            issues.append(f"{kernel_label} overwrites __bean_pt_valid with non-zero ({m_as.group(1).strip()!r}) after init")
-            return False, issues
-
-    # Reject any overwrite of `__pt_ok = 0` after the first validator call
-    first_call_pos = pre_prop.find("bean_validate_param_table_device(")
-    if first_call_pos >= 0 and re.search(r"__pt_ok\s*=\s*0\s*;", pre_prop[first_call_pos:]):
-        issues.append(f"{kernel_label} resets __pt_ok = 0 after calling bean_validate_param_table_device")
-        return False, issues
-
-    # Verify __syncthreads() strictly AFTER error propagation and BEFORE `if (__bean_pt_valid == 0) return;`
-    post_prop = val_region[m_prop.end() :]
-    if "__syncthreads();" not in post_prop:
-        issues.append(f"{kernel_label} missing __syncthreads() between __bean_pt_valid update and exit check")
-        return False, issues
 
     return True, []
+
+
+_CANONICAL_PT_VALIDATOR_SIG = _norm_ws(
+    "__device__ __noinline__ int bean_validate_param_table_device("
+    " const void* const* ptrs, const int* lengths, int num_params, int elem_bytes)"
+)
+_CANONICAL_PT_VALIDATOR_BODY = _norm_ws("""{
+  if (num_params <= 0 || elem_bytes <= 0 || ptrs == nullptr || lengths == nullptr) return -1;
+  unsigned long long max_len = (~0ULL) / (unsigned long long)elem_bytes;
+  for (int i = (int)threadIdx.x; i < num_params; i += (int)blockDim.x) {
+    int li = lengths[i];
+    if (li < 0) return -2;
+    if (li == 0) continue;
+    if (ptrs[i] == nullptr) return -3;
+    if ((unsigned long long)li > max_len) return -4;
+    unsigned long long bytes_i = (unsigned long long)li * (unsigned long long)elem_bytes;
+    unsigned long long a0 = (unsigned long long)(uintptr_t)ptrs[i];
+    unsigned long long a1 = a0 + bytes_i;
+    if (a1 < a0) return -4;
+    for (int j = i + 1; j < num_params; ++j) {
+      int lj = lengths[j];
+      if (lj <= 0) continue;
+      if (ptrs[j] == nullptr) return -3;
+      if ((unsigned long long)lj > max_len) return -4;
+      unsigned long long bytes_j = (unsigned long long)lj * (unsigned long long)elem_bytes;
+      unsigned long long b0 = (unsigned long long)(uintptr_t)ptrs[j];
+      unsigned long long b1 = b0 + bytes_j;
+      if (b1 < b0) return -4;
+      if (a0 < b1 && b0 < a1) return -5;
+    }
+  }
+  return 0;
+}""")
+
+_CANONICAL_PT_CROSS_VALIDATOR_SIG = _norm_ws(
+    "__device__ __noinline__ int bean_validate_param_tables_cross_device("
+    " const void* const* ptrs_a, int elem_bytes_a,"
+    " const void* const* ptrs_b, int elem_bytes_b,"
+    " const int* lengths, int num_params)"
+)
+_CANONICAL_PT_CROSS_VALIDATOR_BODY = _norm_ws("""{
+  if (num_params <= 0 || elem_bytes_a <= 0 || elem_bytes_b <= 0 || ptrs_a == nullptr || ptrs_b == nullptr || lengths == nullptr) return -1;
+  unsigned long long max_len_a = (~0ULL) / (unsigned long long)elem_bytes_a;
+  unsigned long long max_len_b = (~0ULL) / (unsigned long long)elem_bytes_b;
+  for (int i = (int)threadIdx.x; i < num_params; i += (int)blockDim.x) {
+    int li = lengths[i];
+    if (li < 0) return -2;
+    if (li == 0) continue;
+    if (ptrs_a[i] == nullptr) return -3;
+    if ((unsigned long long)li > max_len_a) return -4;
+    unsigned long long bytes_a = (unsigned long long)li * (unsigned long long)elem_bytes_a;
+    unsigned long long a0 = (unsigned long long)(uintptr_t)ptrs_a[i];
+    unsigned long long a1 = a0 + bytes_a;
+    if (a1 < a0) return -4;
+    for (int j = 0; j < num_params; ++j) {
+      int lj = lengths[j];
+      if (lj <= 0) continue;
+      if (ptrs_b[j] == nullptr) return -3;
+      if ((unsigned long long)lj > max_len_b) return -4;
+      unsigned long long bytes_b = (unsigned long long)lj * (unsigned long long)elem_bytes_b;
+      unsigned long long b0 = (unsigned long long)(uintptr_t)ptrs_b[j];
+      unsigned long long b1 = b0 + bytes_b;
+      if (b1 < b0) return -4;
+      if (a0 < b1 && b0 < a1) return -5;
+    }
+  }
+  return 0;
+}""")
 
 
 def _check_device_param_table_validator(
@@ -2013,41 +2216,65 @@ def _check_device_param_table_validator(
     ordered_pt_loops: Sequence[MegaParamTableLoop],
     bmap: Dict[str, Any],
 ) -> Tuple[bool, bool, List[str]]:
-    """Verify actual emitted device-side runtime disjointness & overflow checks for MegaParamTableLoop (P0-2 / Finding 3).
+    """Verify exact canonical emitted device-side runtime disjointness & overflow validators (P0-2 / Finding 3).
 
-    NEVER trusts `pt.require_disjoint_entries` as evidence — parses the actual emitted CUDA code
-    and verifies complete value-flow from `bean_validate_param_table_device` through `__pt_ok` and
-    `__bean_pt_valid` + `__syncthreads()` to `if (__bean_pt_valid == 0) return;`!
+    NEVER trusts `pt.require_disjoint_entries` as evidence — matches BOTH
+    `bean_validate_param_table_device` and (when cross-table pairs exist)
+    `bean_validate_param_tables_cross_device` against their EXACT normalized canonical
+    signatures & bodies (rejecting any injected early `return 0;`, altered loop bound,
+    altered comparison, or macro shadowing), AND structurally verifies the persistent
+    kernel prologue at top-level depth!
     Returns `(runtime_disjoint_ok, overflow_guarded_ok, issues)`.
     """
     issues: List[str] = []
     if not ordered_pt_loops:
         return True, True, []
 
-    dev_re = re.search(r"int\s+bean_validate_param_table_device\s*\([^)]*\)", clean_src)
-    dev_blk = _extract_brace_body(clean_src, dev_re.end()) if dev_re else None
-    disj_ok = False
-    ovf_ok = False
-    if dev_blk is None:
-        issues.append("Missing device-side bean_validate_param_table_device runtime validator")
-    else:
-        dn = _norm_ws(dev_blk)
-        has_len_chk = ("if (li < 0) return" in dn) and ("if (ptrs[i] == nullptr) return" in dn)
-        has_ovf_chk = ("if (a1 < a0) return" in dn) and ("bytes_i / (unsigned long long)elem_bytes" in dn)
-        has_outer_loop = (
-            ("for (int i = 0; i < num_params; ++i)" in dn)
-            or ("for (int i = (int)threadIdx.x; i < num_params; i += (int)blockDim.x)" in dn)
-        )
-        has_pair_loop = has_outer_loop and ("for (int j = i + 1; j < num_params; ++j)" in dn)
-        has_overlap_chk = ("if (a0 < b1 && b0 < a1) return" in dn)
-        disj_ok = has_len_chk and has_pair_loop and has_overlap_chk
-        ovf_ok = has_ovf_chk
-        if not disj_ok:
-            issues.append("bean_validate_param_table_device missing pairwise pointer overlap or null/length checks")
-        if not ovf_ok:
-            issues.append("bean_validate_param_table_device missing 64-bit byte-span overflow checks")
+    # Reject preprocessor macro shadowing of the device validators
+    if re.search(r"#\s*define\s+bean_validate_param_tables?(?:_cross)?_device\b", clean_src):
+        issues.append("Forbidden #define shadowing bean_validate_param_table*_device")
+        return False, False, issues
 
-    # Verify persistent kernel prologue value-flow end-to-end!
+    def _verify_exact_device_fn(fn_name: str, expected_sig: str, expected_body: str) -> bool:
+        defs = list(re.finditer(rf"__device__\s+__noinline__\s+int\s+{fn_name}\s*\([^)]*\)\s*\{{", clean_src))
+        if len(defs) != 1:
+            issues.append(f"Expected exactly 1 definition of {fn_name}, found {len(defs)}")
+            return False
+        m = defs[0]
+        sig_got = _norm_ws(clean_src[m.start() : m.end() - 1])
+        if sig_got != expected_sig:
+            issues.append(f"{fn_name} signature mismatch (tampered/non-canonical signature rejected)")
+            return False
+        blk = _extract_brace_body(clean_src, m.end() - 1)
+        if blk is None:
+            issues.append(f"{fn_name} body brace extraction failed")
+            return False
+        if _norm_ws(blk) != expected_body:
+            issues.append(
+                f"{fn_name} body does NOT match exact canonical validator "
+                f"(early return, altered comparison, or altered loop bound rejected)"
+            )
+            return False
+        return True
+
+    single_ok = _verify_exact_device_fn(
+        "bean_validate_param_table_device",
+        _CANONICAL_PT_VALIDATOR_SIG,
+        _CANONICAL_PT_VALIDATOR_BODY,
+    )
+    cross_pairs = _required_pt_cross_pairs_verify(ordered_pt_loops, bmap)
+    cross_ok = True
+    if cross_pairs:
+        cross_ok = _verify_exact_device_fn(
+            "bean_validate_param_tables_cross_device",
+            _CANONICAL_PT_CROSS_VALIDATOR_SIG,
+            _CANONICAL_PT_CROSS_VALIDATOR_BODY,
+        )
+
+    disj_ok = single_ok and cross_ok
+    ovf_ok = single_ok and cross_ok
+
+    # Verify persistent kernel prologue structurally at top-level depth!
     prol_ok, prol_issues = _check_kernel_pt_disjoint_prologue(
         kbody, ordered_pt_loops, bmap, kernel_label="Persistent kernel"
     )

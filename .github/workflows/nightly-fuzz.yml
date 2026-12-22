@@ -36,7 +36,7 @@ jobs:
           path: |
             ~/.elan
             lean/.lake/build
-          key: lean-nightly-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-${{ hashFiles('lean/lakefile.lean', 'lean/Bean/**/*.lean') }}
+          key: lean-nightly-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml', 'lean/lake-manifest.json', 'lean/Bean.lean', 'lean/Bean/**/*.lean') }}
           restore-keys: |
             lean-nightly-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-
 
