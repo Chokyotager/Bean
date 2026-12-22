@@ -38,7 +38,15 @@ from bean_mega_footprint import (
     prove_tile_local_locality,
     prove_universal_intra_node_disjointness,
 )
-from bean_mega_ir import MegaBuffer, MegaEdge, MegaGraph, MegaLayerLoop, MegaNode, MegaIRValidationError
+from bean_mega_ir import (
+    MegaBuffer,
+    MegaEdge,
+    MegaGraph,
+    MegaLayerLoop,
+    MegaNode,
+    MegaParamTableLoop,
+    MegaIRValidationError,
+)
 from bean_typecheck import typecheck_program
 
 
@@ -149,6 +157,8 @@ class MegaEmitResult:
     # P1-10: DAG-wide ready-queue / work-steal scheduler metadata
     ready_queue_spec: Optional[Dict[str, Any]] = None
     required_work_cursors: int = 0
+    # P2-12: Mutable weights & bounded heterogeneous parameter-table loops
+    sym_param_table_loops: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _lower_unique_ops(
@@ -315,6 +325,54 @@ def _validate_layer_loops_structure(
     return loop_by_node, loop_order, ordered_loops
 
 
+def _validate_param_table_loops_structure(
+    graph: MegaGraph,
+    topo: Sequence[str],
+    loop_by_node: Dict[str, MegaLayerLoop],
+) -> Tuple[Dict[str, MegaParamTableLoop], Dict[str, int], List[MegaParamTableLoop]]:
+    """Validate disjoint, non-nested, contiguous sequential `MegaParamTableLoop`s (P2-12).
+
+    Returns `(pt_loop_by_node, pt_loop_order_by_id, ordered_pt_loops)`.
+    """
+    pt_loop_by_node: Dict[str, MegaParamTableLoop] = {}
+    for pt in graph.param_table_loops:
+        if not pt.body_node_ids:
+            raise MegaIRValidationError(f"MegaParamTableLoop {pt.loop_id!r} has empty body_node_ids")
+        for nid in pt.body_node_ids:
+            if nid in loop_by_node:
+                raise MegaIRValidationError(
+                    f"Node {nid!r} belongs to both MegaLayerLoop {loop_by_node[nid].loop_id!r} "
+                    f"and MegaParamTableLoop {pt.loop_id!r}"
+                )
+            if nid in pt_loop_by_node:
+                raise MegaIRValidationError(
+                    f"Node {nid!r} belongs to multiple MegaParamTableLoops "
+                    f"({pt_loop_by_node[nid].loop_id!r} and {pt.loop_id!r})"
+                )
+            pt_loop_by_node[nid] = pt
+
+    ordered_pt_loops: List[MegaParamTableLoop] = []
+    pt_loop_order: Dict[str, int] = {}
+    seen_closed: Set[str] = set()
+    active_pt: Optional[str] = None
+    for nid in topo:
+        pt = pt_loop_by_node.get(nid)
+        pid = pt.loop_id if pt is not None else None
+        if pid != active_pt:
+            if active_pt is not None:
+                seen_closed.add(active_pt)
+            if pid is not None:
+                if pid in seen_closed:
+                    raise MegaIRValidationError(
+                        f"MegaParamTableLoop {pid!r} is non-contiguous in topological order"
+                    )
+                pt_loop_order[pid] = len(ordered_pt_loops)
+                ordered_pt_loops.append(pt)  # type: ignore[arg-type]
+            active_pt = pid
+
+    return pt_loop_by_node, pt_loop_order, ordered_pt_loops
+
+
 def _edge_wait_context(
     edge: MegaEdge,
     loop_by_node: Dict[str, MegaLayerLoop],
@@ -395,6 +453,9 @@ def _build_symbolic_stage_tables(
         node_req_grids[nid] = (rgx, rgy, rgz)
 
     loop_by_node, loop_order, ordered_loops = _validate_layer_loops_structure(graph, topo)
+    pt_loop_by_node, pt_loop_order, ordered_pt_loops = _validate_param_table_loops_structure(
+        graph, topo, loop_by_node
+    )
 
     sym_stages: List[Dict[str, Any]] = []
     sym_footprints: List[Dict[str, Any]] = []
@@ -468,7 +529,9 @@ def _build_symbolic_stage_tables(
             # Universally prove tile_local locality (P0-2)
             src_lp = loop_by_node.get(e.src_node)
             dst_lp = loop_by_node.get(e.dst_node)
-            if src_lp != dst_lp:
+            src_pt = pt_loop_by_node.get(e.src_node)
+            dst_pt = pt_loop_by_node.get(e.dst_node)
+            if src_lp != dst_lp or src_pt != dst_pt:
                 loc_ok = False
                 loc_status = "proven_unsafe"
                 loc_issues = [f"tile_local edge {e.edge_id!r} cannot cross MegaLayerLoop boundary"]
@@ -1045,19 +1108,22 @@ def _partition_graph_regions(
     topo: Sequence[str],
     loop_by_node: Dict[str, MegaLayerLoop],
     effective_edges: Sequence[MegaEdge],
+    pt_loop_by_node: Optional[Dict[str, MegaParamTableLoop]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """Split `topo` into sequential execution regions (contiguous non-loop segments and `MegaLayerLoop`s).
+    """Split `topo` into sequential execution regions (contiguous non-loop segments,
+    `MegaLayerLoop`s, and `MegaParamTableLoop`s).
 
     Each region contains its fusion groups, intra-region quotient DAG (`g_preds`/`g_succs`),
     and globally unique fusion group IDs `global_group_ids`.
     """
-    raw_regions: List[Tuple[Optional[MegaLayerLoop], List[str]]] = []
+    pt_map = pt_loop_by_node or {}
+    raw_regions: List[Tuple[Optional[MegaLayerLoop], Optional[MegaParamTableLoop], List[str]]] = []
     emitted_loops: Set[str] = set()
     non_loop_buf: List[str] = []
 
     def _flush() -> None:
         if non_loop_buf:
-            raw_regions.append((None, list(non_loop_buf)))
+            raw_regions.append((None, None, list(non_loop_buf)))
             non_loop_buf.clear()
 
     for nid in topo:
@@ -1068,7 +1134,15 @@ def _partition_graph_regions(
                 continue
             emitted_loops.add(lp.loop_id)
             ordered_body = [x for x in topo if x in set(lp.body_node_ids)]
-            raw_regions.append((lp, ordered_body))
+            raw_regions.append((lp, None, ordered_body))
+        elif nid in pt_map:
+            _flush()
+            pt = pt_map[nid]
+            if pt.loop_id in emitted_loops:
+                continue
+            emitted_loops.add(pt.loop_id)
+            ordered_body = [x for x in topo if x in set(pt.body_node_ids)]
+            raw_regions.append((None, pt, ordered_body))
         else:
             non_loop_buf.append(nid)
     _flush()
@@ -1076,7 +1150,7 @@ def _partition_graph_regions(
     regions: List[Dict[str, Any]] = []
     node_to_global_gid: Dict[str, int] = {}
     next_gid = 0
-    for r_idx, (lp_obj, nids) in enumerate(raw_regions):
+    for r_idx, (lp_obj, pt_obj, nids) in enumerate(raw_regions):
         groups, g_preds, g_succs = _build_fusion_groups(nids, effective_edges)
         global_gids = [next_gid + gi for gi in range(len(groups))]
         for gi, grp in enumerate(groups):
@@ -1086,6 +1160,7 @@ def _partition_graph_regions(
         regions.append({
             "region_idx": r_idx,
             "loop_obj": lp_obj,
+            "pt_loop_obj": pt_obj,
             "node_ids": nids,
             "groups": groups,
             "g_preds": g_preds,
@@ -1591,8 +1666,8 @@ def _plan_tile_local_smem_handoff(
         if buf.kind != "scratch":
             _record_fallback(f"non_scratch_buffer_kind:{buf.kind}")
             continue
-        if buf.is_layer_array:
-            _record_fallback("layer_array_buffer")
+        if buf.is_layer_array or buf.is_param_table:
+            _record_fallback("layer_array_or_param_table_buffer")
             continue
         if buf.name in carried_bufs:
             _record_fallback("loop_carried_buffer")
@@ -1728,7 +1803,7 @@ def _plan_tile_local_smem_handoff(
     # Determine buffers completely elided from GMEM (ALL accesses in graph use SMEM handoff)
     elided_bufs: List[str] = []
     for b in graph.buffers:
-        if b.kind != "scratch" or b.is_layer_array or b.name in carried_bufs:
+        if b.kind != "scratch" or b.is_layer_array or b.is_param_table or b.name in carried_bufs:
             continue
         used_versions: Set[int] = set()
         for n in graph.nodes:
@@ -1761,6 +1836,7 @@ def _emit_tile_call_args(
     smem_expr: str,
     *,
     smem_param_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    param_var: Optional[str] = None,
 ) -> str:
     """Format the exact C++ argument list to invoke `<op_name>_tile(...)` (or its SMEM-handoff variant)."""
     args: List[str] = []
@@ -1793,6 +1869,8 @@ def _emit_tile_call_args(
         if smem_param_map and p.name in smem_param_map:
             s_off = int(smem_param_map[p.name]["smem_slice_offset"])
             ptr_expr = f"reinterpret_cast<{qual}{ct}*>({smem_expr} + {s_off})"
+        elif buf.is_param_table and param_var is not None:
+            ptr_expr = f"{buf.name}[{param_var}]"
         elif buf.is_layer_array and layer_var is not None:
             ptr_expr = f"{buf.name}[{layer_var}]"
         elif buf.alias_of is not None:
@@ -1833,6 +1911,9 @@ def emit_mega_cuda(
     bmap = graph.buffer_map()
     nmap = graph.node_map()
     loop_by_node, loop_order, ordered_loops = _validate_layer_loops_structure(graph, topo)
+    pt_loop_by_node, pt_loop_order, ordered_pt_loops = _validate_param_table_loops_structure(
+        graph, topo, loop_by_node
+    )
 
     # Lower all unique ops under uniform MegaEnvelope
     tile_modules, tile_sources, tile_contracts, tile_kir_fps = _lower_unique_ops(
@@ -1884,7 +1965,9 @@ def emit_mega_cuda(
             gd_val = tuple(max(1, _eval_dim_val(gd_expr[ax], dims)) for ax in range(3))
             src_lp = loop_by_node.get(e.src_node)
             dst_lp = loop_by_node.get(e.dst_node)
-            if src_lp != dst_lp:
+            src_pt = pt_loop_by_node.get(e.src_node)
+            dst_pt = pt_loop_by_node.get(e.dst_node)
+            if src_lp != dst_lp or src_pt != dst_pt:
                 if auto_demote_nonlocal_tile_local:
                     from dataclasses import replace as _dc_replace
                     effective_edges.append(_dc_replace(e, kind="tile_dep"))
@@ -1925,8 +2008,10 @@ def emit_mega_cuda(
                 )
         effective_edges.append(e)
 
-    # Partition graph into sequential execution regions & tile_local fusion groups (shared by P1-9 & P1-10!)
-    regions, node_to_global_gid = _partition_graph_regions(topo, loop_by_node, effective_edges)
+    # Partition graph into sequential execution regions & tile_local fusion groups (shared by P1-9, P1-10 & P2-12!)
+    regions, node_to_global_gid = _partition_graph_regions(
+        topo, loop_by_node, effective_edges, pt_loop_by_node=pt_loop_by_node
+    )
     node_to_region_idx: Dict[str, int] = {}
     for reg in regions:
         for nid in reg["node_ids"]:
@@ -2080,6 +2165,8 @@ def emit_mega_cuda(
     node_xregion_signal_cids: Dict[str, List[Tuple[int, str]]] = {}
     node_xregion_wait_cids: Dict[str, List[Tuple[int, str, str]]] = {}
     counter_prod_node: Dict[int, str] = {}
+    pt_tot_counters: Dict[int, Tuple[MegaParamTableLoop, str]] = {}   # cid -> (src_pt_loop, src_nid)
+    pt_cum_counters: Dict[int, Tuple[MegaParamTableLoop, str]] = {}   # cid -> (src_pt_loop, src_nid)
     edge_counter_id: Dict[Tuple[str, str, str, int], int] = {}
     cid_by_key: Dict[str, int] = {}
     for e in effective_edges:
@@ -2090,8 +2177,19 @@ def emit_mega_cuda(
             cid = cid_by_key[key]
             edge_counter_id[(e.src_node, e.dst_node, e.buffer, e.version)] = cid
             counter_prod_node[cid] = e.src_node
-            exp_expr = _c_ntiles_expr(e.src_node)
-            _w_kind, mult_expr = _edge_wait_context(e, loop_by_node, loop_order)
+            src_pt = pt_loop_by_node.get(e.src_node)
+            dst_pt = pt_loop_by_node.get(e.dst_node)
+            if src_pt is not None:
+                if dst_pt is not None and src_pt.loop_id == dst_pt.loop_id:
+                    pt_cum_counters[cid] = (src_pt, e.src_node)
+                    exp_expr = f"__pt_cum_{cid}"
+                else:
+                    pt_tot_counters[cid] = (src_pt, e.src_node)
+                    exp_expr = f"__pt_tot_{cid}"
+                mult_expr = "1"
+            else:
+                exp_expr = _c_ntiles_expr(e.src_node)
+                _w_kind, mult_expr = _edge_wait_context(e, loop_by_node, loop_order)
             if (cid, exp_expr) not in node_signal_cids.setdefault(e.src_node, []):
                 node_signal_cids[e.src_node].append((cid, exp_expr))
             if (cid, exp_expr, mult_expr) not in node_wait_cids.setdefault(e.dst_node, []):
@@ -2159,8 +2257,8 @@ def emit_mega_cuda(
 
     def _buf_param_decl(b: MegaBuffer) -> str:
         ct = _c_scalar_dtype(b.dtype)
-        is_ro = b.kind in ("input", "weight")
-        if b.is_layer_array:
+        is_ro = not b.is_writable
+        if b.is_layer_array or b.is_param_table:
             return f"const {ct}* const* __restrict__ {b.name}" if is_ro else f"{ct}* const* __restrict__ {b.name}"
         return f"const {ct}* __restrict__ {b.name}" if is_ro else f"{ct}* __restrict__ {b.name}"
 
@@ -2307,6 +2405,7 @@ def emit_mega_cuda(
         layer_var: Optional[str],
         loop_obj: Optional[MegaLayerLoop],
         signal_map: Dict[str, List[Tuple[int, str]]],
+        param_var: Optional[str] = None,
     ) -> None:
         n = nmap[nid]
         pmap = node_param_smem.get(nid)
@@ -2316,13 +2415,14 @@ def emit_mega_cuda(
             fn_to_call = f"{var_base}_tile"
             call_args = _emit_tile_call_args(
                 n, km_use, bmap, layer_var, "__tx", "__ty", "__tz", "__bean_mega_smem",
-                smem_param_map=pmap,
+                smem_param_map=pmap, param_var=param_var,
             )
         else:
             _, km_use = tile_modules[n.op_name]
             fn_to_call = f"{n.op_name}_tile"
             call_args = _emit_tile_call_args(
-                n, km_use, bmap, layer_var, "__tx", "__ty", "__tz", "__bean_mega_smem"
+                n, km_use, bmap, layer_var, "__tx", "__ty", "__tz", "__bean_mega_smem",
+                param_var=param_var,
             )
         n_idx = topo.index(nid)
         lines.append(f"{ind_n}{{")
@@ -2358,6 +2458,7 @@ def emit_mega_cuda(
         ind: str,
         layer_var: Optional[str],
         ws_base_expr: str,
+        param_var: Optional[str] = None,
     ) -> None:
         groups: List[List[str]] = reg["groups"]
         g_preds: Dict[int, List[int]] = reg["g_preds"]
@@ -2394,7 +2495,7 @@ def emit_mega_cuda(
                 lines.append(f"{ind}    const int __ty = (__tlin / __gx) % __gy;")
                 lines.append(f"{ind}    const int __tz = __tlin / (__gx * __gy);")
                 for nid in grp:
-                    _emit_single_node_exec(nid, f"{ind}    ", layer_var, loop_obj, node_signal_cids)
+                    _emit_single_node_exec(nid, f"{ind}    ", layer_var, loop_obj, node_signal_cids, param_var=param_var)
                 lines.append(f"{ind}  }}")
                 lines.append(f"{ind}}}")
             return
@@ -2571,7 +2672,7 @@ def emit_mega_cuda(
         for g_idx, grp in enumerate(groups):
             lines.append(f"{ind}      case {g_idx}: {{ // Stage group {g_idx}: {' -> '.join(grp)}")
             for nid in grp:
-                _emit_single_node_exec(nid, f"{ind}        ", layer_var, loop_obj, node_xregion_signal_cids)
+                _emit_single_node_exec(nid, f"{ind}        ", layer_var, loop_obj, node_xregion_signal_cids, param_var=param_var)
             lines.append(f"{ind}        break;")
             lines.append(f"{ind}      }}")
         lines.append(f"{ind}      default: break;")
@@ -2628,9 +2729,26 @@ def emit_mega_cuda(
             return (ws_lanes + 4) * num_g + 2
         return num_g
 
+    # Precompute exact total tile counts across heterogeneous MegaParamTableLoop entries for cross-loop waits
+    for cid, (src_pt, src_nid) in sorted(pt_tot_counters.items()):
+        np_expr = str(src_pt.num_params_dim)
+        pv_tmp = f"__pi_{cid}"
+        null_checks = " || ".join(f"{tb}[{pv_tmp}] == nullptr" for tb in src_pt.table_buffers)
+        lines.append(f"  unsigned int __pt_tot_{cid} = 0u;")
+        lines.append(f"  for (int {pv_tmp} = 0; {pv_tmp} < {np_expr}; ++{pv_tmp}) {{")
+        lines.append(f"    const int {src_pt.length_dim_name} = {src_pt.lengths_buffer}[{pv_tmp}];")
+        lines.append(f"    if ({src_pt.length_dim_name} <= 0) continue;")
+        if null_checks:
+            lines.append(f"    if ({null_checks}) continue;")
+        lines.append(f"    __pt_tot_{cid} += (unsigned int)({_c_ntiles_expr(src_nid)});")
+        lines.append("  }")
+    for cid in sorted(pt_cum_counters.keys()):
+        lines.append(f"  unsigned int __pt_cum_{cid} = 0u;")
+
     ws_offset_expr = "0"
     for reg in regions:
         lp = reg["loop_obj"]
+        pt = reg.get("pt_loop_obj")
         G_reg = len(reg["groups"])
         slots_per_iter = _region_ws_slots(G_reg)
         if lp is not None:
@@ -2654,6 +2772,30 @@ def emit_mega_cuda(
             ws_offset_expr = f"(({ws_offset_expr}) + ({nl_expr}) * {slots_per_iter})"
             ws_offset_terms.append(f"((unsigned long long)({nl_expr}) * {slots_per_iter}ULL)")
             ws_concrete_total += max(1, _eval_dim_val(lp.num_layers_dim, dims)) * slots_per_iter
+        elif pt is not None:
+            np_expr = str(pt.num_params_dim)
+            pv = pt.param_var
+            null_checks = " || ".join(f"{tb}[{pv}] == nullptr" for tb in pt.table_buffers)
+            lines.append(f"  // Bounded native param-table loop `{pt.loop_id}` (0..{np_expr}) — heterogeneous pointer tables")
+            lines.append(f"  for (int {pv} = 0; {pv} < {np_expr}; ++{pv}) {{")
+            lines.append(f"    const int {pt.length_dim_name} = {pt.lengths_buffer}[{pv}];")
+            lines.append(f"    if ({pt.length_dim_name} <= 0) continue;")
+            if null_checks:
+                lines.append(f"    if ({null_checks}) continue;")
+            for cid, (c_pt, c_src_nid) in sorted(pt_cum_counters.items()):
+                if c_pt.loop_id == pt.loop_id:
+                    lines.append(f"    __pt_cum_{cid} += (unsigned int)({_c_ntiles_expr(c_src_nid)});")
+            _emit_region_block(
+                reg,
+                "    ",
+                None,
+                f"(({ws_offset_expr}) + ({pv}) * {slots_per_iter})",
+                param_var=pv,
+            )
+            lines.append("  }")
+            ws_offset_expr = f"(({ws_offset_expr}) + ({np_expr}) * {slots_per_iter})"
+            ws_offset_terms.append(f"((unsigned long long)({np_expr}) * {slots_per_iter}ULL)")
+            ws_concrete_total += max(1, _eval_dim_val(pt.num_params_dim, dims)) * slots_per_iter
         else:
             _emit_region_block(reg, "  ", None, ws_offset_expr)
             ws_offset_expr = f"(({ws_offset_expr}) + {slots_per_iter})"
@@ -2668,19 +2810,70 @@ def emit_mega_cuda(
         n = nmap[nid]
         _, km = tile_modules[n.op_name]
         is_in_loop = nid in loop_by_node
+        pt_for_n = pt_loop_by_node.get(nid)
         lp_var = "layer" if is_in_loop else None
         fb_params = [_buf_param_decl(b) for b in abi_buffers] + [f"int {d}" for d in abi_dim_names]
         if is_in_loop:
             fb_params.append("int layer")
-        call_args = _emit_tile_call_args(
-            n, km, bmap, lp_var, "(int)blockIdx.x", "(int)blockIdx.y", "(int)blockIdx.z", "__bean_fb_smem"
-        )
         lines.append(f'extern "C" __global__ void __launch_bounds__({block_threads})')
         lines.append(f"bean_mega_fb_{graph.name}_{nid}(" + ", ".join(fb_params) + ") {")
         lines.append("  extern __shared__ __align__(128) unsigned char __bean_fb_smem[];")
-        lines.append(f"  {n.op_name}_tile({call_args});")
+        if pt_for_n is not None:
+            pv = pt_for_n.param_var
+            null_checks = " || ".join(f"{tb}[{pv}] == nullptr" for tb in pt_for_n.table_buffers)
+            g_fb = resolved_grids[nid]
+            call_args = _emit_tile_call_args(
+                n, km, bmap, None, "__tx", "__ty", "__tz", "__bean_fb_smem", param_var=pv
+            )
+            lines.append(f"  for (int {pv} = 0; {pv} < {pt_for_n.num_params_dim}; ++{pv}) {{")
+            lines.append(f"    const int {pt_for_n.length_dim_name} = {pt_for_n.lengths_buffer}[{pv}];")
+            lines.append(f"    if ({pt_for_n.length_dim_name} <= 0) continue;")
+            if null_checks:
+                lines.append(f"    if ({null_checks}) continue;")
+            lines.append(f"    const int __gx = {_c_grid_expr(g_fb[0])};")
+            lines.append(f"    const int __gy = {_c_grid_expr(g_fb[1])};")
+            lines.append(f"    const int __gz = {_c_grid_expr(g_fb[2])};")
+            lines.append("    const int __ntiles = __gx * __gy * __gz;")
+            lines.append("    for (int __tlin = (int)blockIdx.x; __tlin < __ntiles; __tlin += (int)gridDim.x) {")
+            lines.append("      const int __tx = __tlin % __gx;")
+            lines.append("      const int __ty = (__tlin / __gx) % __gy;")
+            lines.append("      const int __tz = __tlin / (__gx * __gy);")
+            lines.append(f"      {n.op_name}_tile({call_args});")
+            lines.append("    }")
+            lines.append("  }")
+        else:
+            call_args = _emit_tile_call_args(
+                n, km, bmap, lp_var, "(int)blockIdx.x", "(int)blockIdx.y", "(int)blockIdx.z", "__bean_fb_smem"
+            )
+            lines.append(f"  {n.op_name}_tile({call_args});")
         lines.append("}")
         lines.append("")
+
+    # P2-12: Host-side pointer-table validation utility (checks non-null, len >= 0, pairwise non-aliasing)
+    if ordered_pt_loops:
+        lines.extend([
+            'extern "C" int bean_validate_param_table_host(',
+            "    const void* const* host_ptrs, const int* host_lengths, int num_params, int elem_bytes) {",
+            "  if (num_params <= 0 || elem_bytes <= 0 || host_ptrs == nullptr || host_lengths == nullptr) return -1;",
+            "  for (int i = 0; i < num_params; ++i) {",
+            "    if (host_lengths[i] < 0) return -2;",
+            "    if (host_lengths[i] == 0) continue;",
+            "    if (host_ptrs[i] == nullptr) return -3;",
+            "    unsigned long long a0 = (unsigned long long)(uintptr_t)host_ptrs[i];",
+            "    unsigned long long a1 = a0 + (unsigned long long)host_lengths[i] * (unsigned long long)elem_bytes;",
+            "    if (a1 < a0) return -4;",
+            "    for (int j = i + 1; j < num_params; ++j) {",
+            "      if (host_lengths[j] <= 0) continue;",
+            "      if (host_ptrs[j] == nullptr) return -3;",
+            "      unsigned long long b0 = (unsigned long long)(uintptr_t)host_ptrs[j];",
+            "      unsigned long long b1 = b0 + (unsigned long long)host_lengths[j] * (unsigned long long)elem_bytes;",
+            "      if (a0 < b1 && b0 < a1) return -5; // Pairwise aliasing detected across param-table entries",
+            "    }",
+            "  }",
+            "  return 0;",
+            "}",
+            "",
+        ])
 
     # Emit stable extern "C" host launcher with SMEM opt-in, cooperative residency check, and safe fallback!
     launch_params = [_buf_param_decl(b) for b in abi_buffers]
@@ -2737,6 +2930,8 @@ def emit_mega_cuda(
             lines.append(f"  if ({dn} > {pval}) return -12; // Runtime dim {dn} exceeds planned SMEM handoff slice for {bname}")
     # Verify runtime explicit grid_dims overrides (if any) still match the lowered kernel domain (P0-1)
     for nid in topo:
+        if nid in pt_loop_by_node:
+            continue  # param-table length dim is device-resident per entry
         for ax in range(3):
             res_s = _c_grid_expr(resolved_grids[nid][ax]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
             req_s = _c_grid_expr(req_grids[nid][ax]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
@@ -2746,6 +2941,8 @@ def emit_mega_cuda(
                 )
     # Guard against 32-bit unsigned completion-counter overflow across runtime dimensions & layers (P0-4)
     for cid, prod_nid in sorted(counter_prod_node.items()):
+        if prod_nid in pt_loop_by_node:
+            continue  # heterogeneous param-table tile sum computed directly on device
         g_p = resolved_grids[prod_nid]
         gx_h = _c_grid_expr(g_p[0]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
         gy_h = _c_grid_expr(g_p[1]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
@@ -2786,17 +2983,21 @@ def emit_mega_cuda(
         else:
             lines.append("    return -2; // Cooperative residency exceeded and fallback disabled")
         lines.append("  }")
-    # Compute runtime required work cursors accurately for ANY runtime NUM_LAYERS
+    # Compute runtime required work cursors accurately for ANY runtime NUM_LAYERS / NUM_PARAMS
     if scheduling_mode in ("dynamic_ready", "work_steal"):
         req_cursors_c_expr = " + ".join(ws_offset_terms) if ws_offset_terms else "1ULL"
         req_cursors_concrete = max(1, ws_concrete_total)
     else:
-        if graph.layer_loops:
-            rt_layers_expr = " + ".join(f"(unsigned long long)({lp.num_layers_dim})" for lp in graph.layer_loops)
-            conc_layers = sum(max(1, _eval_dim_val(lp.num_layers_dim, dims)) for lp in graph.layer_loops)
-        else:
-            rt_layers_expr = "1ULL"
-            conc_layers = 1
+        rt_terms_st: List[str] = []
+        conc_iters = 0
+        for lp in graph.layer_loops:
+            rt_terms_st.append(f"(unsigned long long)({lp.num_layers_dim})")
+            conc_iters += max(1, _eval_dim_val(lp.num_layers_dim, dims))
+        for pt in ordered_pt_loops:
+            rt_terms_st.append(f"(unsigned long long)({pt.num_params_dim})")
+            conc_iters += max(1, _eval_dim_val(pt.num_params_dim, dims))
+        rt_layers_expr = " + ".join(rt_terms_st) if rt_terms_st else "1ULL"
+        conc_layers = max(1, conc_iters)
         req_cursors_c_expr = f"(({rt_layers_expr}) + 2ULL) * (unsigned long long){cursor_stride}ULL"
         req_cursors_concrete = (conc_layers + 2) * cursor_stride
 
@@ -2843,6 +3044,13 @@ def emit_mega_cuda(
                 lines.append("        " + ", ".join(fb_base_args + ["layer"]) + ");")
                 lines.append("    err = cudaGetLastError(); if (err != cudaSuccess) return (int)err;")
             lines.append("  }")
+        elif nid in pt_loop_by_node:
+            lines.append("  if (smem_bytes > 49152) {")
+            lines.append(f"    cudaFuncSetAttribute(bean_mega_fb_{graph.name}_{nid}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);")
+            lines.append("  }")
+            lines.append(f"  bean_mega_fb_{graph.name}_{nid}<<<dim3(req_ctas, 1, 1), dim3(block_threads, 1, 1), smem_bytes, stream>>>(")
+            lines.append("      " + ", ".join(fb_base_args) + ");")
+            lines.append("  err = cudaGetLastError(); if (err != cudaSuccess) return (int)err;")
         else:
             g_n = resolved_grids[nid]
             gx_c = _c_grid_expr(g_n[0]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
@@ -2888,6 +3096,27 @@ def emit_mega_cuda(
     cu_src = "\n".join(lines)
     cu_sha = hashlib.sha256(cu_src.encode("utf-8")).hexdigest()
 
+    # P2-12: Build symbolic param-table loop metadata
+    phys_buf_ids_pt: Dict[str, int] = {}
+    for b in graph.buffers:
+        pn = b.alias_of if b.alias_of is not None else b.name
+        if pn not in phys_buf_ids_pt:
+            phys_buf_ids_pt[pn] = len(phys_buf_ids_pt)
+    node_idx_by_id_pt = {nid: i for i, nid in enumerate(topo)}
+    sym_param_table_loops: List[Dict[str, Any]] = []
+    for pt_i, pt in enumerate(ordered_pt_loops):
+        ordered_body_pt = [nid for nid in topo if nid in set(pt.body_node_ids)]
+        sym_param_table_loops.append({
+            "loop_idx": pt_i,
+            "loop_id": pt.loop_id,
+            "num_params": max(1, _eval_dim_val(pt.num_params_dim, dims)),
+            "num_params_dim": pt.num_params_dim,
+            "body_node_indices": [node_idx_by_id_pt[nid] for nid in ordered_body_pt],
+            "table_phys_buf_ids": [phys_buf_ids_pt[bmap[tb].alias_of or tb] for tb in pt.table_buffers],
+            "lengths_phys_buf_id": phys_buf_ids_pt[bmap[pt.lengths_buffer].alias_of or pt.lengths_buffer],
+            "entries_pairwise_disjoint": bool(pt.require_disjoint_entries),
+        })
+
     return MegaEmitResult(
         graph_name=graph.name,
         graph_fingerprint=graph.canonical_fingerprint(),
@@ -2928,4 +3157,5 @@ def emit_mega_cuda(
         total_gmem_bytes_saved=total_gmem_bytes_saved,
         ready_queue_spec=ready_queue_spec,
         required_work_cursors=req_cursors_concrete,
+        sym_param_table_loops=sym_param_table_loops,
     )

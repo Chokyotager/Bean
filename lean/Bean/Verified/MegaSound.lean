@@ -838,6 +838,32 @@ structure SymLayerLoopSpec where
   emittedLayerBarrierSignal : Bool
   deriving Repr, DecidableEq, BEq
 
+/-- P2-12: Explicit mutable-buffer & version-transition contract (read-before-write / RAW / WAW). -/
+structure SymMutableBufferSpec where
+  physBufId           : Nat
+  isWeightOrInput     : Bool
+  explicitMutable     : Bool
+  emittedNonConstAbi  : Bool
+  writers             : List (Nat × Nat)   -- (nodeIdx, writtenVersion)
+  readers             : List (Nat × Nat)   -- (nodeIdx, readVersion)
+  inPlaceSameTileSafe : Bool               -- true iff any same-node (read v, write v+1) has identical tile footprints
+  deriving Repr, DecidableEq, BEq
+
+/-- P2-12: Bounded heterogeneous parameter-table loop (`for (int p_idx = 0; p_idx < NUM_PARAMS; ++p_idx)`). -/
+structure SymParamTableLoopSpec where
+  loopIdx                   : Nat
+  numParams                 : Nat
+  bodyNodeIndices           : List Nat
+  tablePhysBufIds           : List Nat
+  lengthsPhysBufId          : Nat
+  entriesPairwiseDisjoint   : Bool
+  emittedLoopPresent        : Bool
+  emittedLengthBoundGuard   : Bool
+  emittedNullEntryGuard     : Bool
+  emittedTableIndexingValid : Bool
+  emittedHostValidation     : Bool
+  deriving Repr, DecidableEq, BEq
+
 /-- Complete compact O(|V| + |E|) symbolic megakernel certificate binding BOTH the graph
     and the independently parsed executable CUDA source + extracted-body `strict_v1` proofs. -/
 structure SymbolicMegaCert where
@@ -859,6 +885,9 @@ structure SymbolicMegaCert where
   -- P1-9 & P1-10 extensions (defaults preserve backward compatibility)
   maxTileSmemBytes       : Nat := 0
   readyQueueSpec         : Option SymReadyQueueSpec := none
+  -- P2-12 extensions (defaults preserve backward compatibility)
+  mutableBuffers         : List SymMutableBufferSpec := []
+  paramTableLoops        : List SymParamTableLoopSpec := []
   deriving Repr, DecidableEq, BEq
 
 def symNodeTiles (s : SymStageNode) : Nat :=
@@ -1155,6 +1184,56 @@ def checkSymReadyQueue (cert : SymbolicMegaCert) : Bool :=
     -- At least one initially ready group (`initInDegree == 0`) guarantees immediate non-empty start
     rqs.groups.any (fun g => g.initInDegree == 0)
 
+/-- P2-12: Validate explicit buffer mutability, non-const ABI correspondence, and
+    strict version-transition happens-before ordering (RAW, WAR, WAW, and same-node in-place safety). -/
+def checkSymMutableBuffers (cert : SymbolicMegaCert) : Bool :=
+  cert.mutableBuffers.all (fun mb =>
+    if mb.writers.isEmpty then
+      true
+    else
+      ((!mb.isWeightOrInput) || mb.explicitMutable) &&
+      mb.emittedNonConstAbi &&
+      mb.writers.all (fun w =>
+        mb.readers.all (fun r =>
+          if w.1 == r.1 then
+            (r.2 < w.2) && mb.inPlaceSameTileSafe
+          else if r.2 < w.2 then
+            isSymHBOrdered cert r.1 w.1
+          else
+            isSymHBOrdered cert w.1 r.1) &&
+        mb.writers.all (fun w2 =>
+          if w.1 == w2.1 then
+            true
+          else if w.2 < w2.2 then
+            isSymHBOrdered cert w.1 w2.1
+          else if w2.2 < w.2 then
+            isSymHBOrdered cert w2.1 w.1
+          else
+            true)))
+
+/-- P2-12: Validate bounded heterogeneous parameter-table loops (`for p_idx in 0..NUM_PARAMS`),
+    verifying positive loop bound, non-aliasing table entries, emitted length/null/indexing/host guards,
+    disjointness from `layerLoops`, and immutability of `lengthsPhysBufId` during loop execution. -/
+def checkSymParamTableLoops (cert : SymbolicMegaCert) : Bool :=
+  cert.paramTableLoops.all (fun pt =>
+    (pt.numParams > 0) &&
+    !pt.bodyNodeIndices.isEmpty &&
+    !pt.tablePhysBufIds.isEmpty &&
+    pt.entriesPairwiseDisjoint &&
+    pt.emittedLoopPresent &&
+    pt.emittedLengthBoundGuard &&
+    pt.emittedNullEntryGuard &&
+    pt.emittedTableIndexingValid &&
+    pt.emittedHostValidation &&
+    pt.bodyNodeIndices.all (fun nIdx =>
+      (lookupSymStage cert.stages nIdx).isSome &&
+      cert.layerLoops.all (fun lp => !lp.bodyNodeIndices.contains nIdx)) &&
+    cert.footprints.all (fun fp =>
+      if pt.bodyNodeIndices.contains fp.nodeIdx && fp.physBufId == pt.lengthsPhysBufId then
+        !fp.isWrite
+      else
+        true))
+
 /-- Master Compact O(|V| + |E|) FULL-STRICT Symbolic Compositional Megakernel Validator.
     Requires genuine per-tile `strictV1Passed = true` AND real PTXAS resource inspection
     (`envelope.ptxasInspected = true`) — NEVER accepts skipped tiles or uninspected resources! -/
@@ -1171,7 +1250,9 @@ def validateSymbolicMegaEndToEnd (cert : SymbolicMegaCert) : Bool :=
   checkSymStageRankWitness cert &&
   checkSymFootprintsRaceFree cert &&
   checkSymSmemHandoff cert &&
-  checkSymReadyQueue cert
+  checkSymReadyQueue cert &&
+  checkSymMutableBuffers cert &&
+  checkSymParamTableLoops cert
 
 /-- Explicit NON-CERTIFYING structural-only symbolic validator (for CPU-only CI without `nvcc`).
     Does NOT assert `ptxasInspected` or per-tile `strictV1Passed` — callers MUST NOT report
@@ -1186,7 +1267,9 @@ def validateSymbolicMegaStructural (cert : SymbolicMegaCert) : Bool :=
   checkSymStageRankWitness cert &&
   checkSymFootprintsRaceFree cert &&
   checkSymSmemHandoff cert &&
-  checkSymReadyQueue cert
+  checkSymReadyQueue cert &&
+  checkSymMutableBuffers cert &&
+  checkSymParamTableLoops cert
 
 -- ============================================================================
 -- 6. Machine-Checked Soundness Theorems for Symbolic Parametric Megakernels
@@ -1658,6 +1741,110 @@ theorem sym_footprints_sound (cert : SymbolicMegaCert)
       | inr hAB => exact Or.inl hAB
     | inr hBA => exact Or.inr hBA
 
+/-- P2-12: Machine-Checked Mutable Buffer & Version-Transition Soundness Theorem.
+    Whenever `checkSymMutableBuffers cert = true`, for every buffer with at least one writer:
+      1. Immutable weights/inputs are NEVER written (`isWeightOrInput = true → explicitMutable = true`);
+      2. Emitted CUDA ABI uses a non-const pointer (`emittedNonConstAbi = true`);
+      3. Same-node in-place updates strictly increment version and preserve tile-local safety;
+      4. Cross-node WAR (`rVer < wVer`), RAW (`wVer ≤ rVer`), and WAW (`v1 < v2`) pairs are strictly
+         happens-before ordered in `cert`. -/
+theorem sym_mutable_buffers_sound (cert : SymbolicMegaCert)
+    (hMut : checkSymMutableBuffers cert = true) :
+    ∀ mb ∈ cert.mutableBuffers, !mb.writers.isEmpty = true →
+      (mb.isWeightOrInput = true → mb.explicitMutable = true) ∧
+      mb.emittedNonConstAbi = true ∧
+      (∀ w ∈ mb.writers, ∀ r ∈ mb.readers,
+        (w.1 = r.1 → r.2 < w.2 ∧ mb.inPlaceSameTileSafe = true) ∧
+        (w.1 ≠ r.1 → r.2 < w.2 → isSymHBOrdered cert r.1 w.1 = true) ∧
+        (w.1 ≠ r.1 → ¬ (r.2 < w.2) → isSymHBOrdered cert w.1 r.1 = true)) ∧
+      (∀ w1 ∈ mb.writers, ∀ w2 ∈ mb.writers,
+        w1.1 ≠ w2.1 → w1.2 < w2.2 → isSymHBOrdered cert w1.1 w2.1 = true) := by
+  unfold checkSymMutableBuffers at hMut
+  have hAll := List.all_eq_true.mp hMut
+  intro mb hmb hNonEmpty
+  have hM := hAll mb hmb
+  have hNotEmpty : mb.writers.isEmpty = false := by
+    cases hE : mb.writers.isEmpty with
+    | false => rfl
+    | true => rw [hE] at hNonEmpty; cases hNonEmpty
+  rw [hNotEmpty] at hM
+  simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hM
+  rcases hM with ⟨⟨hMutFlag, hAbi⟩, hWriters⟩
+  refine ⟨?_, hAbi, ?_, ?_⟩
+  · intro hWI
+    rw [hWI] at hMutFlag
+    simp only [Bool.not_true, Bool.false_or] at hMutFlag
+    exact hMutFlag
+  · intro w hw r hr
+    have hW := Bool.and_eq_true_iff.mp (List.all_eq_true.mp hWriters w hw)
+    have hR := List.all_eq_true.mp hW.1 r hr
+    refine ⟨?_, ?_, ?_⟩
+    · intro hEq
+      have hBeq : (w.1 == r.1) = true := beq_iff_eq.mpr hEq
+      rw [hBeq] at hR
+      simp only [↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hR
+      exact hR
+    · intro hNeq hLt
+      have hBeq : (w.1 == r.1) = false := beq_false_of_ne hNeq
+      rw [hBeq] at hR
+      simp only [Bool.false_eq_true, ↓reduceIte, hLt] at hR
+      exact hR
+    · intro hNeq hNotLt
+      have hBeq : (w.1 == r.1) = false := beq_false_of_ne hNeq
+      rw [hBeq] at hR
+      simp only [Bool.false_eq_true, ↓reduceIte, hNotLt] at hR
+      exact hR
+  · intro w1 hw1 w2 hw2 hNeq hLt
+    have hW := Bool.and_eq_true_iff.mp (List.all_eq_true.mp hWriters w1 hw1)
+    have hW2 := List.all_eq_true.mp hW.2 w2 hw2
+    have hBeq : (w1.1 == w2.1) = false := beq_false_of_ne hNeq
+    rw [hBeq] at hW2
+    simp only [Bool.false_eq_true, ↓reduceIte, hLt] at hW2
+    exact hW2
+
+/-- P2-12: Machine-Checked Bounded Heterogeneous Parameter-Table Loop Soundness Theorem.
+    Whenever `checkSymParamTableLoops cert = true`, every `pt ∈ cert.paramTableLoops` satisfies:
+      1. Positive bounded parameter count (`pt.numParams > 0`), non-empty body & tables, pairwise disjoint entries;
+      2. Emitted CUDA loop, length-bound guard, null-entry guard, table indexing & host validation;
+      3. Every body stage exists in `cert.stages` and is disjoint from every `MegaLayerLoop`;
+      4. The lengths array `pt.lengthsPhysBufId` is never mutated by any body stage. -/
+theorem sym_param_table_loops_sound (cert : SymbolicMegaCert)
+    (hPT : checkSymParamTableLoops cert = true) :
+    ∀ pt ∈ cert.paramTableLoops,
+      pt.numParams > 0 ∧
+      pt.entriesPairwiseDisjoint = true ∧
+      pt.emittedLoopPresent = true ∧
+      pt.emittedLengthBoundGuard = true ∧
+      pt.emittedNullEntryGuard = true ∧
+      pt.emittedTableIndexingValid = true ∧
+      pt.emittedHostValidation = true ∧
+      (∀ nIdx ∈ pt.bodyNodeIndices,
+        (lookupSymStage cert.stages nIdx).isSome = true ∧
+        ∀ lp ∈ cert.layerLoops, lp.bodyNodeIndices.contains nIdx = false) ∧
+      (∀ fp ∈ cert.footprints,
+        pt.bodyNodeIndices.contains fp.nodeIdx = true →
+        fp.physBufId = pt.lengthsPhysBufId →
+        fp.isWrite = false) := by
+  unfold checkSymParamTableLoops at hPT
+  have hAll := List.all_eq_true.mp hPT
+  intro pt hpt
+  have hP := hAll pt hpt
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hP
+  rcases hP with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hNum, _⟩, _⟩, hDisj⟩, hLp⟩, hLenG⟩, hNullG⟩, hIdx⟩, hHost⟩, hBody⟩, hLenRO⟩
+  refine ⟨hNum, hDisj, hLp, hLenG, hNullG, hIdx, hHost, ?_, ?_⟩
+  · intro nIdx hn
+    have hB := Bool.and_eq_true_iff.mp (List.all_eq_true.mp hBody nIdx hn)
+    refine ⟨hB.1, ?_⟩
+    intro lp hlp
+    have hNo := List.all_eq_true.mp hB.2 lp hlp
+    simp only [Bool.not_eq_true'] at hNo
+    exact hNo
+  · intro fp hfp hIn hBuf
+    have hF := List.all_eq_true.mp hLenRO fp hfp
+    have hBeq : (fp.physBufId == pt.lengthsPhysBufId) = true := beq_iff_eq.mpr hBuf
+    simp only [hIn, hBeq, and_self, ↓reduceIte, Bool.not_eq_true'] at hF
+    exact hF
+
 /-- Master Compositional Symbolic Megakernel Soundness Theorem (O(|V| + |E|), parametric in `NUM_LAYERS`). -/
 theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
     (hValid : validateSymbolicMegaEndToEnd cert = true) :
@@ -1714,10 +1901,21 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
     (∀ rqs, cert.readyQueueSpec = some rqs →
       rqs.numGroups ≤ rqs.queueCap ∧
       (∀ u, ¬ RQDepPath rqs u u) ∧
-      (∀ g ∈ rqs.groups, RQReachableReady rqs g.groupId)) := by
+      (∀ g ∈ rqs.groups, RQReachableReady rqs g.groupId)) ∧
+    (∀ mb ∈ cert.mutableBuffers, !mb.writers.isEmpty = true →
+      (mb.isWeightOrInput = true → mb.explicitMutable = true) ∧
+      mb.emittedNonConstAbi = true) ∧
+    (∀ pt ∈ cert.paramTableLoops,
+      pt.numParams > 0 ∧
+      pt.entriesPairwiseDisjoint = true ∧
+      pt.emittedLoopPresent = true ∧
+      pt.emittedLengthBoundGuard = true ∧
+      pt.emittedNullEntryGuard = true ∧
+      pt.emittedTableIndexingValid = true ∧
+      pt.emittedHostValidation = true) := by
   unfold validateSymbolicMegaEndToEnd at hValid
   simp only [Bool.and_eq_true] at hValid
-  rcases hValid with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hGfp, hSha⟩, _⟩, hTiles⟩, hEnv⟩, hSt⟩, hSync⟩, _⟩, hRank⟩, hRF⟩, hSmem⟩, hRQ⟩
+  rcases hValid with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hGfp, hSha⟩, _⟩, hTiles⟩, hEnv⟩, hSt⟩, hSync⟩, _⟩, hRank⟩, hRF⟩, hSmem⟩, hRQ⟩, hMut⟩, hPT⟩
   have hPtxas : cert.envelope.ptxasInspected = true := by
     unfold checkEnvelope at hEnv
     simp only [Bool.and_eq_true] at hEnv
@@ -1734,13 +1932,21 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
   have hS := sym_all_edges_sync_and_locality_sound cert hSync
   have hF := sym_footprints_sound cert hRF
   have hSm := sym_smem_handoff_sound cert hSmem
-  refine ⟨⟨hGfp, hSha⟩, hPtxas, hT, hG, hD, hS.1, hS.2, hF.1, hF.2, sym_epoch_strict_mono, ?_, ?_⟩
+  have hMu := sym_mutable_buffers_sound cert hMut
+  have hPt := sym_param_table_loops_sound cert hPT
+  refine ⟨⟨hGfp, hSha⟩, hPtxas, hT, hG, hD, hS.1, hS.2, hF.1, hF.2, sym_epoch_strict_mono, ?_, ?_, ?_, ?_⟩
   · intro e he hHo
     rcases hSm e he hHo with ⟨h1, h2, _, h4, h5, h6, h7, _, _, _⟩
     exact ⟨h1, h2, h4, h5, h6, h7⟩
   · intro rqs hSpec
     rcases sym_ready_queue_deadlock_free_and_complete cert rqs hSpec hRQ with ⟨h1, h2, h3, _, _⟩
     exact ⟨h1, h2, h3⟩
+  · intro mb hmb hne
+    rcases hMu mb hmb hne with ⟨h1, h2, _, _⟩
+    exact ⟨h1, h2⟩
+  · intro pt hpt
+    rcases hPt pt hpt with ⟨h1, h2, h3, h4, h5, h6, h7, _, _⟩
+    exact ⟨h1, h2, h3, h4, h5, h6, h7⟩
 
 -- Built-in P0-1..P0-4 Symbolic Smoke Checks (Proved via `rfl`)
 private def smokeSymGood : SymbolicMegaCert := {
@@ -2022,6 +2228,99 @@ theorem smoke_p1_10_ready_queue_small_cap_rejected :
         ],
         groupRanks := [0, 1]
       }
+    } = false := rfl
+
+-- Built-in P2-12 Mutable Weights & Bounded Heterogeneous Param-Table Loop Smoke Checks (`rfl`)
+private def smokeMutableParamTableGood : SymbolicMegaCert := {
+  graphFingerprint := "gfp_p2", emittedSha256 := "sha_p2",
+  schedulingMode := .static, envelope := smokeEnvelope,
+  tileCerts := [smokeTileA, smokeTileB],
+  stages := [
+    { nodeIdx := 0, nodeId := "n_norm", opName := "rmsnorm_tile",
+      gridX := 4, gridY := 1, gridZ := 1,
+      requiredGridX := 4, requiredGridY := 1, requiredGridZ := 1, gridMatchesLowered := true,
+      requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := false, loopIdx := none },
+    { nodeIdx := 1, nodeId := "n_adam", opName := "proj_tile",
+      gridX := 4, gridY := 1, gridZ := 1,
+      requiredGridX := 4, requiredGridY := 1, requiredGridZ := 1, gridMatchesLowered := true,
+      requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := false, loopIdx := none }
+  ],
+  edges := [
+    { prodNode := 0, consNode := 1, isTileLocal := false, tileLocalLocalityProven := true,
+      physBufId := 0, version := 0, counterId := 0, waitMultKind := .one }
+  ],
+  counters := [
+    { counterId := 0, prodNode := 0, expectedTilesPerLayer := 4, usesLayerEpochMult := false,
+      isLayerBarrier := false, hasReleaseFence := true, hasAcquireWait := true }
+  ],
+  footprints := [
+    { nodeIdx := 0, paramName := "P", physBufId := 0, isWrite := false, isAtomic := false, byteStart := 0, byteEnd := 4096, isConservativeOverapprox := false, intraNodeTileDisjoint := true },
+    { nodeIdx := 0, paramName := "S", physBufId := 2, isWrite := true,  isAtomic := true,  byteStart := 0, byteEnd := 4,    isConservativeOverapprox := false, intraNodeTileDisjoint := true },
+    { nodeIdx := 1, paramName := "P_in",  physBufId := 0, isWrite := false, isAtomic := false, byteStart := 0, byteEnd := 4096, isConservativeOverapprox := false, intraNodeTileDisjoint := true },
+    { nodeIdx := 1, paramName := "P_out", physBufId := 0, isWrite := true,  isAtomic := false, byteStart := 0, byteEnd := 4096, isConservativeOverapprox := false, intraNodeTileDisjoint := true }
+  ],
+  parsedStages := [
+    { execOrder := 0, nodeId := "n_norm", opName := "rmsnorm_tile", inLayerLoop := false,
+      tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+      noSpuriousControlGuards := true, fallbackKernelValid := true,
+      emittedWaits := [], emittedSignals := [0] },
+    { execOrder := 1, nodeId := "n_adam", opName := "proj_tile", inLayerLoop := false,
+      tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+      noSpuriousControlGuards := true, fallbackKernelValid := true,
+      emittedWaits := [(0, .one)], emittedSignals := [] }
+  ],
+  emittedHasReleaseFence := true,
+  emittedHasAcquireWait := true,
+  stageRanks := [0, 1],
+  stageHBPairs := [(0, 1)],
+  layerLoops := [],
+  mutableBuffers := [
+    { physBufId := 0, isWeightOrInput := true, explicitMutable := true, emittedNonConstAbi := true,
+      writers := [(1, 1)], readers := [(0, 0), (1, 0)], inPlaceSameTileSafe := true }
+  ],
+  paramTableLoops := [
+    { loopIdx := 0, numParams := 16, bodyNodeIndices := [0], tablePhysBufIds := [0], lengthsPhysBufId := 3,
+      entriesPairwiseDisjoint := true, emittedLoopPresent := true, emittedLengthBoundGuard := true,
+      emittedNullEntryGuard := true, emittedTableIndexingValid := true, emittedHostValidation := true },
+    { loopIdx := 1, numParams := 16, bodyNodeIndices := [1], tablePhysBufIds := [0], lengthsPhysBufId := 3,
+      entriesPairwiseDisjoint := true, emittedLoopPresent := true, emittedLengthBoundGuard := true,
+      emittedNullEntryGuard := true, emittedTableIndexingValid := true, emittedHostValidation := true }
+  ]
+}
+
+theorem smoke_p2_12_mutable_param_table_valid :
+    validateSymbolicMegaEndToEnd smokeMutableParamTableGood = true := rfl
+
+theorem smoke_p2_12_immutable_weight_write_rejected :
+    validateSymbolicMegaEndToEnd { smokeMutableParamTableGood with
+      mutableBuffers := [
+        { physBufId := 0, isWeightOrInput := true, explicitMutable := false, emittedNonConstAbi := true,
+          writers := [(1, 1)], readers := [(0, 0), (1, 0)], inPlaceSameTileSafe := true }
+      ]
+    } = false := rfl
+
+theorem smoke_p2_12_missing_war_hb_rejected :
+    validateSymbolicMegaEndToEnd { smokeMutableParamTableGood with
+      stageHBPairs := [],
+      edges := []
+    } = false := rfl
+
+theorem smoke_p2_12_dropped_length_guard_rejected :
+    validateSymbolicMegaEndToEnd { smokeMutableParamTableGood with
+      paramTableLoops := [
+        { loopIdx := 0, numParams := 16, bodyNodeIndices := [0], tablePhysBufIds := [0], lengthsPhysBufId := 3,
+          entriesPairwiseDisjoint := true, emittedLoopPresent := true, emittedLengthBoundGuard := false,
+          emittedNullEntryGuard := true, emittedTableIndexingValid := true, emittedHostValidation := true }
+      ]
+    } = false := rfl
+
+theorem smoke_p2_12_aliased_param_table_rejected :
+    validateSymbolicMegaEndToEnd { smokeMutableParamTableGood with
+      paramTableLoops := [
+        { loopIdx := 0, numParams := 16, bodyNodeIndices := [0], tablePhysBufIds := [0], lengthsPhysBufId := 3,
+          entriesPairwiseDisjoint := false, emittedLoopPresent := true, emittedLengthBoundGuard := true,
+          emittedNullEntryGuard := true, emittedTableIndexingValid := true, emittedHostValidation := true }
+      ]
     } = false := rfl
 
 end Bean.Verified.MegaSound

@@ -49,6 +49,10 @@ AUDITED_THEOREMS = [
     "Bean.Verified.MegaSound.sym_deadlock_free",
     "Bean.Verified.MegaSound.sym_all_cross_cta_sync_emitted",
     "Bean.Verified.MegaSound.sym_footprints_sound",
+    "Bean.Verified.MegaSound.sym_smem_handoff_sound",
+    "Bean.Verified.MegaSound.sym_ready_queue_deadlock_free_and_complete",
+    "Bean.Verified.MegaSound.sym_mutable_buffers_sound",
+    "Bean.Verified.MegaSound.sym_param_table_loops_sound",
 ]
 
 

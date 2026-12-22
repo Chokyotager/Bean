@@ -37,7 +37,9 @@ VALID_BUFFER_KINDS: Tuple[str, ...] = (
 )
 VALID_BUFFER_OWNERS: Tuple[str, ...] = ("caller", "megakernel", "layer_array")
 VALID_BUFFER_LAYOUTS: Tuple[str, ...] = ("row_major", "col_major", "strided", "swizzled")
+VALID_ACCESS_MODES: Tuple[str, ...] = ("", "read_only", "write_only", "read_write")
 VALID_EDGE_KINDS: Tuple[str, ...] = ("tile_local", "tile_dep")
+VALID_DEP_KINDS: Tuple[str, ...] = ("raw", "war", "waw")
 VALID_HANDOFF_MODES: Tuple[str, ...] = ("auto", "gmem", "smem")
 VALID_REGION_KINDS: Tuple[str, ...] = ("all", "same_tile", "row_group", "col_group", "slice", "exact_count")
 VALID_COMM_OPS: Tuple[str, ...] = ("none", "allreduce", "allgather", "reduce_scatter", "p2p")
@@ -141,6 +143,10 @@ class MegaBuffer:
     alignment_bytes: int = 128
     is_layer_array: bool = False                # True => pointer array `const T* const*` / `T* const*` indexed by layer
     l2_persist: bool = False                    # Advisory L2 cache residency preference (not a correctness guarantee)
+    # P2-12: Explicit buffer mutability & heterogeneous parameter-table pointers
+    access_mode: str = ""                       # '' (kind default) | 'read_only' | 'write_only' | 'read_write'
+    mutable: bool = False                       # Explicit opt-in for mutable weights (`kind='weight'`)
+    is_param_table: bool = False                # True => heterogeneous pointer table `T* const*` indexed by param_var
     # Extensible future multi-device placement metadata (zero runtime overhead in single-GPU v0.4)
     device_id: int = 0
     comm_hint: str = "none"
@@ -154,6 +160,20 @@ class MegaBuffer:
             raise MegaIRValidationError(f"Unsupported MegaBuffer layout {self.layout!r}", field_name="layout")
         if self.owner not in VALID_BUFFER_OWNERS:
             raise MegaIRValidationError(f"Unsupported MegaBuffer owner {self.owner!r}", field_name="owner")
+        if self.access_mode not in VALID_ACCESS_MODES:
+            raise MegaIRValidationError(
+                f"Unsupported MegaBuffer access_mode {self.access_mode!r}", field_name="access_mode"
+            )
+        if self.mutable and self.access_mode == "read_only":
+            raise MegaIRValidationError(
+                f"Buffer {self.name!r}: conflicting mutable=True with access_mode='read_only'",
+                field_name="access_mode",
+            )
+        if self.is_layer_array and self.is_param_table:
+            raise MegaIRValidationError(
+                f"Buffer {self.name!r}: cannot be both is_layer_array and is_param_table",
+                field_name="is_param_table",
+            )
         if self.comm_hint not in VALID_COMM_OPS:
             raise MegaIRValidationError(f"Unsupported MegaBuffer comm_hint {self.comm_hint!r}", field_name="comm_hint")
         if self.strides is not None and len(self.strides) != len(self.shape):
@@ -178,6 +198,27 @@ class MegaBuffer:
                 f"Buffer {self.name!r}: alignment_bytes must be a positive power of two",
                 field_name="alignment_bytes",
             )
+
+    @property
+    def effective_access_mode(self) -> str:
+        """Resolve effective access mode preserving immutable defaults for weights/inputs."""
+        if self.access_mode:
+            return self.access_mode
+        if self.mutable:
+            return "read_write"
+        if self.kind in ("input", "weight"):
+            return "read_only"
+        if self.kind == "output":
+            return "write_only"
+        return "read_write"
+
+    @property
+    def is_writable(self) -> bool:
+        return self.effective_access_mode in ("write_only", "read_write")
+
+    @property
+    def is_mutable_weight(self) -> bool:
+        return self.kind == "weight" and self.is_writable
 
     @property
     def elem_bytes(self) -> int:
@@ -205,7 +246,7 @@ class MegaBuffer:
         return total * self.elem_bytes
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "name": self.name,
             "dtype": self.dtype,
             "shape": list(self.shape),
@@ -222,6 +263,14 @@ class MegaBuffer:
             "device_id": self.device_id,
             "comm_hint": self.comm_hint,
         }
+        # Omit P2-12 fields when at legacy defaults so historical graph fingerprints stay bit-identical
+        if self.access_mode:
+            d["access_mode"] = self.access_mode
+        if self.mutable:
+            d["mutable"] = True
+        if self.is_param_table:
+            d["is_param_table"] = True
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MegaBuffer":
@@ -241,6 +290,9 @@ class MegaBuffer:
             alignment_bytes=int(d.get("alignment_bytes", 128)),
             is_layer_array=bool(d.get("is_layer_array", False)),
             l2_persist=bool(d.get("l2_persist", False)),
+            access_mode=str(d.get("access_mode", "")),
+            mutable=bool(d.get("mutable", False)),
+            is_param_table=bool(d.get("is_param_table", False)),
             device_id=int(d.get("device_id", 0)),
             comm_hint=str(d.get("comm_hint", "none")),
         )
@@ -373,6 +425,7 @@ class MegaEdge:
     consumer_tiles: TileRegion = field(default_factory=lambda: TileRegion(kind="all"))
     comm_op: str = "none"                       # Reserved for multi-device communication
     handoff_mode: str = "auto"                  # 'auto' | 'gmem' | 'smem' (for tile_local edges)
+    dep_kind: str = "raw"                       # 'raw' (W->R) | 'war' (R->W) | 'waw' (W->W)
 
     def __post_init__(self) -> None:
         if not self.edge_id:
@@ -387,11 +440,15 @@ class MegaEdge:
             raise MegaIRValidationError(
                 f"Unsupported MegaEdge handoff_mode {self.handoff_mode!r}", field_name="handoff_mode"
             )
+        if self.dep_kind not in VALID_DEP_KINDS:
+            raise MegaIRValidationError(
+                f"Unsupported MegaEdge dep_kind {self.dep_kind!r}", field_name="dep_kind"
+            )
         if self.version < 0:
             raise MegaIRValidationError("MegaEdge.version must be >= 0", field_name="version")
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "edge_id": self.edge_id,
             "src_node": self.src_node,
             "dst_node": self.dst_node,
@@ -403,6 +460,9 @@ class MegaEdge:
             "comm_op": self.comm_op,
             "handoff_mode": self.handoff_mode,
         }
+        if self.dep_kind != "raw":
+            d["dep_kind"] = self.dep_kind
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MegaEdge":
@@ -417,6 +477,7 @@ class MegaEdge:
             consumer_tiles=TileRegion.from_dict(d.get("consumer_tiles", {})),
             comm_op=str(d.get("comm_op", "none")),
             handoff_mode=str(d.get("handoff_mode", "auto")),
+            dep_kind=str(d.get("dep_kind", "raw")),
         )
 
 
@@ -472,6 +533,65 @@ class MegaLayerLoop:
         )
 
 
+@dataclass(frozen=True)
+class MegaParamTableLoop:
+    """Bounded loop (`for p_idx in 0..num_params`) over heterogeneous parameter pointer tables (P2-12).
+
+    Iterates over parallel pointer tables `(T* const* ptrs, const int* lengths)`
+    without flattening heterogeneous parameter tensors into a single contiguous
+    buffer (e.g., in-place multi-tensor AdamW, Lion, SGD, or fused global
+    L2 gradient norm & clipping).
+    """
+
+    loop_id: str
+    num_params_dim: DimVal                      # Symbolic dim name (e.g. 'NUM_PARAMS') or positive int
+    lengths_buffer: str                         # 1D i32 MegaBuffer giving per-entry element counts
+    body_node_ids: Tuple[str, ...]              # Ordered node IDs executed per parameter entry
+    length_dim_name: str = "N"                  # Dim symbol bound to `lengths_buffer[param_var]` inside loop
+    param_var: str = "p_idx"
+    table_buffers: Tuple[str, ...] = ()         # Buffers with `is_param_table=True` indexed by `param_var`
+    require_disjoint_entries: bool = True       # Require non-aliasing across table entries
+
+    def __post_init__(self) -> None:
+        if not self.loop_id:
+            raise MegaIRValidationError("MegaParamTableLoop.loop_id must be non-empty", field_name="loop_id")
+        if not self.lengths_buffer:
+            raise MegaIRValidationError("MegaParamTableLoop.lengths_buffer must be non-empty", field_name="lengths_buffer")
+        if not self.body_node_ids:
+            raise MegaIRValidationError("MegaParamTableLoop.body_node_ids must be non-empty", field_name="body_node_ids")
+        if not self.length_dim_name:
+            raise MegaIRValidationError("MegaParamTableLoop.length_dim_name must be non-empty", field_name="length_dim_name")
+        if not self.param_var:
+            raise MegaIRValidationError("MegaParamTableLoop.param_var must be non-empty", field_name="param_var")
+        if isinstance(self.num_params_dim, int) and self.num_params_dim <= 0:
+            raise MegaIRValidationError("MegaParamTableLoop.num_params_dim must be > 0", field_name="num_params_dim")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "loop_id": self.loop_id,
+            "num_params_dim": self.num_params_dim,
+            "lengths_buffer": self.lengths_buffer,
+            "body_node_ids": list(self.body_node_ids),
+            "length_dim_name": self.length_dim_name,
+            "param_var": self.param_var,
+            "table_buffers": list(self.table_buffers),
+            "require_disjoint_entries": self.require_disjoint_entries,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "MegaParamTableLoop":
+        return cls(
+            loop_id=str(d["loop_id"]),
+            num_params_dim=d["num_params_dim"],
+            lengths_buffer=str(d["lengths_buffer"]),
+            body_node_ids=tuple(str(x) for x in d["body_node_ids"]),
+            length_dim_name=str(d.get("length_dim_name", "N")),
+            param_var=str(d.get("param_var", "p_idx")),
+            table_buffers=tuple(str(x) for x in d.get("table_buffers", ())),
+            require_disjoint_entries=bool(d.get("require_disjoint_entries", True)),
+        )
+
+
 @dataclass
 class MegaGraph:
     """Top-level compositional Megakernel DAG IR."""
@@ -482,6 +602,7 @@ class MegaGraph:
     edges: List[MegaEdge] = field(default_factory=list)
     dim_args: Tuple[str, ...] = ()              # Runtime integer dimension parameters in ABI order
     layer_loops: List[MegaLayerLoop] = field(default_factory=list)
+    param_table_loops: List[MegaParamTableLoop] = field(default_factory=list)
     version: int = MEGA_IR_VERSION
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -567,6 +688,13 @@ class MegaGraph:
                         f"Output param {pname!r} references unknown buffer {bind.buffer!r}",
                         node_id=n.node_id,
                     )
+                if not bmap[bind.buffer].is_writable:
+                    raise MegaIRValidationError(
+                        f"Output param {pname!r} attempts to write immutable buffer {bind.buffer!r} "
+                        f"(kind={bmap[bind.buffer].kind!r}, access_mode={bmap[bind.buffer].effective_access_mode!r}); "
+                        f"mark mutable=True or access_mode='read_write' explicitly to opt into in-place mutation",
+                        node_id=n.node_id,
+                    )
 
         edge_ids: Set[str] = set()
         for e in self.edges:
@@ -579,21 +707,45 @@ class MegaGraph:
                 raise MegaIRValidationError(f"Edge {e.edge_id!r} unknown dst_node {e.dst_node!r}")
             if e.buffer not in bmap:
                 raise MegaIRValidationError(f"Edge {e.edge_id!r} unknown buffer {e.buffer!r}")
-            # Verify producer actually writes (buffer, version) and consumer reads it
             src_writes = {
                 (b.buffer, b.version) for b in nmap[e.src_node].output_bindings.values()
+            }
+            src_reads = {
+                (b.buffer, b.version) for b in nmap[e.src_node].input_bindings.values()
             }
             dst_reads = {
                 (b.buffer, b.version) for b in nmap[e.dst_node].input_bindings.values()
             }
-            if (e.buffer, e.version) not in src_writes:
-                raise MegaIRValidationError(
-                    f"Edge {e.edge_id!r}: src {e.src_node!r} does not write ({e.buffer!r}, v{e.version})"
-                )
-            if (e.buffer, e.version) not in dst_reads:
-                raise MegaIRValidationError(
-                    f"Edge {e.edge_id!r}: dst {e.dst_node!r} does not read ({e.buffer!r}, v{e.version})"
-                )
+            dst_writes = {
+                (b.buffer, b.version) for b in nmap[e.dst_node].output_bindings.values()
+            }
+            if e.dep_kind == "raw":
+                if (e.buffer, e.version) not in src_writes:
+                    raise MegaIRValidationError(
+                        f"Edge {e.edge_id!r}: src {e.src_node!r} does not write ({e.buffer!r}, v{e.version})"
+                    )
+                if (e.buffer, e.version) not in dst_reads:
+                    raise MegaIRValidationError(
+                        f"Edge {e.edge_id!r}: dst {e.dst_node!r} does not read ({e.buffer!r}, v{e.version})"
+                    )
+            elif e.dep_kind == "war":
+                if (e.buffer, e.version) not in src_reads:
+                    raise MegaIRValidationError(
+                        f"WAR edge {e.edge_id!r}: src {e.src_node!r} does not read ({e.buffer!r}, v{e.version})"
+                    )
+                if not any(b == e.buffer and v > e.version for (b, v) in dst_writes):
+                    raise MegaIRValidationError(
+                        f"WAR edge {e.edge_id!r}: dst {e.dst_node!r} does not write ({e.buffer!r}, v>{e.version})"
+                    )
+            elif e.dep_kind == "waw":
+                if (e.buffer, e.version) not in src_writes:
+                    raise MegaIRValidationError(
+                        f"WAW edge {e.edge_id!r}: src {e.src_node!r} does not write ({e.buffer!r}, v{e.version})"
+                    )
+                if not any(b == e.buffer and v > e.version for (b, v) in dst_writes):
+                    raise MegaIRValidationError(
+                        f"WAW edge {e.edge_id!r}: dst {e.dst_node!r} does not write ({e.buffer!r}, v>{e.version})"
+                    )
             if e.kind == "tile_local":
                 if nmap[e.src_node].grid_dims != nmap[e.dst_node].grid_dims:
                     raise MegaIRValidationError(
@@ -604,7 +756,7 @@ class MegaGraph:
         # Acyclicity + topological order
         topo = self.topological_order()
 
-        # Reachability check for write-write exclusivity on non-atomic (buffer, version)
+        # Reachability check for write-write exclusivity AND mutable-buffer RAW/WAR/WAW ordering (P2-12)
         writers: Dict[Tuple[str, int], List[Tuple[str, bool]]] = {}
         for n in self.nodes:
             for bind in n.output_bindings.values():
@@ -666,6 +818,119 @@ class MegaGraph:
                         f"Layer loop {lp.loop_id!r} references unknown carried buffer {bname!r}"
                     )
 
+        # Validate P2-12 heterogeneous parameter-table loops
+        for pt in self.param_table_loops:
+            if pt.loop_id in seen_loops:
+                raise MegaIRValidationError(f"Duplicate loop_id {pt.loop_id!r}")
+            seen_loops.add(pt.loop_id)
+            if isinstance(pt.num_params_dim, str) and pt.num_params_dim not in self.dim_args:
+                raise MegaIRValidationError(
+                    f"ParamTableLoop {pt.loop_id!r} references undeclared dim {pt.num_params_dim!r}"
+                )
+            if pt.lengths_buffer not in bmap:
+                raise MegaIRValidationError(
+                    f"ParamTableLoop {pt.loop_id!r} references unknown lengths_buffer {pt.lengths_buffer!r}"
+                )
+            if bmap[pt.lengths_buffer].dtype != "i32":
+                raise MegaIRValidationError(
+                    f"ParamTableLoop {pt.loop_id!r}: lengths_buffer {pt.lengths_buffer!r} must have dtype 'i32'"
+                )
+            if bmap[pt.lengths_buffer].is_param_table or bmap[pt.lengths_buffer].is_layer_array:
+                raise MegaIRValidationError(
+                    f"ParamTableLoop {pt.loop_id!r}: lengths_buffer {pt.lengths_buffer!r} must be a 1D i32 buffer"
+                )
+            for nid in pt.body_node_ids:
+                if nid not in nmap:
+                    raise MegaIRValidationError(f"ParamTableLoop {pt.loop_id!r} references unknown node {nid!r}")
+                if nid in seen_loop_nodes:
+                    raise MegaIRValidationError(
+                        f"Node {nid!r} appears in multiple loops (layer_loops / param_table_loops)"
+                    )
+                seen_loop_nodes.add(nid)
+                # Ensure lengths_buffer is never written inside its own loop!
+                for bind in nmap[nid].output_bindings.values():
+                    if bind.buffer == pt.lengths_buffer:
+                        raise MegaIRValidationError(
+                            f"ParamTableLoop {pt.loop_id!r}: node {nid!r} cannot mutate lengths_buffer {pt.lengths_buffer!r}"
+                        )
+            for bname in pt.table_buffers:
+                if bname not in bmap:
+                    raise MegaIRValidationError(
+                        f"ParamTableLoop {pt.loop_id!r} references unknown table buffer {bname!r}"
+                    )
+                if not bmap[bname].is_param_table:
+                    raise MegaIRValidationError(
+                        f"ParamTableLoop {pt.loop_id!r}: buffer {bname!r} must have is_param_table=True"
+                    )
+
+        # Compute DAG reachability for mutable-buffer version-transition ordering check (P2-12)
+        adj_dag: Dict[str, List[str]] = {n.node_id: [] for n in self.nodes}
+        for e in self.edges:
+            adj_dag[e.src_node].append(e.dst_node)
+        reach_dag: Dict[str, Set[str]] = {n.node_id: set() for n in self.nodes}
+        for u in reversed(topo):
+            ru = reach_dag[u]
+            for v in adj_dag[u]:
+                ru.add(v)
+                ru.update(reach_dag[v])
+
+        buf_writers: Dict[str, List[Tuple[str, int, bool]]] = {}
+        buf_readers: Dict[str, List[Tuple[str, int]]] = {}
+        for n in self.nodes:
+            for bind in n.output_bindings.values():
+                buf_writers.setdefault(bind.buffer, []).append((n.node_id, bind.version, bind.is_atomic))
+            for bind in n.input_bindings.values():
+                buf_readers.setdefault(bind.buffer, []).append((n.node_id, bind.version))
+
+        carried_loop_nodes: Dict[str, Set[str]] = {}
+        for lp in self.layer_loops:
+            bset = set(lp.body_node_ids)
+            for cb in (lp.carried_in_buffer, lp.carried_out_buffer):
+                if cb:
+                    carried_loop_nodes.setdefault(cb, set()).update(bset)
+
+        for bname, wlist in buf_writers.items():
+            bobj = bmap[bname]
+            rlist = buf_readers.get(bname, [])
+            is_explicit_rw = bobj.is_mutable_weight or bobj.mutable or bobj.access_mode == "read_write"
+            has_multi_ver = len({v for _, v, _ in wlist} | {v for _, v in rlist}) > 1
+            if not (is_explicit_rw or has_multi_ver):
+                continue
+            lp_carried_set = carried_loop_nodes.get(bname, set())
+            for w_nid, w_ver, w_atom in wlist:
+                for r_nid, r_ver in rlist:
+                    if w_nid == r_nid:
+                        if r_ver >= w_ver:
+                            raise MegaIRValidationError(
+                                f"In-place node {w_nid!r} on buffer {bname!r} must increment version "
+                                f"(read v{r_ver} -> write v{w_ver}); use write version > read version",
+                                node_id=w_nid,
+                            )
+                        continue
+                    if r_ver < w_ver:
+                        if w_nid not in reach_dag[r_nid]:
+                            raise MegaIRValidationError(
+                                f"Missing read-before-write (WAR) dependency on mutable buffer {bname!r}: "
+                                f"reader {r_nid!r} (v{r_ver}) is not ordered before writer {w_nid!r} (v{w_ver})"
+                            )
+                    elif w_ver == r_ver and (w_nid in lp_carried_set and r_nid in lp_carried_set) and (w_nid in reach_dag[r_nid]):
+                        continue
+                    elif w_ver <= r_ver:
+                        if r_nid not in reach_dag[w_nid]:
+                            raise MegaIRValidationError(
+                                f"Missing write-before-read (RAW) dependency on mutable buffer {bname!r}: "
+                                f"writer {w_nid!r} (v{w_ver}) is not ordered before reader {r_nid!r} (v{r_ver})"
+                            )
+                for w2_nid, w2_ver, w2_atom in wlist:
+                    if w_nid == w2_nid:
+                        continue
+                    if w_ver < w2_ver:
+                        if w2_nid not in reach_dag[w_nid]:
+                            raise MegaIRValidationError(
+                                f"Missing write-after-write (WAW) dependency on mutable buffer {bname!r}: "
+                                f"writer {w_nid!r} (v{w_ver}) is not ordered before writer {w2_nid!r} (v{w2_ver})"
+                            )
+
         return topo
 
     def unique_op_nodes(self) -> Dict[str, MegaNode]:
@@ -684,7 +949,7 @@ class MegaGraph:
         return out
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "version": self.version,
             "name": self.name,
             "dim_args": list(self.dim_args),
@@ -694,6 +959,9 @@ class MegaGraph:
             "layer_loops": [lp.to_dict() for lp in self.layer_loops],
             "metadata": dict(sorted(self.metadata.items())),
         }
+        if self.param_table_loops:
+            d["param_table_loops"] = [pt.to_dict() for pt in self.param_table_loops]
+        return d
 
     def to_json(self, *, indent: Optional[int] = 2) -> str:
         return json.dumps(self.to_dict(), sort_keys=True, indent=indent)
@@ -712,6 +980,7 @@ class MegaGraph:
             edges=[MegaEdge.from_dict(e) for e in d.get("edges", [])],
             dim_args=tuple(str(x) for x in d.get("dim_args", ())),
             layer_loops=[MegaLayerLoop.from_dict(lp) for lp in d.get("layer_loops", [])],
+            param_table_loops=[MegaParamTableLoop.from_dict(pt) for pt in d.get("param_table_loops", [])],
             version=int(d.get("version", MEGA_IR_VERSION)),
             metadata=dict(d.get("metadata", {})),
         )
