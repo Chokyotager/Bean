@@ -1383,6 +1383,50 @@ def _emit_gpu(
             "__device__ __forceinline__ uint4 bean_pack_f16x8(float a, float b, float c, float d, float e, float f, float g, float h) {",
             "  return make_uint4(bean_pack_f16x2(a, b), bean_pack_f16x2(c, d), bean_pack_f16x2(e, f), bean_pack_f16x2(g, h));",
             "}",
+            "__device__ __forceinline__ void bean_atomic_add_bf16(unsigned short* addr, float val) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)",
+            "  unsigned short old = *addr, assumed;",
+            "  do {",
+            "    assumed = old;",
+            "    unsigned short nxt = bean_f32_to_bf16(bean_bf16_to_f32(assumed) + val);",
+            "    old = atomicCAS(addr, assumed, nxt);",
+            "  } while (old != assumed);",
+            "#else",
+            "  unsigned long long a_ull = (unsigned long long)addr;",
+            "  unsigned int* base = (unsigned int*)(a_ull & ~3ULL);",
+            "  unsigned int shift = (unsigned int)((a_ull & 2ULL) << 3);",
+            "  unsigned int mask = 0xFFFFu << shift;",
+            "  unsigned int old = *base, assumed;",
+            "  do {",
+            "    assumed = old;",
+            "    float cur = bean_bf16_to_f32((unsigned short)((assumed >> shift) & 0xFFFFu));",
+            "    unsigned int nxt = (assumed & ~mask) | ((unsigned int)bean_f32_to_bf16(cur + val) << shift);",
+            "    old = atomicCAS(base, assumed, nxt);",
+            "  } while (old != assumed);",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ void bean_atomic_add_f16(unsigned short* addr, float val) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)",
+            "  unsigned short old = *addr, assumed;",
+            "  do {",
+            "    assumed = old;",
+            "    unsigned short nxt = bean_f32_to_f16(bean_f16_to_f32(assumed) + val);",
+            "    old = atomicCAS(addr, assumed, nxt);",
+            "  } while (old != assumed);",
+            "#else",
+            "  unsigned long long a_ull = (unsigned long long)addr;",
+            "  unsigned int* base = (unsigned int*)(a_ull & ~3ULL);",
+            "  unsigned int shift = (unsigned int)((a_ull & 2ULL) << 3);",
+            "  unsigned int mask = 0xFFFFu << shift;",
+            "  unsigned int old = *base, assumed;",
+            "  do {",
+            "    assumed = old;",
+            "    float cur = bean_f16_to_f32((unsigned short)((assumed >> shift) & 0xFFFFu));",
+            "    unsigned int nxt = (assumed & ~mask) | ((unsigned int)bean_f32_to_f16(cur + val) << shift);",
+            "    old = atomicCAS(base, assumed, nxt);",
+            "  } while (old != assumed);",
+            "#endif",
+            "}",
             "",
         ]
     else:
@@ -1533,6 +1577,50 @@ def _emit_gpu(
             "}",
             "__device__ __forceinline__ uint4 bean_pack_f16x8(float a, float b, float c, float d, float e, float f, float g, float h) {",
             "  return make_uint4(bean_pack_f16x2(a, b), bean_pack_f16x2(c, d), bean_pack_f16x2(e, f), bean_pack_f16x2(g, h));",
+            "}",
+            "__device__ __forceinline__ void bean_atomic_add_bf16(unsigned short* addr, float val) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)",
+            "  unsigned short old = *addr, assumed;",
+            "  do {",
+            "    assumed = old;",
+            "    unsigned short nxt = bean_f32_to_bf16(bean_bf16_to_f32(assumed) + val);",
+            "    old = atomicCAS(addr, assumed, nxt);",
+            "  } while (old != assumed);",
+            "#else",
+            "  unsigned long long a_ull = (unsigned long long)addr;",
+            "  unsigned int* base = (unsigned int*)(a_ull & ~3ULL);",
+            "  unsigned int shift = (unsigned int)((a_ull & 2ULL) << 3);",
+            "  unsigned int mask = 0xFFFFu << shift;",
+            "  unsigned int old = *base, assumed;",
+            "  do {",
+            "    assumed = old;",
+            "    float cur = bean_bf16_to_f32((unsigned short)((assumed >> shift) & 0xFFFFu));",
+            "    unsigned int nxt = (assumed & ~mask) | ((unsigned int)bean_f32_to_bf16(cur + val) << shift);",
+            "    old = atomicCAS(base, assumed, nxt);",
+            "  } while (old != assumed);",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ void bean_atomic_add_f16(unsigned short* addr, float val) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)",
+            "  unsigned short old = *addr, assumed;",
+            "  do {",
+            "    assumed = old;",
+            "    unsigned short nxt = bean_f32_to_f16(bean_f16_to_f32(assumed) + val);",
+            "    old = atomicCAS(addr, assumed, nxt);",
+            "  } while (old != assumed);",
+            "#else",
+            "  unsigned long long a_ull = (unsigned long long)addr;",
+            "  unsigned int* base = (unsigned int*)(a_ull & ~3ULL);",
+            "  unsigned int shift = (unsigned int)((a_ull & 2ULL) << 3);",
+            "  unsigned int mask = 0xFFFFu << shift;",
+            "  unsigned int old = *base, assumed;",
+            "  do {",
+            "    assumed = old;",
+            "    float cur = bean_f16_to_f32((unsigned short)((assumed >> shift) & 0xFFFFu));",
+            "    unsigned int nxt = (assumed & ~mask) | ((unsigned int)bean_f32_to_f16(cur + val) << shift);",
+            "    old = atomicCAS(base, assumed, nxt);",
+            "  } while (old != assumed);",
+            "#endif",
             "}",
             "",
         ]
@@ -1896,7 +1984,12 @@ def _emit_gpu(
                 if uses_checked_idiv and st.dtype in ("f32", "f16", "bf16", "f8e4m3", "f8e5m2"):
                     val = f"bean_fault_or((float)({val}), __bean_fault)"
                 if st.is_atomic:
-                    lines.append(f"{pad}atomicAdd(&{st.tensor}[{off}], {val});")
+                    if st.dtype == "bf16":
+                        lines.append(f"{pad}bean_atomic_add_bf16(&{st.tensor}[{off}], (float)({val}));")
+                    elif st.dtype == "f16":
+                        lines.append(f"{pad}bean_atomic_add_f16(&{st.tensor}[{off}], (float)({val}));")
+                    else:
+                        lines.append(f"{pad}atomicAdd(&{st.tensor}[{off}], {val});")
                 elif st.dtype == "bf16":
                     lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_bf16({val});")
                 elif st.dtype == "f16":
@@ -2689,7 +2782,80 @@ def _emit_gpu(
 def emit_cuda(km: KernelModule, kernel_name: str) -> str:
     if km.hopper_wgmma_cuda is not None and km.sched_dict.get("_use_hopper_wgmma_cuda"):
         return km.hopper_wgmma_cuda
+    if km.splitk_reduce_km is not None:
+        return _emit_cuda_splitk_workspace_pair(km, kernel_name)
     return _emit_gpu(km, kernel_name, "cuda")
+
+
+def _emit_cuda_splitk_workspace_pair(km: KernelModule, kernel_name: str) -> str:
+    """Emit a deterministic 2-phase Split-K CUDA translation unit containing:
+      1. `<kernel_name>_partial` (TC-MMA partial K-slice kernel -> FP32 workspace, ZERO atomics)
+      2. `<kernel_name>_reduce` (deterministic ascending reduction + full Bean epilogue)
+      3. `bean_<kernel_name>_workspace_bytes(...)` & `bean_<kernel_name>_launch(...)` C ABI launchers."""
+    assert km.splitk_reduce_km is not None
+    red_km = km.splitk_reduce_km
+    part_src = _emit_gpu(km, f"{kernel_name}_partial", "cuda")
+    red_full = _emit_gpu(red_km, f"{kernel_name}_reduce", "cuda")
+    # Strip duplicate preamble from Phase-2 kernel (keep everything starting at `extern "C" __global__`)
+    marker = 'extern "C" __global__'
+    idx = red_full.find(marker)
+    red_body = red_full[idx:] if idx >= 0 else red_full
+
+    orig_params = [p for p in km.params if p.name != "__bean_sk_ws"]
+    c_sig_args: List[str] = []
+    call_part_args: List[str] = []
+    call_red_args: List[str] = []
+    for p in orig_params:
+        base_dt = _c_dtype(p.dtype)
+        if not p.shape:
+            c_ty = base_dt
+        elif p.is_output or p.is_state:
+            c_ty = f"{base_dt}*"
+        else:
+            c_ty = f"const {base_dt}*"
+        c_sig_args.append(f"{c_ty} {p.name}")
+        call_part_args.append(p.name)
+        call_red_args.append(p.name)
+    c_sig_args.append("float* __bean_sk_ws")
+    call_part_args.append("__bean_sk_ws")
+    call_red_args.append("(const float*)__bean_sk_ws")
+    for d in km.dim_args:
+        c_sig_args.append(f"int {d}")
+        call_part_args.append(d)
+        call_red_args.append(d)
+
+    dim_sig = ", ".join(f"int {d}" for d in km.dim_args)
+    ws_elems = km.splitk_workspace_elems_expr or "0ULL"
+    gx_p, gy_p, gz_p = (_grid_expr_to_cuda(e) for e in km.launch.grid_expr)
+    gx_r, gy_r, gz_r = (_grid_expr_to_cuda(e) for e in red_km.launch.grid_expr)
+    smem_p = int(km.launch.dynamic_smem_bytes)
+    thr_p = int(km.launch.threads_per_cta)
+    thr_r = int(red_km.launch.threads_per_cta)
+
+    launcher_lines = [
+        "",
+        f'extern "C" unsigned long long bean_{kernel_name}_workspace_bytes({dim_sig}) {{',
+        f"  return ({ws_elems}) * sizeof(float);",
+        "}",
+        "",
+        f'extern "C" int bean_{kernel_name}_launch({", ".join(c_sig_args)}, cudaStream_t stream) {{',
+        f"  unsigned int __smem = {smem_p}u;",
+        "  if (__smem > 49152u) {",
+        f"    cudaError_t __e = cudaFuncSetAttribute({kernel_name}_partial, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)__smem);",
+        "    if (__e != cudaSuccess) return (int)__e;",
+        "  }",
+        f"  dim3 __grid_p((unsigned int)({gx_p}), (unsigned int)({gy_p}), (unsigned int)({gz_p}));",
+        f"  dim3 __grid_r((unsigned int)({gx_r}), (unsigned int)({gy_r}), (unsigned int)({gz_r}));",
+        f"  {kernel_name}_partial<<<__grid_p, {thr_p}, __smem, stream>>>({', '.join(call_part_args)});",
+        "  cudaError_t __e1 = cudaGetLastError();",
+        "  if (__e1 != cudaSuccess) return (int)__e1;",
+        f"  {kernel_name}_reduce<<<__grid_r, {thr_r}, 0, stream>>>({', '.join(call_red_args)});",
+        "  cudaError_t __e2 = cudaGetLastError();",
+        "  return (int)__e2;",
+        "}",
+        "",
+    ]
+    return part_src + "\n" + red_body + "\n" + "\n".join(launcher_lines)
 
 
 def emit_rocm(km: KernelModule, kernel_name: str) -> str:

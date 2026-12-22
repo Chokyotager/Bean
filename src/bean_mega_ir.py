@@ -38,6 +38,7 @@ VALID_BUFFER_KINDS: Tuple[str, ...] = (
 VALID_BUFFER_OWNERS: Tuple[str, ...] = ("caller", "megakernel", "layer_array")
 VALID_BUFFER_LAYOUTS: Tuple[str, ...] = ("row_major", "col_major", "strided", "swizzled")
 VALID_EDGE_KINDS: Tuple[str, ...] = ("tile_local", "tile_dep")
+VALID_HANDOFF_MODES: Tuple[str, ...] = ("auto", "gmem", "smem")
 VALID_REGION_KINDS: Tuple[str, ...] = ("all", "same_tile", "row_group", "col_group", "slice", "exact_count")
 VALID_COMM_OPS: Tuple[str, ...] = ("none", "allreduce", "allgather", "reduce_scatter", "p2p")
 VALID_FP_CONTRACTS: Tuple[str, ...] = ("strict_ieee", "fast_math_standard", "relaxed_reassoc")
@@ -371,6 +372,7 @@ class MegaEdge:
     producer_tiles: TileRegion = field(default_factory=lambda: TileRegion(kind="all"))
     consumer_tiles: TileRegion = field(default_factory=lambda: TileRegion(kind="all"))
     comm_op: str = "none"                       # Reserved for multi-device communication
+    handoff_mode: str = "auto"                  # 'auto' | 'gmem' | 'smem' (for tile_local edges)
 
     def __post_init__(self) -> None:
         if not self.edge_id:
@@ -381,6 +383,10 @@ class MegaEdge:
             raise MegaIRValidationError(f"Unsupported MegaEdge kind {self.kind!r}", field_name="kind")
         if self.comm_op not in VALID_COMM_OPS:
             raise MegaIRValidationError(f"Unsupported MegaEdge comm_op {self.comm_op!r}", field_name="comm_op")
+        if self.handoff_mode not in VALID_HANDOFF_MODES:
+            raise MegaIRValidationError(
+                f"Unsupported MegaEdge handoff_mode {self.handoff_mode!r}", field_name="handoff_mode"
+            )
         if self.version < 0:
             raise MegaIRValidationError("MegaEdge.version must be >= 0", field_name="version")
 
@@ -395,6 +401,7 @@ class MegaEdge:
             "producer_tiles": self.producer_tiles.to_dict(),
             "consumer_tiles": self.consumer_tiles.to_dict(),
             "comm_op": self.comm_op,
+            "handoff_mode": self.handoff_mode,
         }
 
     @classmethod
@@ -409,6 +416,7 @@ class MegaEdge:
             producer_tiles=TileRegion.from_dict(d.get("producer_tiles", {})),
             consumer_tiles=TileRegion.from_dict(d.get("consumer_tiles", {})),
             comm_op=str(d.get("comm_op", "none")),
+            handoff_mode=str(d.get("handoff_mode", "auto")),
         )
 
 

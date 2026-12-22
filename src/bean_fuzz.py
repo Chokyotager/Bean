@@ -6503,6 +6503,70 @@ def run_real_cuda_mega_adversarial_suite(
         )
         _classify_end_to_end("drop_release_fence", r, expect_pass=False)
 
+    # 7b. P1-9: SMEM handoff adversarial mutations (drop post-tile __syncthreads() & overflow SMEM offset)
+    if "__smem_" in cu and "__bean_mega_smem +" in cu:
+        m_sm_sync = re.search(r"([A-Za-z_]\w*__smem_\w*_tile\([^;]+\);\s*\n\s*)(__syncthreads\(\);)", cu)
+        if m_sm_sync is not None:
+            cu_no_sm_bar = cu[: m_sm_sync.start(2)] + "/* smem barrier removed */" + cu[m_sm_sync.end(2) :]
+            r = verify_mega_end_to_end_strict(
+                graph, cu_no_sm_bar, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+                arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+            )
+            _classify_end_to_end("p1_9_drop_smem_handoff_barrier", r, expect_pass=False)
+        cu_sm_ovf = re.sub(r"(__bean_mega_smem\s*\+\s*)(\d+)", r"\g<1>999999", cu, count=1)
+        if cu_sm_ovf != cu:
+            r = verify_mega_end_to_end_strict(
+                graph, cu_sm_ovf, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+                arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+            )
+            _classify_end_to_end("p1_9_overflow_smem_offset", r, expect_pass=False)
+
+    # 7c. P1-10: Ready-queue & work-steal adversarial mutations
+    if scheduling_mode in ("dynamic_ready", "work_steal"):
+        # Drop __threadfence() before atomicAdd(&__bean_grp_done_tiles[...])
+        cu_rq_nofence = re.sub(
+            r"__threadfence\(\);\s*\n(\s*unsigned int __done_t = atomicAdd\(&__bean_grp_done_tiles)",
+            r"/* fence dropped */\n\1",
+            cu,
+            count=1,
+        )
+        if cu_rq_nofence != cu:
+            r = verify_mega_end_to_end_strict(
+                graph, cu_rq_nofence, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+                arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+            )
+            _classify_end_to_end("p1_10_drop_rq_release_fence", r, expect_pass=False)
+        # Drop a grp_done_deps successor publication
+        cu_rq_nodep = re.sub(
+            r"if\s*\(atomicAdd\(&__bean_grp_done_deps\[\d+\],\s*1u\)\s*\+\s*1u\s*==\s*\(unsigned int\)__rg_init_indeg\[\d+\]\)\s*\{[^}]*\}",
+            "/* dep publish dropped */",
+            cu,
+            count=1,
+        )
+        if cu_rq_nodep != cu:
+            r = verify_mega_end_to_end_strict(
+                graph, cu_rq_nodep, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+                arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+            )
+            _classify_end_to_end("p1_10_drop_grp_done_deps_publish", r, expect_pass=False)
+        # Corrupt __rg_q_cap to 0
+        cu_rq_cap0 = re.sub(r"(const int __rg_q_cap = )\d+;", r"\g<1>0;", cu, count=1)
+        if cu_rq_cap0 != cu:
+            r = verify_mega_end_to_end_strict(
+                graph, cu_rq_cap0, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+                arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+            )
+            _classify_end_to_end("p1_10_corrupt_q_cap_zero", r, expect_pass=False)
+        # Break work_steal victim claim
+        if scheduling_mode == "work_steal":
+            cu_ws_broken = cu.replace("bean_mega_ws_steal_victim(", "/* broken_victim */(-1); // bean_mega_ws_steal_victim_disabled(", 1)
+            if cu_ws_broken != cu:
+                r = verify_mega_end_to_end_strict(
+                    graph, cu_ws_broken, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+                    arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+                )
+                _classify_end_to_end("p1_10_break_work_steal_victim_claim", r, expect_pass=False)
+
     # 8 & 9. Joint certificate mutations (omitted footprints & zeroed tile target hash)
     from bean_mega_emit import _resolve_node_grid_exprs
     resolved_grids = _resolve_node_grid_exprs(graph, em.tile_modules)

@@ -1108,11 +1108,11 @@ int main() {{
         sch_dq = derive_schedule_schema(tp_dq, target="cuda")
         q_hp_dq = sch_dq.recommended_high_perf_vector()
         s_hp_dq = sch_dq.unpack(q_hp_dq)
-        # Verify our bean_sched.py fix: 2-contract Pattern 4 preserves p_reuse='reg_frag' and q_resident='smem'!
+        # P1-8: 2-contract Pattern 4 backward dQ now qualifies for the high-perf q_resident='reg' path
+        # (which performs in-place register-fragment P reuse with zero sQ/sP SMEM)!
         self.assertEqual(s_hp_dq["f0.mma_mode"], "tc_mma")
         self.assertEqual(s_hp_dq["f0.smem_prec"], "native")
-        self.assertEqual(s_hp_dq["f0.p_reuse"], "reg_frag")
-        self.assertEqual(s_hp_dq["f0.q_resident"], "smem")
+        self.assertEqual(s_hp_dq["f0.q_resident"], "reg")
 
         km_dq = lower_typed_program(tp_dq, "cuda", s_hp_dq, q_hp_dq)
         B_a, H_a, Sq, Sk = 2, 2, 36, 48

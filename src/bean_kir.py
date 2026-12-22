@@ -489,3 +489,6 @@ class KernelModule:
     output_ast_exprs: List[Tuple[str, Any]] = field(default_factory=list)
     # Optional capability-gated Hopper sm_90a WGMMA+TMA hook emitted alongside Pattern-4 KIR
     hopper_wgmma_cuda: Optional[str] = None
+    # Optional deterministic Split-K Phase-2 reduction+epilogue KernelModule & workspace size expression (P1-11)
+    splitk_reduce_km: Optional["KernelModule"] = None
+    splitk_workspace_elems_expr: Optional[str] = None

@@ -744,6 +744,12 @@ structure SymDepEdge where
   version                 : Nat
   counterId               : Nat
   waitMultKind            : SymWaitMultKind
+  -- P1-9: CTA-local SMEM slice handoff verification metadata (defaults preserve backward compat)
+  smemHandoff             : Bool := false
+  smemSliceOffset         : Nat  := 0
+  smemSliceBytes          : Nat  := 0
+  smemHandoffSafe         : Bool := true
+  smemFusionGroup         : Nat  := 0
   deriving Repr, DecidableEq, BEq
 
 /-- Parametric counter specification reused across layers via producer-derived epoch thresholds. -/
@@ -772,17 +778,50 @@ structure SymFootprint where
 
 /-- Executable CUDA stage parsed directly from the actual emitted persistent `__global__` body. -/
 structure ParsedEmittedStage where
-  execOrder               : Nat
-  nodeId                  : String
-  opName                  : String
-  inLayerLoop             : Bool
-  tileLoopCoversAllTiles  : Bool
-  coordsMatchTileLin      : Bool
-  callArgsMatchGraph      : Bool
-  noSpuriousControlGuards : Bool
-  fallbackKernelValid     : Bool
-  emittedWaits            : List (Nat × SymWaitMultKind) -- exact AST-verified `(counterId, waitMultKind)`!
-  emittedSignals          : List Nat                      -- `counterId` signaled unguarded after tile call!
+  execOrder                : Nat
+  nodeId                   : String
+  opName                   : String
+  inLayerLoop              : Bool
+  tileLoopCoversAllTiles   : Bool
+  coordsMatchTileLin       : Bool
+  callArgsMatchGraph       : Bool
+  noSpuriousControlGuards  : Bool
+  fallbackKernelValid      : Bool
+  emittedWaits             : List (Nat × SymWaitMultKind) -- exact AST-verified `(counterId, waitMultKind)`!
+  emittedSignals           : List Nat                      -- `counterId` signaled unguarded after tile call!
+  -- P1-9: Parsed CTA-local SMEM handoff verification fields
+  emittedSmemHandoffOffs   : List Nat := []
+  emittedPostTileBarrier   : Bool := true
+  -- P1-10: Parsed DAG-wide ready-queue / work-steal stage fields
+  emittedReadyQueuePublish : List Nat := []
+  emittedReleaseFence      : Bool := true
+  fusionGroupId            : Nat := 0
+  deriving Repr, DecidableEq, BEq
+
+/-- P1-10: Single fusion group entry in the DAG-wide ready-queue / work-steal scheduler. -/
+structure SymReadyQueueGroup where
+  groupId            : Nat
+  regionIdx          : Nat
+  initInDegree       : Nat
+  predGroups         : List Nat
+  succGroups         : List Nat
+  emittedInDegree    : Nat
+  emittedSuccCount   : Nat
+  emittedHasFence    : Bool
+  emittedUniqueClaim : Bool
+  deriving Repr, DecidableEq, BEq
+
+/-- P1-10: Symbolic DAG-wide ready-queue & work-steal scheduler verification specification. -/
+structure SymReadyQueueSpec where
+  queueCap                 : Nat
+  numGroups                : Nat
+  isWorkSteal              : Bool
+  wsLanes                  : Nat
+  hasDistinctWorkStealLoop : Bool
+  hasReadyQueueStructure   : Bool
+  hasAcquireReleaseSync    : Bool
+  groups                   : List SymReadyQueueGroup
+  groupRanks               : List Nat
   deriving Repr, DecidableEq, BEq
 
 /-- Parametric bounded layer-loop specification (`for (int layer = 0; layer < NUM_LAYERS; ++layer)`). -/
@@ -817,6 +856,9 @@ structure SymbolicMegaCert where
   stageRanks             : List Nat
   stageHBPairs           : List (Nat × Nat)
   layerLoops             : List SymLayerLoopSpec
+  -- P1-9 & P1-10 extensions (defaults preserve backward compatibility)
+  maxTileSmemBytes       : Nat := 0
+  readyQueueSpec         : Option SymReadyQueueSpec := none
   deriving Repr, DecidableEq, BEq
 
 def symNodeTiles (s : SymStageNode) : Nat :=
@@ -912,9 +954,14 @@ def checkSymEdgesAndEmittedSync (cert : SymbolicMegaCert) : Bool :=
             (ctr.usesLayerEpochMult == ps.inLayerLoop) &&
             ctr.hasReleaseFence &&
             ctr.hasAcquireWait &&
-            -- ACTUAL emitted CUDA MUST contain unguarded producer signal AND exact AST-verified consumer wait!
-            pEm.emittedSignals.contains e.counterId &&
-            cEm.emittedWaits.contains (e.counterId, e.waitMultKind)
+            -- ACTUAL emitted CUDA MUST contain EITHER unguarded producer counter signal + exact consumer wait
+            -- OR (for intra-region dynamicReady / workSteal) unguarded release fence + DAG ready-queue publication!
+            ((pEm.emittedSignals.contains e.counterId &&
+              cEm.emittedWaits.contains (e.counterId, e.waitMultKind)) ||
+             ((cert.schedulingMode == .dynamicReady || cert.schedulingMode == .workSteal) &&
+              (ps.loopIdx == cs.loopIdx) &&
+              pEm.emittedReleaseFence &&
+              pEm.emittedReadyQueuePublish.contains cEm.fusionGroupId))
           | none => false
       | _, _ => false
     | _, _ => false) &&
@@ -1009,6 +1056,105 @@ def checkSymFootprintsRaceFree (cert : SymbolicMegaCert) : Bool :=
       isSymHBOrdered cert a.nodeIdx b.nodeIdx ||
       isSymHBOrdered cert b.nodeIdx a.nodeIdx))
 
+/-- P1-9: Validate genuine CTA-local SMEM slice handoff for every `smemHandoff = true` edge:
+    1. Edge is `tile_local` with universal locality proven and `smemHandoffSafe = true`.
+    2. Slice has positive size, 16-byte aligned offset, sits disjointly above `[0, maxTileSmemBytes)`,
+       and fits inside `envelope.maxSmemBytes`.
+    3. Producer & consumer are in the same fusion group, both pass `smemSliceOffset`, and producer
+       emits an unguarded CTA barrier (`__syncthreads()`) separating producer and consumer.
+    4. No cross-CTA `tile_dep` consumer reads the SMEM-elided `(physBufId, version)`.
+    5. Distinct SMEM-handoff buffers within the same fusion group are pairwise disjoint in SMEM. -/
+def checkSymSmemHandoff (cert : SymbolicMegaCert) : Bool :=
+  cert.edges.all (fun e =>
+    if !e.smemHandoff then
+      true
+    else
+      e.isTileLocal &&
+      e.tileLocalLocalityProven &&
+      e.smemHandoffSafe &&
+      (e.smemSliceBytes > 0) &&
+      (e.smemSliceOffset % 16 == 0) &&
+      (cert.maxTileSmemBytes <= e.smemSliceOffset) &&
+      (e.smemSliceOffset + e.smemSliceBytes <= cert.envelope.maxSmemBytes) &&
+      -- Both producer & consumer stages must bind the exact SMEM slice offset with CTA barrier between them
+      (match lookupSymStage cert.stages e.prodNode, lookupSymStage cert.stages e.consNode with
+       | some ps, some cs =>
+         match lookupParsedStage cert.parsedStages ps.nodeId, lookupParsedStage cert.parsedStages cs.nodeId with
+         | some pEm, some cEm =>
+           pEm.emittedPostTileBarrier &&
+           (pEm.fusionGroupId == cEm.fusionGroupId) &&
+           (pEm.fusionGroupId == e.smemFusionGroup) &&
+           pEm.emittedSmemHandoffOffs.contains e.smemSliceOffset &&
+           cEm.emittedSmemHandoffOffs.contains e.smemSliceOffset
+         | _, _ => false
+       | _, _ => false) &&
+      -- No cross-CTA `tile_dep` consumer reads the SMEM-elided `(physBufId, version)` from `e.prodNode`
+      cert.edges.all (fun e2 =>
+        if e2.prodNode == e.prodNode && e2.physBufId == e.physBufId && e2.version == e.version then
+          e2.isTileLocal && e2.smemHandoff && (e2.smemFusionGroup == e.smemFusionGroup)
+        else
+          true) &&
+      -- Simultaneous handoff slices within the same fusion group for distinct buffers are pairwise disjoint!
+      cert.edges.all (fun e2 =>
+        if e2.smemHandoff && (e2.smemFusionGroup == e.smemFusionGroup) &&
+           !(e2.physBufId == e.physBufId && e2.version == e.version) then
+          !byteRangesOverlap e.smemSliceOffset (e.smemSliceOffset + e.smemSliceBytes)
+                             e2.smemSliceOffset (e2.smemSliceOffset + e2.smemSliceBytes)
+        else
+          true))
+
+def lookupRQGroup (groups : List SymReadyQueueGroup) (gid : Nat) : Option SymReadyQueueGroup :=
+  groups.find? (fun g => g.groupId == gid)
+
+/-- P1-10: Validate unified DAG-wide ready-queue (`dynamicReady`) and distinct per-CTA
+    local-deque + victim-stealing (`workSteal`) scheduler invariants:
+    1. Bounded queue capacity (`numGroups <= queueCap`).
+    2. Acyclic fusion-group DAG via strict rank witness (`rank[p] < rank[g]`).
+    3. Exact in-degree publication (`emittedInDegree == predGroups.length`, every predecessor
+       declares `g` in `succGroups`, release fence + unique atomic claim on every group).
+    4. Distinct `workSteal` structure (`isWorkSteal`, `wsLanes >= 1`, `hasDistinctWorkStealLoop`). -/
+def checkSymReadyQueue (cert : SymbolicMegaCert) : Bool :=
+  match cert.readyQueueSpec with
+  | none =>
+    (cert.schedulingMode == .static) || (cert.schedulingMode == .fallbackMultiKernel)
+  | some rqs =>
+    (rqs.numGroups > 0) &&
+    (rqs.groups.length == rqs.numGroups) &&
+    (rqs.groupRanks.length == rqs.numGroups) &&
+    (rqs.numGroups <= rqs.queueCap) &&
+    rqs.hasReadyQueueStructure &&
+    rqs.hasAcquireReleaseSync &&
+    (if cert.schedulingMode == .workSteal then
+       rqs.isWorkSteal && (rqs.wsLanes >= 1) && rqs.hasDistinctWorkStealLoop
+     else if cert.schedulingMode == .dynamicReady then
+       !rqs.isWorkSteal
+     else
+       true) &&
+    -- Every group ID 0..numGroups-1 is present
+    (List.range rqs.numGroups).all (fun i => rqs.groups.any (fun g => g.groupId == i)) &&
+    -- Group-level DAG publication, release fence, unique tile claim & strict rank witness
+    rqs.groups.all (fun g =>
+      (g.groupId < rqs.numGroups) &&
+      (g.initInDegree == g.predGroups.length) &&
+      (g.emittedInDegree == g.predGroups.length) &&
+      (g.emittedSuccCount == g.succGroups.length) &&
+      g.emittedHasFence &&
+      g.emittedUniqueClaim &&
+      -- Every predecessor `p` exists in `rqs.groups`, publishes `g` in `p.succGroups`, and has rank[p] < rank[g]
+      g.predGroups.all (fun p =>
+        match lookupRQGroup rqs.groups p, rankOf rqs.groupRanks p, rankOf rqs.groupRanks g.groupId with
+        | some gp, some rp, some rg =>
+          gp.succGroups.contains g.groupId && (rp < rg)
+        | _, _, _ => false) &&
+      -- Every successor `s` exists in `rqs.groups`, lists `g` in `s.predGroups`, and has rank[g] < rank[s]
+      g.succGroups.all (fun s =>
+        match lookupRQGroup rqs.groups s, rankOf rqs.groupRanks g.groupId, rankOf rqs.groupRanks s with
+        | some gs, some rg, some rs =>
+          gs.predGroups.contains g.groupId && (rg < rs)
+        | _, _, _ => false)) &&
+    -- At least one initially ready group (`initInDegree == 0`) guarantees immediate non-empty start
+    rqs.groups.any (fun g => g.initInDegree == 0)
+
 /-- Master Compact O(|V| + |E|) FULL-STRICT Symbolic Compositional Megakernel Validator.
     Requires genuine per-tile `strictV1Passed = true` AND real PTXAS resource inspection
     (`envelope.ptxasInspected = true`) — NEVER accepts skipped tiles or uninspected resources! -/
@@ -1023,7 +1169,9 @@ def validateSymbolicMegaEndToEnd (cert : SymbolicMegaCert) : Bool :=
   checkSymEdgesAndEmittedSync cert &&
   checkSymLayerLoops cert &&
   checkSymStageRankWitness cert &&
-  checkSymFootprintsRaceFree cert
+  checkSymFootprintsRaceFree cert &&
+  checkSymSmemHandoff cert &&
+  checkSymReadyQueue cert
 
 /-- Explicit NON-CERTIFYING structural-only symbolic validator (for CPU-only CI without `nvcc`).
     Does NOT assert `ptxasInspected` or per-tile `strictV1Passed` — callers MUST NOT report
@@ -1036,7 +1184,9 @@ def validateSymbolicMegaStructural (cert : SymbolicMegaCert) : Bool :=
   checkSymEdgesAndEmittedSync cert &&
   checkSymLayerLoops cert &&
   checkSymStageRankWitness cert &&
-  checkSymFootprintsRaceFree cert
+  checkSymFootprintsRaceFree cert &&
+  checkSymSmemHandoff cert &&
+  checkSymReadyQueue cert
 
 -- ============================================================================
 -- 6. Machine-Checked Soundness Theorems for Symbolic Parametric Megakernels
@@ -1143,7 +1293,7 @@ theorem sym_stages_grid_and_guards_sound (cert : SymbolicMegaCert)
     rcases hPS with ⟨⟨⟨⟨⟨⟨_, _⟩, hCov⟩, hCoord⟩, hArgs⟩, hGuard⟩, hFb⟩
     exact ⟨ps, rfl, hCov, hCoord, hArgs, hGuard, hFb⟩
 
-/-- Executable Synchronization Placement & Universal `tile_local` Locality Theorem (P0-2, P0-3, P0-4). -/
+/-- Executable Synchronization Placement & Universal `tile_local` Locality Theorem (P0-2, P0-3, P0-4, P1-10). -/
 theorem sym_all_edges_sync_and_locality_sound (cert : SymbolicMegaCert)
     (hSync : checkSymEdgesAndEmittedSync cert = true) :
     (∀ e ∈ cert.edges, e.isTileLocal = true → e.tileLocalLocalityProven = true) ∧
@@ -1157,8 +1307,12 @@ theorem sym_all_edges_sync_and_locality_sound (cert : SymbolicMegaCert)
         e.waitMultKind = expectedWaitMultKind ps cs ∧
         ctr.expectedTilesPerLayer = symNodeTiles ps ∧
         ctr.expectedTilesPerLayer > 0 ∧
-        pEm.emittedSignals.contains e.counterId = true ∧
-        cEm.emittedWaits.contains (e.counterId, e.waitMultKind) = true) := by
+        ((pEm.emittedSignals.contains e.counterId = true ∧
+          cEm.emittedWaits.contains (e.counterId, e.waitMultKind) = true) ∨
+         ((cert.schedulingMode = .dynamicReady ∨ cert.schedulingMode = .workSteal) ∧
+          ps.loopIdx = cs.loopIdx ∧
+          pEm.emittedReleaseFence = true ∧
+          pEm.emittedReadyQueuePublish.contains cEm.fusionGroupId = true))) := by
   unfold checkSymEdgesAndEmittedSync at hSync
   have h1 := Bool.and_eq_true_iff.mp hSync
   have h2 := Bool.and_eq_true_iff.mp h1.1
@@ -1207,9 +1361,17 @@ theorem sym_all_edges_sync_and_locality_sound (cert : SymbolicMegaCert)
             | none => rw [hCtr] at hCtrM; cases hCtrM
             | some ctr =>
               rw [hCtr] at hCtrM; dsimp only at hCtrM
-              simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hCtrM
-              rcases hCtrM with ⟨⟨⟨⟨⟨⟨⟨_, hPos⟩, hCnt⟩, _⟩, _⟩, _⟩, hSig⟩, hWait⟩
-              exact ⟨ps, cs, pEm, cEm, ctr, rfl, rfl, hPEm, hCEm, rfl, hMult, hCnt, hPos, hSig, hWait⟩
+              simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at hCtrM
+              rcases hCtrM with ⟨⟨⟨⟨⟨⟨_, hPos⟩, hCnt⟩, _⟩, _⟩, _⟩, hDisj⟩
+              exact ⟨ps, cs, pEm, cEm, ctr, rfl, rfl, hPEm, hCEm, rfl, hMult, hCnt, hPos,
+                match hDisj with
+                | Or.inl ⟨hSig, hWait⟩ => Or.inl ⟨hSig, hWait⟩
+                | Or.inr ⟨⟨⟨hMode, hLp⟩, hFence⟩, hPub⟩ =>
+                  have hModeEq : cert.schedulingMode = .dynamicReady ∨ cert.schedulingMode = .workSteal := by
+                    cases hSm : cert.schedulingMode <;> simp [hSm] at hMode ⊢
+                    · cases hMode with | inl h => cases h | inr h => cases h
+                    · cases hMode with | inl h => cases h | inr h => cases h
+                  Or.inr ⟨hModeEq, hLp, hFence, hPub⟩⟩
 
 /-- Backward-compatible alias for cross-CTA executable sync placement theorem. -/
 theorem sym_all_cross_cta_sync_emitted (cert : SymbolicMegaCert)
@@ -1224,9 +1386,253 @@ theorem sym_all_cross_cta_sync_emitted (cert : SymbolicMegaCert)
         e.waitMultKind = expectedWaitMultKind ps cs ∧
         ctr.expectedTilesPerLayer = symNodeTiles ps ∧
         ctr.expectedTilesPerLayer > 0 ∧
-        pEm.emittedSignals.contains e.counterId = true ∧
-        cEm.emittedWaits.contains (e.counterId, e.waitMultKind) = true :=
+        ((pEm.emittedSignals.contains e.counterId = true ∧
+          cEm.emittedWaits.contains (e.counterId, e.waitMultKind) = true) ∨
+         ((cert.schedulingMode = .dynamicReady ∨ cert.schedulingMode = .workSteal) ∧
+          ps.loopIdx = cs.loopIdx ∧
+          pEm.emittedReleaseFence = true ∧
+          pEm.emittedReadyQueuePublish.contains cEm.fusionGroupId = true)) :=
   (sym_all_edges_sync_and_locality_sound cert hSync).2
+
+/-- P1-9: CTA-Local SMEM Slice Handoff Soundness Theorem.
+    Whenever `checkSymSmemHandoff cert = true`, every `smemHandoff = true` edge satisfies:
+      1. `isTileLocal = true`, universal locality proven, and `smemHandoffSafe = true`;
+      2. Positive slice size, 16-byte aligned offset, disjoint above `[0, maxTileSmemBytes)`,
+         and fitting within `envelope.maxSmemBytes`;
+      3. Producer & consumer sit in the same fusion group, reference `smemSliceOffset`, and
+         are separated by an unguarded CTA `__syncthreads()` barrier;
+      4. No cross-CTA `tile_dep` consumer reads the SMEM-elided `(physBufId, version)`;
+      5. Distinct SMEM-handoff buffers in the same fusion group occupy pairwise disjoint SMEM slices. -/
+theorem sym_smem_handoff_sound (cert : SymbolicMegaCert)
+    (hSmem : checkSymSmemHandoff cert = true) :
+    ∀ e ∈ cert.edges, e.smemHandoff = true →
+      e.isTileLocal = true ∧
+      e.tileLocalLocalityProven = true ∧
+      e.smemHandoffSafe = true ∧
+      e.smemSliceBytes > 0 ∧
+      e.smemSliceOffset % 16 = 0 ∧
+      cert.maxTileSmemBytes ≤ e.smemSliceOffset ∧
+      e.smemSliceOffset + e.smemSliceBytes ≤ cert.envelope.maxSmemBytes ∧
+      (∃ ps cs pEm cEm,
+        lookupSymStage cert.stages e.prodNode = some ps ∧
+        lookupSymStage cert.stages e.consNode = some cs ∧
+        lookupParsedStage cert.parsedStages ps.nodeId = some pEm ∧
+        lookupParsedStage cert.parsedStages cs.nodeId = some cEm ∧
+        pEm.emittedPostTileBarrier = true ∧
+        pEm.fusionGroupId = cEm.fusionGroupId ∧
+        pEm.emittedSmemHandoffOffs.contains e.smemSliceOffset = true ∧
+        cEm.emittedSmemHandoffOffs.contains e.smemSliceOffset = true) ∧
+      (∀ e2 ∈ cert.edges,
+        e2.prodNode = e.prodNode → e2.physBufId = e.physBufId → e2.version = e.version →
+        e2.isTileLocal = true ∧ e2.smemHandoff = true ∧ e2.smemFusionGroup = e.smemFusionGroup) ∧
+      (∀ e2 ∈ cert.edges,
+        e2.smemHandoff = true → e2.smemFusionGroup = e.smemFusionGroup →
+        ¬ (e2.physBufId = e.physBufId ∧ e2.version = e.version) →
+        byteRangesOverlap e.smemSliceOffset (e.smemSliceOffset + e.smemSliceBytes)
+                          e2.smemSliceOffset (e2.smemSliceOffset + e2.smemSliceBytes) = false) := by
+  unfold checkSymSmemHandoff at hSmem
+  have hAll := List.all_eq_true.mp hSmem
+  intro e heMem hHandoff
+  have hE := hAll e heMem
+  rw [hHandoff] at hE
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hE
+  rcases hE with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hLoc, hProv⟩, hSafe⟩, hPos⟩, hAlign⟩, hAbove⟩, hBudget⟩, hStages⟩, hNoXcta⟩, hDisj⟩
+  refine ⟨hLoc, hProv, hSafe, hPos, hAlign, hAbove, hBudget, ?_, ?_, ?_⟩
+  · cases hPs : lookupSymStage cert.stages e.prodNode with
+    | none => rw [hPs] at hStages; cases hStages
+    | some ps =>
+      cases hCs : lookupSymStage cert.stages e.consNode with
+      | none => rw [hPs, hCs] at hStages; cases hStages
+      | some cs =>
+        rw [hPs, hCs] at hStages; dsimp only at hStages
+        cases hPEm : lookupParsedStage cert.parsedStages ps.nodeId with
+        | none => rw [hPEm] at hStages; cases hStages
+        | some pEm =>
+          cases hCEm : lookupParsedStage cert.parsedStages cs.nodeId with
+          | none => rw [hPEm, hCEm] at hStages; cases hStages
+          | some cEm =>
+            rw [hPEm, hCEm] at hStages
+            simp only [Bool.and_eq_true, beq_iff_eq] at hStages
+            rcases hStages with ⟨⟨⟨⟨hBar, hFgEq⟩, _⟩, hPOff⟩, hCOff⟩
+            exact ⟨ps, cs, pEm, cEm, rfl, rfl, hPEm, hCEm, hBar, hFgEq, hPOff, hCOff⟩
+  · intro e2 he2 hP hB hV
+    have h2 := List.all_eq_true.mp hNoXcta e2 he2
+    split at h2
+    · simp only [Bool.and_eq_true, beq_iff_eq] at h2
+      exact ⟨h2.1.1, h2.1.2, h2.2⟩
+    · rename_i hNeg
+      exact absurd ⟨⟨hP, hB⟩, hV⟩ hNeg
+  · intro e2 he2 hH2 hFg2 hNeq
+    have h2 := List.all_eq_true.mp hDisj e2 he2
+    have hNotSame : (!(e2.physBufId == e.physBufId && e2.version == e.version)) = true := by
+      cases hEqB : (e2.physBufId == e.physBufId) with
+      | false => rfl
+      | true =>
+        cases hEqV : (e2.version == e.version) with
+        | false => rfl
+        | true =>
+          exact absurd ⟨beq_iff_eq.mp hEqB, beq_iff_eq.mp hEqV⟩ hNeq
+    split at h2
+    · simp only [Bool.not_eq_true'] at h2
+      exact h2
+    · rename_i hNeg
+      exact absurd ⟨⟨hH2, hFg2⟩, hNotSame⟩ hNeg
+
+/-- P1-10: Directed dependency edge between fusion groups in the DAG ready-queue scheduler. -/
+def RQDepEdge (rqs : SymReadyQueueSpec) (u v : Nat) : Prop :=
+  ∃ gu ∈ rqs.groups, ∃ gv ∈ rqs.groups,
+    gu.groupId = u ∧ gv.groupId = v ∧
+    u ∈ gv.predGroups ∧ v ∈ gu.succGroups
+
+/-- P1-10: Non-empty directed path of fusion-group dependencies. -/
+inductive RQDepPath (rqs : SymReadyQueueSpec) : Nat → Nat → Prop where
+  | single {u v : Nat} : RQDepEdge rqs u v → RQDepPath rqs u v
+  | step   {u m v : Nat} : RQDepEdge rqs u m → RQDepPath rqs m v → RQDepPath rqs u v
+
+/-- P1-10: Inductive finite-step reachability to the ready queue:
+    a fusion group `g` becomes ready once all of its predecessors `p ∈ g.predGroups` are reachable-ready
+    (base case: `g.predGroups = []`, i.e., `initInDegree = 0` is immediately ready at epoch start!). -/
+inductive RQReachableReady (rqs : SymReadyQueueSpec) : Nat → Prop where
+  | ready (g : SymReadyQueueGroup) :
+      g ∈ rqs.groups →
+      (∀ p ∈ g.predGroups, RQReachableReady rqs p) →
+      RQReachableReady rqs g.groupId
+
+private theorem lookupRQGroup_mem {groups : List SymReadyQueueGroup} {gid : Nat} {g : SymReadyQueueGroup}
+    (h : lookupRQGroup groups gid = some g) : g ∈ groups ∧ g.groupId = gid := by
+  unfold lookupRQGroup at h
+  have hMem := List.mem_of_find?_eq_some h
+  have hPred := List.find?_some h
+  exact ⟨hMem, beq_iff_eq.mp hPred⟩
+
+private theorem rq_group_preds_rank_lt (rqs : SymReadyQueueSpec)
+    (hGroups : rqs.groups.all (fun g =>
+      (g.groupId < rqs.numGroups) &&
+      (g.initInDegree == g.predGroups.length) &&
+      (g.emittedInDegree == g.predGroups.length) &&
+      (g.emittedSuccCount == g.succGroups.length) &&
+      g.emittedHasFence &&
+      g.emittedUniqueClaim &&
+      g.predGroups.all (fun p =>
+        match lookupRQGroup rqs.groups p, rankOf rqs.groupRanks p, rankOf rqs.groupRanks g.groupId with
+        | some gp, some rp, some rg => gp.succGroups.contains g.groupId && (rp < rg)
+        | _, _, _ => false) &&
+      g.succGroups.all (fun s =>
+        match lookupRQGroup rqs.groups s, rankOf rqs.groupRanks g.groupId, rankOf rqs.groupRanks s with
+        | some gs, some rg, some rs => gs.predGroups.contains g.groupId && (rg < rs)
+        | _, _, _ => false)) = true) :
+    ∀ g ∈ rqs.groups, ∀ p ∈ g.predGroups,
+      (∃ gp ∈ rqs.groups, gp.groupId = p ∧ gp.succGroups.contains g.groupId = true) ∧
+      totalRank rqs.groupRanks p < totalRank rqs.groupRanks g.groupId := by
+  intro g hg p hp
+  have hG := List.all_eq_true.mp hGroups g hg
+  simp only [Bool.and_eq_true] at hG
+  have hPredAll := List.all_eq_true.mp hG.1.2 p hp
+  cases hLk : lookupRQGroup rqs.groups p with
+  | none => rw [hLk] at hPredAll; cases hPredAll
+  | some gp =>
+    cases hRp : rankOf rqs.groupRanks p with
+    | none => rw [hLk, hRp] at hPredAll; cases hPredAll
+    | some rp =>
+      cases hRg : rankOf rqs.groupRanks g.groupId with
+      | none => rw [hLk, hRp, hRg] at hPredAll; cases hPredAll
+      | some rg =>
+        rw [hLk, hRp, hRg] at hPredAll
+        have hPair := Bool.and_eq_true_iff.mp hPredAll
+        have hMem := lookupRQGroup_mem hLk
+        refine ⟨⟨gp, hMem.1, hMem.2, hPair.1⟩, ?_⟩
+        unfold totalRank
+        rw [hRp, hRg]
+        simp only [Option.getD_some]
+        exact of_decide_eq_true hPair.2
+
+private theorem rq_reachable_by_rank (rqs : SymReadyQueueSpec)
+    (hPredLt : ∀ g ∈ rqs.groups, ∀ p ∈ g.predGroups,
+      (∃ gp ∈ rqs.groups, gp.groupId = p) ∧
+      totalRank rqs.groupRanks p < totalRank rqs.groupRanks g.groupId) :
+    ∀ k : Nat, ∀ g ∈ rqs.groups, totalRank rqs.groupRanks g.groupId ≤ k →
+      RQReachableReady rqs g.groupId := by
+  intro k
+  induction k with
+  | zero =>
+    intro g hg hLe
+    apply RQReachableReady.ready g hg
+    intro p hp
+    have hLt := (hPredLt g hg p hp).2
+    omega
+  | succ k ih =>
+    intro g hg hLe
+    apply RQReachableReady.ready g hg
+    intro p hp
+    rcases hPredLt g hg p hp with ⟨⟨gp, hgpMem, hgpId⟩, hLt⟩
+    have hgpLe : totalRank rqs.groupRanks gp.groupId ≤ k := by
+      rw [hgpId]
+      omega
+    rw [← hgpId]
+    exact ih gp hgpMem hgpLe
+
+/-- P1-10: Machine-Checked Ready-Queue & Work-Steal Deadlock-Freedom and Completeness Theorem.
+    Whenever `checkSymReadyQueue cert = true` with `cert.readyQueueSpec = some rqs`:
+      1. Bounded queue capacity (`rqs.numGroups ≤ rqs.queueCap`);
+      2. Deadlock freedom (`∀ u, ¬ RQDepPath rqs u u` — no cyclic wait between fusion groups);
+      3. Completeness (`∀ g ∈ rqs.groups, RQReachableReady rqs g.groupId` — every group reaches ready
+         in finite steps via well-founded induction on `groupRanks`, even with `num_ctas = 1`!);
+      4. No consumer before producer + unique atomic tile claim + release fence on every group;
+      5. Distinct `work_steal` local-deque + victim-steal loop structure when `schedulingMode = .workSteal`. -/
+theorem sym_ready_queue_deadlock_free_and_complete (cert : SymbolicMegaCert)
+    (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true) :
+    rqs.numGroups ≤ rqs.queueCap ∧
+    (∀ u, ¬ RQDepPath rqs u u) ∧
+    (∀ g ∈ rqs.groups, RQReachableReady rqs g.groupId) ∧
+    (∀ g ∈ rqs.groups,
+      g.initInDegree = g.predGroups.length ∧
+      g.emittedInDegree = g.predGroups.length ∧
+      g.emittedSuccCount = g.succGroups.length ∧
+      g.emittedHasFence = true ∧
+      g.emittedUniqueClaim = true) ∧
+    (cert.schedulingMode = .workSteal →
+      rqs.isWorkSteal = true ∧ rqs.wsLanes ≥ 1 ∧ rqs.hasDistinctWorkStealLoop = true) := by
+  unfold checkSymReadyQueue at hRQ
+  rw [hSpec] at hRQ
+  dsimp only at hRQ
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hRQ
+  rcases hRQ with ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hCap⟩, _⟩, _⟩, hMode⟩, _⟩, hGroups⟩, _⟩
+  have hPredFull := rq_group_preds_rank_lt rqs hGroups
+  have hEdgeLt : ∀ u v, RQDepEdge rqs u v → totalRank rqs.groupRanks u < totalRank rqs.groupRanks v := by
+    intro u v ⟨gu, _, gv, hgvMem, _, hgvId, huPred, _⟩
+    have hLt := (hPredFull gv hgvMem u huPred).2
+    rw [hgvId] at hLt
+    exact hLt
+  have hPathLt : ∀ {u v}, RQDepPath rqs u v → totalRank rqs.groupRanks u < totalRank rqs.groupRanks v := by
+    intro u v hp
+    induction hp with
+    | single h => exact hEdgeLt _ _ h
+    | step h _ ih => exact Nat.lt_trans (hEdgeLt _ _ h) ih
+  refine ⟨hCap, ?_, ?_, ?_, ?_⟩
+  · intro u hCyc
+    exact Nat.lt_irrefl _ (hPathLt hCyc)
+  · intro g hg
+    have hPredSimple : ∀ g' ∈ rqs.groups, ∀ p ∈ g'.predGroups,
+        (∃ gp ∈ rqs.groups, gp.groupId = p) ∧
+        totalRank rqs.groupRanks p < totalRank rqs.groupRanks g'.groupId := by
+      intro g' hg' p hp
+      rcases hPredFull g' hg' p hp with ⟨⟨gp, hgpM, hgpI, _⟩, hLt⟩
+      exact ⟨⟨gp, hgpM, hgpI⟩, hLt⟩
+    exact rq_reachable_by_rank rqs hPredSimple (totalRank rqs.groupRanks g.groupId) g hg (Nat.le_refl _)
+  · intro g hg
+    have hG := List.all_eq_true.mp hGroups g hg
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hG
+    rcases hG with ⟨⟨⟨⟨⟨⟨⟨_, hInit⟩, hEmIn⟩, hEmS⟩, hF⟩, hU⟩, _⟩, _⟩
+    exact ⟨hInit, hEmIn, hEmS, hF, hU⟩
+  · intro hWS
+    rw [hWS] at hMode
+    split at hMode
+    · simp only [Bool.and_eq_true, decide_eq_true_eq] at hMode
+      exact ⟨hMode.1.1, hMode.1.2, hMode.2⟩
+    · rename_i hNeg
+      exact absurd (rfl : (SchedMode.workSteal == SchedMode.workSteal) = true) hNeg
 
 /-- Complete Footprint Coverage & Race-Freedom Theorem for Symbolic Megakernels. -/
 theorem sym_footprints_sound (cert : SymbolicMegaCert)
@@ -1288,17 +1694,30 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
         e.waitMultKind = expectedWaitMultKind ps cs ∧
         ctr.expectedTilesPerLayer = symNodeTiles ps ∧
         ctr.expectedTilesPerLayer > 0 ∧
-        pEm.emittedSignals.contains e.counterId = true ∧
-        cEm.emittedWaits.contains (e.counterId, e.waitMultKind) = true) ∧
+        ((pEm.emittedSignals.contains e.counterId = true ∧
+          cEm.emittedWaits.contains (e.counterId, e.waitMultKind) = true) ∨
+         ((cert.schedulingMode = .dynamicReady ∨ cert.schedulingMode = .workSteal) ∧
+          ps.loopIdx = cs.loopIdx ∧
+          pEm.emittedReleaseFence = true ∧
+          pEm.emittedReadyQueuePublish.contains cEm.fusionGroupId = true))) ∧
     (∀ s ∈ cert.stages,
       (cert.footprints.filter (fun fp => fp.nodeIdx == s.nodeIdx)).length ≥ s.requiredBufParamCount) ∧
     (∀ a ∈ cert.footprints, ∀ b ∈ cert.footprints,
       symFootprintsConflict a b = true →
       isSymHBOrdered cert a.nodeIdx b.nodeIdx = true ∨ isSymHBOrdered cert b.nodeIdx a.nodeIdx = true) ∧
-    (∀ l1 l2 c, c > 0 → l1 < l2 → (l1 + 1) * c < (l2 + 1) * c) := by
+    (∀ l1 l2 c, c > 0 → l1 < l2 → (l1 + 1) * c < (l2 + 1) * c) ∧
+    (∀ e ∈ cert.edges, e.smemHandoff = true →
+      e.isTileLocal = true ∧ e.tileLocalLocalityProven = true ∧
+      e.smemSliceBytes > 0 ∧ e.smemSliceOffset % 16 = 0 ∧
+      cert.maxTileSmemBytes ≤ e.smemSliceOffset ∧
+      e.smemSliceOffset + e.smemSliceBytes ≤ cert.envelope.maxSmemBytes) ∧
+    (∀ rqs, cert.readyQueueSpec = some rqs →
+      rqs.numGroups ≤ rqs.queueCap ∧
+      (∀ u, ¬ RQDepPath rqs u u) ∧
+      (∀ g ∈ rqs.groups, RQReachableReady rqs g.groupId)) := by
   unfold validateSymbolicMegaEndToEnd at hValid
   simp only [Bool.and_eq_true] at hValid
-  rcases hValid with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hGfp, hSha⟩, _⟩, hTiles⟩, hEnv⟩, hSt⟩, hSync⟩, _⟩, hRank⟩, hRF⟩
+  rcases hValid with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hGfp, hSha⟩, _⟩, hTiles⟩, hEnv⟩, hSt⟩, hSync⟩, _⟩, hRank⟩, hRF⟩, hSmem⟩, hRQ⟩
   have hPtxas : cert.envelope.ptxasInspected = true := by
     unfold checkEnvelope at hEnv
     simp only [Bool.and_eq_true] at hEnv
@@ -1314,7 +1733,14 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
   have hD := sym_deadlock_free cert hRank
   have hS := sym_all_edges_sync_and_locality_sound cert hSync
   have hF := sym_footprints_sound cert hRF
-  exact ⟨⟨hGfp, hSha⟩, hPtxas, hT, hG, hD, hS.1, hS.2, hF.1, hF.2, sym_epoch_strict_mono⟩
+  have hSm := sym_smem_handoff_sound cert hSmem
+  refine ⟨⟨hGfp, hSha⟩, hPtxas, hT, hG, hD, hS.1, hS.2, hF.1, hF.2, sym_epoch_strict_mono, ?_, ?_⟩
+  · intro e he hHo
+    rcases hSm e he hHo with ⟨h1, h2, _, h4, h5, h6, h7, _, _, _⟩
+    exact ⟨h1, h2, h4, h5, h6, h7⟩
+  · intro rqs hSpec
+    rcases sym_ready_queue_deadlock_free_and_complete cert rqs hSpec hRQ with ⟨h1, h2, h3, _, _⟩
+    exact ⟨h1, h2, h3⟩
 
 -- Built-in P0-1..P0-4 Symbolic Smoke Checks (Proved via `rfl`)
 private def smokeSymGood : SymbolicMegaCert := {
@@ -1459,6 +1885,143 @@ theorem smoke_sym_wrong_wait_mult_kind_rejected :
           noSpuriousControlGuards := true, fallbackKernelValid := true,
           emittedWaits := [(0, .one)], emittedSignals := [1] }
       ]
+    } = false := rfl
+
+-- Built-in P1-9 SMEM Handoff & P1-10 Ready-Queue / Work-Steal Smoke Checks (Proved via `rfl`)
+private def smokeSmemHandoffGood : SymbolicMegaCert := {
+  graphFingerprint := "gfp_p1_9", emittedSha256 := "sha_p1_9",
+  schedulingMode := .static, envelope := { smokeEnvelope with actualSmemBytes := 10240 },
+  tileCerts := [smokeTileA, smokeTileB],
+  stages := [
+    { nodeIdx := 0, nodeId := "n0", opName := "rmsnorm_tile",
+      gridX := 4, gridY := 1, gridZ := 1,
+      requiredGridX := 4, requiredGridY := 1, requiredGridZ := 1, gridMatchesLowered := true,
+      requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := false, loopIdx := none },
+    { nodeIdx := 1, nodeId := "n1", opName := "proj_tile",
+      gridX := 4, gridY := 1, gridZ := 1,
+      requiredGridX := 4, requiredGridY := 1, requiredGridZ := 1, gridMatchesLowered := true,
+      requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := false, loopIdx := none }
+  ],
+  edges := [
+    { prodNode := 0, consNode := 1, isTileLocal := true, tileLocalLocalityProven := true,
+      physBufId := 1, version := 1, counterId := 0, waitMultKind := .one,
+      smemHandoff := true, smemSliceOffset := 8192, smemSliceBytes := 2048,
+      smemHandoffSafe := true, smemFusionGroup := 0 }
+  ],
+  counters := [],
+  footprints := [
+    { nodeIdx := 0, paramName := "X", physBufId := 0, isWrite := false, isAtomic := false, byteStart := 0, byteEnd := 4096, isConservativeOverapprox := false, intraNodeTileDisjoint := true },
+    { nodeIdx := 0, paramName := "Y", physBufId := 1, isWrite := true,  isAtomic := false, byteStart := 0, byteEnd := 4096, isConservativeOverapprox := false, intraNodeTileDisjoint := true },
+    { nodeIdx := 1, paramName := "X", physBufId := 1, isWrite := false, isAtomic := false, byteStart := 0, byteEnd := 4096, isConservativeOverapprox := false, intraNodeTileDisjoint := true },
+    { nodeIdx := 1, paramName := "Y", physBufId := 2, isWrite := true,  isAtomic := false, byteStart := 0, byteEnd := 4096, isConservativeOverapprox := false, intraNodeTileDisjoint := true }
+  ],
+  parsedStages := [
+    { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := false,
+      tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+      noSpuriousControlGuards := true, fallbackKernelValid := true,
+      emittedWaits := [], emittedSignals := [],
+      emittedSmemHandoffOffs := [8192], emittedPostTileBarrier := true, fusionGroupId := 0 },
+    { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := false,
+      tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+      noSpuriousControlGuards := true, fallbackKernelValid := true,
+      emittedWaits := [], emittedSignals := [],
+      emittedSmemHandoffOffs := [8192], emittedPostTileBarrier := true, fusionGroupId := 0 }
+  ],
+  emittedHasReleaseFence := true,
+  emittedHasAcquireWait := true,
+  stageRanks := [0, 1],
+  stageHBPairs := [(0, 1)],
+  layerLoops := [],
+  maxTileSmemBytes := 8192,
+  readyQueueSpec := none
+}
+
+theorem smoke_p1_9_smem_handoff_valid : validateSymbolicMegaEndToEnd smokeSmemHandoffGood = true := rfl
+
+theorem smoke_p1_9_smem_missing_barrier_rejected :
+    validateSymbolicMegaEndToEnd { smokeSmemHandoffGood with
+      parsedStages := [
+        { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := false,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [], emittedSignals := [],
+          emittedSmemHandoffOffs := [8192], emittedPostTileBarrier := false, fusionGroupId := 0 },
+        { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := false,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [], emittedSignals := [],
+          emittedSmemHandoffOffs := [8192], emittedPostTileBarrier := true, fusionGroupId := 0 }
+      ]
+    } = false := rfl
+
+theorem smoke_p1_9_smem_overflow_budget_rejected :
+    validateSymbolicMegaEndToEnd { smokeSmemHandoffGood with
+      edges := [
+        { prodNode := 0, consNode := 1, isTileLocal := true, tileLocalLocalityProven := true,
+          physBufId := 1, version := 1, counterId := 0, waitMultKind := .one,
+          smemHandoff := true, smemSliceOffset := 8192, smemSliceBytes := 49152,
+          smemHandoffSafe := true, smemFusionGroup := 0 }
+      ]
+    } = false := rfl
+
+private def smokeWorkStealGood : SymbolicMegaCert := {
+  smokeSymGood with
+  schedulingMode := .workSteal,
+  parsedStages := [
+    { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := true,
+      tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+      noSpuriousControlGuards := true, fallbackKernelValid := true,
+      emittedWaits := [], emittedSignals := [],
+      emittedReadyQueuePublish := [1], emittedReleaseFence := true, fusionGroupId := 0 },
+    { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := true,
+      tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+      noSpuriousControlGuards := true, fallbackKernelValid := true,
+      emittedWaits := [], emittedSignals := [1],
+      emittedReadyQueuePublish := [], emittedReleaseFence := true, fusionGroupId := 1 }
+  ],
+  readyQueueSpec := some {
+    queueCap := 2, numGroups := 2, isWorkSteal := true, wsLanes := 4,
+    hasDistinctWorkStealLoop := true, hasReadyQueueStructure := true, hasAcquireReleaseSync := true,
+    groups := [
+      { groupId := 0, regionIdx := 0, initInDegree := 0, predGroups := [], succGroups := [1],
+        emittedInDegree := 0, emittedSuccCount := 1, emittedHasFence := true, emittedUniqueClaim := true },
+      { groupId := 1, regionIdx := 0, initInDegree := 1, predGroups := [0], succGroups := [],
+        emittedInDegree := 1, emittedSuccCount := 0, emittedHasFence := true, emittedUniqueClaim := true }
+    ],
+    groupRanks := [0, 1]
+  }
+}
+
+theorem smoke_p1_10_work_steal_valid : validateSymbolicMegaEndToEnd smokeWorkStealGood = true := rfl
+
+theorem smoke_p1_10_work_steal_missing_distinct_loop_rejected :
+    validateSymbolicMegaEndToEnd { smokeWorkStealGood with
+      readyQueueSpec := some {
+        queueCap := 2, numGroups := 2, isWorkSteal := true, wsLanes := 4,
+        hasDistinctWorkStealLoop := false, hasReadyQueueStructure := true, hasAcquireReleaseSync := true,
+        groups := [
+          { groupId := 0, regionIdx := 0, initInDegree := 0, predGroups := [], succGroups := [1],
+            emittedInDegree := 0, emittedSuccCount := 1, emittedHasFence := true, emittedUniqueClaim := true },
+          { groupId := 1, regionIdx := 0, initInDegree := 1, predGroups := [0], succGroups := [],
+            emittedInDegree := 1, emittedSuccCount := 0, emittedHasFence := true, emittedUniqueClaim := true }
+        ],
+        groupRanks := [0, 1]
+      }
+    } = false := rfl
+
+theorem smoke_p1_10_ready_queue_small_cap_rejected :
+    validateSymbolicMegaEndToEnd { smokeWorkStealGood with
+      readyQueueSpec := some {
+        queueCap := 1, numGroups := 2, isWorkSteal := true, wsLanes := 4,
+        hasDistinctWorkStealLoop := true, hasReadyQueueStructure := true, hasAcquireReleaseSync := true,
+        groups := [
+          { groupId := 0, regionIdx := 0, initInDegree := 0, predGroups := [], succGroups := [1],
+            emittedInDegree := 0, emittedSuccCount := 1, emittedHasFence := true, emittedUniqueClaim := true },
+          { groupId := 1, regionIdx := 0, initInDegree := 1, predGroups := [0], succGroups := [],
+            emittedInDegree := 1, emittedSuccCount := 0, emittedHasFence := true, emittedUniqueClaim := true }
+        ],
+        groupRanks := [0, 1]
+      }
     } = false := rfl
 
 end Bean.Verified.MegaSound

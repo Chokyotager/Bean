@@ -443,7 +443,7 @@ class ScheduleSchema:
             for k in self.knobs:
                 if k.field in (
                     "mma_mode", "smem_prec", "mma_shape", "frag_reuse",
-                    "epilogue_mode", "cta_order", "swz_B", "tile_k",
+                    "epilogue_mode", "cta_order", "swz_B", "tile_k", "split_k_mode",
                 ):
                     out[key_idx[k.key]] = k.v02_compat_idx
                 elif k.field == "pipe_stages" and k.node_id.startswith("c"):
@@ -479,7 +479,7 @@ class ScheduleSchema:
                     break
         elif mma_modes and all(m == "fma" for m in mma_modes):
             for k in self.knobs:
-                if k.field in ("warps_m", "warps_n", "smem_prec", "mma_shape", "frag_reuse", "epilogue_mode", "split_k", "cta_order"):
+                if k.field in ("warps_m", "warps_n", "smem_prec", "mma_shape", "frag_reuse", "epilogue_mode", "split_k", "split_k_mode", "cta_order"):
                     out[key_idx[k.key]] = k.v02_compat_idx
                 elif k.field == "pipe_stages" and k.node_id.startswith("c"):
                     out[key_idx[k.key]] = k.v02_compat_idx
@@ -487,7 +487,7 @@ class ScheduleSchema:
                     out[key_idx[k.key]] = k.values.index(32)
         elif not mma_modes:
             for k in self.knobs:
-                if k.field == "split_k":
+                if k.field in ("split_k", "split_k_mode"):
                     out[key_idx[k.key]] = k.v02_compat_idx
         elif mma_modes and any(m == "tc_mma" for m in mma_modes):
             # Snap tile_m/tile_n < 16 to 16 under tc_mma
@@ -521,6 +521,10 @@ class ScheduleSchema:
                 for k in self.knobs:
                     if k.field == "swz_B" and k.node_id.startswith("c"):
                         out[key_idx[k.key]] = 0
+            if all(int(s.get(kk, 1)) <= 1 for kk in s if kk.endswith(".split_k")):
+                for k in self.knobs:
+                    if k.field == "split_k_mode":
+                        out[key_idx[k.key]] = k.v02_compat_idx
 
         # Rule 4: Pattern 4 multi-query conditional knobs inactive when tile_q == 1
         tq_vals = [int(v) for kk, v in s.items() if kk.endswith(".tile_q")]
@@ -760,8 +764,9 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                         knobs.append(KnobSpec(c0_id, "mma_shape", ["m16n8k16", "m16n8k8"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(c0_id, "frag_reuse", ["mn", "nm"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(p_m.node_id, "cta_order", ["row", "swizzle2", "swizzle4", "swizzle8", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-                    knobs.append(KnobSpec(p1.node_id, "epilogue_mode", ["direct", "smem_vec"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-                    knobs.append(KnobSpec(c0_id, "split_k", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(p1.node_id, "epilogue_mode", ["direct", "smem_vec", "reg_pack"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(c0_id, "split_k", [1, 2, 4, 8], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(c0_id, "split_k_mode", ["atomic", "workspace"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                 # v0.4 High-bandwidth Decode GEMV / Skinny GEMM (M=1..16) + Split-K extension knobs (v0.2 compat at idx 0!)
                 if len(contracts) > 0:
                     c0_id = contracts[0].node_id
@@ -1045,6 +1050,12 @@ def derive_schedule_schema(
     for k in raw_knobs:
         if k.field == "skinny_gemv" and 1 in k.values:
             base_skinny[k.key] = 1
+    base_splitk = dict(base_hp)
+    for k in raw_knobs:
+        if k.field == "split_k" and 2 in k.values:
+            base_splitk[k.key] = 2
+        elif k.field == "skinny_gemv" and 0 in k.values:
+            base_splitk[k.key] = 0
     # Probe bases pinned to v0.2 semantics (all v0.3 extension knobs fixed at `v02_compat_idx`,
     # e.g. `mma_mode="fma"`, `rows_per_cta=1`, `tile_q=1`) so historically active v0.2 coordinates
     # such as `c0.mma_order` on BF16 FLCE are ALWAYS discovered under legacy FMA configurations!
@@ -1055,7 +1066,7 @@ def derive_schedule_schema(
             if rk.is_v03_ext:
                 b[rk.key] = rk.values[rk.v02_compat_idx]
         v02_bases.append(b)
-    probe_bases = (base_default, base_min, base_max, base_hp, base_hp_reg, base_skinny, *v02_bases)
+    probe_bases = (base_default, base_min, base_max, base_hp, base_hp_reg, base_skinny, base_splitk, *v02_bases)
 
     active_v02: List[KnobSpec] = []
     active_v03: List[KnobSpec] = []

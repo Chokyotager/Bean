@@ -1099,20 +1099,64 @@ def _has_spurious_control_guard_before(container: str, target_pos: int, *, allow
     return False
 
 
+def _invert_smem_base_subtractions(body: str, smem_base_vars: Sequence[str]) -> Tuple[str, int]:
+    """Mechanically invert `((EXPR) - (u64)(__bean_smem_base_<P>))` back to `EXPR`.
+
+    Uses balanced-parenthesis scanning (NEVER greedy regexes) so nested expressions
+    and arithmetic inside `EXPR` remain untouched and verifiable by Lean `strict_v1`.
+    Returns `(inverted_body, replacement_count)`.
+    """
+    out = body
+    total_count = 0
+    for bvar in smem_base_vars:
+        # Pattern emitted by `bean_emit._emit_kexpr_u64` for `KBinOp("-", orig, KVar(bvar))`:
+        # `(<orig_u64> - (u64)(__bean_smem_base_<P>))`
+        needle = f" - (u64)({bvar}))"
+        while True:
+            idx = out.find(needle)
+            if idx < 0:
+                break
+            # Walk backward from `idx` to find the matching opening `(` for this `(...)` binary subtraction
+            depth = 0
+            open_idx = -1
+            for j in range(idx - 1, -1, -1):
+                ch = out[j]
+                if ch == ")":
+                    depth += 1
+                elif ch == "(":
+                    if depth == 0:
+                        open_idx = j
+                        break
+                    depth -= 1
+            if open_idx < 0:
+                break
+            lhs_expr = out[open_idx + 1 : idx]
+            out = out[:open_idx] + lhs_expr + out[idx + len(needle) :]
+            total_count += 1
+    return out, total_count
+
+
 def reconstruct_standalone_from_extracted_tile(
     cu_src: str,
     op_name: str,
     km: Any,
+    *,
+    fn_name_override: Optional[str] = None,
+    expected_smem_params: Sequence[str] = (),
 ) -> Tuple[Optional[str], Optional[str], List[str]]:
-    """Extract the ACTUAL `<op_name>_tile(...)` definition directly from `cu_src` and
-    invert ONLY the mechanical device-tile wrapper into a standalone `__global__` CUDA
-    kernel so `verify_ml_strict` verifies the EXACT arithmetic/loops/stores inside `cu_src`!
+    """Extract the ACTUAL `<op_name>_tile(...)` (or P1-9 SMEM-handoff variant) definition
+    directly from `cu_src` and invert ONLY the mechanical device-tile wrapper into a
+    standalone `__global__` CUDA kernel so `verify_ml_strict` verifies the EXACT
+    arithmetic/loops/stores inside `cu_src`!
 
     Returns `(reconstructed_global_cuda, extracted_body_sha256, issues)`.
     """
     issues: List[str] = []
     clean_src = _strip_cpp_comments(cu_src)
-    fn_name = op_name if op_name.endswith("_tile") else f"{op_name}_tile"
+    if fn_name_override:
+        fn_name = fn_name_override if fn_name_override.endswith("_tile") else f"{fn_name_override}_tile"
+    else:
+        fn_name = op_name if op_name.endswith("_tile") else f"{op_name}_tile"
     pat = re.compile(rf"__device__[^{{;]*\bvoid\s+{re.escape(fn_name)}\s*\(")
     m = pat.search(clean_src)
     if m is None:
@@ -1150,10 +1194,35 @@ def reconstruct_standalone_from_extracted_tile(
         and "smem_base" in tail4[3]
     ):
         return None, body_sha, issues + [f"Tile {fn_name} trailing ABI params mismatch: {tail4}"]
-    orig_params = raw_params[:-4]
+    orig_params_raw = raw_params[:-4]
+
+    # P1-9: Strip synthesized `u64 __bean_smem_base_<P>` params if this is an SMEM-handoff variant
+    smem_base_vars: List[str] = []
+    orig_params: List[str] = []
+    for p_decl in orig_params_raw:
+        m_sb = re.match(r"^(?:u64|uint64_t|unsigned\s+long\s+long)\s+(__bean_smem_base_[A-Za-z_]\w*)$", _norm_ws(p_decl))
+        if m_sb is not None:
+            smem_base_vars.append(m_sb.group(1))
+        else:
+            orig_params.append(p_decl)
+    if expected_smem_params:
+        exp_vars = sorted(f"__bean_smem_base_{p}" for p in expected_smem_params)
+        if sorted(smem_base_vars) != exp_vars:
+            issues.append(
+                f"SMEM-handoff tile {fn_name} base params {sorted(smem_base_vars)} != expected {exp_vars}"
+            )
 
     # Work on inner body lines (strip outer `{` and `}`)
     inner = body_braced[1:-1]
+
+    # P1-9: Invert mechanical `- (u64)(__bean_smem_base_<P>)` subtractions back to original offsets
+    if smem_base_vars:
+        inner, n_inv = _invert_smem_base_subtractions(inner, smem_base_vars)
+        if n_inv <= 0:
+            issues.append(f"SMEM-handoff tile {fn_name} contains no `- (u64)(__bean_smem_base_...)` offset shifts")
+        for bvar in smem_base_vars:
+            if re.search(rf"\b{re.escape(bvar)}\b", inner):
+                issues.append(f"SMEM-handoff tile {fn_name} retains unexpected reference to {bvar} after inversion")
 
     # 1. Restore tile_{x,y,z} -> blockIdx.{x,y,z} (whole-word only, NEVER touching arithmetic!)
     inner = re.sub(r"\btile_x\b", "blockIdx.x", inner)
@@ -1275,6 +1344,67 @@ class ParsedMegaCudaResult:
     layer_loop_parsed: Optional[Dict[str, Any]]
     layer_loops_parsed: List[Dict[str, Any]]
     issues: Tuple[str, ...]
+    # P1-9 & P1-10 parsed artefacts
+    parsed_smem_variants: Dict[str, Tuple[str, Tuple[str, ...]]] = field(default_factory=dict)  # variant_base -> (orig_op, param_names)
+    parsed_smem_bytes: int = 0
+    parsed_ready_queue_spec: Optional[Dict[str, Any]] = None
+
+
+def _check_acquire_release_u32_helpers(clean_src: str) -> bool:
+    """Verify GPU-scope `bean_mega_ld_acquire_u32` and `bean_mega_st_release_u32` across ALL branches."""
+    ld_m = re.search(r"unsigned\s+int\s+bean_mega_ld_acquire_u32\s*\([^)]*\)", clean_src)
+    ld_b = _extract_brace_body(clean_src, ld_m.end()) if ld_m else None
+    st_m = re.search(r"void\s+bean_mega_st_release_u32\s*\([^)]*\)", clean_src)
+    st_b = _extract_brace_body(clean_src, st_m.end()) if st_m else None
+    if ld_b is None or st_b is None:
+        return False
+
+    def _chk_ld(seg: str) -> bool:
+        return ("ld.acquire.gpu" in seg) or ("atomicAdd(" in seg and "__threadfence();" in seg)
+
+    def _chk_st(seg: str) -> bool:
+        return ("st.release.gpu" in seg) or ("__threadfence();" in seg and "atomicExch(" in seg)
+
+    def _chk_dual(body: str, fn) -> bool:
+        m = re.search(r"#if[^\n]*\n(.*?)#else\s*\n(.*?)#endif", body, flags=re.DOTALL)
+        if m is not None:
+            return fn(m.group(1)) and fn(m.group(2))
+        return fn(body)
+
+    return _chk_dual(ld_b, _chk_ld) and _chk_dual(st_b, _chk_st)
+
+
+def _check_work_steal_helpers(clean_src: str) -> bool:
+    """Verify distinct `bean_mega_ws_pop_local` (front CAS pop) & `bean_mega_ws_steal_victim` (back CAS steal)."""
+    pop_m = re.search(r"int\s+bean_mega_ws_pop_local\s*\([^)]*\)", clean_src)
+    pop_b = _extract_brace_body(clean_src, pop_m.end()) if pop_m else None
+    st_m = re.search(r"int\s+bean_mega_ws_steal_victim\s*\([^)]*\)", clean_src)
+    st_b = _extract_brace_body(clean_src, st_m.end()) if st_m else None
+    if pop_b is None or st_b is None:
+        return False
+    pop_ok = ("atomicCAS(" in pop_b) and ("lo + (int)__h" in _norm_ws(pop_b)) and ("__h + 1u" in _norm_ws(pop_b))
+    st_ok = ("atomicCAS(" in st_b) and ("hi - 1 - (int)__t" in _norm_ws(st_b)) and ("__t + 1u" in _norm_ws(st_b))
+    return pop_ok and st_ok
+
+
+def _parse_int_array_init(src: str, var_name: str) -> Optional[List[int]]:
+    m = re.search(rf"const\s+int\s+{re.escape(var_name)}\s*\[\s*\d+\s*\]\s*=\s*\{{([^}}]*)\}}\s*;", src)
+    if m is None:
+        return None
+    vals: List[int] = []
+    for tok in m.group(1).split(","):
+        t = tok.strip()
+        if not t or not t.lstrip("-").isdigit():
+            return None
+        vals.append(int(t))
+    return vals
+
+
+def _parse_expr_array_init(src: str, var_name: str) -> Optional[List[str]]:
+    m = re.search(rf"const\s+int\s+{re.escape(var_name)}\s*\[\s*\d+\s*\]\s*=\s*\{{([^}}]*)\}}\s*;", src)
+    if m is None:
+        return None
+    return [_norm_ws(a) for a in _split_top_level_args(m.group(1))]
 
 
 def parse_emitted_mega_cuda(
@@ -1286,20 +1416,23 @@ def parse_emitted_mega_cuda(
     scheduling_mode: str = "static",
     expected_block_threads: Optional[int] = None,
     effective_edges: Optional[Sequence[MegaEdge]] = None,
+    expected_node_param_smem: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
 ) -> ParsedMegaCudaResult:
-    """Independently parse the ACTUAL emitted CUDA persistent megakernel source (P0-1..P0-4).
+    """Independently parse the ACTUAL emitted CUDA persistent megakernel source (P0-1..P0-4, P1-9, P1-10).
 
     Extracts and verifies against `graph` using structured AST & control-flow analysis:
-      - `bean_mega_signal_counter` & `bean_mega_wait_counter` helper semantics across ALL `#if/#else` branches,
-      - persistent `__global__ void bean_mega_<name>_kernel` launch bounds,
+      - `bean_mega_signal_counter`, `bean_mega_wait_counter`, `bean_mega_ld_acquire_u32`,
+        `bean_mega_st_release_u32`, and (for `work_steal`) `bean_mega_ws_pop_local` + `bean_mega_ws_steal_victim`,
+      - persistent `__global__ void bean_mega_<name>_kernel` launch bounds and launcher `smem_bytes`,
       - ALL sequential bounded `for (int <lv> = 0; <lv> < <num_layers_dim>; ++<lv>)` layer loops
         and exact AST-parsed cross-layer barrier waits,
-      - every stage block's `__gx/__gy/__gz/__ntiles` (against BOTH resolved and required lowered grids!),
-        unguarded tile-dispatch loop coverage, exact `(__tx, __ty, __tz, __bean_mega_smem)` coordinates,
-        exact call arguments, ZERO spurious `if (false)` / `while (false)` control-flow guards around
-        waits/tile-calls/signals, exact AST-parsed `bean_mega_wait_counter` target expressions
-        with producer-context `wait_mult_kind`, unguarded `bean_mega_signal_counter` calls,
-        and matching per-node fallback kernels `bean_mega_fb_<graph.name>_<nid>`.
+      - P1-9 SMEM handoff tile calls (`<op>__smem_<params>_tile`, `__bean_mega_smem + <off>`,
+        `__bean_smem_base_<P>`, unguarded `__syncthreads();` between producer & consumer),
+      - P1-10 unified DAG-wide `dynamic_ready` ready queue (`__bean_ready_q`, `__bean_q_tail`,
+        `__bean_grp_cursor`, `__bean_grp_done_tiles`, `__bean_grp_done_deps`, `__rg_init_indeg`,
+        `__threadfence()`, `bean_mega_st_release_u32`) AND distinct `work_steal` (per-CTA local
+        deque pop + victim-steal probe loop!),
+      - matching per-node fallback kernels `bean_mega_fb_<graph.name>_<nid>`.
     """
     issues: List[str] = []
     emitted_sha = _sha256_str(cu_src)
@@ -1312,14 +1445,17 @@ def parse_emitted_mega_cuda(
     from bean_mega_emit import (
         _edge_wait_context,
         _emit_tile_call_args,
+        _partition_graph_regions,
         _required_node_grid_exprs,
+        _rewrite_km_for_smem_handoff,
         _validate_layer_loops_structure,
     )
 
     try:
         loop_by_node, loop_order, ordered_loops = _validate_layer_loops_structure(graph, topo)
+        regions, node_to_global_gid = _partition_graph_regions(topo, loop_by_node, edges_use)
     except Exception as exc:
-        issues.append(f"Invalid MegaLayerLoop structure: {exc}")
+        issues.append(f"Invalid MegaLayerLoop / region structure: {exc}")
         return ParsedMegaCudaResult(
             ok=False, emitted_sha256=emitted_sha, kernel_found=False, block_threads=0,
             has_release_fence=False, has_acquire_wait=False,
@@ -1328,7 +1464,11 @@ def parse_emitted_mega_cuda(
 
     req_grids = _required_node_grid_exprs(graph, tile_modules)
 
-    # 1. Inspect helper definitions (`bean_mega_signal_counter` & `bean_mega_wait_counter`)
+    # Parse launcher `const int smem_bytes = <N>;`
+    m_smem_b = re.search(r"const\s+int\s+smem_bytes\s*=\s*(\d+)\s*;", clean)
+    parsed_smem_bytes = int(m_smem_b.group(1)) if m_smem_b else 0
+
+    # 1. Inspect helper definitions (`bean_mega_signal_counter`, `bean_mega_wait_counter`, P1-10 helpers)
     sig_m = re.search(r"void\s+bean_mega_signal_counter\s*\([^)]*\)", clean)
     sig_body = _extract_brace_body(clean, sig_m.end()) if sig_m else None
     has_release_fence = _check_sync_helper_branches(sig_body, kind="signal")
@@ -1339,6 +1479,8 @@ def parse_emitted_mega_cuda(
         and ("target" in wait_body)
         and _check_sync_helper_branches(wait_body, kind="wait")
     )
+    has_acq_rel_u32 = _check_acquire_release_u32_helpers(clean)
+    has_ws_helpers = _check_work_steal_helpers(clean) if scheduling_mode == "work_steal" else False
 
     # 2. Locate persistent __global__ kernel body
     kname = f"bean_mega_{graph.name}_kernel"
@@ -1522,189 +1664,480 @@ def parse_emitted_mega_cuda(
                         fb_ok = True
         fallback_valid_by_nid[nid] = fb_ok
 
-    # 4. Parse every stage block and every tile invocation inside it!
+    # 4. Parse every stage block (static/fallback) OR unified region block (dynamic_ready/work_steal)
+    #    including P1-9 SMEM handoff variants & P1-10 ready-queue / work-steal invariants!
     expected_nodes_by_sig: Dict[Tuple[str, str], List[str]] = {}
+    smem_variant_meta: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
     for nid in topo:
         n = nmap[nid]
         _, km = tile_modules[n.op_name]
         lp_n = loop_by_node.get(nid)
         lv = lp_n.layer_var if lp_n is not None else None
+        # Standard GMEM tile signature
         full_expected = _emit_tile_call_args(n, km, bmap, lv, "__tx", "__ty", "__tz", "__bean_mega_smem")
         exp_args = [_norm_ws(a) for a in _split_top_level_args(full_expected)]
         sig_key = (n.op_name, "|".join(exp_args[:-4]))
         expected_nodes_by_sig.setdefault(sig_key, []).append(nid)
+        # Expected P1-9 SMEM-handoff tile signature (when eligible)
+        if expected_node_param_smem and nid in expected_node_param_smem:
+            pmap = expected_node_param_smem[nid]
+            sorted_ps = tuple(sorted(pmap.keys()))
+            var_base = f"{n.op_name}__smem_{'_'.join(sorted_ps)}"
+            smem_variant_meta[var_base] = (n.op_name, sorted_ps)
+            km_sm = _rewrite_km_for_smem_handoff(km, sorted_ps)
+            full_sm = _emit_tile_call_args(
+                n, km_sm, bmap, lv, "__tx", "__ty", "__tz", "__bean_mega_smem", smem_param_map=pmap
+            )
+            exp_sm_args = [_norm_ws(a) for a in _split_top_level_args(full_sm)]
+            sm_sig_key = (var_base, "|".join(exp_sm_args[:-4]))
+            expected_nodes_by_sig.setdefault(sm_sig_key, []).append(nid)
 
     parsed_stages: List[Dict[str, Any]] = []
     matched_nids: Set[str] = set()
+    parsed_smem_variants: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
     exec_order = 0
 
-    for cont_src, in_lp, lv, cur_lp in stage_containers:
-        for bs, _be, blk in _extract_top_level_brace_blocks(cont_src):
-            stage_guarded = _has_spurious_control_guard_before(cont_src, bs)
-            blk_inner = blk[1:-1]
-            m_gx = re.search(r"const\s+int\s+__gx\s*=\s*([^;]+);", blk_inner)
-            m_gy = re.search(r"const\s+int\s+__gy\s*=\s*([^;]+);", blk_inner)
-            m_gz = re.search(r"const\s+int\s+__gz\s*=\s*([^;]+);", blk_inner)
-            m_nt = re.search(r"const\s+int\s+__ntiles\s*=\s*__gx\s*\*\s*__gy\s*\*\s*__gz\s*;", blk_inner)
-            if not (m_gx and m_gy and m_gz and m_nt):
+    def _parse_waits(src_seg: str, in_lp_flag: bool, lv_name: Optional[str], ctx_label: str) -> List[Tuple[int, str]]:
+        out_waits: List[Tuple[int, str]] = []
+        for wm in re.finditer(r"bean_mega_wait_counter\s*\(", src_seg):
+            if _has_spurious_control_guard_before(src_seg, wm.start()):
+                issues.append(f"{ctx_label} wraps bean_mega_wait_counter in spurious control guard")
                 continue
-            gx_s, gy_s, gz_s = _norm_ws(m_gx.group(1)), _norm_ws(m_gy.group(1)), _norm_ws(m_gz.group(1))
+            wpar = _extract_balanced_parens(src_seg, wm.end() - 1)
+            if wpar is None:
+                continue
+            wargs = _split_top_level_args(wpar[0])
+            if len(wargs) != 3 or _norm_ws(wargs[0]) != "__mega_counters":
+                continue
+            if not wargs[1].strip().isdigit():
+                continue
+            cid = int(wargs[1].strip())
+            exp_g = cid_expected_grid_expr.get(cid)
+            if exp_g is None:
+                continue
+            prod_lp = cid_prod_loop.get(cid)
+            if _cpp_wait_target_matches(wargs[2], "1", exp_g):
+                out_waits.append((cid, "one"))
+            elif in_lp_flag and lv_name and _cpp_wait_target_matches(wargs[2], f"({lv_name} + 1)", exp_g):
+                out_waits.append((cid, "layer_plus_one"))
+            elif prod_lp is not None and _cpp_wait_target_matches(wargs[2], str(prod_lp.num_layers_dim), exp_g):
+                out_waits.append((cid, "prev_loop_total"))
+            else:
+                issues.append(f"{ctx_label} wait counter {cid} has invalid target expression: {wargs[2]!r}")
+        return out_waits
 
-            # Locate the tile dispatch loop
-            if scheduling_mode in ("static", "fallback_multikernel"):
+    def _parse_inner_node_block(
+        ib_inner: str,
+        *,
+        parent_guarded: bool,
+        in_lp_flag: bool,
+        cur_lp_obj: Optional[MegaLayerLoop],
+        gx_s: str,
+        gy_s: str,
+        gz_s: str,
+        tile_loop_ok: bool,
+        coords_unpack_ok: bool,
+        emitted_waits: List[Tuple[int, str]],
+        fusion_gid_parsed: int,
+        rq_publish_gids: List[int],
+        rq_has_fence: bool,
+    ) -> None:
+        nonlocal exec_order
+        cm = re.search(r"\b([A-Za-z_]\w*)_tile\s*\(", ib_inner)
+        if cm is None:
+            return
+        fn_called = cm.group(1)
+        call_guarded = parent_guarded or _has_spurious_control_guard_before(ib_inner, cm.start())
+        if call_guarded:
+            issues.append(f"Tile call {fn_called}_tile in stage {exec_order} is enclosed in a spurious control guard")
+        cpar = _extract_balanced_parens(ib_inner, cm.end() - 1)
+        if cpar is None:
+            return
+        call_args = [_norm_ws(a) for a in _split_top_level_args(cpar[0])]
+        if len(call_args) < 4:
+            issues.append(f"Tile call {fn_called}_tile has fewer than 4 args")
+            return
+        prefix_args = call_args[:-4]
+        tail4 = call_args[-4:]
+        coords_ok = coords_unpack_ok and (tail4 == ["__tx", "__ty", "__tz", "__bean_mega_smem"])
+
+        # Extract any P1-9 SMEM handoff pointer offsets `reinterpret_cast<...>(__bean_mega_smem + <off>)`
+        emitted_smem_offs: List[int] = []
+        for pa in prefix_args:
+            for m_so in re.finditer(r"__bean_mega_smem\s*\+\s*(\d+)", pa):
+                emitted_smem_offs.append(int(m_so.group(1)))
+
+        # Resolve original op_name (stripping `__smem_<params>` suffix when present)
+        if fn_called in smem_variant_meta:
+            orig_op_called, smem_ps = smem_variant_meta[fn_called]
+            parsed_smem_variants[fn_called] = (orig_op_called, smem_ps)
+        elif "__smem_" in fn_called:
+            orig_op_called = fn_called.split("__smem_", 1)[0]
+            raw_ps = tuple(p for p in fn_called.split("__smem_", 1)[1].split("_") if p)
+            parsed_smem_variants[fn_called] = (orig_op_called, raw_ps)
+        else:
+            orig_op_called = fn_called
+
+        sig_key = (fn_called, "|".join(prefix_args))
+        cand_nids = [nid for nid in expected_nodes_by_sig.get(sig_key, []) if nid not in matched_nids]
+        call_args_ok = True
+        if cand_nids:
+            nid = cand_nids[0]
+        else:
+            op_cands = [nid for nid in topo if nmap[nid].op_name == orig_op_called and nid not in matched_nids]
+            if not op_cands:
+                issues.append(f"Unmatched tile invocation {fn_called}_tile in stage {exec_order}")
+                return
+            nid = op_cands[0]
+            call_args_ok = False
+            issues.append(f"Node {nid} call arguments for {fn_called}_tile do not match expected graph/SMEM bindings")
+
+        matched_nids.add(nid)
+        exp_g = resolved_grids[nid]
+        node_tile_loop_ok = tile_loop_ok
+        if gx_s != _c_grid(exp_g[0]) or gy_s != _c_grid(exp_g[1]) or gz_s != _c_grid(exp_g[2]):
+            node_tile_loop_ok = False
+            issues.append(f"Node {nid} grid mismatch in emitted CUDA: ({gx_s},{gy_s},{gz_s}) != {exp_g}")
+        if _parse_cpp_expr(gx_s) is None or _parse_cpp_expr(gy_s) is None or _parse_cpp_expr(gz_s) is None:
+            node_tile_loop_ok = False
+            issues.append(f"Node {nid} malformed grid expression in emitted CUDA: ({gx_s},{gy_s},{gz_s})")
+
+        # Verify unguarded `__syncthreads();` and unguarded `bean_mega_signal_counter` AFTER call!
+        after_call = ib_inner[cpar[1] + 1 :]
+        sync_m = re.search(r"__syncthreads\s*\(\s*\)\s*;", after_call)
+        post_tile_barrier_ok = bool(sync_m is not None and not _has_spurious_control_guard_before(after_call, sync_m.start()))
+        if not post_tile_barrier_ok:
+            node_tile_loop_ok = False
+            call_guarded = True
+            issues.append(f"Node {nid} missing unguarded __syncthreads() barrier after tile invocation")
+
+        emitted_signals: List[int] = []
+        for sm in re.finditer(r"bean_mega_signal_counter\s*\(", after_call):
+            if _has_spurious_control_guard_before(after_call, sm.start()):
+                call_guarded = True
+                issues.append(f"Node {nid} wraps bean_mega_signal_counter in spurious control guard")
+                continue
+            spar = _extract_balanced_parens(after_call, sm.end() - 1)
+            if spar is None:
+                continue
+            sargs = _split_top_level_args(spar[0])
+            if len(sargs) == 2 and _norm_ws(sargs[0]) == "__mega_counters" and sargs[1].strip().isdigit():
+                emitted_signals.append(int(sargs[1].strip()))
+
+        for lp_p in layer_loops_parsed:
+            if lp_p["barrier_counter_id"] in emitted_signals and cur_lp_obj is not None and lp_p["loop_id"] == cur_lp_obj.loop_id:
+                lp_p["emitted_layer_barrier_signal"] = True
+
+        parsed_stages.append({
+            "exec_order": exec_order,
+            "node_id": nid,
+            "op_name": orig_op_called,
+            "called_fn": fn_called,
+            "in_layer_loop": in_lp_flag,
+            "tile_loop_covers_all_tiles": node_tile_loop_ok,
+            "coords_match_tile_lin": coords_ok,
+            "call_args_match_graph": call_args_ok,
+            "no_spurious_control_guards": (not call_guarded),
+            "fallback_kernel_valid": bool(fallback_valid_by_nid.get(nid, False)),
+            "emitted_waits": emitted_waits,
+            "emitted_signals": emitted_signals,
+            "emitted_smem_handoff_offs": emitted_smem_offs,
+            "emitted_post_tile_barrier": post_tile_barrier_ok,
+            "emitted_ready_queue_publish": list(rq_publish_gids),
+            "emitted_release_fence": bool(rq_has_fence),
+            "fusion_group_id": int(fusion_gid_parsed),
+        })
+        exec_order += 1
+
+    # Mode-specific stage/region parsing
+    parsed_rq_spec: Optional[Dict[str, Any]] = None
+    if scheduling_mode in ("static", "fallback_multikernel"):
+        global_fg_counter = 0
+        for cont_src, in_lp, lv, cur_lp in stage_containers:
+            for bs, _be, blk in _extract_top_level_brace_blocks(cont_src):
+                stage_guarded = _has_spurious_control_guard_before(cont_src, bs)
+                blk_inner = blk[1:-1]
+                m_gx = re.search(r"const\s+int\s+__gx\s*=\s*([^;]+);", blk_inner)
+                m_gy = re.search(r"const\s+int\s+__gy\s*=\s*([^;]+);", blk_inner)
+                m_gz = re.search(r"const\s+int\s+__gz\s*=\s*([^;]+);", blk_inner)
+                m_nt = re.search(r"const\s+int\s+__ntiles\s*=\s*__gx\s*\*\s*__gy\s*\*\s*__gz\s*;", blk_inner)
+                if not (m_gx and m_gy and m_gz and m_nt):
+                    continue
+                gx_s, gy_s, gz_s = _norm_ws(m_gx.group(1)), _norm_ws(m_gy.group(1)), _norm_ws(m_gz.group(1))
                 loop_m = re.search(
                     r"for\s*\(\s*int\s+__tlin\s*=\s*\(\s*int\s*\)\s*blockIdx\.x\s*;\s*__tlin\s*<\s*__ntiles\s*;\s*__tlin\s*\+=\s*\(\s*int\s*\)\s*gridDim\.x\s*\)",
                     blk_inner,
                 )
-            else:
-                loop_m = re.search(r"for\s*\(\s*;\s*;\s*\)", blk_inner)
-
-            if loop_m is None:
-                issues.append(f"Stage block {exec_order} missing valid tile dispatch loop for mode={scheduling_mode}")
-                continue
-            dispatch_guarded = stage_guarded or _has_spurious_control_guard_before(blk_inner, loop_m.start())
-            loop_body_braced = _extract_brace_body(blk_inner, loop_m.end())
-            if loop_body_braced is None:
-                issues.append(f"Stage block {exec_order} unbalanced tile loop braces")
-                continue
-            pre_loop = blk_inner[: loop_m.start()]
-            loop_body = loop_body_braced[1:-1]
-
-            tile_loop_ok = (not dispatch_guarded)
-            if scheduling_mode in ("dynamic_ready", "work_steal"):
-                if not (
-                    "atomicAdd(&__mega_work_cursors[" in loop_body
-                    and "if (__tlin >= __ntiles) break;" in _norm_ws(loop_body)
-                    and "__syncthreads();" in loop_body
-                ):
-                    tile_loop_ok = False
-
-            norm_lb = _norm_ws(loop_body)
-            coords_unpack_ok = (
-                "const int __tx = __tlin % __gx;" in norm_lb
-                and "const int __ty = (__tlin / __gx) % __gy;" in norm_lb
-                and "const int __tz = __tlin / (__gx * __gy);" in norm_lb
-            )
-
-            # Parse ALL `bean_mega_wait_counter(__mega_counters, cid, target)` calls in `pre_loop`
-            # using STRICT AST equivalence AND unguarded-call verification (P0-3 & P0-4)!
-            emitted_waits: List[Tuple[int, str]] = []
-            for wm in re.finditer(r"bean_mega_wait_counter\s*\(", pre_loop):
-                if _has_spurious_control_guard_before(pre_loop, wm.start()):
-                    issues.append(f"Stage block {exec_order} wraps bean_mega_wait_counter in spurious control guard")
+                if loop_m is None:
+                    issues.append(f"Stage block {exec_order} missing valid static tile dispatch loop")
                     continue
-                wpar = _extract_balanced_parens(pre_loop, wm.end() - 1)
-                if wpar is None:
+                dispatch_guarded = stage_guarded or _has_spurious_control_guard_before(blk_inner, loop_m.start())
+                loop_body_braced = _extract_brace_body(blk_inner, loop_m.end())
+                if loop_body_braced is None:
+                    issues.append(f"Stage block {exec_order} unbalanced tile loop braces")
                     continue
-                wargs = _split_top_level_args(wpar[0])
-                if len(wargs) != 3 or _norm_ws(wargs[0]) != "__mega_counters":
-                    continue
-                if not wargs[1].strip().isdigit():
-                    continue
-                cid = int(wargs[1].strip())
-                exp_g = cid_expected_grid_expr.get(cid)
-                if exp_g is None:
-                    continue
-                prod_lp = cid_prod_loop.get(cid)
-                # Classify exact AST match against the three valid producer-context multipliers!
-                if _cpp_wait_target_matches(wargs[2], "1", exp_g):
-                    emitted_waits.append((cid, "one"))
-                elif in_lp and lv and _cpp_wait_target_matches(wargs[2], f"({lv} + 1)", exp_g):
-                    emitted_waits.append((cid, "layer_plus_one"))
-                elif prod_lp is not None and _cpp_wait_target_matches(wargs[2], str(prod_lp.num_layers_dim), exp_g):
-                    emitted_waits.append((cid, "prev_loop_total"))
-                else:
-                    issues.append(
-                        f"Stage block {exec_order} wait counter {cid} has invalid target expression: {wargs[2]!r}"
+                pre_loop = blk_inner[: loop_m.start()]
+                loop_body = loop_body_braced[1:-1]
+                norm_lb = _norm_ws(loop_body)
+                coords_unpack_ok = (
+                    "const int __tx = __tlin % __gx;" in norm_lb
+                    and "const int __ty = (__tlin / __gx) % __gy;" in norm_lb
+                    and "const int __tz = __tlin / (__gx * __gy);" in norm_lb
+                )
+                emitted_waits = _parse_waits(pre_loop, in_lp, lv, f"Stage block {exec_order}")
+                inner_blocks = _extract_top_level_brace_blocks(loop_body)
+                fg_id = global_fg_counter
+                global_fg_counter += 1
+                for ibs, _ibe, iblk in inner_blocks:
+                    ib_guarded = dispatch_guarded or _has_spurious_control_guard_before(loop_body, ibs)
+                    _parse_inner_node_block(
+                        iblk[1:-1],
+                        parent_guarded=ib_guarded,
+                        in_lp_flag=in_lp,
+                        cur_lp_obj=cur_lp,
+                        gx_s=gx_s,
+                        gy_s=gy_s,
+                        gz_s=gz_s,
+                        tile_loop_ok=(not dispatch_guarded),
+                        coords_unpack_ok=coords_unpack_ok,
+                        emitted_waits=emitted_waits,
+                        fusion_gid_parsed=fg_id,
+                        rq_publish_gids=[],
+                        rq_has_fence=True,
                     )
+    else:
+        # P1-10: Parse unified DAG-wide `dynamic_ready` OR distinct `work_steal` regions!
+        rq_groups_parsed: List[Dict[str, Any]] = []
+        rq_all_caps_ok = True
+        rq_total_cap = 0
+        rq_all_structure_ok = True
+        rq_all_ws_distinct_ok = (scheduling_mode == "work_steal") and has_ws_helpers
+        rq_ws_lanes = 0
+        reg_cursor = 0
 
-            # Extract each inner `{ ... }` node execution block inside `loop_body`
-            inner_blocks = _extract_top_level_brace_blocks(loop_body)
-            for ibs, _ibe, iblk in inner_blocks:
-                ib_guarded = dispatch_guarded or _has_spurious_control_guard_before(loop_body, ibs)
-                ib_inner = iblk[1:-1]
-                # Find `<op>_tile(...)` invocation
-                cm = re.search(r"\b([A-Za-z_]\w*)_tile\s*\(", ib_inner)
-                if cm is None:
+        for cont_src, in_lp, lv, cur_lp in stage_containers:
+            for bs, _be, blk in _extract_top_level_brace_blocks(cont_src):
+                stage_guarded = _has_spurious_control_guard_before(cont_src, bs)
+                blk_inner = blk[1:-1]
+                m_ng = re.search(r"const\s+int\s+__rg_num_groups\s*=\s*(\d+)\s*;", blk_inner)
+                m_qc = re.search(r"const\s+int\s+__rg_q_cap\s*=\s*(\d+)\s*;", blk_inner)
+                if not (m_ng and m_qc):
                     continue
-                op_called = cm.group(1)
-                call_guarded = ib_guarded or _has_spurious_control_guard_before(ib_inner, cm.start())
-                if call_guarded:
-                    issues.append(f"Tile call {op_called}_tile in stage {exec_order} is enclosed in a spurious control guard")
-                cpar = _extract_balanced_parens(ib_inner, cm.end() - 1)
-                if cpar is None:
+                if reg_cursor >= len(regions):
+                    issues.append(f"Extra unexpected region block in emitted CUDA (expected {len(regions)})")
+                    rq_all_structure_ok = False
                     continue
-                call_args = [_norm_ws(a) for a in _split_top_level_args(cpar[0])]
-                if len(call_args) < 4:
-                    issues.append(f"Tile call {op_called}_tile has fewer than 4 args")
-                    continue
-                prefix_args = call_args[:-4]
-                tail4 = call_args[-4:]
-                coords_ok = coords_unpack_ok and (tail4 == ["__tx", "__ty", "__tz", "__bean_mega_smem"])
+                reg = regions[reg_cursor]
+                reg_cursor += 1
+                exp_G = len(reg["groups"])
+                parsed_G = int(m_ng.group(1))
+                parsed_q_cap = int(m_qc.group(1))
+                if parsed_G != exp_G:
+                    issues.append(f"Region {reg['region_idx']} __rg_num_groups={parsed_G} != expected {exp_G}")
+                    rq_all_structure_ok = False
+                if parsed_q_cap < parsed_G:
+                    issues.append(f"Region {reg['region_idx']} __rg_q_cap={parsed_q_cap} < __rg_num_groups={parsed_G}")
+                    rq_all_caps_ok = False
+                rq_total_cap += parsed_q_cap
 
-                sig_key = (op_called, "|".join(prefix_args))
-                cand_nids = [nid for nid in expected_nodes_by_sig.get(sig_key, []) if nid not in matched_nids]
-                call_args_ok = True
-                if cand_nids:
-                    nid = cand_nids[0]
+                init_indegs_p = _parse_int_array_init(blk_inner, "__rg_init_indeg")
+                gx_arr_p = _parse_expr_array_init(blk_inner, "__rg_gx")
+                gy_arr_p = _parse_expr_array_init(blk_inner, "__rg_gy")
+                gz_arr_p = _parse_expr_array_init(blk_inner, "__rg_gz")
+                if (
+                    init_indegs_p is None or len(init_indegs_p) != exp_G
+                    or gx_arr_p is None or len(gx_arr_p) != exp_G
+                    or gy_arr_p is None or len(gy_arr_p) != exp_G
+                    or gz_arr_p is None or len(gz_arr_p) != exp_G
+                ):
+                    issues.append(f"Region {reg['region_idx']} malformed __rg_init_indeg / __rg_g{{x,y,z}} arrays")
+                    rq_all_structure_ok = False
+                    continue
+
+                loop_m = re.search(r"for\s*\(\s*;\s*;\s*\)", blk_inner)
+                if loop_m is None:
+                    issues.append(f"Region {reg['region_idx']} missing persistent worker loop for(;;)")
+                    rq_all_structure_ok = False
+                    continue
+                dispatch_guarded = stage_guarded or _has_spurious_control_guard_before(blk_inner, loop_m.start())
+                loop_body_braced = _extract_brace_body(blk_inner, loop_m.end())
+                if loop_body_braced is None:
+                    issues.append(f"Region {reg['region_idx']} unbalanced persistent loop braces")
+                    rq_all_structure_ok = False
+                    continue
+                pre_loop = blk_inner[: loop_m.start()]
+                loop_body = loop_body_braced[1:-1]
+                norm_lb = _norm_ws(loop_body)
+
+                # External cross-region waits before the persistent worker loop
+                emitted_xregion_waits = _parse_waits(pre_loop, in_lp, lv, f"Region {reg['region_idx']}")
+
+                # Check mode-specific claim structure & CTA-uniform convergence
+                q_arr_name = "__bean_ready_q" if scheduling_mode == "dynamic_ready" else "__bean_ws_ready_q"
+                q_tail_name = "__bean_q_tail" if scheduling_mode == "dynamic_ready" else "__bean_ws_q_tail"
+                has_uniform_exit = (
+                    "bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups" in norm_lb
+                    and "if (__claimed_grp == -2) break;" in norm_lb
+                    and "if (__claimed_grp < 0) continue;" in norm_lb
+                )
+                coords_unpack_ok = (
+                    "const int __tx = __tlin % __gx;" in norm_lb
+                    and "const int __ty = (__tlin / __gx) % __gy;" in norm_lb
+                    and "const int __tz = __tlin / (__gx * __gy);" in norm_lb
+                )
+                if not has_uniform_exit or q_arr_name not in blk_inner or q_tail_name not in blk_inner:
+                    rq_all_structure_ok = False
+                    issues.append(f"Region {reg['region_idx']} missing valid {scheduling_mode} ready-queue loop structure")
+
+                if scheduling_mode == "dynamic_ready":
+                    unique_claim_ok = (
+                        "atomicAdd(&__bean_grp_cursor[__g], 1u)" in norm_lb
+                        and "bean_mega_ld_acquire_u32(&__bean_ready_q[" in norm_lb
+                    )
+                    if not unique_claim_ok:
+                        issues.append(f"Region {reg['region_idx']} dynamic_ready missing atomic cursor / acquire ready_q claim")
                 else:
-                    op_cands = [nid for nid in topo if nmap[nid].op_name == op_called and nid not in matched_nids]
-                    if not op_cands:
-                        issues.append(f"Unmatched tile invocation {op_called}_tile in stage {exec_order}")
+                    m_lanes = re.search(r"const\s+int\s+__ws_lanes\s*=\s*(\d+)\s*;", blk_inner)
+                    lanes_v = int(m_lanes.group(1)) if m_lanes else 0
+                    rq_ws_lanes = max(rq_ws_lanes, lanes_v)
+                    distinct_ws = (
+                        lanes_v >= 1
+                        and "__bean_ws_deques" in blk_inner
+                        and "bean_mega_ws_pop_local(__bean_ws_deques" in norm_lb
+                        and "bean_mega_ws_steal_victim(__bean_ws_deques" in norm_lb
+                        and "(__my_lane + __voff) % __ws_lanes" in norm_lb
+                        and "bean_mega_ld_acquire_u32(&__bean_ws_ready_q[" in norm_lb
+                    )
+                    if not distinct_ws:
+                        rq_all_ws_distinct_ok = False
+                        issues.append(f"Region {reg['region_idx']} work_steal missing distinct local-deque pop + victim-steal loop")
+                    unique_claim_ok = distinct_ws and has_ws_helpers
+
+                # Locate BOTH `switch (__claimed_grp)` blocks inside `loop_body`:
+                #   Switch #1: tile execution per fusion group
+                #   Switch #2: successor `__bean_grp_done_deps` publication upon group completion
+                sw_matches = list(re.finditer(r"switch\s*\(\s*__claimed_grp\s*\)", loop_body))
+                if len(sw_matches) < 2:
+                    rq_all_structure_ok = False
+                    issues.append(f"Region {reg['region_idx']} missing tile-exec or dep-publish switch(__claimed_grp)")
+                    continue
+                sw1_blk = _extract_brace_body(loop_body, sw_matches[0].end())
+                sw2_blk = _extract_brace_body(loop_body, sw_matches[1].end())
+                if sw1_blk is None or sw2_blk is None:
+                    rq_all_structure_ok = False
+                    issues.append(f"Region {reg['region_idx']} unbalanced switch(__claimed_grp) braces")
+                    continue
+
+                # Check release `__threadfence();` BEFORE `atomicAdd(&__bean_grp_done_tiles[__claimed_grp], 1u)`
+                sw1_end_pos = loop_body.find("{", sw_matches[0].end()) + len(sw1_blk)
+                between_sw = loop_body[sw1_end_pos : sw_matches[1].start()]
+                m_dt = re.search(r"atomicAdd\s*\(\s*&__bean_grp_done_tiles\s*\[\s*__claimed_grp\s*\]\s*,\s*1u\s*\)", between_sw)
+                m_tf = re.search(r"__threadfence\s*\(\s*\)\s*;", between_sw)
+                has_release_fence_region = bool(
+                    m_dt is not None
+                    and m_tf is not None
+                    and m_tf.start() < m_dt.start()
+                    and "if ((int)__done_t == __rg_ntiles[__claimed_grp])" in _norm_ws(between_sw)
+                )
+                if not has_release_fence_region:
+                    issues.append(f"Region {reg['region_idx']} missing __threadfence() before atomicAdd(__bean_grp_done_tiles)")
+
+                # Verify `atomicAdd(__bean_total_groups_done, 1u)` after switch #2
+                sw2_end_pos = loop_body.find("{", sw_matches[1].end()) + len(sw2_blk)
+                after_sw2 = loop_body[sw2_end_pos:]
+                if "atomicAdd(__bean_total_groups_done, 1u)" not in _norm_ws(after_sw2) or "__threadfence();" not in after_sw2:
+                    rq_all_structure_ok = False
+                    issues.append(f"Region {reg['region_idx']} missing __threadfence() + atomicAdd(__bean_total_groups_done, 1u)")
+
+                # Parse Switch #2 (successor publications per local group `gi`)
+                sw2_in = sw2_blk[1:-1]
+                published_succs_by_local: Dict[int, List[int]] = {gi: [] for gi in range(exp_G)}
+                for cm2 in re.finditer(r"case\s+(\d+)\s*:", sw2_in):
+                    gi_c = int(cm2.group(1))
+                    cblk2 = _extract_brace_body(sw2_in, cm2.end())
+                    if cblk2 is None or gi_c >= exp_G:
                         continue
-                    nid = op_cands[0]
-                    call_args_ok = False
+                    c2_in = cblk2[1:-1]
+                    for dm in re.finditer(
+                        r"if\s*\(\s*atomicAdd\s*\(\s*&__bean_grp_done_deps\s*\[\s*(\d+)\s*\]\s*,\s*1u\s*\)\s*\+\s*1u\s*==\s*\(\s*unsigned\s+int\s*\)\s*__rg_init_indeg\s*\[\s*(\d+)\s*\]\s*\)",
+                        c2_in,
+                    ):
+                        s1, s2 = int(dm.group(1)), int(dm.group(2))
+                        if s1 != s2 or _has_spurious_control_guard_before(c2_in, dm.start()):
+                            continue
+                        pub_blk = _extract_brace_body(c2_in, dm.end())
+                        if pub_blk is None:
+                            continue
+                        pn = _norm_ws(pub_blk)
+                        if (
+                            f"atomicAdd({q_tail_name}, 1u)" in pn
+                            and "__threadfence();" in pn
+                            and f"bean_mega_st_release_u32(&{q_arr_name}[__qslot], (unsigned int)({s1} + 1))" in pn
+                        ):
+                            published_succs_by_local[gi_c].append(s1)
 
-                matched_nids.add(nid)
-                # Verify grid expressions match BOTH resolved grid AND required lowered grid!
-                exp_g = resolved_grids[nid]
-                req_g = req_grids[nid]
-                node_tile_loop_ok = tile_loop_ok
-                if gx_s != _c_grid(exp_g[0]) or gy_s != _c_grid(exp_g[1]) or gz_s != _c_grid(exp_g[2]):
-                    node_tile_loop_ok = False
-                    issues.append(f"Node {nid} grid mismatch in emitted CUDA: ({gx_s},{gy_s},{gz_s}) != {exp_g}")
-                if _parse_cpp_expr(gx_s) is None or _parse_cpp_expr(gy_s) is None or _parse_cpp_expr(gz_s) is None:
-                    node_tile_loop_ok = False
-                    issues.append(f"Node {nid} malformed grid expression in emitted CUDA: ({gx_s},{gy_s},{gz_s})")
+                # Build parsed ReadyQueueGroup records for this region
+                ggids = reg["global_group_ids"]
+                for gi in range(exp_G):
+                    g_glob = ggids[gi]
+                    preds_glob = [ggids[p] for p in reg["g_preds"][gi]]
+                    succs_glob = [ggids[s] for s in reg["g_succs"][gi]]
+                    pub_local = sorted(set(published_succs_by_local[gi]))
+                    rq_groups_parsed.append({
+                        "group_id": g_glob,
+                        "region_idx": int(reg["region_idx"]),
+                        "init_in_degree": len(preds_glob),
+                        "pred_groups": preds_glob,
+                        "succ_groups": succs_glob,
+                        "emitted_in_degree": int(init_indegs_p[gi]),
+                        "emitted_succ_count": len(pub_local),
+                        "emitted_has_fence": has_release_fence_region,
+                        "emitted_unique_claim": unique_claim_ok,
+                    })
 
-                # Verify unguarded `__syncthreads();` and unguarded `bean_mega_signal_counter` AFTER call!
-                after_call = ib_inner[cpar[1] + 1 :]
-                sync_m = re.search(r"__syncthreads\s*\(\s*\)\s*;", after_call)
-                if sync_m is None or _has_spurious_control_guard_before(after_call, sync_m.start()):
-                    node_tile_loop_ok = False
-                    call_guarded = True
-
-                emitted_signals: List[int] = []
-                for sm in re.finditer(r"bean_mega_signal_counter\s*\(", after_call):
-                    if _has_spurious_control_guard_before(after_call, sm.start()):
-                        call_guarded = True
-                        issues.append(f"Node {nid} wraps bean_mega_signal_counter in spurious control guard")
+                # Parse Switch #1 (tile invocations per local group `gi`)
+                sw1_in = sw1_blk[1:-1]
+                for cm1 in re.finditer(r"case\s+(\d+)\s*:", sw1_in):
+                    gi_c = int(cm1.group(1))
+                    cblk1 = _extract_brace_body(sw1_in, cm1.end())
+                    if cblk1 is None or gi_c >= exp_G:
                         continue
-                    spar = _extract_balanced_parens(after_call, sm.end() - 1)
-                    if spar is None:
-                        continue
-                    sargs = _split_top_level_args(spar[0])
-                    if len(sargs) == 2 and _norm_ws(sargs[0]) == "__mega_counters" and sargs[1].strip().isdigit():
-                        emitted_signals.append(int(sargs[1].strip()))
+                    c1_in = cblk1[1:-1]
+                    g_glob = ggids[gi_c]
+                    pub_glob = [ggids[s] for s in sorted(set(published_succs_by_local[gi_c])) if s < exp_G]
+                    for ibs, _ibe, iblk in _extract_top_level_brace_blocks(c1_in):
+                        ib_guarded = dispatch_guarded or _has_spurious_control_guard_before(c1_in, ibs)
+                        _parse_inner_node_block(
+                            iblk[1:-1],
+                            parent_guarded=ib_guarded,
+                            in_lp_flag=in_lp,
+                            cur_lp_obj=cur_lp,
+                            gx_s=gx_arr_p[gi_c],
+                            gy_s=gy_arr_p[gi_c],
+                            gz_s=gz_arr_p[gi_c],
+                            tile_loop_ok=(not dispatch_guarded) and has_uniform_exit and unique_claim_ok,
+                            coords_unpack_ok=coords_unpack_ok,
+                            emitted_waits=emitted_xregion_waits,
+                            fusion_gid_parsed=g_glob,
+                            rq_publish_gids=pub_glob,
+                            rq_has_fence=has_release_fence_region,
+                        )
 
-                for lp_p in layer_loops_parsed:
-                    if lp_p["barrier_counter_id"] in emitted_signals and cur_lp is not None and lp_p["loop_id"] == cur_lp.loop_id:
-                        lp_p["emitted_layer_barrier_signal"] = True
+        if reg_cursor != len(regions):
+            rq_all_structure_ok = False
+            issues.append(f"Parsed {reg_cursor} {scheduling_mode} regions != expected {len(regions)}")
 
-                parsed_stages.append({
-                    "exec_order": exec_order,
-                    "node_id": nid,
-                    "op_name": op_called,
-                    "in_layer_loop": in_lp,
-                    "tile_loop_covers_all_tiles": node_tile_loop_ok,
-                    "coords_match_tile_lin": coords_ok,
-                    "call_args_match_graph": call_args_ok,
-                    "no_spurious_control_guards": (not call_guarded),
-                    "fallback_kernel_valid": bool(fallback_valid_by_nid.get(nid, False)),
-                    "emitted_waits": emitted_waits,
-                    "emitted_signals": emitted_signals,
-                })
-                exec_order += 1
+        total_g = sum(len(r["groups"]) for r in regions)
+        parsed_rq_spec = {
+            "queue_cap": rq_total_cap if rq_all_caps_ok else 0,
+            "num_groups": total_g,
+            "is_work_steal": (scheduling_mode == "work_steal"),
+            "ws_lanes": rq_ws_lanes,
+            "has_distinct_work_steal_loop": rq_all_ws_distinct_ok,
+            "has_ready_queue_structure": rq_all_structure_ok,
+            "has_acquire_release_sync": has_acq_rel_u32,
+            "groups": rq_groups_parsed,
+        }
 
     if len(parsed_stages) != len(topo):
         missing = sorted(set(topo) - matched_nids)
@@ -1721,6 +2154,9 @@ def parse_emitted_mega_cuda(
         layer_loop_parsed=layer_loop_parsed,
         layer_loops_parsed=layer_loops_parsed,
         issues=tuple(issues),
+        parsed_smem_variants=parsed_smem_variants,
+        parsed_smem_bytes=parsed_smem_bytes,
+        parsed_ready_queue_spec=parsed_rq_spec,
     )
 
 
@@ -1785,6 +2221,37 @@ def _compute_sym_ranks_and_hb(
     return ranks, hb_pairs, True
 
 
+def _compute_rq_group_ranks(rq_spec: Dict[str, Any]) -> List[int]:
+    """Compute topological rank witness over fusion-group DAG for `SymReadyQueueSpec`."""
+    n = int(rq_spec.get("num_groups", 0))
+    if n <= 0:
+        return []
+    adj: List[Set[int]] = [set() for _ in range(n)]
+    indeg: List[int] = [0] * n
+    for g in rq_spec.get("groups", ()):
+        u = int(g["group_id"])
+        for s in g.get("succ_groups", ()):
+            v = int(s)
+            if 0 <= u < n and 0 <= v < n and v not in adj[u]:
+                adj[u].add(v)
+                indeg[v] += 1
+    q = [i for i in range(n) if indeg[i] == 0]
+    topo: List[int] = []
+    while q:
+        u = q.pop(0)
+        topo.append(u)
+        for v in sorted(adj[u]):
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                q.append(v)
+    if len(topo) != n:
+        return [0] * n
+    ranks = [0] * n
+    for r, g in enumerate(topo):
+        ranks[g] = r
+    return ranks
+
+
 def build_symbolic_mega_lean_cert(
     *,
     graph_fingerprint: str,
@@ -1805,6 +2272,8 @@ def build_symbolic_mega_lean_cert(
     layer_loops_parsed: Optional[Sequence[Dict[str, Any]]] = None,
     required_buf_param_counts: Optional[Dict[int, int]] = None,
     structural_only: bool = False,
+    max_tile_smem_bytes: int = 0,
+    ready_queue_spec: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Serialize a compact O(|V| + |E|) `SymbolicMegaCert` into Lean 4 syntax."""
     mode_map = {
@@ -1911,7 +2380,12 @@ def build_symbolic_mega_lean_cert(
             f"physBufId := {int(e['phys_buf_id'])}, "
             f"version := {int(e['version'])}, "
             f"counterId := {int(e['counter_id'])}, "
-            f"waitMultKind := {wmk}"
+            f"waitMultKind := {wmk}, "
+            f"smemHandoff := {_lean_bool(bool(e.get('smem_handoff', False)))}, "
+            f"smemSliceOffset := {int(e.get('smem_slice_offset', 0))}, "
+            f"smemSliceBytes := {int(e.get('smem_slice_bytes', 0))}, "
+            f"smemHandoffSafe := {_lean_bool(bool(e.get('smem_handoff_safe', True)))}, "
+            f"smemFusionGroup := {int(e.get('smem_fusion_group', 0))}"
             " }"
         )
 
@@ -1954,6 +2428,8 @@ def build_symbolic_mega_lean_cert(
     def _fmt_ps(ps: Dict[str, Any]) -> str:
         waits_s = ", ".join(_fmt_wait_entry(w) for w in ps["emitted_waits"])
         sigs_s = ", ".join(str(int(cid)) for cid in ps["emitted_signals"])
+        sm_offs_s = ", ".join(str(int(o)) for o in ps.get("emitted_smem_handoff_offs", ()))
+        rq_pub_s = ", ".join(str(int(g)) for g in ps.get("emitted_ready_queue_publish", ()))
         return (
             "{ "
             f"execOrder := {int(ps['exec_order'])}, "
@@ -1966,7 +2442,12 @@ def build_symbolic_mega_lean_cert(
             f"noSpuriousControlGuards := {_lean_bool(bool(ps.get('no_spurious_control_guards', True)))}, "
             f"fallbackKernelValid := {_lean_bool(bool(ps.get('fallback_kernel_valid', True)))}, "
             f"emittedWaits := [{waits_s}], "
-            f"emittedSignals := [{sigs_s}]"
+            f"emittedSignals := [{sigs_s}], "
+            f"emittedSmemHandoffOffs := [{sm_offs_s}], "
+            f"emittedPostTileBarrier := {_lean_bool(bool(ps.get('emitted_post_tile_barrier', True)))}, "
+            f"emittedReadyQueuePublish := [{rq_pub_s}], "
+            f"emittedReleaseFence := {_lean_bool(bool(ps.get('emitted_release_fence', True)))}, "
+            f"fusionGroupId := {int(ps.get('fusion_group_id', 0))}"
             " }"
         )
 
@@ -2006,6 +2487,42 @@ def build_symbolic_mega_lean_cert(
 
     loops_s = "[" + ", ".join(_fmt_loop(i, lp) for i, lp in enumerate(loops_list)) + "]"
 
+    if ready_queue_spec is None:
+        rq_s = "none"
+    else:
+        rq_ranks = _compute_rq_group_ranks(ready_queue_spec)
+        def _fmt_rqg(g: Dict[str, Any]) -> str:
+            preds_s = ", ".join(str(int(p)) for p in g.get("pred_groups", ()))
+            succs_s = ", ".join(str(int(s)) for s in g.get("succ_groups", ()))
+            return (
+                "{ "
+                f"groupId := {int(g['group_id'])}, "
+                f"regionIdx := {int(g.get('region_idx', 0))}, "
+                f"initInDegree := {int(g['init_in_degree'])}, "
+                f"predGroups := [{preds_s}], "
+                f"succGroups := [{succs_s}], "
+                f"emittedInDegree := {int(g['emitted_in_degree'])}, "
+                f"emittedSuccCount := {int(g['emitted_succ_count'])}, "
+                f"emittedHasFence := {_lean_bool(bool(g['emitted_has_fence']))}, "
+                f"emittedUniqueClaim := {_lean_bool(bool(g['emitted_unique_claim']))}"
+                " }"
+            )
+        rq_groups_s = "[" + ", ".join(_fmt_rqg(g) for g in ready_queue_spec.get("groups", ())) + "]"
+        rq_ranks_s = "[" + ", ".join(str(r) for r in rq_ranks) + "]"
+        rq_s = (
+            "some { "
+            f"queueCap := {int(ready_queue_spec['queue_cap'])}, "
+            f"numGroups := {int(ready_queue_spec['num_groups'])}, "
+            f"isWorkSteal := {_lean_bool(bool(ready_queue_spec['is_work_steal']))}, "
+            f"wsLanes := {int(ready_queue_spec.get('ws_lanes', 0))}, "
+            f"hasDistinctWorkStealLoop := {_lean_bool(bool(ready_queue_spec.get('has_distinct_work_steal_loop', False)))}, "
+            f"hasReadyQueueStructure := {_lean_bool(bool(ready_queue_spec.get('has_ready_queue_structure', False)))}, "
+            f"hasAcquireReleaseSync := {_lean_bool(bool(ready_queue_spec.get('has_acquire_release_sync', False)))}, "
+            f"groups := {rq_groups_s}, "
+            f"groupRanks := {rq_ranks_s}"
+            " }"
+        )
+
     lines = [
         "import Bean.Verified.MegaSound",
         "open Bean.Verified.MegaSound",
@@ -2027,7 +2544,9 @@ def build_symbolic_mega_lean_cert(
         f"  emittedHasAcquireWait := {_lean_bool(emitted_has_acquire_wait)},",
         "  stageRanks := [" + ", ".join(str(r) for r in ranks) + "],",
         "  stageHBPairs := [" + ", ".join(f"({u}, {v})" for u, v in hb_pairs) + "],",
-        f"  layerLoops := {loops_s}",
+        f"  layerLoops := {loops_s},",
+        f"  maxTileSmemBytes := {int(max_tile_smem_bytes)},",
+        f"  readyQueueSpec := {rq_s}",
         "}",
         "",
     ]
@@ -2129,7 +2648,14 @@ def verify_mega_end_to_end_strict(
          in which case `strict_complete` is ALWAYS `False` and `verification_scope` starts with `"partial_"`!).
     """
     from concurrent.futures import ThreadPoolExecutor
-    from bean_mega_emit import _build_symbolic_stage_tables, _lower_unique_ops, _resolve_node_grid_exprs
+    from bean_mega_emit import (
+        _build_symbolic_stage_tables,
+        _lower_unique_ops,
+        _partition_graph_regions,
+        _plan_tile_local_smem_handoff,
+        _resolve_node_grid_exprs,
+        _validate_layer_loops_structure,
+    )
     from bean_verify_strict import verify_ml_strict
 
     t0 = time.perf_counter()
@@ -2143,6 +2669,22 @@ def verify_mega_end_to_end_strict(
             graph, envelope, arch=arch
         )
         resolved_grids = _resolve_node_grid_exprs(graph, tile_modules)
+        loop_by_node, _loop_order, _ordered_loops = _validate_layer_loops_structure(graph, topo)
+        regions, node_to_global_gid = _partition_graph_regions(topo, loop_by_node, graph.edges)
+        handoff_info = _plan_tile_local_smem_handoff(
+            graph,
+            dims,
+            topo,
+            tile_modules,
+            tile_contracts,
+            resolved_grids,
+            graph.edges,
+            regions,
+            node_to_global_gid,
+            envelope,
+            scheduling_mode,
+            enable_tile_local_smem_handoff=True,
+        )
         (
             sym_stages,
             sym_edges,
@@ -2191,7 +2733,7 @@ def verify_mega_end_to_end_strict(
                 f"({se.get('tile_local_proof_status')}): {'; '.join(se.get('tile_local_issues', ()))}"
             )
 
-    # 1. Parse ACTUAL emitted CUDA persistent megakernel
+    # 1. Parse ACTUAL emitted CUDA persistent megakernel (including P1-9 SMEM handoff & P1-10 ready-queue/work-steal)
     parsed = parse_emitted_mega_cuda(
         cu_src,
         graph,
@@ -2199,10 +2741,52 @@ def verify_mega_end_to_end_strict(
         resolved_grids,
         scheduling_mode=scheduling_mode,
         expected_block_threads=int(envelope.block_threads),
+        expected_node_param_smem=handoff_info["node_param_smem"],
     )
     errors.extend(parsed.issues)
 
-    # 2. Extract ACTUAL `<op>_tile` bodies from `cu_src` and run `verify_ml_strict` directly on them!
+    # Populate P1-9 SMEM handoff edge metadata bound to ACTUAL parsed SMEM offsets in `cu_src`!
+    parsed_by_nid = {ps["node_id"]: ps for ps in parsed.parsed_stages}
+    edge_plans = handoff_info["edge_plans"]
+    for se in sym_edges:
+        eid = str(se["edge_id"])
+        hp = edge_plans.get(eid)
+        p_nid = str(se["prod_node_id"])
+        c_nid = str(se["cons_node_id"])
+        p_ps = parsed_by_nid.get(p_nid)
+        c_ps = parsed_by_nid.get(c_nid)
+        p_used_smem = bool(p_ps and p_ps.get("emitted_smem_handoff_offs"))
+        c_used_smem = bool(c_ps and c_ps.get("emitted_smem_handoff_offs"))
+        if hp and hp.get("smem_handoff", False) and (p_used_smem or c_used_smem):
+            planned_off = int(hp["smem_slice_offset"])
+            # Bind to ACTUAL parsed offset if present (catches overflowed/mutated `__bean_mega_smem + <off>` in Lean!)
+            actual_off = planned_off
+            if p_ps and p_ps.get("emitted_smem_handoff_offs"):
+                if planned_off not in p_ps["emitted_smem_handoff_offs"]:
+                    actual_off = int(p_ps["emitted_smem_handoff_offs"][0])
+            se["smem_handoff"] = True
+            se["smem_slice_offset"] = actual_off
+            se["smem_slice_bytes"] = int(hp["smem_slice_bytes"])
+            se["smem_handoff_safe"] = True
+            se["smem_fusion_group"] = int(hp["fusion_group_id"])
+        elif p_used_smem or c_used_smem:
+            # Emitted CUDA attempted SMEM handoff on an ineligible edge -> fail closed in Lean!
+            raw_off = int((p_ps or c_ps)["emitted_smem_handoff_offs"][0])
+            se["smem_handoff"] = True
+            se["smem_slice_offset"] = raw_off
+            se["smem_slice_bytes"] = int(hp.get("smem_slice_bytes", 16)) if hp else 16
+            se["smem_handoff_safe"] = False
+            se["smem_fusion_group"] = int(node_to_global_gid.get(p_nid, 0))
+            errors.append(f"Emitted CUDA uses SMEM handoff on ineligible edge {eid!r}")
+        else:
+            se["smem_handoff"] = False
+            se["smem_slice_offset"] = 0
+            se["smem_slice_bytes"] = 0
+            se["smem_handoff_safe"] = True
+            se["smem_fusion_group"] = int(node_to_global_gid.get(p_nid, 0))
+
+    # 2. Extract ACTUAL `<op>_tile` bodies (AND any emitted P1-9 `<op>__smem_<params>_tile` variants!)
+    #    from `cu_src` and run `verify_ml_strict` directly on ALL of them!
     unique_ops = graph.unique_op_nodes()
     extracted_tiles: Dict[str, Tuple[Optional[str], Optional[str], List[str]]] = {}
     for op_name in sorted(unique_ops.keys()):
@@ -2210,6 +2794,18 @@ def verify_mega_end_to_end_strict(
         recon_cu, body_sha, t_issues = reconstruct_standalone_from_extracted_tile(cu_src, op_name, km)
         extracted_tiles[op_name] = (recon_cu, body_sha, t_issues)
         errors.extend(t_issues)
+
+    extracted_smem_variants: Dict[str, Tuple[str, Optional[str], List[str]]] = {}
+    for var_base, (orig_op, smem_ps) in sorted(parsed.parsed_smem_variants.items()):
+        if orig_op not in tile_modules:
+            errors.append(f"Unknown base op {orig_op!r} for SMEM-handoff tile {var_base}")
+            continue
+        _, orig_km = tile_modules[orig_op]
+        recon_sm, _sha_sm, sm_issues = reconstruct_standalone_from_extracted_tile(
+            cu_src, orig_op, orig_km, fn_name_override=var_base, expected_smem_params=smem_ps
+        )
+        extracted_smem_variants[var_base] = (orig_op, recon_sm, sm_issues)
+        errors.extend(sm_issues)
 
     per_tile_strict: Dict[str, bool] = {}
     if verify_tiles_strict_v1:
@@ -2221,11 +2817,24 @@ def verify_mega_end_to_end_strict(
             res = verify_ml_strict(prog, km, recon_cu, kernel_name=op_name)
             return op_name, bool(res.ok), str(res.error or "")
 
-        with ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_ops)))) as pool:
+        def _run_smem_variant_strict(var_base: str) -> Tuple[str, bool, str]:
+            orig_op, recon_sm, sm_iss = extracted_smem_variants[var_base]
+            prog, orig_km = tile_modules[orig_op]
+            if recon_sm is None or sm_iss:
+                return var_base, False, "; ".join(sm_iss) or "SMEM tile extraction failed"
+            res = verify_ml_strict(prog, orig_km, recon_sm, kernel_name=orig_op)
+            return var_base, bool(res.ok), str(res.error or "")
+
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_ops) + len(extracted_smem_variants)))) as pool:
             for op_name, ok, err in pool.map(_run_tile_strict, sorted(unique_ops.keys())):
                 per_tile_strict[op_name] = ok
                 if not ok:
                     errors.append(f"Tile {op_name} extracted from emitted CUDA failed strict_v1: {err[:240]}")
+            for var_base, ok, err in pool.map(_run_smem_variant_strict, sorted(extracted_smem_variants.keys())):
+                orig_op = extracted_smem_variants[var_base][0]
+                if not ok:
+                    per_tile_strict[orig_op] = False
+                    errors.append(f"SMEM-handoff tile {var_base} extracted from emitted CUDA failed strict_v1: {err[:240]}")
     else:
         # NEVER fabricate `strictV1Passed = True` when per-tile verification was skipped (P0-3)!
         for op_name in sorted(unique_ops.keys()):
@@ -2241,8 +2850,8 @@ def verify_mega_end_to_end_strict(
     ptx_dict: Optional[Dict[str, Any]] = None
     actual_regs = 0
     actual_spill = 0
-    required_smem = max((int(c["smem_bytes"]) for c in tile_contracts.values()), default=0)
-    required_smem = ((required_smem + 127) // 128) * 128
+    max_tile_smem_aligned = int(handoff_info["max_tile_smem_bytes"])
+    required_smem = max(max_tile_smem_aligned, int(parsed.parsed_smem_bytes))
     actual_smem = required_smem
     ptxas_inspected = False
     if run_ptxas:
@@ -2332,6 +2941,8 @@ def verify_mega_end_to_end_strict(
         layer_loops_parsed=parsed.layer_loops_parsed,
         required_buf_param_counts=req_param_counts,
         structural_only=is_partial_mode,
+        max_tile_smem_bytes=max_tile_smem_aligned,
+        ready_queue_spec=parsed.parsed_ready_queue_spec,
     )
     lean_res = verify_mega_lean_cert(
         lean_src,

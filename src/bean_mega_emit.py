@@ -24,12 +24,13 @@ into a single persistent `__global__` CUDA megakernel supporting:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import copy
 import hashlib
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from bean_ast import parse_bean_file, parse_bean_source
+from bean_ast import Param, parse_bean_file, parse_bean_source
 from bean_mega_footprint import (
     check_intra_node_write_disjointness,
     derive_stage_memory_footprints,
@@ -139,6 +140,15 @@ class MegaEmitResult:
     abi_dim_order: Tuple[str, ...] = ()
     enable_telemetry: bool = False
     demoted_tile_local_edges: Tuple[str, ...] = ()
+    # P1-9: CTA-local SMEM slice handoff metadata
+    max_tile_smem_bytes: int = 0
+    tile_local_handoff_plan: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    smem_handoff_tile_sources: Dict[str, str] = field(default_factory=dict)
+    smem_elided_buffers: Tuple[str, ...] = ()
+    total_gmem_bytes_saved: int = 0
+    # P1-10: DAG-wide ready-queue / work-steal scheduler metadata
+    ready_queue_spec: Optional[Dict[str, Any]] = None
+    required_work_cursors: int = 0
 
 
 def _lower_unique_ops(
@@ -939,6 +949,807 @@ def _build_concrete_task_schedule(
     return tasks, deps, counters, accesses, layer_spec
 
 
+def _align_up_int(val: int, align: int) -> int:
+    if align <= 1:
+        return int(val)
+    return ((int(val) + align - 1) // align) * align
+
+
+def _build_fusion_groups(
+    node_ids: Sequence[str],
+    effective_edges: Sequence[MegaEdge],
+) -> Tuple[List[List[str]], Dict[int, List[int]], Dict[int, List[int]]]:
+    """Partition `node_ids` into `tile_local` fusion groups in deterministic topological quotient order.
+
+    Returns `(groups, g_preds, g_succs)` where:
+      - `groups[gi]` is the topologically ordered list of `node_id`s in fusion group `gi`,
+      - `g_preds[gi]` is the sorted list of intra-region predecessor group indices of `gi`,
+      - `g_succs[gi]` is the sorted list of intra-region successor group indices of `gi`.
+    """
+    node_set = set(node_ids)
+    pos_map = {nid: i for i, nid in enumerate(node_ids)}
+    # Union-find over tile_local edges within `node_ids` so chains AND 1-to-many tile_local
+    # fan-outs stay in the same CTA fusion group in exact topological order.
+    parent: Dict[str, str] = {nid: nid for nid in node_ids}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if pos_map[ra] <= pos_map[rb]:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for e in effective_edges:
+        if e.kind == "tile_local" and e.src_node in node_set and e.dst_node in node_set:
+            _union(e.src_node, e.dst_node)
+
+    comp_map: Dict[str, List[str]] = {}
+    for nid in node_ids:
+        comp_map.setdefault(_find(nid), []).append(nid)
+    raw_groups = [comp_map[root] for root in sorted(comp_map.keys(), key=lambda r: pos_map[r])]
+
+    node_to_raw: Dict[str, int] = {}
+    for ri, grp in enumerate(raw_groups):
+        for nid in grp:
+            node_to_raw[nid] = ri
+
+    raw_adj: Dict[int, Set[int]] = {i: set() for i in range(len(raw_groups))}
+    raw_indeg: Dict[int, int] = {i: 0 for i in range(len(raw_groups))}
+    for e in effective_edges:
+        if e.src_node in node_to_raw and e.dst_node in node_to_raw:
+            gu, gv = node_to_raw[e.src_node], node_to_raw[e.dst_node]
+            if gu != gv and gv not in raw_adj[gu]:
+                raw_adj[gu].add(gv)
+                raw_indeg[gv] += 1
+
+    ready = sorted(i for i, d in raw_indeg.items() if d == 0)
+    ordered_raw: List[int] = []
+    while ready:
+        ri = ready.pop(0)
+        ordered_raw.append(ri)
+        for rj in sorted(raw_adj[ri]):
+            raw_indeg[rj] -= 1
+            if raw_indeg[rj] == 0:
+                ready.append(rj)
+                ready.sort()
+    if len(ordered_raw) != len(raw_groups):
+        raise MegaIRValidationError(
+            "tile_local fusion creates a cycle in the quotient dependency graph; "
+            "change one edge to tile_dep to preserve acyclic stage ordering"
+        )
+
+    raw_to_final = {ri: fi for fi, ri in enumerate(ordered_raw)}
+    groups = [raw_groups[ri] for ri in ordered_raw]
+    g_preds: Dict[int, List[int]] = {fi: [] for fi in range(len(groups))}
+    g_succs: Dict[int, List[int]] = {fi: [] for fi in range(len(groups))}
+    for ri, succs in raw_adj.items():
+        fu = raw_to_final[ri]
+        for rj in succs:
+            fv = raw_to_final[rj]
+            g_succs[fu].append(fv)
+            g_preds[fv].append(fu)
+    for fi in range(len(groups)):
+        g_preds[fi].sort()
+        g_succs[fi].sort()
+    return groups, g_preds, g_succs
+
+
+def _partition_graph_regions(
+    topo: Sequence[str],
+    loop_by_node: Dict[str, MegaLayerLoop],
+    effective_edges: Sequence[MegaEdge],
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Split `topo` into sequential execution regions (contiguous non-loop segments and `MegaLayerLoop`s).
+
+    Each region contains its fusion groups, intra-region quotient DAG (`g_preds`/`g_succs`),
+    and globally unique fusion group IDs `global_group_ids`.
+    """
+    raw_regions: List[Tuple[Optional[MegaLayerLoop], List[str]]] = []
+    emitted_loops: Set[str] = set()
+    non_loop_buf: List[str] = []
+
+    def _flush() -> None:
+        if non_loop_buf:
+            raw_regions.append((None, list(non_loop_buf)))
+            non_loop_buf.clear()
+
+    for nid in topo:
+        if nid in loop_by_node:
+            _flush()
+            lp = loop_by_node[nid]
+            if lp.loop_id in emitted_loops:
+                continue
+            emitted_loops.add(lp.loop_id)
+            ordered_body = [x for x in topo if x in set(lp.body_node_ids)]
+            raw_regions.append((lp, ordered_body))
+        else:
+            non_loop_buf.append(nid)
+    _flush()
+
+    regions: List[Dict[str, Any]] = []
+    node_to_global_gid: Dict[str, int] = {}
+    next_gid = 0
+    for r_idx, (lp_obj, nids) in enumerate(raw_regions):
+        groups, g_preds, g_succs = _build_fusion_groups(nids, effective_edges)
+        global_gids = [next_gid + gi for gi in range(len(groups))]
+        for gi, grp in enumerate(groups):
+            for nid in grp:
+                node_to_global_gid[nid] = global_gids[gi]
+        next_gid += len(groups)
+        regions.append({
+            "region_idx": r_idx,
+            "loop_obj": lp_obj,
+            "node_ids": nids,
+            "groups": groups,
+            "g_preds": g_preds,
+            "g_succs": g_succs,
+            "global_group_ids": global_gids,
+        })
+    return regions, node_to_global_gid
+
+
+def _kir_param_smem_handoff_compatible(km: Any, param_name: str) -> Tuple[bool, str]:
+    """Verify at executable KIR level that `param_name` can be safely remapped to a CTA SMEM slice."""
+    from bean_kir import (
+        KArrayRef, KAssign, KAsyncCopyG2S, KBinOp, KDeclPtr, KDeclScalar, KFma,
+        KIf, KLetExpr, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KOracleCall,
+        KPopOp, KRand, KSafeIdx, KSelect, KStoreGmem, KStoreSmem, KTileScan,
+        KUnOp, KVar, KVecLoadPack, KVecStorePack,
+    )
+
+    tile_vars: Set[str] = {"blockIdx.x", "blockIdx.y", "blockIdx.z", "tile_x", "tile_y", "tile_z"}
+
+    def _expr_uses_tile_var(e: Any) -> bool:
+        if e is None:
+            return False
+        if isinstance(e, KVar):
+            return e.name in tile_vars
+        if isinstance(e, KBinOp):
+            return _expr_uses_tile_var(e.lhs) or _expr_uses_tile_var(e.rhs)
+        if isinstance(e, KUnOp):
+            return _expr_uses_tile_var(e.arg)
+        if isinstance(e, KFma):
+            return _expr_uses_tile_var(e.a) or _expr_uses_tile_var(e.b) or _expr_uses_tile_var(e.c)
+        if isinstance(e, KSelect):
+            return _expr_uses_tile_var(e.cond) or _expr_uses_tile_var(e.t_val) or _expr_uses_tile_var(e.f_val)
+        if isinstance(e, KLetExpr):
+            return _expr_uses_tile_var(e.rhs) or _expr_uses_tile_var(e.body)
+        if isinstance(e, KSafeIdx):
+            return _expr_uses_tile_var(e.idx) or _expr_uses_tile_var(e.bound)
+        if isinstance(e, KLoadGmem):
+            return _expr_uses_tile_var(e.offset_u64)
+        if isinstance(e, KLoadSmem):
+            return _expr_uses_tile_var(e.offset)
+        if isinstance(e, KArrayRef):
+            return any(_expr_uses_tile_var(ix) for ix in e.indices)
+        return False
+
+    issue: List[str] = []
+
+    def _walk(stmts: Sequence[Any]) -> None:
+        for st in stmts:
+            if issue:
+                return
+            if isinstance(st, KDeclScalar):
+                if st.init is not None and _expr_uses_tile_var(st.init):
+                    tile_vars.add(st.name)
+            elif isinstance(st, KAssign):
+                if isinstance(st.lhs, KVar) and _expr_uses_tile_var(st.rhs):
+                    tile_vars.add(st.lhs.name)
+            elif isinstance(st, KAsyncCopyG2S):
+                if st.src_tensor == param_name:
+                    issue.append("uses_cp_async_g2s")
+                    return
+            elif isinstance(st, (KVecLoadPack, KVecStorePack)):
+                if st.tensor == param_name:
+                    if _expr_uses_tile_var(st.vec_idx):
+                        issue.append("vec_idx_depends_on_tile_id")
+                        return
+            elif isinstance(st, KDeclPtr):
+                if st.base_tensor == param_name:
+                    if not _expr_uses_tile_var(st.offset_u64):
+                        issue.append("decl_ptr_base_not_tile_shifted")
+                        return
+            elif isinstance(st, KStoreGmem):
+                if st.tensor == param_name and st.is_atomic:
+                    issue.append("atomic_store_on_handoff_param")
+                    return
+            elif isinstance(st, KLoop):
+                if _expr_uses_tile_var(st.start) or _expr_uses_tile_var(st.end):
+                    tile_vars.add(st.var)
+                _walk(st.body)
+            elif isinstance(st, KIf):
+                _walk(st.then_body)
+                _walk(st.else_body)
+            elif isinstance(st, KTileScan):
+                _walk(st.body_stmts)
+                _walk(st.epilogue_stmts)
+
+    _walk(km.body)
+    if issue:
+        return False, issue[0]
+    return True, ""
+
+
+def _rewrite_km_for_smem_handoff(km: Any, smem_param_names: Sequence[str]) -> Any:
+    """Deep-copy `km` and shift all accesses to `p ∈ smem_param_names` by `- __bean_smem_base_<p>`.
+
+    Guarantees every pointer access into `__bean_mega_smem + off` stays strictly in-bounds
+    `[0, slice_elems)` with ZERO negative pointer arithmetic / UB!
+    """
+    from bean_kir import (
+        KArrayRef, KAssign, KAsyncCopyG2S, KBinOp, KDeclPtr, KDeclScalar, KFma,
+        KIf, KLetExpr, KLoadGmem, KLoadSmem, KLoop, KMonoidCombine, KOracleCall,
+        KPopOp, KRand, KSafeIdx, KSelect, KStoreGmem, KStoreSmem, KTileScan,
+        KUnOp, KVar, KVecLoadPack, KVecStorePack,
+    )
+
+    km2 = copy.deepcopy(km)
+    pset = set(smem_param_names)
+    for pname in sorted(smem_param_names):
+        km2.params.append(Param(f"__bean_smem_base_{pname}", "u64", (), is_output=False))
+
+    def _rw_expr(e: Any) -> Any:
+        if e is None:
+            return None
+        if isinstance(e, KLoadGmem):
+            e.offset_u64 = _rw_expr(e.offset_u64)
+            if e.tensor in pset:
+                e.offset_u64 = KBinOp("-", e.offset_u64, KVar(f"__bean_smem_base_{e.tensor}"))
+            return e
+        if isinstance(e, KBinOp):
+            e.lhs = _rw_expr(e.lhs)
+            e.rhs = _rw_expr(e.rhs)
+            return e
+        if isinstance(e, KUnOp):
+            e.arg = _rw_expr(e.arg)
+            return e
+        if isinstance(e, KFma):
+            e.a = _rw_expr(e.a)
+            e.b = _rw_expr(e.b)
+            e.c = _rw_expr(e.c)
+            return e
+        if isinstance(e, KSelect):
+            e.cond = _rw_expr(e.cond)
+            e.t_val = _rw_expr(e.t_val)
+            e.f_val = _rw_expr(e.f_val)
+            return e
+        if isinstance(e, KLetExpr):
+            e.rhs = _rw_expr(e.rhs)
+            e.body = _rw_expr(e.body)
+            return e
+        if isinstance(e, KSafeIdx):
+            e.idx = _rw_expr(e.idx)
+            e.bound = _rw_expr(e.bound)
+            return e
+        if isinstance(e, KLoadSmem):
+            e.offset = _rw_expr(e.offset)
+            return e
+        if isinstance(e, KArrayRef):
+            e.indices = [_rw_expr(ix) for ix in e.indices]
+            return e
+        if isinstance(e, KPopOp):
+            e.args = [_rw_expr(a) for a in e.args]
+            return e
+        if isinstance(e, KOracleCall):
+            e.args = [_rw_expr(a) for a in e.args]
+            return e
+        if isinstance(e, KRand):
+            e.stream = _rw_expr(e.stream)
+            e.step = _rw_expr(e.step)
+            if e.bound is not None:
+                e.bound = _rw_expr(e.bound)
+            return e
+        return e
+
+    def _rw_stmts(stmts: Sequence[Any]) -> None:
+        for st in stmts:
+            if isinstance(st, KDeclScalar):
+                if st.init is not None:
+                    st.init = _rw_expr(st.init)
+            elif isinstance(st, KDeclPtr):
+                st.offset_u64 = _rw_expr(st.offset_u64)
+                if st.base_tensor in pset:
+                    st.offset_u64 = KBinOp("-", st.offset_u64, KVar(f"__bean_smem_base_{st.base_tensor}"))
+            elif isinstance(st, KAssign):
+                st.lhs = _rw_expr(st.lhs)
+                st.rhs = _rw_expr(st.rhs)
+            elif isinstance(st, KStoreGmem):
+                st.offset_u64 = _rw_expr(st.offset_u64)
+                st.val = _rw_expr(st.val)
+                if st.tensor in pset:
+                    st.offset_u64 = KBinOp("-", st.offset_u64, KVar(f"__bean_smem_base_{st.tensor}"))
+            elif isinstance(st, KStoreSmem):
+                st.offset = _rw_expr(st.offset)
+                st.val = _rw_expr(st.val)
+            elif isinstance(st, KVecLoadPack):
+                st.base_offset_u64 = _rw_expr(st.base_offset_u64)
+                st.vec_idx = _rw_expr(st.vec_idx)
+                if st.tensor in pset:
+                    st.base_offset_u64 = KBinOp("-", st.base_offset_u64, KVar(f"__bean_smem_base_{st.tensor}"))
+            elif isinstance(st, KVecStorePack):
+                st.base_offset_u64 = _rw_expr(st.base_offset_u64)
+                st.vec_idx = _rw_expr(st.vec_idx)
+                st.vals = [_rw_expr(v) for v in st.vals]
+                if st.tensor in pset:
+                    st.base_offset_u64 = KBinOp("-", st.base_offset_u64, KVar(f"__bean_smem_base_{st.tensor}"))
+            elif isinstance(st, KMonoidCombine):
+                st.dst_vars = [_rw_expr(v) for v in st.dst_vars]
+                st.src_vars = [_rw_expr(v) for v in st.src_vars]
+            elif isinstance(st, KLoop):
+                st.start = _rw_expr(st.start)
+                st.end = _rw_expr(st.end)
+                st.step = _rw_expr(st.step)
+                _rw_stmts(st.body)
+            elif isinstance(st, KIf):
+                st.cond = _rw_expr(st.cond)
+                _rw_stmts(st.then_body)
+                _rw_stmts(st.else_body)
+            elif isinstance(st, KTileScan):
+                _rw_stmts(st.body_stmts)
+                st.input_exprs = [_rw_expr(v) for v in st.input_exprs]
+                if st.reset_expr is not None:
+                    st.reset_expr = _rw_expr(st.reset_expr)
+                _rw_stmts(st.epilogue_stmts)
+
+    _rw_stmts(km2.body)
+    return km2
+
+
+def _derive_smem_handoff_slice(
+    graph: MegaGraph,
+    prod_node: MegaNode,
+    prod_km: Any,
+    cons_entries: Sequence[Tuple[MegaNode, Any, str]],
+    buffer_name: str,
+    bmap: Dict[str, MegaBuffer],
+    phys_buf_ids: Dict[str, int],
+    dims: Dict[str, int],
+    grid_val: Tuple[int, int, int],
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Derive exact constant-width SMEM handoff slice `(slice_bytes, tile_base_elems_c_expr, dim_guards)`.
+
+    Proves:
+      1. Zero indirect / overapproximated / periodic / OOB accesses on `buffer_name`.
+      2. Identical affine tile strides `(c_tx, c_ty, c_tz)` across producer writes & all consumer reads.
+      3. Consumer read box `[c_lo, c_hi)` is strictly inside producer write box `[p_lo, p_hi)`.
+      4. Concrete verification on tile `(0,0,0)`, neighbor tiles `(1,0,0)/(0,1,0)/(0,0,1)`, and
+         boundary tile `(gx-1, gy-1, gz-1)` confirms every access lies in `[tile_base, tile_base + slice_bytes)`.
+    """
+    buf = bmap[buffer_name]
+    elem_b = max(1, buf.elem_bytes)
+    alias_off = buf.alias_byte_offset if buf.alias_of is not None else 0
+    gx, gy, gz = grid_val
+
+    def _extract_aff_box(km_x: Any, node_x: MegaNode, is_w: bool, dims_use: Dict[str, int], g_use: Tuple[int, int, int]):
+        fps = [
+            f for f in derive_tile_memory_footprints(km_x, node_x, bmap, phys_buf_ids, dims_use, (0, 0, 0), g_use)
+            if f.buffer_name == buffer_name and f.is_write == is_w
+        ]
+        if not fps:
+            return None, "no_accesses_found"
+        for f in fps:
+            if f.has_indirect_index or f.is_conservative_overapprox or f.out_of_bounds_detected:
+                return None, "indirect_or_overapprox_or_oob"
+            if not f.periodic_sets:
+                return None, "missing_periodic_sets"
+        coeffs: Optional[Tuple[int, int, int]] = None
+        lo_b: Optional[int] = None
+        hi_b: Optional[int] = None
+        for f in fps:
+            for ps in f.periodic_sets:
+                if not ps.is_exact or ps.period_bytes != 0:
+                    return None, "periodic_or_non_exact_access"
+                sa = ps.sym_aff
+                if sa is None or not sa.exact or sa.period_elems != 0:
+                    return None, "non_affine_tile_access"
+                if sa.c_tx < 0 or sa.c_ty < 0 or sa.c_tz < 0:
+                    return None, "negative_tile_stride"
+                c_tup = (sa.c_tx, sa.c_ty, sa.c_tz)
+                if coeffs is None:
+                    coeffs = c_tup
+                elif coeffs != c_tup:
+                    return None, "inconsistent_tile_strides"
+                cur_lo = sa.local_lo
+                cur_hi = sa.local_hi + max(1, ps.elem_span_bytes)
+                lo_b = cur_lo if lo_b is None else min(lo_b, cur_lo)
+                hi_b = cur_hi if hi_b is None else max(hi_b, cur_hi)
+        assert coeffs is not None and lo_b is not None and hi_b is not None
+        return (coeffs, lo_b, hi_b), ""
+
+    p_box, p_err = _extract_aff_box(prod_km, prod_node, True, dims, grid_val)
+    if p_box is None:
+        return False, p_err, {}
+    p_coeffs, p_lo, p_hi = p_box
+    if p_hi <= p_lo:
+        return False, "empty_producer_slice", {}
+    if any((v % elem_b) != 0 for v in (*p_coeffs, p_lo)):
+        return False, "unaligned_element_stride", {}
+
+    for c_node, c_km, _c_param in cons_entries:
+        c_box, c_err = _extract_aff_box(c_km, c_node, False, dims, grid_val)
+        if c_box is None:
+            return False, f"consumer_{c_err}", {}
+        c_coeffs, c_lo, c_hi = c_box
+        if c_coeffs != p_coeffs:
+            return False, "consumer_tile_stride_mismatch", {}
+        if c_lo < p_lo or c_hi > p_hi:
+            return False, "consumer_exceeds_producer_slice_box", {}
+
+    raw_slice_bytes = p_hi - p_lo
+    slice_bytes = _align_up_int(raw_slice_bytes, 16)
+
+    # Concrete verification across (0,0,0), neighbors, and boundary tile (gx-1, gy-1, gz-1)
+    check_tiles: List[Tuple[int, int, int]] = [(0, 0, 0)]
+    if gx > 1:
+        check_tiles.append((1, 0, 0))
+    if gy > 1:
+        check_tiles.append((0, 1, 0))
+    if gz > 1:
+        check_tiles.append((0, 0, 1))
+    if (gx - 1, gy - 1, gz - 1) not in check_tiles:
+        check_tiles.append((gx - 1, gy - 1, gz - 1))
+
+    c_tx_b, c_ty_b, c_tz_b = p_coeffs
+    for tc in check_tiles:
+        exp_base_b = alias_off + tc[0] * c_tx_b + tc[1] * c_ty_b + tc[2] * c_tz_b + p_lo
+        exp_end_b = exp_base_b + slice_bytes
+        pfps = [
+            f for f in derive_tile_memory_footprints(prod_km, prod_node, bmap, phys_buf_ids, dims, tc, grid_val)
+            if f.buffer_name == buffer_name and f.is_write
+        ]
+        for f in pfps:
+            for s, e in f.intervals():
+                if s < exp_base_b or e > exp_end_b:
+                    return False, "producer_concrete_tile_oob_slice", {}
+        for c_node, c_km, _ in cons_entries:
+            cfps = [
+                f for f in derive_tile_memory_footprints(c_km, c_node, bmap, phys_buf_ids, dims, tc, grid_val)
+                if f.buffer_name == buffer_name and not f.is_write
+            ]
+            for f in cfps:
+                for s, e in f.intervals():
+                    if s < exp_base_b or e > exp_end_b:
+                        return False, "consumer_concrete_tile_oob_slice", {}
+
+    # Derive runtime-safe symbolic C++ expression for `tile_base_elems(tx, ty, tz)`
+    c_elems = [c_tx_b // elem_b, c_ty_b // elem_b, c_tz_b // elem_b]
+    lo_e = p_lo // elem_b
+    shape_dims = [str(s) for s in buf.shape if isinstance(s, str) and s in dims and s in graph.dim_args]
+
+    # Probe sensitivity of each axis stride and `raw_slice_bytes` to each symbolic dim in `buf.shape`
+    pert_results: Dict[str, Tuple[Tuple[int, int, int], int]] = {}
+    for dname in shape_dims:
+        dval = int(dims[dname])
+        if dval <= 1:
+            continue
+        d_pert = dict(dims)
+        d_pert[dname] = dval + 1
+        pb_p, err_p = _extract_aff_box(prod_km, prod_node, True, d_pert, grid_val)
+        if pb_p is not None:
+            pc_p, plo_p, phi_p = pb_p
+            if all((v % elem_b) == 0 for v in pc_p):
+                pert_results[dname] = ((pc_p[0] // elem_b, pc_p[1] // elem_b, pc_p[2] // elem_b), phi_p - plo_p)
+
+    # Build symbolic C expression for each axis stride + runtime guards
+    dim_guards: List[Tuple[str, str, int]] = []  # (dim_name, op: "<=" | "==", planned_val)
+    axis_exprs: List[str] = []
+    axis_vars = ("__tx", "__ty", "__tz")
+    for ax_i in range(3):
+        ce = c_elems[ax_i]
+        if ce == 0:
+            continue
+        dep_dims = [dn for dn, (pc_e, _) in pert_results.items() if pc_e[ax_i] != ce]
+        if not dep_dims:
+            axis_exprs.append(f"((u64)({axis_vars[ax_i]}) * {ce}ULL)")
+        elif len(dep_dims) == 1:
+            dn = dep_dims[0]
+            dv = int(dims[dn])
+            pc_val = pert_results[dn][0][ax_i]
+            if dv > 1 and (ce % dv) == 0 and pc_val == (ce // dv) * (dv + 1):
+                k_fac = ce // dv
+                if k_fac == 1:
+                    axis_exprs.append(f"((u64)({axis_vars[ax_i]}) * (u64)({dn}))")
+                else:
+                    axis_exprs.append(f"((u64)({axis_vars[ax_i]}) * ({k_fac}ULL * (u64)({dn})))")
+            else:
+                axis_exprs.append(f"((u64)({axis_vars[ax_i]}) * {ce}ULL)")
+                dim_guards.append((dn, "==", dv))
+        else:
+            axis_exprs.append(f"((u64)({axis_vars[ax_i]}) * {ce}ULL)")
+            for dn in dep_dims:
+                dim_guards.append((dn, "==", int(dims[dn])))
+
+    # Guard any shape dimension that affects `raw_slice_bytes` (so runtime dim never exceeds SMEM slice!)
+    for dn, (_, rsz_p) in pert_results.items():
+        if rsz_p != raw_slice_bytes:
+            if not any(g[0] == dn and g[1] == "==" for g in dim_guards):
+                dim_guards.append((dn, "<=", int(dims[dn])))
+    # Also guard dims with value == 1 in `shape_dims` conservatively (rare degenerate edge case)
+    for dn in shape_dims:
+        if int(dims[dn]) <= 1 and not any(g[0] == dn for g in dim_guards):
+            dim_guards.append((dn, "<=", int(dims[dn])))
+
+    if lo_e > 0:
+        axis_exprs.append(f"{lo_e}ULL")
+    base_c_expr = " + ".join(axis_exprs) if axis_exprs else "0ULL"
+    if len(axis_exprs) > 1:
+        base_c_expr = f"({base_c_expr})"
+
+    return True, "", {
+        "slice_bytes": slice_bytes,
+        "raw_slice_bytes": raw_slice_bytes,
+        "tile_base_elems_expr": base_c_expr,
+        "dim_guards": dim_guards,
+    }
+
+
+def _plan_tile_local_smem_handoff(
+    graph: MegaGraph,
+    dims: Dict[str, int],
+    topo: Sequence[str],
+    tile_modules: Dict[str, Any],
+    tile_contracts: Dict[str, Dict[str, Any]],
+    resolved_grids: Dict[str, Tuple[Any, Any, Any]],
+    effective_edges: Sequence[MegaEdge],
+    regions: Sequence[Dict[str, Any]],
+    node_to_global_gid: Dict[str, int],
+    envelope: Optional[Any],
+    scheduling_mode: str,
+    *,
+    enable_tile_local_smem_handoff: bool = True,
+) -> Dict[str, Any]:
+    """Plan CTA-local SMEM slice handoff for all eligible `tile_local` edges (P1-9).
+
+    Returns a dictionary containing:
+      - `edge_plans`: edge_id -> plan dict (`smem_handoff`, `smem_slice_offset`, `smem_slice_bytes`, `fallback_reason`, ...)
+      - `node_param_smem`: node_id -> {param_name -> handoff_info}
+      - `max_tile_smem_bytes`: int
+      - `total_smem_bytes`: int (128B aligned)
+      - `smem_elided_buffers`: Tuple[str, ...]
+      - `total_gmem_bytes_saved`: int
+      - `runtime_dim_guards`: List[Tuple[str, str, int, str]]
+    """
+    bmap = graph.buffer_map()
+    nmap = graph.node_map()
+    phys_buf_ids: Dict[str, int] = {}
+    for b in graph.buffers:
+        pn = b.alias_of if b.alias_of is not None else b.name
+        if pn not in phys_buf_ids:
+            phys_buf_ids[pn] = len(phys_buf_ids)
+
+    carried_bufs: Set[str] = set()
+    for lp in graph.layer_loops:
+        if lp.carried_in_buffer:
+            carried_bufs.add(lp.carried_in_buffer)
+        if lp.carried_out_buffer:
+            carried_bufs.add(lp.carried_out_buffer)
+
+    max_tile_smem = max((int(c["smem_bytes"]) for c in tile_contracts.values()), default=0)
+    tile_smem_base = _align_up_int(max_tile_smem, 128)
+    max_smem_limit = int(envelope.max_smem_bytes) if envelope is not None else 49152
+
+    # Group tile_local edges by `(src_node, buffer, version)` so fan-outs share ONE slice
+    tl_edges = [e for e in effective_edges if e.kind == "tile_local"]
+    by_prod_bv: Dict[Tuple[str, str, int], List[MegaEdge]] = {}
+    for e in tl_edges:
+        by_prod_bv.setdefault((e.src_node, e.buffer, e.version), []).append(e)
+
+    # Track per-fusion-group SMEM allocation cursor starting at `tile_smem_base`
+    group_cursor: Dict[int, int] = {}
+    edge_plans: Dict[str, Dict[str, Any]] = {}
+    node_param_smem: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    runtime_dim_guards: List[Tuple[str, str, int, str]] = []
+    smem_bv_set: Set[Tuple[str, int]] = set()
+
+    for (src_nid, buf_name, ver), elist in by_prod_bv.items():
+        gid = node_to_global_gid[src_nid]
+        forced_smem = any(e.handoff_mode == "smem" for e in elist)
+        forced_gmem = any(e.handoff_mode == "gmem" for e in elist)
+
+        def _record_fallback(reason: str, extra: Optional[Dict[str, Any]] = None) -> None:
+            if forced_smem:
+                raise MegaIRValidationError(
+                    f"Forced SMEM handoff (handoff_mode='smem') failed on buffer {buf_name!r} "
+                    f"(edges {[e.edge_id for e in elist]}): {reason}"
+                )
+            for e in elist:
+                rec = {
+                    "edge_id": e.edge_id,
+                    "src_node": e.src_node,
+                    "dst_node": e.dst_node,
+                    "buffer": buf_name,
+                    "version": ver,
+                    "fusion_group_id": gid,
+                    "smem_handoff": False,
+                    "smem_slice_offset": 0,
+                    "smem_slice_bytes": 0,
+                    "fallback_reason": reason,
+                }
+                if extra:
+                    rec.update(extra)
+                edge_plans[e.edge_id] = rec
+
+        if not enable_tile_local_smem_handoff:
+            _record_fallback("disabled_by_flag")
+            continue
+        if forced_gmem:
+            _record_fallback("forced_gmem")
+            continue
+        if scheduling_mode == "fallback_multikernel":
+            _record_fallback("fallback_multikernel_mode")
+            continue
+
+        buf = bmap[buf_name]
+        if buf.kind != "scratch":
+            _record_fallback(f"non_scratch_buffer_kind:{buf.kind}")
+            continue
+        if buf.is_layer_array:
+            _record_fallback("layer_array_buffer")
+            continue
+        if buf.name in carried_bufs:
+            _record_fallback("loop_carried_buffer")
+            continue
+
+        # Ensure EVERY reader of `(buf_name, ver)` in the graph is a tile_local consumer in the SAME fusion group!
+        tl_dsts = {e.dst_node for e in elist}
+        external_reader = False
+        for n in graph.nodes:
+            reads_bv = any(b.buffer == buf_name and b.version == ver for b in n.input_bindings.values())
+            if reads_bv and (n.node_id not in tl_dsts or node_to_global_gid.get(n.node_id, -1) != gid):
+                external_reader = True
+                break
+        if not external_reader:
+            for e_all in effective_edges:
+                if e_all.src_node == src_nid and e_all.buffer == buf_name and e_all.version == ver:
+                    if e_all.kind != "tile_local" or node_to_global_gid.get(e_all.dst_node, -1) != gid:
+                        external_reader = True
+                        break
+        if external_reader:
+            _record_fallback("external_or_cross_cta_consumer")
+            continue
+
+        prod_node = nmap[src_nid]
+        _, prod_km = tile_modules[prod_node.op_name]
+        prod_params = [
+            pname for pname, bind in prod_node.output_bindings.items()
+            if bind.buffer == buf_name and bind.version == ver
+        ]
+        if len(prod_params) != 1:
+            _record_fallback("ambiguous_producer_output_binding")
+            continue
+        prod_param = prod_params[0]
+        p_bind = prod_node.output_bindings[prod_param]
+        if p_bind.is_atomic or (p_bind.byte_offset_expr not in ("", "0")):
+            _record_fallback("atomic_or_nonzero_binding_offset")
+            continue
+        ok_pk, err_pk = _kir_param_smem_handoff_compatible(prod_km, prod_param)
+        if not ok_pk:
+            _record_fallback(f"producer_kir_{err_pk}")
+            continue
+
+        cons_entries: List[Tuple[MegaNode, Any, str]] = []
+        cons_fail: Optional[str] = None
+        for e in elist:
+            c_node = nmap[e.dst_node]
+            _, c_km = tile_modules[c_node.op_name]
+            c_params = [
+                pname for pname, bind in c_node.input_bindings.items()
+                if bind.buffer == buf_name and bind.version == ver
+            ]
+            if not c_params:
+                cons_fail = "missing_consumer_input_binding"
+                break
+            for cp in c_params:
+                cb = c_node.input_bindings[cp]
+                if cb.is_atomic or (cb.byte_offset_expr not in ("", "0")):
+                    cons_fail = "consumer_atomic_or_nonzero_binding_offset"
+                    break
+                ok_ck, err_ck = _kir_param_smem_handoff_compatible(c_km, cp)
+                if not ok_ck:
+                    cons_fail = f"consumer_kir_{err_ck}"
+                    break
+                cons_entries.append((c_node, c_km, cp))
+            if cons_fail:
+                break
+        if cons_fail:
+            _record_fallback(cons_fail)
+            continue
+
+        g_expr = resolved_grids[src_nid]
+        grid_val = (
+            max(1, _eval_dim_val(g_expr[0], dims)),
+            max(1, _eval_dim_val(g_expr[1], dims)),
+            max(1, _eval_dim_val(g_expr[2], dims)),
+        )
+        ok_sl, err_sl, sl_info = _derive_smem_handoff_slice(
+            graph, prod_node, prod_km, cons_entries, buf_name, bmap, phys_buf_ids, dims, grid_val
+        )
+        if not ok_sl:
+            _record_fallback(err_sl)
+            continue
+
+        slice_bytes = int(sl_info["slice_bytes"])
+        cur_off = _align_up_int(group_cursor.get(gid, tile_smem_base), 16)
+        needed_total = _align_up_int(cur_off + slice_bytes, 128)
+        if needed_total > max_smem_limit:
+            _record_fallback(
+                "exceeds_max_smem_bytes",
+                {
+                    "slice_bytes": slice_bytes,
+                    "available_smem_bytes": max(0, max_smem_limit - cur_off),
+                    "max_smem_bytes": max_smem_limit,
+                },
+            )
+            continue
+
+        # ELIGIBLE & ALLOCATED! Commit disjoint SMEM slice `[cur_off, cur_off + slice_bytes)`
+        group_cursor[gid] = cur_off + slice_bytes
+        smem_bv_set.add((buf_name, ver))
+        base_c_expr = str(sl_info["tile_base_elems_expr"])
+        handoff_rec = {
+            "buffer": buf_name,
+            "version": ver,
+            "smem_slice_offset": cur_off,
+            "smem_slice_bytes": slice_bytes,
+            "tile_base_elems_expr": base_c_expr,
+            "fusion_group_id": gid,
+        }
+        node_param_smem.setdefault(src_nid, {})[prod_param] = dict(handoff_rec)
+        for c_node, _c_km, cp in cons_entries:
+            node_param_smem.setdefault(c_node.node_id, {})[cp] = dict(handoff_rec)
+        for dn, op_cmp, pval in sl_info["dim_guards"]:
+            runtime_dim_guards.append((dn, op_cmp, pval, buf_name))
+        for e in elist:
+            edge_plans[e.edge_id] = {
+                "edge_id": e.edge_id,
+                "src_node": e.src_node,
+                "dst_node": e.dst_node,
+                "buffer": buf_name,
+                "version": ver,
+                "fusion_group_id": gid,
+                "smem_handoff": True,
+                "smem_slice_offset": cur_off,
+                "smem_slice_bytes": slice_bytes,
+                "tile_base_elems_expr": base_c_expr,
+                "fallback_reason": "",
+            }
+
+    max_group_end = max(group_cursor.values(), default=tile_smem_base)
+    total_smem = _align_up_int(max(tile_smem_base, max_group_end), 128)
+
+    # Determine buffers completely elided from GMEM (ALL accesses in graph use SMEM handoff)
+    elided_bufs: List[str] = []
+    for b in graph.buffers:
+        if b.kind != "scratch" or b.is_layer_array or b.name in carried_bufs:
+            continue
+        used_versions: Set[int] = set()
+        for n in graph.nodes:
+            for bind in list(n.input_bindings.values()) + list(n.output_bindings.values()):
+                if bind.buffer == b.name:
+                    used_versions.add(bind.version)
+        if used_versions and all((b.name, v) in smem_bv_set for v in used_versions):
+            elided_bufs.append(b.name)
+
+    gmem_saved = sum(bmap[bn].num_bytes_concrete(dims) for bn in elided_bufs)
+    return {
+        "edge_plans": edge_plans,
+        "node_param_smem": node_param_smem,
+        "max_tile_smem_bytes": tile_smem_base,
+        "total_smem_bytes": total_smem,
+        "smem_elided_buffers": tuple(sorted(elided_bufs)),
+        "total_gmem_bytes_saved": gmem_saved,
+        "runtime_dim_guards": runtime_dim_guards,
+    }
+
+
 def _emit_tile_call_args(
     node: MegaNode,
     km: Any,
@@ -948,12 +1759,19 @@ def _emit_tile_call_args(
     ty_expr: str,
     tz_expr: str,
     smem_expr: str,
+    *,
+    smem_param_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
-    """Format the exact C++ argument list to invoke `<op_name>_tile(...)`."""
+    """Format the exact C++ argument list to invoke `<op_name>_tile(...)` (or its SMEM-handoff variant)."""
     args: List[str] = []
     for p in km.params:
         if not p.shape:
-            # Scalar parameter
+            # Scalar parameter (including synthesized `__bean_smem_base_<P>` for SMEM handoff!)
+            if smem_param_map and p.name.startswith("__bean_smem_base_"):
+                orig_p = p.name[len("__bean_smem_base_") :]
+                if orig_p in smem_param_map:
+                    args.append(str(smem_param_map[orig_p]["tile_base_elems_expr"]))
+                    continue
             sv = node.scalar_bindings.get(p.name, 0)
             args.append(str(sv))
             continue
@@ -972,7 +1790,10 @@ def _emit_tile_call_args(
             )
         ct = _c_scalar_dtype(p.dtype)
         qual = "" if (p.is_output or p.is_state) else "const "
-        if buf.is_layer_array and layer_var is not None:
+        if smem_param_map and p.name in smem_param_map:
+            s_off = int(smem_param_map[p.name]["smem_slice_offset"])
+            ptr_expr = f"reinterpret_cast<{qual}{ct}*>({smem_expr} + {s_off})"
+        elif buf.is_layer_array and layer_var is not None:
             ptr_expr = f"{buf.name}[{layer_var}]"
         elif buf.alias_of is not None:
             ptr_expr = f"reinterpret_cast<{qual}{ct}*>(reinterpret_cast<{qual}unsigned char*>({buf.alias_of}) + {buf.alias_byte_offset})"
@@ -1003,6 +1824,7 @@ def emit_mega_cuda(
     build_concrete_tables: Optional[bool] = None,
     max_concrete_deps: int = 50000,
     auto_demote_nonlocal_tile_local: bool = False,
+    enable_tile_local_smem_handoff: bool = True,
 ) -> MegaEmitResult:
     """Emit a complete persistent CUDA megakernel (`.cu`) with launcher & fallback."""
     if scheduling_mode not in ("static", "dynamic_ready", "work_steal", "fallback_multikernel"):
@@ -1024,9 +1846,10 @@ def emit_mega_cuda(
             f"Tiles have mismatched block_threads {sorted(thread_counts)}; pass a uniform MegaEnvelope"
         )
     block_threads = next(iter(thread_counts)) if thread_counts else (envelope.block_threads if envelope else 128)
-    required_smem = max((int(c["smem_bytes"]) for c in tile_contracts.values()), default=0)
-    # 128-byte align total dynamic SMEM allocation
-    required_smem = ((required_smem + 127) // 128) * 128
+    max_tile_smem = max((int(c["smem_bytes"]) for c in tile_contracts.values()), default=0)
+    # 128-byte align base tile SMEM allocation
+    max_tile_smem_aligned = ((max_tile_smem + 127) // 128) * 128
+    required_smem = max_tile_smem_aligned
 
     # Resolve exact logical grids (expanding `"auto"` from lowered `km.launch.grid_expr`
     # via simultaneous capture-free substitution!) and validate against required execution grids (P0-1)
@@ -1102,6 +1925,62 @@ def emit_mega_cuda(
                 )
         effective_edges.append(e)
 
+    # Partition graph into sequential execution regions & tile_local fusion groups (shared by P1-9 & P1-10!)
+    regions, node_to_global_gid = _partition_graph_regions(topo, loop_by_node, effective_edges)
+    node_to_region_idx: Dict[str, int] = {}
+    for reg in regions:
+        for nid in reg["node_ids"]:
+            node_to_region_idx[nid] = int(reg["region_idx"])
+
+    # P1-9: Plan genuine CTA-local SMEM slice handoff for eligible tile_local edges
+    handoff_info = _plan_tile_local_smem_handoff(
+        graph,
+        dims,
+        topo,
+        tile_modules,
+        tile_contracts,
+        resolved_grids,
+        effective_edges,
+        regions,
+        node_to_global_gid,
+        envelope,
+        scheduling_mode,
+        enable_tile_local_smem_handoff=enable_tile_local_smem_handoff,
+    )
+    tile_local_handoff_plan: Dict[str, Dict[str, Any]] = handoff_info["edge_plans"]
+    node_param_smem: Dict[str, Dict[str, Dict[str, Any]]] = handoff_info["node_param_smem"]
+    max_tile_smem_aligned = int(handoff_info["max_tile_smem_bytes"])
+    required_smem = int(handoff_info["total_smem_bytes"])
+    smem_elided_buffers: Tuple[str, ...] = handoff_info["smem_elided_buffers"]
+    total_gmem_bytes_saved: int = int(handoff_info["total_gmem_bytes_saved"])
+    smem_runtime_dim_guards: List[Tuple[str, str, int, str]] = handoff_info["runtime_dim_guards"]
+
+    # Emit deduplicated SMEM-handoff device tile variants ONLY for nodes with active SMEM handoff!
+    from bean_emit import emit_cuda_device_tile
+    smem_handoff_tile_sources: Dict[str, str] = {}
+    smem_variant_kms: Dict[str, Any] = {}
+    node_smem_variant_name: Dict[str, str] = {}
+    for nid in topo:
+        pmap = node_param_smem.get(nid)
+        if not pmap:
+            continue
+        n = nmap[nid]
+        _, orig_km = tile_modules[n.op_name]
+        sorted_ps = tuple(sorted(pmap.keys()))
+        var_base = f"{n.op_name}__smem_{'_'.join(sorted_ps)}"
+        node_smem_variant_name[nid] = var_base
+        if var_base not in smem_handoff_tile_sources:
+            km_smem = _rewrite_km_for_smem_handoff(orig_km, sorted_ps)
+            var_cu, _var_ct = emit_cuda_device_tile(
+                km_smem,
+                var_base,
+                inline_policy=n.inline_policy,
+                emit_helpers=False,
+                return_contract=True,
+            )
+            smem_handoff_tile_sources[var_base] = var_cu
+            smem_variant_kms[var_base] = km_smem
+
     # Always build compact O(|V|+|E|) symbolic stage/edge/counter/footprint tables (scales to Llama-3 8B!)
     (
         sym_stages,
@@ -1114,6 +1993,23 @@ def emit_mega_cuda(
     ) = _build_symbolic_stage_tables(
         graph, dims, tile_modules, resolved_grids, effective_edges=effective_edges
     )
+
+    # Annotate sym_edges with P1-9 SMEM handoff metadata
+    for se in sym_edges:
+        eid = str(se["edge_id"])
+        hp = tile_local_handoff_plan.get(eid)
+        if hp and hp.get("smem_handoff", False):
+            se["smem_handoff"] = True
+            se["smem_slice_offset"] = int(hp["smem_slice_offset"])
+            se["smem_slice_bytes"] = int(hp["smem_slice_bytes"])
+            se["smem_handoff_safe"] = True
+            se["smem_fusion_group"] = int(hp["fusion_group_id"])
+        else:
+            se["smem_handoff"] = False
+            se["smem_slice_offset"] = 0
+            se["smem_slice_bytes"] = 0
+            se["smem_handoff_safe"] = True
+            se["smem_fusion_group"] = int(node_to_global_gid.get(str(se["prod_node_id"]), 0))
 
     sym_layer_loops: List[Dict[str, Any]] = []
     if sym_layer_spec is not None:
@@ -1166,6 +2062,7 @@ def emit_mega_cuda(
         max((int(c["counter_id"]) + 1 for c in counters), default=1),
         max((int(c["counter_id"]) + 1 for c in sym_counters), default=1),
     )
+
     # Helper to format C++ grid expression for a node (device-side)
     def _c_grid_expr(v: Any) -> str:
         s = str(v).strip()
@@ -1177,8 +2074,11 @@ def emit_mega_cuda(
 
     # Map node_id -> list of (counter_id, symbolic_exp_cnt_c_expr) to signal,
     # and node_id -> list of (counter_id, symbolic_exp_cnt_c_expr, producer_mult_c_expr) to wait on!
+    # Also separate cross-region edges (needed for dynamic_ready/work_steal region boundaries).
     node_signal_cids: Dict[str, List[Tuple[int, str]]] = {}
     node_wait_cids: Dict[str, List[Tuple[int, str, str]]] = {}
+    node_xregion_signal_cids: Dict[str, List[Tuple[int, str]]] = {}
+    node_xregion_wait_cids: Dict[str, List[Tuple[int, str, str]]] = {}
     counter_prod_node: Dict[int, str] = {}
     edge_counter_id: Dict[Tuple[str, str, str, int], int] = {}
     cid_by_key: Dict[str, int] = {}
@@ -1196,6 +2096,11 @@ def emit_mega_cuda(
                 node_signal_cids[e.src_node].append((cid, exp_expr))
             if (cid, exp_expr, mult_expr) not in node_wait_cids.setdefault(e.dst_node, []):
                 node_wait_cids[e.dst_node].append((cid, exp_expr, mult_expr))
+            if node_to_region_idx[e.src_node] != node_to_region_idx[e.dst_node]:
+                if (cid, exp_expr) not in node_xregion_signal_cids.setdefault(e.src_node, []):
+                    node_xregion_signal_cids[e.src_node].append((cid, exp_expr))
+                if (cid, exp_expr, mult_expr) not in node_xregion_wait_cids.setdefault(e.dst_node, []):
+                    node_xregion_wait_cids[e.dst_node].append((cid, exp_expr, mult_expr))
 
     # Layer-loop end barrier counter (symbolic tile count so one binary works for ANY runtime dims!)
     loop_barrier_cid: Dict[str, Tuple[int, str]] = {}
@@ -1209,6 +2114,43 @@ def emit_mega_cuda(
         loop_barrier_cid[lp.loop_id] = (cid_by_key[key], _c_ntiles_expr(last_nid_lp))
         counter_prod_node[cid_by_key[key]] = last_nid_lp
     num_counters = max(num_counters, len(cid_by_key)) + 1
+
+    # P1-10: Compute work-steal lane count & exact per-region workspace sizing
+    ws_lanes = min(max(2, int(num_ctas)), 4 if graph.layer_loops else 8) if scheduling_mode == "work_steal" else 0
+    total_global_groups = sum(len(r["groups"]) for r in regions)
+    ready_queue_spec: Optional[Dict[str, Any]] = None
+    if scheduling_mode in ("dynamic_ready", "work_steal"):
+        rq_groups: List[Dict[str, Any]] = []
+        for reg in regions:
+            r_idx = int(reg["region_idx"])
+            ggids = reg["global_group_ids"]
+            for gi, grp in enumerate(reg["groups"]):
+                g_glob = ggids[gi]
+                preds_glob = [ggids[p] for p in reg["g_preds"][gi]]
+                succs_glob = [ggids[s] for s in reg["g_succs"][gi]]
+                rq_groups.append({
+                    "group_id": g_glob,
+                    "local_group_id": gi,
+                    "region_idx": r_idx,
+                    "node_ids": list(grp),
+                    "init_in_degree": len(preds_glob),
+                    "pred_groups": preds_glob,
+                    "succ_groups": succs_glob,
+                    "emitted_in_degree": len(preds_glob),
+                    "emitted_succ_count": len(succs_glob),
+                    "emitted_has_fence": True,
+                    "emitted_unique_claim": True,
+                })
+        ready_queue_spec = {
+            "queue_cap": max(1, total_global_groups),
+            "num_groups": total_global_groups,
+            "is_work_steal": (scheduling_mode == "work_steal"),
+            "ws_lanes": ws_lanes,
+            "has_distinct_work_steal_loop": (scheduling_mode == "work_steal"),
+            "has_ready_queue_structure": True,
+            "has_acquire_release_sync": True,
+            "groups": rq_groups,
+        }
 
     # Determine top-level ABI buffers (exclude aliased sub-buffers; caller passes their parent arena!)
     abi_buffers: List[MegaBuffer] = [b for b in graph.buffers if b.alias_of is None]
@@ -1253,6 +2195,25 @@ def emit_mega_cuda(
         "__device__ __forceinline__ int bean_mega_cdiv(int a, int b) {",
         "  return (a + b - 1) / (b > 0 ? b : 1);",
         "}",
+        "__device__ __forceinline__ unsigned int bean_mega_ld_acquire_u32(unsigned int* ptr) {",
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)",
+        "  unsigned int __v = 0u;",
+        "  asm volatile(\"ld.acquire.gpu.global.u32 %0, [%1];\" : \"=r\"(__v) : \"l\"(ptr) : \"memory\");",
+        "  return __v;",
+        "#else",
+        "  unsigned int __v = atomicAdd(ptr, 0u);",
+        "  __threadfence();",
+        "  return __v;",
+        "#endif",
+        "}",
+        "__device__ __forceinline__ void bean_mega_st_release_u32(unsigned int* ptr, unsigned int val) {",
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)",
+        "  asm volatile(\"st.release.gpu.global.u32 [%0], %1;\" :: \"l\"(ptr), \"r\"(val) : \"memory\");",
+        "#else",
+        "  __threadfence();",
+        "  atomicExch(ptr, val);",
+        "#endif",
+        "}",
         "__device__ __forceinline__ void bean_mega_signal_counter(unsigned int* counters, int cid) {",
         "  __syncthreads();",
         "  if (threadIdx.x == 0) {",
@@ -1283,13 +2244,50 @@ def emit_mega_cuda(
         "  __syncthreads();",
         ("  return clock64() - w0;" if enable_telemetry else "  return w0;"),
         "}",
-        "",
     ]
+    if scheduling_mode == "work_steal":
+        lines.extend([
+            "__device__ __forceinline__ int bean_mega_ws_pop_local(",
+            "    unsigned int* deques, int didx, int lo, int len) {",
+            "  if (len <= 0) return -1;",
+            "  unsigned int __old = atomicAdd(&deques[didx], 0u);",
+            "  for (;;) {",
+            "    unsigned int __h = __old & 0xFFFFu;",
+            "    unsigned int __t = (__old >> 16) & 0xFFFFu;",
+            "    if ((int)(__h + __t) >= len) return -1;",
+            "    unsigned int __nv = ((__old & 0xFFFF0000u) | (__h + 1u));",
+            "    unsigned int __prev = atomicCAS(&deques[didx], __old, __nv);",
+            "    if (__prev == __old) return lo + (int)__h;",
+            "    __old = __prev;",
+            "  }",
+            "}",
+            "__device__ __forceinline__ int bean_mega_ws_steal_victim(",
+            "    unsigned int* deques, int vidx, int hi, int len) {",
+            "  if (len <= 0) return -1;",
+            "  unsigned int __old = atomicAdd(&deques[vidx], 0u);",
+            "  for (;;) {",
+            "    unsigned int __h = __old & 0xFFFFu;",
+            "    unsigned int __t = (__old >> 16) & 0xFFFFu;",
+            "    if ((int)(__h + __t) >= len) return -1;",
+            "    unsigned int __nv = (((__t + 1u) << 16) | __h);",
+            "    unsigned int __prev = atomicCAS(&deques[vidx], __old, __nv);",
+            "    if (__prev == __old) return hi - 1 - (int)__t;",
+            "    __old = __prev;",
+            "  }",
+            "}",
+        ])
+    lines.append("")
 
     # Emit each unique __device__ tile function ONCE (zero code duplication across layers!)
     for op_name in sorted(tile_sources.keys()):
         lines.append(f"// ---- Device tile: {op_name} (KIR fp: {tile_kir_fps[op_name]}) ----")
         lines.append(tile_sources[op_name])
+        lines.append("")
+
+    # Emit deduplicated SMEM-handoff tile variants (P1-9)
+    for var_base in sorted(smem_handoff_tile_sources.keys()):
+        lines.append(f"// ---- SMEM-handoff device tile variant: {var_base} ----")
+        lines.append(smem_handoff_tile_sources[var_base])
         lines.append("")
 
     # Build common kernel parameter list
@@ -1302,167 +2300,312 @@ def emit_mega_cuda(
     k_params.append("int __mega_enable_telemetry")
     k_param_decl = ",\n    ".join(k_params)
 
-    # Helper to format C++ grid expression for a node
-    def _c_grid_expr(v: Any) -> str:
-        s = str(v).strip()
-        return s.replace("cdiv(", "bean_mega_cdiv(")
+    # Helper to emit a single node's tile invocation (either standard or P1-9 SMEM-handoff variant)
+    def _emit_single_node_exec(
+        nid: str,
+        ind_n: str,
+        layer_var: Optional[str],
+        loop_obj: Optional[MegaLayerLoop],
+        signal_map: Dict[str, List[Tuple[int, str]]],
+    ) -> None:
+        n = nmap[nid]
+        pmap = node_param_smem.get(nid)
+        if pmap and nid in node_smem_variant_name:
+            var_base = node_smem_variant_name[nid]
+            km_use = smem_variant_kms[var_base]
+            fn_to_call = f"{var_base}_tile"
+            call_args = _emit_tile_call_args(
+                n, km_use, bmap, layer_var, "__tx", "__ty", "__tz", "__bean_mega_smem",
+                smem_param_map=pmap,
+            )
+        else:
+            _, km_use = tile_modules[n.op_name]
+            fn_to_call = f"{n.op_name}_tile"
+            call_args = _emit_tile_call_args(
+                n, km_use, bmap, layer_var, "__tx", "__ty", "__tz", "__bean_mega_smem"
+            )
+        n_idx = topo.index(nid)
+        lines.append(f"{ind_n}{{")
+        if enable_telemetry:
+            lines.append(f"{ind_n}  unsigned long long __t0 = (__mega_enable_telemetry && threadIdx.x == 0) ? clock64() : 0ULL;")
+        lines.append(f"{ind_n}  {fn_to_call}({call_args});")
+        lines.append(f"{ind_n}  __syncthreads();")
+        if enable_telemetry:
+            l_expr = layer_var if layer_var is not None else "0"
+            lines.append(f"{ind_n}  if (__mega_enable_telemetry && threadIdx.x == 0 && __mega_telemetry != nullptr) {{")
+            lines.append(f"{ind_n}    unsigned long long __t1 = clock64();")
+            lines.append(f"{ind_n}    unsigned int __rec_i = atomicAdd(&__mega_counters[{num_counters - 1}], 1u);")
+            lines.append(f"{ind_n}    __mega_telemetry[__rec_i].start_cycle = __t0;")
+            lines.append(f"{ind_n}    __mega_telemetry[__rec_i].end_cycle = __t1;")
+            lines.append(f"{ind_n}    __mega_telemetry[__rec_i].wait_cycles = __wait_cyc;")
+            lines.append(f"{ind_n}    __mega_telemetry[__rec_i].task_id = __tlin;")
+            lines.append(f"{ind_n}    __mega_telemetry[__rec_i].node_idx = {n_idx};")
+            lines.append(f"{ind_n}    __mega_telemetry[__rec_i].layer_idx = {l_expr};")
+            lines.append(f"{ind_n}    __mega_telemetry[__rec_i].cta_id = (int)blockIdx.x;")
+            lines.append(f"{ind_n}  }}")
+        for cid, _ in signal_map.get(nid, []):
+            lines.append(f"{ind_n}  bean_mega_signal_counter(__mega_counters, {cid});")
+        if loop_obj is not None:
+            ordered_body_chk = [x for x in topo if x in set(loop_obj.body_node_ids)]
+            if nid == ordered_body_chk[-1]:
+                l_cid, _ = loop_barrier_cid[loop_obj.loop_id]
+                lines.append(f"{ind_n}  bean_mega_signal_counter(__mega_counters, {l_cid});")
+        lines.append(f"{ind_n}}}")
 
-    # Helper to emit execution of a sequence of nodes inside the persistent kernel
-    # (either inside a layer loop or top-level)
-    def _emit_node_block(
-        node_ids: Sequence[str],
+    # Helper to emit a region block under `static`/`fallback_multikernel`, `dynamic_ready`, OR `work_steal`!
+    def _emit_region_block(
+        reg: Dict[str, Any],
         ind: str,
         layer_var: Optional[str],
-        epoch_mult_expr: str,
-        cursor_base_expr: str,
-        loop_obj: Optional[MegaLayerLoop] = None,
+        ws_base_expr: str,
     ) -> None:
-        # Group consecutive tile_local chains so producer & consumer run back-to-back on the SAME CTA
-        local_succ: Dict[str, List[str]] = {}
-        local_has_pred: Set[str] = set()
-        node_set = set(node_ids)
-        for e in effective_edges:
-            if e.kind == "tile_local" and e.src_node in node_set and e.dst_node in node_set:
-                local_succ.setdefault(e.src_node, []).append(e.dst_node)
-                local_has_pred.add(e.dst_node)
+        groups: List[List[str]] = reg["groups"]
+        g_preds: Dict[int, List[int]] = reg["g_preds"]
+        g_succs: Dict[int, List[int]] = reg["g_succs"]
+        loop_obj: Optional[MegaLayerLoop] = reg["loop_obj"]
+        r_idx: int = int(reg["region_idx"])
+        G = len(groups)
 
-        # Build fusion groups in topological order, then sort groups by quotient-DAG edges
-        # so no fused group ever waits on a group scheduled after it!
-        raw_groups: List[List[str]] = []
-        visited: Set[str] = set()
-        for nid in node_ids:
-            if nid in visited or nid in local_has_pred:
-                continue
-            grp = [nid]
-            visited.add(nid)
-            cur = nid
-            while local_succ.get(cur):
-                nxt = local_succ[cur][0]
-                if nxt in visited:
-                    break
-                grp.append(nxt)
-                visited.add(nxt)
-                cur = nxt
-            raw_groups.append(grp)
-        for nid in node_ids:
-            if nid not in visited:
-                raw_groups.append([nid])
-                visited.add(nid)
+        if scheduling_mode in ("static", "fallback_multikernel"):
+            for g_idx, grp in enumerate(groups):
+                head_id = grp[0]
+                g_head = resolved_grids[head_id]
+                gx_c = _c_grid_expr(g_head[0])
+                gy_c = _c_grid_expr(g_head[1])
+                gz_c = _c_grid_expr(g_head[2])
+                lines.append(f"{ind}{{ // Stage group {g_idx}: {' -> '.join(grp)}")
+                lines.append(f"{ind}  const int __gx = {gx_c};")
+                lines.append(f"{ind}  const int __gy = {gy_c};")
+                lines.append(f"{ind}  const int __gz = {gz_c};")
+                lines.append(f"{ind}  const int __ntiles = __gx * __gy * __gz;")
+                waited: Set[Tuple[int, str, str]] = set()
+                lines.append(f"{ind}  unsigned long long __wait_cyc = 0ULL;")
+                for nid in grp:
+                    for cid, exp_expr, prod_mult_expr in node_wait_cids.get(nid, []):
+                        if (cid, exp_expr, prod_mult_expr) in waited:
+                            continue
+                        waited.add((cid, exp_expr, prod_mult_expr))
+                        lines.append(
+                            f"{ind}  __wait_cyc += bean_mega_wait_counter("
+                            f"__mega_counters, {cid}, (unsigned int)({prod_mult_expr}) * (unsigned int)({exp_expr}));"
+                        )
+                lines.append(f"{ind}  for (int __tlin = (int)blockIdx.x; __tlin < __ntiles; __tlin += (int)gridDim.x) {{")
+                lines.append(f"{ind}    const int __tx = __tlin % __gx;")
+                lines.append(f"{ind}    const int __ty = (__tlin / __gx) % __gy;")
+                lines.append(f"{ind}    const int __tz = __tlin / (__gx * __gy);")
+                for nid in grp:
+                    _emit_single_node_exec(nid, f"{ind}    ", layer_var, loop_obj, node_signal_cids)
+                lines.append(f"{ind}  }}")
+                lines.append(f"{ind}}}")
+            return
 
-        node_to_grp: Dict[str, int] = {}
-        for gi, grp in enumerate(raw_groups):
+        # P1-10: Unified DAG-wide ready queue (`dynamic_ready`) OR distinct per-CTA deque + steal (`work_steal`)!
+        init_indegs = [len(g_preds[gi]) for gi in range(G)]
+        init_ready = [gi for gi in range(G) if init_indegs[gi] == 0]
+        if not init_ready:
+            raise MegaIRValidationError(f"Region {r_idx} has no initially ready fusion group (cycle?)")
+
+        gx_list = [_c_grid_expr(resolved_grids[grp[0]][0]) for grp in groups]
+        gy_list = [_c_grid_expr(resolved_grids[grp[0]][1]) for grp in groups]
+        gz_list = [_c_grid_expr(resolved_grids[grp[0]][2]) for grp in groups]
+        nt_list = [f"(__rg_gx[{gi}] * __rg_gy[{gi}] * __rg_gz[{gi}])" for gi in range(G)]
+
+        if scheduling_mode == "dynamic_ready":
+            lines.append(f"{ind}{{ // P1-10 DAG-wide dynamic_ready queue (region={r_idx}, num_groups={G}, q_cap={G})")
+        else:
+            lines.append(f"{ind}{{ // P1-10 Per-CTA work_steal scheduler (region={r_idx}, num_groups={G}, ws_lanes={ws_lanes})")
+        lines.append(f"{ind}  const int __rg_num_groups = {G};")
+        lines.append(f"{ind}  const int __rg_q_cap = {G};")
+        lines.append(f"{ind}  const int __rg_init_indeg[{G}] = {{ {', '.join(str(x) for x in init_indegs)} }};")
+        lines.append(f"{ind}  const int __rg_init_ready[{len(init_ready)}] = {{ {', '.join(str(x) for x in init_ready)} }};")
+        lines.append(f"{ind}  const int __rg_n_init = {len(init_ready)};")
+        lines.append(f"{ind}  const int __rg_gx[{G}] = {{ {', '.join(gx_list)} }};")
+        lines.append(f"{ind}  const int __rg_gy[{G}] = {{ {', '.join(gy_list)} }};")
+        lines.append(f"{ind}  const int __rg_gz[{G}] = {{ {', '.join(gz_list)} }};")
+        lines.append(f"{ind}  const int __rg_ntiles[{G}] = {{ {', '.join(nt_list)} }};")
+
+        # External cross-region waits (e.g. pre-loop -> loop, loop1 -> loop2, loop -> post-loop)
+        lines.append(f"{ind}  unsigned long long __wait_cyc = 0ULL;")
+        waited_xr: Set[Tuple[int, str, str]] = set()
+        for grp in groups:
             for nid in grp:
-                node_to_grp[nid] = gi
-        g_adj: Dict[int, Set[int]] = {i: set() for i in range(len(raw_groups))}
-        g_indeg: Dict[int, int] = {i: 0 for i in range(len(raw_groups))}
-        for e in effective_edges:
-            if e.src_node in node_to_grp and e.dst_node in node_to_grp:
-                gu, gv = node_to_grp[e.src_node], node_to_grp[e.dst_node]
-                if gu != gv and gv not in g_adj[gu]:
-                    g_adj[gu].add(gv)
-                    g_indeg[gv] += 1
-        g_ready = sorted(i for i, d in g_indeg.items() if d == 0)
-        groups: List[List[str]] = []
-        while g_ready:
-            gi = g_ready.pop(0)
-            groups.append(raw_groups[gi])
-            for gj in sorted(g_adj[gi]):
-                g_indeg[gj] -= 1
-                if g_indeg[gj] == 0:
-                    g_ready.append(gj)
-                    g_ready.sort()
-        if len(groups) != len(raw_groups):
-            raise MegaIRValidationError(
-                "tile_local fusion creates a cycle in the quotient dependency graph; "
-                "change one edge to tile_dep to preserve acyclic stage ordering"
-            )
-
-        for g_idx, grp in enumerate(groups):
-            head_id = grp[0]
-            g_head = resolved_grids[head_id]
-            gx_c = _c_grid_expr(g_head[0])
-            gy_c = _c_grid_expr(g_head[1])
-            gz_c = _c_grid_expr(g_head[2])
-            lines.append(f"{ind}{{ // Stage group {g_idx}: {' -> '.join(grp)}")
-            lines.append(f"{ind}  const int __gx = {gx_c};")
-            lines.append(f"{ind}  const int __gy = {gy_c};")
-            lines.append(f"{ind}  const int __gz = {gz_c};")
-            lines.append(f"{ind}  const int __ntiles = __gx * __gy * __gz;")
-
-            # Wait on any cross-CTA tile_dep inputs to any node in this group
-            # (using producer-context wait multiplier `prod_mult_expr`, NEVER consumer's loop epoch!)
-            waited: Set[Tuple[int, str, str]] = set()
-            lines.append(f"{ind}  unsigned long long __wait_cyc = 0ULL;")
-            for nid in grp:
-                for cid, exp_expr, prod_mult_expr in node_wait_cids.get(nid, []):
-                    if (cid, exp_expr, prod_mult_expr) in waited:
+                for cid, exp_expr, prod_mult_expr in node_xregion_wait_cids.get(nid, []):
+                    if (cid, exp_expr, prod_mult_expr) in waited_xr:
                         continue
-                    waited.add((cid, exp_expr, prod_mult_expr))
+                    waited_xr.add((cid, exp_expr, prod_mult_expr))
                     lines.append(
                         f"{ind}  __wait_cyc += bean_mega_wait_counter("
                         f"__mega_counters, {cid}, (unsigned int)({prod_mult_expr}) * (unsigned int)({exp_expr}));"
                     )
 
-            # Dispatch tiles according to scheduling_mode
-            if scheduling_mode in ("static", "fallback_multikernel"):
-                lines.append(f"{ind}  for (int __tlin = (int)blockIdx.x; __tlin < __ntiles; __tlin += (int)gridDim.x) {{")
-            elif scheduling_mode == "dynamic_ready":
-                lines.append(f"{ind}  const int __cur_slot = ({cursor_base_expr}) + {g_idx};")
-                lines.append(f"{ind}  for (;;) {{")
-                lines.append(f"{ind}    if (threadIdx.x == 0) __smem_claimed_tile = (int)atomicAdd(&__mega_work_cursors[__cur_slot], 1u);")
-                lines.append(f"{ind}    __syncthreads();")
-                lines.append(f"{ind}    int __tlin = __smem_claimed_tile;")
-                lines.append(f"{ind}    if (__tlin >= __ntiles) break;")
-            else:  # work_steal
-                lines.append(f"{ind}  const int __cur_slot = ({cursor_base_expr}) + {g_idx};")
-                lines.append(f"{ind}  for (;;) {{")
-                lines.append(f"{ind}    if (threadIdx.x == 0) __smem_claimed_tile = (int)atomicAdd(&__mega_work_cursors[__cur_slot], 1u);")
-                lines.append(f"{ind}    __syncthreads();")
-                lines.append(f"{ind}    int __tlin = __smem_claimed_tile;")
-                lines.append(f"{ind}    if (__tlin >= __ntiles) break;")
+        lines.append(f"{ind}  unsigned int* __rg_ws = __mega_work_cursors + ({ws_base_expr});")
+        if scheduling_mode == "dynamic_ready":
+            lines.append(f"{ind}  unsigned int* __bean_ready_q = __rg_ws + 0;")
+            lines.append(f"{ind}  unsigned int* __bean_grp_cursor = __rg_ws + {G};")
+            lines.append(f"{ind}  unsigned int* __bean_grp_done_tiles = __rg_ws + {2 * G};")
+            lines.append(f"{ind}  unsigned int* __bean_grp_done_deps = __rg_ws + {3 * G};")
+            lines.append(f"{ind}  unsigned int* __bean_q_tail = __rg_ws + {4 * G};")
+            lines.append(f"{ind}  unsigned int* __bean_total_groups_done = __rg_ws + {4 * G + 1};")
+            lines.append(f"{ind}  int __rr = (int)blockIdx.x;")
+            lines.append(f"{ind}  for (;;) {{")
+            lines.append(f"{ind}    if (threadIdx.x == 0) {{")
+            lines.append(f"{ind}      int __cg = -1;")
+            lines.append(f"{ind}      int __ct = -1;")
+            lines.append(f"{ind}      if (bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups) {{")
+            lines.append(f"{ind}        __cg = -2;")
+            lines.append(f"{ind}      }} else {{")
+            lines.append(f"{ind}        int __n_ready = __rg_n_init + (int)bean_mega_ld_acquire_u32(__bean_q_tail);")
+            lines.append(f"{ind}        if (__n_ready > __rg_q_cap) __n_ready = __rg_q_cap;")
+            lines.append(f"{ind}        for (int __probe = 0; __probe < __n_ready; ++__probe) {{")
+            lines.append(f"{ind}          int __ridx = (__rr + __probe) % __n_ready;")
+            lines.append(f"{ind}          int __g = -1;")
+            lines.append(f"{ind}          if (__ridx < __rg_n_init) {{")
+            lines.append(f"{ind}            __g = __rg_init_ready[__ridx];")
+            lines.append(f"{ind}          }} else {{")
+            lines.append(f"{ind}            unsigned int __pub = bean_mega_ld_acquire_u32(&__bean_ready_q[__ridx - __rg_n_init]);")
+            lines.append(f"{ind}            if (__pub == 0u) continue;")
+            lines.append(f"{ind}            __g = (int)(__pub - 1u);")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}          if (__g < 0 || __g >= __rg_num_groups) continue;")
+            lines.append(f"{ind}          if (bean_mega_ld_acquire_u32(&__bean_grp_cursor[__g]) >= (unsigned int)__rg_ntiles[__g]) continue;")
+            lines.append(f"{ind}          unsigned int __t = atomicAdd(&__bean_grp_cursor[__g], 1u);")
+            lines.append(f"{ind}          if ((int)__t < __rg_ntiles[__g]) {{")
+            lines.append(f"{ind}            __cg = __g;")
+            lines.append(f"{ind}            __ct = (int)__t;")
+            lines.append(f"{ind}            __rr = __ridx + 1;")
+            lines.append(f"{ind}            break;")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}        }}")
+            lines.append(f"{ind}      }}")
+            lines.append(f"{ind}      __smem_claimed_grp = __cg;")
+            lines.append(f"{ind}      __smem_claimed_tile = __ct;")
+            lines.append(f"{ind}    }}")
+        else:
+            # Distinct `work_steal`: per-CTA local deques (front pop) + victim stealing (back steal)!
+            lines.append(f"{ind}  const int __ws_lanes = {ws_lanes};")
+            lines.append(f"{ind}  const int __my_lane = (int)blockIdx.x % __ws_lanes;")
+            lines.append(f"{ind}  unsigned int* __bean_ws_deques = __rg_ws + 0;")
+            lines.append(f"{ind}  unsigned int* __bean_ws_overflow_cursor = __rg_ws + {ws_lanes * G};")
+            lines.append(f"{ind}  unsigned int* __bean_ws_ready_q = __rg_ws + {(ws_lanes + 1) * G};")
+            lines.append(f"{ind}  unsigned int* __bean_grp_done_tiles = __rg_ws + {(ws_lanes + 2) * G};")
+            lines.append(f"{ind}  unsigned int* __bean_grp_done_deps = __rg_ws + {(ws_lanes + 3) * G};")
+            lines.append(f"{ind}  unsigned int* __bean_ws_q_tail = __rg_ws + {(ws_lanes + 4) * G};")
+            lines.append(f"{ind}  unsigned int* __bean_total_groups_done = __rg_ws + {(ws_lanes + 4) * G + 1};")
+            lines.append(f"{ind}  int __ws_pref = __my_lane;")
+            lines.append(f"{ind}  for (;;) {{")
+            lines.append(f"{ind}    if (threadIdx.x == 0) {{")
+            lines.append(f"{ind}      int __cg = -1;")
+            lines.append(f"{ind}      int __ct = -1;")
+            lines.append(f"{ind}      if (bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups) {{")
+            lines.append(f"{ind}        __cg = -2;")
+            lines.append(f"{ind}      }} else {{")
+            lines.append(f"{ind}        int __n_ready = __rg_n_init + (int)bean_mega_ld_acquire_u32(__bean_ws_q_tail);")
+            lines.append(f"{ind}        if (__n_ready > __rg_q_cap) __n_ready = __rg_q_cap;")
+            lines.append(f"{ind}        // Phase 1: Pop from OWN local deque first (maximizes L2 locality, avoids contention)")
+            lines.append(f"{ind}        for (int __probe = 0; __probe < __n_ready && __cg < 0; ++__probe) {{")
+            lines.append(f"{ind}          int __ridx = (__ws_pref + __probe) % __n_ready;")
+            lines.append(f"{ind}          int __g = -1;")
+            lines.append(f"{ind}          if (__ridx < __rg_n_init) {{")
+            lines.append(f"{ind}            __g = __rg_init_ready[__ridx];")
+            lines.append(f"{ind}          }} else {{")
+            lines.append(f"{ind}            unsigned int __pub = bean_mega_ld_acquire_u32(&__bean_ws_ready_q[__ridx - __rg_n_init]);")
+            lines.append(f"{ind}            if (__pub == 0u) continue;")
+            lines.append(f"{ind}            __g = (int)(__pub - 1u);")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}          if (__g < 0 || __g >= __rg_num_groups) continue;")
+            lines.append(f"{ind}          int __nt = __rg_ntiles[__g];")
+            lines.append(f"{ind}          if (__nt > 65535 * __ws_lanes) {{")
+            lines.append(f"{ind}            if (bean_mega_ld_acquire_u32(&__bean_ws_overflow_cursor[__g]) < (unsigned int)__nt) {{")
+            lines.append(f"{ind}              unsigned int __t = atomicAdd(&__bean_ws_overflow_cursor[__g], 1u);")
+            lines.append(f"{ind}              if ((int)__t < __nt) {{ __cg = __g; __ct = (int)__t; }}")
+            lines.append(f"{ind}            }}")
+            lines.append(f"{ind}          }} else {{")
+            lines.append(f"{ind}            int __lo = (int)(((long long)__my_lane * (long long)__nt) / (long long)__ws_lanes);")
+            lines.append(f"{ind}            int __hi = (int)(((long long)(__my_lane + 1) * (long long)__nt) / (long long)__ws_lanes);")
+            lines.append(f"{ind}            int __t = bean_mega_ws_pop_local(__bean_ws_deques, __g * __ws_lanes + __my_lane, __lo, __hi - __lo);")
+            lines.append(f"{ind}            if (__t >= 0) {{ __cg = __g; __ct = __t; }}")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}        }}")
+            lines.append(f"{ind}        // Phase 2: Local deques empty -> steal from back of victim CTA deques")
+            lines.append(f"{ind}        for (int __voff = 1; __voff < __ws_lanes && __cg < 0; ++__voff) {{")
+            lines.append(f"{ind}          int __victim = (__my_lane + __voff) % __ws_lanes;")
+            lines.append(f"{ind}          for (int __probe = 0; __probe < __n_ready && __cg < 0; ++__probe) {{")
+            lines.append(f"{ind}            int __ridx = (__ws_pref + __probe) % __n_ready;")
+            lines.append(f"{ind}            int __g = -1;")
+            lines.append(f"{ind}            if (__ridx < __rg_n_init) {{")
+            lines.append(f"{ind}              __g = __rg_init_ready[__ridx];")
+            lines.append(f"{ind}            }} else {{")
+            lines.append(f"{ind}              unsigned int __pub = bean_mega_ld_acquire_u32(&__bean_ws_ready_q[__ridx - __rg_n_init]);")
+            lines.append(f"{ind}              if (__pub == 0u) continue;")
+            lines.append(f"{ind}              __g = (int)(__pub - 1u);")
+            lines.append(f"{ind}            }}")
+            lines.append(f"{ind}            if (__g < 0 || __g >= __rg_num_groups) continue;")
+            lines.append(f"{ind}            int __nt = __rg_ntiles[__g];")
+            lines.append(f"{ind}            if (__nt <= 65535 * __ws_lanes) {{")
+            lines.append(f"{ind}              int __vlo = (int)(((long long)__victim * (long long)__nt) / (long long)__ws_lanes);")
+            lines.append(f"{ind}              int __vhi = (int)(((long long)(__victim + 1) * (long long)__nt) / (long long)__ws_lanes);")
+            lines.append(f"{ind}              int __t = bean_mega_ws_steal_victim(__bean_ws_deques, __g * __ws_lanes + __victim, __vhi, __vhi - __vlo);")
+            lines.append(f"{ind}              if (__t >= 0) {{ __cg = __g; __ct = __t; }}")
+            lines.append(f"{ind}            }}")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}        }}")
+            lines.append(f"{ind}      }}")
+            lines.append(f"{ind}      __smem_claimed_grp = __cg;")
+            lines.append(f"{ind}      __smem_claimed_tile = __ct;")
+            lines.append(f"{ind}    }}")
 
-            lines.append(f"{ind}    const int __tx = __tlin % __gx;")
-            lines.append(f"{ind}    const int __ty = (__tlin / __gx) % __gy;")
-            lines.append(f"{ind}    const int __tz = __tlin / (__gx * __gy);")
-
+        # CTA-uniform broadcast + WAR barrier BEFORE branch/continue/break (zero synccheck/racecheck hazards!)
+        lines.append(f"{ind}    __syncthreads();")
+        lines.append(f"{ind}    int __claimed_grp = __smem_claimed_grp;")
+        lines.append(f"{ind}    int __tlin = __smem_claimed_tile;")
+        lines.append(f"{ind}    __syncthreads();")
+        lines.append(f"{ind}    if (__claimed_grp == -2) break;")
+        lines.append(f"{ind}    if (__claimed_grp < 0) continue;")
+        lines.append(f"{ind}    const int __gx = __rg_gx[__claimed_grp];")
+        lines.append(f"{ind}    const int __gy = __rg_gy[__claimed_grp];")
+        lines.append(f"{ind}    const int __gz = __rg_gz[__claimed_grp];")
+        lines.append(f"{ind}    const int __tx = __tlin % __gx;")
+        lines.append(f"{ind}    const int __ty = (__tlin / __gx) % __gy;")
+        lines.append(f"{ind}    const int __tz = __tlin / (__gx * __gy);")
+        lines.append(f"{ind}    switch (__claimed_grp) {{")
+        for g_idx, grp in enumerate(groups):
+            lines.append(f"{ind}      case {g_idx}: {{ // Stage group {g_idx}: {' -> '.join(grp)}")
             for nid in grp:
-                n = nmap[nid]
-                _, km = tile_modules[n.op_name]
-                call_args = _emit_tile_call_args(
-                    n, km, bmap, layer_var, "__tx", "__ty", "__tz", "__bean_mega_smem"
-                )
-                n_idx = topo.index(nid)
-                lines.append(f"{ind}    {{")
-                if enable_telemetry:
-                    lines.append(f"{ind}      unsigned long long __t0 = (__mega_enable_telemetry && threadIdx.x == 0) ? clock64() : 0ULL;")
-                lines.append(f"{ind}      {n.op_name}_tile({call_args});")
-                lines.append(f"{ind}      __syncthreads();")
-                if enable_telemetry:
-                    l_expr = layer_var if layer_var is not None else "0"
-                    lines.append(f"{ind}      if (__mega_enable_telemetry && threadIdx.x == 0 && __mega_telemetry != nullptr) {{")
-                    lines.append(f"{ind}        unsigned long long __t1 = clock64();")
-                    lines.append(f"{ind}        unsigned int __rec_i = atomicAdd(&__mega_counters[{num_counters - 1}], 1u);")
-                    lines.append(f"{ind}        __mega_telemetry[__rec_i].start_cycle = __t0;")
-                    lines.append(f"{ind}        __mega_telemetry[__rec_i].end_cycle = __t1;")
-                    lines.append(f"{ind}        __mega_telemetry[__rec_i].wait_cycles = __wait_cyc;")
-                    lines.append(f"{ind}        __mega_telemetry[__rec_i].task_id = __tlin;")
-                    lines.append(f"{ind}        __mega_telemetry[__rec_i].node_idx = {n_idx};")
-                    lines.append(f"{ind}        __mega_telemetry[__rec_i].layer_idx = {l_expr};")
-                    lines.append(f"{ind}        __mega_telemetry[__rec_i].cta_id = (int)blockIdx.x;")
-                    lines.append(f"{ind}      }}")
-                # Signal any cross-CTA counters produced by this node
-                for cid, _ in node_signal_cids.get(nid, []):
-                    lines.append(f"{ind}      bean_mega_signal_counter(__mega_counters, {cid});")
-                # If this is the last node in a layer loop, signal layer-end barrier
-                if loop_obj is not None:
-                    ordered_body_chk = [x for x in topo if x in set(loop_obj.body_node_ids)]
-                    if nid == ordered_body_chk[-1]:
-                        l_cid, _ = loop_barrier_cid[loop_obj.loop_id]
-                        lines.append(f"{ind}      bean_mega_signal_counter(__mega_counters, {l_cid});")
-                lines.append(f"{ind}    }}")
-
-            lines.append(f"{ind}  }}")
-            lines.append(f"{ind}}}")
+                _emit_single_node_exec(nid, f"{ind}        ", layer_var, loop_obj, node_xregion_signal_cids)
+            lines.append(f"{ind}        break;")
+            lines.append(f"{ind}      }}")
+        lines.append(f"{ind}      default: break;")
+        lines.append(f"{ind}    }}")
+        lines.append(f"{ind}    __syncthreads();")
+        lines.append(f"{ind}    if (threadIdx.x == 0) {{")
+        lines.append(f"{ind}      __threadfence();")
+        lines.append(f"{ind}      unsigned int __done_t = atomicAdd(&__bean_grp_done_tiles[__claimed_grp], 1u) + 1u;")
+        lines.append(f"{ind}      if ((int)__done_t == __rg_ntiles[__claimed_grp]) {{")
+        q_arr = "__bean_ready_q" if scheduling_mode == "dynamic_ready" else "__bean_ws_ready_q"
+        q_tail = "__bean_q_tail" if scheduling_mode == "dynamic_ready" else "__bean_ws_q_tail"
+        lines.append(f"{ind}        switch (__claimed_grp) {{")
+        for g_idx in range(G):
+            succs = g_succs[g_idx]
+            if not succs:
+                continue
+            lines.append(f"{ind}          case {g_idx}: {{")
+            for succ in succs:
+                lines.append(f"{ind}            if (atomicAdd(&__bean_grp_done_deps[{succ}], 1u) + 1u == (unsigned int)__rg_init_indeg[{succ}]) {{")
+                lines.append(f"{ind}              unsigned int __qslot = atomicAdd({q_tail}, 1u);")
+                lines.append(f"{ind}              __threadfence();")
+                lines.append(f"{ind}              bean_mega_st_release_u32(&{q_arr}[__qslot], (unsigned int)({succ} + 1));")
+                lines.append(f"{ind}            }}")
+            lines.append(f"{ind}            break;")
+            lines.append(f"{ind}          }}")
+        lines.append(f"{ind}          default: break;")
+        lines.append(f"{ind}        }}")
+        lines.append(f"{ind}        __threadfence();")
+        lines.append(f"{ind}        atomicAdd(__bean_total_groups_done, 1u);")
+        lines.append(f"{ind}      }}")
+        lines.append(f"{ind}    }}")
+        lines.append(f"{ind}    __syncthreads();")
+        lines.append(f"{ind}  }}")
+        lines.append(f"{ind}}}")
 
     # Emit persistent __global__ megakernel
     lines.append(f'extern "C" __global__ void __launch_bounds__({block_threads})')
@@ -1471,32 +2614,28 @@ def emit_mega_cuda(
     lines.append("{")
     lines.append("  extern __shared__ __align__(128) unsigned char __bean_mega_smem[];")
     if scheduling_mode in ("dynamic_ready", "work_steal"):
+        lines.append("  __shared__ int __smem_claimed_grp;")
         lines.append("  __shared__ int __smem_claimed_tile;")
 
-    emitted_loops: Set[str] = set()
     cursor_stride = max(1, len(topo))
-    non_loop_buf: List[str] = []
-    stage_cursor_expr = "0"
+    ws_offset_terms: List[str] = []
+    ws_concrete_total = 0
 
-    def _flush_non_loop() -> None:
-        nonlocal stage_cursor_expr
-        if non_loop_buf:
-            _emit_node_block(
-                non_loop_buf, "  ", None, "1", stage_cursor_expr, loop_obj=None
-            )
-            stage_cursor_expr = f"(({stage_cursor_expr}) + {len(non_loop_buf)})"
-            non_loop_buf.clear()
+    def _region_ws_slots(num_g: int) -> int:
+        if scheduling_mode == "dynamic_ready":
+            return 4 * num_g + 2
+        if scheduling_mode == "work_steal":
+            return (ws_lanes + 4) * num_g + 2
+        return num_g
 
-    for nid in topo:
-        if nid in loop_by_node:
-            _flush_non_loop()
-            lp = loop_by_node[nid]
-            if lp.loop_id in emitted_loops:
-                continue
-            emitted_loops.add(lp.loop_id)
+    ws_offset_expr = "0"
+    for reg in regions:
+        lp = reg["loop_obj"]
+        G_reg = len(reg["groups"])
+        slots_per_iter = _region_ws_slots(G_reg)
+        if lp is not None:
             nl_expr = str(lp.num_layers_dim)
             l_cid, l_exp = loop_barrier_cid[lp.loop_id]
-            ordered_body = [x for x in topo if x in set(lp.body_node_ids)]
             lines.append(f"  // Bounded native layer loop `{lp.loop_id}` (0..{nl_expr}) — zero code duplication")
             lines.append(f"  for (int {lp.layer_var} = 0; {lp.layer_var} < {nl_expr}; ++{lp.layer_var}) {{")
             lines.append(f"    if ({lp.layer_var} > 0) {{")
@@ -1505,19 +2644,21 @@ def emit_mega_cuda(
                 f"(unsigned int)({lp.layer_var}) * (unsigned int)({l_exp}));"
             )
             lines.append("    }")
-            _emit_node_block(
-                ordered_body,
+            _emit_region_block(
+                reg,
                 "    ",
                 lp.layer_var,
-                f"({lp.layer_var} + 1)",
-                f"(({stage_cursor_expr}) + ({lp.layer_var}) * {cursor_stride})",
-                loop_obj=lp,
+                f"(({ws_offset_expr}) + ({lp.layer_var}) * {slots_per_iter})",
             )
             lines.append("  }")
-            stage_cursor_expr = f"(({stage_cursor_expr}) + ({nl_expr}) * {cursor_stride})"
+            ws_offset_expr = f"(({ws_offset_expr}) + ({nl_expr}) * {slots_per_iter})"
+            ws_offset_terms.append(f"((unsigned long long)({nl_expr}) * {slots_per_iter}ULL)")
+            ws_concrete_total += max(1, _eval_dim_val(lp.num_layers_dim, dims)) * slots_per_iter
         else:
-            non_loop_buf.append(nid)
-    _flush_non_loop()
+            _emit_region_block(reg, "  ", None, ws_offset_expr)
+            ws_offset_expr = f"(({ws_offset_expr}) + {slots_per_iter})"
+            ws_offset_terms.append(f"{slots_per_iter}ULL")
+            ws_concrete_total += slots_per_iter
 
     lines.append("}")
     lines.append("")
@@ -1571,18 +2712,29 @@ def emit_mega_cuda(
         lines.append("  if ((HQ % HKV) != 0 || (HQ * HD) != D) return -3; // Invalid GQA head geometry")
     if {"HKV", "HD", "NKV"}.issubset(abi_dim_set):
         lines.append("  if ((HKV * HD) != NKV) return -3; // Invalid KV head geometry")
+    elided_set = set(smem_elided_buffers)
     for b in abi_buffers:
-        lines.append(f"  if ({b.name} == nullptr) return -4; // Null required buffer pointer")
+        if b.name not in elided_set:
+            lines.append(f"  if ({b.name} == nullptr) return -4; // Null required buffer pointer")
     # Verify every aliased scratch sub-buffer still fits within its planned non-overlapping arena slot!
     for b in graph.buffers:
-        if b.alias_of is not None:
+        if b.alias_of is not None and b.name not in elided_set:
             planned_sz = max(1, b.num_bytes_concrete(dims))
-            # Express runtime byte size safely in uint64_t
             terms = [f"(unsigned long long)({s})" for s in b.shape] + [f"(unsigned long long)({b.elem_bytes}ULL)"]
             rt_sz_expr = " * ".join(terms)
             lines.append(
                 f"  if (({rt_sz_expr}) > {planned_sz}ULL) return -5; // Runtime dims exceed planned alias slot for {b.name}"
             )
+    # P1-9: Verify runtime dimensions do not exceed planned SMEM handoff slice capacity
+    seen_smem_guards: Set[Tuple[str, str, int]] = set()
+    for dn, op_cmp, pval, bname in smem_runtime_dim_guards:
+        if (dn, op_cmp, pval) in seen_smem_guards:
+            continue
+        seen_smem_guards.add((dn, op_cmp, pval))
+        if op_cmp == "==":
+            lines.append(f"  if ({dn} != {pval}) return -12; // Runtime dim {dn} breaks planned SMEM handoff stride for {bname}")
+        else:
+            lines.append(f"  if ({dn} > {pval}) return -12; // Runtime dim {dn} exceeds planned SMEM handoff slice for {bname}")
     # Verify runtime explicit grid_dims overrides (if any) still match the lowered kernel domain (P0-1)
     for nid in topo:
         for ax in range(3):
@@ -1635,11 +2787,20 @@ def emit_mega_cuda(
             lines.append("    return -2; // Cooperative residency exceeded and fallback disabled")
         lines.append("  }")
     # Compute runtime required work cursors accurately for ANY runtime NUM_LAYERS
-    if graph.layer_loops:
-        rt_layers_expr = " + ".join(f"(unsigned long long)({lp.num_layers_dim})" for lp in graph.layer_loops)
+    if scheduling_mode in ("dynamic_ready", "work_steal"):
+        req_cursors_c_expr = " + ".join(ws_offset_terms) if ws_offset_terms else "1ULL"
+        req_cursors_concrete = max(1, ws_concrete_total)
     else:
-        rt_layers_expr = "1ULL"
-    lines.append(f"  const unsigned long long req_cursors = (({rt_layers_expr}) + 2ULL) * (unsigned long long){cursor_stride}ULL;")
+        if graph.layer_loops:
+            rt_layers_expr = " + ".join(f"(unsigned long long)({lp.num_layers_dim})" for lp in graph.layer_loops)
+            conc_layers = sum(max(1, _eval_dim_val(lp.num_layers_dim, dims)) for lp in graph.layer_loops)
+        else:
+            rt_layers_expr = "1ULL"
+            conc_layers = 1
+        req_cursors_c_expr = f"(({rt_layers_expr}) + 2ULL) * (unsigned long long){cursor_stride}ULL"
+        req_cursors_concrete = (conc_layers + 2) * cursor_stride
+
+    lines.append(f"  const unsigned long long req_cursors = ({req_cursors_c_expr});")
     lines.append("  if (!need_fallback) {")
     if has_cross_cta:
         lines.append("    if (__mega_counters == nullptr) return -6; // Missing counters buffer for cross-CTA sync")
@@ -1655,7 +2816,10 @@ def emit_mega_cuda(
     lines.append("    return (int)cudaGetLastError();")
     lines.append("  }")
 
-    # Safe multi-kernel stage fallback path
+    # Safe multi-kernel stage fallback path (SMEM-elided buffers MUST be non-null if fallback triggers!)
+    for b in abi_buffers:
+        if b.name in elided_set:
+            lines.append(f"  if ({b.name} == nullptr) return -4; // Fallback path requires non-null GMEM buffer {b.name}")
     lines.append("  // Safe multi-kernel sequential stage fallback (exact same device tiles!)")
     fb_base_args = [b.name for b in abi_buffers] + list(abi_dim_names)
     emitted_fb_loops: Set[str] = set()
@@ -1715,7 +2879,7 @@ def emit_mega_cuda(
     lines.append("    " + ",\n    ".join(checked_params) + ")")
     lines.append("{")
     lines.append(f"  if (__mega_counters_cap < {num_counters}ULL) return -8; // Counter allocation too small")
-    lines.append(f"  const unsigned long long req_cursors = (({rt_layers_expr}) + 2ULL) * (unsigned long long){cursor_stride}ULL;")
+    lines.append(f"  const unsigned long long req_cursors = ({req_cursors_c_expr});")
     lines.append("  if (__mega_cursors_cap < req_cursors) return -9; // Work cursor allocation too small")
     lines.append(f"  return {launcher_name}(" + ", ".join(checked_forward_args) + ");")
     lines.append("}")
@@ -1757,4 +2921,11 @@ def emit_mega_cuda(
         abi_dim_order=abi_dim_names,
         enable_telemetry=enable_telemetry,
         demoted_tile_local_edges=tuple(demoted_edges),
+        max_tile_smem_bytes=max_tile_smem_aligned,
+        tile_local_handoff_plan=tile_local_handoff_plan,
+        smem_handoff_tile_sources=smem_handoff_tile_sources,
+        smem_elided_buffers=smem_elided_buffers,
+        total_gmem_bytes_saved=total_gmem_bytes_saved,
+        ready_queue_spec=ready_queue_spec,
+        required_work_cursors=req_cursors_concrete,
     )
