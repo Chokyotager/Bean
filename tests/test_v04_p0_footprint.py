@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from bean_ast import parse_bean_source
 from bean_kir import (
     KAssign,
+    KAsyncCopyG2S,
     KBinOp,
     KDeclScalar,
     KIf,
@@ -40,12 +41,14 @@ from bean_kir import (
     KSelect,
     KStoreGmem,
     KVar,
+    KVecStorePack,
     KernelModule,
     LaunchMeta,
     Param,
 )
 from bean_lower import lower_typed_program
 from bean_mega_footprint import (
+    _eval_dim_expr,
     _strided_loop_last_reachable,
     derive_stage_memory_footprints,
     derive_tile_memory_footprints,
@@ -751,6 +754,542 @@ class TestV04P0Footprint(unittest.TestCase):
             dv_p = verify_footprints_against_concrete_execution(km1, n1, bm, pm, {"N": N_v}, (4, 1, 1))
             self.assertTrue(dv_p.sound, f"Grid-stride vec4 N={N_v} differential: {dv_p.missed_accesses}")
             self.assertFalse(dv_p.abstract_oob_detected)
+
+    # =========================================================================
+    # 7. Blocker 1: TC-MMA `tile_q >= 32` Pattern-4 `KAsyncCopyG2S` & Precomputed Offsets
+    # =========================================================================
+    def test_blocker1_tcmma_pattern4_async_copy_and_weakened_row_valid(self) -> None:
+        env = MegaEnvelope(block_threads=128, max_regs=128, max_smem_bytes=49152)
+        src_attn = """
+        bean attn_b1(Q: bf16[B, H, T, D], K: bf16[B, H, T, D], V: bf16[B, H, T, D], scale: f32) -> (O: bf16[B, H, T, D]) {
+          par b in 0..B {
+            par h in 0..H {
+              par q in 0..T {
+                let (m, l, o) = tile_fold kv in 0..T using OnlineSoftmax(D) {
+                  let s = contract(Q[b, h, q, :], K[b, h, kv, :]^T) * scale
+                  (lift_lse(s), V[b, h, kv, :])
+                }
+                par d in 0..D {
+                  O[b, h, q, d] := bf16(o[d] / l)
+                }
+              }
+            }
+          }
+        }
+        """
+        tp = typecheck_program(parse_bean_source(src_attn))
+        sch = derive_schedule_schema(tp, target="cuda")
+        cfg = sch.unpack(sch.default_vector())
+        node = MegaNode(
+            "n0", "attn_b1", bean_source=src_attn,
+            input_bindings={"Q": BufferBinding("Q"), "K": BufferBinding("K"), "V": BufferBinding("V")},
+            output_bindings={"O": BufferBinding("O")},
+            scalar_bindings={"scale": "0.125f"},
+            dim_bindings={"B": "B", "H": "H", "T": "T", "D": "D"},
+        )
+        bmap = {
+            nm: MegaBuffer(nm, "bf16", ("B", "H", "T", "D"), "output" if nm == "O" else "input")
+            for nm in ("Q", "K", "V", "O")
+        }
+        pids = {"Q": 0, "K": 1, "V": 2, "O": 3}
+
+        # Positive: real TC-MMA Pattern-4 across tile_q in {32, 64}, q_resident in {per_kv, smem, reg},
+        # T in {128, 137, 256}, and both aligned (D=64) and non-aligned (D=48, 50) head dims!
+        km_for_mut = None
+        for tq, tc in ((32, 32), (64, 64)):
+            for qr in ("per_kv", "smem", "reg"):
+                c = dict(cfg)
+                c.update({
+                    "p0.tile_q": tq,
+                    "f0.tile_chunk": tc,
+                    "f0.mma_mode": "tc_mma",
+                    "f0.smem_prec": "native",
+                    "f0.q_resident": qr,
+                    "f0.pipe_stages": 2,
+                })
+                km = lower_typed_program(tp, "cuda", c, sch.pack(c), mega_envelope=env)
+                if tq == 32 and qr == "per_kv":
+                    km_for_mut = km
+                for T_val, D_val in ((128, 64), (137, 64), (256, 64), (128, 48), (128, 50)):
+                    with self.subTest(tq=tq, tc=tc, qr=qr, T=T_val, D=D_val):
+                        dims = {"B": 1, "H": 2, "T": T_val, "D": D_val}
+                        gx = _eval_dim_expr(km.launch.grid_expr[0], dims) or 1
+                        gy = _eval_dim_expr(km.launch.grid_expr[1], dims) or 1
+                        res = prove_universal_intra_node_disjointness(km, node, bmap, pids, dims, (gx, gy, 1))
+                        self.assertEqual(res.status, "proven_safe", f"TC-MMA failed: {res.reasons}")
+                        sfps = derive_stage_memory_footprints(km, node, bmap, pids, dims, (gx, gy, 1))
+                        self.assertFalse(any(f.out_of_bounds_detected for f in sfps))
+
+        # Positive synthetic KAsyncCopyG2S: (a) row_valid = (row < T) with precomputed row_off = row * D,
+        # (b) unconditionally false row_valid = KLit(False) skips read even with OOB offset!
+        body_async_ok = [
+            KLoop(
+                "c0", KLit(0, "i32"), KVar("T"), KLit(32, "i32"),
+                [
+                    KDeclScalar("r_loc", "i32", KVar("threadIdx.x")),
+                    KDeclScalar("row", "i32", KBinOp("+", KVar("c0"), KVar("r_loc"))),
+                    KDeclScalar("row_off", "i32", KBinOp("*", KVar("row"), KVar("D"))),
+                    KAsyncCopyG2S(
+                        "sK", None, KVar("r_loc"), KLit(0, "i32"),
+                        "A", KVar("row_off"),
+                        KBinOp("<", KVar("row"), KVar("T")),
+                        KLit(0, "i32"), KVar("D"),
+                        "bf16", 64, 0, None, 32, 32, unpredicated=False,
+                    ),
+                    KAsyncCopyG2S(
+                        "sK", None, KVar("r_loc"), KLit(0, "i32"),
+                        "A", KLit(999999, "i32"),
+                        KLit(False, "bool"),
+                        KLit(0, "i32"), KVar("D"),
+                        "bf16", 64, 0, None, 32, 32, unpredicated=False,
+                    ),
+                ],
+            )
+        ]
+        km_aok, node_aok, bmap_aok, pids_aok = _make_synthetic_km(
+            "async_ok", body_async_ok, dim_args=("T", "D"),
+            buf_specs=(("A", "bf16", ("T", "D"), False), ("Y", "bf16", ("T", "D"), True)),
+            threads_per_cta=32,
+        )
+        for T_a in (128, 137, 256):
+            dv_a = verify_footprints_against_concrete_execution(km_aok, node_aok, bmap_aok, pids_aok, {"T": T_a, "D": 64}, (1, 1, 1))
+            self.assertTrue(dv_a.sound, f"Synthetic async T={T_a}: {dv_a.missed_accesses}")
+            self.assertFalse(dv_a.abstract_oob_detected)
+
+        # Adversarial negative 1: weaken synthetic KAsyncCopyG2S `row_valid` to `row < T + 8` -> MUST catch OOB!
+        body_async_weak = [
+            KLoop(
+                "c0", KLit(0, "i32"), KVar("T"), KLit(32, "i32"),
+                [
+                    KDeclScalar("r_loc", "i32", KVar("threadIdx.x")),
+                    KDeclScalar("row", "i32", KBinOp("+", KVar("c0"), KVar("r_loc"))),
+                    KDeclScalar("row_off", "i32", KBinOp("*", KVar("row"), KVar("D"))),
+                    KAsyncCopyG2S(
+                        "sK", None, KVar("r_loc"), KLit(0, "i32"),
+                        "A", KVar("row_off"),
+                        KBinOp("<", KVar("row"), KBinOp("+", KVar("T"), KLit(8, "i32"))),
+                        KLit(0, "i32"), KVar("D"),
+                        "bf16", 64, 0, None, 32, 32, unpredicated=False,
+                    ),
+                ],
+            )
+        ]
+        km_awk, node_awk, bmap_awk, pids_awk = _make_synthetic_km(
+            "async_weak", body_async_weak, dim_args=("T", "D"),
+            buf_specs=(("A", "bf16", ("T", "D"), False), ("Y", "bf16", ("T", "D"), True)),
+            threads_per_cta=32,
+        )
+        res_awk = prove_universal_intra_node_disjointness(km_awk, node_awk, bmap_awk, pids_awk, {"T": 137, "D": 64}, (1, 1, 1))
+        self.assertEqual(res_awk.status, "proven_unsafe", f"Weakened row_valid (row < T+8) MUST fail: {res_awk}")
+        dv_awk = verify_footprints_against_concrete_execution(km_awk, node_awk, bmap_awk, pids_awk, {"T": 137, "D": 64}, (1, 1, 1))
+        self.assertTrue(dv_awk.sound)
+        self.assertTrue(dv_awk.concrete_oob_detected)
+        self.assertTrue(dv_awk.abstract_oob_detected)
+
+        # Adversarial negative 2: weaken `row_valid` in REAL lowered TC-MMA Pattern-4 `KAsyncCopyG2S` (`row < T + 8`)!
+        self.assertIsNotNone(km_for_mut)
+        km_mut = copy.deepcopy(km_for_mut)
+        mutated_async = False
+        def _weaken_async(stmts) -> None:
+            nonlocal mutated_async
+            for st in stmts:
+                if isinstance(st, KAsyncCopyG2S) and not getattr(st, "unpredicated", False):
+                    if isinstance(st.row_valid, KBinOp) and st.row_valid.op == "<":
+                        st.row_valid = KBinOp("<", st.row_valid.lhs, KBinOp("+", st.row_valid.rhs, KLit(8, "i32")))
+                        mutated_async = True
+                for fld in ("body", "then_body", "else_body"):
+                    sub = getattr(st, fld, None)
+                    if sub:
+                        _weaken_async(sub)
+        _weaken_async(km_mut.body)
+        self.assertTrue(mutated_async, "Expected predicated KAsyncCopyG2S in TC-MMA Pattern-4 KIR")
+        dims_m = {"B": 1, "H": 1, "T": 137, "D": 64}
+        gx_m = _eval_dim_expr(km_mut.launch.grid_expr[0], dims_m) or 1
+        gy_m = _eval_dim_expr(km_mut.launch.grid_expr[1], dims_m) or 1
+        res_mut = prove_universal_intra_node_disjointness(km_mut, node, bmap, pids, dims_m, (gx_m, gy_m, 1))
+        self.assertEqual(res_mut.status, "proven_unsafe", f"Weakened real TC-MMA KAsyncCopyG2S MUST fail: {res_mut}")
+
+    # =========================================================================
+    # 8. Blocker 2: Arena `alias_byte_offset > 0` on 2D GEMM, Transpose & Multi-Output
+    # =========================================================================
+    def test_blocker2_arena_alias_offset_disjoint_and_overlap_rejected(self) -> None:
+        env = MegaEnvelope(block_threads=128, max_regs=128, max_smem_bytes=49152)
+
+        # 8a. 2D-tiled GEMM with `alias_byte_offset = 65536` (>128 tiles!)
+        gemm_src = """
+        bean gemm_b2(A: f32[M, K], B: f32[N, K]) -> (C: f32[M, N]) {
+          par m in 0..M { par n in 0..N { C[m, n] := contract(A[m, :], B[n, :]^T) } }
+        }
+        """
+        tp_g = typecheck_program(parse_bean_source(gemm_src))
+        sch_g = derive_schedule_schema(tp_g, target="cuda")
+        cfg_g = sch_g.unpack(sch_g.default_vector())
+        km_g = lower_typed_program(tp_g, "cuda", cfg_g, sch_g.pack(cfg_g), mega_envelope=env)
+        node_g = MegaNode(
+            "g0", "gemm_b2", bean_source=gemm_src,
+            input_bindings={"A": BufferBinding("A"), "B": BufferBinding("B")},
+            output_bindings={"C": BufferBinding("C")},
+            dim_bindings={"M": "M", "K": "K", "N": "N"},
+        )
+        dims_g = {"M": 512, "K": 64, "N": 512}
+        gx_g = _eval_dim_expr(km_g.launch.grid_expr[0], dims_g) or 1
+        gy_g = _eval_dim_expr(km_g.launch.grid_expr[1], dims_g) or 1
+        self.assertGreater(gx_g * gy_g, 128)
+        bmap_g = {
+            "A": MegaBuffer("A", "f32", ("M", "K"), "input"),
+            "B": MegaBuffer("B", "f32", ("N", "K"), "input"),
+            "arena": MegaBuffer("arena", "u8", ("2097152",), "scratch"),
+            "C": MegaBuffer("C", "f32", ("M", "N"), "scratch", alias_of="arena", alias_byte_offset=65536),
+        }
+        res_g = prove_universal_intra_node_disjointness(km_g, node_g, bmap_g, {"A": 0, "B": 1, "arena": 2}, dims_g, (gx_g, gy_g, 1))
+        self.assertEqual(res_g.status, "proven_safe", f"GEMM alias=65536 failed: {res_g}")
+        self.assertEqual(res_g.proof_kind, "universal_symbolic_affine_periodic")
+
+        # 8b. 2D-tiled transpose with `alias_byte_offset = 65536` (>128 tiles!)
+        tr_src = """
+        bean tr_b2(X: f32[R, C]) -> (Y: f32[C, R]) {
+          par r in 0..R { par c in 0..C { Y[c, r] := X[r, c] } }
+        }
+        """
+        tp_tr = typecheck_program(parse_bean_source(tr_src))
+        sch_tr = derive_schedule_schema(tp_tr, target="cuda")
+        cfg_tr = sch_tr.unpack(sch_tr.default_vector())
+        km_tr = lower_typed_program(tp_tr, "cuda", cfg_tr, sch_tr.pack(cfg_tr), mega_envelope=env)
+        node_tr = MegaNode(
+            "tr0", "tr_b2", bean_source=tr_src,
+            input_bindings={"X": BufferBinding("X")},
+            output_bindings={"Y": BufferBinding("Y")},
+            dim_bindings={"R": "R", "C": "C"},
+        )
+        dims_tr = {"R": 512, "C": 128}
+        gx_tr = _eval_dim_expr(km_tr.launch.grid_expr[0], dims_tr) or 1
+        gy_tr = _eval_dim_expr(km_tr.launch.grid_expr[1], dims_tr) or 1
+        self.assertGreater(gx_tr * gy_tr, 128)
+        bmap_tr = {
+            "X": MegaBuffer("X", "f32", ("R", "C"), "input"),
+            "arena": MegaBuffer("arena", "u8", ("4194304",), "scratch"),
+            "Y": MegaBuffer("Y", "f32", ("C", "R"), "scratch", alias_of="arena", alias_byte_offset=65536),
+        }
+        res_tr = prove_universal_intra_node_disjointness(km_tr, node_tr, bmap_tr, {"X": 0, "arena": 1}, dims_tr, (gx_tr, gy_tr, 1))
+        self.assertEqual(res_tr.status, "proven_safe", f"Transpose alias=65536 failed: {res_tr}")
+
+        # 8c. Multi-output kernel sharing a single scratch arena:
+        #     - Non-overlapping offsets (`OutA @ 0`, `OutB @ 65536` with `size_A = 65536`) -> `proven_safe`!
+        #     - Overlapping offsets (`OutA @ 0`, `OutB @ 32768` where `0 + 65536 > 32768`) -> `proven_unsafe`!
+        #     - Arena overflow (`OutB @ 65536` with `arena = 100000 < 65536 + 65536`) -> `proven_unsafe`!
+        dual_src = """
+        bean dual_out(X: f32[M, N]) -> (Y1: f32[M, N], Y2: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y1[m, n] := X[m, n] + 1.0
+              Y2[m, n] := X[m, n] * 2.0
+            }
+          }
+        }
+        """
+        tp_d = typecheck_program(parse_bean_source(dual_src))
+        sch_d = derive_schedule_schema(tp_d, target="cuda")
+        cfg_d = sch_d.unpack(sch_d.default_vector())
+        km_d = lower_typed_program(tp_d, "cuda", cfg_d, sch_d.pack(cfg_d), mega_envelope=env)
+        node_d = MegaNode(
+            "d0", "dual_out", bean_source=dual_src,
+            input_bindings={"X": BufferBinding("X")},
+            output_bindings={"Y1": BufferBinding("Y1"), "Y2": BufferBinding("Y2")},
+            dim_bindings={"M": "M", "N": "N"},
+        )
+        dims_d = {"M": 128, "N": 128}  # 128 * 128 * 4 = 65536 bytes each
+        gx_d = _eval_dim_expr(km_d.launch.grid_expr[0], dims_d) or 1
+        gy_d = _eval_dim_expr(km_d.launch.grid_expr[1], dims_d) or 1
+
+        bmap_ok = {
+            "X": MegaBuffer("X", "f32", ("M", "N"), "input"),
+            "arena": MegaBuffer("arena", "u8", ("131072",), "scratch"),
+            "Y1": MegaBuffer("Y1", "f32", ("M", "N"), "scratch", alias_of="arena", alias_byte_offset=0),
+            "Y2": MegaBuffer("Y2", "f32", ("M", "N"), "scratch", alias_of="arena", alias_byte_offset=65536),
+        }
+        res_ok = prove_universal_intra_node_disjointness(km_d, node_d, bmap_ok, {"X": 0, "arena": 1}, dims_d, (gx_d, gy_d, 1))
+        self.assertEqual(res_ok.status, "proven_safe", f"Disjoint dual arena outputs failed: {res_ok}")
+
+        bmap_ov = {
+            "X": MegaBuffer("X", "f32", ("M", "N"), "input"),
+            "arena": MegaBuffer("arena", "u8", ("131072",), "scratch"),
+            "Y1": MegaBuffer("Y1", "f32", ("M", "N"), "scratch", alias_of="arena", alias_byte_offset=0),
+            "Y2": MegaBuffer("Y2", "f32", ("M", "N"), "scratch", alias_of="arena", alias_byte_offset=32768),
+        }
+        res_ov = prove_universal_intra_node_disjointness(km_d, node_d, bmap_ov, {"X": 0, "arena": 1}, dims_d, (gx_d, gy_d, 1))
+        self.assertEqual(res_ov.status, "proven_unsafe", f"Overlapping arena offsets MUST be rejected: {res_ov}")
+
+        bmap_oflow = {
+            "X": MegaBuffer("X", "f32", ("M", "N"), "input"),
+            "arena": MegaBuffer("arena", "u8", ("100000",), "scratch"),
+            "Y1": MegaBuffer("Y1", "f32", ("M", "N"), "scratch", alias_of="arena", alias_byte_offset=0),
+            "Y2": MegaBuffer("Y2", "f32", ("M", "N"), "scratch", alias_of="arena", alias_byte_offset=65536),
+        }
+        res_oflow = prove_universal_intra_node_disjointness(km_d, node_d, bmap_oflow, {"X": 0, "arena": 1}, dims_d, (gx_d, gy_d, 1))
+        self.assertEqual(res_oflow.status, "proven_unsafe", f"Arena overflow MUST be rejected: {res_oflow}")
+
+    # =========================================================================
+    # 9. Blocker 3: `epilogue_mode=reg_pack/smem_vec` (>128 tiles) & `cta_order=swizzle4/swizzle8`
+    # =========================================================================
+    def test_blocker3_gemm_reg_pack_smem_vec_and_cta_swizzle(self) -> None:
+        env = MegaEnvelope(block_threads=128, max_regs=128, max_smem_bytes=49152)
+        gemm_bf16 = """
+        bean gemm_b3(A: bf16[M, K], B: bf16[N, K]) -> (C: bf16[M, N]) {
+          par m in 0..M { par n in 0..N { C[m, n] := bf16(contract(A[m, :], B[n, :]^T)) } }
+        }
+        """
+        tp_gb = typecheck_program(parse_bean_source(gemm_bf16))
+        sch_gb = derive_schedule_schema(tp_gb, target="cuda")
+        cfg_gb = sch_gb.unpack(sch_gb.default_vector())
+        node_gb = MegaNode(
+            "g0", "gemm_b3", bean_source=gemm_bf16,
+            input_bindings={"A": BufferBinding("A"), "B": BufferBinding("B")},
+            output_bindings={"C": BufferBinding("C")},
+            dim_bindings={"M": "M", "K": "K", "N": "N"},
+        )
+        bmap_gb = {
+            "A": MegaBuffer("A", "bf16", ("M", "K"), "input"),
+            "B": MegaBuffer("B", "bf16", ("N", "K"), "input"),
+            "C": MegaBuffer("C", "bf16", ("M", "N"), "output"),
+        }
+        pids_gb = {"A": 0, "B": 1, "C": 2}
+
+        kms: dict[tuple[str, str], KernelModule] = {}
+        for ep in ("direct", "reg_pack", "smem_vec"):
+            for cta in ("row", "swizzle4", "swizzle8"):
+                c = dict(cfg_gb)
+                c.update({
+                    "c0.mma_mode": "tc_mma",
+                    "c0.smem_prec": "native",
+                    "p0.tile_m": 64,
+                    "p1.tile_n": 64,
+                    "p0.warps_m": 2,
+                    "p1.warps_n": 2,
+                    "p1.epilogue_mode": ep,
+                    "p0.cta_order": cta,
+                })
+                km3 = lower_typed_program(tp_gb, "cuda", c, sch_gb.pack(c), mega_envelope=env)
+                kms[(ep, cta)] = km3
+                # Both aligned (2048x2048 -> 1024 tiles >> 128) and irregular non-divisible (1999x2003)!
+                for dims3 in ({"M": 2048, "K": 64, "N": 2048}, {"M": 1999, "K": 64, "N": 2003}):
+                    with self.subTest(ep=ep, cta=cta, M=dims3["M"], N=dims3["N"]):
+                        gx3 = _eval_dim_expr(km3.launch.grid_expr[0], dims3) or 1
+                        gy3 = _eval_dim_expr(km3.launch.grid_expr[1], dims3) or 1
+                        self.assertEqual(gx3 * gy3, 1024)
+                        res3 = prove_universal_intra_node_disjointness(km3, node_gb, bmap_gb, pids_gb, dims3, (gx3, gy3, 1))
+                        self.assertEqual(res3.status, "proven_safe", f"ep={ep} cta={cta} {dims3} failed: {res3}")
+                        self.assertEqual(res3.proof_kind, "universal_symbolic_affine_periodic")
+
+        # Also verify combined Blocker 2 + Blocker 3: `reg_pack` + `swizzle8` + `alias_byte_offset=65536`!
+        bmap_comb = {
+            "A": MegaBuffer("A", "bf16", ("M", "K"), "input"),
+            "B": MegaBuffer("B", "bf16", ("N", "K"), "input"),
+            "arena": MegaBuffer("arena", "u8", ("16777216",), "scratch"),
+            "C": MegaBuffer("C", "bf16", ("M", "N"), "scratch", alias_of="arena", alias_byte_offset=65536),
+        }
+        res_comb = prove_universal_intra_node_disjointness(
+            kms[("reg_pack", "swizzle8")], node_gb, bmap_comb, {"A": 0, "B": 1, "arena": 2},
+            {"M": 2048, "K": 64, "N": 2048}, (32, 32, 1),
+        )
+        self.assertEqual(res_comb.status, "proven_safe", f"Combined reg_pack+swizzle8+alias failed: {res_comb}")
+
+        # Differential concrete-vs-abstract soundness on small swizzled `reg_pack` and `smem_vec`!
+        for ep in ("reg_pack", "smem_vec"):
+            dv3 = verify_footprints_against_concrete_execution(
+                kms[(ep, "swizzle4")], node_gb, bmap_gb, pids_gb,
+                {"M": 130, "K": 32, "N": 195}, (4, 3, 1),
+                tile_coords_list=[(0, 0, 0), (1, 0, 0), (3, 2, 0)],
+            )
+            self.assertTrue(dv3.sound, f"{ep}+swizzle4 differential failed: {dv3.missed_accesses}")
+            self.assertFalse(dv3.concrete_oob_detected)
+            self.assertFalse(dv3.abstract_oob_detected)
+
+        # Adversarial negatives: mutated OOB stores in `reg_pack`, `smem_vec`, and `swizzle8` MUST be rejected!
+        def _mutate_store_oob(stmts) -> bool:
+            found = False
+            for st in stmts:
+                if isinstance(st, KVecStorePack) and st.tensor == "C":
+                    st.base_offset_u64 = KBinOp("+", st.base_offset_u64, KLit(64, "i32"))
+                    found = True
+                elif isinstance(st, KStoreGmem) and st.tensor == "C":
+                    st.offset_u64 = KBinOp("+", st.offset_u64, KLit(64, "i32"))
+                    found = True
+                for fld in ("body", "then_body", "else_body"):
+                    sub = getattr(st, fld, None)
+                    if sub and _mutate_store_oob(sub):
+                        found = True
+            return found
+
+        for ep, cta in (("reg_pack", "row"), ("smem_vec", "row"), ("direct", "swizzle8"), ("reg_pack", "swizzle4")):
+            km_bad = copy.deepcopy(kms[(ep, cta)])
+            self.assertTrue(_mutate_store_oob(km_bad.body), f"No C store found in {ep}/{cta}")
+            res_bad = prove_universal_intra_node_disjointness(
+                km_bad, node_gb, bmap_gb, pids_gb, {"M": 2048, "K": 64, "N": 2048}, (32, 32, 1)
+            )
+            self.assertEqual(res_bad.status, "proven_unsafe", f"Mutated OOB store in {ep}/{cta} MUST fail: {res_bad}")
+
+        # Adversarial negative: broken swizzle `_grp_sz` (non-bijective remapping!) MUST NOT pass!
+        km_bad_swz = copy.deepcopy(kms[("direct", "swizzle4")])
+        mut_swz = False
+        for st in km_bad_swz.body:
+            if isinstance(st, KDeclScalar) and st.name == "_grp_sz" and st.init is not None:
+                st.init = KBinOp("*", KVar("_grid_m"), KLit(3, "i32"))  # mismatches grp_w=4!
+                mut_swz = True
+                break
+        self.assertTrue(mut_swz)
+        res_bad_swz = prove_universal_intra_node_disjointness(
+            km_bad_swz, node_gb, bmap_gb, pids_gb, {"M": 2048, "K": 64, "N": 2048}, (32, 32, 1)
+        )
+        self.assertNotEqual(res_bad_swz.status, "proven_safe", f"Broken non-bijective swizzle MUST NOT pass: {res_bad_swz}")
+
+    # =========================================================================
+    # 10. Blocker 4: Periodic Loops > 16 Iters (`V >= 4096` Softmax/CE & `R >= 4096` Transpose)
+    # =========================================================================
+    def test_blocker4_periodic_loops_gt16_iters_softmax_ce_transpose(self) -> None:
+        env = MegaEnvelope(block_threads=128, max_regs=128, max_smem_bytes=49152)
+
+        # 10a. Row-parallel log-softmax with V = 4096, 4097, 65536 (>16 periodic iterations)
+        sm_src = """
+        bean log_softmax_b4(X: f32[R, V]) -> (Y: f32[R, V]) {
+          par r in 0..R {
+            let (m, l) = tile_fold c in 0..V using OnlineLSE { lift_lse(X[r, c]) }
+            let lse = m + log(l)
+            par c in 0..V { Y[r, c] := X[r, c] - lse }
+          }
+        }
+        """
+        tp_sm = typecheck_program(parse_bean_source(sm_src))
+        sch_sm = derive_schedule_schema(tp_sm, target="cuda")
+        cfg_sm = sch_sm.unpack(sch_sm.default_vector())
+        km_sm = lower_typed_program(tp_sm, "cuda", cfg_sm, sch_sm.pack(cfg_sm), mega_envelope=env)
+        node_sm = MegaNode(
+            "sm0", "log_softmax_b4", bean_source=sm_src,
+            input_bindings={"X": BufferBinding("X")},
+            output_bindings={"Y": BufferBinding("Y")},
+            dim_bindings={"R": "R", "V": "V"},
+        )
+        bmap_sm = {"X": MegaBuffer("X", "f32", ("R", "V"), "input"), "Y": MegaBuffer("Y", "f32", ("R", "V"), "output")}
+        for V_val in (4096, 4097, 65536):
+            res_sm = prove_universal_intra_node_disjointness(km_sm, node_sm, bmap_sm, {"X": 0, "Y": 1}, {"R": 128, "V": V_val}, (128, 1, 1))
+            self.assertEqual(res_sm.status, "proven_safe", f"Softmax V={V_val} failed: {res_sm}")
+            # Verify exact finite upper bound on periodic loop writes (NOT None / inconclusive!)
+            t0_sm = derive_tile_memory_footprints(km_sm, node_sm, bmap_sm, {"X": 0, "Y": 1}, {"R": 128, "V": V_val}, (0, 0, 0), (128, 1, 1))
+            w_sm = [f for f in t0_sm if f.is_write][0]
+            self.assertEqual(w_sm.byte_start, 0)
+            self.assertEqual(w_sm.byte_end, V_val * 4)
+            self.assertTrue(all(ps.sym_aff is not None and ps.sym_aff.exact for ps in w_sm.periodic_sets))
+
+        # 10b. Row-parallel CrossEntropy backward (V = 4096)
+        ce_src = """
+        bean ce_bwd_b4(X: f32[R, V], target: i32[R]) -> (dX: f32[R, V], loss: f32[R]) {
+          par r in 0..R {
+            let (m, l) = tile_fold c in 0..V using OnlineLSE { lift_lse(X[r, c]) }
+            let lse = m + log(l)
+            let tgt = target[r]
+            loss[r] := lse - X[r, clamp_idx(tgt, V)]
+            par c in 0..V { dX[r, c] := exp(X[r, c] - lse) - mask(c == tgt, 1.0, 0.0) }
+          }
+        }
+        """
+        tp_ce = typecheck_program(parse_bean_source(ce_src))
+        sch_ce = derive_schedule_schema(tp_ce, target="cuda")
+        cfg_ce = sch_ce.unpack(sch_ce.default_vector())
+        km_ce = lower_typed_program(tp_ce, "cuda", cfg_ce, sch_ce.pack(cfg_ce), mega_envelope=env)
+        node_ce = MegaNode(
+            "ce0", "ce_bwd_b4", bean_source=ce_src,
+            input_bindings={"X": BufferBinding("X"), "target": BufferBinding("target")},
+            output_bindings={"dX": BufferBinding("dX"), "loss": BufferBinding("loss")},
+            dim_bindings={"R": "R", "V": "V"},
+        )
+        bmap_ce = {
+            "X": MegaBuffer("X", "f32", ("R", "V"), "input"),
+            "target": MegaBuffer("target", "i32", ("R",), "input"),
+            "dX": MegaBuffer("dX", "f32", ("R", "V"), "output"),
+            "loss": MegaBuffer("loss", "f32", ("R",), "output"),
+        }
+        res_ce = prove_universal_intra_node_disjointness(
+            km_ce, node_ce, bmap_ce, {"X": 0, "target": 1, "dX": 2, "loss": 3}, {"R": 128, "V": 4096}, (128, 1, 1)
+        )
+        self.assertEqual(res_ce.status, "proven_safe", f"CE backward V=4096 failed: {res_ce}")
+
+        # 10c. Row-parallel transpose with R = 4096, 4097, 65536 (>16 periodic strided column writes!)
+        tr_rp = """
+        bean tr_rp_b4(X: f32[C, R]) -> (Y: f32[R, C]) {
+          par c in 0..C {
+            let m = tile_fold r in 0..R using Sum { X[c, r] }
+            par r in 0..R { Y[r, c] := X[c, r] + m * 0.0 }
+          }
+        }
+        """
+        tp_tr = typecheck_program(parse_bean_source(tr_rp))
+        sch_tr = derive_schedule_schema(tp_tr, target="cuda")
+        cfg_tr = sch_tr.unpack(sch_tr.default_vector())
+        km_tr = lower_typed_program(tp_tr, "cuda", cfg_tr, sch_tr.pack(cfg_tr), mega_envelope=env)
+        node_tr = MegaNode(
+            "tr0", "tr_rp_b4", bean_source=tr_rp,
+            input_bindings={"X": BufferBinding("X")},
+            output_bindings={"Y": BufferBinding("Y")},
+            dim_bindings={"R": "R", "C": "C"},
+        )
+        bmap_tr = {"X": MegaBuffer("X", "f32", ("C", "R"), "input"), "Y": MegaBuffer("Y", "f32", ("R", "C"), "output")}
+        for R_val in (4096, 4097, 65536):
+            res_tr = prove_universal_intra_node_disjointness(km_tr, node_tr, bmap_tr, {"X": 0, "Y": 1}, {"R": R_val, "C": 128}, (128, 1, 1))
+            self.assertEqual(res_tr.status, "proven_safe", f"Row-parallel transpose R={R_val} failed: {res_tr}")
+
+        # 10d. Synthetic arbitrary-iteration periodic loops (17, 64, 512, 4096, 65536 iters) + mutated `V + 1` OOB!
+        body_per_ok = [
+            KDeclScalar("r", "i32", KVar("blockIdx.x")),
+            KLoop(
+                "c", KVar("threadIdx.x"), KVar("V"), KLit(32, "i32"),
+                [
+                    KStoreGmem(
+                        "Y",
+                        KBinOp("+", KBinOp("*", KVar("r"), KVar("V")), KVar("c")),
+                        KLoadGmem("A", KBinOp("+", KBinOp("*", KVar("r"), KVar("V")), KVar("c")), dtype="f32"),
+                        dtype="f32",
+                    )
+                ],
+            ),
+        ]
+        km_pok, node_pok, bmap_pok, pids_pok = _make_synthetic_km(
+            "per_ok", body_per_ok, dim_args=("R", "V"),
+            buf_specs=(("A", "f32", ("R", "V"), False), ("Y", "f32", ("R", "V"), True)),
+            threads_per_cta=32,
+        )
+        for iters in (17, 64, 512, 4096):
+            V_i = iters * 32 + 7  # irregular non-divisible bound!
+            res_pok = prove_universal_intra_node_disjointness(km_pok, node_pok, bmap_pok, pids_pok, {"R": 128, "V": V_i}, (128, 1, 1))
+            self.assertEqual(res_pok.status, "proven_safe", f"Periodic iters={iters} V={V_i} failed: {res_pok}")
+
+        # Adversarial negative: mutate `c < V` to `c < V + 1` -> MUST be `proven_unsafe`!
+        km_pbad = copy.deepcopy(km_pok)
+        for st in km_pbad.body:
+            if isinstance(st, KLoop) and st.var == "c":
+                st.end = KBinOp("+", KVar("V"), KLit(1, "i32"))
+        res_pbad = prove_universal_intra_node_disjointness(km_pbad, node_pok, bmap_pok, pids_pok, {"R": 128, "V": 4096}, (128, 1, 1))
+        self.assertEqual(res_pbad.status, "proven_unsafe", f"Mutated V+1 periodic store MUST fail: {res_pbad}")
+
+        # Adversarial negative on real lowered CE backward: mutate `par c` loop bound `V` -> `V + 1`!
+        km_ce_bad = copy.deepcopy(km_ce)
+        mut_ce = False
+        def _mut_ce_loop(stmts) -> None:
+            nonlocal mut_ce
+            for st in stmts:
+                if isinstance(st, KLoop) and isinstance(st.end, KVar) and st.end.name == "V":
+                    # Only mutate loop that writes dX
+                    if any(isinstance(b, KStoreGmem) and b.tensor == "dX" for b in st.body):
+                        st.end = KBinOp("+", KVar("V"), KLit(1, "i32"))
+                        mut_ce = True
+                for fld in ("body", "then_body", "else_body"):
+                    sub = getattr(st, fld, None)
+                    if sub:
+                        _mut_ce_loop(sub)
+        _mut_ce_loop(km_ce_bad.body)
+        self.assertTrue(mut_ce, "Expected dX write KLoop with end=V in CE backward KIR")
+        res_ce_bad = prove_universal_intra_node_disjointness(
+            km_ce_bad, node_ce, bmap_ce, {"X": 0, "target": 1, "dX": 2, "loss": 3}, {"R": 128, "V": 4096}, (128, 1, 1)
+        )
+        self.assertEqual(res_ce_bad.status, "proven_unsafe", f"Mutated V+1 CE store MUST fail: {res_ce_bad}")
 
 
 if __name__ == "__main__":

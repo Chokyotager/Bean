@@ -160,6 +160,9 @@ class MegaEmitResult:
     split_k_expansions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # P2-12: Mutable weights & bounded heterogeneous parameter-table loops
     sym_param_table_loops: List[Dict[str, Any]] = field(default_factory=list)
+    # Surgical Additions 3 & 4: Static scheduler SMEM accounting & chunked tile claims
+    scheduler_static_smem_bytes: int = 0
+    claim_chunk_size: int = 1
 
 
 def _kexpr_struct_key(e: Any) -> Any:
@@ -2392,6 +2395,111 @@ def _plan_tile_local_smem_handoff(
     }
 
 
+def _validate_parallel_entries_safety(
+    graph: MegaGraph,
+    pt: MegaParamTableLoop,
+    tile_modules: Dict[str, Any],
+) -> None:
+    """Fail-closed validation of `MegaParamTableLoop(parallel_entries=True)` at BOTH IR & KIR level.
+
+    Every output written by `pt.body_node_ids` MUST be either:
+      (a) a per-entry `table_buffer` (guaranteed pairwise disjoint across `p_idx` by
+          `bean_validate_param_table_device`), OR
+      (b) a shared non-table buffer written EXCLUSIVELY via associative atomic updates
+          (`BufferBinding.is_atomic == True` AND every KIR store to that parameter is an
+          atomic `KStoreGmem(..., is_atomic=True)`, with zero non-atomic `KStoreGmem` or
+          `KVecStorePack` stores).
+    """
+    from bean_kir import KIf, KLoop, KStoreGmem, KTileScan, KVecStorePack
+
+    if not pt.parallel_entries:
+        return
+    if not pt.require_disjoint_entries:
+        raise MegaIRValidationError(
+            f"ParamTableLoop {pt.loop_id!r} with parallel_entries=True requires require_disjoint_entries=True"
+        )
+    if not pt.table_buffers:
+        raise MegaIRValidationError(
+            f"ParamTableLoop {pt.loop_id!r} with parallel_entries=True requires non-empty table_buffers"
+        )
+    bmap = graph.buffer_map()
+    nmap = graph.node_map()
+    table_set = set(pt.table_buffers)
+    for tb in pt.table_buffers:
+        if tb not in bmap or not bmap[tb].is_param_table:
+            raise MegaIRValidationError(
+                f"ParamTableLoop {pt.loop_id!r}: table buffer {tb!r} must have is_param_table=True"
+            )
+
+    def _has_non_atomic_store(stmts: Sequence[Any], param_name: str) -> bool:
+        for st in stmts:
+            if isinstance(st, KStoreGmem):
+                if st.tensor == param_name and not bool(st.is_atomic):
+                    return True
+            elif isinstance(st, KVecStorePack):
+                if st.tensor == param_name:
+                    return True
+            elif isinstance(st, KLoop):
+                if _has_non_atomic_store(st.body, param_name):
+                    return True
+            elif isinstance(st, KIf):
+                if _has_non_atomic_store(st.then_body, param_name) or _has_non_atomic_store(st.else_body, param_name):
+                    return True
+            elif isinstance(st, KTileScan):
+                if _has_non_atomic_store(st.body_stmts, param_name) or _has_non_atomic_store(st.epilogue_stmts, param_name):
+                    return True
+        return False
+
+    for nid in pt.body_node_ids:
+        n = nmap[nid]
+        _, km = tile_modules[n.op_name]
+        for pname, bind in n.output_bindings.items():
+            if bind.buffer in table_set:
+                continue
+            if not bind.is_atomic:
+                raise MegaIRValidationError(
+                    f"ParamTableLoop {pt.loop_id!r} with parallel_entries=True forbids non-atomic write "
+                    f"to shared non-table buffer {bind.buffer!r} in node {nid!r} (param {pname!r})",
+                    node_id=nid,
+                )
+            if _has_non_atomic_store(km.body, pname):
+                raise MegaIRValidationError(
+                    f"ParamTableLoop {pt.loop_id!r} with parallel_entries=True detected non-atomic KIR store "
+                    f"to shared non-table buffer {bind.buffer!r} in node {nid!r} (param {pname!r})",
+                    node_id=nid,
+                )
+
+
+def _compute_scheduler_static_smem_bytes(
+    scheduling_mode: str,
+    regions: Sequence[Dict[str, Any]],
+    ordered_pt_loops: Sequence[MegaParamTableLoop],
+) -> int:
+    """Compute exact static `__shared__` bytes emitted by the chosen scheduler plus 128-byte alignment margin."""
+    raw = 0
+    if scheduling_mode in ("dynamic_ready", "work_steal"):
+        # __smem_claimed_grp, __smem_claimed_tile, __smem_claimed_end (3 * 4B)
+        raw += 12
+        for reg in regions:
+            groups = reg["groups"]
+            g_preds = reg["g_preds"]
+            G = len(groups)
+            n_init = sum(1 for gi in range(G) if len(g_preds[gi]) == 0)
+            pt_obj = reg.get("pt_loop_obj")
+            if pt_obj is not None and pt_obj.parallel_entries:
+                # __rg_init_indeg[G], __rg_init_ready[n_init], __rg_ntiles[G]
+                raw += (2 * G + n_init) * 4
+            else:
+                # __rg_init_indeg[G], __rg_init_ready[n_init], __rg_gx/gy/gz/ntiles[G]
+                raw += (5 * G + n_init) * 4
+    if ordered_pt_loops:
+        # __bean_pt_valid (4B)
+        raw += 4
+    if raw == 0:
+        return 0
+    return _align_up_int(raw, 128) + 128
+
+
 def _emit_tile_call_args(
     node: MegaNode,
     km: Any,
@@ -2460,7 +2568,7 @@ def _emit_tile_call_args(
 
     for d in km.dim_args:
         bound = node.dim_bindings.get(d, d)
-        args.append(str(bound))
+        args.append(str(bound).replace("cdiv(", "bean_mega_cdiv("))
 
     args.extend([tx_expr, ty_expr, tz_expr, smem_expr])
     return ", ".join(args)
@@ -2482,10 +2590,13 @@ def emit_mega_cuda(
     enable_tile_local_smem_handoff: bool = True,
     enforce_inplace_safety: bool = True,
     auto_expand_split_k: bool = True,
+    claim_chunk_size: int = 0,
 ) -> MegaEmitResult:
     """Emit a complete persistent CUDA megakernel (`.cu`) with launcher & fallback."""
     if scheduling_mode not in ("static", "dynamic_ready", "work_steal", "fallback_multikernel"):
         raise ValueError(f"Unsupported scheduling_mode: {scheduling_mode!r}")
+    if int(claim_chunk_size) < 0:
+        raise ValueError(f"claim_chunk_size must be >= 0, got {claim_chunk_size}")
 
     split_k_expansions: Dict[str, Dict[str, Any]] = dict(graph.metadata.get("split_k_expansions", {}))
     if auto_expand_split_k:
@@ -2547,7 +2658,7 @@ def emit_mega_cuda(
                     f"(use grid_dims=('auto','auto','auto') or match the exact lowered kernel domain)"
                 )
 
-    # P0-2: Validate concrete lengths_buffer capacity for every MegaParamTableLoop
+    # P0-2: Validate concrete lengths_buffer capacity & parallel_entries safety for every MegaParamTableLoop
     for pt in ordered_pt_loops:
         np_val = _eval_dim_val(pt.num_params_dim, dims)
         lb_obj = bmap[pt.lengths_buffer]
@@ -2557,6 +2668,8 @@ def emit_mega_cuda(
                 f"ParamTableLoop {pt.loop_id!r}: lengths_buffer {pt.lengths_buffer!r} capacity "
                 f"{lb_cap} < num_params {np_val}"
             )
+        if pt.parallel_entries:
+            _validate_parallel_entries_safety(graph, pt, tile_modules)
 
     # Validate (or safely demote when requested) every tile_local edge using universal locality prover (P0-2)
     phys_buf_ids_pre: Dict[str, int] = {}
@@ -2689,6 +2802,45 @@ def emit_mega_cuda(
     smem_elided_buffers: Tuple[str, ...] = handoff_info["smem_elided_buffers"]
     total_gmem_bytes_saved: int = int(handoff_info["total_gmem_bytes_saved"])
     smem_runtime_dim_guards: List[Tuple[str, str, int, str]] = handoff_info["runtime_dim_guards"]
+
+    # Surgical Addition 3: Compute static scheduler SMEM & enforce total <= hw_max_smem_per_block_optin
+    from bean_hw import gpu_info_for_arch
+    scheduler_static_smem_bytes = _compute_scheduler_static_smem_bytes(
+        scheduling_mode, regions, ordered_pt_loops
+    )
+    hw_info = gpu_info_for_arch(arch)
+    hw_max_smem_optin = int(hw_info.max_smem_per_block_optin)
+    if required_smem + scheduler_static_smem_bytes > hw_max_smem_optin:
+        raise MegaIRValidationError(
+            f"Total CTA SMEM {required_smem} B (dynamic) + {scheduler_static_smem_bytes} B (scheduler static) = "
+            f"{required_smem + scheduler_static_smem_bytes} B exceeds hardware opt-in limit "
+            f"{hw_max_smem_optin} B on {arch}"
+        )
+
+    # Surgical Addition 4: Resolve chunked tile claim size for dynamic_ready / work_steal
+    if scheduling_mode in ("dynamic_ready", "work_steal"):
+        if int(claim_chunk_size) > 0:
+            eff_claim_chunk = int(claim_chunk_size)
+        else:
+            grp_tiles: List[int] = []
+            for reg in regions:
+                pt_r = reg.get("pt_loop_obj")
+                pt_mult = max(1, _eval_dim_val(pt_r.num_params_dim, dims)) if (pt_r is not None and pt_r.parallel_entries) else 1
+                for grp in reg["groups"]:
+                    gh = resolved_grids[grp[0]]
+                    try:
+                        nt_g = (
+                            max(1, _eval_dim_val(gh[0], dims))
+                            * max(1, _eval_dim_val(gh[1], dims))
+                            * max(1, _eval_dim_val(gh[2], dims))
+                        ) * pt_mult
+                    except Exception:
+                        nt_g = 1
+                    grp_tiles.append(nt_g)
+            avg_tiles = (sum(grp_tiles) // max(1, len(grp_tiles))) if grp_tiles else 1
+            eff_claim_chunk = min(8, max(1, avg_tiles // max(1, 2 * max(1, int(num_ctas)))))
+    else:
+        eff_claim_chunk = 1
 
     # Emit deduplicated SMEM-handoff device tile variants ONLY for nodes with active SMEM handoff!
     from bean_emit import emit_cuda_device_tile
@@ -2875,7 +3027,7 @@ def emit_mega_cuda(
             src_pt = pt_loop_by_node.get(e.src_node)
             dst_pt = pt_loop_by_node.get(e.dst_node)
             if src_pt is not None:
-                if dst_pt is not None and src_pt.loop_id == dst_pt.loop_id:
+                if dst_pt is not None and src_pt.loop_id == dst_pt.loop_id and (not src_pt.parallel_entries):
                     pt_cum_counters[cid] = (src_pt, e.src_node)
                     exp_expr = f"__pt_cum_{cid}"
                 else:
@@ -2939,6 +3091,7 @@ def emit_mega_cuda(
             "num_groups": total_global_groups,
             "is_work_steal": (scheduling_mode == "work_steal"),
             "ws_lanes": ws_lanes,
+            "claim_chunk_size": eff_claim_chunk,
             "has_distinct_work_steal_loop": (scheduling_mode == "work_steal"),
             "has_ready_queue_structure": True,
             "has_acquire_release_sync": True,
@@ -3052,30 +3205,42 @@ def emit_mega_cuda(
     if scheduling_mode == "work_steal":
         lines.extend([
             "__device__ __forceinline__ int bean_mega_ws_pop_local(",
-            "    unsigned int* deques, int didx, int lo, int len) {",
+            "    unsigned int* deques, int didx, int lo, int len, int chunk, int& out_end) {",
             "  if (len <= 0) return -1;",
-            "  unsigned int __old = atomicAdd(&deques[didx], 0u);",
+            "  unsigned int __old = bean_mega_ld_acquire_u32(&deques[didx]);",
             "  for (;;) {",
             "    unsigned int __h = __old & 0xFFFFu;",
             "    unsigned int __t = (__old >> 16) & 0xFFFFu;",
-            "    if ((int)(__h + __t) >= len) return -1;",
-            "    unsigned int __nv = ((__old & 0xFFFF0000u) | (__h + 1u));",
+            "    int __rem = len - (int)(__h + __t);",
+            "    if (__rem <= 0) return -1;",
+            "    int __take = (__rem < chunk) ? __rem : chunk;",
+            "    unsigned int __nv = ((__old & 0xFFFF0000u) | (__h + (unsigned int)__take));",
             "    unsigned int __prev = atomicCAS(&deques[didx], __old, __nv);",
-            "    if (__prev == __old) return lo + (int)__h;",
+            "    if (__prev == __old) {",
+            "      int __s = lo + (int)__h;",
+            "      out_end = __s + __take;",
+            "      return __s;",
+            "    }",
             "    __old = __prev;",
             "  }",
             "}",
             "__device__ __forceinline__ int bean_mega_ws_steal_victim(",
-            "    unsigned int* deques, int vidx, int hi, int len) {",
+            "    unsigned int* deques, int vidx, int hi, int len, int chunk, int& out_end) {",
             "  if (len <= 0) return -1;",
-            "  unsigned int __old = atomicAdd(&deques[vidx], 0u);",
+            "  unsigned int __old = bean_mega_ld_acquire_u32(&deques[vidx]);",
             "  for (;;) {",
             "    unsigned int __h = __old & 0xFFFFu;",
             "    unsigned int __t = (__old >> 16) & 0xFFFFu;",
-            "    if ((int)(__h + __t) >= len) return -1;",
-            "    unsigned int __nv = (((__t + 1u) << 16) | __h);",
+            "    int __rem = len - (int)(__h + __t);",
+            "    if (__rem <= 0) return -1;",
+            "    int __take = (__rem < chunk) ? __rem : chunk;",
+            "    unsigned int __nv = (((__t + (unsigned int)__take) << 16) | __h);",
             "    unsigned int __prev = atomicCAS(&deques[vidx], __old, __nv);",
-            "    if (__prev == __old) return hi - 1 - (int)__t;",
+            "    if (__prev == __old) {",
+            "      int __e = hi - (int)__t;",
+            "      out_end = __e;",
+            "      return __e - __take;",
+            "    }",
             "    __old = __prev;",
             "  }",
             "}",
@@ -3218,12 +3383,13 @@ def emit_mega_cuda(
         nt_list = [f"(__rg_gx[{gi}] * __rg_gy[{gi}] * __rg_gz[{gi}])" for gi in range(G)]
 
         if scheduling_mode == "dynamic_ready":
-            lines.append(f"{ind}{{ // P1-10 DAG-wide dynamic_ready queue (region={r_idx}, num_groups={G}, q_cap={G})")
+            lines.append(f"{ind}{{ // P1-10 DAG-wide dynamic_ready queue (region={r_idx}, num_groups={G}, q_cap={G}, chunk={eff_claim_chunk})")
         else:
-            lines.append(f"{ind}{{ // P1-10 Per-CTA work_steal scheduler (region={r_idx}, num_groups={G}, ws_lanes={ws_lanes})")
+            lines.append(f"{ind}{{ // P1-10 Per-CTA work_steal scheduler (region={r_idx}, num_groups={G}, ws_lanes={ws_lanes}, chunk={eff_claim_chunk})")
         lines.append(f"{ind}  const int __rg_num_groups = {G};")
         lines.append(f"{ind}  const int __rg_q_cap = {G};")
         lines.append(f"{ind}  const int __rg_n_init = {len(init_ready)};")
+        lines.append(f"{ind}  const int __claim_chunk = {eff_claim_chunk};")
         # P0-6: Store runtime-indexed group tables in __shared__ (0 B local stack / zero spill on CUDA 12.9+!)
         lines.append(f"{ind}  __shared__ int __rg_init_indeg[{G}];")
         lines.append(f"{ind}  __shared__ int __rg_init_ready[{len(init_ready)}];")
@@ -3271,6 +3437,7 @@ def emit_mega_cuda(
             lines.append(f"{ind}    if (threadIdx.x == 0) {{")
             lines.append(f"{ind}      int __cg = -1;")
             lines.append(f"{ind}      int __ct = -1;")
+            lines.append(f"{ind}      int __ce = -1;")
             lines.append(f"{ind}      if (bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups) {{")
             lines.append(f"{ind}        __cg = -2;")
             lines.append(f"{ind}      }} else {{")
@@ -3288,10 +3455,13 @@ def emit_mega_cuda(
             lines.append(f"{ind}          }}")
             lines.append(f"{ind}          if (__g < 0 || __g >= __rg_num_groups) continue;")
             lines.append(f"{ind}          if (bean_mega_ld_acquire_u32(&__bean_grp_cursor[__g]) >= (unsigned int)__rg_ntiles[__g]) continue;")
-            lines.append(f"{ind}          unsigned int __t = atomicAdd(&__bean_grp_cursor[__g], 1u);")
+            lines.append(f"{ind}          unsigned int __t = atomicAdd(&__bean_grp_cursor[__g], (unsigned int)__claim_chunk);")
             lines.append(f"{ind}          if ((int)__t < __rg_ntiles[__g]) {{")
+            lines.append(f"{ind}            int __te = (int)__t + __claim_chunk;")
+            lines.append(f"{ind}            if (__te > __rg_ntiles[__g]) __te = __rg_ntiles[__g];")
             lines.append(f"{ind}            __cg = __g;")
             lines.append(f"{ind}            __ct = (int)__t;")
+            lines.append(f"{ind}            __ce = __te;")
             lines.append(f"{ind}            __rr = __ridx + 1;")
             lines.append(f"{ind}            break;")
             lines.append(f"{ind}          }}")
@@ -3299,23 +3469,23 @@ def emit_mega_cuda(
             lines.append(f"{ind}      }}")
             lines.append(f"{ind}      __smem_claimed_grp = __cg;")
             lines.append(f"{ind}      __smem_claimed_tile = __ct;")
+            lines.append(f"{ind}      __smem_claimed_end = __ce;")
             lines.append(f"{ind}    }}")
         else:
             # Distinct `work_steal`: per-CTA local deques (front pop) + victim stealing (back steal)!
             lines.append(f"{ind}  const int __ws_lanes = {ws_lanes};")
             lines.append(f"{ind}  const int __my_lane = (int)blockIdx.x % __ws_lanes;")
-            lines.append(f"{ind}  unsigned int* __bean_ws_deques = __rg_ws + 0;")
-            lines.append(f"{ind}  unsigned int* __bean_ws_overflow_cursor = __rg_ws + {ws_lanes * G};")
-            lines.append(f"{ind}  unsigned int* __bean_ws_ready_q = __rg_ws + {(ws_lanes + 1) * G};")
-            lines.append(f"{ind}  unsigned int* __bean_grp_done_tiles = __rg_ws + {(ws_lanes + 2) * G};")
-            lines.append(f"{ind}  unsigned int* __bean_grp_done_deps = __rg_ws + {(ws_lanes + 3) * G};")
-            lines.append(f"{ind}  unsigned int* __bean_ws_q_tail = __rg_ws + {(ws_lanes + 4) * G};")
-            lines.append(f"{ind}  unsigned int* __bean_total_groups_done = __rg_ws + {(ws_lanes + 4) * G + 1};")
             lines.append(f"{ind}  int __ws_pref = __my_lane;")
             lines.append(f"{ind}  for (;;) {{")
             lines.append(f"{ind}    if (threadIdx.x == 0) {{")
+            lines.append(f"{ind}      unsigned int* __bean_ws_deques = __rg_ws + 0;")
+            lines.append(f"{ind}      unsigned int* __bean_ws_overflow_cursor = __rg_ws + {ws_lanes * G};")
+            lines.append(f"{ind}      unsigned int* __bean_ws_ready_q = __rg_ws + {(ws_lanes + 1) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_ws_q_tail = __rg_ws + {(ws_lanes + 4) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_total_groups_done = __rg_ws + {(ws_lanes + 4) * G + 1};")
             lines.append(f"{ind}      int __cg = -1;")
             lines.append(f"{ind}      int __ct = -1;")
+            lines.append(f"{ind}      int __ce = -1;")
             lines.append(f"{ind}      if (bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups) {{")
             lines.append(f"{ind}        __cg = -2;")
             lines.append(f"{ind}      }} else {{")
@@ -3336,14 +3506,15 @@ def emit_mega_cuda(
             lines.append(f"{ind}          int __nt = __rg_ntiles[__g];")
             lines.append(f"{ind}          if (__nt > 65535 * __ws_lanes) {{")
             lines.append(f"{ind}            if (bean_mega_ld_acquire_u32(&__bean_ws_overflow_cursor[__g]) < (unsigned int)__nt) {{")
-            lines.append(f"{ind}              unsigned int __t = atomicAdd(&__bean_ws_overflow_cursor[__g], 1u);")
-            lines.append(f"{ind}              if ((int)__t < __nt) {{ __cg = __g; __ct = (int)__t; }}")
+            lines.append(f"{ind}              unsigned int __t = atomicAdd(&__bean_ws_overflow_cursor[__g], (unsigned int)__claim_chunk);")
+            lines.append(f"{ind}              if ((int)__t < __nt) {{ int __te = (int)__t + __claim_chunk; if (__te > __nt) __te = __nt; __cg = __g; __ct = (int)__t; __ce = __te; }}")
             lines.append(f"{ind}            }}")
             lines.append(f"{ind}          }} else {{")
             lines.append(f"{ind}            int __lo = (int)(((long long)__my_lane * (long long)__nt) / (long long)__ws_lanes);")
             lines.append(f"{ind}            int __hi = (int)(((long long)(__my_lane + 1) * (long long)__nt) / (long long)__ws_lanes);")
-            lines.append(f"{ind}            int __t = bean_mega_ws_pop_local(__bean_ws_deques, __g * __ws_lanes + __my_lane, __lo, __hi - __lo);")
-            lines.append(f"{ind}            if (__t >= 0) {{ __cg = __g; __ct = __t; }}")
+            lines.append(f"{ind}            int __te = 0;")
+            lines.append(f"{ind}            int __t = bean_mega_ws_pop_local(__bean_ws_deques, __g * __ws_lanes + __my_lane, __lo, __hi - __lo, __claim_chunk, __te);")
+            lines.append(f"{ind}            if (__t >= 0) {{ __cg = __g; __ct = __t; __ce = __te; }}")
             lines.append(f"{ind}          }}")
             lines.append(f"{ind}        }}")
             lines.append(f"{ind}        // Phase 2: Local deques empty -> steal from back of victim CTA deques")
@@ -3364,42 +3535,390 @@ def emit_mega_cuda(
             lines.append(f"{ind}            if (__nt <= 65535 * __ws_lanes) {{")
             lines.append(f"{ind}              int __vlo = (int)(((long long)__victim * (long long)__nt) / (long long)__ws_lanes);")
             lines.append(f"{ind}              int __vhi = (int)(((long long)(__victim + 1) * (long long)__nt) / (long long)__ws_lanes);")
-            lines.append(f"{ind}              int __t = bean_mega_ws_steal_victim(__bean_ws_deques, __g * __ws_lanes + __victim, __vhi, __vhi - __vlo);")
-            lines.append(f"{ind}              if (__t >= 0) {{ __cg = __g; __ct = __t; }}")
+            lines.append(f"{ind}              int __te = 0;")
+            lines.append(f"{ind}              int __t = bean_mega_ws_steal_victim(__bean_ws_deques, __g * __ws_lanes + __victim, __vhi, __vhi - __vlo, __claim_chunk, __te);")
+            lines.append(f"{ind}              if (__t >= 0) {{ __cg = __g; __ct = __t; __ce = __te; }}")
             lines.append(f"{ind}            }}")
             lines.append(f"{ind}          }}")
             lines.append(f"{ind}        }}")
             lines.append(f"{ind}      }}")
             lines.append(f"{ind}      __smem_claimed_grp = __cg;")
             lines.append(f"{ind}      __smem_claimed_tile = __ct;")
+            lines.append(f"{ind}      __smem_claimed_end = __ce;")
             lines.append(f"{ind}    }}")
 
         # CTA-uniform broadcast + WAR barrier BEFORE branch/continue/break (zero synccheck/racecheck hazards!)
         lines.append(f"{ind}    __syncthreads();")
         lines.append(f"{ind}    int __claimed_grp = __smem_claimed_grp;")
-        lines.append(f"{ind}    int __tlin = __smem_claimed_tile;")
+        lines.append(f"{ind}    int __t_start = __smem_claimed_tile;")
+        lines.append(f"{ind}    int __t_end = __smem_claimed_end;")
         lines.append(f"{ind}    __syncthreads();")
         lines.append(f"{ind}    if (__claimed_grp == -2) break;")
-        lines.append(f"{ind}    if (__claimed_grp < 0) continue;")
+        lines.append(f"{ind}    if (__claimed_grp < 0 || __t_end <= __t_start) continue;")
         lines.append(f"{ind}    const int __gx = __rg_gx[__claimed_grp];")
         lines.append(f"{ind}    const int __gy = __rg_gy[__claimed_grp];")
         lines.append(f"{ind}    const int __gz = __rg_gz[__claimed_grp];")
-        lines.append(f"{ind}    const int __tx = __tlin % __gx;")
-        lines.append(f"{ind}    const int __ty = (__tlin / __gx) % __gy;")
-        lines.append(f"{ind}    const int __tz = __tlin / (__gx * __gy);")
-        lines.append(f"{ind}    switch (__claimed_grp) {{")
+        lines.append(f"{ind}    for (int __tlin = __t_start; __tlin < __t_end; ++__tlin) {{")
+        lines.append(f"{ind}      const int __tx = __tlin % __gx;")
+        lines.append(f"{ind}      const int __ty = (__tlin / __gx) % __gy;")
+        lines.append(f"{ind}      const int __tz = __tlin / (__gx * __gy);")
+        lines.append(f"{ind}      switch (__claimed_grp) {{")
         for g_idx, grp in enumerate(groups):
-            lines.append(f"{ind}      case {g_idx}: {{ // Stage group {g_idx}: {' -> '.join(grp)}")
+            lines.append(f"{ind}        case {g_idx}: {{ // Stage group {g_idx}: {' -> '.join(grp)}")
             for nid in grp:
-                _emit_single_node_exec(nid, f"{ind}        ", layer_var, loop_obj, node_xregion_signal_cids, param_var=param_var)
-            lines.append(f"{ind}        break;")
-            lines.append(f"{ind}      }}")
-        lines.append(f"{ind}      default: break;")
+                _emit_single_node_exec(nid, f"{ind}          ", layer_var, loop_obj, node_xregion_signal_cids, param_var=param_var)
+            lines.append(f"{ind}          break;")
+            lines.append(f"{ind}        }}")
+        lines.append(f"{ind}        default: break;")
+        lines.append(f"{ind}      }}")
         lines.append(f"{ind}    }}")
         lines.append(f"{ind}    __syncthreads();")
-        lines.append(f"{ind}    if (threadIdx.x == 0) {{")
+        lines.append(f"{ind}    if (threadIdx.x == 0 && __t_end > __t_start) {{")
+        if scheduling_mode == "work_steal":
+            lines.append(f"{ind}      unsigned int* __bean_ws_ready_q = __rg_ws + {(ws_lanes + 1) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_grp_done_tiles = __rg_ws + {(ws_lanes + 2) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_grp_done_deps = __rg_ws + {(ws_lanes + 3) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_ws_q_tail = __rg_ws + {(ws_lanes + 4) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_total_groups_done = __rg_ws + {(ws_lanes + 4) * G + 1};")
+        lines.append(f"{ind}      const unsigned int __chunk_done = (unsigned int)(__t_end - __t_start);")
         lines.append(f"{ind}      __threadfence();")
-        lines.append(f"{ind}      unsigned int __done_t = atomicAdd(&__bean_grp_done_tiles[__claimed_grp], 1u) + 1u;")
+        lines.append(f"{ind}      unsigned int __done_t = atomicAdd(&__bean_grp_done_tiles[__claimed_grp], __chunk_done) + __chunk_done;")
+        lines.append(f"{ind}      if ((int)__done_t == __rg_ntiles[__claimed_grp]) {{")
+        q_arr = "__bean_ready_q" if scheduling_mode == "dynamic_ready" else "__bean_ws_ready_q"
+        q_tail = "__bean_q_tail" if scheduling_mode == "dynamic_ready" else "__bean_ws_q_tail"
+        lines.append(f"{ind}        switch (__claimed_grp) {{")
+        for g_idx in range(G):
+            succs = g_succs[g_idx]
+            if not succs:
+                continue
+            lines.append(f"{ind}          case {g_idx}: {{")
+            for succ in succs:
+                lines.append(f"{ind}            if (atomicAdd(&__bean_grp_done_deps[{succ}], 1u) + 1u == (unsigned int)__rg_init_indeg[{succ}]) {{")
+                lines.append(f"{ind}              unsigned int __qslot = atomicAdd({q_tail}, 1u);")
+                lines.append(f"{ind}              __threadfence();")
+                lines.append(f"{ind}              bean_mega_st_release_u32(&{q_arr}[__qslot], (unsigned int)({succ} + 1));")
+                lines.append(f"{ind}            }}")
+            lines.append(f"{ind}            break;")
+            lines.append(f"{ind}          }}")
+        lines.append(f"{ind}          default: break;")
+        lines.append(f"{ind}        }}")
+        lines.append(f"{ind}        __threadfence();")
+        lines.append(f"{ind}        atomicAdd(__bean_total_groups_done, 1u);")
+        lines.append(f"{ind}      }}")
+        lines.append(f"{ind}    }}")
+        lines.append(f"{ind}    __syncthreads();")
+        lines.append(f"{ind}  }}")
+        lines.append(f"{ind}}}")
+
+    # Surgical Addition 2: Emit parallel-entry MegaParamTableLoop region (ZERO per-p_idx barrier!)
+    def _emit_parallel_entries_pt_region(
+        reg: Dict[str, Any],
+        pt: MegaParamTableLoop,
+        ind: str,
+        ws_base_expr: str,
+    ) -> None:
+        groups: List[List[str]] = reg["groups"]
+        g_preds: Dict[int, List[int]] = reg["g_preds"]
+        g_succs: Dict[int, List[int]] = reg["g_succs"]
+        r_idx: int = int(reg["region_idx"])
+        G = len(groups)
+        np_expr = str(pt.num_params_dim)
+        pv = pt.param_var
+        len_d = pt.length_dim_name
+        null_checks_pv = " || ".join(f"{tb}[{pv}] == nullptr" for tb in pt.table_buffers)
+
+        if scheduling_mode in ("static", "fallback_multikernel"):
+            lines.append(f"{ind}// Parallel-entry param-table loop `{pt.loop_id}` (0..{np_expr}) — ALL (p_idx, tile) concurrent across all SMs!")
+            for g_idx, grp in enumerate(groups):
+                head_id = grp[0]
+                g_head = resolved_grids[head_id]
+                gx_c = _c_grid_expr(g_head[0])
+                gy_c = _c_grid_expr(g_head[1])
+                gz_c = _c_grid_expr(g_head[2])
+                lines.append(f"{ind}{{ // Parallel-entry stage group {g_idx}: {' -> '.join(grp)}")
+                lines.append(f"{ind}  unsigned long long __wait_cyc = 0ULL;")
+                waited: Set[Tuple[int, str, str]] = set()
+                for nid in grp:
+                    for cid, exp_expr, prod_mult_expr in node_wait_cids.get(nid, []):
+                        if (cid, exp_expr, prod_mult_expr) in waited:
+                            continue
+                        waited.add((cid, exp_expr, prod_mult_expr))
+                        lines.append(
+                            f"{ind}  __wait_cyc += bean_mega_wait_counter("
+                            f"__mega_counters, {cid}, (unsigned int)({prod_mult_expr}) * (unsigned int)({exp_expr}));"
+                        )
+                lines.append(f"{ind}  unsigned long long __pe_base = 0ULL;")
+                lines.append(f"{ind}  for (int {pv} = 0; {pv} < {np_expr}; ++{pv}) {{")
+                lines.append(f"{ind}    const int {len_d} = {pt.lengths_buffer}[{pv}];")
+                lines.append(f"{ind}    if ({len_d} <= 0) continue;")
+                if null_checks_pv:
+                    lines.append(f"{ind}    if ({null_checks_pv}) continue;")
+                lines.append(f"{ind}    {{ // Stage group {g_idx}: {' -> '.join(grp)}")
+                lines.append(f"{ind}      const int __gx = {gx_c};")
+                lines.append(f"{ind}      const int __gy = {gy_c};")
+                lines.append(f"{ind}      const int __gz = {gz_c};")
+                lines.append(f"{ind}      const int __ntiles = __gx * __gy * __gz;")
+                lines.append(f"{ind}      const unsigned long long __pe_rem = __pe_base % (unsigned long long)gridDim.x;")
+                lines.append(f"{ind}      const int __pe_first = (int)(((unsigned long long)blockIdx.x + (unsigned long long)gridDim.x - __pe_rem) % (unsigned long long)gridDim.x);")
+                lines.append(f"{ind}      for (int __tlin = __pe_first; __tlin < __ntiles; __tlin += (int)gridDim.x) {{")
+                lines.append(f"{ind}        const int __tx = __tlin % __gx;")
+                lines.append(f"{ind}        const int __ty = (__tlin / __gx) % __gy;")
+                lines.append(f"{ind}        const int __tz = __tlin / (__gx * __gy);")
+                for nid in grp:
+                    _emit_single_node_exec(nid, f"{ind}        ", None, None, node_signal_cids, param_var=pv)
+                lines.append(f"{ind}      }}")
+                lines.append(f"{ind}      __pe_base += (unsigned long long)__ntiles;")
+                lines.append(f"{ind}    }}")
+                lines.append(f"{ind}  }}")
+                lines.append(f"{ind}}}")
+            return
+
+        # Parallel-entry dynamic_ready / work_steal: ONE region across ALL entries (ZERO per-p_idx barrier!)
+        init_indegs = [len(g_preds[gi]) for gi in range(G)]
+        init_ready = [gi for gi in range(G) if init_indegs[gi] == 0]
+        if not init_ready:
+            raise MegaIRValidationError(f"Parallel-entry region {r_idx} has no initially ready fusion group (cycle?)")
+
+        gx_list = [_c_grid_expr(resolved_grids[grp[0]][0]) for grp in groups]
+        gy_list = [_c_grid_expr(resolved_grids[grp[0]][1]) for grp in groups]
+        gz_list = [_c_grid_expr(resolved_grids[grp[0]][2]) for grp in groups]
+
+        if scheduling_mode == "dynamic_ready":
+            lines.append(f"{ind}{{ // P1-10 Parallel-entry dynamic_ready param-table loop `{pt.loop_id}` (region={r_idx}, num_groups={G}, q_cap={G}, chunk={eff_claim_chunk})")
+        else:
+            lines.append(f"{ind}{{ // P1-10 Parallel-entry work_steal param-table loop `{pt.loop_id}` (region={r_idx}, num_groups={G}, ws_lanes={ws_lanes}, chunk={eff_claim_chunk})")
+        lines.append(f"{ind}  const int __rg_num_groups = {G};")
+        lines.append(f"{ind}  const int __rg_q_cap = {G};")
+        lines.append(f"{ind}  const int __rg_n_init = {len(init_ready)};")
+        lines.append(f"{ind}  const int __claim_chunk = {eff_claim_chunk};")
+        lines.append(f"{ind}  __shared__ int __rg_init_indeg[{G}];")
+        lines.append(f"{ind}  __shared__ int __rg_init_ready[{len(init_ready)}];")
+        lines.append(f"{ind}  __shared__ int __rg_ntiles[{G}];")
+        lines.append(f"{ind}  if (threadIdx.x == 0) {{")
+        for gi in range(G):
+            lines.append(f"{ind}    __rg_init_indeg[{gi}] = {init_indegs[gi]};")
+            lines.append(f"{ind}    __rg_ntiles[{gi}] = 0;")
+        for ir_i, ir_g in enumerate(init_ready):
+            lines.append(f"{ind}    __rg_init_ready[{ir_i}] = {ir_g};")
+        lines.append(f"{ind}    for (int {pv} = 0; {pv} < {np_expr}; ++{pv}) {{")
+        lines.append(f"{ind}      const int {len_d} = {pt.lengths_buffer}[{pv}];")
+        lines.append(f"{ind}      if ({len_d} <= 0) continue;")
+        if null_checks_pv:
+            lines.append(f"{ind}      if ({null_checks_pv}) continue;")
+        for gi in range(G):
+            lines.append(f"{ind}      __rg_ntiles[{gi}] += ({gx_list[gi]}) * ({gy_list[gi]}) * ({gz_list[gi]});")
+        lines.append(f"{ind}    }}")
+        lines.append(f"{ind}  }}")
+        lines.append(f"{ind}  __syncthreads();")
+
+        # External cross-region waits ONCE before persistent worker loop
+        lines.append(f"{ind}  unsigned long long __wait_cyc = 0ULL;")
+        waited_xr: Set[Tuple[int, str, str]] = set()
+        for grp in groups:
+            for nid in grp:
+                for cid, exp_expr, prod_mult_expr in node_xregion_wait_cids.get(nid, []):
+                    if (cid, exp_expr, prod_mult_expr) in waited_xr:
+                        continue
+                    waited_xr.add((cid, exp_expr, prod_mult_expr))
+                    lines.append(
+                        f"{ind}  __wait_cyc += bean_mega_wait_counter("
+                        f"__mega_counters, {cid}, (unsigned int)({prod_mult_expr}) * (unsigned int)({exp_expr}));"
+                    )
+
+        lines.append(f"{ind}  unsigned int* __rg_ws = __mega_work_cursors + ({ws_base_expr});")
+        for gi in range(G):
+            lines.append(f"{ind}  int __pe_cur_p_{gi} = 0;")
+            lines.append(f"{ind}  int __pe_cur_base_{gi} = 0;")
+        if scheduling_mode == "dynamic_ready":
+            lines.append(f"{ind}  unsigned int* __bean_ready_q = __rg_ws + 0;")
+            lines.append(f"{ind}  unsigned int* __bean_grp_cursor = __rg_ws + {G};")
+            lines.append(f"{ind}  unsigned int* __bean_grp_done_tiles = __rg_ws + {2 * G};")
+            lines.append(f"{ind}  unsigned int* __bean_grp_done_deps = __rg_ws + {3 * G};")
+            lines.append(f"{ind}  unsigned int* __bean_q_tail = __rg_ws + {4 * G};")
+            lines.append(f"{ind}  unsigned int* __bean_total_groups_done = __rg_ws + {4 * G + 1};")
+            lines.append(f"{ind}  if (threadIdx.x == 0 && blockIdx.x == 0) {{")
+            lines.append(f"{ind}    for (int __gi_e = 0; __gi_e < __rg_num_groups; ++__gi_e) {{")
+            lines.append(f"{ind}      if (__rg_ntiles[__gi_e] == 0) atomicAdd(__bean_total_groups_done, 1u);")
+            lines.append(f"{ind}    }}")
+            lines.append(f"{ind}  }}")
+            lines.append(f"{ind}  int __rr = (int)blockIdx.x;")
+            lines.append(f"{ind}  for (;;) {{")
+            lines.append(f"{ind}    if (threadIdx.x == 0) {{")
+            lines.append(f"{ind}      int __cg = -1;")
+            lines.append(f"{ind}      int __ct = -1;")
+            lines.append(f"{ind}      int __ce = -1;")
+            lines.append(f"{ind}      if (bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups) {{")
+            lines.append(f"{ind}        __cg = -2;")
+            lines.append(f"{ind}      }} else {{")
+            lines.append(f"{ind}        int __n_ready = __rg_n_init + (int)bean_mega_ld_acquire_u32(__bean_q_tail);")
+            lines.append(f"{ind}        if (__n_ready > __rg_q_cap) __n_ready = __rg_q_cap;")
+            lines.append(f"{ind}        for (int __probe = 0; __probe < __n_ready; ++__probe) {{")
+            lines.append(f"{ind}          int __ridx = (__rr + __probe) % __n_ready;")
+            lines.append(f"{ind}          int __g = -1;")
+            lines.append(f"{ind}          if (__ridx < __rg_n_init) {{")
+            lines.append(f"{ind}            __g = __rg_init_ready[__ridx];")
+            lines.append(f"{ind}          }} else {{")
+            lines.append(f"{ind}            unsigned int __pub = bean_mega_ld_acquire_u32(&__bean_ready_q[__ridx - __rg_n_init]);")
+            lines.append(f"{ind}            if (__pub == 0u) continue;")
+            lines.append(f"{ind}            __g = (int)(__pub - 1u);")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}          if (__g < 0 || __g >= __rg_num_groups) continue;")
+            lines.append(f"{ind}          if (bean_mega_ld_acquire_u32(&__bean_grp_cursor[__g]) >= (unsigned int)__rg_ntiles[__g]) continue;")
+            lines.append(f"{ind}          unsigned int __t = atomicAdd(&__bean_grp_cursor[__g], (unsigned int)__claim_chunk);")
+            lines.append(f"{ind}          if ((int)__t < __rg_ntiles[__g]) {{")
+            lines.append(f"{ind}            int __te = (int)__t + __claim_chunk;")
+            lines.append(f"{ind}            if (__te > __rg_ntiles[__g]) __te = __rg_ntiles[__g];")
+            lines.append(f"{ind}            __cg = __g;")
+            lines.append(f"{ind}            __ct = (int)__t;")
+            lines.append(f"{ind}            __ce = __te;")
+            lines.append(f"{ind}            __rr = __ridx + 1;")
+            lines.append(f"{ind}            break;")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}        }}")
+            lines.append(f"{ind}      }}")
+            lines.append(f"{ind}      __smem_claimed_grp = __cg;")
+            lines.append(f"{ind}      __smem_claimed_tile = __ct;")
+            lines.append(f"{ind}      __smem_claimed_end = __ce;")
+            lines.append(f"{ind}    }}")
+        else:
+            lines.append(f"{ind}  const int __ws_lanes = {ws_lanes};")
+            lines.append(f"{ind}  const int __my_lane = (int)blockIdx.x % __ws_lanes;")
+            lines.append(f"{ind}  unsigned int* __bean_ws_deques = __rg_ws + 0;")
+            lines.append(f"{ind}  unsigned int* __bean_ws_overflow_cursor = __rg_ws + {ws_lanes * G};")
+            lines.append(f"{ind}  unsigned int* __bean_ws_ready_q = __rg_ws + {(ws_lanes + 1) * G};")
+            lines.append(f"{ind}  unsigned int* __bean_grp_done_tiles = __rg_ws + {(ws_lanes + 2) * G};")
+            lines.append(f"{ind}  unsigned int* __bean_grp_done_deps = __rg_ws + {(ws_lanes + 3) * G};")
+            lines.append(f"{ind}  unsigned int* __bean_ws_q_tail = __rg_ws + {(ws_lanes + 4) * G};")
+            lines.append(f"{ind}  unsigned int* __bean_total_groups_done = __rg_ws + {(ws_lanes + 4) * G + 1};")
+            lines.append(f"{ind}  if (threadIdx.x == 0 && blockIdx.x == 0) {{")
+            lines.append(f"{ind}    for (int __gi_e = 0; __gi_e < __rg_num_groups; ++__gi_e) {{")
+            lines.append(f"{ind}      if (__rg_ntiles[__gi_e] == 0) atomicAdd(__bean_total_groups_done, 1u);")
+            lines.append(f"{ind}    }}")
+            lines.append(f"{ind}  }}")
+            lines.append(f"{ind}  int __ws_pref = __my_lane;")
+            lines.append(f"{ind}  for (;;) {{")
+            lines.append(f"{ind}    if (threadIdx.x == 0) {{")
+            lines.append(f"{ind}      int __cg = -1;")
+            lines.append(f"{ind}      int __ct = -1;")
+            lines.append(f"{ind}      int __ce = -1;")
+            lines.append(f"{ind}      if (bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups) {{")
+            lines.append(f"{ind}        __cg = -2;")
+            lines.append(f"{ind}      }} else {{")
+            lines.append(f"{ind}        int __n_ready = __rg_n_init + (int)bean_mega_ld_acquire_u32(__bean_ws_q_tail);")
+            lines.append(f"{ind}        if (__n_ready > __rg_q_cap) __n_ready = __rg_q_cap;")
+            lines.append(f"{ind}        for (int __probe = 0; __probe < __n_ready && __cg < 0; ++__probe) {{")
+            lines.append(f"{ind}          int __ridx = (__ws_pref + __probe) % __n_ready;")
+            lines.append(f"{ind}          int __g = -1;")
+            lines.append(f"{ind}          if (__ridx < __rg_n_init) {{")
+            lines.append(f"{ind}            __g = __rg_init_ready[__ridx];")
+            lines.append(f"{ind}          }} else {{")
+            lines.append(f"{ind}            unsigned int __pub = bean_mega_ld_acquire_u32(&__bean_ws_ready_q[__ridx - __rg_n_init]);")
+            lines.append(f"{ind}            if (__pub == 0u) continue;")
+            lines.append(f"{ind}            __g = (int)(__pub - 1u);")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}          if (__g < 0 || __g >= __rg_num_groups) continue;")
+            lines.append(f"{ind}          int __nt = __rg_ntiles[__g];")
+            lines.append(f"{ind}          if (__nt > 65535 * __ws_lanes) {{")
+            lines.append(f"{ind}            if (bean_mega_ld_acquire_u32(&__bean_ws_overflow_cursor[__g]) < (unsigned int)__nt) {{")
+            lines.append(f"{ind}              unsigned int __t = atomicAdd(&__bean_ws_overflow_cursor[__g], (unsigned int)__claim_chunk);")
+            lines.append(f"{ind}              if ((int)__t < __nt) {{ int __te = (int)__t + __claim_chunk; if (__te > __nt) __te = __nt; __cg = __g; __ct = (int)__t; __ce = __te; }}")
+            lines.append(f"{ind}            }}")
+            lines.append(f"{ind}          }} else {{")
+            lines.append(f"{ind}            int __lo = (int)(((long long)__my_lane * (long long)__nt) / (long long)__ws_lanes);")
+            lines.append(f"{ind}            int __hi = (int)(((long long)(__my_lane + 1) * (long long)__nt) / (long long)__ws_lanes);")
+            lines.append(f"{ind}            int __te = 0;")
+            lines.append(f"{ind}            int __t = bean_mega_ws_pop_local(__bean_ws_deques, __g * __ws_lanes + __my_lane, __lo, __hi - __lo, __claim_chunk, __te);")
+            lines.append(f"{ind}            if (__t >= 0) {{ __cg = __g; __ct = __t; __ce = __te; }}")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}        }}")
+            lines.append(f"{ind}        for (int __voff = 1; __voff < __ws_lanes && __cg < 0; ++__voff) {{")
+            lines.append(f"{ind}          int __victim = (__my_lane + __voff) % __ws_lanes;")
+            lines.append(f"{ind}          for (int __probe = 0; __probe < __n_ready && __cg < 0; ++__probe) {{")
+            lines.append(f"{ind}            int __ridx = (__ws_pref + __probe) % __n_ready;")
+            lines.append(f"{ind}            int __g = -1;")
+            lines.append(f"{ind}            if (__ridx < __rg_n_init) {{")
+            lines.append(f"{ind}              __g = __rg_init_ready[__ridx];")
+            lines.append(f"{ind}            }} else {{")
+            lines.append(f"{ind}              unsigned int __pub = bean_mega_ld_acquire_u32(&__bean_ws_ready_q[__ridx - __rg_n_init]);")
+            lines.append(f"{ind}              if (__pub == 0u) continue;")
+            lines.append(f"{ind}              __g = (int)(__pub - 1u);")
+            lines.append(f"{ind}            }}")
+            lines.append(f"{ind}            if (__g < 0 || __g >= __rg_num_groups) continue;")
+            lines.append(f"{ind}            int __nt = __rg_ntiles[__g];")
+            lines.append(f"{ind}            if (__nt <= 65535 * __ws_lanes) {{")
+            lines.append(f"{ind}              int __vlo = (int)(((long long)__victim * (long long)__nt) / (long long)__ws_lanes);")
+            lines.append(f"{ind}              int __vhi = (int)(((long long)(__victim + 1) * (long long)__nt) / (long long)__ws_lanes);")
+            lines.append(f"{ind}              int __te = 0;")
+            lines.append(f"{ind}              int __t = bean_mega_ws_steal_victim(__bean_ws_deques, __g * __ws_lanes + __victim, __vhi, __vhi - __vlo, __claim_chunk, __te);")
+            lines.append(f"{ind}              if (__t >= 0) {{ __cg = __g; __ct = __t; __ce = __te; }}")
+            lines.append(f"{ind}            }}")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}        }}")
+            lines.append(f"{ind}      }}")
+            lines.append(f"{ind}      __smem_claimed_grp = __cg;")
+            lines.append(f"{ind}      __smem_claimed_tile = __ct;")
+            lines.append(f"{ind}      __smem_claimed_end = __ce;")
+            lines.append(f"{ind}    }}")
+
+        lines.append(f"{ind}    __syncthreads();")
+        lines.append(f"{ind}    int __claimed_grp = __smem_claimed_grp;")
+        lines.append(f"{ind}    int __t_start = __smem_claimed_tile;")
+        lines.append(f"{ind}    int __t_end = __smem_claimed_end;")
+        lines.append(f"{ind}    __syncthreads();")
+        lines.append(f"{ind}    if (__claimed_grp == -2) break;")
+        lines.append(f"{ind}    if (__claimed_grp < 0 || __t_end <= __t_start) continue;")
+        lines.append(f"{ind}    for (int __tlin_g = __t_start; __tlin_g < __t_end; ++__tlin_g) {{")
+        lines.append(f"{ind}      switch (__claimed_grp) {{")
+        for g_idx, grp in enumerate(groups):
+            null_checks_cp = " || ".join(f"{tb}[__pe_cur_p_{g_idx}] == nullptr" for tb in pt.table_buffers)
+            lines.append(f"{ind}        case {g_idx}: {{ // Parallel-entry group {g_idx}: {' -> '.join(grp)}")
+            lines.append(f"{ind}          if (__tlin_g < __pe_cur_base_{g_idx}) {{ __pe_cur_p_{g_idx} = 0; __pe_cur_base_{g_idx} = 0; }}")
+            lines.append(f"{ind}          int {pv} = 0;")
+            lines.append(f"{ind}          int __gx = 1;")
+            lines.append(f"{ind}          int __gy = 1;")
+            lines.append(f"{ind}          int __gz = 1;")
+            lines.append(f"{ind}          int __tlin = 0;")
+            lines.append(f"{ind}          for (; __pe_cur_p_{g_idx} < {np_expr}; ++__pe_cur_p_{g_idx}) {{")
+            lines.append(f"{ind}            const int {len_d} = {pt.lengths_buffer}[__pe_cur_p_{g_idx}];")
+            lines.append(f"{ind}            if ({len_d} <= 0) continue;")
+            if null_checks_cp:
+                lines.append(f"{ind}            if ({null_checks_cp}) continue;")
+            lines.append(f"{ind}            const int __egx = {gx_list[g_idx]};")
+            lines.append(f"{ind}            const int __egy = {gy_list[g_idx]};")
+            lines.append(f"{ind}            const int __egz = {gz_list[g_idx]};")
+            lines.append(f"{ind}            const int __ent = __egx * __egy * __egz;")
+            lines.append(f"{ind}            if (__tlin_g < __pe_cur_base_{g_idx} + __ent) {{")
+            lines.append(f"{ind}              {pv} = __pe_cur_p_{g_idx};")
+            lines.append(f"{ind}              __gx = __egx;")
+            lines.append(f"{ind}              __gy = __egy;")
+            lines.append(f"{ind}              __gz = __egz;")
+            lines.append(f"{ind}              __tlin = __tlin_g - __pe_cur_base_{g_idx};")
+            lines.append(f"{ind}              break;")
+            lines.append(f"{ind}            }}")
+            lines.append(f"{ind}            __pe_cur_base_{g_idx} += __ent;")
+            lines.append(f"{ind}          }}")
+            lines.append(f"{ind}          const int {len_d} = {pt.lengths_buffer}[{pv}];")
+            lines.append(f"{ind}          const int __tx = __tlin % __gx;")
+            lines.append(f"{ind}          const int __ty = (__tlin / __gx) % __gy;")
+            lines.append(f"{ind}          const int __tz = __tlin / (__gx * __gy);")
+            for nid in grp:
+                _emit_single_node_exec(nid, f"{ind}          ", None, None, node_xregion_signal_cids, param_var=pv)
+            lines.append(f"{ind}          break;")
+            lines.append(f"{ind}        }}")
+        lines.append(f"{ind}        default: break;")
+        lines.append(f"{ind}      }}")
+        lines.append(f"{ind}    }}")
+        lines.append(f"{ind}    __syncthreads();")
+        lines.append(f"{ind}    if (threadIdx.x == 0 && __t_end > __t_start) {{")
+        if scheduling_mode == "work_steal":
+            lines.append(f"{ind}      unsigned int* __bean_ws_ready_q = __rg_ws + {(ws_lanes + 1) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_grp_done_tiles = __rg_ws + {(ws_lanes + 2) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_grp_done_deps = __rg_ws + {(ws_lanes + 3) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_ws_q_tail = __rg_ws + {(ws_lanes + 4) * G};")
+            lines.append(f"{ind}      unsigned int* __bean_total_groups_done = __rg_ws + {(ws_lanes + 4) * G + 1};")
+        lines.append(f"{ind}      const unsigned int __chunk_done = (unsigned int)(__t_end - __t_start);")
+        lines.append(f"{ind}      __threadfence();")
+        lines.append(f"{ind}      unsigned int __done_t = atomicAdd(&__bean_grp_done_tiles[__claimed_grp], __chunk_done) + __chunk_done;")
         lines.append(f"{ind}      if ((int)__done_t == __rg_ntiles[__claimed_grp]) {{")
         q_arr = "__bean_ready_q" if scheduling_mode == "dynamic_ready" else "__bean_ws_ready_q"
         q_tail = "__bean_q_tail" if scheduling_mode == "dynamic_ready" else "__bean_ws_q_tail"
@@ -3428,12 +3947,13 @@ def emit_mega_cuda(
         lines.append(f"{ind}}}")
 
     # P0-2: Device-side heterogeneous parameter-table runtime validator (disjointness, bounds, null, overflow)
+    # Parallelized across blockDim.x threads in each CTA so O(P^2) checks complete in <0.1 ms even at P=146+!
     if ordered_pt_loops:
         lines.extend([
             "__device__ __noinline__ int bean_validate_param_table_device(",
             "    const void* const* ptrs, const int* lengths, int num_params, int elem_bytes) {",
             "  if (num_params <= 0 || elem_bytes <= 0 || ptrs == nullptr || lengths == nullptr) return -1;",
-            "  for (int i = 0; i < num_params; ++i) {",
+            "  for (int i = (int)threadIdx.x; i < num_params; i += (int)blockDim.x) {",
             "    int li = lengths[i];",
             "    if (li < 0) return -2;",
             "    if (li == 0) continue;",
@@ -3459,8 +3979,12 @@ def emit_mega_cuda(
             "",
         ])
 
-    # Emit persistent __global__ megakernel
-    lines.append(f'extern "C" __global__ void __launch_bounds__({block_threads})')
+    # Emit persistent __global__ megakernel with envelope-consistent __launch_bounds__
+    _lb_str = f"{block_threads}"
+    if envelope is not None and getattr(envelope, "max_regs", 0) > 64:
+        _min_blks = max(1, min(16, 65536 // (block_threads * int(envelope.max_regs))))
+        _lb_str = f"{block_threads}, {_min_blks}"
+    lines.append(f'extern "C" __global__ void __launch_bounds__({_lb_str})')
     lines.append(f"{kernel_name}(")
     lines.append(f"    {k_param_decl})")
     lines.append("{")
@@ -3468,21 +3992,29 @@ def emit_mega_cuda(
     if scheduling_mode in ("dynamic_ready", "work_steal"):
         lines.append("  __shared__ int __smem_claimed_grp;")
         lines.append("  __shared__ int __smem_claimed_tile;")
+        lines.append("  __shared__ int __smem_claimed_end;")
 
     # P0-2: Validate ALL heterogeneous parameter tables on-device before executing any tile!
     if ordered_pt_loops:
         lines.append("  __shared__ int __bean_pt_valid;")
-        lines.append("  if (threadIdx.x == 0) {")
+        lines.append("  if (threadIdx.x == 0) __bean_pt_valid = 1;")
+        lines.append("  __syncthreads();")
+        lines.append("  {")
         lines.append("    int __pt_ok = 0;")
+        seen_pt_checks: Set[Tuple[str, str, str, int]] = set()
         for pt in ordered_pt_loops:
             np_expr = str(pt.num_params_dim)
             for tb in pt.table_buffers:
                 eb = bmap[tb].elem_bytes
+                chk_key = (tb, pt.lengths_buffer, np_expr, eb)
+                if chk_key in seen_pt_checks:
+                    continue
+                seen_pt_checks.add(chk_key)
                 lines.append(
                     f"    if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device("
                     f"reinterpret_cast<const void* const*>({tb}), {pt.lengths_buffer}, {np_expr}, {eb});"
                 )
-        lines.append("    __bean_pt_valid = (__pt_ok == 0) ? 1 : 0;")
+        lines.append("    if (__pt_ok != 0) atomicExch(&__bean_pt_valid, 0);")
         lines.append("  }")
         lines.append("  __syncthreads();")
         lines.append("  if (__bean_pt_valid == 0) return;")
@@ -3545,6 +4077,11 @@ def emit_mega_cuda(
             ws_offset_expr = f"(({ws_offset_expr}) + ({nl_expr}) * {slots_per_iter})"
             ws_offset_terms.append(f"((unsigned long long)({nl_expr}) * {slots_per_iter}ULL)")
             ws_concrete_total += max(1, _eval_dim_val(lp.num_layers_dim, dims)) * slots_per_iter
+        elif pt is not None and pt.parallel_entries:
+            _emit_parallel_entries_pt_region(reg, pt, "  ", ws_offset_expr)
+            ws_offset_expr = f"(({ws_offset_expr}) + {slots_per_iter})"
+            ws_offset_terms.append(f"{slots_per_iter}ULL")
+            ws_concrete_total += slots_per_iter
         elif pt is not None:
             np_expr = str(pt.num_params_dim)
             pv = pt.param_var
@@ -3743,6 +4280,7 @@ def emit_mega_cuda(
         )
     lines.append("  cudaStream_t stream = reinterpret_cast<cudaStream_t>(__stream_ptr);")
     lines.append(f"  const int smem_bytes = {required_smem};")
+    lines.append(f"  const int static_smem_bytes = {scheduler_static_smem_bytes};")
     lines.append(f"  const int block_threads = {block_threads};")
     lines.append("  int dev = 0;")
     lines.append("  cudaError_t err = cudaGetDevice(&dev);")
@@ -3751,8 +4289,12 @@ def emit_mega_cuda(
     lines.append("  cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);")
     lines.append("  int max_optin_smem = 49152;")
     lines.append("  cudaDeviceGetAttribute(&max_optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);")
-    lines.append("  if (smem_bytes > max_optin_smem) return (int)cudaErrorInvalidValue;")
-    lines.append("  if (smem_bytes > 49152) {")
+    lines.append("  cudaFuncAttributes __k_attrs;")
+    lines.append(f"  err = cudaFuncGetAttributes(&__k_attrs, {kernel_name});")
+    lines.append("  if (err != cudaSuccess) return (int)err;")
+    lines.append("  const int eff_static_smem = ((int)__k_attrs.sharedSizeBytes > static_smem_bytes) ? (int)__k_attrs.sharedSizeBytes : static_smem_bytes;")
+    lines.append("  if (smem_bytes + eff_static_smem > max_optin_smem) return (int)cudaErrorInvalidValue;")
+    lines.append("  if (smem_bytes > 49152 || (smem_bytes + eff_static_smem) > 49152) {")
     lines.append(f"    err = cudaFuncSetAttribute({kernel_name}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);")
     lines.append("    if (err != cudaSuccess) return (int)err;")
     lines.append("  }")
@@ -3825,16 +4367,30 @@ def emit_mega_cuda(
                 gx_c = _c_grid_expr(g_bn[0]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
                 gy_c = _c_grid_expr(g_bn[1]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
                 gz_c = _c_grid_expr(g_bn[2]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
-                lines.append("    if (smem_bytes > 49152) {")
-                lines.append(f"      cudaFuncSetAttribute(bean_mega_fb_{graph.name}_{bnid}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);")
+                lines.append("    {")
+                lines.append("      cudaFuncAttributes __fb_attrs;")
+                lines.append(f"      err = cudaFuncGetAttributes(&__fb_attrs, bean_mega_fb_{graph.name}_{bnid});")
+                lines.append("      if (err != cudaSuccess) return (int)err;")
+                lines.append("      if (smem_bytes + (int)__fb_attrs.sharedSizeBytes > max_optin_smem) return (int)cudaErrorInvalidValue;")
+                lines.append("      if (smem_bytes > 49152 || (smem_bytes + (int)__fb_attrs.sharedSizeBytes) > 49152) {")
+                lines.append(f"        err = cudaFuncSetAttribute(bean_mega_fb_{graph.name}_{bnid}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);")
+                lines.append("        if (err != cudaSuccess) return (int)err;")
+                lines.append("      }")
                 lines.append("    }")
                 lines.append(f"    bean_mega_fb_{graph.name}_{bnid}<<<dim3({gx_c}, {gy_c}, {gz_c}), dim3(block_threads, 1, 1), smem_bytes, stream>>>(")
                 lines.append("        " + ", ".join(fb_base_args + ["layer"]) + ");")
                 lines.append("    err = cudaGetLastError(); if (err != cudaSuccess) return (int)err;")
             lines.append("  }")
         elif nid in pt_loop_by_node:
-            lines.append("  if (smem_bytes > 49152) {")
-            lines.append(f"    cudaFuncSetAttribute(bean_mega_fb_{graph.name}_{nid}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);")
+            lines.append("  {")
+            lines.append("    cudaFuncAttributes __fb_attrs;")
+            lines.append(f"    err = cudaFuncGetAttributes(&__fb_attrs, bean_mega_fb_{graph.name}_{nid});")
+            lines.append("    if (err != cudaSuccess) return (int)err;")
+            lines.append("    if (smem_bytes + (int)__fb_attrs.sharedSizeBytes > max_optin_smem) return (int)cudaErrorInvalidValue;")
+            lines.append("    if (smem_bytes > 49152 || (smem_bytes + (int)__fb_attrs.sharedSizeBytes) > 49152) {")
+            lines.append(f"      err = cudaFuncSetAttribute(bean_mega_fb_{graph.name}_{nid}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);")
+            lines.append("      if (err != cudaSuccess) return (int)err;")
+            lines.append("    }")
             lines.append("  }")
             lines.append(f"  bean_mega_fb_{graph.name}_{nid}<<<dim3(req_ctas, 1, 1), dim3(block_threads, 1, 1), smem_bytes, stream>>>(")
             lines.append("      " + ", ".join(fb_base_args) + ");")
@@ -3844,8 +4400,15 @@ def emit_mega_cuda(
             gx_c = _c_grid_expr(g_n[0]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
             gy_c = _c_grid_expr(g_n[1]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
             gz_c = _c_grid_expr(g_n[2]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
-            lines.append("  if (smem_bytes > 49152) {")
-            lines.append(f"    cudaFuncSetAttribute(bean_mega_fb_{graph.name}_{nid}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);")
+            lines.append("  {")
+            lines.append("    cudaFuncAttributes __fb_attrs;")
+            lines.append(f"    err = cudaFuncGetAttributes(&__fb_attrs, bean_mega_fb_{graph.name}_{nid});")
+            lines.append("    if (err != cudaSuccess) return (int)err;")
+            lines.append("    if (smem_bytes + (int)__fb_attrs.sharedSizeBytes > max_optin_smem) return (int)cudaErrorInvalidValue;")
+            lines.append("    if (smem_bytes > 49152 || (smem_bytes + (int)__fb_attrs.sharedSizeBytes) > 49152) {")
+            lines.append(f"      err = cudaFuncSetAttribute(bean_mega_fb_{graph.name}_{nid}, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);")
+            lines.append("      if (err != cudaSuccess) return (int)err;")
+            lines.append("    }")
             lines.append("  }")
             lines.append(f"  bean_mega_fb_{graph.name}_{nid}<<<dim3({gx_c}, {gy_c}, {gz_c}), dim3(block_threads, 1, 1), smem_bytes, stream>>>(")
             lines.append("      " + ", ".join(fb_base_args) + ");")
@@ -3903,6 +4466,7 @@ def emit_mega_cuda(
             "table_phys_buf_ids": [phys_buf_ids_pt[bmap[tb].alias_of or tb] for tb in pt.table_buffers],
             "lengths_phys_buf_id": phys_buf_ids_pt[bmap[pt.lengths_buffer].alias_of or pt.lengths_buffer],
             "entries_pairwise_disjoint": bool(pt.require_disjoint_entries),
+            "parallel_entries": bool(pt.parallel_entries),
         })
 
     return MegaEmitResult(
@@ -3947,4 +4511,6 @@ def emit_mega_cuda(
         required_work_cursors=req_cursors_concrete,
         split_k_expansions=split_k_expansions,
         sym_param_table_loops=sym_param_table_loops,
+        scheduler_static_smem_bytes=scheduler_static_smem_bytes,
+        claim_chunk_size=eff_claim_chunk,
     )

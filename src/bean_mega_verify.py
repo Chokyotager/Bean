@@ -1514,7 +1514,7 @@ def reconstruct_standalone_from_extracted_tile(
     # 3. Unwrap top-level CTA early-return guard `if ((!((COND)))) { ... }` -> `if ((COND)) return; ...`
     #    ONLY matching the exact mechanical `emit_cuda_device_tile` wrapper pattern.
     lines_in = inner.splitlines()
-    # Strip the exact mechanical tile-exit SMEM-reuse barrier emitted by `emit_cuda_device_tile`
+    # Strip the exact mechanical tile-exit SMEM-reuse barrier (and cp.async drain guard) emitted by `emit_cuda_device_tile`
     while lines_in and not lines_in[-1].strip():
         lines_in.pop()
     if smem_decls and lines_in and lines_in[-1].strip() == "__syncthreads();":
@@ -1522,6 +1522,16 @@ def reconstruct_standalone_from_extracted_tile(
     # Also handle KBlockReduce implicit SMEM where tile exit added trailing `__syncthreads();` outside guard
     if not smem_decls and lines_in and lines_in[-1].strip() == "__syncthreads();" and "smem_base" in body_braced:
         lines_in.pop()
+    while lines_in and not lines_in[-1].strip():
+        lines_in.pop()
+    if (
+        uses_async
+        and len(lines_in) >= 3
+        and lines_in[-1].strip() == "#endif"
+        and lines_in[-2].strip() == "bean_cp_async_wait<0>();"
+        and lines_in[-3].strip().startswith("#if defined(__CUDA_ARCH__)")
+    ):
+        lines_in = lines_in[:-3]
 
     # Re-join and unwrap ALL nested top-level `if ((!((...)))) { ... }` early-return wrappers
     # (e.g. batched 3D/4D GEMMs & Split-K partials emit one guard per KEarlyReturn!)
@@ -1600,15 +1610,18 @@ class ParsedMegaCudaResult:
     parsed_smem_variants: Dict[str, Tuple[str, Tuple[str, ...]]] = field(default_factory=dict)  # variant_base -> (orig_op, param_names)
     parsed_smem_bytes: int = 0
     parsed_ready_queue_spec: Optional[Dict[str, Any]] = None
-    # P2-12 parsed artefacts
+    # P0-1/P0-2/P0-3 parsed artefacts
     parsed_non_const_abi: Dict[str, bool] = field(default_factory=dict)
     param_table_loops_parsed: List[Dict[str, Any]] = field(default_factory=list)
-    # P0-1/P0-2/P0-3 parsed artefacts
     parsed_no_restrict_abi: Dict[str, bool] = field(default_factory=dict)
     launch_geom_valid: bool = True
     no_early_exit: bool = True
     pt_runtime_disjoint_checked: bool = True
     pt_overflow_guarded: bool = True
+    # Surgical Additions 3 & 4 parsed artefacts
+    has_smem_optin_attr: bool = False
+    smem_optin_covers_static: bool = False
+    parsed_claim_chunk_size: int = 1
 
 
 def _check_acquire_release_u32_helpers(clean_src: str) -> bool:
@@ -1636,16 +1649,86 @@ def _check_acquire_release_u32_helpers(clean_src: str) -> bool:
 
 
 def _check_work_steal_helpers(clean_src: str) -> bool:
-    """Verify distinct `bean_mega_ws_pop_local` (front CAS pop) & `bean_mega_ws_steal_victim` (back CAS steal)."""
+    """Verify distinct `bean_mega_ws_pop_local` (front CAS pop) & `bean_mega_ws_steal_victim` (back CAS steal),
+    supporting both chunked tile-batch claims (Addition 4) and legacy single-tile form."""
     pop_m = re.search(r"int\s+bean_mega_ws_pop_local\s*\([^)]*\)", clean_src)
     pop_b = _extract_brace_body(clean_src, pop_m.end()) if pop_m else None
     st_m = re.search(r"int\s+bean_mega_ws_steal_victim\s*\([^)]*\)", clean_src)
     st_b = _extract_brace_body(clean_src, st_m.end()) if st_m else None
     if pop_b is None or st_b is None:
         return False
-    pop_ok = ("atomicCAS(" in pop_b) and ("lo + (int)__h" in _norm_ws(pop_b)) and ("__h + 1u" in _norm_ws(pop_b))
-    st_ok = ("atomicCAS(" in st_b) and ("hi - 1 - (int)__t" in _norm_ws(st_b)) and ("__t + 1u" in _norm_ws(st_b))
+    pop_n = _norm_ws(pop_b)
+    st_n = _norm_ws(st_b)
+    # Addition 4: Chunked tile-batch form
+    pop_chunk_ok = (
+        ("atomicCAS(" in pop_b)
+        and ("int __rem = len - (int)(__h + __t);" in pop_n)
+        and ("int __take = (__rem < chunk) ? __rem : chunk;" in pop_n)
+        and ("__h + (unsigned int)__take" in pop_n)
+        and ("int __s = lo + (int)__h;" in pop_n)
+        and ("out_end = __s + __take;" in pop_n)
+        and ("return __s;" in pop_n)
+    )
+    st_chunk_ok = (
+        ("atomicCAS(" in st_b)
+        and ("int __rem = len - (int)(__h + __t);" in st_n)
+        and ("int __take = (__rem < chunk) ? __rem : chunk;" in st_n)
+        and ("(__t + (unsigned int)__take) << 16" in st_n)
+        and ("int __e = hi - (int)__t;" in st_n)
+        and ("out_end = __e;" in st_n)
+        and ("return __e - __take;" in st_n)
+    )
+    if pop_chunk_ok and st_chunk_ok:
+        return True
+    # Legacy single-tile form
+    pop_ok = ("atomicCAS(" in pop_b) and ("lo + (int)__h" in pop_n) and ("__h + 1u" in pop_n)
+    st_ok = ("atomicCAS(" in st_b) and ("hi - 1 - (int)__t" in st_n) and ("__t + 1u" in st_n)
     return pop_ok and st_ok
+
+
+def _check_smem_optin_in_launcher(launcher_body: str, kernel_name: str) -> Tuple[bool, bool]:
+    """Check whether host launcher calls `cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, ...)`
+    with error propagation, AND whether its guard accounts for static+dynamic SMEM (Addition 3).
+
+    Returns `(has_smem_optin_attr, smem_optin_covers_static)`.
+    """
+    if not launcher_body.strip():
+        return False, False
+    pat = re.compile(
+        rf"cudaFuncSetAttribute\s*\(\s*{re.escape(kernel_name)}\s*,\s*"
+        rf"cudaFuncAttributeMaxDynamicSharedMemorySize\s*,\s*smem_bytes\s*\)"
+    )
+    m = pat.search(launcher_body)
+    if m is None:
+        return False, False
+    # Verify non-cudaSuccess error propagation after cudaFuncSetAttribute
+    after = _norm_ws(launcher_body[m.end() : m.end() + 180])
+    err_checked = ("if (err != cudaSuccess) return" in after)
+    if not err_checked:
+        return False, False
+    # Check whether the enclosing guard (if any) accounts for static+dynamic SMEM
+    prefix = launcher_body[: m.start()]
+    # Find enclosing `if (...) {` immediately preceding the call
+    open_braces: List[int] = []
+    for i, ch in enumerate(prefix):
+        if ch == "{":
+            open_braces.append(i)
+        elif ch == "}":
+            if open_braces:
+                open_braces.pop()
+    if not open_braces:
+        # Unconditional cudaFuncSetAttribute call -> always covers static+dynamic!
+        return True, True
+    last_b = open_braces[-1]
+    seg_start = max(prefix.rfind(";", 0, last_b), prefix.rfind("{", 0, last_b), prefix.rfind("}", 0, last_b))
+    hdr = _norm_ws(prefix[seg_start + 1 : last_b])
+    covers_static = (
+        ("eff_static_smem" in hdr)
+        or ("static_smem_bytes" in hdr)
+        or ("sharedSizeBytes" in hdr)
+        or (not hdr.startswith("if"))
+    )
+    return True, covers_static
 
 
 def _parse_int_array_init(src: str, var_name: str) -> Optional[List[int]]:
@@ -1827,7 +1910,11 @@ def _check_device_param_table_validator(
         dn = _norm_ws(dev_blk)
         has_len_chk = ("if (li < 0) return" in dn) and ("if (ptrs[i] == nullptr) return" in dn)
         has_ovf_chk = ("if (a1 < a0) return" in dn) and ("bytes_i / (unsigned long long)elem_bytes" in dn)
-        has_pair_loop = ("for (int i = 0; i < num_params; ++i)" in dn) and ("for (int j = i + 1; j < num_params; ++j)" in dn)
+        has_outer_loop = (
+            ("for (int i = 0; i < num_params; ++i)" in dn)
+            or ("for (int i = (int)threadIdx.x; i < num_params; i += (int)blockDim.x)" in dn)
+        )
+        has_pair_loop = has_outer_loop and ("for (int j = i + 1; j < num_params; ++j)" in dn)
         has_overlap_chk = ("if (a0 < b1 && b0 < a1) return" in dn)
         disj_ok = has_len_chk and has_pair_loop and has_overlap_chk
         ovf_ok = has_ovf_chk
@@ -1939,7 +2026,7 @@ def parse_emitted_mega_cuda(
     # 2. Locate persistent __global__ kernel body
     kname = f"bean_mega_{graph.name}_kernel"
     km_re = re.search(
-        rf"__global__\s+void\s+__launch_bounds__\(\s*(\d+)\s*\)\s*{re.escape(kname)}\s*\(",
+        rf"__global__\s+void\s+__launch_bounds__\(\s*(\d+)\s*(?:,\s*\d+\s*)?\)\s*{re.escape(kname)}\s*\(",
         clean,
     )
     if km_re is None:
@@ -2011,6 +2098,9 @@ def parse_emitted_mega_cuda(
     )
     issues.extend(launch_geom_issues)
 
+    # Surgical Addition 3: Audit `cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)` in host launcher
+    has_smem_optin_attr, smem_optin_covers_static = _check_smem_optin_in_launcher(launcher_body, kname)
+
     # P0-2: Independently verify actual emitted device-side parameter-table disjointness & overflow checks
     pt_runtime_disj_ok, pt_overflow_ok, pt_dev_issues = _check_device_param_table_validator(
         clean, kbody, ordered_pt_loops, bmap
@@ -2030,7 +2120,7 @@ def parse_emitted_mega_cuda(
             r"^if\s*\(\s*__pub\s*==\s*0u\s*\)\s*continue\s*;",
             r"^if\s*\(\s*__g\s*<\s*0\s*\|\|\s*__g\s*>=\s*__rg_num_groups\s*\)\s*continue\s*;",
             r"^if\s*\(\s*bean_mega_ld_acquire_u32\s*\(\s*&__bean_grp_cursor\[__g\]\s*\)\s*>=\s*\(\s*unsigned\s+int\s*\)\s*__rg_ntiles\[__g\]\s*\)\s*continue\s*;",
-            r"^if\s*\(\s*__claimed_grp\s*<\s*0\s*\)\s*continue\s*;",
+            r"^if\s*\(\s*__claimed_grp\s*<\s*0\s*(?:\|\|\s*__t_end\s*<=\s*__t_start\s*)?\)\s*continue\s*;",
         ),
         allowed_break_patterns=(
             r"^(?:default\s*:\s*)?break\s*;",
@@ -2062,7 +2152,7 @@ def parse_emitted_mega_cuda(
             dst_pt = pt_loop_by_node.get(e.dst_node)
             cid_prod_pt_loop[cid] = src_pt
             if src_pt is not None:
-                if dst_pt is not None and src_pt.loop_id == dst_pt.loop_id:
+                if dst_pt is not None and src_pt.loop_id == dst_pt.loop_id and (not src_pt.parallel_entries):
                     if (
                         re.search(rf"unsigned\s+int\s+__pt_cum_{cid}\s*=\s*0u\s*;", kbody)
                         and (
@@ -2098,23 +2188,29 @@ def parse_emitted_mega_cuda(
 
     # Parse ALL sequential loops (`MegaLayerLoop` and `MegaParamTableLoop`) in region order
     # and partition `kbody` into ordered containers!
+    # Container tuple: (src, in_lp, lv, cur_lp, cur_pt, pre_loop_waits_src)
     layer_loops_parsed: List[Dict[str, Any]] = []
     param_table_loops_parsed: List[Dict[str, Any]] = []
     pt_parsed_by_id: Dict[str, Dict[str, Any]] = {}
-    stage_containers: List[Tuple[str, bool, Optional[str], Optional[MegaLayerLoop], Optional[MegaParamTableLoop]]] = []
+    pt_idx_by_id: Dict[str, int] = {pt.loop_id: i for i, pt in enumerate(ordered_pt_loops)}
+    stage_containers: List[Tuple[str, bool, Optional[str], Optional[MegaLayerLoop], Optional[MegaParamTableLoop], str]] = []
 
-    ordered_region_loops: List[Tuple[str, Any]] = []
+    ordered_region_loops: List[Tuple[str, Any, Dict[str, Any]]] = []
     for reg in regions:
         if reg["loop_obj"] is not None:
-            ordered_region_loops.append(("layer", reg["loop_obj"]))
+            ordered_region_loops.append(("layer", reg["loop_obj"], reg))
         elif reg.get("pt_loop_obj") is not None:
-            ordered_region_loops.append(("param_table", reg["pt_loop_obj"]))
+            pt_r = reg["pt_loop_obj"]
+            # In dynamic_ready/work_steal with parallel_entries=True, the region block itself IS
+            # the unified parallel-entry loop (no outer `for(p_idx)` wrapping it), so keep it in the
+            # normal container stream to be parsed directly by the region parser!
+            if not (pt_r.parallel_entries and scheduling_mode in ("dynamic_ready", "work_steal")):
+                ordered_region_loops.append(("param_table", pt_r, reg))
 
     if ordered_region_loops:
         cursor = 0
         lp_idx_ctr = 0
-        pt_idx_ctr = 0
-        for kind_lp, obj_lp in ordered_region_loops:
+        for kind_lp, obj_lp, reg_lp in ordered_region_loops:
             if kind_lp == "layer":
                 lp = obj_lp
                 lp_idx = lp_idx_ctr
@@ -2168,7 +2264,7 @@ def parse_emitted_mega_cuda(
 
                 seg_before = kbody[cursor:abs_lp_start]
                 if seg_before.strip():
-                    stage_containers.append((seg_before, False, None, None, None))
+                    stage_containers.append((seg_before, False, None, None, None, ""))
 
                 lbody = lbody_braced[1:-1]
                 lb_wait_ok = False
@@ -2202,20 +2298,15 @@ def parse_emitted_mega_cuda(
                     "emitted_layer_barrier_signal": False,
                     "barrier_counter_id": l_cid,
                 })
-                stage_containers.append((lbody_stages, True, lv, lp, None))
+                stage_containers.append((lbody_stages, True, lv, lp, None, ""))
                 cursor = abs_lp_close
             else:
-                # P2-12: Independently parse bounded `MegaParamTableLoop`!
+                # P2-12 + Addition 2: Independently parse bounded `MegaParamTableLoop`!
                 pt = obj_lp
-                pt_idx = pt_idx_ctr
-                pt_idx_ctr += 1
+                pt_idx = pt_idx_by_id[pt.loop_id]
                 pv = pt.param_var
                 np_s = str(pt.num_params_dim)
                 len_d = pt.length_dim_name
-                pt_re = re.search(
-                    rf"for\s*\(\s*int\s+{re.escape(pv)}\s*=\s*0\s*;\s*{re.escape(pv)}\s*<\s*{re.escape(np_s)}\s*;\s*\+\+\s*{re.escape(pv)}\s*\)",
-                    kbody[cursor:],
-                )
                 norm_lb_host = _norm_ws(launcher_body)
                 host_val_ok = (
                     f"if ({pt.lengths_buffer} == nullptr) return" in norm_lb_host
@@ -2228,97 +2319,6 @@ def parse_emitted_mega_cuda(
                 if not host_val_ok:
                     issues.append(f"ParamTableLoop {pt.loop_id!r} missing host launcher null/bound validation")
 
-                if pt_re is None:
-                    issues.append(f"Missing bounded param-table loop {pt.loop_id!r} for({pv}=0; {pv}<{np_s}; ++{pv})")
-                    rec = {
-                        "loop_idx": pt_idx,
-                        "loop_id": pt.loop_id,
-                        "emitted_loop_present": False,
-                        "emitted_length_bound_guard": False,
-                        "emitted_null_entry_guard": False,
-                        "emitted_table_indexing_valid": False,
-                        "emitted_host_validation": host_val_ok,
-                    }
-                    param_table_loops_parsed.append(rec)
-                    pt_parsed_by_id[pt.loop_id] = rec
-                    continue
-
-                abs_pt_start = cursor + pt_re.start()
-                abs_pt_end_hdr = cursor + pt_re.end()
-                lp_guarded = _has_spurious_control_guard_before(kbody, abs_pt_start)
-                if lp_guarded:
-                    issues.append(f"ParamTableLoop {pt.loop_id!r} is enclosed in a spurious control-flow guard")
-                pt_braced = _extract_brace_body(kbody, abs_pt_end_hdr)
-                if pt_braced is None:
-                    issues.append(f"Unbalanced braces in ParamTableLoop {pt.loop_id!r}")
-                    rec = {
-                        "loop_idx": pt_idx,
-                        "loop_id": pt.loop_id,
-                        "emitted_loop_present": False,
-                        "emitted_length_bound_guard": False,
-                        "emitted_null_entry_guard": False,
-                        "emitted_table_indexing_valid": False,
-                        "emitted_host_validation": host_val_ok,
-                    }
-                    param_table_loops_parsed.append(rec)
-                    pt_parsed_by_id[pt.loop_id] = rec
-                    continue
-
-                brace_open_abs = kbody.find("{", abs_pt_end_hdr)
-                abs_pt_close = brace_open_abs + len(pt_braced)
-                seg_before = kbody[cursor:abs_pt_start]
-                if seg_before.strip():
-                    stage_containers.append((seg_before, False, None, None, None))
-
-                pt_body = pt_braced[1:-1]
-                first_blk_pos = pt_body.find("{")
-                pt_preamble = pt_body[:first_blk_pos] if first_blk_pos >= 0 else pt_body
-                norm_pre = _norm_ws(pt_preamble)
-                len_bind_ok = f"const int {len_d} = {pt.lengths_buffer}[{pv}];" in norm_pre
-                len_guard_ok = len_bind_ok and (f"if ({len_d} <= 0) continue;" in norm_pre)
-                if not len_guard_ok:
-                    issues.append(
-                        f"ParamTableLoop {pt.loop_id!r} missing length binding/guard "
-                        f"`const int {len_d} = {pt.lengths_buffer}[{pv}]; if ({len_d} <= 0) continue;`"
-                    )
-                null_guard_ok = True
-                if pt.table_buffers:
-                    null_continues = [
-                        _norm_ws(m.group(1))
-                        for m in re.finditer(r"if\s*\(([^;]+)\)\s*continue\s*;", pt_preamble)
-                        if "nullptr" in m.group(1)
-                    ]
-                    if not null_continues:
-                        null_guard_ok = False
-                    else:
-                        nc_joined = " || ".join(null_continues)
-                        for tb in pt.table_buffers:
-                            if f"{tb}[{pv}] == nullptr" not in nc_joined:
-                                null_guard_ok = False
-                if not null_guard_ok:
-                    issues.append(f"ParamTableLoop {pt.loop_id!r} missing per-entry nullptr guard for table_buffers")
-
-                # P0-3: Reject any unauthorized parameter-skipping `continue` (e.g. `if (p_idx == 1) continue;`)!
-                pt_cont_ok = True
-                for cm_pt in re.finditer(r"if\s*\(([^;]+)\)\s*continue\s*;", pt_preamble):
-                    cond_s = _norm_ws(cm_pt.group(1))
-                    is_len_c = (cond_s == f"{len_d} <= 0")
-                    is_null_c = bool(pt.table_buffers) and all(
-                        any(
-                            re.fullmatch(rf"{re.escape(tb)}\[{re.escape(pv)}\]\s*==\s*nullptr", part.strip())
-                            for tb in pt.table_buffers
-                        )
-                        for part in cond_s.split("||")
-                        if part.strip()
-                    ) and any(f"{tb}[{pv}] == nullptr" in cond_s for tb in pt.table_buffers)
-                    if not (is_len_c or is_null_c):
-                        pt_cont_ok = False
-                        issues.append(f"ParamTableLoop {pt.loop_id!r} contains unauthorized parameter-skipping continue: if ({cond_s}) continue;")
-                # Also reject bare `continue;` or `break;` in preamble!
-                if re.search(r"(?:^|[;{}])\s*(?:continue|break)\s*;", pt_preamble):
-                    pt_cont_ok = False
-                    issues.append(f"ParamTableLoop {pt.loop_id!r} contains unconditional continue/break in loop preamble")
-
                 # P0-2: Check lengths_buffer capacity guard in host launcher when shape[0] is concrete int
                 lb_s0 = bmap[pt.lengths_buffer].shape[0]
                 len_cap_ok = (len(bmap[pt.lengths_buffer].shape) == 1) and (
@@ -2328,29 +2328,149 @@ def parse_emitted_mega_cuda(
                 if not len_cap_ok:
                     issues.append(f"ParamTableLoop {pt.loop_id!r} missing lengths_buffer capacity check ({np_s} > {lb_s0})")
 
+                num_pe_grps = len(reg_lp["groups"]) if pt.parallel_entries else 1
+                all_lp_present = True
+                all_len_guard = True
+                all_null_guard = True
+                all_pt_cont = True
+                for pe_gi in range(num_pe_grps):
+                    pt_re = re.search(
+                        rf"for\s*\(\s*int\s+{re.escape(pv)}\s*=\s*0\s*;\s*{re.escape(pv)}\s*<\s*{re.escape(np_s)}\s*;\s*\+\+\s*{re.escape(pv)}\s*\)",
+                        kbody[cursor:],
+                    )
+                    if pt_re is None:
+                        issues.append(f"Missing bounded param-table loop {pt.loop_id!r} for({pv}=0; {pv}<{np_s}; ++{pv})")
+                        all_lp_present = False
+                        all_len_guard = False
+                        all_null_guard = False
+                        break
+                    abs_pt_start = cursor + pt_re.start()
+                    abs_pt_end_hdr = cursor + pt_re.end()
+                    pt_braced = _extract_brace_body(kbody, abs_pt_end_hdr)
+                    if pt_braced is None:
+                        issues.append(f"Unbalanced braces in ParamTableLoop {pt.loop_id!r}")
+                        all_lp_present = False
+                        break
+                    brace_open_abs = kbody.find("{", abs_pt_end_hdr)
+                    abs_pt_close = brace_open_abs + len(pt_braced)
+
+                    pre_waits_str = ""
+                    if pt.parallel_entries:
+                        # Outer `{ ... }` encloses external waits + `unsigned long long __pe_base = 0ULL;` + `for(pv...)`
+                        prefix_seg = kbody[cursor:abs_pt_start]
+                        open_stk: List[int] = []
+                        for ci_p, ch_p in enumerate(prefix_seg):
+                            if ch_p == "{":
+                                open_stk.append(ci_p)
+                            elif ch_p == "}":
+                                if open_stk:
+                                    open_stk.pop()
+                        if not open_stk:
+                            issues.append(f"Parallel-entry ParamTableLoop {pt.loop_id!r} missing enclosing stage block")
+                            all_lp_present = False
+                            break
+                        outer_rel_open = open_stk[-1]
+                        outer_abs_open = cursor + outer_rel_open
+                        outer_blk = _extract_brace_body(kbody, outer_abs_open)
+                        if outer_blk is None:
+                            issues.append(f"Unbalanced outer block in parallel-entry ParamTableLoop {pt.loop_id!r}")
+                            all_lp_present = False
+                            break
+                        lp_guarded = _has_spurious_control_guard_before(kbody, outer_abs_open) or _has_spurious_control_guard_before(kbody[outer_abs_open + 1 :], abs_pt_start - outer_abs_open - 1)
+                        if lp_guarded:
+                            issues.append(f"ParamTableLoop {pt.loop_id!r} is enclosed in a spurious control-flow guard")
+                            all_lp_present = False
+                        seg_before = kbody[cursor:outer_abs_open]
+                        if seg_before.strip():
+                            stage_containers.append((seg_before, False, None, None, None, ""))
+                        pre_waits_str = kbody[outer_abs_open + 1 : abs_pt_start]
+                        if "unsigned long long __pe_base = 0ULL;" not in _norm_ws(pre_waits_str):
+                            issues.append(f"Parallel-entry ParamTableLoop {pt.loop_id!r} missing `unsigned long long __pe_base = 0ULL;`")
+                            all_lp_present = False
+                        next_cursor = outer_abs_open + len(outer_blk)
+                    else:
+                        lp_guarded = _has_spurious_control_guard_before(kbody, abs_pt_start)
+                        if lp_guarded:
+                            issues.append(f"ParamTableLoop {pt.loop_id!r} is enclosed in a spurious control-flow guard")
+                            all_lp_present = False
+                        seg_before = kbody[cursor:abs_pt_start]
+                        if seg_before.strip():
+                            stage_containers.append((seg_before, False, None, None, None, ""))
+                        next_cursor = abs_pt_close
+
+                    pt_body = pt_braced[1:-1]
+                    first_blk_pos = pt_body.find("{")
+                    pt_preamble = pt_body[:first_blk_pos] if first_blk_pos >= 0 else pt_body
+                    norm_pre = _norm_ws(pt_preamble)
+                    len_bind_ok = f"const int {len_d} = {pt.lengths_buffer}[{pv}];" in norm_pre
+                    len_guard_ok = len_bind_ok and (f"if ({len_d} <= 0) continue;" in norm_pre)
+                    if not len_guard_ok:
+                        all_len_guard = False
+                        issues.append(
+                            f"ParamTableLoop {pt.loop_id!r} missing length binding/guard "
+                            f"`const int {len_d} = {pt.lengths_buffer}[{pv}]; if ({len_d} <= 0) continue;`"
+                        )
+                    null_guard_ok = True
+                    if pt.table_buffers:
+                        null_continues = [
+                            _norm_ws(m.group(1))
+                            for m in re.finditer(r"if\s*\(([^;]+)\)\s*continue\s*;", pt_preamble)
+                            if "nullptr" in m.group(1)
+                        ]
+                        if not null_continues:
+                            null_guard_ok = False
+                        else:
+                            nc_joined = " || ".join(null_continues)
+                            for tb in pt.table_buffers:
+                                if f"{tb}[{pv}] == nullptr" not in nc_joined:
+                                    null_guard_ok = False
+                    if not null_guard_ok:
+                        all_null_guard = False
+                        issues.append(f"ParamTableLoop {pt.loop_id!r} missing per-entry nullptr guard for table_buffers")
+
+                    # P0-3: Reject any unauthorized parameter-skipping `continue`!
+                    for cm_pt in re.finditer(r"if\s*\(([^;]+)\)\s*continue\s*;", pt_preamble):
+                        cond_s = _norm_ws(cm_pt.group(1))
+                        is_len_c = (cond_s == f"{len_d} <= 0")
+                        is_null_c = bool(pt.table_buffers) and all(
+                            any(
+                                re.fullmatch(rf"{re.escape(tb)}\[{re.escape(pv)}\]\s*==\s*nullptr", part.strip())
+                                for tb in pt.table_buffers
+                            )
+                            for part in cond_s.split("||")
+                            if part.strip()
+                        ) and any(f"{tb}[{pv}] == nullptr" in cond_s for tb in pt.table_buffers)
+                        if not (is_len_c or is_null_c):
+                            all_pt_cont = False
+                            issues.append(f"ParamTableLoop {pt.loop_id!r} contains unauthorized parameter-skipping continue: if ({cond_s}) continue;")
+                    if re.search(r"(?:^|[;{}])\s*(?:continue|break)\s*;", pt_preamble):
+                        all_pt_cont = False
+                        issues.append(f"ParamTableLoop {pt.loop_id!r} contains unconditional continue/break in loop preamble")
+
+                    stage_containers.append((pt_body, False, None, None, pt, pre_waits_str))
+                    cursor = next_cursor
+
                 rec = {
                     "loop_idx": pt_idx,
                     "loop_id": pt.loop_id,
-                    "emitted_loop_present": (not lp_guarded),
-                    "emitted_length_bound_guard": len_guard_ok,
-                    "emitted_null_entry_guard": null_guard_ok,
+                    "emitted_loop_present": all_lp_present,
+                    "emitted_length_bound_guard": all_len_guard,
+                    "emitted_null_entry_guard": all_null_guard,
                     "emitted_table_indexing_valid": True,
                     "emitted_host_validation": host_val_ok,
                     "emitted_lengths_capacity_checked": len_cap_ok,
                     "emitted_runtime_disjoint_checked": pt_runtime_disj_ok,
                     "emitted_overflow_guarded": pt_overflow_ok,
-                    "emitted_no_param_skip_continue": pt_cont_ok,
+                    "emitted_no_param_skip_continue": all_pt_cont,
                 }
                 param_table_loops_parsed.append(rec)
                 pt_parsed_by_id[pt.loop_id] = rec
-                stage_containers.append((pt_body, False, None, None, pt))
-                cursor = abs_pt_close
 
         seg_after = kbody[cursor:]
         if seg_after.strip():
-            stage_containers.append((seg_after, False, None, None, None))
+            stage_containers.append((seg_after, False, None, None, None, ""))
     else:
-        stage_containers.append((kbody, False, None, None, None))
+        stage_containers.append((kbody, False, None, None, None, ""))
 
     layer_loop_parsed: Optional[Dict[str, Any]] = layer_loops_parsed[0] if layer_loops_parsed else None
 
@@ -2359,7 +2479,7 @@ def parse_emitted_mega_cuda(
     for nid in topo:
         n = nmap[nid]
         fb_re = re.search(
-            rf"__global__\s+void\s+__launch_bounds__\(\s*(\d+)\s*\)\s*bean_mega_fb_{re.escape(graph.name)}_{re.escape(nid)}\s*\(",
+            rf"__global__\s+void\s+__launch_bounds__\(\s*(\d+)\s*(?:,\s*\d+\s*)?\)\s*bean_mega_fb_{re.escape(graph.name)}_{re.escape(nid)}\s*\(",
             clean,
         )
         fb_ok = False
@@ -2600,9 +2720,12 @@ def parse_emitted_mega_cuda(
 
     # Mode-specific stage/region parsing
     parsed_rq_spec: Optional[Dict[str, Any]] = None
+    parsed_claim_chunk_size = 1
     if scheduling_mode in ("static", "fallback_multikernel"):
         global_fg_counter = 0
-        for cont_src, in_lp, lv, cur_lp, _cur_pt in stage_containers:
+        for cont_src, in_lp, lv, cur_lp, cur_pt, pre_waits_src in stage_containers:
+            is_pe_pt = bool(cur_pt is not None and cur_pt.parallel_entries)
+            outer_waits = _parse_waits(pre_waits_src, in_lp, lv, f"Parallel-entry loop {cur_pt.loop_id!r}") if pre_waits_src else []
             for bs, _be, blk in _extract_top_level_brace_blocks(cont_src):
                 stage_guarded = _has_spurious_control_guard_before(cont_src, bs)
                 blk_inner = blk[1:-1]
@@ -2613,13 +2736,35 @@ def parse_emitted_mega_cuda(
                 if not (m_gx and m_gy and m_gz and m_nt):
                     continue
                 gx_s, gy_s, gz_s = _norm_ws(m_gx.group(1)), _norm_ws(m_gy.group(1)), _norm_ws(m_gz.group(1))
-                loop_m = re.search(
-                    r"for\s*\(\s*int\s+__tlin\s*=\s*\(\s*int\s*\)\s*blockIdx\.x\s*;\s*__tlin\s*<\s*__ntiles\s*;\s*__tlin\s*\+=\s*\(\s*int\s*\)\s*gridDim\.x\s*\)",
-                    blk_inner,
-                )
-                if loop_m is None:
-                    issues.append(f"Stage block {exec_order} missing valid static tile dispatch loop")
-                    continue
+                pe_ok = True
+                if is_pe_pt:
+                    norm_blk = _norm_ws(blk_inner)
+                    pe_rem_ok = "const unsigned long long __pe_rem = __pe_base % (unsigned long long)gridDim.x;" in norm_blk
+                    pe_first_ok = (
+                        "const int __pe_first = (int)(((unsigned long long)blockIdx.x + (unsigned long long)gridDim.x - __pe_rem) % (unsigned long long)gridDim.x);"
+                        in norm_blk
+                    )
+                    pe_adv_ok = "__pe_base += (unsigned long long)__ntiles;" in norm_blk
+                    loop_m = re.search(
+                        r"for\s*\(\s*int\s+__tlin\s*=\s*__pe_first\s*;\s*__tlin\s*<\s*__ntiles\s*;\s*__tlin\s*\+=\s*\(\s*int\s*\)\s*gridDim\.x\s*\)",
+                        blk_inner,
+                    )
+                    if not (pe_rem_ok and pe_first_ok and pe_adv_ok and loop_m is not None):
+                        pe_ok = False
+                        issues.append(
+                            f"Parallel-entry stage block {exec_order} missing exact global-grid-stride dispatch "
+                            f"(__pe_rem / __pe_first / __pe_base += __ntiles)"
+                        )
+                        if loop_m is None:
+                            continue
+                else:
+                    loop_m = re.search(
+                        r"for\s*\(\s*int\s+__tlin\s*=\s*\(\s*int\s*\)\s*blockIdx\.x\s*;\s*__tlin\s*<\s*__ntiles\s*;\s*__tlin\s*\+=\s*\(\s*int\s*\)\s*gridDim\.x\s*\)",
+                        blk_inner,
+                    )
+                    if loop_m is None:
+                        issues.append(f"Stage block {exec_order} missing valid static tile dispatch loop")
+                        continue
                 dispatch_guarded = stage_guarded or _has_spurious_control_guard_before(blk_inner, loop_m.start())
                 loop_body_braced = _extract_brace_body(blk_inner, loop_m.end())
                 if loop_body_braced is None:
@@ -2637,10 +2782,10 @@ def parse_emitted_mega_cuda(
                 stripped_coords = re.sub(
                     r"(?:const\s+)?int\s+(?:__t[xyz]|__g[xyz]|__tlin)\s*=\s*[^;]+;", "", loop_body
                 )
-                if re.search(r"\b(?:__tlin|__tx|__ty|__tz|__gx|__gy|__gz|__ntiles)\s*(?:(?<![=!<>])=(?!=)|\+=|-=|\*=|/=|\+\+|--)", stripped_coords):
+                if re.search(r"\b(?:__tlin|__tx|__ty|__tz|__gx|__gy|__gz|__ntiles|__pe_base|__pe_rem|__pe_first)\s*(?:(?<![=!<>])=(?!=)|\+=|-=|\*=|/=|\+\+|--)", stripped_coords):
                     coords_unpack_ok = False
                     issues.append(f"Stage block {exec_order} mutates tile dispatch variable/coordinate inside loop body")
-                emitted_waits = _parse_waits(pre_loop, in_lp, lv, f"Stage block {exec_order}")
+                emitted_waits = list(outer_waits) + _parse_waits(pre_loop, in_lp, lv, f"Stage block {exec_order}")
                 inner_blocks = _extract_top_level_brace_blocks(loop_body)
                 fg_id = global_fg_counter
                 global_fg_counter += 1
@@ -2654,7 +2799,7 @@ def parse_emitted_mega_cuda(
                         gx_s=gx_s,
                         gy_s=gy_s,
                         gz_s=gz_s,
-                        tile_loop_ok=(not dispatch_guarded),
+                        tile_loop_ok=(not dispatch_guarded) and pe_ok,
                         coords_unpack_ok=coords_unpack_ok,
                         emitted_waits=emitted_waits,
                         fusion_gid_parsed=fg_id,
@@ -2662,7 +2807,8 @@ def parse_emitted_mega_cuda(
                         rq_has_fence=True,
                     )
     else:
-        # P1-10: Parse unified DAG-wide `dynamic_ready` OR distinct `work_steal` regions!
+        # P1-10 + Additions 2 & 4: Parse unified DAG-wide `dynamic_ready` OR distinct `work_steal` regions
+        # with chunked tile claims (`claim_chunk_size`) AND optional parallel-entry param-table loops!
         rq_groups_parsed: List[Dict[str, Any]] = []
         rq_all_caps_ok = True
         rq_total_cap = 0
@@ -2671,7 +2817,7 @@ def parse_emitted_mega_cuda(
         rq_ws_lanes = 0
         reg_cursor = 0
 
-        for cont_src, in_lp, lv, cur_lp, _cur_pt in stage_containers:
+        for cont_src, in_lp, lv, cur_lp, _cur_pt, _pre_waits_src in stage_containers:
             for bs, _be, blk in _extract_top_level_brace_blocks(cont_src):
                 stage_guarded = _has_spurious_control_guard_before(cont_src, bs)
                 blk_inner = blk[1:-1]
@@ -2685,6 +2831,8 @@ def parse_emitted_mega_cuda(
                     continue
                 reg = regions[reg_cursor]
                 reg_cursor += 1
+                pt_reg = reg.get("pt_loop_obj")
+                is_pe_reg = bool(pt_reg is not None and pt_reg.parallel_entries)
                 exp_G = len(reg["groups"])
                 parsed_G = int(m_ng.group(1))
                 parsed_q_cap = int(m_qc.group(1))
@@ -2696,19 +2844,127 @@ def parse_emitted_mega_cuda(
                     rq_all_caps_ok = False
                 rq_total_cap += parsed_q_cap
 
+                # Addition 4: Parse chunk size (`const int __claim_chunk = <k>;`, k >= 1)
+                m_chk = re.search(r"const\s+int\s+__claim_chunk\s*=\s*(-?\d+)\s*;", blk_inner)
+                uses_chunked = (m_chk is not None)
+                if uses_chunked:
+                    chunk_val = int(m_chk.group(1))
+                    if chunk_val < 1:
+                        rq_all_structure_ok = False
+                        issues.append(f"Region {reg['region_idx']} invalid __claim_chunk={chunk_val} (must be >= 1)")
+                    else:
+                        parsed_claim_chunk_size = max(parsed_claim_chunk_size, chunk_val)
+                else:
+                    chunk_val = 1
+
                 init_indegs_p = _parse_int_array_init(blk_inner, "__rg_init_indeg")
-                gx_arr_p = _parse_expr_array_init(blk_inner, "__rg_gx")
-                gy_arr_p = _parse_expr_array_init(blk_inner, "__rg_gy")
-                gz_arr_p = _parse_expr_array_init(blk_inner, "__rg_gz")
-                if (
-                    init_indegs_p is None or len(init_indegs_p) != exp_G
-                    or gx_arr_p is None or len(gx_arr_p) != exp_G
-                    or gy_arr_p is None or len(gy_arr_p) != exp_G
-                    or gz_arr_p is None or len(gz_arr_p) != exp_G
-                ):
-                    issues.append(f"Region {reg['region_idx']} malformed __rg_init_indeg / __rg_g{{x,y,z}} arrays")
+                if init_indegs_p is None or len(init_indegs_p) != exp_G:
+                    issues.append(f"Region {reg['region_idx']} malformed __rg_init_indeg array")
                     rq_all_structure_ok = False
                     continue
+
+                gx_arr_p: Optional[List[str]] = None
+                gy_arr_p: Optional[List[str]] = None
+                gz_arr_p: Optional[List[str]] = None
+                if is_pe_reg:
+                    # Audit parallel-entry tile-sum loop inside `if (threadIdx.x == 0)`
+                    assert pt_reg is not None
+                    pv = pt_reg.param_var
+                    np_s = str(pt_reg.num_params_dim)
+                    len_d = pt_reg.length_dim_name
+                    norm_lb_host = _norm_ws(launcher_body)
+                    host_val_ok = (
+                        f"if ({pt_reg.lengths_buffer} == nullptr) return" in norm_lb_host
+                        and all(f"if ({tb} == nullptr) return" in norm_lb_host for tb in pt_reg.table_buffers)
+                        and ((not isinstance(pt_reg.num_params_dim, str)) or (f"if ({np_s} <= 0) return" in norm_lb_host))
+                    )
+                    if not host_val_ok:
+                        issues.append(f"ParamTableLoop {pt_reg.loop_id!r} missing host launcher null/bound validation")
+                    lb_s0 = bmap[pt_reg.lengths_buffer].shape[0]
+                    len_cap_ok = (len(bmap[pt_reg.lengths_buffer].shape) == 1) and (
+                        (not isinstance(lb_s0, int)) or (f"if ({np_s} > {lb_s0}) return" in norm_lb_host)
+                    )
+                    if not len_cap_ok:
+                        issues.append(f"ParamTableLoop {pt_reg.loop_id!r} missing lengths_buffer capacity check")
+
+                    pe_sum_re = re.search(
+                        rf"for\s*\(\s*int\s+{re.escape(pv)}\s*=\s*0\s*;\s*{re.escape(pv)}\s*<\s*{re.escape(np_s)}\s*;\s*\+\+\s*{re.escape(pv)}\s*\)",
+                        blk_inner,
+                    )
+                    pe_sum_ok = False
+                    pe_len_ok = False
+                    pe_null_ok = True
+                    pe_cont_ok = True
+                    if pe_sum_re is None:
+                        issues.append(f"Parallel-entry ParamTableLoop {pt_reg.loop_id!r} missing tile-sum loop over {pv}")
+                    else:
+                        pe_sum_blk = _extract_brace_body(blk_inner, pe_sum_re.end())
+                        if pe_sum_blk is not None:
+                            pe_sum_in = pe_sum_blk[1:-1]
+                            norm_ps = _norm_ws(pe_sum_in)
+                            pe_len_ok = (
+                                f"const int {len_d} = {pt_reg.lengths_buffer}[{pv}];" in norm_ps
+                                and f"if ({len_d} <= 0) continue;" in norm_ps
+                            )
+                            if not pe_len_ok:
+                                issues.append(f"Parallel-entry ParamTableLoop {pt_reg.loop_id!r} missing length guard in tile-sum loop")
+                            if pt_reg.table_buffers:
+                                nc_list = [
+                                    _norm_ws(m.group(1))
+                                    for m in re.finditer(r"if\s*\(([^;]+)\)\s*continue\s*;", pe_sum_in)
+                                    if "nullptr" in m.group(1)
+                                ]
+                                nc_j = " || ".join(nc_list)
+                                if not nc_list or any(f"{tb}[{pv}] == nullptr" not in nc_j for tb in pt_reg.table_buffers):
+                                    pe_null_ok = False
+                                    issues.append(f"Parallel-entry ParamTableLoop {pt_reg.loop_id!r} missing nullptr guard in tile-sum loop")
+                            for cm_pt in re.finditer(r"if\s*\(([^;]+)\)\s*continue\s*;", pe_sum_in):
+                                cond_s = _norm_ws(cm_pt.group(1))
+                                is_lc = (cond_s == f"{len_d} <= 0")
+                                is_nc = bool(pt_reg.table_buffers) and all(
+                                    any(re.fullmatch(rf"{re.escape(tb)}\[{re.escape(pv)}\]\s*==\s*nullptr", p.strip()) for tb in pt_reg.table_buffers)
+                                    for p in cond_s.split("||") if p.strip()
+                                ) and any(f"{tb}[{pv}] == nullptr" in cond_s for tb in pt_reg.table_buffers)
+                                if not (is_lc or is_nc):
+                                    pe_cont_ok = False
+                                    issues.append(f"Parallel-entry ParamTableLoop {pt_reg.loop_id!r} unauthorized continue: if ({cond_s}) continue;")
+                            # Check exact `__rg_ntiles[gi] += (gx) * (gy) * (gz);` for every group
+                            pe_sum_ok = True
+                            for gi_s, grp_s in enumerate(reg["groups"]):
+                                g_exp = resolved_grids[grp_s[0]]
+                                exp_add = _norm_ws(f"__rg_ntiles[{gi_s}] += ({_c_grid(g_exp[0])}) * ({_c_grid(g_exp[1])}) * ({_c_grid(g_exp[2])});")
+                                if exp_add not in norm_ps:
+                                    pe_sum_ok = False
+                                    issues.append(f"Parallel-entry ParamTableLoop {pt_reg.loop_id!r} group {gi_s} tile-sum mismatch (expected {exp_add!r})")
+                    pe_rec = {
+                        "loop_idx": pt_idx_by_id[pt_reg.loop_id],
+                        "loop_id": pt_reg.loop_id,
+                        "emitted_loop_present": pe_sum_ok,
+                        "emitted_length_bound_guard": pe_len_ok,
+                        "emitted_null_entry_guard": pe_null_ok,
+                        "emitted_table_indexing_valid": True,
+                        "emitted_host_validation": host_val_ok,
+                        "emitted_lengths_capacity_checked": len_cap_ok,
+                        "emitted_runtime_disjoint_checked": pt_runtime_disj_ok,
+                        "emitted_overflow_guarded": pt_overflow_ok,
+                        "emitted_no_param_skip_continue": pe_cont_ok,
+                    }
+                    param_table_loops_parsed.append(pe_rec)
+                    pt_parsed_by_id[pt_reg.loop_id] = pe_rec
+                    if not (pe_sum_ok and pe_len_ok and pe_null_ok and pe_cont_ok):
+                        rq_all_structure_ok = False
+                else:
+                    gx_arr_p = _parse_expr_array_init(blk_inner, "__rg_gx")
+                    gy_arr_p = _parse_expr_array_init(blk_inner, "__rg_gy")
+                    gz_arr_p = _parse_expr_array_init(blk_inner, "__rg_gz")
+                    if (
+                        gx_arr_p is None or len(gx_arr_p) != exp_G
+                        or gy_arr_p is None or len(gy_arr_p) != exp_G
+                        or gz_arr_p is None or len(gz_arr_p) != exp_G
+                    ):
+                        issues.append(f"Region {reg['region_idx']} malformed __rg_g{{x,y,z}} arrays")
+                        rq_all_structure_ok = False
+                        continue
 
                 loop_m = re.search(r"for\s*\(\s*;\s*;\s*\)", blk_inner)
                 if loop_m is None:
@@ -2731,60 +2987,109 @@ def parse_emitted_mega_cuda(
                 # Check mode-specific claim structure & CTA-uniform convergence
                 q_arr_name = "__bean_ready_q" if scheduling_mode == "dynamic_ready" else "__bean_ws_ready_q"
                 q_tail_name = "__bean_q_tail" if scheduling_mode == "dynamic_ready" else "__bean_ws_q_tail"
-                has_uniform_exit = (
-                    "bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups" in norm_lb
-                    and "if (__claimed_grp == -2) break;" in norm_lb
-                    and "if (__claimed_grp < 0) continue;" in norm_lb
-                )
+                if uses_chunked:
+                    has_uniform_exit = (
+                        "bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups" in norm_lb
+                        and "if (__claimed_grp == -2) break;" in norm_lb
+                        and "if (__claimed_grp < 0 || __t_end <= __t_start) continue;" in norm_lb
+                        and "int __t_start = __smem_claimed_tile;" in norm_lb
+                        and "int __t_end = __smem_claimed_end;" in norm_lb
+                    )
+                else:
+                    has_uniform_exit = (
+                        "bean_mega_ld_acquire_u32(__bean_total_groups_done) >= (unsigned int)__rg_num_groups" in norm_lb
+                        and "if (__claimed_grp == -2) break;" in norm_lb
+                        and "if (__claimed_grp < 0) continue;" in norm_lb
+                    )
                 coords_unpack_ok = (
                     "const int __tx = __tlin % __gx;" in norm_lb
                     and "const int __ty = (__tlin / __gx) % __gy;" in norm_lb
                     and "const int __tz = __tlin / (__gx * __gy);" in norm_lb
                 )
-                # P0-3: Reject constant/overwritten tile coordinates or loop index inside dispatch loop!
-                stripped_coords = re.sub(
-                    r"(?:const\s+)?int\s+(?:__t[xyz]|__g[xyz]|__tlin)\s*=\s*[^;]+;", "", loop_body
-                )
-                if re.search(r"\b(?:__tlin|__tx|__ty|__tz|__gx|__gy|__gz|__ntiles)\s*(?:(?<![=!<>])=(?!=)|\+=|-=|\*=|/=|\+\+|--)", stripped_coords):
-                    coords_unpack_ok = False
-                    issues.append(f"Stage block {exec_order} mutates tile dispatch variable/coordinate inside loop body")
+                # P0-3 + Addition 4: Reject constant/overwritten tile coordinates or chunk bounds!
+                if not is_pe_reg:
+                    stripped_coords = re.sub(
+                        r"(?:const\s+)?int\s+(?:__t[xyz]|__g[xyz]|__tlin|__t_start|__t_end)\s*=\s*[^;]+;", "", loop_body
+                    )
+                    if re.search(r"\b(?:__tlin|__tx|__ty|__tz|__gx|__gy|__gz|__ntiles|__t_start|__t_end|__claim_chunk)\s*(?:(?<![=!<>])=(?!=)|\+=|-=|\*=|/=|\+\+|--)", stripped_coords):
+                        coords_unpack_ok = False
+                        issues.append(f"Region {reg['region_idx']} mutates tile dispatch variable/coordinate/chunk bound inside loop body")
+                else:
+                    stripped_pe = re.sub(
+                        r"(?:const\s+)?int\s+(?:__t[xyz]|__tlin_g|__t_start|__t_end)\s*=\s*[^;]+;", "", loop_body
+                    )
+                    if re.search(r"\b(?:__tlin_g|__tx|__ty|__tz|__t_start|__t_end|__claim_chunk)\s*(?:(?<![=!<>])=(?!=)|\+=|-=|\*=|/=|\+\+|--)", stripped_pe):
+                        coords_unpack_ok = False
+                        issues.append(f"Parallel-entry region {reg['region_idx']} mutates tile dispatch variable/chunk bound inside loop body")
+
                 if not has_uniform_exit or q_arr_name not in blk_inner or q_tail_name not in blk_inner:
                     rq_all_structure_ok = False
                     issues.append(f"Region {reg['region_idx']} missing valid {scheduling_mode} ready-queue loop structure")
 
                 if scheduling_mode == "dynamic_ready":
-                    unique_claim_ok = (
-                        "atomicAdd(&__bean_grp_cursor[__g], 1u)" in norm_lb
-                        and "if ((int)__t < __rg_ntiles[__g])" in norm_lb
-                        and "__cg = __g;" in norm_lb
-                        and "__ct = (int)__t;" in norm_lb
-                        and "bean_mega_ld_acquire_u32(&__bean_ready_q[" in norm_lb
-                    )
-                    # Reject constant/hardcoded tile or group claim mutations!
-                    if re.search(r"__smem_claimed_(?:grp|tile)\s*=\s*-?\d+\s*;", norm_lb):
+                    if uses_chunked:
+                        unique_claim_ok = (
+                            "atomicAdd(&__bean_grp_cursor[__g], (unsigned int)__claim_chunk)" in norm_lb
+                            and "if ((int)__t < __rg_ntiles[__g])" in norm_lb
+                            and "int __te = (int)__t + __claim_chunk;" in norm_lb
+                            and "if (__te > __rg_ntiles[__g]) __te = __rg_ntiles[__g];" in norm_lb
+                            and "__cg = __g;" in norm_lb
+                            and "__ct = (int)__t;" in norm_lb
+                            and "__ce = __te;" in norm_lb
+                            and "__smem_claimed_grp = __cg;" in norm_lb
+                            and "__smem_claimed_tile = __ct;" in norm_lb
+                            and "__smem_claimed_end = __ce;" in norm_lb
+                            and "bean_mega_ld_acquire_u32(&__bean_ready_q[" in norm_lb
+                        )
+                    else:
+                        unique_claim_ok = (
+                            "atomicAdd(&__bean_grp_cursor[__g], 1u)" in norm_lb
+                            and "if ((int)__t < __rg_ntiles[__g])" in norm_lb
+                            and "__cg = __g;" in norm_lb
+                            and "__ct = (int)__t;" in norm_lb
+                            and "bean_mega_ld_acquire_u32(&__bean_ready_q[" in norm_lb
+                        )
+                    # Reject constant/hardcoded tile, end, or group claim mutations!
+                    if re.search(r"__smem_claimed_(?:grp|tile|end)\s*=\s*-?\d+\s*;", norm_lb):
                         unique_claim_ok = False
-                        issues.append(f"Region {reg['region_idx']} dynamic_ready overwrites claimed grp/tile with constant")
+                        issues.append(f"Region {reg['region_idx']} dynamic_ready overwrites claimed grp/tile/end with constant")
                     if not unique_claim_ok:
-                        issues.append(f"Region {reg['region_idx']} dynamic_ready missing atomic cursor / acquire ready_q claim")
+                        issues.append(f"Region {reg['region_idx']} dynamic_ready missing valid atomic cursor / chunk clamp / acquire ready_q claim")
                 else:
                     m_lanes = re.search(r"const\s+int\s+__ws_lanes\s*=\s*(\d+)\s*;", blk_inner)
                     lanes_v = int(m_lanes.group(1)) if m_lanes else 0
                     rq_ws_lanes = max(rq_ws_lanes, lanes_v)
-                    distinct_ws = (
-                        lanes_v >= 1
-                        and "__bean_ws_deques" in blk_inner
-                        and "bean_mega_ws_pop_local(__bean_ws_deques" in norm_lb
-                        and "bean_mega_ws_steal_victim(__bean_ws_deques" in norm_lb
-                        and "(__my_lane + __voff) % __ws_lanes" in norm_lb
-                        and "bean_mega_ld_acquire_u32(&__bean_ws_ready_q[" in norm_lb
-                    )
-                    if re.search(r"__smem_claimed_(?:grp|tile)\s*=\s*-?\d+\s*;", norm_lb):
+                    if uses_chunked:
+                        distinct_ws = (
+                            lanes_v >= 1
+                            and "__bean_ws_deques" in blk_inner
+                            and "atomicAdd(&__bean_ws_overflow_cursor[__g], (unsigned int)__claim_chunk)" in norm_lb
+                            and "int __te = (int)__t + __claim_chunk; if (__te > __nt) __te = __nt;" in norm_lb
+                            and "bean_mega_ws_pop_local(__bean_ws_deques, __g * __ws_lanes + __my_lane, __lo, __hi - __lo, __claim_chunk, __te)" in norm_lb
+                            and "bean_mega_ws_steal_victim(__bean_ws_deques, __g * __ws_lanes + __victim, __vhi, __vhi - __vlo, __claim_chunk, __te)" in norm_lb
+                            and "(__my_lane + __voff) % __ws_lanes" in norm_lb
+                            and "__smem_claimed_grp = __cg;" in norm_lb
+                            and "__smem_claimed_tile = __ct;" in norm_lb
+                            and "__smem_claimed_end = __ce;" in norm_lb
+                            and "bean_mega_ld_acquire_u32(&__bean_ws_ready_q[" in norm_lb
+                        )
+                    else:
+                        distinct_ws = (
+                            lanes_v >= 1
+                            and "__bean_ws_deques" in blk_inner
+                            and "bean_mega_ws_pop_local(__bean_ws_deques" in norm_lb
+                            and "bean_mega_ws_steal_victim(__bean_ws_deques" in norm_lb
+                            and "(__my_lane + __voff) % __ws_lanes" in norm_lb
+                            and "bean_mega_ld_acquire_u32(&__bean_ws_ready_q[" in norm_lb
+                        )
+                    if re.search(r"__smem_claimed_(?:grp|tile|end)\s*=\s*-?\d+\s*;", norm_lb):
                         distinct_ws = False
-                        issues.append(f"Region {reg['region_idx']} work_steal overwrites claimed grp/tile with constant")
+                        issues.append(f"Region {reg['region_idx']} work_steal overwrites claimed grp/tile/end with constant")
                     if not distinct_ws:
                         rq_all_ws_distinct_ok = False
-                        issues.append(f"Region {reg['region_idx']} work_steal missing distinct local-deque pop + victim-steal loop")
+                        issues.append(f"Region {reg['region_idx']} work_steal missing distinct chunked local-deque pop + victim-steal loop")
                     unique_claim_ok = distinct_ws and has_ws_helpers
+
                 # Verify __rg_init_ready matches exact zero-indegree groups & __rg_ntiles matches gx*gy*gz!
                 init_ready_p = _parse_int_array_init(blk_inner, "__rg_init_ready")
                 expected_init_ready = [gi for gi in range(exp_G) if init_indegs_p[gi] == 0]
@@ -2793,21 +3098,22 @@ def parse_emitted_mega_cuda(
                     issues.append(
                         f"Region {reg['region_idx']} __rg_init_ready={init_ready_p} != expected {expected_init_ready}"
                     )
-                ntiles_arr_p = _parse_expr_array_init(blk_inner, "__rg_ntiles")
-                if ntiles_arr_p is None or len(ntiles_arr_p) != exp_G:
-                    rq_all_structure_ok = False
-                    issues.append(f"Region {reg['region_idx']} missing valid __rg_ntiles array")
-                else:
-                    for gi_nt in range(exp_G):
-                        if _norm_ws(ntiles_arr_p[gi_nt]) not in (
-                            f"__rg_gx[{gi_nt}] * __rg_gy[{gi_nt}] * __rg_gz[{gi_nt}]",
-                            f"(__rg_gx[{gi_nt}] * __rg_gy[{gi_nt}] * __rg_gz[{gi_nt}])",
-                        ):
-                            rq_all_structure_ok = False
-                            issues.append(f"Region {reg['region_idx']} __rg_ntiles[{gi_nt}] mutated: {ntiles_arr_p[gi_nt]!r}")
+                if not is_pe_reg:
+                    ntiles_arr_p = _parse_expr_array_init(blk_inner, "__rg_ntiles")
+                    if ntiles_arr_p is None or len(ntiles_arr_p) != exp_G:
+                        rq_all_structure_ok = False
+                        issues.append(f"Region {reg['region_idx']} missing valid __rg_ntiles array")
+                    else:
+                        for gi_nt in range(exp_G):
+                            if _norm_ws(ntiles_arr_p[gi_nt]) not in (
+                                f"__rg_gx[{gi_nt}] * __rg_gy[{gi_nt}] * __rg_gz[{gi_nt}]",
+                                f"(__rg_gx[{gi_nt}] * __rg_gy[{gi_nt}] * __rg_gz[{gi_nt}])",
+                            ):
+                                rq_all_structure_ok = False
+                                issues.append(f"Region {reg['region_idx']} __rg_ntiles[{gi_nt}] mutated: {ntiles_arr_p[gi_nt]!r}")
 
                 # Locate BOTH `switch (__claimed_grp)` blocks inside `loop_body`:
-                #   Switch #1: tile execution per fusion group
+                #   Switch #1: tile execution per fusion group (enclosed by chunk `for` loop when chunked!)
                 #   Switch #2: successor `__bean_grp_done_deps` publication upon group completion
                 sw_matches = list(re.finditer(r"switch\s*\(\s*__claimed_grp\s*\)", loop_body))
                 if len(sw_matches) < 2:
@@ -2821,19 +3127,65 @@ def parse_emitted_mega_cuda(
                     issues.append(f"Region {reg['region_idx']} unbalanced switch(__claimed_grp) braces")
                     continue
 
-                # Check release `__threadfence();` BEFORE `atomicAdd(&__bean_grp_done_tiles[__claimed_grp], 1u)`
+                # Addition 4: Verify exact chunk execution loop `for (int __tlin[_g] = __t_start; __tlin[_g] < __t_end; ++__tlin[_g])`
+                chunk_loop_ok = True
+                if uses_chunked:
+                    tvar = "__tlin_g" if is_pe_reg else "__tlin"
+                    chk_for_m = re.search(
+                        rf"for\s*\(\s*int\s+{tvar}\s*=\s*__t_start\s*;\s*{tvar}\s*<\s*__t_end\s*;\s*\+\+\s*{tvar}\s*\)",
+                        loop_body[: sw_matches[0].start()],
+                    )
+                    if chk_for_m is None or _has_spurious_control_guard_before(loop_body, chk_for_m.start()):
+                        chunk_loop_ok = False
+                        unique_claim_ok = False
+                        issues.append(
+                            f"Region {reg['region_idx']} missing exact chunk loop "
+                            f"`for (int {tvar} = __t_start; {tvar} < __t_end; ++{tvar})`"
+                        )
+                    else:
+                        chk_for_blk = _extract_brace_body(loop_body, chk_for_m.end())
+                        chk_open = loop_body.find("{", chk_for_m.end())
+                        if chk_for_blk is None or not (chk_open < sw_matches[0].start() < chk_open + len(chk_for_blk)):
+                            chunk_loop_ok = False
+                            unique_claim_ok = False
+                            issues.append(f"Region {reg['region_idx']} switch(__claimed_grp) not enclosed in chunk loop")
+
+                # Check release `__threadfence();` BEFORE `atomicAdd(&__bean_grp_done_tiles[__claimed_grp], ...)`
                 sw1_end_pos = loop_body.find("{", sw_matches[0].end()) + len(sw1_blk)
                 between_sw = loop_body[sw1_end_pos : sw_matches[1].start()]
-                m_dt = re.search(r"atomicAdd\s*\(\s*&__bean_grp_done_tiles\s*\[\s*__claimed_grp\s*\]\s*,\s*1u\s*\)", between_sw)
+                norm_bsw = _norm_ws(between_sw)
                 m_tf = re.search(r"__threadfence\s*\(\s*\)\s*;", between_sw)
-                has_release_fence_region = bool(
-                    m_dt is not None
-                    and m_tf is not None
-                    and m_tf.start() < m_dt.start()
-                    and "if ((int)__done_t == __rg_ntiles[__claimed_grp])" in _norm_ws(between_sw)
-                )
-                if not has_release_fence_region:
-                    issues.append(f"Region {reg['region_idx']} missing __threadfence() before atomicAdd(__bean_grp_done_tiles)")
+                if uses_chunked:
+                    m_dt = re.search(
+                        r"atomicAdd\s*\(\s*&__bean_grp_done_tiles\s*\[\s*__claimed_grp\s*\]\s*,\s*__chunk_done\s*\)\s*\+\s*__chunk_done",
+                        between_sw,
+                    )
+                    has_chunk_done_def = (
+                        "if (threadIdx.x == 0 && __t_end > __t_start)" in norm_bsw
+                        and "const unsigned int __chunk_done = (unsigned int)(__t_end - __t_start);" in norm_bsw
+                    )
+                    has_release_fence_region = bool(
+                        has_chunk_done_def
+                        and m_dt is not None
+                        and m_tf is not None
+                        and m_tf.start() < m_dt.start()
+                        and "if ((int)__done_t == __rg_ntiles[__claimed_grp])" in norm_bsw
+                    )
+                    if not has_release_fence_region:
+                        issues.append(
+                            f"Region {reg['region_idx']} missing valid chunked completion commit "
+                            f"(__t_end > __t_start, __threadfence(), __chunk_done = __t_end - __t_start, atomicAdd)"
+                        )
+                else:
+                    m_dt = re.search(r"atomicAdd\s*\(\s*&__bean_grp_done_tiles\s*\[\s*__claimed_grp\s*\]\s*,\s*1u\s*\)", between_sw)
+                    has_release_fence_region = bool(
+                        m_dt is not None
+                        and m_tf is not None
+                        and m_tf.start() < m_dt.start()
+                        and "if ((int)__done_t == __rg_ntiles[__claimed_grp])" in norm_bsw
+                    )
+                    if not has_release_fence_region:
+                        issues.append(f"Region {reg['region_idx']} missing __threadfence() before atomicAdd(__bean_grp_done_tiles)")
 
                 # Verify `atomicAdd(__bean_total_groups_done, 1u)` after switch #2
                 sw2_end_pos = loop_body.find("{", sw_matches[1].end()) + len(sw2_blk)
@@ -2885,7 +3237,7 @@ def parse_emitted_mega_cuda(
                         "emitted_in_degree": int(init_indegs_p[gi]),
                         "emitted_succ_count": len(pub_local),
                         "emitted_has_fence": has_release_fence_region,
-                        "emitted_unique_claim": unique_claim_ok,
+                        "emitted_unique_claim": unique_claim_ok and chunk_loop_ok,
                     })
 
                 # Parse Switch #1 (tile invocations per local group `gi`)
@@ -2898,23 +3250,74 @@ def parse_emitted_mega_cuda(
                     c1_in = cblk1[1:-1]
                     g_glob = ggids[gi_c]
                     pub_glob = [ggids[s] for s in sorted(set(published_succs_by_local[gi_c])) if s < exp_G]
-                    for ibs, _ibe, iblk in _extract_top_level_brace_blocks(c1_in):
-                        ib_guarded = dispatch_guarded or _has_spurious_control_guard_before(c1_in, ibs)
-                        _parse_inner_node_block(
-                            iblk[1:-1],
-                            parent_guarded=ib_guarded,
-                            in_lp_flag=in_lp,
-                            cur_lp_obj=cur_lp,
-                            gx_s=gx_arr_p[gi_c],
-                            gy_s=gy_arr_p[gi_c],
-                            gz_s=gz_arr_p[gi_c],
-                            tile_loop_ok=(not dispatch_guarded) and has_uniform_exit and unique_claim_ok,
-                            coords_unpack_ok=coords_unpack_ok,
-                            emitted_waits=emitted_xregion_waits,
-                            fusion_gid_parsed=g_glob,
-                            rq_publish_gids=pub_glob,
-                            rq_has_fence=has_release_fence_region,
+                    if is_pe_reg:
+                        assert pt_reg is not None
+                        pv = pt_reg.param_var
+                        np_s = str(pt_reg.num_params_dim)
+                        len_d = pt_reg.length_dim_name
+                        norm_c1 = _norm_ws(c1_in)
+                        m_egx = re.search(r"const\s+int\s+__egx\s*=\s*([^;]+);", c1_in)
+                        m_egy = re.search(r"const\s+int\s+__egy\s*=\s*([^;]+);", c1_in)
+                        m_egz = re.search(r"const\s+int\s+__egz\s*=\s*([^;]+);", c1_in)
+                        pe_map_ok = (
+                            m_egx is not None and m_egy is not None and m_egz is not None
+                            and f"if (__tlin_g < __pe_cur_base_{gi_c}) {{ __pe_cur_p_{gi_c} = 0; __pe_cur_base_{gi_c} = 0; }}" in norm_c1
+                            and f"for (; __pe_cur_p_{gi_c} < {np_s}; ++__pe_cur_p_{gi_c})" in norm_c1
+                            and f"const int {len_d} = {pt_reg.lengths_buffer}[__pe_cur_p_{gi_c}];" in norm_c1
+                            and f"if ({len_d} <= 0) continue;" in norm_c1
+                            and f"__tlin = __tlin_g - __pe_cur_base_{gi_c};" in norm_c1
+                            and f"__pe_cur_base_{gi_c} += __ent;" in norm_c1
+                            and f"const int {len_d} = {pt_reg.lengths_buffer}[{pv}];" in norm_c1
                         )
+                        if not pe_map_ok:
+                            issues.append(f"Parallel-entry region {reg['region_idx']} case {gi_c} missing exact (p_idx, tile) reverse mapping")
+                        gx_c_s = _norm_ws(m_egx.group(1)) if m_egx else ""
+                        gy_c_s = _norm_ws(m_egy.group(1)) if m_egy else ""
+                        gz_c_s = _norm_ws(m_egz.group(1)) if m_egz else ""
+                        # Locate tile node blocks AFTER the reverse-mapping `for` loop
+                        map_for_m = re.search(rf"for\s*\(\s*;\s*__pe_cur_p_{gi_c}\s*<", c1_in)
+                        map_blk = _extract_brace_body(c1_in, map_for_m.end()) if map_for_m else None
+                        if map_for_m and map_blk:
+                            after_map_start = c1_in.find("{", map_for_m.end()) + len(map_blk)
+                            c1_nodes_src = c1_in[after_map_start:]
+                        else:
+                            c1_nodes_src = c1_in
+                        for ibs, _ibe, iblk in _extract_top_level_brace_blocks(c1_nodes_src):
+                            ib_guarded = dispatch_guarded or _has_spurious_control_guard_before(c1_nodes_src, ibs)
+                            _parse_inner_node_block(
+                                iblk[1:-1],
+                                parent_guarded=ib_guarded,
+                                in_lp_flag=in_lp,
+                                cur_lp_obj=cur_lp,
+                                gx_s=gx_c_s,
+                                gy_s=gy_c_s,
+                                gz_s=gz_c_s,
+                                tile_loop_ok=(not dispatch_guarded) and has_uniform_exit and unique_claim_ok and chunk_loop_ok and pe_map_ok,
+                                coords_unpack_ok=coords_unpack_ok,
+                                emitted_waits=emitted_xregion_waits,
+                                fusion_gid_parsed=g_glob,
+                                rq_publish_gids=pub_glob,
+                                rq_has_fence=has_release_fence_region,
+                            )
+                    else:
+                        assert gx_arr_p is not None and gy_arr_p is not None and gz_arr_p is not None
+                        for ibs, _ibe, iblk in _extract_top_level_brace_blocks(c1_in):
+                            ib_guarded = dispatch_guarded or _has_spurious_control_guard_before(c1_in, ibs)
+                            _parse_inner_node_block(
+                                iblk[1:-1],
+                                parent_guarded=ib_guarded,
+                                in_lp_flag=in_lp,
+                                cur_lp_obj=cur_lp,
+                                gx_s=gx_arr_p[gi_c],
+                                gy_s=gy_arr_p[gi_c],
+                                gz_s=gz_arr_p[gi_c],
+                                tile_loop_ok=(not dispatch_guarded) and has_uniform_exit and unique_claim_ok and chunk_loop_ok,
+                                coords_unpack_ok=coords_unpack_ok,
+                                emitted_waits=emitted_xregion_waits,
+                                fusion_gid_parsed=g_glob,
+                                rq_publish_gids=pub_glob,
+                                rq_has_fence=has_release_fence_region,
+                            )
 
         if reg_cursor != len(regions):
             rq_all_structure_ok = False
@@ -2926,6 +3329,7 @@ def parse_emitted_mega_cuda(
             "num_groups": total_g,
             "is_work_steal": (scheduling_mode == "work_steal"),
             "ws_lanes": rq_ws_lanes,
+            "claim_chunk_size": parsed_claim_chunk_size,
             "has_distinct_work_steal_loop": rq_all_ws_distinct_ok,
             "has_ready_queue_structure": rq_all_structure_ok,
             "has_acquire_release_sync": has_acq_rel_u32,
@@ -2957,6 +3361,9 @@ def parse_emitted_mega_cuda(
         no_early_exit=no_early_exit_ok,
         pt_runtime_disjoint_checked=pt_runtime_disj_ok,
         pt_overflow_guarded=pt_overflow_ok,
+        has_smem_optin_attr=has_smem_optin_attr,
+        smem_optin_covers_static=smem_optin_covers_static,
+        parsed_claim_chunk_size=parsed_claim_chunk_size,
     )
 
 
@@ -3747,7 +4154,35 @@ def verify_mega_end_to_end_strict(
                 errors.append(
                     f"PTXAS detected {total_dev_spill} B total spills/stack-frame across entry+device functions"
                 )
+            # Surgical Addition 3: Enforce static+dynamic SMEM <= hw_max_smem_optin AND verify
+            # `cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)` whenever > 48 KiB!
+            from bean_hw import gpu_info_for_arch
+            hw_max_smem_optin = int(gpu_info_for_arch(arch).max_smem_per_block_optin)
+            total_block_smem = int(ptx.smem_static_bytes) + int(required_smem)
+            if total_block_smem > hw_max_smem_optin:
+                errors.append(
+                    f"Total CTA SMEM {ptx.smem_static_bytes} B (ptxas static) + {required_smem} B (dynamic) = "
+                    f"{total_block_smem} B exceeds hardware opt-in limit {hw_max_smem_optin} B on {arch}"
+                )
+            if total_block_smem > 48 * 1024:
+                if not parsed.has_smem_optin_attr:
+                    errors.append(
+                        f"Total CTA SMEM {total_block_smem} B ({ptx.smem_static_bytes} B static + "
+                        f"{required_smem} B dynamic) > 49152 B, but host launcher is missing "
+                        f"cudaFuncSetAttribute({kname}, cudaFuncAttributeMaxDynamicSharedMemorySize, ...)"
+                    )
+                elif required_smem <= 48 * 1024 and not parsed.smem_optin_covers_static:
+                    errors.append(
+                        f"Total CTA SMEM {total_block_smem} B ({ptx.smem_static_bytes} B static + "
+                        f"{required_smem} B dynamic) > 49152 B while dynamic SMEM <= 49152 B, "
+                        f"but host launcher cudaFuncSetAttribute guard ignores static SMEM"
+                    )
     else:
+        if required_smem > 48 * 1024 and not parsed.has_smem_optin_attr:
+            errors.append(
+                f"Dynamic SMEM {required_smem} B > 49152 B, but host launcher is missing "
+                f"cudaFuncSetAttribute({kname}, cudaFuncAttributeMaxDynamicSharedMemorySize, ...)"
+            )
         if not allow_partial:
             errors.append(
                 "PTXAS resource inspection was skipped (run_ptxas=False); "
@@ -3806,10 +4241,11 @@ def verify_mega_end_to_end_strict(
 
     is_partial_mode = allow_partial and ((not verify_tiles_strict_v1) or (not ptxas_inspected))
 
-    # P2-12 + P0-1 + P0-2: Build independently audited `sym_mutable_buffers` & `sym_param_table_loops`
+    # P2-12 + P0-1 + P0-2 + Addition 2: Build independently audited `sym_mutable_buffers` & `sym_param_table_loops`
     from bean_mega_emit import (
         _buffers_alias_in_memory,
         _required_node_grid_exprs,
+        _validate_parallel_entries_safety,
         analyze_inplace_kir_safety,
         check_param_table_grid_completeness,
     )
@@ -3940,6 +4376,12 @@ def verify_mega_end_to_end_strict(
     for pt_i, pt in enumerate(ordered_pt_loops):
         ordered_body_pt = [nid for nid in topo if nid in set(pt.body_node_ids)]
         pp = pt_parsed_map.get(pt.loop_id, {})
+        # Addition 2: Independently verify parallel_entries=True safety (no non-atomic shared writes across p_idx!)
+        if pt.parallel_entries:
+            try:
+                _validate_parallel_entries_safety(graph, pt, tile_modules)
+            except Exception as exc:
+                errors.append(f"Parallel-entry safety check failed on ParamTableLoop {pt.loop_id!r}: {exc}")
         # P0-2: Prove grid completeness across ALL admissible runtime lengths for every body node!
         pt_grid_ok = True
         for bnid in ordered_body_pt:

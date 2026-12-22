@@ -562,6 +562,7 @@ class MegaParamTableLoop:
     param_var: str = "p_idx"
     table_buffers: Tuple[str, ...] = ()         # Buffers with `is_param_table=True` indexed by `param_var`
     require_disjoint_entries: bool = True       # Require non-aliasing across table entries
+    parallel_entries: bool = False              # Execute all (p_idx, tile_idx) concurrently across all CTAs
 
     def __post_init__(self) -> None:
         if not self.loop_id:
@@ -578,7 +579,7 @@ class MegaParamTableLoop:
             raise MegaIRValidationError("MegaParamTableLoop.num_params_dim must be > 0", field_name="num_params_dim")
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "loop_id": self.loop_id,
             "num_params_dim": self.num_params_dim,
             "lengths_buffer": self.lengths_buffer,
@@ -588,6 +589,10 @@ class MegaParamTableLoop:
             "table_buffers": list(self.table_buffers),
             "require_disjoint_entries": self.require_disjoint_entries,
         }
+        # Omit parallel_entries when False so legacy graph fingerprints remain bit-exact
+        if self.parallel_entries:
+            d["parallel_entries"] = True
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MegaParamTableLoop":
@@ -600,6 +605,7 @@ class MegaParamTableLoop:
             param_var=str(d.get("param_var", "p_idx")),
             table_buffers=tuple(str(x) for x in d.get("table_buffers", ())),
             require_disjoint_entries=bool(d.get("require_disjoint_entries", True)),
+            parallel_entries=bool(d.get("parallel_entries", False)),
         )
 
 
@@ -886,6 +892,25 @@ class MegaGraph:
                     raise MegaIRValidationError(
                         f"ParamTableLoop {pt.loop_id!r}: buffer {bname!r} must have is_param_table=True"
                     )
+            if pt.parallel_entries:
+                if not pt.require_disjoint_entries:
+                    raise MegaIRValidationError(
+                        f"ParamTableLoop {pt.loop_id!r}: parallel_entries=True requires require_disjoint_entries=True"
+                    )
+                if not pt.table_buffers:
+                    raise MegaIRValidationError(
+                        f"ParamTableLoop {pt.loop_id!r}: parallel_entries=True requires non-empty table_buffers"
+                    )
+                pt_table_set = set(pt.table_buffers)
+                for nid in pt.body_node_ids:
+                    for pname, bind in nmap[nid].output_bindings.items():
+                        if bind.buffer not in pt_table_set and not bind.is_atomic:
+                            raise MegaIRValidationError(
+                                f"ParamTableLoop {pt.loop_id!r} with parallel_entries=True forbids non-atomic "
+                                f"write to shared non-table buffer {bind.buffer!r} in node {nid!r} (param {pname!r}); "
+                                f"use is_atomic=True for associative atomic updates or bind a per-entry table_buffer",
+                                node_id=nid,
+                            )
 
         # Compute DAG reachability for mutable-buffer version-transition ordering check (P2-12)
         adj_dag: Dict[str, List[str]] = {n.node_id: [] for n in self.nodes}
