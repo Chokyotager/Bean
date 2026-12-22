@@ -61,7 +61,8 @@ from bean_alg_isa import (
 
 STRICT_VERIFIER_VERSION = "strict_v1"
 ALLOWED_LEAN_AXIOMS: Set[str] = {"propext", "Classical.choice", "Quot.sound"}
-LEAN_DIR = Path(__file__).resolve().parent.parent / "lean"
+from bean_lean_runner import find_lean_dir as _find_lean_dir
+LEAN_DIR = _find_lean_dir(__file__)
 
 
 @dataclass

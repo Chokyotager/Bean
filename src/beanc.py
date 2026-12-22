@@ -401,8 +401,8 @@ def cmd_compile(args: argparse.Namespace) -> int:
             print(f"[beanc] wrote Lean cert:   {lean_path}")
 
             if args.check_lean:
-                from bean_lean_runner import run_lean
-                bean_lean_dir = Path(__file__).resolve().parent.parent / "lean"
+                from bean_lean_runner import find_lean_dir, run_lean
+                bean_lean_dir = find_lean_dir(__file__)
                 res = run_lean([str(lean_path.resolve())], bean_lean_dir, timeout_s=120.0)
                 if res.returncode != 0:
                     print(f"[beanc] LEAN CHECK FAILED for {lean_path}:\n{res.stdout}\n{res.stderr}", file=sys.stderr)

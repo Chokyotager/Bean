@@ -47,7 +47,7 @@ jobs:
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "${{ steps.toolchain.outputs.ver }}"
-          (cd lean && "$HOME/.elan/bin/lake" build Bean.Verified Bean.Verified.MegaSound)
+          (cd lean && "$HOME/.elan/bin/lake" build Bean Bean.Verified Bean.Verified.MegaSound)
 
       - name: Install Python & CPU-PyTorch dependencies
         run: |

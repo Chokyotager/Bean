@@ -1942,7 +1942,8 @@ def export_lean_certificate(result: CertOptResult, theorem_name: str) -> str:
 
 
 def _default_lean_dir() -> Path:
-    return Path(__file__).resolve().parent.parent / "lean"
+    from bean_lean_runner import find_lean_dir
+    return find_lean_dir(__file__)
 
 
 def verify_lean_source(

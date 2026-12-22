@@ -31,6 +31,36 @@ def _base_env() -> Dict[str, str]:
     return env
 
 
+def find_lean_dir(anchor: Optional[str] = None) -> Path:
+    """Locate the Bean `lean/` Lake workspace whether running from source or an installed wheel.
+
+    Search order:
+      1. `BEAN_LEAN_DIR` environment variable (if set and existing),
+      2. `<repo>/lean` relative to `anchor` (source checkout),
+      3. `<cwd>/lean` and ancestor directories containing `lean/lakefile.{lean,toml}`.
+    """
+    env_dir = os.environ.get("BEAN_LEAN_DIR")
+    if env_dir:
+        p_env = Path(env_dir).expanduser().resolve()
+        if p_env.is_dir():
+            return p_env
+
+    fallback: Optional[Path] = None
+    if anchor is not None:
+        cand = Path(anchor).resolve().parent.parent / "lean"
+        fallback = cand
+        if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file() or cand.is_dir():
+            return cand
+
+    cwd = Path.cwd().resolve()
+    for base in (cwd, *cwd.parents):
+        cand = base / "lean"
+        if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file():
+            return cand
+
+    return fallback if fallback is not None else (cwd / "lean")
+
+
 def get_lean_invocation(lean_dir: Path) -> Tuple[Optional[str], Dict[str, str]]:
     """Return `(lean_bin, env_with_LEAN_PATH)` cached per `lean_dir`.
 

@@ -51,9 +51,9 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "${{ steps.toolchain.outputs.ver }}"
 
-      - name: Build Bean.Verified & Bean.Verified.MegaSound
+      - name: Build Bean, Bean.Verified & Bean.Verified.MegaSound
         working-directory: lean
-        run: lake build Bean.Verified Bean.Verified.MegaSound
+        run: lake build Bean Bean.Verified Bean.Verified.MegaSound
 
       - name: Audit zero sorry, zero native_decide & standard axioms only
         run: python3 scripts/ci_lean_axiom_audit.py
@@ -160,6 +160,9 @@ jobs:
           python3 -m pip install numpy pytest
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
 
+      - name: Build CPU runtime harness (`build/bean_run_cpu`)
+        run: make build/bean_run_cpu
+
       - name: Run core compiler, optimizer, extensions, numerical & megakernel CPU suites
         run: |
           python3 tests/test_bean_suite.py
@@ -215,6 +218,9 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install numpy pytest
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Build CPU runtime harness (`build/bean_run_cpu`)
+        run: make build/bean_run_cpu
 
       - name: Run v1/v2 genome replay, v0.2 schedule replay & 600-program differential suite
         run: |
@@ -272,6 +278,9 @@ jobs:
           python3 -m pip install numpy pytest
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
 
+      - name: Build CPU runtime harness (`build/bean_run_cpu`)
+        run: make build/bean_run_cpu
+
       - name: Run shard ${{ matrix.shard }}
         run: |
           case "${{ matrix.shard }}" in
@@ -293,6 +302,10 @@ jobs:
               python3 tests/test_v04_m3_mega_ir_emit_verify.py
               python3 tests/test_v04_m7_adversarial_fuzz_and_gates.py
               python3 tests/test_v04_audit_remediation.py
+              python3 tests/test_v04_alpha2_p0.py
+              python3 tests/test_v04_alpha2_p1_kernels.py
+              python3 tests/test_v04_alpha2_p1_mega.py
+              python3 tests/test_v04_alpha2_p2_mutable.py
               python3 tests/test_bean_fuzz.py
               ;;
           esac

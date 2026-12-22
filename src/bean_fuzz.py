@@ -4200,7 +4200,9 @@ from bean_mega_verify import (
     verify_mega_lean_cert,
 )
 
-_MEGA_LEAN_DIR = Path(__file__).resolve().parent.parent / "lean"
+from bean_lean_runner import find_lean_dir as _find_mega_lean_dir
+
+_MEGA_LEAN_DIR = _find_mega_lean_dir(__file__)
 _MEGA_SOUND_LEAN_PATH = _MEGA_LEAN_DIR / "Bean" / "Verified" / "MegaSound.lean"
 _MEGA_SOUND_OLEAN_PATH = (
     _MEGA_LEAN_DIR / ".lake" / "build" / "lib" / "lean" / "Bean" / "Verified" / "MegaSound.olean"

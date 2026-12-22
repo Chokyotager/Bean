@@ -27,12 +27,12 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from bean_lean_runner import run_lean
+from bean_lean_runner import find_lean_dir, run_lean
 from bean_mega_ir import MegaBuffer, MegaEdge, MegaGraph, MegaLayerLoop, MegaNode, MegaParamTableLoop
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_LEAN_DIR = _REPO_ROOT / "lean"
+_LEAN_DIR = find_lean_dir(__file__)
 _ALLOWED_AXIOMS: Set[str] = {"propext", "Classical.choice", "Quot.sound"}
 
 

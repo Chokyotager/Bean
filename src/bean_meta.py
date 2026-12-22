@@ -85,8 +85,8 @@ class CompiledBeanAlgorithm:
         self.lean_verified = False
 
         if check_lean:
-            from bean_lean_runner import run_lean
-            ldir = lean_dir or (Path(__file__).resolve().parent.parent / "lean")
+            from bean_lean_runner import find_lean_dir, run_lean
+            ldir = lean_dir or find_lean_dir(__file__)
             mod = f"BeanAlgCert_{prog.name}"
             lp = self._work / f"{mod}.lean"
             lp.write_text(emit_lean(self.km, mod), encoding="utf-8")

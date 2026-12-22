@@ -4702,9 +4702,9 @@ def generate_vjp_lean_proof(res: GradResult, theorem_prefix: str = "BeanVJP") ->
 
 def verify_vjp_lean(res: GradResult, timeout_s: int = 60) -> Tuple[bool, List[str], str]:
     """Verify the generated Lean 4 VJP proof certificate via direct `lean` (`bean_lean_runner`) and audit axioms."""
-    from bean_lean_runner import run_lean
+    from bean_lean_runner import find_lean_dir, run_lean
 
-    lean_root = Path(__file__).resolve().parent.parent / "lean"
+    lean_root = find_lean_dir(__file__)
     prefix = re.sub(r"[^A-Za-z0-9_]", "_", f"BeanVJP_{res.backward_program.name}")
     lean_src = generate_vjp_lean_proof(res, theorem_prefix=prefix)
 
