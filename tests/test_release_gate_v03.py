@@ -145,6 +145,18 @@ def gate_3_v02_schedule_replay():
 
 def gate_4_compute_sanitizer_rtx3090():
     print("[Gate-4] Compute Sanitizer (memcheck, racecheck, synccheck, initcheck) on RTX 3090...")
+    import shutil
+    if not shutil.which("nvcc") or not shutil.which("compute-sanitizer"):
+        print("  [SKIP] Gate-4 skipped on CPU-only host (nvcc / compute-sanitizer not on PATH)")
+        return
+    try:
+        import torch
+        if not (torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8):
+            print("  [SKIP] Gate-4 skipped (physical sm_80+ CUDA GPU not available)")
+            return
+    except Exception:
+        print("  [SKIP] Gate-4 skipped (CUDA device check unavailable)")
+        return
     kernels = [
         ("vec1d_bf16", """bean vec1d_bf16(A: bf16[N], B: bf16[N]) -> (Y: bf16[N]) {
           par i in 0..N { Y[i] := A[i] + B[i] * 0.5 }

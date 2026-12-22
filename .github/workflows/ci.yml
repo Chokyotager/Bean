@@ -1,0 +1,326 @@
+name: Bean CI (CPU, Lean 4 & CUDA Cross-Compile)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: bean-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  CUDA_VISIBLE_DEVICES: ""
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Lean 4 Build & Axiom Hygiene Audit (Every push and PR)
+  # ---------------------------------------------------------------------------
+  lean-build-and-axiom-audit:
+    name: Lean build and axiom audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read pinned Lean toolchain
+        id: toolchain
+        run: echo "ver=$(tr -d '[:space:]' < lean/lean-toolchain)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache elan & Lake build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            lean/.lake/build
+          key: lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-${{ hashFiles('lean/lakefile.lean', 'lean/Bean/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-
+
+      - name: Install Lean 4 (elan)
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "${{ steps.toolchain.outputs.ver }}"
+
+      - name: Build Bean.Verified & Bean.Verified.MegaSound
+        working-directory: lean
+        run: lake build Bean.Verified Bean.Verified.MegaSound
+
+      - name: Audit zero sorry, zero native_decide & standard axioms only
+        run: python3 scripts/ci_lean_axiom_audit.py
+
+      - name: Upload compiled Lean .olean build for downstream CI jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-lake-build
+          path: lean/.lake/build
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # 2. Packaging & CLI Strict Smoke Test (Every push and PR)
+  # ---------------------------------------------------------------------------
+  packaging-and-cli:
+    name: Packaging and CLI smoke test
+    runs-on: ubuntu-latest
+    needs: [lean-build-and-axiom-audit]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Read pinned Lean toolchain
+        id: toolchain
+        run: echo "ver=$(tr -d '[:space:]' < lean/lean-toolchain)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore elan cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}
+          restore-keys: elan-${{ runner.os }}-
+
+      - name: Ensure Lean 4 on PATH
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "${{ steps.toolchain.outputs.ver }}"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Download prebuilt Lean .oleans
+        uses: actions/download-artifact@v4
+        with:
+          name: lean-lake-build
+          path: lean/.lake/build
+
+      - name: Install Bean package (`pip install .`) & verify CLI + strict CPU compile
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install . numpy pytest
+          beanc --help
+          python3 -c "import bean_ast, bean_mega_ir, bean_mega_emit, bean_mega_footprint, bean_mega_verify; print('All packaged Bean modules imported cleanly')"
+          beanc compile examples/flce_fwd.bean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke
+          beanc compile examples/rmsnorm_swiglu.gbean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke_gb
+
+  # ---------------------------------------------------------------------------
+  # 3. Compiler & Interpreter Tests (Every push and PR)
+  # ---------------------------------------------------------------------------
+  compiler-and-interpreter:
+    name: Compiler and interpreter tests
+    runs-on: ubuntu-latest
+    needs: [lean-build-and-axiom-audit]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Read pinned Lean toolchain
+        id: toolchain
+        run: echo "ver=$(tr -d '[:space:]' < lean/lean-toolchain)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore elan cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}
+          restore-keys: elan-${{ runner.os }}-
+
+      - name: Ensure Lean 4 on PATH
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "${{ steps.toolchain.outputs.ver }}"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Download prebuilt Lean .oleans
+        uses: actions/download-artifact@v4
+        with:
+          name: lean-lake-build
+          path: lean/.lake/build
+
+      - name: Install Python & CPU-PyTorch dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install numpy pytest
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Run core compiler, optimizer, extensions, numerical & megakernel CPU suites
+        run: |
+          python3 tests/test_bean_suite.py
+          python3 tests/test_bean_opt.py
+          python3 tests/test_bean_extensions.py
+          python3 tests/test_numerical_unification.py
+          python3 tests/test_v04_m4_genome_and_cache.py
+          python3 tests/test_v04_m5_companion_lowerings.py
+          python3 tests/test_v04_m6_llama_e2e_bench.py
+
+  # ---------------------------------------------------------------------------
+  # 4. Backward Compatibility & Differential Tests (Every push and PR)
+  # ---------------------------------------------------------------------------
+  backward-compatibility:
+    name: Backward compatibility
+    runs-on: ubuntu-latest
+    needs: [lean-build-and-axiom-audit]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Read pinned Lean toolchain
+        id: toolchain
+        run: echo "ver=$(tr -d '[:space:]' < lean/lean-toolchain)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore elan cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}
+          restore-keys: elan-${{ runner.os }}-
+
+      - name: Ensure Lean 4 on PATH
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "${{ steps.toolchain.outputs.ver }}"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Download prebuilt Lean .oleans
+        uses: actions/download-artifact@v4
+        with:
+          name: lean-lake-build
+          path: lean/.lake/build
+
+      - name: Install Python & CPU-PyTorch dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install numpy pytest
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Run v1/v2 genome replay, v0.2 schedule replay & 600-program differential suite
+        run: |
+          python3 tests/test_release_gate_v03.py
+          python3 tests/test_gbean_v2.py
+          python3 tests/test_gbean_v2_differential.py
+
+  # ---------------------------------------------------------------------------
+  # 5. Adversarial Correctness Regressions (Every push and PR, 3 parallel shards)
+  # ---------------------------------------------------------------------------
+  adversarial-correctness:
+    name: Adversarial correctness (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    needs: [lean-build-and-axiom-audit]
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [strict-core, strict-v03, mega-v04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Read pinned Lean toolchain
+        id: toolchain
+        run: echo "ver=$(tr -d '[:space:]' < lean/lean-toolchain)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore elan cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}
+          restore-keys: elan-${{ runner.os }}-
+
+      - name: Ensure Lean 4 on PATH
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "${{ steps.toolchain.outputs.ver }}"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Download prebuilt Lean .oleans
+        uses: actions/download-artifact@v4
+        with:
+          name: lean-lake-build
+          path: lean/.lake/build
+
+      - name: Install Python & CPU-PyTorch dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install numpy pytest
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Run shard ${{ matrix.shard }}
+        run: |
+          case "${{ matrix.shard }}" in
+            strict-core)
+              python3 tests/test_verified_compiler.py
+              python3 tests/test_adversarial_v03.py
+              python3 tests/test_section1_correctness_v03.py
+              ;;
+            strict-v03)
+              python3 tests/test_v03_extensions.py
+              python3 tests/test_strict_v1_exec_coverage.py
+              python3 tests/test_strict_v1_batched_moe_fp8.py
+              python3 tests/test_vjp_soundness_v03.py
+              python3 tests/test_certified_opt_v03.py
+              ;;
+            mega-v04)
+              python3 tests/test_v04_m1_foundations.py
+              python3 tests/test_v04_m2_device_tiles_and_envelope.py
+              python3 tests/test_v04_m3_mega_ir_emit_verify.py
+              python3 tests/test_v04_m7_adversarial_fuzz_and_gates.py
+              python3 tests/test_v04_audit_remediation.py
+              python3 tests/test_bean_fuzz.py
+              ;;
+          esac
+
+  # ---------------------------------------------------------------------------
+  # 6. CUDA Cross-Compilation & PTXAS Spill Gate (Every PR & push to main; NO GPU!)
+  # ---------------------------------------------------------------------------
+  cuda-cross-compilation:
+    name: CUDA cross-compilation (sm_61..sm_90a)
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python 3 & numpy inside CUDA devel container
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends python3 python3-pip
+          python3 -m pip install --no-cache-dir numpy
+
+      - name: Cross-compile flagship kernels & 32-layer Llama-3 8B megakernels (FP32/BF16/FP16)
+        run: python3 scripts/ci_cuda_cross_compile.py
+
+      - name: Upload CUDA cross-compilation resource report
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-cross-compile-report
+          path: cuda_cross_compile_report.json
+          retention-days: 7

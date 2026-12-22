@@ -490,6 +490,8 @@ def build_mega_lean_cert(
         def _add_chain(u: int, v: int) -> None:
             if (u, v) in direct_set or (u, v) in needed_hb:
                 return
+            if u < 0 or v < 0 or u >= len(ranks) or v >= len(ranks):
+                return
             # BFS from u to v in out_adj respecting rank order
             parent: Dict[int, int] = {u: -1}
             queue = [u]
@@ -497,7 +499,7 @@ def build_mega_lean_cert(
             while queue and not found:
                 cur = queue.pop(0)
                 for nxt in out_adj.get(cur, ()):
-                    if nxt not in parent and ranks[nxt] <= ranks[v]:
+                    if nxt not in parent and 0 <= nxt < len(ranks) and ranks[nxt] <= ranks[v]:
                         parent[nxt] = cur
                         if nxt == v:
                             found = True

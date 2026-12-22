@@ -44,6 +44,7 @@ py-modules = [
     "bean_lower",
     "bean_mega_cache",
     "bean_mega_emit",
+    "bean_mega_footprint",
     "bean_mega_genome",
     "bean_mega_ir",
     "bean_mega_plan",

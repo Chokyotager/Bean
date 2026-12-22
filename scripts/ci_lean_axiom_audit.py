@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""CI Lean 4 Zero-Sorry, Zero-Native-Decide & Axiom Audit Gate.
+
+1. Scans every `.lean` source file in `lean/Bean/` (comment-stripped) to guarantee
+   zero `sorry`, zero `native_decide`, and zero custom `axiom` declarations.
+2. Runs Lean 4 `#print axioms` on every core soundness theorem across all verified
+   modules and fails closed if any theorem depends on axioms outside
+   `{propext, Classical.choice, Quot.sound}`.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LEAN_DIR = ROOT / "lean"
+ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+
+AUDITED_THEOREMS = [
+    "Bean.Verified.end_to_end_ml_sound",
+    "Bean.Verified.end_to_end_ml_opt_sound",
+    "Bean.Verified.end_to_end_ml_exec_sound",
+    "Bean.Verified.end_to_end_ml_skip_sound",
+    "Bean.Verified.end_to_end_v2_ml_sound",
+    "Bean.Verified.end_to_end_alg_sound",
+    "Bean.Verified.end_to_end_alg_src_sound",
+    "Bean.Verified.end_to_end_alg_opt_sound",
+    "Bean.Verified.end_to_end_alg_exec_sound",
+    "Bean.Verified.end_to_end_v2_alg_sound",
+    "Bean.Verified.validateMLKIR_sound",
+    "Bean.Verified.validateMLOptEquiv_sound",
+    "Bean.Verified.validateTargetModule_sound",
+    "Bean.Verified.validateTargetDirectExec_sound",
+    "Bean.Verified.validateMLDirectKIR_exec_sound",
+    "Bean.Verified.validateAlgDirectKIR_exec_sound",
+    "Bean.Verified.validateV2MLDecode_sound",
+    "Bean.Verified.validateV2AlgDecode_sound",
+    "Bean.Verified.VJP.validateVJPObligations_sound",
+    "Bean.Verified.VJP.validateVJPCertificate_sound",
+    "Bean.Verified.koggeStone_eq_seqScan",
+    "Bean.Verified.blelloch_eq_seqScan",
+    "Bean.Verified.radixSort_sorted_and_stable",
+    "Bean.Verified.MegaSound.validateMegaEndToEnd_sound",
+    "Bean.Verified.MegaSound.validateSymbolicMegaEndToEnd_sound",
+    "Bean.Verified.MegaSound.sym_epoch_strict_mono",
+    "Bean.Verified.MegaSound.sym_deadlock_free",
+    "Bean.Verified.MegaSound.sym_all_cross_cta_sync_emitted",
+    "Bean.Verified.MegaSound.sym_footprints_sound",
+]
+
+
+def strip_lean_comments(src: str) -> str:
+    no_block = re.sub(r"/-.*?-/", "", src, flags=re.S)
+    return re.sub(r"--[^\n]*", "", no_block)
+
+
+def audit_source_hygiene() -> int:
+    lean_files = sorted((LEAN_DIR / "Bean").rglob("*.lean"))
+    if len(lean_files) < 18:
+        raise RuntimeError(f"Expected >= 18 Lean files under lean/Bean/, found {len(lean_files)}")
+    for lf in lean_files:
+        clean = strip_lean_comments(lf.read_text(encoding="utf-8"))
+        if re.search(r"\bsorry\b", clean):
+            raise RuntimeError(f"Forbidden `sorry` found in {lf.relative_to(ROOT)}")
+        if re.search(r"\bnative_decide\b", clean):
+            raise RuntimeError(f"Forbidden `native_decide` found in {lf.relative_to(ROOT)}")
+        if re.search(r"^\s*axiom\s+", clean, flags=re.M):
+            raise RuntimeError(f"Forbidden custom `axiom` found in {lf.relative_to(ROOT)}")
+    return len(lean_files)
+
+
+def audit_theorem_axioms() -> None:
+    lines = [
+        "import Bean.Verified",
+        "import Bean.Verified.MegaSound",
+    ]
+    for thm in AUDITED_THEOREMS:
+        lines.append(f"#print axioms {thm}")
+    script = "\n".join(lines) + "\n"
+
+    pr = subprocess.run(
+        ["lake", "env", "lean", "--stdin"],
+        cwd=str(LEAN_DIR),
+        input=script,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if pr.returncode != 0:
+        raise RuntimeError(
+            f"Lean axiom audit failed (exit {pr.returncode}):\n{pr.stderr}\n{pr.stdout}"
+        )
+
+    out = pr.stdout
+    for thm in AUDITED_THEOREMS:
+        m_dep = re.search(rf"'{re.escape(thm)}'\s+depends on axioms:\s*\[([^\]]*)\]", out)
+        m_none = re.search(rf"'{re.escape(thm)}'\s+does not depend on any axioms", out)
+        if m_none:
+            continue
+        if not m_dep:
+            raise RuntimeError(f"Could not find `#print axioms` output for {thm!r}:\n{out}")
+        axioms = {a.strip() for a in m_dep.group(1).split(",") if a.strip()}
+        bad = axioms - ALLOWED_AXIOMS
+        if bad:
+            raise RuntimeError(f"Theorem {thm} depends on disallowed axioms: {sorted(bad)}")
+
+
+def main() -> int:
+    n_files = audit_source_hygiene()
+    print(f"[PASS] Source hygiene: {n_files} Lean files — 0 sorry, 0 native_decide, 0 custom axioms.")
+    audit_theorem_axioms()
+    print(f"[PASS] Axiom audit: {len(AUDITED_THEOREMS)}/{len(AUDITED_THEOREMS)} core theorems depend only on {sorted(ALLOWED_AXIOMS)}.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

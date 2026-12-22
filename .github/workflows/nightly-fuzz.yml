@@ -1,0 +1,75 @@
+name: Bean Nightly Fuzz & Exhaustive Audit
+
+on:
+  schedule:
+    # Run daily at 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  CUDA_VISIBLE_DEVICES: ""
+
+jobs:
+  nightly-beanfuzz-and-megafuzz:
+    name: Nightly BeanFuzz, MegaFuzz & 115-spec OptSound
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Read pinned Lean toolchain
+        id: toolchain
+        run: echo "ver=$(tr -d '[:space:]' < lean/lean-toolchain)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache elan & Lake build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            lean/.lake/build
+          key: lean-nightly-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-${{ hashFiles('lean/lakefile.lean', 'lean/Bean/**/*.lean') }}
+          restore-keys: |
+            lean-nightly-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-
+
+      - name: Install Lean 4 (elan) & build verified modules
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "${{ steps.toolchain.outputs.ver }}"
+          (cd lean && "$HOME/.elan/bin/lake" build Bean.Verified Bean.Verified.MegaSound)
+
+      - name: Install Python & CPU-PyTorch dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install numpy pytest
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+      - name: Run Lean axiom audit
+        run: python3 scripts/ci_lean_axiom_audit.py
+
+      - name: Run nightly BeanFuzz + MegaFuzz + Llama-3 8B real-CUDA adversarial campaign
+        run: python3 scripts/ci_nightly_fuzz.py
+
+      - name: Run 115-spec OptSound audit & parallel ScanSort CPU/Lean/ROCm audit
+        run: |
+          python3 tests/test_audit_v03.py
+          python3 tests/test_bean_scans.py
+
+      - name: Upload nightly fuzz report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-fuzz-report-${{ github.run_id }}
+          path: nightly_fuzz_report.json
+          retention-days: 30
