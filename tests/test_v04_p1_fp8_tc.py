@@ -123,18 +123,33 @@ from bean_fp8_tc import (
 from bean_hw import detect_toolchain, get_hardware_profile
 
 
-def _get_rtx3090_torch_device():
-    """Return `(torch, torch.device)` for physical RTX 3090 (`sm_86`), or `(None, None)`."""
+def _get_fp8_capable_torch_device():
+    """Return `(torch, torch.device, cc, arch)` for the highest-capability GPU with `cc >= (8, 6)`.
+
+    Supports both Ampere RTX 3090 (`sm_86`, portable path) and Ada/Hopper (`sm_89+`, native QMMA path).
+    """
     try:
         import torch
     except Exception:
-        return None, None
+        return None, None, None, None
     if not torch.cuda.is_available():
-        return torch, None
+        return torch, None, None, None
+    best = None
     for i in range(torch.cuda.device_count()):
-        if torch.cuda.get_device_capability(i) == (8, 6):
-            return torch, torch.device(f"cuda:{i}")
-    return torch, None
+        cc = torch.cuda.get_device_capability(i)
+        if cc >= (8, 6):
+            if best is None or cc > best[1]:
+                best = (i, cc)
+    if best is None:
+        return torch, None, None, None
+    idx, cc = best
+    return torch, torch.device(f"cuda:{idx}"), cc, f"sm_{cc[0]}{cc[1]}"
+
+
+def _get_rtx3090_torch_device():
+    """Backward-compatible helper returning `(torch, torch.device)` for any `cc >= (8, 6)` CUDA GPU."""
+    torch, dev, _cc, _arch = _get_fp8_capable_torch_device()
+    return torch, dev
 
 
 def _has_nvcc() -> bool:
@@ -524,10 +539,13 @@ def test_nvcc_cross_compile_sm89_sm90a_all_dtypes_and_zero_spills() -> None:
         assert r_big["spill_bytes"] == 0
 
     # Verify portable sm_61 & sm_75 & sm_80 & quantize_amax 0 B spills
+    # (Skip removed legacy architectures such as sm_61 on CUDA 13.3+ when toolchain_unavailable.)
     cfg_port = FP8GemmConfig(BM=64, BN=64, BK=32, warps_m=2, warps_n=2, pipe_stages=1, use_ldmatrix=False)
     src_port = emit_fp8_gemm_cuda(cfg_port, name="fp8_portable", target_hw="sm_61")
     for arch in ("sm_61", "sm_75", "sm_80"):
         rp = audit_fp8_cuda_arch(src_port, arch, require_zero_spills=True)
+        if rp["status"] == "toolchain_unavailable" and arch != "sm_80":
+            continue
         assert rp["status"] == "ok", f"portable {arch} failed: {rp}"
         assert rp["spill_bytes"] == 0
 
@@ -587,35 +605,36 @@ def _launch_gemm_on_torch(
 def test_rtx3090_live_gemm_differential_all_modes_and_irregular_shapes() -> None:
     if not _has_nvcc():
         pytest.skip("nvcc unavailable")
-    torch, dev = _get_rtx3090_torch_device()
-    if dev is None:
-        pytest.skip("Physical RTX 3090 (sm_86) not available")
+    torch, dev, cc, arch = _get_fp8_capable_torch_device()
+    if dev is None or cc is None or arch is None:
+        pytest.skip("Physical CUDA GPU with compute capability >= 8.6 not available")
     torch.cuda.set_device(dev)
+    use_ldm = bool(cc >= (8, 9))
 
     rng = np.random.default_rng(2026)
 
     # Combine multiple kernel configs into a single .cu compilation unit for fast live testing!
     test_cases: List[Tuple[str, FP8GemmConfig, List[Tuple[int, int, int]]]] = [
         # Aligned + irregular shapes across all 4 FP8 dtype pairs
-        ("gemm_e4e4_tensor_f32", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, smem_swizzle=True, use_ldmatrix=False, a_format="e4m3", b_format="e4m3", scale_granularity="tensor", epilogue_mode="f32"), [(128, 128, 128), (73, 97, 113)]),
-        ("gemm_e4e5_tensor_f32", FP8GemmConfig(BM=64, BN=64, BK=32, warps_m=2, warps_n=2, pipe_stages=3, smem_swizzle=True, use_ldmatrix=False, a_format="e4m3", b_format="e5m2", scale_granularity="tensor", epilogue_mode="f32"), [(73, 97, 113)]),
-        ("gemm_e5e4_tensor_f32", FP8GemmConfig(BM=64, BN=64, BK=128, warps_m=2, warps_n=2, pipe_stages=1, smem_swizzle=False, use_ldmatrix=False, a_format="e5m2", b_format="e4m3", scale_granularity="tensor", epilogue_mode="f32"), [(73, 97, 113)]),
-        ("gemm_e5e5_tensor_f32", FP8GemmConfig(BM=32, BN=64, BK=64, warps_m=1, warps_n=2, pipe_stages=2, smem_swizzle=True, use_ldmatrix=False, a_format="e5m2", b_format="e5m2", scale_granularity="tensor", epilogue_mode="f32"), [(73, 97, 113)]),
+        ("gemm_e4e4_tensor_f32", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, smem_swizzle=True, use_ldmatrix=use_ldm, a_format="e4m3", b_format="e4m3", scale_granularity="tensor", epilogue_mode="f32"), [(128, 128, 128), (73, 97, 113)]),
+        ("gemm_e4e5_tensor_f32", FP8GemmConfig(BM=64, BN=64, BK=32, warps_m=2, warps_n=2, pipe_stages=3, smem_swizzle=True, use_ldmatrix=use_ldm, a_format="e4m3", b_format="e5m2", scale_granularity="tensor", epilogue_mode="f32"), [(73, 97, 113)]),
+        ("gemm_e5e4_tensor_f32", FP8GemmConfig(BM=64, BN=64, BK=128, warps_m=2, warps_n=2, pipe_stages=1, smem_swizzle=False, use_ldmatrix=use_ldm, a_format="e5m2", b_format="e4m3", scale_granularity="tensor", epilogue_mode="f32"), [(73, 97, 113)]),
+        ("gemm_e5e5_tensor_f32", FP8GemmConfig(BM=32, BN=64, BK=64, warps_m=1, warps_n=2, pipe_stages=2, smem_swizzle=True, use_ldmatrix=use_ldm, a_format="e5m2", b_format="e5m2", scale_granularity="tensor", epilogue_mode="f32"), [(73, 97, 113)]),
         # All remaining scale granularities (row, block_1x128, block_128x128) on aligned + irregular K > 256
-        ("gemm_row_f32", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=False, scale_granularity="row", epilogue_mode="f32"), [(128, 128, 256), (73, 97, 113)]),
-        ("gemm_blk1x128_f32", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=False, scale_granularity="block_1x128", epilogue_mode="f32"), [(128, 128, 256), (193, 149, 267)]),
-        ("gemm_blk128x128_f32", FP8GemmConfig(BM=64, BN=64, BK=32, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=False, scale_granularity="block_128x128", epilogue_mode="f32"), [(256, 256, 256), (193, 149, 267)]),
+        ("gemm_row_f32", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=use_ldm, scale_granularity="row", epilogue_mode="f32"), [(128, 128, 256), (73, 97, 113)]),
+        ("gemm_blk1x128_f32", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=use_ldm, scale_granularity="block_1x128", epilogue_mode="f32"), [(128, 128, 256), (193, 149, 267)]),
+        ("gemm_blk128x128_f32", FP8GemmConfig(BM=64, BN=64, BK=32, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=use_ldm, scale_granularity="block_128x128", epilogue_mode="f32"), [(256, 256, 256), (193, 149, 267)]),
         # All epilogue modes (bf16, fp8_e4m3_static, fp8_e4m3_dynamic_amax, fp8_e5m2_dynamic_amax)
-        ("gemm_bf16_epi", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=False, scale_granularity="row", epilogue_mode="bf16"), [(128, 128, 128), (73, 97, 113)]),
-        ("gemm_fp8_static", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=False, scale_granularity="tensor", epilogue_mode="fp8_e4m3_static"), [(128, 128, 128), (73, 97, 113)]),
-        ("gemm_fp8_e4_dyn", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=False, scale_granularity="block_1x128", epilogue_mode="fp8_e4m3_dynamic_amax"), [(128, 128, 256), (73, 97, 113)]),
-        ("gemm_fp8_e5_dyn", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=False, scale_granularity="tensor", epilogue_mode="fp8_e5m2_dynamic_amax"), [(128, 128, 128), (73, 97, 113)]),
+        ("gemm_bf16_epi", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=use_ldm, scale_granularity="row", epilogue_mode="bf16"), [(128, 128, 128), (73, 97, 113)]),
+        ("gemm_fp8_static", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=use_ldm, scale_granularity="tensor", epilogue_mode="fp8_e4m3_static"), [(128, 128, 128), (73, 97, 113)]),
+        ("gemm_fp8_e4_dyn", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=use_ldm, scale_granularity="block_1x128", epilogue_mode="fp8_e4m3_dynamic_amax"), [(128, 128, 256), (73, 97, 113)]),
+        ("gemm_fp8_e5_dyn", FP8GemmConfig(BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2, use_ldmatrix=use_ldm, scale_granularity="tensor", epilogue_mode="fp8_e5m2_dynamic_amax"), [(128, 128, 128), (73, 97, 113)]),
     ]
 
-    combined_src = "\n".join(emit_fp8_gemm_cuda(cfg, name=nm, target_hw="sm_86") for nm, cfg, _ in test_cases)
+    combined_src = "\n".join(emit_fp8_gemm_cuda(cfg, name=nm, target_hw=arch) for nm, cfg, _ in test_cases)
     with tempfile.TemporaryDirectory(prefix="bean_fp8_live_") as td:
-        so_path, metrics = compile_fp8_shared_lib(combined_src, "sm_86", Path(td), "libfp8_live.so")
-        assert metrics["spill_bytes"] == 0, f"Unexpected register spills on sm_86: {metrics}"
+        so_path, metrics = compile_fp8_shared_lib(combined_src, arch, Path(td), "libfp8_live.so")
+        assert metrics["spill_bytes"] == 0, f"Unexpected register spills on {arch}: {metrics}"
         lib = ct.CDLL(str(so_path))
 
         for nm, cfg, shapes in test_cases:
@@ -714,9 +733,9 @@ def test_rtx3090_live_gemm_differential_all_modes_and_irregular_shapes() -> None
 def test_rtx3090_live_quantize_amax_all_granularities_bit_exact() -> None:
     if not _has_nvcc():
         pytest.skip("nvcc unavailable")
-    torch, dev = _get_rtx3090_torch_device()
-    if dev is None:
-        pytest.skip("Physical RTX 3090 (sm_86) not available")
+    torch, dev, cc, arch = _get_fp8_capable_torch_device()
+    if dev is None or cc is None or arch is None:
+        pytest.skip("Physical CUDA GPU with compute capability >= 8.6 not available")
     torch.cuda.set_device(dev)
 
     rng = np.random.default_rng(777)
@@ -732,7 +751,7 @@ def test_rtx3090_live_quantize_amax_all_granularities_bit_exact() -> None:
         for fmt in FP8_FORMATS:
             nm = f"q_live_{fmt}"
             src = emit_fp8_quantize_amax_cuda(fmt=fmt, name=nm, eps=1e-12)
-            so_path, metrics = compile_fp8_shared_lib(src, "sm_86", Path(td), f"lib{nm}.so")
+            so_path, metrics = compile_fp8_shared_lib(src, arch, Path(td), f"lib{nm}.so")
             assert metrics["spill_bytes"] == 0
             lib = ct.CDLL(str(so_path))
 
@@ -800,18 +819,19 @@ def test_rtx3090_live_quantize_amax_all_granularities_bit_exact() -> None:
 def test_rtx3090_benchmark_and_honest_capability_report() -> None:
     if not _has_nvcc():
         pytest.skip("nvcc unavailable")
-    torch, dev = _get_rtx3090_torch_device()
-    if dev is None:
-        pytest.skip("Physical RTX 3090 (sm_86) not available")
+    torch, dev, cc, arch = _get_fp8_capable_torch_device()
+    if dev is None or cc is None or arch is None:
+        pytest.skip("Physical CUDA GPU with compute capability >= 8.6 not available")
     torch.cuda.set_device(dev)
+    has_fp8_hw = bool(cc >= (8, 9))
 
     cap = host_fp8_capability_summary()
     assert cap["cross_compile_sm89"] is True
     assert cap["cross_compile_sm90a"] is True
-    # Honest capability reporting: host has RTX 3090 (sm_86), no sm_89+/sm_90+ hardware attached
-    assert cap["has_physical_fp8_hw"] is False
+    # Honest capability reporting: True iff physical sm_89+/sm_90+ hardware is attached
+    assert cap["has_physical_fp8_hw"] is has_fp8_hw
 
-    # Verify torch._scaled_mm is honestly probed (raises on sm_86 or unavailable in older PyTorch)
+    # Verify torch._scaled_mm is honestly probed (raises on sm_86; runs on sm_89+)
     M, N, K = 1024, 1024, 1024
     has_torch_fp8 = hasattr(torch, "float8_e4m3fn")
     A_src_f32 = torch.randn((M, K), device=dev).clamp(-448.0, 448.0)
@@ -831,16 +851,17 @@ def test_rtx3090_benchmark_and_honest_capability_report() -> None:
     else:
         A_fp8_t = None
         B_fp8_t = None
-    assert not scaled_mm_supported
+    if not has_fp8_hw:
+        assert not scaled_mm_supported
 
-    # Compile Bean FP8 GEMM (sm_86 portable branch) + fused quantise/amax
+    # Compile Bean FP8 GEMM (native sm_89+ QMMA on Ada/Hopper, portable branch on sm_86) + fused quantise/amax
     cfg = FP8GemmConfig(
         BM=64, BN=64, BK=64, warps_m=2, warps_n=2, pipe_stages=2,
-        smem_swizzle=True, use_ldmatrix=False, vec_load_bits=128,
+        smem_swizzle=True, use_ldmatrix=has_fp8_hw, vec_load_bits=128,
         a_format="e4m3", b_format="e4m3",
         scale_granularity="tensor", epilogue_mode="fp8_e4m3_dynamic_amax",
     )
-    gemm_src = emit_fp8_gemm_cuda(cfg, name="bench_fp8_gemm", target_hw="sm_86")
+    gemm_src = emit_fp8_gemm_cuda(cfg, name="bench_fp8_gemm", target_hw=arch)
     quant_src = emit_fp8_quantize_amax_cuda(fmt="e4m3", name="bench_fp8_quant")
 
     def _bench_ms(fn, warmup: int = 5, iters: int = 20) -> float:
@@ -857,8 +878,8 @@ def test_rtx3090_benchmark_and_honest_capability_report() -> None:
         return ev0.elapsed_time(ev1) / iters
 
     with tempfile.TemporaryDirectory(prefix="bean_fp8_bench_") as td:
-        g_so, g_m = compile_fp8_shared_lib(gemm_src, "sm_86", Path(td), "libbench_gemm.so")
-        q_so, q_m = compile_fp8_shared_lib(quant_src, "sm_86", Path(td), "libbench_quant.so")
+        g_so, g_m = compile_fp8_shared_lib(gemm_src, arch, Path(td), "libbench_gemm.so")
+        q_so, q_m = compile_fp8_shared_lib(quant_src, arch, Path(td), "libbench_quant.so")
         assert g_m["spill_bytes"] == 0 and q_m["spill_bytes"] == 0
         g_lib = ct.CDLL(str(g_so))
         q_lib = ct.CDLL(str(q_so))

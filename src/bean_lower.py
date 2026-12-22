@@ -1819,6 +1819,109 @@ def _mega_envelope_sched_candidates(sched: Dict[str, Any], envelope: Any) -> Lis
     return cands
 
 
+def _sink_tid0_only_loads(stmts: List[KStmt]) -> List[KStmt]:
+    """Sink CTA-wide `KDeclScalar` global loads used ONLY inside `if (tid == 0)` store guards.
+
+    Eliminates spurious KIR-level inter-warp WAR patterns on scalar in-place updates
+    such as `let v = V[r]; V_out[r] := expr(v)` without changing semantics or touching
+    any value referenced by non-zero threads or across barriers/stores.
+    """
+    def _is_tid0_guard(st: KStmt) -> bool:
+        return (
+            isinstance(st, KIf)
+            and not st.else_body
+            and isinstance(st.cond, KBinOp)
+            and st.cond.op == "=="
+            and isinstance(st.cond.lhs, KVar) and st.cond.lhs.name == "tid"
+            and isinstance(st.cond.rhs, KLit) and st.cond.rhs.value == 0
+        )
+
+    def _expr_has_gmem_load(e: Any) -> bool:
+        if e is None or isinstance(e, (int, float, str, bool)):
+            return False
+        if isinstance(e, KLoadGmem):
+            return True
+        if isinstance(e, (list, tuple)):
+            return any(_expr_has_gmem_load(x) for x in e)
+        for attr in ("lhs", "rhs", "arg", "cond", "true_val", "false_val", "t_val", "f_val", "offset_u64", "val", "a", "b", "c", "idx", "indices", "args"):
+            sub = getattr(e, attr, None)
+            if sub is not None and _expr_has_gmem_load(sub):
+                return True
+        return False
+
+    def _collect_vars_in(obj: Any, out: Set[str]) -> None:
+        if obj is None or isinstance(obj, (int, float, str, bool)):
+            return
+        if isinstance(obj, KVar):
+            out.add(obj.name)
+            return
+        if isinstance(obj, (list, tuple)):
+            for x in obj:
+                _collect_vars_in(x, out)
+            return
+        if hasattr(obj, "__dict__"):
+            for k, v in obj.__dict__.items():
+                if k == "name" and isinstance(obj, KDeclScalar):
+                    continue
+                _collect_vars_in(v, out)
+
+    def _stmt_is_barrier_or_side_effect(st: KStmt, protected_vars: Set[str]) -> bool:
+        if isinstance(st, (KCtaBarrier, KBlockReduce, KStoreGmem, KVecStorePack, KLoop, KAsyncCopyG2S, KAsyncWait, KStoreSmem)):
+            return True
+        if isinstance(st, KIf):
+            return any(_stmt_is_barrier_or_side_effect(x, protected_vars) for x in st.then_body) or any(
+                _stmt_is_barrier_or_side_effect(x, protected_vars) for x in st.else_body
+            )
+        if isinstance(st, KAssign):
+            if isinstance(st.lhs, KVar) and st.lhs.name in protected_vars:
+                return True
+        return False
+
+    if not any(_is_tid0_guard(st) for st in stmts):
+        return stmts
+
+    res = list(stmts)
+    # Iterate backwards so chains like `let v = V[r]; let w = f(v); if (tid == 0) V_out[r] = w;` sink cleanly
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(res) - 1, -1, -1):
+            st = res[i]
+            if not (isinstance(st, KDeclScalar) and st.init is not None and _expr_has_gmem_load(st.init)):
+                continue
+            vname = st.name
+            # Find all later statements referencing `vname`
+            users: List[int] = []
+            for j in range(i + 1, len(res)):
+                used: Set[str] = set()
+                _collect_vars_in(res[j], used)
+                if vname in used:
+                    users.append(j)
+            if len(users) != 1:
+                continue
+            tgt_j = users[0]
+            tgt = res[tgt_j]
+            if not _is_tid0_guard(tgt):
+                continue
+            # Ensure no intervening barrier/store/mutation of `st.init`'s free vars between i+1 and tgt_j-1
+            init_vars: Set[str] = set()
+            _collect_vars_in(st.init, init_vars)
+            if any(_stmt_is_barrier_or_side_effect(res[k], init_vars) for k in range(i + 1, tgt_j)):
+                continue
+            # Safe to sink `st` into the start of `tgt.then_body`!
+            new_tgt = KIf(
+                cond=tgt.cond,
+                uniformity=tgt.uniformity,
+                then_body=[st] + list(tgt.then_body),
+                else_body=list(tgt.else_body),
+            )
+            res[tgt_j] = new_tgt
+            del res[i]
+            changed = True
+            break
+    return res
+
+
 def lower_typed_program(
     tp: TypedProgram,
     target: str,
@@ -2578,6 +2681,7 @@ def _lower_row_block(
                                 ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
                             )],
                         ))
+                phase_a_body = _sink_tid0_only_loads(phase_a_body)
                 if saved_vars:
                     phase_a_body.append(KIf(
                         KBinOp("==", KVar("tid"), KLit(0, "i32")),
@@ -2891,6 +2995,8 @@ def _lower_row_block(
                         ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
                     )
                     body.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=[store_stmt]))
+
+        body = _sink_tid0_only_loads(body)
 
         launch = LaunchMeta(
             target=target, grid_expr=(grid_x_expr, "1", "1"), block_dims=(blk, 1, 1),

@@ -2526,6 +2526,61 @@ class _KIRFootprintAnalyzer:
                                             return out_env, out_sym, out_ub, dead
                                         refined_vars.add(z)
 
+                # 1b. Compound-expression relational propagation (Addendum 6):
+                # If `lo_e < hi_v` (or `<=`) where `hi_v + u <= B` in `out_ub[hi_v]`, then `u + lo_e <= B - delta`.
+                # Propagate to any dependent scalar `z` in `e_env` whose defining expression equals `u + lo_e + k`
+                # (e.g. `_j_in = (off + 2*mt) < c_len`, `c_len + c0 <= T`, `_gkv_sc = c0 + (off + 2*mt)` => `_gkv_sc <= T - 1`).
+                if hi_v is not None and hi_v in out_ub and e_env:
+                    def _expr_sig(ex: KExpr) -> Any:
+                        if isinstance(ex, KUnOp) and ex.op in ("u64", "i32"):
+                            return _expr_sig(ex.arg)
+                        if isinstance(ex, KLit):
+                            return ("lit", int(ex.value) if isinstance(ex.value, int) and not isinstance(ex.value, bool) else ex.value)
+                        if isinstance(ex, KVar):
+                            nm = ex.name[5:].strip("() ") if ex.name.startswith("(u64)") else ex.name
+                            return ("var", nm)
+                        if isinstance(ex, KUnOp):
+                            return ("unop", ex.op, _expr_sig(ex.arg))
+                        if isinstance(ex, KBinOp):
+                            a_s = _expr_sig(ex.lhs)
+                            b_s = _expr_sig(ex.rhs)
+                            if ex.op in ("+", "*") and repr(b_s) < repr(a_s):
+                                a_s, b_s = b_s, a_s
+                            return ("binop", ex.op, a_s, b_s)
+                        return ("other", repr(ex))
+
+                    def _flatten_add(ex: KExpr) -> Tuple[Tuple[Any, ...], int]:
+                        terms: List[Any] = []
+                        const_acc = [0]
+
+                        def _rec(cur: KExpr) -> None:
+                            if isinstance(cur, KUnOp) and cur.op in ("u64", "i32"):
+                                _rec(cur.arg)
+                            elif isinstance(cur, KBinOp) and cur.op == "+":
+                                _rec(cur.lhs)
+                                _rec(cur.rhs)
+                            elif isinstance(cur, KLit) and isinstance(cur.value, int) and not isinstance(cur.value, bool):
+                                const_acc[0] += int(cur.value)
+                            else:
+                                terms.append(_expr_sig(cur))
+
+                        _rec(ex)
+                        terms.sort(key=repr)
+                        return tuple(terms), const_acc[0]
+
+                    lo_terms, lo_const = _flatten_add(lo_e)
+                    for u, bnd in list(out_ub[hi_v].items()):
+                        exp_terms = tuple(sorted(lo_terms + (("var", u),), key=repr))
+                        for z, (z_expr, _z_vars) in e_env.items():
+                            if z not in out_env or u not in _z_vars:
+                                continue
+                            z_terms, z_const = _flatten_add(z_expr)
+                            if z_terms == exp_terms:
+                                z_ub = bnd - delta + (z_const - lo_const)
+                                if not self._refine_var_bound(out_env, out_sym, out_act, z, "<=", z_ub):
+                                    return out_env, out_sym, out_ub, dead
+                                refined_vars.add(z)
+
                 # 2. Direct variable on RHS: `lo_e <= v` / `lo_e < v`  (i.e. `v >= lo_e + delta`)
                 if hi_v is not None and hi_v in out_env:
                     if lo_iv is not None and lo_iv[0] <= lo_iv[1]:

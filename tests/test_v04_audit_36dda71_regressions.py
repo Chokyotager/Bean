@@ -345,6 +345,267 @@ example : (badPt.emittedGridExprs == badPt.requiredGridExprs) = false := rfl
             self.assertEqual(rep.total_spill_bytes, 0, f"{arch} spilled {rep.total_spill_bytes} B!")
             self.assertLessEqual(rep.registers, 128, f"{arch} exceeded 128-reg envelope: {rep.registers}")
 
+    def test_addendum5_inplace_tilefold_blockreduce_par_and_tid0_sinking(self) -> None:
+        from bean_ast import parse_bean_source
+        from bean_lower import lower_typed_program
+        from bean_mega_emit import analyze_inplace_kir_safety
+        from bean_sched import derive_schedule_schema
+        from bean_typecheck import typecheck_program
+
+        # 5a. Valid tile_fold -> KBlockReduce -> pointwise par in-place kernel (row-norm + EMA update)
+        ema_src = """
+bean row_norm_ema_inplace(M: f32[R, C], X: f32[R, C]) -> (M_out: f32[R, C]) {
+  par r in 0..R {
+    let s = tile_fold c in 0..C using Sum { M[r, c] * M[r, c] }
+    let inv = rsqrt(s / C + 1e-5)
+    par c in 0..C {
+      M_out[r, c] := 0.9 * (M[r, c] * inv) + 0.1 * X[r, c]
+    }
+  }
+}
+"""
+        tp_e = typecheck_program(parse_bean_source(ema_src))
+        sc_e = derive_schedule_schema(tp_e, target="cuda")
+        q_e = sc_e.default_vector()
+        km_e = lower_typed_program(tp_e, "cuda", sc_e.unpack(q_e), q_e)
+        ip_e = analyze_inplace_kir_safety(
+            km_e, [("M", "M_out")], tile_contained=True, grid_vals=(8, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertTrue(ip_e["is_safe"], ip_e)
+        self.assertEqual(ip_e["mode"], "phased_pointwise")
+
+        # Full MegaGraph emission + strict Lean 4 verification for in-place row_norm_ema_inplace!
+        g_ema = MegaGraph(
+            name="add5_row_norm_ema",
+            dim_args=("R", "C"),
+            buffers=[
+                MegaBuffer("M", "f32", ("R", "C"), kind="weight", mutable=True, access_mode="read_write"),
+                MegaBuffer("X", "f32", ("R", "C"), kind="input"),
+            ],
+            nodes=[
+                MegaNode(
+                    node_id="n_ema",
+                    op_name="row_norm_ema_inplace",
+                    bean_source=ema_src,
+                    grid_dims=("auto", "auto", "auto"),
+                    input_bindings={"M": BufferBinding("M", 0), "X": BufferBinding("X", 0)},
+                    output_bindings={"M_out": BufferBinding("M", 1)},
+                )
+            ],
+        )
+        dims_e = {"R": 8, "C": 256}
+        env_e = MegaEnvelope(block_threads=256, max_regs=128, max_smem_bytes=16384, zero_spill=True)
+        em_e = emit_mega_cuda(g_ema, dims_e, envelope=env_e, scheduling_mode="static", num_ctas=4)
+        ver_e = verify_mega_end_to_end_strict(
+            g_ema, em_e.cu_source, dims_e, env_e,
+            scheduling_mode="static", num_ctas=4,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertTrue(ver_e.passed, f"Valid tile_fold->KBlockReduce->par in-place failed strict verify: {ver_e.errors}")
+        self.assertTrue(ver_e.axioms_clean)
+
+        # 5b. Negative regressions: unsafe cross-thread permutation and shift after KBlockReduce MUST be rejected!
+        for label, bad_idx in (("rev_perm", "clamp_idx(C - 1 - c, C)"), ("shift_plus1", "clamp_idx(c + 1, C)")):
+            bad_src = f"""
+bean row_norm_{label}(M: f32[R, C]) -> (M_out: f32[R, C]) {{
+  par r in 0..R {{
+    let s = tile_fold c in 0..C using Sum {{ M[r, c] * M[r, c] }}
+    let inv = rsqrt(s / C + 1e-5)
+    par c in 0..C {{
+      M_out[r, c] := M[r, {bad_idx}] * inv
+    }}
+  }}
+}}
+"""
+            tp_b = typecheck_program(parse_bean_source(bad_src))
+            sc_b = derive_schedule_schema(tp_b, target="cuda")
+            q_b = sc_b.default_vector()
+            km_b = lower_typed_program(tp_b, "cuda", sc_b.unpack(q_b), q_b)
+            ip_b = analyze_inplace_kir_safety(
+                km_b, [("M", "M_out")], tile_contained=True, grid_vals=(8, 1, 1), intra_node_writes_disjoint=True
+            )
+            self.assertFalse(ip_b["is_safe"], f"Unsafe {label} after KBlockReduce MUST be rejected!")
+
+            g_bad = MegaGraph(
+                name=f"add5_bad_{label}",
+                dim_args=("R", "C"),
+                buffers=[MegaBuffer("M", "f32", ("R", "C"), kind="weight", mutable=True, access_mode="read_write")],
+                nodes=[
+                    MegaNode(
+                        node_id="n_bad",
+                        op_name=f"row_norm_{label}",
+                        bean_source=bad_src,
+                        grid_dims=("auto", "auto", "auto"),
+                        input_bindings={"M": BufferBinding("M", 0)},
+                        output_bindings={"M_out": BufferBinding("M", 1)},
+                    )
+                ],
+            )
+            with self.assertRaises(MegaIRValidationError):
+                emit_mega_cuda(g_bad, dims_e, envelope=env_e, scheduling_mode="static", num_ctas=4)
+
+        # 5c. Scalar tid==0 in-place update: `let v = V[r]; V_out[r] := 0.9 * v + 0.1 * s`
+        sc_src = """
+bean scalar_ema_inplace(X: f32[R, C], V: f32[R]) -> (V_out: f32[R]) {
+  par r in 0..R {
+    let s = tile_fold c in 0..C using Sum { X[r, c] * X[r, c] }
+    let v = V[r]
+    V_out[r] := 0.9 * v + 0.1 * s
+  }
+}
+"""
+        tp_s = typecheck_program(parse_bean_source(sc_src))
+        sc_s = derive_schedule_schema(tp_s, target="cuda")
+        q_s = sc_s.default_vector()
+        km_s = lower_typed_program(tp_s, "cuda", sc_s.unpack(q_s), q_s)
+        ip_s = analyze_inplace_kir_safety(
+            km_s, [("V", "V_out")], tile_contained=True, grid_vals=(8, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertTrue(ip_s["is_safe"], ip_s)
+        self.assertEqual(ip_s["mode"], "pointwise")
+
+        g_sc = MegaGraph(
+            name="add5_scalar_ema",
+            dim_args=("R", "C"),
+            buffers=[
+                MegaBuffer("X", "f32", ("R", "C"), kind="input"),
+                MegaBuffer("V", "f32", ("R",), kind="weight", mutable=True, access_mode="read_write"),
+            ],
+            nodes=[
+                MegaNode(
+                    node_id="n_sc",
+                    op_name="scalar_ema_inplace",
+                    bean_source=sc_src,
+                    grid_dims=("auto", "auto", "auto"),
+                    input_bindings={"X": BufferBinding("X", 0), "V": BufferBinding("V", 0)},
+                    output_bindings={"V_out": BufferBinding("V", 1)},
+                )
+            ],
+        )
+        em_s = emit_mega_cuda(g_sc, dims_e, envelope=env_e, scheduling_mode="static", num_ctas=4)
+        ver_s = verify_mega_end_to_end_strict(
+            g_sc, em_s.cu_source, dims_e, env_e,
+            scheduling_mode="static", num_ctas=4,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertTrue(ver_s.passed, f"Scalar tid==0 in-place failed strict verify: {ver_s.errors}")
+
+    def test_addendum6_causal_dkv_stage_wide_footprint_and_genuine_oob(self) -> None:
+        from copy import deepcopy
+        from bean_ast import parse_bean_source
+        from bean_kir import KBinOp, KLit, KLoadGmem
+        from bean_lower import lower_typed_program
+        from bean_mega_footprint import prove_universal_intra_node_disjointness
+        from bean_sched import derive_schedule_schema
+        from bean_typecheck import typecheck_program
+
+        dkv_src = """
+bean causal_dkv_bwd(
+    Q: bf16[B, H, T, HD], K: bf16[B, H, T, HD], V: bf16[B, H, T, HD],
+    dO: bf16[B, H, T, HD], LSE: f32[B, H, T], Delta: f32[B, H, T], scale: f32
+) -> (dK: bf16[B, H, T, HD], dV: bf16[B, H, T, HD]) {
+  par b in 0..B {
+    par h in 0..H {
+      par kv in 0..T {
+        let (dk_v, dv_v) = tile_fold q in 0..T using Product(SumVec(HD), SumVec(HD)) {
+          let s = contract(K[b, h, kv, :], Q[b, h, q, :]^T) * scale
+          let dp = contract(V[b, h, kv, :], dO[b, h, q, :]^T)
+          let p = exp(s - LSE[b, h, q])
+          let ds = p * (dp - Delta[b, h, q]) * scale
+          mask(q >= kv, (ds * Q[b, h, q, :], p * dO[b, h, q, :]), absent)
+        }
+        par d in 0..HD {
+          dK[b, h, kv, d] := dk_v[d]
+          dV[b, h, kv, d] := dv_v[d]
+        }
+      }
+    }
+  }
+}
+"""
+        tp = typecheck_program(parse_bean_source(dkv_src))
+        sc = derive_schedule_schema(tp, target="cuda")
+        cfg = sc.unpack(sc.default_vector())
+        cfg["p0.tile_q"] = 32
+        cfg["f0.mma_mode"] = "tc_mma"
+        cfg["f0.smem_prec"] = "native"
+        cfg["f0.q_resident"] = "reg"
+        cfg["f0.tile_chunk"] = 32
+        q = tuple(sc.pack(cfg))
+        km = lower_typed_program(tp, "cuda", sc.unpack(list(q)), list(q))
+
+        g = MegaGraph(
+            name="add6_causal_dkv",
+            dim_args=("B", "H", "T", "HD"),
+            buffers=[
+                MegaBuffer("Q", "bf16", ("B", "H", "T", "HD"), kind="input"),
+                MegaBuffer("K", "bf16", ("B", "H", "T", "HD"), kind="input"),
+                MegaBuffer("V", "bf16", ("B", "H", "T", "HD"), kind="input"),
+                MegaBuffer("dO", "bf16", ("B", "H", "T", "HD"), kind="input"),
+                MegaBuffer("LSE", "f32", ("B", "H", "T"), kind="input"),
+                MegaBuffer("Delta", "f32", ("B", "H", "T"), kind="input"),
+                MegaBuffer("dK", "bf16", ("B", "H", "T", "HD"), kind="output"),
+                MegaBuffer("dV", "bf16", ("B", "H", "T", "HD"), kind="output"),
+            ],
+            nodes=[
+                MegaNode(
+                    node_id="b_a_dkv",
+                    op_name="causal_dkv_bwd",
+                    bean_source=dkv_src,
+                    sched_q=q,
+                    grid_dims=("auto", "auto", "auto"),
+                    input_bindings={k: BufferBinding(k, 0) for k in ("Q", "K", "V", "dO", "LSE", "Delta")},
+                    output_bindings={"dK": BufferBinding("dK", 1), "dV": BufferBinding("dV", 1)},
+                    scalar_bindings={"scale": 0.125},
+                )
+            ],
+        )
+        bmap = g.buffer_map()
+        pids = {b.name: i for i, b in enumerate(g.buffers)}
+
+        # 6a. Exact T=128 (and irregular T=100) stage-wide footprint checks MUST return proven_safe!
+        for t_val in (128, 100):
+            dims = {"B": 2, "H": 4, "T": t_val, "HD": 64}
+            gx = (t_val + 31) // 32
+            res = prove_universal_intra_node_disjointness(km, g.nodes[0], bmap, pids, dims, (gx, 8, 1))
+            self.assertEqual(res.status, "proven_safe", f"Causal dK+dV T={t_val} false OOB: {res}")
+
+        # Full MegaGraph emission + strict Lean 4 verification at T=128 (B=2, H=4, HD=64)!
+        dims_128 = {"B": 2, "H": 4, "T": 128, "HD": 64}
+        env = MegaEnvelope(block_threads=64, max_regs=255, max_smem_bytes=49152, zero_spill=False)
+        em = emit_mega_cuda(g, dims_128, envelope=env, scheduling_mode="static", num_ctas=8)
+        ver = verify_mega_end_to_end_strict(
+            g, em.cu_source, dims_128, env,
+            scheduling_mode="static", num_ctas=8,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertTrue(ver.passed, f"Causal dK+dV MegaGraph T=128 failed strict verify: {ver.errors}")
+        self.assertTrue(ver.axioms_clean)
+
+        # 6b. Genuine OOB negative check: adding +1 to `_Ch_ptr_1` (Delta) load index MUST still be caught as proven_unsafe!
+        km_oob = deepcopy(km)
+        mutated = [False]
+
+        def _mut_expr(ex):
+            if ex is None or isinstance(ex, (int, float, str, bool)):
+                return
+            if isinstance(ex, KLoadGmem) and ex.tensor == "_Ch_ptr_1" and not mutated[0]:
+                ex.offset_u64 = KBinOp("+", ex.offset_u64, KLit(1, "i32"))
+                mutated[0] = True
+                return
+            if isinstance(ex, (list, tuple)):
+                for x in ex:
+                    _mut_expr(x)
+                return
+            if hasattr(ex, "__dict__"):
+                for v in ex.__dict__.values():
+                    _mut_expr(v)
+
+        _mut_expr(km_oob.body)
+        self.assertTrue(mutated[0], "Failed to inject genuine +1 OOB on Delta load")
+        res_oob = prove_universal_intra_node_disjointness(km_oob, g.nodes[0], bmap, pids, dims_128, (4, 8, 1))
+        self.assertEqual(res_oob.status, "proven_unsafe", f"Genuine +1 Delta OOB was missed: {res_oob}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

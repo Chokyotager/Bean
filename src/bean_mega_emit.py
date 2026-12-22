@@ -292,8 +292,9 @@ def analyze_inplace_kir_safety(
     Otherwise fails closed (`is_safe = False`).
     """
     from bean_kir import (
-        KAssign, KCtaBarrier, KDeclScalar, KIf, KLoop,
-        KStoreGmem, KVecLoadPack, KVecStorePack,
+        KAssign, KBlockReduce, KCtaBarrier, KDeclScalar, KIf, KLoop,
+        KMonoidCombine, KMonoidInit, KStoreGmem, KVecLoadPack, KVecStorePack,
+        KWarpReduce,
     )
     if not aliased_pairs:
         return {
@@ -303,6 +304,18 @@ def analyze_inplace_kir_safety(
             "snapshot_barrier_valid": True,
             "reasons": [],
         }
+
+    def _scopes_mutually_exclusive(s1: Tuple[str, ...], s2: Tuple[str, ...]) -> bool:
+        for a, b in zip(s1, s2):
+            if a == b:
+                continue
+            if a.startswith("if") and b.startswith("if") and ":" in a and ":" in b:
+                ka, ba = a.split(":", 1)
+                kb, bb = b.split(":", 1)
+                if ka == kb and {ba, bb} == {"then", "else"}:
+                    return True
+            return False
+        return False
 
     reasons: List[str] = []
     if not tile_contained:
@@ -320,6 +333,7 @@ def analyze_inplace_kir_safety(
         events: List[Tuple[int, int, Tuple[str, ...], str, Any, bool, int]] = []
         seq_ctr = [0]
         phase = [0]
+        if_ctr = [0]
         unsupported = [False]
 
         def _walk(stmts: Sequence[Any], env: Dict[str, Any], scope: Tuple[str, ...], in_uniform: bool) -> None:
@@ -329,8 +343,19 @@ def analyze_inplace_kir_safety(
                     if in_uniform:
                         phase[0] += 1
                     continue
+                if isinstance(st, KBlockReduce):
+                    # KBlockReduce emits CTA-uniform __syncthreads() in both warp_shfl and smem_tree modes
+                    for sv in getattr(st, "state_vars", ()):
+                        loads: List[Tuple[str, Any]] = []
+                        _kexpr_collect_loads_gmem(sv, target_in, local_env, loads)
+                        for _t, off_e in loads:
+                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                            seq_ctr[0] += 1
+                    if in_uniform:
+                        phase[0] += 1
+                    continue
                 if isinstance(st, KDeclScalar):
-                    loads: List[Tuple[str, Any]] = []
+                    loads = []
                     _kexpr_collect_loads_gmem(st.init, target_in, local_env, loads)
                     for _t, off_e in loads:
                         events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
@@ -347,16 +372,42 @@ def analyze_inplace_kir_safety(
                     lhs_nm = st.lhs.name if hasattr(st.lhs, "name") else str(st.lhs)
                     local_env.pop(lhs_nm, None)
                     continue
+                if isinstance(st, (KMonoidInit, KWarpReduce)):
+                    for sv in getattr(st, "state_vars", ()):
+                        loads = []
+                        _kexpr_collect_loads_gmem(sv, target_in, local_env, loads)
+                        for _t, off_e in loads:
+                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                            seq_ctr[0] += 1
+                    continue
+                if isinstance(st, KMonoidCombine):
+                    for ex in list(getattr(st, "src_vars", ())) + list(getattr(st, "dst_vars", ())):
+                        loads = []
+                        _kexpr_collect_loads_gmem(ex, target_in, local_env, loads)
+                        for _t, off_e in loads:
+                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                            seq_ctr[0] += 1
+                    continue
                 if isinstance(st, KVecLoadPack):
                     if st.tensor in target_in:
                         off_e = _kexpr_subst_vars(st.base_offset_u64, local_env)
-                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), True, int(getattr(st, "width", 1))))
+                        vidx_e = _kexpr_subst_vars(st.vec_idx, local_env)
+                        addr_k = ("vec_addr", _kexpr_struct_key(off_e), _kexpr_struct_key(vidx_e))
+                        events.append((seq_ctr[0], phase[0], scope, "load", addr_k, True, int(getattr(st, "vec_width", 1))))
                         seq_ctr[0] += 1
                     continue
                 if isinstance(st, KVecStorePack):
+                    for ve in getattr(st, "vals", ()):
+                        loads = []
+                        _kexpr_collect_loads_gmem(ve, target_in, local_env, loads)
+                        for _t, off_e in loads:
+                            events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                            seq_ctr[0] += 1
                     if st.tensor == out_p:
                         off_e = _kexpr_subst_vars(st.base_offset_u64, local_env)
-                        events.append((seq_ctr[0], phase[0], scope, "store", _kexpr_struct_key(off_e), True, int(getattr(st, "width", 1))))
+                        vidx_e = _kexpr_subst_vars(st.vec_idx, local_env)
+                        addr_k = ("vec_addr", _kexpr_struct_key(off_e), _kexpr_struct_key(vidx_e))
+                        events.append((seq_ctr[0], phase[0], scope, "store", addr_k, True, int(getattr(st, "vec_width", 1))))
                         seq_ctr[0] += 1
                     continue
                 if isinstance(st, KStoreGmem):
@@ -378,9 +429,11 @@ def analyze_inplace_kir_safety(
                         events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
                         seq_ctr[0] += 1
                     cond_u = in_uniform and (getattr(st, "uniformity", "laneVarying") == "ctaUniform")
-                    _walk(st.then_body, local_env, scope + ("then",), cond_u)
+                    bid = if_ctr[0]
+                    if_ctr[0] += 1
+                    _walk(st.then_body, local_env, scope + (f"if{bid}:then",), cond_u)
                     if st.else_body:
-                        _walk(st.else_body, local_env, scope + ("else",), cond_u)
+                        _walk(st.else_body, local_env, scope + (f"if{bid}:else",), cond_u)
                     continue
                 if isinstance(st, KLoop):
                     loop_u = in_uniform and (getattr(st, "uniformity", "ctaUniform") == "ctaUniform")
@@ -408,33 +461,51 @@ def analyze_inplace_kir_safety(
         min_store_phase = min(e[1] for e in store_evts)
         snap_barrier_ok = (max_load_phase < min_store_phase) and tile_contained and intra_node_writes_disjoint
 
-        # Check Case 1: Strict pointwise per-thread ownership
-        # Every load address key must match a store address key written ONLY AFTER all loads of that key,
-        # AND every load's scope & address must match the owning thread's store (no cross-thread indexing!).
-        store_keys = {(e[2], e[4], e[5], e[6]) for e in store_evts}
-        pointwise_ok = True
-        for le in load_evts:
-            l_sig = (le[2], le[4], le[5], le[6])
-            if l_sig not in store_keys:
-                pointwise_ok = False
-                break
-            # Ensure no store to ANY address happened before this load in the same thread scope
-            # (or at least no store to this address preceded this load)
-            earlier_stores = [se for se in store_evts if se[0] < le[0] and se[4] == le[4]]
-            if earlier_stores:
-                pointwise_ok = False
-                break
-        # Also ensure no store writes a DIFFERENT address than what was loaded if there are multiple distinct addresses
-        if pointwise_ok:
-            load_addr_keys = {e[4] for e in load_evts}
-            store_addr_keys = {e[4] for e in store_evts}
-            if not load_addr_keys.issubset(store_addr_keys):
-                pointwise_ok = False
+        # Helper: check strict per-thread pointwise ownership for a subset of loads against same-phase stores
+        def _loads_pointwise_in_phase(cand_loads: Sequence[Any]) -> bool:
+            by_phase: Dict[int, List[Any]] = {}
+            for le in cand_loads:
+                by_phase.setdefault(le[1], []).append(le)
+            for p, p_loads in by_phase.items():
+                p_stores = [se for se in store_evts if se[1] == p]
+                p_store_keys = {(se[2], se[4], se[5], se[6]) for se in p_stores}
+                p_store_addrs = {se[4] for se in p_stores}
+                p_load_addrs = {le[4] for le in p_loads}
+                if not p_load_addrs.issubset(p_store_addrs):
+                    return False
+                for le in p_loads:
+                    if (le[2], le[4], le[5], le[6]) not in p_store_keys:
+                        return False
+                    earlier_stores = [
+                        se for se in p_stores
+                        if se[0] < le[0] and not _scopes_mutually_exclusive(se[2], le[2])
+                    ]
+                    if earlier_stores:
+                        return False
+            return True
+
+        # Check Case 1: Strict pointwise per-thread ownership across ALL loads
+        pointwise_ok = _loads_pointwise_in_phase(load_evts)
+
+        # Check Case 3 (Addendum 5): Phased barrier + pointwise RMW (e.g., tile_fold -> KBlockReduce -> par)
+        # Loads with `load.phase < min_store_phase` are CTA-barrier-separated from ALL stores (safe when
+        # `tile_contained and intra_node_writes_disjoint`), while loads with `load.phase >= min_store_phase`
+        # must satisfy strict per-thread pointwise ownership against same-phase stores!
+        same_or_later_loads = [le for le in load_evts if le[1] >= min_store_phase]
+        phased_pointwise_ok = (
+            tile_contained
+            and intra_node_writes_disjoint
+            and bool(same_or_later_loads)
+            and any(le[1] < min_store_phase for le in load_evts)
+            and _loads_pointwise_in_phase(same_or_later_loads)
+        )
 
         if pointwise_ok:
             chosen_mode = "pointwise"
         elif snap_barrier_ok:
             chosen_mode = "snapshot_barrier"
+        elif phased_pointwise_ok:
+            chosen_mode = "phased_pointwise"
         else:
             overall_thread_safe = False
             if not (max_load_phase < min_store_phase):
