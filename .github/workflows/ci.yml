@@ -290,7 +290,7 @@ jobs:
       - name: Install Python & CPU-PyTorch dependencies
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install numpy pytest
+          python3 -m pip install numpy pytest "setuptools>=77.0.3" "packaging>=24.2"
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
 
       - name: Build CPU runtime harness (`build/bean_run_cpu`)
