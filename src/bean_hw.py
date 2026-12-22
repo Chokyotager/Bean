@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import importlib.metadata
 import importlib.util
+import os
 from pathlib import Path
 import re
 import shutil
@@ -472,6 +473,14 @@ def detect_cuda_hardware(root: Optional[Path] = None) -> GpuHardwareInfo:
     runner_s = str(runner) if runner.exists() else None
     vmlib_s = str(vmlib) if vmlib.exists() else None
 
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None and cvd.strip().lower() in ("", "-1", "nodevfiles"):
+        return GpuHardwareInfo(
+            backend="cuda", available=False, wave_size=32, supported_wave_sizes=(32,),
+            runner_path=runner_s, vm_lib_path=vmlib_s,
+            detail="CUDA disabled via CUDA_VISIBLE_DEVICES",
+        )
+
     if shutil.which("nvidia-smi") is None:
         return GpuHardwareInfo(
             backend="cuda", available=False, wave_size=32, supported_wave_sizes=(32,),
@@ -544,6 +553,9 @@ def detect_all_cuda_devices(root: Optional[Path] = None) -> list[GpuHardwareInfo
     vmlib = r / "build" / "libbean_alg_vm.so"
     runner_s = str(runner) if runner.exists() else None
     vmlib_s = str(vmlib) if vmlib.exists() else None
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if cvd is not None and cvd.strip().lower() in ("", "-1", "nodevfiles"):
+        return []
     if shutil.which("nvidia-smi") is None:
         return []
     try:

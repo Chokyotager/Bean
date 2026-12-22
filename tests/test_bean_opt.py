@@ -486,14 +486,17 @@ def test_7_bytecode_optimizer_targeted_and_gpu_vm() -> None:
     gpu_checked = False
     gpu_idle = False
     try:
-        smi = subprocess.run(
-            ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if smi.returncode == 0 and (ROOT / "build" / "libbean_alg_vm.so").exists():
-            first_line = smi.stdout.strip().splitlines()[0].split(",")
-            util, mem_mb = int(first_line[0].strip()), int(first_line[1].strip())
-            gpu_idle = (util < 15 and mem_mb < 1024)
+        from bean_hw import detect_gpu_hardware
+        hw_cu = detect_gpu_hardware("cuda", ROOT)
+        if hw_cu.available and (ROOT / "build" / "libbean_alg_vm.so").exists():
+            smi = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if smi.returncode == 0:
+                first_line = smi.stdout.strip().splitlines()[0].split(",")
+                util, mem_mb = int(first_line[0].strip()), int(first_line[1].strip())
+                gpu_idle = (util < 15 and mem_mb < 1024)
     except Exception:
         gpu_idle = False
 
