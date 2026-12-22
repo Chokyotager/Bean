@@ -208,6 +208,9 @@ class ContractInfo:
     rhs_prefix_exprs: List[Expr]
     k_dim: str
     rhs_transposed: bool
+    lhs_k_axis: int = -1           # Axis of `:` in LHS tensor (0 <= axis < lhs_rank); -1 => trailing
+    rhs_k_axis: int = -1           # Axis of `:` in RHS tensor (0 <= axis < rhs_rank); -1 => trailing
+    lhs_transposed: bool = False
 
     @property
     def lhs_row_expr(self) -> Expr:
@@ -224,6 +227,29 @@ class ContractInfo:
     @property
     def rhs_rank(self) -> int:
         return len(self.rhs_prefix_exprs) + 1
+
+    @property
+    def lhs_k_axis_resolved(self) -> int:
+        return self.lhs_k_axis if self.lhs_k_axis >= 0 else self.lhs_rank - 1
+
+    @property
+    def rhs_k_axis_resolved(self) -> int:
+        return self.rhs_k_axis if self.rhs_k_axis >= 0 else self.rhs_rank - 1
+
+    @property
+    def lhs_is_k_trailing(self) -> bool:
+        return self.lhs_k_axis_resolved == self.lhs_rank - 1
+
+    @property
+    def rhs_is_k_trailing(self) -> bool:
+        return self.rhs_k_axis_resolved == self.rhs_rank - 1
+
+    @property
+    def layout_2d(self) -> str:
+        """Standard BLAS-style 2-letter contraction layout based on whether K is trailing."""
+        l_ch = "N" if self.lhs_is_k_trailing else "T"
+        r_ch = "T" if self.rhs_is_k_trailing else "N"
+        return l_ch + r_ch
 
 
 @dataclass
@@ -593,54 +619,100 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             raise BeanCompileError(f"mask() branch type mismatch: {tt} vs {ft}")
         if isinstance(e, ContractExpr):
             if not isinstance(e.lhs, IndexExpr) or not isinstance(e.rhs, IndexExpr):
-                raise BeanCompileError("contract() arguments must be indexed tensor slices A[..., :], B[..., :]^T")
+                raise BeanCompileError("contract() arguments must be indexed tensor slices A[..., :, ...], B[..., :, ...]")
+            resolved_sides: Dict[str, Tuple[str, List[Expr], int, str, str]] = {}
             for side, idx_e in (("lhs", e.lhs), ("rhs", e.rhs)):
+                if idx_e.tensor in env and env[idx_e.tensor].startswith("view:"):
+                    _, base_tn, perm_s = env[idx_e.tensor].split(":", 2)
+                    perm = [int(x) for x in perm_s.split(",")]
+                    if base_tn in out_map:
+                        raise BeanCompileError(f"Capability violation: cannot read output {base_tn!r} in contract()")
+                    if base_tn not in in_map:
+                        raise BeanCompileError(f"Unknown tensor {base_tn!r} in contract() {side}")
+                    tp = in_map[base_tn]
+                    view_shape = [tp.shape[a] for a in perm]
+                    if tp.dtype not in CONTRACT_DTYPES:
+                        raise BeanCompileError(
+                            f"contract() {side} tensor {base_tn!r} must be contract-capable ({sorted(CONTRACT_DTYPES)}), got {tp.dtype}"
+                        )
+                    if len(view_shape) < 2 or len(idx_e.indices) != len(view_shape):
+                        raise BeanCompileError(
+                            f"contract() {side} tensor {idx_e.tensor!r} must have rank >= 2 and {len(view_shape)} indices, "
+                            f"got {len(idx_e.indices)}"
+                        )
+                    slice_axes = [ax for ax, ix in enumerate(idx_e.indices) if ix is None]
+                    if len(slice_axes) != 1:
+                        raise BeanCompileError(
+                            f"contract() {side} must have exactly one contraction slice `:`, got {len(slice_axes)} on {idx_e.tensor!r}"
+                        )
+                    p_k_axis = slice_axes[0]
+                    for axis, (ix, expected_dim) in enumerate(zip(idx_e.indices, view_shape)):
+                        if axis == p_k_axis:
+                            continue
+                        assert ix is not None
+                        check_dim_index(ix, expected_dim, idx_e.tensor, axis, env)
+                    orig_indices: List[Optional[Expr]] = [None] * len(perm)
+                    for p_ax, ix in enumerate(idx_e.indices):
+                        orig_indices[perm[p_ax]] = ix
+                    orig_k_axis = perm[p_k_axis]
+                    orig_non_k = [ix for ax, ix in enumerate(orig_indices) if ax != orig_k_axis and ix is not None]
+                    resolved_sides[side] = (base_tn, orig_non_k, orig_k_axis, tp.shape[orig_k_axis], tp.dtype)
+                    continue
+
                 if idx_e.tensor in out_map:
                     raise BeanCompileError(f"Capability violation: cannot read output {idx_e.tensor!r} in contract()")
                 if idx_e.tensor not in in_map:
                     raise BeanCompileError(f"Unknown tensor {idx_e.tensor!r} in contract() {side}")
                 tp = in_map[idx_e.tensor]
                 if tp.dtype not in CONTRACT_DTYPES:
-                    raise BeanCompileError(f"contract() {side} tensor {idx_e.tensor!r} must be contract-capable ({sorted(CONTRACT_DTYPES)}), got {tp.dtype}")
+                    raise BeanCompileError(
+                        f"contract() {side} tensor {idx_e.tensor!r} must be contract-capable ({sorted(CONTRACT_DTYPES)}), got {tp.dtype}"
+                    )
                 if len(tp.shape) < 2 or len(idx_e.indices) != len(tp.shape):
                     raise BeanCompileError(
                         f"contract() {side} tensor {idx_e.tensor!r} must have rank >= 2 and {len(tp.shape)} indices, "
                         f"got {len(idx_e.indices)}"
                     )
-                if idx_e.indices[-1] is not None or any(ix is None for ix in idx_e.indices[:-1]):
+                slice_axes = [ax for ax, ix in enumerate(idx_e.indices) if ix is None]
+                if len(slice_axes) != 1:
                     raise BeanCompileError(
-                        f"contract() {side} must slice only the trailing contraction dim: {idx_e.tensor}[..., :]"
+                        f"contract() {side} must have exactly one contraction slice `:`, got {len(slice_axes)} on {idx_e.tensor!r}"
                     )
-                for axis, (ix, expected_dim) in enumerate(zip(idx_e.indices[:-1], tp.shape[:-1])):
+                k_axis = slice_axes[0]
+                for axis, (ix, expected_dim) in enumerate(zip(idx_e.indices, tp.shape)):
+                    if axis == k_axis:
+                        continue
                     assert ix is not None
                     check_dim_index(ix, expected_dim, idx_e.tensor, axis, env)
-            l_dt = in_map[e.lhs.tensor].dtype
-            r_dt = in_map[e.rhs.tensor].dtype
+                non_k_exprs = [ix for ax, ix in enumerate(idx_e.indices) if ax != k_axis and ix is not None]
+                resolved_sides[side] = (idx_e.tensor, non_k_exprs, k_axis, tp.shape[k_axis], tp.dtype)
+
+            lhs_tn, lhs_pref, lhs_k_axis, lhs_k, l_dt = resolved_sides["lhs"]
+            rhs_tn, rhs_pref, rhs_k_axis, rhs_k, r_dt = resolved_sides["rhs"]
             if l_dt != r_dt and not (
                 {l_dt, r_dt} <= {"f8e4m3", "f8e5m2"}
                 or (l_dt in CONTRACT_DTYPES and r_dt in LOW_PREC_DTYPES)
                 or (r_dt in CONTRACT_DTYPES and l_dt in LOW_PREC_DTYPES)
             ):
                 raise BeanCompileError(
-                    f"contract() operand dtype mismatch: {e.lhs.tensor}:{l_dt} vs "
-                    f"{e.rhs.tensor}:{r_dt}"
+                    f"contract() operand dtype mismatch: {lhs_tn}:{l_dt} vs {rhs_tn}:{r_dt}"
                 )
-            lhs_k = in_map[e.lhs.tensor].shape[-1]
-            rhs_k = in_map[e.rhs.tensor].shape[-1]
             if lhs_k != rhs_k:
                 raise BeanCompileError(
-                    f"contract() inner dimension mismatch: {e.lhs.tensor} has K={lhs_k}, {e.rhs.tensor} has K={rhs_k}"
+                    f"contract() inner dimension mismatch: {lhs_tn}[axis {lhs_k_axis}] has K={lhs_k}, "
+                    f"{rhs_tn}[axis {rhs_k_axis}] has K={rhs_k}"
                 )
-            lhs_pref = [ix for ix in e.lhs.indices[:-1] if ix is not None]
-            rhs_pref = [ix for ix in e.rhs.indices[:-1] if ix is not None]
             contracts[e.node_id] = ContractInfo(
                 node_id=e.node_id,
-                lhs_tensor=e.lhs.tensor,
+                lhs_tensor=lhs_tn,
                 lhs_prefix_exprs=lhs_pref,
-                rhs_tensor=e.rhs.tensor,
+                rhs_tensor=rhs_tn,
                 rhs_prefix_exprs=rhs_pref,
                 k_dim=lhs_k,
                 rhs_transposed=e.rhs.transposed,
+                lhs_k_axis=lhs_k_axis,
+                rhs_k_axis=rhs_k_axis,
+                lhs_transposed=e.lhs.transposed,
             )
             return "f32"
         if isinstance(e, TupleExpr):

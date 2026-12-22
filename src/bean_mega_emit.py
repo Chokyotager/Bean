@@ -154,9 +154,10 @@ class MegaEmitResult:
     smem_handoff_tile_sources: Dict[str, str] = field(default_factory=dict)
     smem_elided_buffers: Tuple[str, ...] = ()
     total_gmem_bytes_saved: int = 0
-    # P1-10: DAG-wide ready-queue / work-steal scheduler metadata
+    # P1-10: DAG-wide ready-queue / work-steal scheduler & deterministic Split-K metadata
     ready_queue_spec: Optional[Dict[str, Any]] = None
     required_work_cursors: int = 0
+    split_k_expansions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # P2-12: Mutable weights & bounded heterogeneous parameter-table loops
     sym_param_table_loops: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -1657,15 +1658,15 @@ def _kir_param_smem_handoff_compatible(km: Any, param_name: str) -> Tuple[bool, 
         if isinstance(e, KFma):
             return _expr_uses_tile_var(e.a) or _expr_uses_tile_var(e.b) or _expr_uses_tile_var(e.c)
         if isinstance(e, KSelect):
-            return _expr_uses_tile_var(e.cond) or _expr_uses_tile_var(e.t_val) or _expr_uses_tile_var(e.f_val)
+            return _expr_uses_tile_var(e.cond) or _expr_uses_tile_var(e.true_val) or _expr_uses_tile_var(e.false_val)
         if isinstance(e, KLetExpr):
-            return _expr_uses_tile_var(e.rhs) or _expr_uses_tile_var(e.body)
+            return any(_expr_uses_tile_var(getattr(s, "init", None) or getattr(s, "rhs", None)) for s in e.stmts) or _expr_uses_tile_var(e.result)
         if isinstance(e, KSafeIdx):
-            return _expr_uses_tile_var(e.idx) or _expr_uses_tile_var(e.bound)
+            return _expr_uses_tile_var(e.expr) or _expr_uses_tile_var(e.bound_expr)
         if isinstance(e, KLoadGmem):
             return _expr_uses_tile_var(e.offset_u64)
         if isinstance(e, KLoadSmem):
-            return _expr_uses_tile_var(e.offset)
+            return _expr_uses_tile_var(e.slot_expr) or _expr_uses_tile_var(e.idx_expr)
         if isinstance(e, KArrayRef):
             return any(_expr_uses_tile_var(ix) for ix in e.indices)
         return False
@@ -1717,9 +1718,18 @@ def _kir_param_smem_handoff_compatible(km: Any, param_name: str) -> Tuple[bool, 
     return True, ""
 
 
-def _rewrite_km_for_smem_handoff(km: Any, smem_param_names: Sequence[str]) -> Any:
-    """Deep-copy `km` and shift all accesses to `p ∈ smem_param_names` by `- __bean_smem_base_<p>`.
+def _rewrite_km_for_smem_handoff(
+    km: Any,
+    smem_param_names: Sequence[str],
+    smem_param_modes: Optional[Dict[str, str]] = None,
+) -> Any:
+    """Deep-copy `km` and remap all accesses to `p ∈ smem_param_names` into a CTA SMEM slice.
 
+    Supports BOTH:
+      - `flat_1d` (default): `off - __bean_smem_base_<p>`
+      - `strided_2d` (P1-12 compact 2D GEMM tile packing):
+          `(((off - __bean_smem_base_<p>) / __bean_smem_stride_<p>) * __bean_smem_pw_<p>)
+           + ((off - __bean_smem_base_<p>) % __bean_smem_stride_<p>)`
     Guarantees every pointer access into `__bean_mega_smem + off` stays strictly in-bounds
     `[0, slice_elems)` with ZERO negative pointer arithmetic / UB!
     """
@@ -1732,8 +1742,27 @@ def _rewrite_km_for_smem_handoff(km: Any, smem_param_names: Sequence[str]) -> An
 
     km2 = copy.deepcopy(km)
     pset = set(smem_param_names)
+    modes = dict(smem_param_modes or {})
     for pname in sorted(smem_param_names):
         km2.params.append(Param(f"__bean_smem_base_{pname}", "u64", (), is_output=False))
+        if modes.get(pname, "flat_1d") == "strided_2d":
+            km2.params.append(Param(f"__bean_smem_stride_{pname}", "u64", (), is_output=False))
+            km2.params.append(Param(f"__bean_smem_pw_{pname}", "u64", (), is_output=False))
+
+    def _remap_offset(tensor_name: str, off_expr: Any) -> Any:
+        rel1 = KBinOp("-", off_expr, KVar(f"__bean_smem_base_{tensor_name}"))
+        if modes.get(tensor_name, "flat_1d") == "strided_2d":
+            rel2 = KBinOp("-", copy.deepcopy(off_expr), KVar(f"__bean_smem_base_{tensor_name}"))
+            return KBinOp(
+                "+",
+                KBinOp(
+                    "*",
+                    KBinOp("/", rel1, KVar(f"__bean_smem_stride_{tensor_name}")),
+                    KVar(f"__bean_smem_pw_{tensor_name}"),
+                ),
+                KBinOp("%", rel2, KVar(f"__bean_smem_stride_{tensor_name}")),
+            )
+        return rel1
 
     def _rw_expr(e: Any) -> Any:
         if e is None:
@@ -1741,7 +1770,7 @@ def _rewrite_km_for_smem_handoff(km: Any, smem_param_names: Sequence[str]) -> An
         if isinstance(e, KLoadGmem):
             e.offset_u64 = _rw_expr(e.offset_u64)
             if e.tensor in pset:
-                e.offset_u64 = KBinOp("-", e.offset_u64, KVar(f"__bean_smem_base_{e.tensor}"))
+                e.offset_u64 = _remap_offset(e.tensor, e.offset_u64)
             return e
         if isinstance(e, KBinOp):
             e.lhs = _rw_expr(e.lhs)
@@ -1757,34 +1786,40 @@ def _rewrite_km_for_smem_handoff(km: Any, smem_param_names: Sequence[str]) -> An
             return e
         if isinstance(e, KSelect):
             e.cond = _rw_expr(e.cond)
-            e.t_val = _rw_expr(e.t_val)
-            e.f_val = _rw_expr(e.f_val)
+            e.true_val = _rw_expr(e.true_val)
+            e.false_val = _rw_expr(e.false_val)
             return e
         if isinstance(e, KLetExpr):
-            e.rhs = _rw_expr(e.rhs)
-            e.body = _rw_expr(e.body)
+            _rw_stmts(e.stmts)
+            e.result = _rw_expr(e.result)
             return e
         if isinstance(e, KSafeIdx):
-            e.idx = _rw_expr(e.idx)
-            e.bound = _rw_expr(e.bound)
+            e.expr = _rw_expr(e.expr)
+            e.bound_expr = _rw_expr(e.bound_expr)
             return e
         if isinstance(e, KLoadSmem):
-            e.offset = _rw_expr(e.offset)
+            if e.slot_expr is not None:
+                e.slot_expr = _rw_expr(e.slot_expr)
+            e.idx_expr = _rw_expr(e.idx_expr)
             return e
         if isinstance(e, KArrayRef):
             e.indices = [_rw_expr(ix) for ix in e.indices]
             return e
         if isinstance(e, KPopOp):
-            e.args = [_rw_expr(a) for a in e.args]
+            e.length_expr = _rw_expr(e.length_expr)
+            if e.arg_expr is not None:
+                e.arg_expr = _rw_expr(e.arg_expr)
             return e
         if isinstance(e, KOracleCall):
-            e.args = [_rw_expr(a) for a in e.args]
+            e.base_offset_u64 = _rw_expr(e.base_offset_u64)
+            e.vec_len_expr = _rw_expr(e.vec_len_expr)
             return e
         if isinstance(e, KRand):
+            e.seed = _rw_expr(e.seed)
             e.stream = _rw_expr(e.stream)
             e.step = _rw_expr(e.step)
-            if e.bound is not None:
-                e.bound = _rw_expr(e.bound)
+            if e.bound_expr is not None:
+                e.bound_expr = _rw_expr(e.bound_expr)
             return e
         return e
 
@@ -1796,7 +1831,7 @@ def _rewrite_km_for_smem_handoff(km: Any, smem_param_names: Sequence[str]) -> An
             elif isinstance(st, KDeclPtr):
                 st.offset_u64 = _rw_expr(st.offset_u64)
                 if st.base_tensor in pset:
-                    st.offset_u64 = KBinOp("-", st.offset_u64, KVar(f"__bean_smem_base_{st.base_tensor}"))
+                    st.offset_u64 = _remap_offset(st.base_tensor, st.offset_u64)
             elif isinstance(st, KAssign):
                 st.lhs = _rw_expr(st.lhs)
                 st.rhs = _rw_expr(st.rhs)
@@ -1804,21 +1839,23 @@ def _rewrite_km_for_smem_handoff(km: Any, smem_param_names: Sequence[str]) -> An
                 st.offset_u64 = _rw_expr(st.offset_u64)
                 st.val = _rw_expr(st.val)
                 if st.tensor in pset:
-                    st.offset_u64 = KBinOp("-", st.offset_u64, KVar(f"__bean_smem_base_{st.tensor}"))
+                    st.offset_u64 = _remap_offset(st.tensor, st.offset_u64)
             elif isinstance(st, KStoreSmem):
-                st.offset = _rw_expr(st.offset)
+                if st.slot_expr is not None:
+                    st.slot_expr = _rw_expr(st.slot_expr)
+                st.idx_expr = _rw_expr(st.idx_expr)
                 st.val = _rw_expr(st.val)
             elif isinstance(st, KVecLoadPack):
                 st.base_offset_u64 = _rw_expr(st.base_offset_u64)
                 st.vec_idx = _rw_expr(st.vec_idx)
                 if st.tensor in pset:
-                    st.base_offset_u64 = KBinOp("-", st.base_offset_u64, KVar(f"__bean_smem_base_{st.tensor}"))
+                    st.base_offset_u64 = _remap_offset(st.tensor, st.base_offset_u64)
             elif isinstance(st, KVecStorePack):
                 st.base_offset_u64 = _rw_expr(st.base_offset_u64)
                 st.vec_idx = _rw_expr(st.vec_idx)
                 st.vals = [_rw_expr(v) for v in st.vals]
                 if st.tensor in pset:
-                    st.base_offset_u64 = KBinOp("-", st.base_offset_u64, KVar(f"__bean_smem_base_{st.tensor}"))
+                    st.base_offset_u64 = _remap_offset(st.tensor, st.base_offset_u64)
             elif isinstance(st, KMonoidCombine):
                 st.dst_vars = [_rw_expr(v) for v in st.dst_vars]
                 st.src_vars = [_rw_expr(v) for v in st.src_vars]
@@ -1852,6 +1889,8 @@ def _derive_smem_handoff_slice(
     phys_buf_ids: Dict[str, int],
     dims: Dict[str, int],
     grid_val: Tuple[int, int, int],
+    *,
+    prod_param: str = "",
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """Derive exact constant-width SMEM handoff slice `(slice_bytes, tile_base_elems_c_expr, dim_guards)`.
 
@@ -1914,13 +1953,31 @@ def _derive_smem_handoff_slice(
 
     for c_node, c_km, _c_param in cons_entries:
         c_box, c_err = _extract_aff_box(c_km, c_node, False, dims, grid_val)
-        if c_box is None:
+        if c_box is not None:
+            c_coeffs, c_lo, c_hi = c_box
+            if c_coeffs != p_coeffs:
+                return False, "consumer_tile_stride_mismatch", {}
+            if c_lo < p_lo or c_hi > p_hi:
+                return False, "consumer_exceeds_producer_slice_box", {}
+        elif c_err == "non_affine_tile_access":
+            # P1-12: For intra-tile non-affine reads (e.g. RoPE partner swap `clamp_idx(partner, HD)`),
+            # `prove_tile_local_locality` proves `ConsReads(t) ⊆ ProdWrites(t)` for ALL tiles `t`, and
+            # `ProdWrites(t) ⊆ [base(t), base(t) + slice_bytes)` is proven above; by transitivity,
+            # `ConsReads(t) ⊆ [base(t), base(t) + slice_bytes)`! Still require exact non-indirect
+            # footprints AND verify concrete containment on all checked tiles below.
+            loc_chk = prove_tile_local_locality(
+                prod_km, prod_node, c_km, c_node, buffer_name, bmap, phys_buf_ids, dims, grid_val
+            )
+            if not loc_chk.is_safe:
+                return False, "consumer_non_affine_not_tile_local", {}
+            cfps0 = [
+                f for f in derive_tile_memory_footprints(c_km, c_node, bmap, phys_buf_ids, dims, (0, 0, 0), grid_val)
+                if f.buffer_name == buffer_name and not f.is_write
+            ]
+            if not cfps0 or any(f.has_indirect_index or f.is_conservative_overapprox or f.out_of_bounds_detected for f in cfps0):
+                return False, "consumer_indirect_or_overapprox_or_oob", {}
+        else:
             return False, f"consumer_{c_err}", {}
-        c_coeffs, c_lo, c_hi = c_box
-        if c_coeffs != p_coeffs:
-            return False, "consumer_tile_stride_mismatch", {}
-        if c_lo < p_lo or c_hi > p_hi:
-            return False, "consumer_exceeds_producer_slice_box", {}
 
     raw_slice_bytes = p_hi - p_lo
     slice_bytes = _align_up_int(raw_slice_bytes, 16)
@@ -2022,7 +2079,35 @@ def _derive_smem_handoff_slice(
     if len(axis_exprs) > 1:
         base_c_expr = f"({base_c_expr})"
 
+    # P1-12: Attempt compact 2D strided sub-tile packing (`[BM, BN]` -> `BM * BN * elem_bytes`)
+    # so wide GEMM -> Epilogue / SwiGLU / Residual handoffs use 512 B instead of 240 KiB!
+    if prod_param:
+        from bean_mega_splitk import detect_compact_2d_smem_geometry
+        c2d = detect_compact_2d_smem_geometry(
+            prod_km, prod_node, prod_param, cons_entries, buffer_name,
+            bmap, phys_buf_ids, dims, grid_val, p_coeffs, p_lo, raw_slice_bytes, shape_dims,
+        )
+        if c2d is not None:
+            # In compact 2D mode, `slice_bytes` depends ONLY on tile `(BM, BN)`, NOT on matrix width `N`!
+            # Drop any `<=` guard that was only caused by flat 1D `raw_slice_bytes` growing with `N`.
+            c2d_guards: List[Tuple[str, str, int]] = [g for g in dim_guards if g[1] == "=="]
+            for g in c2d["extra_dim_guards"]:
+                if g not in c2d_guards:
+                    c2d_guards.append(g)
+            return True, "", {
+                "packing_mode": "strided_2d",
+                "slice_bytes": int(c2d["slice_bytes"]),
+                "raw_slice_bytes": int(c2d["raw_slice_bytes"]),
+                "tile_base_elems_expr": base_c_expr,
+                "row_stride_c_expr": str(c2d["row_stride_c_expr"]),
+                "packed_w_elems": int(c2d["packed_w_elems"]),
+                "tile_rows": int(c2d["tile_rows"]),
+                "tile_cols": int(c2d["tile_cols"]),
+                "dim_guards": c2d_guards,
+            }
+
     return True, "", {
+        "packing_mode": "flat_1d",
         "slice_bytes": slice_bytes,
         "raw_slice_bytes": raw_slice_bytes,
         "tile_base_elems_expr": base_c_expr,
@@ -2202,6 +2287,15 @@ def _plan_tile_local_smem_handoff(
             _record_fallback(cons_fail)
             continue
 
+        # P1-12: Formal layout, contiguous-stride & exact dtype compatibility check
+        from bean_mega_splitk import check_handoff_layout_dtype_compat
+        ok_ld, err_ld = check_handoff_layout_dtype_compat(
+            prod_node, prod_km, prod_param, cons_entries, buf, dims
+        )
+        if not ok_ld:
+            _record_fallback(err_ld)
+            continue
+
         g_expr = resolved_grids[src_nid]
         grid_val = (
             max(1, _eval_dim_val(g_expr[0], dims)),
@@ -2209,7 +2303,8 @@ def _plan_tile_local_smem_handoff(
             max(1, _eval_dim_val(g_expr[2], dims)),
         )
         ok_sl, err_sl, sl_info = _derive_smem_handoff_slice(
-            graph, prod_node, prod_km, cons_entries, buf_name, bmap, phys_buf_ids, dims, grid_val
+            graph, prod_node, prod_km, cons_entries, buf_name, bmap, phys_buf_ids, dims, grid_val,
+            prod_param=prod_param,
         )
         if not ok_sl:
             _record_fallback(err_sl)
@@ -2233,14 +2328,21 @@ def _plan_tile_local_smem_handoff(
         group_cursor[gid] = cur_off + slice_bytes
         smem_bv_set.add((buf_name, ver))
         base_c_expr = str(sl_info["tile_base_elems_expr"])
-        handoff_rec = {
+        packing_mode = str(sl_info.get("packing_mode", "flat_1d"))
+        handoff_rec: Dict[str, Any] = {
             "buffer": buf_name,
             "version": ver,
             "smem_slice_offset": cur_off,
             "smem_slice_bytes": slice_bytes,
             "tile_base_elems_expr": base_c_expr,
+            "packing_mode": packing_mode,
             "fusion_group_id": gid,
         }
+        if packing_mode == "strided_2d":
+            handoff_rec["row_stride_c_expr"] = str(sl_info["row_stride_c_expr"])
+            handoff_rec["packed_w_elems"] = int(sl_info["packed_w_elems"])
+            handoff_rec["tile_rows"] = int(sl_info["tile_rows"])
+            handoff_rec["tile_cols"] = int(sl_info["tile_cols"])
         node_param_smem.setdefault(src_nid, {})[prod_param] = dict(handoff_rec)
         for c_node, _c_km, cp in cons_entries:
             node_param_smem.setdefault(c_node.node_id, {})[cp] = dict(handoff_rec)
@@ -2255,6 +2357,7 @@ def _plan_tile_local_smem_handoff(
                 "version": ver,
                 "fusion_group_id": gid,
                 "smem_handoff": True,
+                "packing_mode": packing_mode,
                 "smem_slice_offset": cur_off,
                 "smem_slice_bytes": slice_bytes,
                 "tile_base_elems_expr": base_c_expr,
@@ -2306,11 +2409,21 @@ def _emit_tile_call_args(
     args: List[str] = []
     for p in km.params:
         if not p.shape:
-            # Scalar parameter (including synthesized `__bean_smem_base_<P>` for SMEM handoff!)
+            # Scalar parameter (including synthesized `__bean_smem_{base,stride,pw}_<P>` for SMEM handoff!)
             if smem_param_map and p.name.startswith("__bean_smem_base_"):
                 orig_p = p.name[len("__bean_smem_base_") :]
                 if orig_p in smem_param_map:
                     args.append(str(smem_param_map[orig_p]["tile_base_elems_expr"]))
+                    continue
+            if smem_param_map and p.name.startswith("__bean_smem_stride_"):
+                orig_p = p.name[len("__bean_smem_stride_") :]
+                if orig_p in smem_param_map:
+                    args.append(str(smem_param_map[orig_p]["row_stride_c_expr"]))
+                    continue
+            if smem_param_map and p.name.startswith("__bean_smem_pw_"):
+                orig_p = p.name[len("__bean_smem_pw_") :]
+                if orig_p in smem_param_map:
+                    args.append(f"{int(smem_param_map[orig_p]['packed_w_elems'])}ULL")
                     continue
             sv = node.scalar_bindings.get(p.name, 0)
             args.append(str(sv))
@@ -2368,10 +2481,20 @@ def emit_mega_cuda(
     auto_demote_nonlocal_tile_local: bool = False,
     enable_tile_local_smem_handoff: bool = True,
     enforce_inplace_safety: bool = True,
+    auto_expand_split_k: bool = True,
 ) -> MegaEmitResult:
     """Emit a complete persistent CUDA megakernel (`.cu`) with launcher & fallback."""
     if scheduling_mode not in ("static", "dynamic_ready", "work_steal", "fallback_multikernel"):
         raise ValueError(f"Unsupported scheduling_mode: {scheduling_mode!r}")
+
+    split_k_expansions: Dict[str, Dict[str, Any]] = dict(graph.metadata.get("split_k_expansions", {}))
+    if auto_expand_split_k:
+        from bean_mega_splitk import expand_mega_split_k, graph_has_expandable_split_k
+        if graph_has_expandable_split_k(graph):
+            graph, sk_recs = expand_mega_split_k(graph, dims, return_records=True)
+            for rec in sk_recs:
+                split_k_expansions[rec.orig_node_id] = rec.to_dict()
+
     topo = graph.validate()
     bmap = graph.buffer_map()
     nmap = graph.node_map()
@@ -2444,6 +2567,7 @@ def emit_mega_cuda(
 
     effective_edges: List[MegaEdge] = []
     demoted_edges: List[str] = []
+    demoted_fallback_records: Dict[str, Dict[str, Any]] = {}
     for e in graph.edges:
         if e.kind == "tile_local":
             gs_expr = resolved_grids[e.src_node]
@@ -2459,6 +2583,18 @@ def emit_mega_cuda(
                     from dataclasses import replace as _dc_replace
                     effective_edges.append(_dc_replace(e, kind="tile_dep"))
                     demoted_edges.append(e.edge_id)
+                    demoted_fallback_records[e.edge_id] = {
+                        "edge_id": e.edge_id,
+                        "src_node": e.src_node,
+                        "dst_node": e.dst_node,
+                        "buffer": e.buffer,
+                        "version": e.version,
+                        "smem_handoff": False,
+                        "smem_slice_offset": 0,
+                        "smem_slice_bytes": 0,
+                        "demoted_to_tile_dep": True,
+                        "fallback_reason": "cross_loop_boundary",
+                    }
                     continue
                 raise MegaIRValidationError(
                     f"tile_local edge {e.edge_id!r} crosses MegaLayerLoop boundary "
@@ -2469,6 +2605,18 @@ def emit_mega_cuda(
                     from dataclasses import replace as _dc_replace
                     effective_edges.append(_dc_replace(e, kind="tile_dep"))
                     demoted_edges.append(e.edge_id)
+                    demoted_fallback_records[e.edge_id] = {
+                        "edge_id": e.edge_id,
+                        "src_node": e.src_node,
+                        "dst_node": e.dst_node,
+                        "buffer": e.buffer,
+                        "version": e.version,
+                        "smem_handoff": False,
+                        "smem_slice_offset": 0,
+                        "smem_slice_bytes": 0,
+                        "demoted_to_tile_dep": True,
+                        "fallback_reason": f"grid_mismatch:{gs_val}!={gd_val}",
+                    }
                     continue
                 raise MegaIRValidationError(
                     f"tile_local edge {e.edge_id!r} requires identical resolved grids: "
@@ -2487,6 +2635,18 @@ def emit_mega_cuda(
                     from dataclasses import replace as _dc_replace
                     effective_edges.append(_dc_replace(e, kind="tile_dep"))
                     demoted_edges.append(e.edge_id)
+                    demoted_fallback_records[e.edge_id] = {
+                        "edge_id": e.edge_id,
+                        "src_node": e.src_node,
+                        "dst_node": e.dst_node,
+                        "buffer": e.buffer,
+                        "version": e.version,
+                        "smem_handoff": False,
+                        "smem_slice_offset": 0,
+                        "smem_slice_bytes": 0,
+                        "demoted_to_tile_dep": True,
+                        "fallback_reason": f"non_local_footprint:{loc_res.status}",
+                    }
                     continue
                 raise MegaIRValidationError(
                     f"tile_local edge {e.edge_id!r} ({e.src_node} -> {e.dst_node} on {e.buffer}) "
@@ -2519,7 +2679,10 @@ def emit_mega_cuda(
         scheduling_mode,
         enable_tile_local_smem_handoff=enable_tile_local_smem_handoff,
     )
-    tile_local_handoff_plan: Dict[str, Dict[str, Any]] = handoff_info["edge_plans"]
+    tile_local_handoff_plan: Dict[str, Dict[str, Any]] = dict(handoff_info["edge_plans"])
+    for de_id, drec in demoted_fallback_records.items():
+        if de_id not in tile_local_handoff_plan:
+            tile_local_handoff_plan[de_id] = drec
     node_param_smem: Dict[str, Dict[str, Dict[str, Any]]] = handoff_info["node_param_smem"]
     max_tile_smem_aligned = int(handoff_info["max_tile_smem_bytes"])
     required_smem = int(handoff_info["total_smem_bytes"])
@@ -2531,6 +2694,7 @@ def emit_mega_cuda(
     from bean_emit import emit_cuda_device_tile
     smem_handoff_tile_sources: Dict[str, str] = {}
     smem_variant_kms: Dict[str, Any] = {}
+    smem_variant_modes: Dict[str, Tuple[Tuple[str, str], ...]] = {}
     node_smem_variant_name: Dict[str, str] = {}
     for nid in topo:
         pmap = node_param_smem.get(nid)
@@ -2539,10 +2703,15 @@ def emit_mega_cuda(
         n = nmap[nid]
         _, orig_km = tile_modules[n.op_name]
         sorted_ps = tuple(sorted(pmap.keys()))
+        mode_sig = tuple((p, str(pmap[p].get("packing_mode", "flat_1d"))) for p in sorted_ps)
         var_base = f"{n.op_name}__smem_{'_'.join(sorted_ps)}"
+        if var_base in smem_variant_modes and smem_variant_modes[var_base] != mode_sig:
+            var_base = f"{var_base}__2d"
         node_smem_variant_name[nid] = var_base
         if var_base not in smem_handoff_tile_sources:
-            km_smem = _rewrite_km_for_smem_handoff(orig_km, sorted_ps)
+            km_smem = _rewrite_km_for_smem_handoff(
+                orig_km, sorted_ps, smem_param_modes=dict(mode_sig)
+            )
             var_cu, _var_ct = emit_cuda_device_tile(
                 km_smem,
                 var_base,
@@ -2552,6 +2721,7 @@ def emit_mega_cuda(
             )
             smem_handoff_tile_sources[var_base] = var_cu
             smem_variant_kms[var_base] = km_smem
+            smem_variant_modes[var_base] = mode_sig
 
     # Always build compact O(|V|+|E|) symbolic stage/edge/counter/footprint tables (scales to Llama-3 8B!)
     (
@@ -3775,5 +3945,6 @@ def emit_mega_cuda(
         total_gmem_bytes_saved=total_gmem_bytes_saved,
         ready_queue_spec=ready_queue_spec,
         required_work_cursors=req_cursors_concrete,
+        split_k_expansions=split_k_expansions,
         sym_param_table_loops=sym_param_table_loops,
     )

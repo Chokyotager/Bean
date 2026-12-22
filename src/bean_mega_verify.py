@@ -1204,6 +1204,104 @@ def _has_spurious_control_guard_before(container: str, target_pos: int, *, allow
     return False
 
 
+def _strip_outer_parens(s: str) -> str:
+    s = s.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        matches_outer = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    matches_outer = False
+                    break
+        if matches_outer:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _invert_smem_strided_2d(
+    body: str,
+    strided_triples: Sequence[Tuple[str, str, str]],
+) -> Tuple[str, int]:
+    """Mechanically invert compact 2D strided SMEM packing expressions back to original GMEM offsets.
+
+    Inverts the exact expression emitted by `bean_emit._emit_u64_expr`:
+      `(((u64)(((<E1> - (<BVAR>)) / (<SVAR>))) * (u64)(<PWVAR>)) + (u64)(((<E2> - (<BVAR>)) % (<SVAR>))))`
+    verifying `<E1> == <E2>` before restoring `<E1>` so Lean `strict_v1` certifies the exact
+    arithmetic and indexing inside every compact 2D SMEM-handoff tile!
+    """
+    out = body
+    total_count = 0
+    for bvar, svar, pwvar in strided_triples:
+        # Match the exact middle anchor: `) * (u64)(<pwvar>)) + (u64)(`
+        mid_pat = f") * (u64)({pwvar})) + (u64)("
+        while True:
+            mid_idx = out.find(mid_pat)
+            if mid_idx < 0:
+                break
+            # Walk backward from `mid_idx` to find matching `(` for `(u64)(<DIV_EXPR>)`
+            depth = 0
+            div_open = -1
+            for j in range(mid_idx - 1, -1, -1):
+                ch = out[j]
+                if ch == ")":
+                    depth += 1
+                elif ch == "(":
+                    if depth == 0:
+                        div_open = j
+                        break
+                    depth -= 1
+            if div_open < 7 or out[div_open - 7 : div_open] != "(((u64)":
+                break
+            full_open = div_open - 7
+            div_inner = _strip_outer_parens(out[div_open + 1 : mid_idx])
+
+            # Walk forward from `mid_idx + len(mid_pat)` to find matching `)` for `(u64)(<MOD_EXPR>)`
+            rhs_start = mid_idx + len(mid_pat)
+            depth = 0
+            mod_close = -1
+            for j in range(rhs_start, len(out)):
+                ch = out[j]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth == 0:
+                        mod_close = j
+                        break
+                    depth -= 1
+            if mod_close < 0 or mod_close + 1 >= len(out) or out[mod_close + 1] != ")":
+                break
+            mod_inner = _strip_outer_parens(out[rhs_start:mod_close])
+
+            div_suffix = f" / ({svar})"
+            mod_suffix = f" % ({svar})"
+            if not (div_inner.endswith(div_suffix) and mod_inner.endswith(mod_suffix)):
+                break
+            rel1 = _strip_outer_parens(div_inner[: -len(div_suffix)])
+            rel2 = _strip_outer_parens(mod_inner[: -len(mod_suffix)])
+            if rel1 != rel2:
+                break
+
+            sub_suffix = f" - ({bvar})"
+            sub_suffix_u64 = f" - (u64)({bvar})"
+            if rel1.endswith(sub_suffix):
+                orig_expr = _strip_outer_parens(rel1[: -len(sub_suffix)])
+            elif rel1.endswith(sub_suffix_u64):
+                orig_expr = _strip_outer_parens(rel1[: -len(sub_suffix_u64)])
+            else:
+                break
+
+            full_end = mod_close + 2  # include `)` of `(u64)(...)` and outer `)` of add
+            out = out[:full_open] + f"({orig_expr})" + out[full_end:]
+            total_count += 1
+    return out, total_count
+
+
 def _invert_smem_base_subtractions(body: str, smem_base_vars: Sequence[str]) -> Tuple[str, int]:
     """Mechanically invert `((EXPR) - (u64)(__bean_smem_base_<P>))` back to `EXPR`.
 
@@ -1301,13 +1399,22 @@ def reconstruct_standalone_from_extracted_tile(
         return None, body_sha, issues + [f"Tile {fn_name} trailing ABI params mismatch: {tail4}"]
     orig_params_raw = raw_params[:-4]
 
-    # P1-9: Strip synthesized `u64 __bean_smem_base_<P>` params if this is an SMEM-handoff variant
+    # P1-9 / P1-12: Strip synthesized `u64 __bean_smem_{base,stride,pw}_<P>` params if SMEM-handoff variant
     smem_base_vars: List[str] = []
+    smem_stride_vars: Dict[str, str] = {}
+    smem_pw_vars: Dict[str, str] = {}
     orig_params: List[str] = []
     for p_decl in orig_params_raw:
-        m_sb = re.match(r"^(?:u64|uint64_t|unsigned\s+long\s+long)\s+(__bean_smem_base_[A-Za-z_]\w*)$", _norm_ws(p_decl))
+        p_norm = _norm_ws(p_decl)
+        m_sb = re.match(r"^(?:u64|uint64_t|unsigned\s+long\s+long)\s+(__bean_smem_base_([A-Za-z_]\w*))$", p_norm)
+        m_ss = re.match(r"^(?:u64|uint64_t|unsigned\s+long\s+long)\s+(__bean_smem_stride_([A-Za-z_]\w*))$", p_norm)
+        m_sp = re.match(r"^(?:u64|uint64_t|unsigned\s+long\s+long)\s+(__bean_smem_pw_([A-Za-z_]\w*))$", p_norm)
         if m_sb is not None:
             smem_base_vars.append(m_sb.group(1))
+        elif m_ss is not None:
+            smem_stride_vars[m_ss.group(2)] = m_ss.group(1)
+        elif m_sp is not None:
+            smem_pw_vars[m_sp.group(2)] = m_sp.group(1)
         else:
             orig_params.append(p_decl)
     if expected_smem_params:
@@ -1320,14 +1427,28 @@ def reconstruct_standalone_from_extracted_tile(
     # Work on inner body lines (strip outer `{` and `}`)
     inner = body_braced[1:-1]
 
-    # P1-9: Invert mechanical `- (u64)(__bean_smem_base_<P>)` subtractions back to original offsets
+    # P1-9 / P1-12: Invert mechanical compact 2D strided packing & flat `- (u64)(__bean_smem_base_<P>)`
     if smem_base_vars:
-        inner, n_inv = _invert_smem_base_subtractions(inner, smem_base_vars)
-        if n_inv <= 0:
-            issues.append(f"SMEM-handoff tile {fn_name} contains no `- (u64)(__bean_smem_base_...)` offset shifts")
+        strided_triples: List[Tuple[str, str, str]] = []
+        flat_bases: List[str] = []
         for bvar in smem_base_vars:
-            if re.search(rf"\b{re.escape(bvar)}\b", inner):
-                issues.append(f"SMEM-handoff tile {fn_name} retains unexpected reference to {bvar} after inversion")
+            pname = bvar[len("__bean_smem_base_") :]
+            if pname in smem_stride_vars and pname in smem_pw_vars:
+                strided_triples.append((bvar, smem_stride_vars[pname], smem_pw_vars[pname]))
+            else:
+                flat_bases.append(bvar)
+        n_inv = 0
+        if strided_triples:
+            inner, n2 = _invert_smem_strided_2d(inner, strided_triples)
+            n_inv += n2
+        if flat_bases:
+            inner, n1 = _invert_smem_base_subtractions(inner, flat_bases)
+            n_inv += n1
+        if n_inv <= 0:
+            issues.append(f"SMEM-handoff tile {fn_name} contains no SMEM offset shift/packing expressions")
+        for v_chk in list(smem_base_vars) + list(smem_stride_vars.values()) + list(smem_pw_vars.values()):
+            if re.search(rf"\b{re.escape(v_chk)}\b", inner):
+                issues.append(f"SMEM-handoff tile {fn_name} retains unexpected reference to {v_chk} after inversion")
 
     # 1. Restore tile_{x,y,z} -> blockIdx.{x,y,z} (whole-word only, NEVER touching arithmetic!)
     inner = re.sub(r"\btile_x\b", "blockIdx.x", inner)
@@ -1352,30 +1473,37 @@ def reconstruct_standalone_from_extracted_tile(
                 inner = inner[: dm.start()] + inner[dm.end() :]
                 inner = re.sub(rf"\b{gvar}\b", f"gridDim.{ax_nm}", inner)
 
-    # 2. Restore caller-supplied SMEM pointer slices back to `__shared__ T sm_name[elems];`
-    smem_decls: Dict[str, Tuple[str, int]] = {}
+    # 2. Restore caller-supplied SMEM pointer slices back to original `__shared__` / dynamic `__bean_dyn_smem`
+    smem_decls: Dict[str, Tuple[str, int, bool, str]] = {}
     def _collect_smem_decls(stmts: Sequence[Any]) -> None:
         from bean_kir import KDeclSmem, KIf, KLoop
         for st in stmts:
             if isinstance(st, KDeclSmem):
                 ct = "float" if st.dtype == "f32" else ("int" if st.dtype == "i32" else "unsigned short")
-                smem_decls[st.name] = (ct, int(st.elems_per_stage) * max(1, int(st.stages)))
+                smem_decls[st.name] = (ct, int(st.elems_per_stage) * max(1, int(st.stages)), bool(st.dynamic), str(st.dtype))
             elif isinstance(st, KLoop):
                 _collect_smem_decls(st.body)
             elif isinstance(st, KIf):
                 _collect_smem_decls(st.then_body)
                 _collect_smem_decls(st.else_body)
     _collect_smem_decls(km.body)
+    dyn_decls = [v for v in smem_decls.values() if v[2]]
+    uses_dyn_smem = bool(dyn_decls)
+    uses_typed_dyn_smem = any(dt != "f32" for (_, _, _, dt) in dyn_decls)
 
     def _repl_smem(match: re.Match) -> str:
-        ctype, nm = match.group(1).strip(), match.group(2).strip()
+        ctype, nm, off_s = match.group(1).strip(), match.group(2).strip(), match.group(3).strip()
         if nm in smem_decls:
-            _, total_elems = smem_decls[nm]
+            _, total_elems, is_dyn, _dt = smem_decls[nm]
+            if is_dyn:
+                if uses_typed_dyn_smem:
+                    return f"{ctype}* {nm} = reinterpret_cast<{ctype}*>(__bean_dyn_smem_raw + {off_s});"
+                return f"float* {nm} = __bean_dyn_smem + {int(off_s) // 4};"
             return f"__shared__ {ctype} {nm}[{total_elems}];"
         return match.group(0)
 
     inner = re.sub(
-        r"(\b(?:float|int|unsigned\s+short|unsigned\s+char)\b)\s*\*\s*(\w+)\s*=\s*reinterpret_cast<[^;]+>\(\s*smem_base\s*\+\s*\d+\s*\)\s*;",
+        r"(\b(?:float|int|unsigned\s+short|unsigned\s+char)\b)\s*\*\s*(\w+)\s*=\s*reinterpret_cast<[^;]+>\(\s*smem_base\s*\+\s*(\d+)\s*\)\s*;",
         _repl_smem,
         inner,
     )
@@ -1395,34 +1523,52 @@ def reconstruct_standalone_from_extracted_tile(
     if not smem_decls and lines_in and lines_in[-1].strip() == "__syncthreads();" and "smem_base" in body_braced:
         lines_in.pop()
 
-    # Re-join and check for exact `if ((!((...)))) {` early-return wrapper
+    # Re-join and unwrap ALL nested top-level `if ((!((...)))) { ... }` early-return wrappers
+    # (e.g. batched 3D/4D GEMMs & Split-K partials emit one guard per KEarlyReturn!)
     joined = "\n".join(lines_in)
-    m_guard = re.search(r"if\s*\(\s*\(\s*!\s*\(", joined)
-    if m_guard is not None:
-        # Locate balanced `if (COND_OUTER) { BODY }`
-        if_open = joined.find("(", m_guard.start())
+    search_from = 0
+    for _unwrap_iter in range(8):
+        m_guard = re.search(r"if\s*\(\s*\(\s*!\s*\(", joined[search_from:])
+        if m_guard is None:
+            break
+        abs_start = search_from + m_guard.start()
+        if_open = joined.find("(", abs_start)
         cond_res = _extract_balanced_parens(joined, if_open)
-        if cond_res is not None:
-            cond_outer, cond_close = cond_res
-            rest_after = joined[cond_close + 1 :].lstrip()
-            if rest_after.startswith("{"):
-                brace_start = joined.find("{", cond_close + 1)
-                guard_blk = _extract_brace_body(joined, brace_start)
-                if guard_blk is not None:
-                    trailing = joined[brace_start + len(guard_blk) :].strip()
-                    # Only unwrap if this `if` wraps the remainder of the tile function!
-                    if not trailing:
-                        # cond_outer is `(!(<inner_cond>))`
-                        co_s = cond_outer.strip()
-                        if co_s.startswith("(") and co_s.endswith(")"):
-                            co_s = co_s[1:-1].strip()
-                        if co_s.startswith("!"):
-                            orig_cond = co_s[1:].strip()
-                            prefix = joined[: m_guard.start()]
-                            unwrapped = guard_blk[1:-1]
-                            joined = f"{prefix}if ({orig_cond}) return;\n{unwrapped}"
+        if cond_res is None:
+            break
+        cond_outer, cond_close = cond_res
+        rest_after = joined[cond_close + 1 :].lstrip()
+        if not rest_after.startswith("{"):
+            break
+        brace_start = joined.find("{", cond_close + 1)
+        guard_blk = _extract_brace_body(joined, brace_start)
+        if guard_blk is None:
+            break
+        trailing = joined[brace_start + len(guard_blk) :].strip()
+        # Only unwrap if this `if` wraps the remainder of the tile function!
+        if trailing:
+            break
+        co_s = cond_outer.strip()
+        if co_s.startswith("(") and co_s.endswith(")"):
+            co_s = co_s[1:-1].strip()
+        if not co_s.startswith("!"):
+            break
+        orig_cond = co_s[1:].strip()
+        prefix = joined[:abs_start]
+        unwrapped = guard_blk[1:-1]
+        ret_stmt = f"if ({orig_cond}) return;\n"
+        joined = prefix + ret_stmt + unwrapped
+        search_from = len(prefix) + len(ret_stmt)
 
     block_threads = int(km.launch.threads_per_cta or 128)
+    if uses_dyn_smem:
+        dyn_hdr = (
+            "  extern __shared__ __align__(16) unsigned char __bean_dyn_smem_raw[];\n"
+            if uses_typed_dyn_smem
+            else "  extern __shared__ float __bean_dyn_smem[];\n"
+        )
+    else:
+        dyn_hdr = ""
     from bean_emit import cuda_device_helpers_header
     reconstructed = (
         cuda_device_helpers_header()
@@ -1431,6 +1577,7 @@ def reconstruct_standalone_from_extracted_tile(
         + f"{op_name}(\n    "
         + ",\n    ".join(orig_params)
         + ")\n{\n"
+        + dyn_hdr
         + joined
         + "\n}\n"
     )
@@ -2268,19 +2415,22 @@ def parse_emitted_mega_cuda(
         exp_args = [_norm_ws(a) for a in _split_top_level_args(full_expected)]
         sig_key = (n.op_name, "|".join(exp_args[:-4]))
         expected_nodes_by_sig.setdefault(sig_key, []).append(nid)
-        # Expected P1-9 SMEM-handoff tile signature (when eligible)
+        # Expected P1-9 / P1-12 SMEM-handoff tile signature (when eligible)
         if expected_node_param_smem and nid in expected_node_param_smem:
             pmap = expected_node_param_smem[nid]
             sorted_ps = tuple(sorted(pmap.keys()))
+            mode_map = {p: str(pmap[p].get("packing_mode", "flat_1d")) for p in sorted_ps}
             var_base = f"{n.op_name}__smem_{'_'.join(sorted_ps)}"
-            smem_variant_meta[var_base] = (n.op_name, sorted_ps)
-            km_sm = _rewrite_km_for_smem_handoff(km, sorted_ps)
+            # Check both default `var_base` and collision-disambiguated `var_base__2d`
+            km_sm = _rewrite_km_for_smem_handoff(km, sorted_ps, smem_param_modes=mode_map)
             full_sm = _emit_tile_call_args(
                 n, km_sm, bmap, lv, "__tx", "__ty", "__tz", "__bean_mega_smem", smem_param_map=pmap
             )
             exp_sm_args = [_norm_ws(a) for a in _split_top_level_args(full_sm)]
-            sm_sig_key = (var_base, "|".join(exp_sm_args[:-4]))
-            expected_nodes_by_sig.setdefault(sm_sig_key, []).append(nid)
+            for vb_cand in (var_base, f"{var_base}__2d"):
+                smem_variant_meta[vb_cand] = (n.op_name, sorted_ps)
+                sm_sig_key = (vb_cand, "|".join(exp_sm_args[:-4]))
+                expected_nodes_by_sig.setdefault(sm_sig_key, []).append(nid)
 
     parsed_stages: List[Dict[str, Any]] = []
     matched_nids: Set[str] = set()
@@ -3335,6 +3485,7 @@ def verify_mega_end_to_end_strict(
     verify_tiles_strict_v1: bool = True,
     allow_partial: bool = False,
     timeout_s: float = 90.0,
+    auto_expand_split_k: bool = True,
 ) -> MegaEndToEndVerifyResult:
     """Authoritative, fail-closed end-to-end verifier binding `MegaGraph` directly to ACTUAL `cu_src`.
 
@@ -3368,6 +3519,10 @@ def verify_mega_end_to_end_strict(
     from bean_verify_strict import verify_ml_strict
 
     t0 = time.perf_counter()
+    if auto_expand_split_k:
+        from bean_mega_splitk import expand_mega_split_k, graph_has_expandable_split_k
+        if graph_has_expandable_split_k(graph):
+            graph = expand_mega_split_k(graph, dims)
     graph_fp = graph.canonical_fingerprint()
     emitted_sha = _sha256_str(cu_src)
     errors: List[str] = []

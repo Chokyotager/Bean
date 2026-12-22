@@ -1028,21 +1028,46 @@ def _emit_triton_gemm(
             rhs_vars.update(_collect_free_vars(ix))
         swapped = (par_n.var in lhs_vars and par_m.var in rhs_vars and par_m.var not in lhs_vars)
 
-        # Build scalar/1D index expressions for row prefix of LHS and RHS
+        # Build scalar/1D index expressions for row prefix of LHS and RHS,
+        # using coalesced 2D loads along the contiguous axis for BOTH trailing-K and non-trailing-K!
+        a_row_var = par_n.var if swapped else par_m.var
+        b_row_var = par_m.var if swapped else par_n.var
+        a_offs_nm = "offs_n" if swapped else "offs_m"
+        b_offs_nm = "offs_m" if swapped else "offs_n"
+        a_mask_nm = "mask_n" if swapped else "mask_m"
+        b_mask_nm = "mask_m" if swapped else "mask_n"
+        a_blk_nm = "BLOCK_N" if swapped else "BLOCK_M"
+        b_blk_nm = "BLOCK_M" if swapped else "BLOCK_N"
+        acc_shape = "[BLOCK_N, BLOCK_M]" if swapped else "[BLOCK_M, BLOCK_N]"
+
+        a_k_axis = cinfo.lhs_k_axis_resolved
+        b_k_axis = cinfo.rhs_k_axis_resolved
+        a_k_trailing = cinfo.lhs_is_k_trailing
+        b_k_trailing = cinfo.rhs_is_k_trailing
+
         a_row_map = dict(base_var_map)
         b_row_map = dict(base_var_map)
-        if not swapped:
-            a_row_map[par_m.var] = "offs_m[:, None]"
-            b_row_map[par_n.var] = "offs_n[:, None]"
-            a_row_mask = "mask_m[:, None]"
-            b_row_mask = "mask_n[:, None]"
-            acc_shape = "[BLOCK_M, BLOCK_N]"
+        if a_k_trailing:
+            a_row_map[a_row_var] = f"{a_offs_nm}[:, None]"
+            a_k_expr = f"_{cid}_ok[None, :]"
+            a_load_mask = f"({a_mask_nm}[:, None] & _{cid}_mk[None, :])"
+            a_bcast_zero = f"tl.zeros([{a_blk_nm}, 1], dtype=tl.int64)" if a_row_var not in lhs_vars else None
         else:
-            a_row_map[par_n.var] = "offs_n[:, None]"
-            b_row_map[par_m.var] = "offs_m[:, None]"
-            a_row_mask = "mask_n[:, None]"
-            b_row_mask = "mask_m[:, None]"
-            acc_shape = "[BLOCK_N, BLOCK_M]"
+            a_row_map[a_row_var] = f"{a_offs_nm}[None, :]"
+            a_k_expr = f"_{cid}_ok[:, None]"
+            a_load_mask = f"(_{cid}_mk[:, None] & {a_mask_nm}[None, :])"
+            a_bcast_zero = f"tl.zeros([1, {a_blk_nm}], dtype=tl.int64)" if a_row_var not in lhs_vars else None
+
+        if b_k_trailing:
+            b_row_map[b_row_var] = f"{b_offs_nm}[:, None]"
+            b_k_expr = f"_{cid}_ok[None, :]"
+            b_load_mask = f"({b_mask_nm}[:, None] & _{cid}_mk[None, :])"
+            b_bcast_zero = f"tl.zeros([{b_blk_nm}, 1], dtype=tl.int64)" if b_row_var not in rhs_vars else None
+        else:
+            b_row_map[b_row_var] = f"{b_offs_nm}[None, :]"
+            b_k_expr = f"_{cid}_ok[:, None]"
+            b_load_mask = f"(_{cid}_mk[:, None] & {b_mask_nm}[None, :])"
+            b_bcast_zero = f"tl.zeros([1, {b_blk_nm}], dtype=tl.int64)" if b_row_var not in rhs_vars else None
 
         a_em = _TritonExprEmitter(tp, a_row_map, extra_lines=lines, indent="        ")
         b_em = _TritonExprEmitter(tp, b_row_map, extra_lines=lines, indent="        ")
@@ -1052,28 +1077,36 @@ def _emit_triton_gemm(
         lines.append(f"        _{cid}_ok = _{cid}_k0 + tl.arange(0, BLOCK_K)")
         lines.append(f"        _{cid}_mk = _{cid}_ok < {k_dim}")
 
-        a_idxs = [a_em.emit(ix) for ix in cinfo.lhs_prefix_exprs] + [f"_{cid}_ok[None, :]"]
-        b_idxs = [b_em.emit(ix) for ix in cinfo.rhs_prefix_exprs] + [f"_{cid}_ok[None, :]"]
+        a_non_k = [a_em.emit(ix) for ix in cinfo.lhs_prefix_exprs]
+        b_non_k = [b_em.emit(ix) for ix in cinfo.rhs_prefix_exprs]
+        a_idxs = a_non_k[:a_k_axis] + [a_k_expr] + a_non_k[a_k_axis:]
+        b_idxs = b_non_k[:b_k_axis] + [b_k_expr] + b_non_k[b_k_axis:]
         a_off = _triton_flat_offset(lhs_p.shape, a_idxs)
         b_off = _triton_flat_offset(rhs_p.shape, b_idxs)
+        if a_bcast_zero is not None:
+            a_off = f"(({a_off}) + {a_bcast_zero})"
+        if b_bcast_zero is not None:
+            b_off = f"(({b_off}) + {b_bcast_zero})"
 
         lines.append(
             f"        _{cid}_a = tl.load({lhs_p.name}_ptr + ({a_off}), "
-            f"mask=({a_row_mask} & _{cid}_mk[None, :]), other=0.0)"
+            f"mask={a_load_mask}, other=0.0)"
         )
         lines.append(
             f"        _{cid}_b = tl.load({rhs_p.name}_ptr + ({b_off}), "
-            f"mask=({b_row_mask} & _{cid}_mk[None, :]), other=0.0)"
+            f"mask={b_load_mask}, other=0.0)"
         )
+        a_dot_raw = f"_{cid}_a" if a_k_trailing else f"tl.trans(_{cid}_a)"
+        b_dot_raw = f"tl.trans(_{cid}_b)" if b_k_trailing else f"_{cid}_b"
         # Native Tensor Core bf16/f16 dot with fp32 accum, or IEEE fp32 dot
         if lhs_p.dtype == rhs_p.dtype and lhs_p.dtype in ("bf16", "f16"):
             lines.append(
-                f"        _acc_{cid} = tl.dot(_{cid}_a, tl.trans(_{cid}_b), acc=_acc_{cid}, out_dtype=tl.float32)"
+                f"        _acc_{cid} = tl.dot({a_dot_raw}, {b_dot_raw}, acc=_acc_{cid}, out_dtype=tl.float32)"
             )
         else:
             lines.append(
-                f"        _acc_{cid} = tl.dot(tl.cast(_{cid}_a, tl.float32), "
-                f"tl.trans(tl.cast(_{cid}_b, tl.float32)), acc=_acc_{cid}, "
+                f"        _acc_{cid} = tl.dot(tl.cast({a_dot_raw}, tl.float32), "
+                f"tl.cast({b_dot_raw}, tl.float32), acc=_acc_{cid}, "
                 f"input_precision='ieee', out_dtype=tl.float32)"
             )
 
@@ -1518,20 +1551,40 @@ def _emit_triton_streaming_contract_fold(
         "            offs_k = _k0 + tl.arange(0, BLOCK_K)",
         f"            mask_k = offs_k < {k_dim}",
     ])
-    a_em = _TritonExprEmitter(tp, {**pre_var_map, par_t.var: "offs_m[:, None]"}, extra_lines=lines, indent="            ")
-    b_em = _TritonExprEmitter(tp, {**pre_var_map, fold.var: "offs_n[:, None]"}, extra_lines=lines, indent="            ")
-    a_idxs = [a_em.emit(ix) for ix in cinfo.lhs_prefix_exprs] + ["offs_k[None, :]"]
-    b_idxs = [b_em.emit(ix) for ix in cinfo.rhs_prefix_exprs] + ["offs_k[None, :]"]
+    a_k_ax = cinfo.lhs_k_axis_resolved
+    b_k_ax = cinfo.rhs_k_axis_resolved
+    a_k_tr = cinfo.lhs_is_k_trailing
+    b_k_tr = cinfo.rhs_is_k_trailing
+    a_em = _TritonExprEmitter(
+        tp,
+        {**pre_var_map, par_t.var: "offs_m[:, None]" if a_k_tr else "offs_m[None, :]"},
+        extra_lines=lines,
+        indent="            ",
+    )
+    b_em = _TritonExprEmitter(
+        tp,
+        {**pre_var_map, fold.var: "offs_n[:, None]" if b_k_tr else "offs_n[None, :]"},
+        extra_lines=lines,
+        indent="            ",
+    )
+    a_nk = [a_em.emit(ix) for ix in cinfo.lhs_prefix_exprs]
+    b_nk = [b_em.emit(ix) for ix in cinfo.rhs_prefix_exprs]
+    a_idxs = a_nk[:a_k_ax] + ["offs_k[None, :]" if a_k_tr else "offs_k[:, None]"] + a_nk[a_k_ax:]
+    b_idxs = b_nk[:b_k_ax] + ["offs_k[None, :]" if b_k_tr else "offs_k[:, None]"] + b_nk[b_k_ax:]
     a_off = _triton_flat_offset(lhs_p.shape, a_idxs)
     b_off = _triton_flat_offset(rhs_p.shape, b_idxs)
-    lines.append(f"            _a_t = tl.load({lhs_p.name}_ptr + ({a_off}), mask=(mask_m[:, None] & mask_k[None, :]), other=0.0)")
-    lines.append(f"            _b_t = tl.load({rhs_p.name}_ptr + ({b_off}), mask=(mask_n[:, None] & mask_k[None, :]), other=0.0)")
+    a_msk = "(mask_m[:, None] & mask_k[None, :])" if a_k_tr else "(mask_k[:, None] & mask_m[None, :])"
+    b_msk = "(mask_n[:, None] & mask_k[None, :])" if b_k_tr else "(mask_k[:, None] & mask_n[None, :])"
+    lines.append(f"            _a_t = tl.load({lhs_p.name}_ptr + ({a_off}), mask={a_msk}, other=0.0)")
+    lines.append(f"            _b_t = tl.load({rhs_p.name}_ptr + ({b_off}), mask={b_msk}, other=0.0)")
+    a_dot = "_a_t" if a_k_tr else "tl.trans(_a_t)"
+    b_dot = "tl.trans(_b_t)" if b_k_tr else "_b_t"
     if lhs_p.dtype == rhs_p.dtype and lhs_p.dtype in ("bf16", "f16"):
-        lines.append("            _z_tile = tl.dot(_a_t, tl.trans(_b_t), acc=_z_tile, out_dtype=tl.float32)")
+        lines.append(f"            _z_tile = tl.dot({a_dot}, {b_dot}, acc=_z_tile, out_dtype=tl.float32)")
     else:
         lines.append(
-            "            _z_tile = tl.dot(tl.cast(_a_t, tl.float32), tl.trans(tl.cast(_b_t, tl.float32)), "
-            "acc=_z_tile, input_precision='ieee', out_dtype=tl.float32)"
+            f"            _z_tile = tl.dot(tl.cast({a_dot}, tl.float32), tl.cast({b_dot}, tl.float32), "
+            f"acc=_z_tile, input_precision='ieee', out_dtype=tl.float32)"
         )
 
     f_em = _TritonExprEmitter(

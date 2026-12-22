@@ -69,6 +69,7 @@ class MemoryPlan:
     strategy: str = "best_fit"
     recompute_candidates: List[RecomputationCandidate] = field(default_factory=list)
     l2_persist_buffers: List[str] = field(default_factory=list)
+    expanded_graph: Optional[MegaGraph] = field(default=None, repr=False)
 
     @property
     def savings_bytes(self) -> int:
@@ -104,10 +105,17 @@ class MemoryPlan:
 
     def apply_to_graph(self, graph: MegaGraph) -> MegaGraph:
         """Return a new `MegaGraph` with arena buffer and explicit alias offsets/lifetimes."""
+        target_graph = graph
+        if self.expanded_graph is not None:
+            # If planning auto-expanded Split-K nodes and caller passed the pre-expansion graph,
+            # apply the arena layout directly to the expanded graph so workspace buffers are aliased.
+            g_bufs = {b.name for b in graph.buffers}
+            if any(bname not in g_bufs for bname in self.assignments):
+                target_graph = self.expanded_graph
         if not self.assignments:
-            return graph
+            return target_graph
         new_bufs: List[MegaBuffer] = []
-        has_arena = any(b.name == self.arena_name for b in graph.buffers)
+        has_arena = any(b.name == self.arena_name for b in target_graph.buffers)
         if not has_arena:
             new_bufs.append(
                 MegaBuffer(
@@ -120,7 +128,7 @@ class MemoryPlan:
                     alignment_bytes=128,
                 )
             )
-        for b in graph.buffers:
+        for b in target_graph.buffers:
             if b.name in self.assignments:
                 slot = self.assignments[b.name]
                 new_bufs.append(
@@ -134,15 +142,16 @@ class MemoryPlan:
             else:
                 new_bufs.append(b)
         out = MegaGraph(
-            name=graph.name,
+            name=target_graph.name,
             buffers=new_bufs,
-            nodes=list(graph.nodes),
-            edges=list(graph.edges),
-            dim_args=graph.dim_args,
-            layer_loops=list(graph.layer_loops),
-            version=graph.version,
+            nodes=list(target_graph.nodes),
+            edges=list(target_graph.edges),
+            dim_args=target_graph.dim_args,
+            layer_loops=list(target_graph.layer_loops),
+            param_table_loops=list(target_graph.param_table_loops),
+            version=target_graph.version,
             metadata={
-                **graph.metadata,
+                **target_graph.metadata,
                 "memory_plan": {
                     "arena_name": self.arena_name,
                     "peak_arena_bytes": self.peak_arena_bytes,
@@ -290,6 +299,7 @@ def plan_megakernel_memory(
     min_align: int = 128,
     include_kinds: Tuple[str, ...] = ("scratch", "activation"),
     recompute_threshold_bytes: int = 1 << 20,
+    auto_expand_split_k: bool = True,
 ) -> MemoryPlan:
     """Plan lifetime-aware 128B-aligned scratch buffer reuse for `graph` under concrete `dims`.
 
@@ -301,6 +311,13 @@ def plan_megakernel_memory(
     """
     if strategy not in ("first_fit", "best_fit"):
         raise MegaIRValidationError(f"Unsupported allocation strategy {strategy!r}")
+
+    expanded_g: Optional[MegaGraph] = None
+    if auto_expand_split_k:
+        from bean_mega_splitk import expand_mega_split_k, graph_has_expandable_split_k
+        if graph_has_expandable_split_k(graph):
+            graph = expand_mega_split_k(graph, dims)
+            expanded_g = graph
 
     topo = graph.validate()
     lifetimes = compute_buffer_lifetimes(graph, topo)
@@ -427,4 +444,5 @@ def plan_megakernel_memory(
         strategy=strategy,
         recompute_candidates=recomp,
         l2_persist_buffers=l2_bufs,
+        expanded_graph=expanded_g,
     )

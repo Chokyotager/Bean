@@ -58,6 +58,16 @@ class IndexExpr(Expr):
     indices: List[Optional[Expr]]  # None represents slice `:`
     transposed: bool = False
 
+    @property
+    def slice_axes(self) -> List[int]:
+        """Return all axis indices containing a `:` slice (`None`)."""
+        return [i for i, ix in enumerate(self.indices) if ix is None]
+
+    @property
+    def is_slice(self) -> bool:
+        """Return True iff at least one index is a `:` slice."""
+        return any(ix is None for ix in self.indices)
+
 
 @dataclass(eq=True)
 class UnaryOp(Expr):

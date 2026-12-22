@@ -593,6 +593,14 @@ def _flat_index(shape: List[str], dims: Dict[str, int], idxs: List[int]) -> int:
     return off
 
 
+def _axis_stride(shape: List[str], dims: Dict[str, int], axis: int) -> int:
+    """Return row-major element stride along `axis` (1 for trailing axis)."""
+    stride = 1
+    for s in shape[axis + 1:]:
+        stride *= int(s) if s.isdigit() else dims[s]
+    return stride
+
+
 def _check_finite(val: float, ctx: str, fault: str = "nonfinite_intermediate") -> float:
     if not math.isfinite(val):
         raise BeanNumericalDomainError(fault, f"Non-finite value ({val}) produced by {ctx}")
@@ -1339,18 +1347,24 @@ def _interpret_core(
             return eval_expr(e.result, lenv)
         if isinstance(e, ContractExpr):
             ci = tp.contracts[e.node_id]
-            k_len = dims[ci.k_dim]
+            k_len = int(ci.k_dim) if ci.k_dim.isdigit() else dims[ci.k_dim]
             lhs_pref = [int(eval_expr(ix, env)) for ix in ci.lhs_prefix_exprs]
             rhs_pref = [int(eval_expr(ix, env)) for ix in ci.rhs_prefix_exprs]
             lhs_p = read_params[ci.lhs_tensor]
             rhs_p = read_params[ci.rhs_tensor]
-            off_a = _flat_index(lhs_p.shape, dims, lhs_pref + [0]) if k_len > 0 else 0
-            off_b = _flat_index(rhs_p.shape, dims, rhs_pref + [0]) if k_len > 0 else 0
+            k_ax_a = ci.lhs_k_axis_resolved
+            k_ax_b = ci.rhs_k_axis_resolved
+            lhs_base_idxs = lhs_pref[:k_ax_a] + [0] + lhs_pref[k_ax_a:]
+            rhs_base_idxs = rhs_pref[:k_ax_b] + [0] + rhs_pref[k_ax_b:]
+            off_a = _flat_index(lhs_p.shape, dims, lhs_base_idxs) if k_len > 0 else 0
+            off_b = _flat_index(rhs_p.shape, dims, rhs_base_idxs) if k_len > 0 else 0
+            stride_a = _axis_stride(lhs_p.shape, dims, k_ax_a)
+            stride_b = _axis_stride(rhs_p.shape, dims, k_ax_b)
             arr_a = read_bufs[ci.lhs_tensor]
             arr_b = read_bufs[ci.rhs_tensor]
             acc = 0.0
             for k in range(k_len):
-                acc += float(arr_a[off_a + k]) * float(arr_b[off_b + k])
+                acc += float(arr_a[off_a + k * stride_a]) * float(arr_b[off_b + k * stride_b])
             return _check_finite(acc, f"contract({ci.lhs_tensor}, {ci.rhs_tensor})")
         if isinstance(e, TupleExpr):
             return [eval_expr(el, env) for el in e.elems]

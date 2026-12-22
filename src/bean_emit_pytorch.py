@@ -208,10 +208,15 @@ class _ParallelPyTorchEmitter:
         return f"{base}[{', '.join(slices)}]"
 
     def _permute_to(self, code: str, src_axes: Tuple[str, ...], tgt_axes: Tuple[str, ...]) -> str:
-        """Permute a tensor whose axes are a permutation of `tgt_axes`."""
+        """Permute a tensor whose axes are a permutation of `tgt_axes` (zero-copy view)."""
         if src_axes == tgt_axes:
             return code
-        if len(src_axes) == 2 and src_axes[0] == tgt_axes[1] and src_axes[1] == tgt_axes[0]:
+        if (
+            len(src_axes) >= 2
+            and src_axes[:-2] == tgt_axes[:-2]
+            and src_axes[-2] == tgt_axes[-1]
+            and src_axes[-1] == tgt_axes[-2]
+        ):
             base = f"({code})" if any(c in code for c in " +-*/") else code
             return f"{base}.transpose(-1, -2)"
         order = [src_axes.index(ax) for ax in tgt_axes]
@@ -380,13 +385,15 @@ class _ParallelPyTorchEmitter:
                 return (base, tuple(simple_axes), kind)
             return (f"{base}[{', '.join(slice_parts)}]", tuple(simple_axes), kind)
 
-        # General fancy indexing (e.g., repeated loop var `X[t, t]` or dynamic tensor index)
+        # General fancy indexing (e.g., repeated loop var `X[t, t]` or dynamic tensor index,
+        # supporting `:` slice at ANY axis via zero-copy `.movedim(slice_pos, -1)`!)
         idx_codes: List[Tuple[str, Tuple[str, ...]]] = []
         union_ax: Tuple[str, ...] = ()
-        has_trailing_slice = (e.indices[-1] is None)
-        eff_indices = e.indices[:-1] if has_trailing_slice else e.indices
+        slice_axes = [i for i, ix in enumerate(e.indices) if ix is None]
+        has_slice = len(slice_axes) == 1
+        slice_pos = slice_axes[0] if has_slice else -1
+        eff_indices = [ix for ix in e.indices if ix is not None]
         for ix in eff_indices:
-            assert ix is not None
             ic, ia, _ = self._emit_expr(ix, active)
             idx_codes.append((ic, ia))
             union_ax = self._union_axes(union_ax, ia, active)
@@ -394,12 +401,15 @@ class _ParallelPyTorchEmitter:
         for ic, ia in idx_codes:
             al = self._align(ic, ia, union_ax)
             aligned_idxs.append(f"({al}).long()" if ia else f"int({al})")
-        if has_trailing_slice:
+        base_eff = base
+        if has_slice and slice_pos != len(e.indices) - 1:
+            base_eff = f"({base}).movedim({slice_pos}, -1)"
+        if has_slice:
             aligned_idxs.append(":")
             out_axes = union_ax + ("__slice__",)
         else:
             out_axes = union_ax
-        return (f"{base}[{', '.join(aligned_idxs)}]", out_axes, kind)
+        return (f"{base_eff}[{', '.join(aligned_idxs)}]", out_axes, kind)
 
     def _emit_contract_pair(
         self,
@@ -494,7 +504,7 @@ class _ParallelPyTorchEmitter:
             lc = f"({lc}).float()"
         if rk != "f32":
             rc = f"({rc}).float()"
-        assert la and la[-1] == "__slice__" and ra and ra[-1] == "__slice__"
+        assert "__slice__" in la and "__slice__" in ra
         code, out_ax = self._emit_contract_pair(lc, la, rc, ra, "__slice__", active)
         return (code, out_ax, "f32")
 
