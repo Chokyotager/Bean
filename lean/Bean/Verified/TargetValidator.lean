@@ -3755,4 +3755,144 @@ theorem validateTargetDirectExec_sound (kir : KProgram) (tgt : TargetModule)
   rw [checkTargetBodyDepth_exec_sound M kir.launch.target (collectSmemStrides kir.body) (collectDynSmemOffsets kir.body) 32 kir.body tgt.body kst hDir hBody]
   rfl
 
+/-! ### 6. P2-13 Target-Level Validators (`reg_pack`, `FP8Contract`, Multi-Output P4 Backward) -/
+
+/-- Target-level check that an emitted `TargetModule` contains a matching `vecStore` for
+    `tensor` with exact width `vw` AND a scalar fallback `storeGmem` targeting `tensor`! -/
+def targetStmtsHasVecStoreD (tn : String) (vw : Nat) : Nat → List TargetStmt → Bool
+  | 0, _ => false
+  | d + 1, stmts =>
+    stmts.any fun s =>
+      match s with
+      | .vecStore t _ _ vals _ => t == tn && vals.length == vw
+      | .ifStmt _ tb eb => targetStmtsHasVecStoreD tn vw d tb || targetStmtsHasVecStoreD tn vw d eb
+      | .forLoop _ _ _ _ _ b => targetStmtsHasVecStoreD tn vw d b
+      | _ => false
+
+def targetStmtsHasScalarStoreD (tn : String) : Nat → List TargetStmt → Bool
+  | 0, _ => false
+  | d + 1, stmts =>
+    stmts.any fun s =>
+      match s with
+      | .storeGmem t _ _ _ => t == tn
+      | .ifStmt _ tb eb => targetStmtsHasScalarStoreD tn d tb || targetStmtsHasScalarStoreD tn d eb
+      | .forLoop _ _ _ _ _ b => targetStmtsHasScalarStoreD tn d b
+      | _ => false
+
+/-- Target-level validator for register-packed (`reg_pack`) / vectorised epilogues:
+    checks `validateRegPackEpilogue spec`, AND verifies emitted `TargetModule` contains BOTH
+    the packed vector store (exact lane width) AND the scalar tail fallback store! -/
+def validateTargetRegPackEpilogue (spec : RegPackEpilogueSpec) (tgt : TargetModule)
+    (requireTargetVecStmt : Bool := true) : Bool :=
+  validateRegPackEpilogue spec &&
+  (!requireTargetVecStmt ||
+    (targetStmtsHasVecStoreD spec.outputTensor spec.vecWidth 32 tgt.body &&
+     targetStmtsHasScalarStoreD spec.outputTensor 32 tgt.body))
+
+theorem validateTargetRegPackEpilogue_sound (spec : RegPackEpilogueSpec) (tgt : TargetModule)
+    (reqStmt : Bool) (h : validateTargetRegPackEpilogue spec tgt reqStmt = true) :
+    spec.vecWidth = spec.packDType.lanes ∧
+    spec.vecWidth > 0 ∧
+    (∀ i, i < spec.vecWidth → spec.laneMapping[i]? = some i) ∧
+    spec.hasAlignmentGuard = true ∧
+    spec.hasScalarTailFallback = true ∧
+    (reqStmt = true →
+      targetStmtsHasVecStoreD spec.outputTensor spec.vecWidth 32 tgt.body = true ∧
+      targetStmtsHasScalarStoreD spec.outputTensor 32 tgt.body = true) := by
+  unfold validateTargetRegPackEpilogue at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at h
+  have hE := validateRegPackEpilogue_sound spec h.1
+  refine ⟨hE.1, hE.2.1, hE.2.2.2.1, hE.2.2.2.2.1, hE.2.2.2.2.2.1, ?_⟩
+  intro hReq
+  cases h.2 with
+  | inl hF => rw [hReq] at hF; cases hF
+  | inr hBoth => exact hBoth
+
+/-- Target-level FP8 PTX / fallback instruction verification record extracted from emitted CUDA. -/
+structure TargetFP8Audit where
+  hasMmaM16N8K32Ptx    : Bool
+  ptxFmtA              : Option FP8Format
+  ptxFmtB              : Option FP8Format
+  ptxAccumIsF32        : Bool
+  hasSatfiniteCvt      : Bool
+  hasPortableLutBranch : Bool
+  hasSilentScaleClamp  : Bool
+  deriving DecidableEq, Repr, BEq
+
+/-- Target-level validator binding `FP8Contract` to the actual emitted CUDA PTX/LUT audit!
+    Fails closed on any format mismatch, non-FP32 accum, missing `satfinite` rounding,
+    missing portable LUT on `<sm_89`, `m16n8k32` emitted for `<sm_89` without arch guard,
+    or silent scale clamping! -/
+def validateTargetFP8Contract (c : FP8Contract) (audit : TargetFP8Audit) : Bool :=
+  validateFP8Contract c &&
+  audit.ptxAccumIsF32 &&
+  (!audit.hasSilentScaleClamp) &&
+  (match audit.ptxFmtA with | some fa => fa == c.fmtA | none => !audit.hasMmaM16N8K32Ptx) &&
+  (match audit.ptxFmtB with | some fb => fb == c.fmtB | none => !audit.hasMmaM16N8K32Ptx) &&
+  (!c.usesNativeM16N8K32 || audit.hasMmaM16N8K32Ptx) &&
+  (c.targetSmArch ≥ 89 || audit.hasPortableLutBranch) &&
+  (c.rounding != .rn_satfinite || audit.hasSatfiniteCvt)
+
+theorem validateTargetFP8Contract_sound (c : FP8Contract) (audit : TargetFP8Audit)
+    (h : validateTargetFP8Contract c audit = true) :
+    c.accumDType = .f32 ∧
+    c.rounding = .rn_satfinite ∧
+    c.invalidScalePolicy = .reject_or_nan ∧
+    audit.ptxAccumIsF32 = true ∧
+    audit.hasSilentScaleClamp = false ∧
+    (c.usesNativeM16N8K32 = true → c.targetSmArch ≥ 89 ∧ audit.hasMmaM16N8K32Ptx = true) ∧
+    (c.targetSmArch < 89 → audit.hasPortableLutBranch = true) ∧
+    audit.hasSatfiniteCvt = true := by
+  unfold validateTargetFP8Contract at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, decide_eq_true_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨hC, hAcc⟩, hNoClamp⟩, _⟩, _⟩, hNat⟩, hLut⟩, hSat⟩
+  have hCS := validateFP8Contract_sound c hC
+  refine ⟨hCS.1, hCS.2.1, hCS.2.2.1, hAcc, hNoClamp, ?_, ?_, ?_⟩
+  · intro hUse
+    refine ⟨hCS.2.2.2.2.1 hUse, ?_⟩
+    cases hNat with
+    | inl hF => rw [hUse] at hF; cases hF
+    | inr hP => exact hP
+  · intro hLt
+    cases hLut with
+    | inl hGe => omega
+    | inr hB => exact hB
+  · cases hSat with
+    | inl hNe => exact absurd hCS.2.1 hNe
+    | inr hS => exact hS
+
+/-- Target-level validator for multi-output 2-contract Pattern-4 attention backward kernels:
+    verifies `validateP4BwdMultiOutput spec` AND checks every declared output tensor has an
+    emitted store in `emittedStoredOutputs` (fails closed if any output store is dropped!). -/
+def validateTargetP4BwdMultiOutput (spec : P4BwdMultiOutputSpec)
+    (emittedStoredOutputs : List String) (emittedAccResets : List String)
+    (emittedMmaCount : Nat) : Bool :=
+  validateP4BwdMultiOutput spec &&
+  spec.outputs.all (fun o => emittedStoredOutputs.contains o.outputTensor) &&
+  spec.outputs.all (fun o => emittedAccResets.contains o.outputTensor) &&
+  (emittedMmaCount ≥ spec.scoreContracts.length + spec.outputs.length)
+
+theorem validateTargetP4BwdMultiOutput_sound (spec : P4BwdMultiOutputSpec)
+    (emittedStoredOutputs emittedAccResets : List String) (emittedMmaCount : Nat)
+    (h : validateTargetP4BwdMultiOutput spec emittedStoredOutputs emittedAccResets emittedMmaCount = true) :
+    (spec.outputs.map (·.outputTensor)).Nodup ∧
+    (∀ o ∈ spec.outputs,
+      o.accZeroInit = true ∧
+      o.hasActiveStore = true ∧
+      emittedStoredOutputs.contains o.outputTensor = true ∧
+      emittedAccResets.contains o.outputTensor = true) ∧
+    emittedMmaCount ≥ spec.scoreContracts.length + spec.outputs.length ∧
+    (∀ idx, idx < spec.outerDim →
+      idx / spec.outerTile < spec.gridX ∧
+      idx % spec.outerTile < spec.outerTile ∧
+      (idx / spec.outerTile) * spec.outerTile + (idx % spec.outerTile) = idx) := by
+  unfold validateTargetP4BwdMultiOutput at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨⟨⟨hS, hSt⟩, hRst⟩, hMma⟩
+  have hSS := validateP4BwdMultiOutput_sound spec hS
+  refine ⟨hSS.1, ?_, hMma, hSS.2.2.2⟩
+  intro o ho
+  have hO := hSS.2.1 o ho
+  exact ⟨hO.1, hO.2.1, List.all_eq_true.mp hSt o ho, List.all_eq_true.mp hRst o ho⟩
+
 end Bean.Verified

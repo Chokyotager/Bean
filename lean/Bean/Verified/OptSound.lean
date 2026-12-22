@@ -884,4 +884,97 @@ theorem optConstFold_cmp_sound {V : Type} (M : ArithModel V) (st : AlgExecState 
     evalAlgExprB M st (.litB (M.cmp cop (M.ofRat a) (M.ofRat b))) := by
   simp [evalAlgExprB, evalAlgExprF]
 
+/-! ### 6. Generalised Contraction Coalesced SMEM Transpose & XOR-Swizzle Soundness (v0.4 P2-13) -/
+
+/-- Coalesced SMEM transpose linear index: writing `(kLocal, freeLocal)` from a column-major /
+    non-trailing-K global tile `[BK, BN]` into transposed SMEM `[BN, BK]` at
+    `freeLocal * BK + kLocal` is strictly in-bounds `< BN * BK` and bijective on `[0, BK) × [0, BN)`! -/
+def smemTransposeIdx (BK : Nat) (kLocal freeLocal : Nat) : Nat :=
+  freeLocal * BK + kLocal
+
+def smemTransposeInv (BK : Nat) (lin : Nat) : Nat × Nat :=
+  (lin % BK, lin / BK)
+
+theorem smemTranspose_bijective (BK BN : Nat) (hBK : BK > 0) (_hBN : BN > 0) :
+    (∀ k f, k < BK → f < BN →
+      smemTransposeIdx BK k f < BN * BK ∧
+      smemTransposeInv BK (smemTransposeIdx BK k f) = (k, f)) ∧
+    (∀ lin, lin < BN * BK →
+      let p := smemTransposeInv BK lin
+      p.1 < BK ∧ p.2 < BN ∧ smemTransposeIdx BK p.1 p.2 = lin) ∧
+    (∀ k1 f1 k2 f2, k1 < BK → k2 < BK →
+      smemTransposeIdx BK k1 f1 = smemTransposeIdx BK k2 f2 → k1 = k2 ∧ f1 = f2) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro k f hk hf
+    unfold smemTransposeIdx smemTransposeInv
+    have hBound : f * BK + k < BN * BK := by
+      have h1 : (f + 1) * BK ≤ BN * BK := Nat.mul_le_mul_right BK (by omega)
+      rw [Nat.add_mul, Nat.one_mul] at h1
+      omega
+    have hMod : (f * BK + k) % BK = k := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hk]
+    have hDiv : (f * BK + k) / BK = f := by
+      rw [Nat.mul_comm, Nat.mul_add_div hBK, Nat.div_eq_of_lt hk, Nat.add_zero]
+    exact ⟨hBound, Prod.ext hMod hDiv⟩
+  · intro lin hlin
+    dsimp only [smemTransposeInv, smemTransposeIdx]
+    have h1 : lin % BK < BK := Nat.mod_lt lin hBK
+    have h2 : lin / BK < BN := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hlin)
+    have h3 : (lin / BK) * BK + lin % BK = lin := by
+      rw [Nat.mul_comm]; exact Nat.div_add_mod lin BK
+    exact ⟨h1, h2, h3⟩
+  · intro k1 f1 k2 f2 hk1 hk2 heq
+    unfold smemTransposeIdx at heq
+    have hMod1 : (f1 * BK + k1) % BK = k1 := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hk1]
+    have hMod2 : (f2 * BK + k2) % BK = k2 := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hk2]
+    have hk : k1 = k2 := by rw [← hMod1, heq, hMod2]
+    have hDiv1 : (f1 * BK + k1) / BK = f1 := by
+      rw [Nat.mul_comm, Nat.mul_add_div hBK, Nat.div_eq_of_lt hk1, Nat.add_zero]
+    have hDiv2 : (f2 * BK + k2) / BK = f2 := by
+      rw [Nat.mul_comm, Nat.mul_add_div hBK, Nat.div_eq_of_lt hk2, Nat.add_zero]
+    have hf : f1 = f2 := by rw [← hDiv1, heq, hDiv2]
+    exact ⟨hk, hf⟩
+
+/-- XOR SMEM bank-conflict swizzle on 16B chunk index `c` for row `r` with mask `m`. -/
+def xorSwizzleChunk (r mask c : Nat) : Nat :=
+  c ^^^ (r &&& mask)
+
+/-- **XOR Swizzle Involution Theorem**: applying `xorSwizzleChunk r mask` twice recovers
+    the exact original chunk index `c` for EVERY row `r`, mask `mask`, and chunk `c`! -/
+theorem xorSwizzle_involutive (r mask c : Nat) :
+    xorSwizzleChunk r mask (xorSwizzleChunk r mask c) = c := by
+  unfold xorSwizzleChunk
+  apply Nat.eq_of_testBit_eq
+  intro i
+  simp [Nat.testBit_xor]
+
+/-- **XOR Swizzle Power-of-Two Bijection Theorem**: for any power-of-two chunk width `2^p`
+    and any `mask < 2^p`, `xorSwizzleChunk r mask` maps `[0, 2^p)` bijectively onto `[0, 2^p)`
+    (preserving chunk bounds and eliminating any possibility of SMEM aliasing!). -/
+theorem xorSwizzle_bijective_on_pow2 (p r mask : Nat) (hMask : mask < 2 ^ p) :
+    (∀ c, c < 2 ^ p → xorSwizzleChunk r mask c < 2 ^ p) ∧
+    (∀ c1 c2, xorSwizzleChunk r mask c1 = xorSwizzleChunk r mask c2 → c1 = c2) := by
+  have hAndLt : (r &&& mask) < 2 ^ p :=
+    Nat.lt_of_le_of_lt (Nat.and_le_right) hMask
+  constructor
+  · intro c hc
+    unfold xorSwizzleChunk
+    exact Nat.xor_lt_two_pow hc hAndLt
+  · intro c1 c2 heq
+    have h := congrArg (xorSwizzleChunk r mask) heq
+    rw [xorSwizzle_involutive, xorSwizzle_involutive] at h
+    exact h
+
+/-- **Transposed-Axis Swap Distinctness Theorem**:
+    Swapping a non-trailing contraction layout `A[k, m]` (flat offset `k * M + m`) with
+    a trailing layout `A[m, k]` (flat offset `m * K + k`) produces strictly distinct flat
+    addresses on any non-square shape (`M ≠ K`, witness `m = 1, k = 0` when `K > 1 ∧ M > 1`,
+    or `m = 0, k = 1`), formally justifying why `strict_v1` rejects transposed-axis swaps! -/
+theorem generalContract_axis_swap_distinct (M K : Nat) (hM : M > 1) (hK : K > 1) (hNe : M ≠ K) :
+    ∃ m k, m < M ∧ k < K ∧ m * K + k ≠ k * M + m := by
+  refine ⟨1, 1, hM, hK, ?_⟩
+  omega
+
 end Bean.Verified

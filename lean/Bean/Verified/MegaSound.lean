@@ -3072,4 +3072,1055 @@ theorem smoke_bad_unmatched_entry_rejected :
       envelope := { smokeEnvelope with exactEntryMatched := false }
     } = false := rfl
 
+-- ============================================================================
+-- 8. P2-13 Area 3: Deterministic Split-K Workspace Pairs & MegaGraph Expansions
+-- ============================================================================
+
+/-- Split-K partial-stage lowering strategy produced by `expand_mega_split_k`. -/
+inductive SplitKStrategy where
+  | reshapedContract   -- Exact-divisible `K % SK == 0` reshaped `[..., SK, K/SK]` contraction
+  | maskedTileFold     -- Arbitrary `K` masked `tile_fold` over `[k0, k1)`
+  | tileFoldSum        -- Non-trailing `tile_fold Sum` over `[k0, k1)` (e.g. dW training GEMM)
+  deriving Repr, DecidableEq
+
+/-- Explicit K-dimension partition slice `[kStart, kEnd)` owned by split `splitIdx`. -/
+structure SplitKSliceSpec where
+  splitIdx : Nat
+  kStart   : Nat
+  kEnd     : Nat
+  deriving Repr, DecidableEq, BEq
+
+/-- Stage at which the original nonlinear epilogue is applied (`postReduce` ONLY is valid!). -/
+inductive SplitKEpilogueStage where
+  | postReduce
+  | preReduce
+  deriving Repr, DecidableEq
+
+/-- Complete certificate for a deterministic 2-stage Split-K pair
+    (`<id>__splitk_partial` -> `<id>__splitk_reduce`) inside a `MegaGraph`. -/
+structure SplitKPairCert where
+  origNodeId                     : String
+  partialNodeId                  : String
+  reduceNodeId                   : String
+  workspaceBuf                   : String
+  splitK                         : Nat
+  kDimValue                      : Nat
+  strategy                       : SplitKStrategy
+  slices                         : List SplitKSliceSpec
+  reduceOrder                    : List Nat
+  partialUsesAtomic              : Bool := false
+  reduceUsesAtomic               : Bool := false
+  hasPartialToReduceDep          : Bool := true
+  epilogueStage                  : SplitKEpilogueStage := .postReduce
+  partialAppliesNonlinearEpilogue : Bool := false
+  workspaceIsF32                 : Bool := true
+  deriving Repr, DecidableEq, BEq
+
+/-- Contiguous exact partition check on `slices`:
+    starting at `curPos`, every slice `i` covers `[curPos, sl.kEnd)` with `curPos ≤ sl.kEnd`,
+    `sl.splitIdx == idx`, and the final position equals `kDimValue`! -/
+def checkSplitKSlicesContig (idx curPos kEndTarget : Nat) : List SplitKSliceSpec → Bool
+  | [] => curPos == kEndTarget
+  | sl :: rest =>
+    (sl.splitIdx == idx) &&
+    (sl.kStart == curPos) &&
+    (curPos ≤ sl.kEnd) &&
+    (sl.kEnd ≤ kEndTarget) &&
+    checkSplitKSlicesContig (idx + 1) sl.kEnd kEndTarget rest
+
+/-- Sum of lengths `∑ (kEnd - kStart)` over a contiguous slice chain equals `kEndTarget - curPos`. -/
+private theorem checkSplitKSlicesContig_sum :
+    ∀ (slices : List SplitKSliceSpec) (idx curPos kEndTarget : Nat),
+      checkSplitKSlicesContig idx curPos kEndTarget slices = true →
+      (slices.map (fun sl => sl.kEnd - sl.kStart)).sum + curPos = kEndTarget
+  | [], idx, curPos, kEndTarget, h => by
+    unfold checkSplitKSlicesContig at h
+    simp only [List.map_nil, List.sum_nil, Nat.zero_add, beq_iff_eq] at h ⊢
+    exact h
+  | sl :: rest, idx, curPos, kEndTarget, h => by
+    unfold checkSplitKSlicesContig at h
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    rcases h with ⟨⟨⟨⟨_, hStart⟩, hLe⟩, _⟩, hRest⟩
+    have ih := checkSplitKSlicesContig_sum rest (idx + 1) sl.kEnd kEndTarget hRest
+    simp only [List.map_cons, List.sum_cons]
+    rw [hStart]
+    omega
+
+/-- Every `k` in `[curPos, kEndTarget)` belongs to a UNIQUE slice in a contiguous valid partition! -/
+private theorem checkSplitKSlicesContig_unique_cover :
+    ∀ (slices : List SplitKSliceSpec) (idx curPos kEndTarget k : Nat),
+      checkSplitKSlicesContig idx curPos kEndTarget slices = true →
+      curPos ≤ k → k < kEndTarget →
+      (∃ sl ∈ slices, sl.kStart ≤ k ∧ k < sl.kEnd) ∧
+      (∀ sl1 ∈ slices, ∀ sl2 ∈ slices,
+        sl1.kStart ≤ k → k < sl1.kEnd → sl2.kStart ≤ k → k < sl2.kEnd → sl1 = sl2)
+  | [], _, curPos, kEndTarget, k, h, hLo, hHi => by
+    unfold checkSplitKSlicesContig at h
+    simp only [beq_iff_eq] at h; omega
+  | sl :: rest, idx, curPos, kEndTarget, k, h, hLo, hHi => by
+    unfold checkSplitKSlicesContig at h
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    rcases h with ⟨⟨⟨⟨_, hStart⟩, hLe⟩, hEndLe⟩, hRest⟩
+    have hRestBounds : ∀ s ∈ rest, sl.kEnd ≤ s.kStart := by
+      have aux : ∀ (rs : List SplitKSliceSpec) (i0 p0 : Nat),
+          checkSplitKSlicesContig i0 p0 kEndTarget rs = true → ∀ s ∈ rs, p0 ≤ s.kStart := by
+        intro rs
+        induction rs with
+        | nil => intro _ _ _ _ hs; cases hs
+        | cons r rRest ihr =>
+          intro i0 p0 hr s hs
+          unfold checkSplitKSlicesContig at hr
+          simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hr
+          rcases hr with ⟨⟨⟨⟨_, hrS⟩, hrLe⟩, _⟩, hrR⟩
+          cases List.mem_cons.mp hs with
+          | inl heq => subst heq; omega
+          | inr hmem =>
+            have h2 := ihr (i0 + 1) r.kEnd hrR s hmem
+            omega
+      exact aux rest (idx + 1) sl.kEnd hRest
+    constructor
+    · by_cases hInHead : k < sl.kEnd
+      · exact ⟨sl, List.mem_cons_self, by omega, hInHead⟩
+      · have hih := (checkSplitKSlicesContig_unique_cover rest (idx + 1) sl.kEnd kEndTarget k hRest (by omega) hHi).1
+        rcases hih with ⟨s, hsMem, hsLo, hsHi⟩
+        exact ⟨s, List.mem_cons_of_mem sl hsMem, hsLo, hsHi⟩
+    · intro s1 hs1 s2 hs2 h1Lo h1Hi h2Lo h2Hi
+      rcases List.mem_cons.mp hs1 with rfl | hm1 <;>
+      rcases List.mem_cons.mp hs2 with rfl | hm2
+      · rfl
+      · have hge := hRestBounds s2 hm2; omega
+      · have hge := hRestBounds s1 hm1; omega
+      · have hge := hRestBounds s1 hm1
+        exact (checkSplitKSlicesContig_unique_cover rest (idx + 1) sl.kEnd kEndTarget k hRest (by omega) hHi).2
+          s1 hm1 s2 hm2 h1Lo h1Hi h2Lo h2Hi
+
+/-- Master decidable validator for a deterministic 2-stage Split-K workspace pair.
+    Rejects:
+      - `splitK < 2` or `kDimValue == 0`,
+      - Truncated or oversized slice list (`slices.length != splitK`),
+      - Overlapping, gapped, out-of-order, or incomplete K slices,
+      - Non-divisible `K % SK != 0` under `reshapedContract`,
+      - Corrupted or non-ascending reduction order (`reduceOrder != [0, 1, ..., SK-1]`),
+      - Any `atomicAdd` in partial or reduce stages,
+      - Missing `partial -> reduce` dependency edge or naming mismatch (`__splitk_partial`/`__splitk_reduce`),
+      - Applying nonlinear epilogue BEFORE reduction (`epilogueStage != .postReduce`)! -/
+def validateSplitKPair (c : SplitKPairCert) : Bool :=
+  !c.origNodeId.isEmpty &&
+  (c.partialNodeId == c.origNodeId ++ "__splitk_partial") &&
+  (c.reduceNodeId == c.origNodeId ++ "__splitk_reduce") &&
+  !c.workspaceBuf.isEmpty &&
+  (c.splitK ≥ 2) &&
+  (c.kDimValue > 0) &&
+  (c.slices.length == c.splitK) &&
+  checkSplitKSlicesContig 0 0 c.kDimValue c.slices &&
+  (c.strategy != .reshapedContract || (c.kDimValue % c.splitK == 0)) &&
+  (c.reduceOrder == List.range c.splitK) &&
+  (!c.partialUsesAtomic) &&
+  (!c.reduceUsesAtomic) &&
+  c.hasPartialToReduceDep &&
+  (c.epilogueStage == .postReduce) &&
+  (!c.partialAppliesNonlinearEpilogue) &&
+  c.workspaceIsF32
+
+/-- **General Split-K Ceiling-Chunk Partition Soundness Theorem (`K % SK ≠ 0` included!)**:
+    For ANY `K > 0` and `SK > 0`, with `chunk = (K + SK - 1) / SK`, `k0 s = min (s * chunk) K`,
+    `k1 s = min ((s + 1) * chunk) K`:
+      1. Every `k < K` belongs to a UNIQUE split `s < SK` with `k0 s ≤ k < k1 s`,
+      2. Distinct splits have pairwise disjoint intervals,
+      3. `∑_{s=0}^{SK-1} (k1 s - k0 s) = K`! -/
+theorem splitK_general_partition_sound (K SK : Nat) (hK : K > 0) (hSK : SK > 0) :
+    let chunk := (K + SK - 1) / SK
+    let k0 := fun s => min (s * chunk) K
+    let k1 := fun s => min ((s + 1) * chunk) K
+    ((List.range SK).map (fun s => k1 s - k0 s)).sum = K ∧
+    (∀ k, k < K →
+      ∃ s, (s < SK ∧ k0 s ≤ k ∧ k < k1 s) ∧
+           (∀ s', (s' < SK ∧ k0 s' ≤ k ∧ k < k1 s') → s' = s)) := by
+  dsimp only
+  have hChunkPos : (K + SK - 1) / SK > 0 := Nat.div_pos (by omega) hSK
+  have hCov : K ≤ SK * ((K + SK - 1) / SK) := by
+    have h1 := Nat.div_add_mod (K + SK - 1) SK
+    have h2 := Nat.mod_lt (K + SK - 1) hSK
+    omega
+  generalize hC : (K + SK - 1) / SK = chunk at hChunkPos hCov ⊢
+  constructor
+  · have hTelescope : ∀ m : Nat,
+        ((List.range m).map (fun s => min ((s + 1) * chunk) K - min (s * chunk) K)).sum = min (m * chunk) K := by
+      intro m
+      induction m with
+      | zero => simp
+      | succ n ihn =>
+        rw [List.range_succ, List.map_append, List.sum_append, ihn]
+        simp only [List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Nat.add_zero]
+        have hMono : n * chunk ≤ (n + 1) * chunk := by
+          rw [Nat.add_mul, Nat.one_mul]; omega
+        omega
+    rw [hTelescope SK]
+    exact Nat.min_eq_right hCov
+  · intro k hk
+    refine ⟨k / chunk, ?_, ?_⟩
+    · have hDiv := Nat.div_add_mod k chunk
+      have hMod := Nat.mod_lt k hChunkPos
+      rw [Nat.mul_comm] at hDiv
+      have hSLt : k / chunk < SK := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
+      have hLo : min ((k / chunk) * chunk) K ≤ k := by omega
+      have hHi : k < min ((k / chunk + 1) * chunk) K := by
+        rw [Nat.add_mul, Nat.one_mul]; omega
+      exact ⟨hSLt, hLo, hHi⟩
+    · intro s' ⟨_, hLo', hHi'⟩
+      have hDiv := Nat.div_add_mod k chunk
+      have hMod := Nat.mod_lt k hChunkPos
+      rw [Nat.mul_comm] at hDiv
+      have hLoRaw : s' * chunk ≤ k := by omega
+      have hHiRaw : k < (s' + 1) * chunk := by omega
+      rw [Nat.add_mul, Nat.one_mul] at hHiRaw
+      have h1 : s' ≤ k / chunk := by
+        apply Nat.le_of_not_lt; intro hlt
+        have hm := Nat.mul_le_mul_right chunk (Nat.succ_le_of_lt hlt)
+        rw [Nat.succ_mul] at hm; omega
+      have h2 : k / chunk ≤ s' := by
+        apply Nat.le_of_not_lt; intro hlt
+        have hm := Nat.mul_le_mul_right chunk (Nat.succ_le_of_lt hlt)
+        rw [Nat.succ_mul] at hm; omega
+      omega
+
+/-- **Exact-Divisible Split-K Partition Soundness Theorem (`K % SK == 0`)**:
+    When `K % SK = 0` (`reshaped_contract`), each slice has exact uniform size `K / SK`,
+    every `k < K` maps to unique split `k / (K / SK) < SK`, and `∑ |K_s| = K`! -/
+theorem splitK_divisible_partition_sound (K SK : Nat) (hK : K > 0) (_hSK : SK > 0)
+    (hDiv : K % SK = 0) :
+    let kc := K / SK
+    SK * kc = K ∧
+    (∀ k, k < K →
+      ∃ s, (s < SK ∧ s * kc ≤ k ∧ k < (s + 1) * kc) ∧
+           (∀ s', (s' < SK ∧ s' * kc ≤ k ∧ k < (s' + 1) * kc) → s' = s)) := by
+  dsimp only
+  have hMul : SK * (K / SK) = K := Nat.mul_div_cancel' (Nat.dvd_of_mod_eq_zero hDiv)
+  have hKcPos : K / SK > 0 := by
+    by_cases h0 : K / SK = 0
+    · rw [h0, Nat.mul_zero] at hMul; omega
+    · exact Nat.pos_of_ne_zero h0
+  refine ⟨hMul, fun k hk => ?_⟩
+  generalize hKcDef : K / SK = kc at hMul hKcPos ⊢
+  refine ⟨k / kc, ?_, ?_⟩
+  · have hdm := Nat.div_add_mod k kc
+    have hmod := Nat.mod_lt k hKcPos
+    rw [Nat.mul_comm] at hdm
+    refine ⟨Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega), by omega, ?_⟩
+    rw [Nat.add_mul, Nat.one_mul]; omega
+  · intro s' ⟨_, hLo, hHi⟩
+    rw [Nat.add_mul, Nat.one_mul] at hHi
+    have hdm := Nat.div_add_mod k kc
+    have hmod := Nat.mod_lt k hKcPos
+    rw [Nat.mul_comm] at hdm
+    have h1 : s' ≤ k / kc := by
+      apply Nat.le_of_not_lt; intro hlt
+      have hm := Nat.mul_le_mul_right kc (Nat.succ_le_of_lt hlt)
+      rw [Nat.succ_mul] at hm; omega
+    have h2 : k / kc ≤ s' := by
+      apply Nat.le_of_not_lt; intro hlt
+      have hm := Nat.mul_le_mul_right kc (Nat.succ_le_of_lt hlt)
+      rw [Nat.succ_mul] at hm; omega
+    omega
+
+/-- Deterministic left-associated ascending reduction fold `(((p 0 + p 1) + ...) + p (SK-1))`. -/
+def splitKAscendingReduce {α : Type} (add : α → α → α) (zero : α)
+    (partialSum : Nat → α) (order : List Nat) : α :=
+  order.foldl (fun acc s => add acc (partialSum s)) zero
+
+/-- **Deterministic Ascending Fold Theorem**:
+    When `order = List.range SK`, the reduction visits splits in the exact unique ascending
+    sequence `0, 1, ..., SK - 1` (zero non-deterministic `atomicAdd` race reordering!). -/
+theorem splitK_ascending_fold_deterministic {α : Type} (add : α → α → α) (zero : α)
+    (p1 p2 : Nat → α) (SK : Nat) (order : List Nat)
+    (hOrd : order = List.range SK)
+    (hAgree : ∀ s, s < SK → p1 s = p2 s) :
+    splitKAscendingReduce add zero p1 order = splitKAscendingReduce add zero p2 (List.range SK) := by
+  subst hOrd
+  unfold splitKAscendingReduce
+  have hAux : ∀ (xs : List Nat) (acc : α),
+      (∀ s ∈ xs, p1 s = p2 s) →
+      xs.foldl (fun a s => add a (p1 s)) acc = xs.foldl (fun a s => add a (p2 s)) acc := by
+    intro xs
+    induction xs with
+    | nil => intro _ _; rfl
+    | cons x rest ih =>
+      intro acc hEq
+      simp only [List.foldl_cons]
+      rw [hEq x List.mem_cons_self]
+      exact ih _ (fun s hs => hEq s (List.mem_cons_of_mem x hs))
+  exact hAux (List.range SK) zero (fun s hs => hAgree s (List.mem_range.mp hs))
+
+/-- **Post-Reduction Nonlinear Epilogue Ordering Theorem**:
+    With `epilogueStage = .postReduce`, the nonlinear epilogue `f` is applied strictly once
+    to the completed deterministic ascending sum `f (∑_{s=0}^{SK-1} p_s)`, whereas applying `f`
+    per split (`∑_s f(p_s)`) is provably inequivalent in general (witnessed on `Nat`:
+    `f x = x * x`, `p = [1, 1]` gives `f(1+1) = 4 ≠ 2 = f(1) + f(1)`!). -/
+theorem splitK_post_epilogue_neq_pre_epilogue :
+    ∃ (f : Nat → Nat) (p0 p1 : Nat), f (p0 + p1) ≠ f p0 + f p1 :=
+  ⟨fun x => x * x, 1, 1, by decide⟩
+
+/-- **Master Deterministic Split-K Pair Soundness Theorem**:
+    Whenever `validateSplitKPair c = true`:
+      1. Exact slice count `c.slices.length = c.splitK` with `c.splitK ≥ 2`,
+      2. Exact K-partition length sum `∑ (kEnd - kStart) = c.kDimValue`,
+      3. Every `k < c.kDimValue` is covered by a UNIQUE slice `sl ∈ c.slices`,
+      4. Deterministic ascending reduction order `c.reduceOrder = List.range c.splitK`,
+      5. Zero `atomicAdd` in both stages (`partialUsesAtomic = false ∧ reduceUsesAtomic = false`),
+      6. Explicit `partial -> reduce` dependency & strict `.postReduce` epilogue ordering! -/
+theorem validateSplitKPair_sound (c : SplitKPairCert) (h : validateSplitKPair c = true) :
+    c.splitK ≥ 2 ∧
+    c.slices.length = c.splitK ∧
+    (c.slices.map (fun sl => sl.kEnd - sl.kStart)).sum = c.kDimValue ∧
+    (∀ k, k < c.kDimValue →
+      (∃ sl ∈ c.slices, sl.kStart ≤ k ∧ k < sl.kEnd) ∧
+      (∀ sl1 ∈ c.slices, ∀ sl2 ∈ c.slices,
+        sl1.kStart ≤ k → k < sl1.kEnd → sl2.kStart ≤ k → k < sl2.kEnd → sl1 = sl2)) ∧
+    c.reduceOrder = List.range c.splitK ∧
+    c.partialUsesAtomic = false ∧
+    c.reduceUsesAtomic = false ∧
+    c.hasPartialToReduceDep = true ∧
+    c.epilogueStage = .postReduce ∧
+    c.partialAppliesNonlinearEpilogue = false ∧
+    c.workspaceIsF32 = true := by
+  unfold validateSplitKPair at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hSk⟩, _⟩, hLen⟩, hContig⟩, _⟩, hOrd⟩, hPAt⟩, hRAt⟩, hDep⟩, hEpi⟩, hNoNL⟩, hF32⟩
+  have hSum0 := checkSplitKSlicesContig_sum c.slices 0 0 c.kDimValue hContig
+  rw [Nat.add_zero] at hSum0
+  refine ⟨hSk, hLen, hSum0, ?_, hOrd, hPAt, hRAt, hDep, hEpi, hNoNL, hF32⟩
+  intro k hk
+  exact checkSplitKSlicesContig_unique_cover c.slices 0 0 c.kDimValue k hContig (Nat.zero_le k) hk
+
+-- ============================================================================
+-- 9. P2-13 Area 5: Two-Phase Causal Attention, Tiled PairBias & Compact 2D SMEM Handoff
+-- ============================================================================
+
+/-- Direction of inner loop in a `TwoPhaseTilePlan`:
+    - `kvInner`: outer Q-block `[q0, q_hi)`, inner KV-tiles of size `BC` (Forward & Backward `dQ`),
+    - `qInner`: outer KV-block `[c0, c_hi)`, inner Q-tiles of size `BR` (Backward fused `dK + dV`). -/
+inductive TwoPhaseDir where
+  | kvInner
+  | qInner
+  deriving Repr, DecidableEq
+
+/-- Half-open tile index interval `[tileLo, tileHi)` in tile units. -/
+structure TwoPhaseIntervalSpec where
+  tileLo   : Nat
+  tileHi   : Nat
+  isMasked : Bool
+  deriving Repr, DecidableEq, BEq
+
+/-- Exact problem & tile parameters for a `TwoPhaseTilePlan` CTA block. -/
+structure TwoPhaseAttnParams where
+  nLen          : Nat
+  mLen          : Nat
+  outerLo       : Nat
+  outerTile     : Nat
+  innerTile     : Nat
+  dir           : TwoPhaseDir
+  causal        : Bool := true
+  causalOffset  : Int := 0
+  windowSize    : Nat := 0
+  sinks         : Nat := 0
+  hasCustomMask : Bool := false
+  deriving Repr, DecidableEq, BEq
+
+def TwoPhaseAttnParams.outerDim (p : TwoPhaseAttnParams) : Nat :=
+  match p.dir with | .kvInner => p.nLen | .qInner => p.mLen
+
+def TwoPhaseAttnParams.innerDim (p : TwoPhaseAttnParams) : Nat :=
+  match p.dir with | .kvInner => p.mLen | .qInner => p.nLen
+
+def TwoPhaseAttnParams.outerHi (p : TwoPhaseAttnParams) : Nat :=
+  min (p.outerLo + p.outerTile) p.outerDim
+
+def TwoPhaseAttnParams.totalInnerTiles (p : TwoPhaseAttnParams) : Nat :=
+  if p.innerTile == 0 || p.innerDim == 0 then 0
+  else (p.innerDim + p.innerTile - 1) / p.innerTile
+
+/-- Authoritative per-coordinate active attention predicate for `(q, kv)`:
+    covers square/rectangular causal with arbitrary `causalOffset`, sliding window,
+    and attention sinks (`kv < sinks`)! -/
+def isActiveCoord (p : TwoPhaseAttnParams) (q kv : Nat) : Bool :=
+  (q < p.nLen) &&
+  (kv < p.mLen) &&
+  (!p.causal || (Int.ofNat kv ≤ Int.ofNat q + p.causalOffset)) &&
+  (p.windowSize == 0 ||
+   (Int.ofNat kv ≥ Int.ofNat q + p.causalOffset - Int.ofNat p.windowSize + 1) ||
+   (p.sinks > 0 && kv < p.sinks))
+
+/-- Exact closed-form sound over-approximation of whether inner tile `t` can contain ANY
+    active `(q, kv)` coordinate for the CTA's outer block `[outerLo, outerHi)`. -/
+def tileMayHaveActive (p : TwoPhaseAttnParams) (t : Nat) : Bool :=
+  if p.outerLo ≥ p.outerHi || t * p.innerTile ≥ p.innerDim then false
+  else
+    let inLo := t * p.innerTile
+    let inHi := min ((t + 1) * p.innerTile) p.innerDim
+    let outMin := p.outerLo
+    let outMax := p.outerHi - 1
+    match p.dir with
+    | .kvInner =>
+      -- `q ∈ [outMin, outMax]`, `kv ∈ [inLo, inHi - 1]`
+      let causalOk := !p.causal || (Int.ofNat inLo ≤ Int.ofNat outMax + p.causalOffset)
+      let winOk :=
+        (p.windowSize == 0) ||
+        (p.sinks > 0 && inLo < p.sinks) ||
+        (Int.ofNat (inHi - 1) ≥ Int.ofNat outMin + p.causalOffset - Int.ofNat p.windowSize + 1)
+      causalOk && winOk
+    | .qInner =>
+      -- `kv ∈ [outMin, outMax]`, `q ∈ [inLo, inHi - 1]`
+      let causalOk := !p.causal || (Int.ofNat outMin ≤ Int.ofNat (inHi - 1) + p.causalOffset)
+      let winOk :=
+        (p.windowSize == 0) ||
+        (p.sinks > 0 && outMin < p.sinks) ||
+        (Int.ofNat outMax ≥ Int.ofNat inLo + p.causalOffset - Int.ofNat p.windowSize + 1)
+      causalOk && winOk
+
+/-- **Skipped-Tile Soundness Theorem**:
+    Whenever `tileMayHaveActive p t = false`, EVERY coordinate `(q, kv)` in CTA outer block
+    `[outerLo, outerHi)` and inner tile `[t * innerTile, (t + 1) * innerTile)` has
+    `isActiveCoord p q kv = false` (ZERO missed active elements)! -/
+theorem twoPhase_skipped_tile_zero_active (p : TwoPhaseAttnParams) (t outIdx inIdx : Nat)
+    (hSkip : tileMayHaveActive p t = false)
+    (hOutLo : p.outerLo ≤ outIdx) (hOutHi : outIdx < p.outerHi)
+    (hInLo : t * p.innerTile ≤ inIdx) (hInHi : inIdx < (t + 1) * p.innerTile) :
+    let q  := match p.dir with | .kvInner => outIdx | .qInner => inIdx
+    let kv := match p.dir with | .kvInner => inIdx  | .qInner => outIdx
+    isActiveCoord p q kv = false := by
+  dsimp only
+  unfold isActiveCoord
+  cases hDir : p.dir with
+  | kvInner =>
+    dsimp only
+    unfold tileMayHaveActive TwoPhaseAttnParams.innerDim TwoPhaseAttnParams.outerHi TwoPhaseAttnParams.outerDim at hSkip
+    unfold TwoPhaseAttnParams.outerHi TwoPhaseAttnParams.outerDim at hOutHi
+    rw [hDir] at hSkip hOutHi
+    dsimp only at hSkip hOutHi
+    by_cases hInDim : inIdx < p.mLen
+    · have hGeFalse : (p.outerLo ≥ min (p.outerLo + p.outerTile) p.nLen || t * p.innerTile ≥ p.mLen) = false := by
+        simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+      simp only [hGeFalse, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_false_iff,
+        Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_false_iff_not, beq_eq_false_iff_ne] at hSkip
+      cases hSkip with
+      | inl hNotCausal =>
+        rcases hNotCausal with ⟨hC, hGt⟩
+        have hFail : (decide (Int.ofNat inIdx ≤ Int.ofNat outIdx + p.causalOffset)) = false := by
+          simp only [decide_eq_false_iff_not, Int.ofNat_eq_natCast] at hGt ⊢; omega
+        rw [hC, hFail]
+        simp only [Bool.not_true, Bool.false_or, Bool.and_false, Bool.false_and]
+      | inr hNotWin =>
+        rcases hNotWin with ⟨⟨hWNe, hNotSink⟩, hLt⟩
+        have hWFalse : (p.windowSize == 0) = false := beq_false_of_ne hWNe
+        have hSinkFalse : (decide (p.sinks > 0) && decide (inIdx < p.sinks)) = false := by
+          simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not] at hNotSink ⊢
+          cases hNotSink with
+          | inl h0 => exact Or.inl h0
+          | inr hGe => exact Or.inr (by omega)
+        have hWinFail : (decide (Int.ofNat inIdx ≥ Int.ofNat outIdx + p.causalOffset - Int.ofNat p.windowSize + 1)) = false := by
+          simp only [decide_eq_false_iff_not, Int.ofNat_eq_natCast] at hLt ⊢; omega
+        rw [hWFalse, hSinkFalse, hWinFail]
+        simp only [Bool.or_false, Bool.and_false]
+    · have hMf : (inIdx < p.mLen) = false := by simp [hInDim]
+      simp [hMf]
+  | qInner =>
+    dsimp only
+    unfold tileMayHaveActive TwoPhaseAttnParams.innerDim TwoPhaseAttnParams.outerHi TwoPhaseAttnParams.outerDim at hSkip
+    unfold TwoPhaseAttnParams.outerHi TwoPhaseAttnParams.outerDim at hOutHi
+    rw [hDir] at hSkip hOutHi
+    dsimp only at hSkip hOutHi
+    by_cases hInDim : inIdx < p.nLen
+    · have hGeFalse : (p.outerLo ≥ min (p.outerLo + p.outerTile) p.mLen || t * p.innerTile ≥ p.nLen) = false := by
+        simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+      simp only [hGeFalse, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_false_iff,
+        Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_false_iff_not, beq_eq_false_iff_ne] at hSkip
+      cases hSkip with
+      | inl hNotCausal =>
+        rcases hNotCausal with ⟨hC, hGt⟩
+        have hFail : (decide (Int.ofNat outIdx ≤ Int.ofNat inIdx + p.causalOffset)) = false := by
+          simp only [decide_eq_false_iff_not, Int.ofNat_eq_natCast] at hGt ⊢; omega
+        rw [hC, hFail]
+        simp only [Bool.not_true, Bool.false_or, Bool.and_false, Bool.false_and]
+      | inr hNotWin =>
+        rcases hNotWin with ⟨⟨hWNe, hNotSink⟩, hLt⟩
+        have hWFalse : (p.windowSize == 0) = false := beq_false_of_ne hWNe
+        have hSinkFalse : (decide (p.sinks > 0) && decide (outIdx < p.sinks)) = false := by
+          simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not] at hNotSink ⊢
+          cases hNotSink with
+          | inl h0 => exact Or.inl h0
+          | inr hGe => exact Or.inr (by omega)
+        have hWinFail : (decide (Int.ofNat outIdx ≥ Int.ofNat inIdx + p.causalOffset - Int.ofNat p.windowSize + 1)) = false := by
+          simp only [decide_eq_false_iff_not, Int.ofNat_eq_natCast] at hLt ⊢; omega
+        rw [hWFalse, hSinkFalse, hWinFail]
+        simp only [Bool.or_false, Bool.and_false]
+    · have hNf : (inIdx < p.nLen) = false := by simp [hInDim]
+      simp [hNf]
+
+/-- Exact closed-form condition certifying inner tile `t` is 100% mask-free FULL INTERIOR:
+    strictly in-bounds, `!hasCustomMask`, and EVERY `(q, kv)` in the tile is active! -/
+def tileAllInteriorUnmasked (p : TwoPhaseAttnParams) (t : Nat) : Bool :=
+  if p.hasCustomMask || p.outerLo ≥ p.outerHi || p.innerTile == 0 then false
+  else
+    let inLo := t * p.innerTile
+    let inHi := (t + 1) * p.innerTile
+    let outMin := p.outerLo
+    let outMax := p.outerHi - 1
+    if inHi > p.innerDim then false
+    else
+      match p.dir with
+      | .kvInner =>
+        let causalFull := !p.causal || (Int.ofNat inHi ≤ Int.ofNat outMin + p.causalOffset + 1)
+        let winFull :=
+          (p.windowSize == 0) ||
+          (p.sinks > 0 && inHi ≤ p.sinks) ||
+          (Int.ofNat inLo ≥ Int.ofNat outMax + p.causalOffset - Int.ofNat p.windowSize + 1)
+        causalFull && winFull
+      | .qInner =>
+        let noKvTail := p.outerLo + p.outerTile ≤ p.mLen
+        let causalFull := !p.causal || (Int.ofNat outMax ≤ Int.ofNat inLo + p.causalOffset)
+        let winFull :=
+          (p.windowSize == 0) ||
+          (p.sinks > 0 && p.outerHi ≤ p.sinks) ||
+          (Int.ofNat outMin ≥ Int.ofNat (inHi - 1) + p.causalOffset - Int.ofNat p.windowSize + 1)
+        noKvTail && causalFull && winFull
+
+/-- **Full-Interior Unmasked Tile Soundness Theorem**:
+    Whenever `tileAllInteriorUnmasked p t = true`, we have:
+      1. `p.hasCustomMask = false`,
+      2. `(t + 1) * p.innerTile ≤ p.innerDim` (zero tail OOB!),
+      3. For EVERY `outIdx ∈ [outerLo, outerHi)` and `inIdx ∈ [t * innerTile, (t + 1) * innerTile)`,
+         `isActiveCoord p q kv = true` (100% active — mask-free fast loop is exact)! -/
+theorem twoPhase_interior_tile_all_active (p : TwoPhaseAttnParams) (t : Nat)
+    (hInt : tileAllInteriorUnmasked p t = true) :
+    p.hasCustomMask = false ∧
+    (t + 1) * p.innerTile ≤ p.innerDim ∧
+    (∀ outIdx inIdx,
+      p.outerLo ≤ outIdx → outIdx < p.outerHi →
+      t * p.innerTile ≤ inIdx → inIdx < (t + 1) * p.innerTile →
+      let q  := match p.dir with | .kvInner => outIdx | .qInner => inIdx
+      let kv := match p.dir with | .kvInner => inIdx  | .qInner => outIdx
+      isActiveCoord p q kv = true) := by
+  unfold tileAllInteriorUnmasked at hInt
+  by_cases hBad : (p.hasCustomMask || p.outerLo ≥ p.outerHi || p.innerTile == 0) = true
+  · simp [hBad] at hInt
+  · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at hInt
+    simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or] at hBad
+    rcases hBad with ⟨⟨hNoMask, hOutLt⟩, hInPos⟩
+    have hNoMaskF : p.hasCustomMask = false := Bool.eq_false_iff.mpr hNoMask
+    by_cases hOob : (t + 1) * p.innerTile > p.innerDim
+    · simp [hOob] at hInt
+    · simp only [hOob, ↓reduceIte] at hInt
+      have hInLe : (t + 1) * p.innerTile ≤ p.innerDim := by omega
+      refine ⟨hNoMaskF, hInLe, ?_⟩
+      intro outIdx inIdx hOLo hOHi hILo hIHi
+      dsimp only
+      unfold isActiveCoord
+      cases hDir : p.dir with
+      | kvInner =>
+        dsimp only
+        rw [hDir] at hInt
+        unfold TwoPhaseAttnParams.innerDim at hInLe
+        unfold TwoPhaseAttnParams.outerHi TwoPhaseAttnParams.outerDim at hOHi hInt
+        rw [hDir] at hInLe hOHi hInt
+        dsimp only at hInLe hOHi hInt
+        simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq] at hInt ⊢
+        rcases hInt with ⟨hC, hW⟩
+        refine ⟨⟨⟨by omega, by omega⟩, ?_⟩, ?_⟩
+        · cases hC with
+          | inl hCf => exact Or.inl hCf
+          | inr hCle => exact Or.inr (by simp only [Int.ofNat_eq_natCast] at hCle ⊢; omega)
+        · rcases hW with (hW0 | ⟨hSp, hSle⟩) | hWge
+          · exact Or.inl (Or.inl hW0)
+          · exact Or.inr ⟨hSp, by omega⟩
+          · exact Or.inl (Or.inr (by simp only [Int.ofNat_eq_natCast] at hWge ⊢; omega))
+      | qInner =>
+        dsimp only
+        rw [hDir] at hInt
+        unfold TwoPhaseAttnParams.innerDim at hInLe
+        unfold TwoPhaseAttnParams.outerHi TwoPhaseAttnParams.outerDim at hOHi hInt
+        rw [hDir] at hInLe hOHi hInt
+        dsimp only at hInLe hOHi hInt
+        simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, beq_iff_eq] at hInt ⊢
+        rcases hInt with ⟨⟨_, hC⟩, hW⟩
+        refine ⟨⟨⟨by omega, by omega⟩, ?_⟩, ?_⟩
+        · cases hC with
+          | inl hCf => exact Or.inl hCf
+          | inr hCle => exact Or.inr (by simp only [Int.ofNat_eq_natCast] at hCle ⊢; omega)
+        · rcases hW with (hW0 | ⟨hSp, hSle⟩) | hWge
+          · exact Or.inl (Or.inl hW0)
+          · exact Or.inr ⟨hSp, by omega⟩
+          · exact Or.inl (Or.inr (by simp only [Int.ofNat_eq_natCast] at hWge ⊢; omega))
+
+/-- Check strictly ascending, pairwise disjoint non-empty phase intervals within `[0, totalTiles)`. -/
+def checkPhasesSortedDisjoint (minLo maxHi : Nat) : List TwoPhaseIntervalSpec → Bool
+  | [] => true
+  | ph :: rest =>
+    (minLo ≤ ph.tileLo) &&
+    (ph.tileLo < ph.tileHi) &&
+    (ph.tileHi ≤ maxHi) &&
+    checkPhasesSortedDisjoint ph.tileHi maxHi rest
+
+private theorem checkPhasesSortedDisjoint_unique :
+    ∀ (phases : List TwoPhaseIntervalSpec) (minLo maxHi t : Nat),
+      checkPhasesSortedDisjoint minLo maxHi phases = true →
+      ∀ ph1 ∈ phases, ∀ ph2 ∈ phases,
+        ph1.tileLo ≤ t → t < ph1.tileHi → ph2.tileLo ≤ t → t < ph2.tileHi → ph1 = ph2
+  | [], _, _, _, _, _, h1, _, _, _, _, _, _ => by cases h1
+  | ph :: rest, minLo, maxHi, t, h, ph1, h1, ph2, h2, h1Lo, h1Hi, h2Lo, h2Hi => by
+    unfold checkPhasesSortedDisjoint at h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨_, _⟩, _⟩, hRest⟩
+    have hRestGe : ∀ p ∈ rest, ph.tileHi ≤ p.tileLo := by
+      have aux : ∀ (rs : List TwoPhaseIntervalSpec) (lo : Nat),
+          checkPhasesSortedDisjoint lo maxHi rs = true → ∀ p ∈ rs, lo ≤ p.tileLo := by
+        intro rs
+        induction rs with
+        | nil => intro _ _ _ hp; cases hp
+        | cons r rRest ihr =>
+          intro lo hr p hp
+          unfold checkPhasesSortedDisjoint at hr
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
+          rcases hr with ⟨⟨⟨hlo, hlt⟩, _⟩, hrR⟩
+          cases List.mem_cons.mp hp with
+          | inl heq => subst heq; exact hlo
+          | inr hmem =>
+            have h2 := ihr r.tileHi hrR p hmem
+            omega
+      exact aux rest ph.tileHi hRest
+    rcases List.mem_cons.mp h1 with rfl | hm1 <;>
+    rcases List.mem_cons.mp h2 with rfl | hm2
+    · rfl
+    · have hge := hRestGe ph2 hm2; omega
+    · have hge := hRestGe ph1 hm1; omega
+    · exact checkPhasesSortedDisjoint_unique rest ph.tileHi maxHi t hRest ph1 hm1 ph2 hm2 h1Lo h1Hi h2Lo h2Hi
+
+/-- Master decidable validator for `TwoPhaseTilePlan` (`kvInner` Forward/dQ and `qInner` Backward dK+dV):
+    rejects plans that skip ANY active tile, double-visit ANY tile, or mark ANY causal-diagonal /
+    window-entry / tail / custom-mask tile as mask-free `interior_unmasked`! -/
+def validateTwoPhasePlan (p : TwoPhaseAttnParams) (phases : List TwoPhaseIntervalSpec) : Bool :=
+  (p.innerTile > 0) &&
+  (p.outerTile > 0) &&
+  checkPhasesSortedDisjoint 0 p.totalInnerTiles phases &&
+  (List.range p.totalInnerTiles).all (fun t =>
+    match phases.find? (fun ph => ph.tileLo ≤ t && t < ph.tileHi) with
+    | none => !tileMayHaveActive p t
+    | some ph => ph.isMasked || tileAllInteriorUnmasked p t)
+
+/-- **Master Two-Phase Causal Attention Partition Soundness Theorem**:
+    Whenever `validateTwoPhasePlan p phases = true`:
+      1. **Zero missed active elements & unique phase ownership**: every active `(q, kv)` in CTA
+         outer block `[outerLo, outerHi)` belongs to a UNIQUE visited phase interval `ph ∈ phases`
+         (covering tile `t = inIdx / p.innerTile`),
+      2. **Zero active elements in skipped tiles**: any tile `t < totalInnerTiles` not covered
+         by `phases` has `isActiveCoord p q kv = false` for EVERY `(q, kv)` in that tile,
+      3. **Exact mask-free interior soundness**: every tile `t` inside an unmasked phase
+         (`ph.isMasked = false`) has `p.hasCustomMask = false`, `(t + 1) * innerTile ≤ innerDim`,
+         and `isActiveCoord p q kv = true` for EVERY `(q, kv)` in that tile! -/
+theorem validateTwoPhasePlan_sound (p : TwoPhaseAttnParams) (phases : List TwoPhaseIntervalSpec)
+    (hValid : validateTwoPhasePlan p phases = true) :
+    -- (1) Every active coordinate belongs to a unique visited phase interval
+    (∀ outIdx inIdx,
+      p.outerLo ≤ outIdx → outIdx < p.outerHi → inIdx < p.innerDim →
+      let q  := match p.dir with | .kvInner => outIdx | .qInner => inIdx
+      let kv := match p.dir with | .kvInner => inIdx  | .qInner => outIdx
+      isActiveCoord p q kv = true →
+      let t := inIdx / p.innerTile
+      (∃ ph ∈ phases, ph.tileLo ≤ t ∧ t < ph.tileHi) ∧
+      (∀ ph1 ∈ phases, ∀ ph2 ∈ phases,
+        ph1.tileLo ≤ t → t < ph1.tileHi → ph2.tileLo ≤ t → t < ph2.tileHi → ph1 = ph2)) ∧
+    -- (2) Every skipped tile has ZERO active elements
+    (∀ t, t < p.totalInnerTiles →
+      (∀ ph ∈ phases, ¬ (ph.tileLo ≤ t ∧ t < ph.tileHi)) →
+      ∀ outIdx inIdx,
+        p.outerLo ≤ outIdx → outIdx < p.outerHi →
+        t * p.innerTile ≤ inIdx → inIdx < (t + 1) * p.innerTile →
+        let q  := match p.dir with | .kvInner => outIdx | .qInner => inIdx
+        let kv := match p.dir with | .kvInner => inIdx  | .qInner => outIdx
+        isActiveCoord p q kv = false) ∧
+    -- (3) Every interior_unmasked tile is 100% active, strictly in-bounds, and has no custom mask
+    (∀ ph ∈ phases, ph.isMasked = false →
+      ∀ t, ph.tileLo ≤ t → t < ph.tileHi →
+        p.hasCustomMask = false ∧
+        (t + 1) * p.innerTile ≤ p.innerDim ∧
+        ∀ outIdx inIdx,
+          p.outerLo ≤ outIdx → outIdx < p.outerHi →
+          t * p.innerTile ≤ inIdx → inIdx < (t + 1) * p.innerTile →
+          let q  := match p.dir with | .kvInner => outIdx | .qInner => inIdx
+          let kv := match p.dir with | .kvInner => inIdx  | .qInner => outIdx
+          isActiveCoord p q kv = true) := by
+  unfold validateTwoPhasePlan at hValid
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hValid
+  rcases hValid with ⟨⟨⟨hInPos, _⟩, hDisj⟩, hAllTiles⟩
+  have hTileProp : ∀ t, t < p.totalInnerTiles →
+      (match phases.find? (fun ph => ph.tileLo ≤ t && t < ph.tileHi) with
+       | none => !tileMayHaveActive p t
+       | some ph => ph.isMasked || tileAllInteriorUnmasked p t) = true :=
+    fun t ht => List.all_eq_true.mp hAllTiles t (List.mem_range.mpr ht)
+  refine ⟨?_, ?_, ?_⟩
+  · intro outIdx inIdx hOLo hOHi hInDim
+    dsimp only
+    intro hAct
+    have hInDimPos : p.innerDim > 0 := by omega
+    have hTLt : inIdx / p.innerTile < p.totalInnerTiles := by
+      unfold TwoPhaseAttnParams.totalInnerTiles
+      have hCond : (p.innerTile == 0 || p.innerDim == 0) = false := by
+        simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]; omega
+      simp only [hCond, Bool.false_eq_true, ↓reduceIte]
+      have hCov : p.innerDim ≤ ((p.innerDim + p.innerTile - 1) / p.innerTile) * p.innerTile := by
+        have h1 := Nat.div_add_mod (p.innerDim + p.innerTile - 1) p.innerTile
+        have h2 := Nat.mod_lt (p.innerDim + p.innerTile - 1) hInPos
+        rw [Nat.mul_comm] at h1; omega
+      exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
+    have hTP := hTileProp (inIdx / p.innerTile) hTLt
+    have hdm := Nat.div_add_mod inIdx p.innerTile
+    have hmod := Nat.mod_lt inIdx hInPos
+    rw [Nat.mul_comm] at hdm
+    have hInLo : (inIdx / p.innerTile) * p.innerTile ≤ inIdx := by omega
+    have hInHi : inIdx < (inIdx / p.innerTile + 1) * p.innerTile := by
+      rw [Nat.add_mul, Nat.one_mul]; omega
+    constructor
+    · cases hF : phases.find? (fun ph => ph.tileLo ≤ inIdx / p.innerTile && inIdx / p.innerTile < ph.tileHi) with
+      | none =>
+        rw [hF] at hTP
+        have hSkip : tileMayHaveActive p (inIdx / p.innerTile) = false := by
+          simpa [Bool.not_eq_true'] using hTP
+        have hZero := twoPhase_skipped_tile_zero_active p (inIdx / p.innerTile) outIdx inIdx hSkip hOLo hOHi hInLo hInHi
+        dsimp only at hZero
+        rw [hZero] at hAct; cases hAct
+      | some ph =>
+        have hMem := List.mem_of_find?_eq_some hF
+        have hPred := List.find?_some hF
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hPred
+        exact ⟨ph, hMem, hPred.1, hPred.2⟩
+    · exact checkPhasesSortedDisjoint_unique phases 0 p.totalInnerTiles (inIdx / p.innerTile) hDisj
+  · intro t ht hNotCov outIdx inIdx hOLo hOHi hILo hIHi
+    have hTP := hTileProp t ht
+    cases hF : phases.find? (fun ph => ph.tileLo ≤ t && t < ph.tileHi) with
+    | none =>
+      rw [hF] at hTP
+      have hSkip : tileMayHaveActive p t = false := by simpa [Bool.not_eq_true'] using hTP
+      exact twoPhase_skipped_tile_zero_active p t outIdx inIdx hSkip hOLo hOHi hILo hIHi
+    | some ph =>
+      have hMem := List.mem_of_find?_eq_some hF
+      have hPred := List.find?_some hF
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hPred
+      exact absurd hPred (hNotCov ph hMem)
+  · intro ph hPhMem hUnmasked t htLo htHi
+    have hBoundHi : ph.tileHi ≤ p.totalInnerTiles := by
+      have aux : ∀ (rs : List TwoPhaseIntervalSpec) (lo : Nat),
+          checkPhasesSortedDisjoint lo p.totalInnerTiles rs = true →
+          ∀ x ∈ rs, x.tileHi ≤ p.totalInnerTiles := by
+        intro rs
+        induction rs with
+        | nil => intro _ _ _ hx; cases hx
+        | cons r rRest ihr =>
+          intro lo hr x hx
+          unfold checkPhasesSortedDisjoint at hr
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hr
+          rcases hr with ⟨⟨⟨_, _⟩, hLe⟩, hrR⟩
+          cases List.mem_cons.mp hx with
+          | inl heq => subst heq; exact hLe
+          | inr hmem => exact ihr r.tileHi hrR x hmem
+      exact aux phases 0 hDisj ph hPhMem
+    have hTLt : t < p.totalInnerTiles := Nat.lt_of_lt_of_le htHi hBoundHi
+    have hTP := hTileProp t hTLt
+    cases hF : phases.find? (fun x => x.tileLo ≤ t && t < x.tileHi) with
+    | none =>
+      have hNone := List.find?_eq_none.mp hF ph hPhMem
+      simp [htLo, htHi] at hNone
+    | some ph' =>
+      have hMem' := List.mem_of_find?_eq_some hF
+      have hPred' := List.find?_some hF
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hPred'
+      have hEq : ph' = ph := checkPhasesSortedDisjoint_unique phases 0 p.totalInnerTiles t hDisj ph' hMem' ph hPhMem hPred'.1 hPred'.2 htLo htHi
+      subst hEq
+      rw [hF] at hTP
+      dsimp only at hTP
+      rw [hUnmasked] at hTP
+      simp only [Bool.false_or] at hTP
+      exact twoPhase_interior_tile_all_active p t hTP
+
+-- ----------------------------------------------------------------------------
+-- 9B. Tiled PairBias Broadcast-Stride Index Correspondence
+-- ----------------------------------------------------------------------------
+
+/-- Stride specification for 4D / 3D shared-head / 3D shared-batch / 2D shared-BH PairBias. -/
+structure PairBiasStrideSpec where
+  B           : Nat
+  H           : Nat
+  N           : Nat
+  M           : Nat
+  strideB     : Nat
+  strideH     : Nat
+  strideQ     : Nat
+  strideK     : Nat
+  sharedBatch : Bool := false
+  sharedHead  : Bool := false
+  deriving Repr, DecidableEq, BEq
+
+def pairBiasAddr (s : PairBiasStrideSpec) (b h q k : Nat) : Nat :=
+  b * s.strideB + h * s.strideH + q * s.strideQ + k * s.strideK
+
+def pairBiasEffElems (s : PairBiasStrideSpec) : Nat :=
+  (if s.sharedBatch then 1 else s.B) *
+  (if s.sharedHead  then 1 else s.H) *
+  s.N * s.M
+
+/-- Exact broadcast-stride correspondence check for 4D `[B,H,N,M]`, 3D shared-head `[B,1,N,M]`/`[B,N,M]`,
+    3D shared-batch `[1,H,N,M]`, and 2D shared-BH `[N,M]` PairBias tensors. -/
+def validatePairBiasStrides (s : PairBiasStrideSpec) : Bool :=
+  (s.B > 0) && (s.H > 0) && (s.N > 0) && (s.M > 0) &&
+  (s.strideK == 1) &&
+  (s.strideQ == s.M) &&
+  (s.strideH == (if s.sharedHead then 0 else s.N * s.M)) &&
+  (s.strideB == (if s.sharedBatch then 0 else (if s.sharedHead then s.N * s.M else s.H * s.N * s.M)))
+
+/-- **Tiled PairBias Broadcast-Stride Soundness Theorem**:
+    Whenever `validatePairBiasStrides s = true`, for every in-bounds `(b, h, q, k)`:
+      1. `pairBiasAddr s b h q k` equals the exact canonical row-major offset of the
+         broadcasted tensor (`bEff * effH * N * M + hEff * N * M + q * M + k`),
+      2. Strictly in-bounds `< pairBiasEffElems s`,
+      3. When `sharedHead = true`, `pairBiasAddr s b h1 q k = pairBiasAddr s b h2 q k` for all `h1, h2`! -/
+theorem pairBias_stride_bounds_and_equiv (s : PairBiasStrideSpec)
+    (hValid : validatePairBiasStrides s = true) :
+    (∀ b h q k, b < s.B → h < s.H → q < s.N → k < s.M →
+      let bEff := if s.sharedBatch then 0 else b
+      let hEff := if s.sharedHead then 0 else h
+      let effH := if s.sharedHead then 1 else s.H
+      pairBiasAddr s b h q k = ((bEff * effH + hEff) * s.N + q) * s.M + k ∧
+      pairBiasAddr s b h q k < pairBiasEffElems s) ∧
+    (s.sharedHead = true → ∀ b h1 h2 q k, pairBiasAddr s b h1 q k = pairBiasAddr s b h2 q k) := by
+  unfold validatePairBiasStrides at hValid
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hValid
+  rcases hValid with ⟨⟨⟨⟨⟨⟨⟨hB, hH⟩, hN⟩, hM⟩, hSK⟩, hSQ⟩, hSH⟩, hSB⟩
+  constructor
+  · intro b h q k hb hh hq hk
+    dsimp only
+    unfold pairBiasAddr pairBiasEffElems
+    rw [hSK, hSQ, hSH, hSB, Nat.mul_one]
+    have hBound4 : ∀ (D0 D1 D2 D3 i0 i1 i2 i3 : Nat),
+        i0 < D0 → i1 < D1 → i2 < D2 → i3 < D3 →
+        ((i0 * D1 + i1) * D2 + i2) * D3 + i3 < D0 * D1 * D2 * D3 := by
+      intro D0 D1 D2 D3 i0 i1 i2 i3 hi0 hi1 hi2 hi3
+      have h1 : i0 * D1 + i1 < D0 * D1 := by
+        have hm := Nat.mul_le_mul_right D1 (Nat.succ_le_of_lt hi0)
+        rw [Nat.succ_mul] at hm; omega
+      have h2 : (i0 * D1 + i1) * D2 + i2 < D0 * D1 * D2 := by
+        have hm := Nat.mul_le_mul_right D2 (Nat.succ_le_of_lt h1)
+        rw [Nat.succ_mul] at hm; omega
+      have hm := Nat.mul_le_mul_right D3 (Nat.succ_le_of_lt h2)
+      rw [Nat.succ_mul] at hm; omega
+    cases hSBool : s.sharedBatch <;> cases hHBool : s.sharedHead <;> simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_mul, Nat.mul_zero, Nat.zero_add, Nat.add_zero, Nat.one_mul, Nat.mul_one]
+    · have hEq : b * (s.H * s.N * s.M) + h * (s.N * s.M) + q * s.M + k =
+                 ((b * s.H + h) * s.N + q) * s.M + k := by
+        simp only [Nat.add_mul, Nat.mul_assoc]
+      rw [hEq]; exact ⟨rfl, hBound4 s.B s.H s.N s.M b h q k hb hh hq hk⟩
+    · have hEq : b * (s.N * s.M) + q * s.M + k = (b * s.N + q) * s.M + k := by
+        simp only [Nat.add_mul, Nat.mul_assoc]
+      rw [hEq]
+      have h4 := hBound4 s.B 1 s.N s.M b 0 q k hb (by omega) hq hk
+      exact ⟨rfl, by simpa using h4⟩
+    · have hEq : h * (s.N * s.M) + q * s.M + k = (h * s.N + q) * s.M + k := by
+        simp only [Nat.add_mul, Nat.mul_assoc]
+      rw [hEq]
+      have h4 := hBound4 1 s.H s.N s.M 0 h q k (by omega) hh hq hk
+      exact ⟨rfl, by simpa using h4⟩
+    · have h4 := hBound4 1 1 s.N s.M 0 0 q k (by omega) (by omega) hq hk
+      simpa using h4
+  · intro hSh b h1 h2 q k
+    unfold pairBiasAddr
+    rw [hSH, hSh]
+    simp
+
+-- ----------------------------------------------------------------------------
+-- 9C. Cross-GEMM Compact 2D SMEM Handoff Bijection (`pack2D` / `_invert_smem_strided_2d`)
+-- ----------------------------------------------------------------------------
+
+/-- Compact 2D SMEM sub-tile packing map (`bean_mega_splitk.py` / `bean_mega_emit.py`):
+    maps tile-relative linear GMEM offset `rel = r * rowStride + c` to packed SMEM offset
+    `(rel / rowStride) * packedW + (rel % rowStride)`. -/
+def pack2D (rowStride packedW rel : Nat) : Nat :=
+  (rel / rowStride) * packedW + (rel % rowStride)
+
+/-- Exact inverse (`_invert_smem_strided_2d` in `bean_mega_emit.py`):
+    maps packed SMEM offset `p` back to tile-relative GMEM offset. -/
+def unpack2D (rowStride packedW packed : Nat) : Nat :=
+  (packed / packedW) * rowStride + (packed % packedW)
+
+/-- **Compact 2D SMEM Handoff Bijection Theorem**:
+    For ANY tile `[0, BM) × [0, BN)` with `BN ≤ packedW` and `BN ≤ rowStride`:
+    letting `rel = r * rowStride + c` for `r < BM, c < BN`:
+      1. `pack2D rowStride packedW rel = r * packedW + c`,
+      2. `pack2D rowStride packedW rel < BM * packedW` (strictly inside compact SMEM slice!),
+      3. `unpack2D rowStride packedW (pack2D rowStride packedW rel) = rel` (exact left-inverse!),
+      4. Injectivity: `pack2D (r1 * rowStride + c1) = pack2D (r2 * rowStride + c2) → r1 = r2 ∧ c1 = c2`! -/
+theorem compact2D_pack_unpack_bijection (BM BN rowStride packedW : Nat)
+    (hW : BN ≤ packedW) (hS : BN ≤ rowStride) :
+    (∀ r c, r < BM → c < BN →
+      let rel := r * rowStride + c
+      pack2D rowStride packedW rel = r * packedW + c ∧
+      pack2D rowStride packedW rel < BM * packedW ∧
+      unpack2D rowStride packedW (pack2D rowStride packedW rel) = rel) ∧
+    (∀ r1 c1 r2 c2, r1 < BM → c1 < BN → r2 < BM → c2 < BN →
+      pack2D rowStride packedW (r1 * rowStride + c1) =
+      pack2D rowStride packedW (r2 * rowStride + c2) →
+      r1 = r2 ∧ c1 = c2) := by
+  have hPackElem : ∀ r c, c < BN → pack2D rowStride packedW (r * rowStride + c) = r * packedW + c := by
+    intro r c hc
+    have hSPos : rowStride > 0 := by omega
+    have hcLtS : c < rowStride := Nat.lt_of_lt_of_le hc hS
+    unfold pack2D
+    have hDiv : (r * rowStride + c) / rowStride = r := by
+      rw [Nat.mul_comm, Nat.mul_add_div hSPos, Nat.div_eq_of_lt hcLtS, Nat.add_zero]
+    have hMod : (r * rowStride + c) % rowStride = c := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hcLtS]
+    rw [hDiv, hMod]
+  constructor
+  · intro r c hr hc
+    dsimp only
+    have hP := hPackElem r c hc
+    have hWPos : packedW > 0 := by omega
+    have hcLtW : c < packedW := Nat.lt_of_lt_of_le hc hW
+    have hBound : r * packedW + c < BM * packedW := by
+      have hm := Nat.mul_le_mul_right packedW (Nat.succ_le_of_lt hr)
+      rw [Nat.succ_mul] at hm; omega
+    have hUnp : unpack2D rowStride packedW (r * packedW + c) = r * rowStride + c := by
+      unfold unpack2D
+      have hDiv : (r * packedW + c) / packedW = r := by
+        rw [Nat.mul_comm, Nat.mul_add_div hWPos, Nat.div_eq_of_lt hcLtW, Nat.add_zero]
+      have hMod : (r * packedW + c) % packedW = c := by
+        rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hcLtW]
+      rw [hDiv, hMod]
+    exact ⟨hP, by rw [hP]; exact hBound, by rw [hP]; exact hUnp⟩
+  · intro r1 c1 r2 c2 _ hc1 _ hc2 heq
+    rw [hPackElem r1 c1 hc1, hPackElem r2 c2 hc2] at heq
+    have hWPos : packedW > 0 := by omega
+    have hc1W : c1 < packedW := Nat.lt_of_lt_of_le hc1 hW
+    have hc2W : c2 < packedW := Nat.lt_of_lt_of_le hc2 hW
+    have hd1 : (r1 * packedW + c1) / packedW = r1 := by
+      rw [Nat.mul_comm, Nat.mul_add_div hWPos, Nat.div_eq_of_lt hc1W, Nat.add_zero]
+    have hd2 : (r2 * packedW + c2) / packedW = r2 := by
+      rw [Nat.mul_comm, Nat.mul_add_div hWPos, Nat.div_eq_of_lt hc2W, Nat.add_zero]
+    have hm1 : (r1 * packedW + c1) % packedW = c1 := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hc1W]
+    have hm2 : (r2 * packedW + c2) % packedW = c2 := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hc2W]
+    exact ⟨by rw [← hd1, heq, hd2], by rw [← hm1, heq, hm2]⟩
+
+/-- Specification of one compact 2D SMEM handoff sub-tile slice inside a fusion group. -/
+structure Compact2DHandoffSpec where
+  bufferName   : String
+  tileRows     : Nat     -- BM
+  tileCols     : Nat     -- BN
+  packedW      : Nat     -- aligned packed row width (>= BN)
+  rowStride    : Nat     -- linear matrix row stride (>= BN)
+  elemBytes    : Nat
+  sliceOffset  : Nat     -- 16B-aligned SMEM offset
+  sliceBytes   : Nat     -- allocated SMEM bytes (>= BM * packedW * elemBytes)
+  maxSmemBytes : Nat
+  deriving Repr, DecidableEq, BEq
+
+def validateCompact2DHandoff (s : Compact2DHandoffSpec) : Bool :=
+  !s.bufferName.isEmpty &&
+  (s.tileRows > 0) &&
+  (s.tileCols > 0) &&
+  (s.tileCols ≤ s.packedW) &&
+  (s.tileCols ≤ s.rowStride) &&
+  (s.elemBytes > 0) &&
+  (s.sliceOffset % 16 == 0) &&
+  (s.tileRows * s.packedW * s.elemBytes ≤ s.sliceBytes) &&
+  (s.sliceOffset + s.sliceBytes ≤ s.maxSmemBytes)
+
+/-- Validate a group of compact 2D SMEM handoff slices, ensuring every slice is individually
+    valid AND all distinct slices are pairwise non-overlapping in SMEM! -/
+def validateCompact2DHandoffGroup (slices : List Compact2DHandoffSpec) : Bool :=
+  !slices.isEmpty &&
+  slices.all validateCompact2DHandoff &&
+  let indexed := (List.range slices.length).zip slices
+  indexed.all fun (i, a) =>
+    indexed.all fun (j, b) =>
+      (i == j) || !byteRangesOverlap a.sliceOffset (a.sliceOffset + a.sliceBytes)
+                                     b.sliceOffset (b.sliceOffset + b.sliceBytes)
+
+theorem validateCompact2DHandoff_sound (s : Compact2DHandoffSpec)
+    (h : validateCompact2DHandoff s = true) :
+    s.tileCols ≤ s.packedW ∧
+    s.tileCols ≤ s.rowStride ∧
+    s.tileRows * s.packedW * s.elemBytes ≤ s.sliceBytes ∧
+    s.sliceOffset + s.sliceBytes ≤ s.maxSmemBytes ∧
+    (∀ r c, r < s.tileRows → c < s.tileCols →
+      pack2D s.rowStride s.packedW (r * s.rowStride + c) < s.tileRows * s.packedW ∧
+      unpack2D s.rowStride s.packedW (pack2D s.rowStride s.packedW (r * s.rowStride + c)) = r * s.rowStride + c) ∧
+    (∀ r1 c1 r2 c2, r1 < s.tileRows → c1 < s.tileCols → r2 < s.tileRows → c2 < s.tileCols →
+      pack2D s.rowStride s.packedW (r1 * s.rowStride + c1) =
+      pack2D s.rowStride s.packedW (r2 * s.rowStride + c2) →
+      r1 = r2 ∧ c1 = c2) := by
+  unfold validateCompact2DHandoff at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hW⟩, hS⟩, _⟩, _⟩, hBytes⟩, hBudget⟩
+  have hBij := compact2D_pack_unpack_bijection s.tileRows s.tileCols s.rowStride s.packedW hW hS
+  exact ⟨hW, hS, hBytes, hBudget, fun r c hr hc => ⟨(hBij.1 r c hr hc).2.1, (hBij.1 r c hr hc).2.2⟩, hBij.2⟩
+
+-- Built-in P2-13 Positive & Adversarial Smoke Checks (`rfl`)
+private def smokeSplitKGood : SplitKPairCert := {
+  origNodeId := "gemm0", partialNodeId := "gemm0__splitk_partial",
+  reduceNodeId := "gemm0__splitk_reduce", workspaceBuf := "__sk_ws_gemm0",
+  splitK := 4, kDimValue := 130, strategy := .maskedTileFold,
+  slices := [
+    { splitIdx := 0, kStart := 0,   kEnd := 33 },
+    { splitIdx := 1, kStart := 33,  kEnd := 66 },
+    { splitIdx := 2, kStart := 66,  kEnd := 99 },
+    { splitIdx := 3, kStart := 99,  kEnd := 130 }
+  ],
+  reduceOrder := [0, 1, 2, 3],
+  partialUsesAtomic := false, reduceUsesAtomic := false,
+  hasPartialToReduceDep := true, epilogueStage := .postReduce,
+  partialAppliesNonlinearEpilogue := false, workspaceIsF32 := true
+}
+
+theorem smoke_p2_13_splitk_valid : validateSplitKPair smokeSplitKGood = true := rfl
+
+theorem smoke_p2_13_splitk_corrupted_order_rejected :
+    validateSplitKPair { smokeSplitKGood with reduceOrder := [0, 2, 1, 3] } = false := rfl
+
+theorem smoke_p2_13_splitk_overlap_rejected :
+    validateSplitKPair { smokeSplitKGood with
+      slices := [
+        { splitIdx := 0, kStart := 0,   kEnd := 40 },
+        { splitIdx := 1, kStart := 33,  kEnd := 66 },
+        { splitIdx := 2, kStart := 66,  kEnd := 99 },
+        { splitIdx := 3, kStart := 99,  kEnd := 130 }
+      ]
+    } = false := rfl
+
+theorem smoke_p2_13_splitk_pre_epilogue_rejected :
+    validateSplitKPair { smokeSplitKGood with epilogueStage := .preReduce } = false := rfl
+
+private def smokeTwoPhaseParams : TwoPhaseAttnParams := {
+  nLen := 256, mLen := 256, outerLo := 128, outerTile := 64, innerTile := 64,
+  dir := .kvInner, causal := true, causalOffset := 0, windowSize := 0, sinks := 0, hasCustomMask := false
+}
+
+theorem smoke_p2_13_twophase_valid :
+    validateTwoPhasePlan smokeTwoPhaseParams [
+      { tileLo := 0, tileHi := 2, isMasked := false },
+      { tileLo := 2, tileHi := 3, isMasked := true }
+    ] = true := rfl
+
+theorem smoke_p2_13_twophase_skip_active_rejected :
+    validateTwoPhasePlan smokeTwoPhaseParams [
+      { tileLo := 0, tileHi := 2, isMasked := false }
+    ] = false := rfl
+
+theorem smoke_p2_13_twophase_diag_unmasked_rejected :
+    validateTwoPhasePlan smokeTwoPhaseParams [
+      { tileLo := 0, tileHi := 3, isMasked := false }
+    ] = false := rfl
+
+theorem smoke_p2_13_compact2d_undersized_rejected :
+    validateCompact2DHandoff {
+      bufferName := "tmp", tileRows := 16, tileCols := 8, packedW := 4,
+      rowStride := 4096, elemBytes := 2, sliceOffset := 4096, sliceBytes := 512, maxSmemBytes := 49152
+    } = false := rfl
+
 end Bean.Verified.MegaSound

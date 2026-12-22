@@ -80,6 +80,7 @@ class TilingStrategy:
     tile_n: int = 64
     tile_k: int = 32
     split_k: int = 1
+    split_k_mode: str = "atomic"     # "atomic" | "workspace" | "deterministic"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -97,6 +98,7 @@ class TilingStrategy:
             tile_n=int(data.get("tile_n", data.get("BN", 64))),
             tile_k=int(data.get("tile_k", data.get("BK", 32))),
             split_k=int(data.get("split_k", 1)),
+            split_k_mode=str(data.get("split_k_mode", "atomic")),
         )
 
 
@@ -137,6 +139,13 @@ class ResidencyStrategy:
     smem_swizzle: int = 2            # XOR swizzle bit-width B (0..5)
     kv_buf_mode: str = "separate"    # "separate" | "shared" | "ring" | "double"
     buffer_reuse: str = "none"       # "none" | "smem" | "reg_frag" | "epilogue_alias"
+    # Bean v0.4 extensions (backward-compatible defaults)
+    contract_layout_mode: str = "auto"   # "auto" | "nn" | "nt" | "tn" | "tt"
+    smem_transpose_loads: bool = False
+    pair_bias_smem: bool = False
+    pair_bias_stages: int = 1
+    smem_handoff_policy: str = "auto"    # "auto" | "compact_2d" | "flat" | "disabled"
+    fp8_xor_swizzle: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -150,6 +159,12 @@ class ResidencyStrategy:
             smem_swizzle=int(data.get("smem_swizzle", 2)),
             kv_buf_mode=str(data.get("kv_buf_mode", "separate")),
             buffer_reuse=str(data.get("buffer_reuse", "none")),
+            contract_layout_mode=str(data.get("contract_layout_mode", "auto")),
+            smem_transpose_loads=bool(data.get("smem_transpose_loads", False)),
+            pair_bias_smem=bool(data.get("pair_bias_smem", False)),
+            pair_bias_stages=int(data.get("pair_bias_stages", 1)),
+            smem_handoff_policy=str(data.get("smem_handoff_policy", "auto")),
+            fp8_xor_swizzle=bool(data.get("fp8_xor_swizzle", False)),
         )
 
 
@@ -161,6 +176,8 @@ class VectorisationStrategy:
     unroll_factor: int = 2
     grid_stride: str = "exact"       # "exact" | "grid_stride_sm" | "grid_stride_2x" | "grid_stride_4x"
     packed_epilogue: bool = False
+    # Bean v0.4 extensions
+    fp8_vec_load_bits: int = 32      # 32 | 128
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -173,6 +190,7 @@ class VectorisationStrategy:
             unroll_factor=int(data.get("unroll_factor", 2)),
             grid_stride=str(data.get("grid_stride", "exact")),
             packed_epilogue=bool(data.get("packed_epilogue", False)),
+            fp8_vec_load_bits=int(data.get("fp8_vec_load_bits", 32)),
         )
 
 
@@ -185,6 +203,10 @@ class PipelineStrategy:
     ldmatrix_mode: str = "none"      # "none" | "x1" | "x2" | "x4" | "x4_trans"
     warp_specialised: bool = False
     tma_enabled: bool = False
+    # Bean v0.4 extensions
+    fp8_pipe_stages: int = 1         # 1..4
+    hopper_consumer_wgs: int = 0     # 0 (off) | 1..3 consumer warpgroups (sm_90a)
+    hopper_pingpong: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -198,6 +220,9 @@ class PipelineStrategy:
             ldmatrix_mode=str(data.get("ldmatrix_mode", "none")),
             warp_specialised=bool(data.get("warp_specialised", False)),
             tma_enabled=bool(data.get("tma_enabled", False)),
+            fp8_pipe_stages=int(data.get("fp8_pipe_stages", 1)),
+            hopper_consumer_wgs=int(data.get("hopper_consumer_wgs", 0)),
+            hopper_pingpong=bool(data.get("hopper_pingpong", False)),
         )
 
 
@@ -205,11 +230,15 @@ class PipelineStrategy:
 class InstructionStrategy:
     """Matrix/scalar ISA selection, FP contraction, and numerical fast-path flags."""
     mma_mode: str = "fma"            # "fma" | "wmma" | "tc_mma" | "wgmma" | "mfma"
-    mma_shape: str = "m16n8k16"      # "none" | "m16n8k8" | "m16n8k16" | "m16n8k32" | "m64n64k16" | "m64n128k16" | "m16n16k16" | "m32n32k8"
+    mma_shape: str = "m16n8k16"      # "none" | "m16n8k8" | "m16n8k16" | "m16n8k32" | "m16n8k64" | "m64n64k16" | "m64n128k16" | "m16n16k16" | "m32n32k8"
     fp_contract: str = "ieee"        # "ieee" | "fast" | "fma_contract"
     fast_exp2: bool = False
     lazy_rescale: bool = False
     hoisted_mask: bool = False
+    # Bean v0.4 extensions
+    fp8_scale_granularity: str = "tensor"  # "tensor" | "row" | "block_1x128" | "block_128x128"
+    fp8_epilogue_mode: str = "f32"         # "f32" | "bf16" | "fp8_e4m3_static" | "fp8_e4m3_dynamic_amax" | "fp8_e5m2_dynamic_amax"
+    blackwell_fp4_isa: str = "auto"        # "auto" | "tcgen05" | "mma_m16n8k64" | "portable"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -223,6 +252,9 @@ class InstructionStrategy:
             fast_exp2=bool(data.get("fast_exp2", False)),
             lazy_rescale=bool(data.get("lazy_rescale", False)),
             hoisted_mask=bool(data.get("hoisted_mask", False)),
+            fp8_scale_granularity=str(data.get("fp8_scale_granularity", "tensor")),
+            fp8_epilogue_mode=str(data.get("fp8_epilogue_mode", "f32")),
+            blackwell_fp4_isa=str(data.get("blackwell_fp4_isa", "auto")),
         )
 
 
@@ -236,6 +268,10 @@ class FusionAndOrderStrategy:
     persistent: bool = False
     sync_mode: str = "bar_sync"      # "bar_sync" | "warp_shfl" | "smem_tree" | "mbarrier"
     scan_strategy: str = "none"      # "none" | "blelloch" | "kogge_stone" | "decoupled_lookback" | "warp_scan"
+    # Bean v0.4 extensions
+    two_phase_causal: bool = False
+    multigpu_collective_algo: str = "auto"  # "auto" | "ring" | "tree" | "direct_p2p" | "host_staged"
+    multigpu_overlap_chunks: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -250,6 +286,9 @@ class FusionAndOrderStrategy:
             persistent=bool(data.get("persistent", False)),
             sync_mode=str(data.get("sync_mode", "bar_sync")),
             scan_strategy=str(data.get("scan_strategy", "none")),
+            two_phase_causal=bool(data.get("two_phase_causal", False)),
+            multigpu_collective_algo=str(data.get("multigpu_collective_algo", "auto")),
+            multigpu_overlap_chunks=int(data.get("multigpu_overlap_chunks", 1)),
         )
 
 
@@ -377,6 +416,8 @@ def _strategy_field_value(sched_ir: ScheduleIR, fld: str) -> Any:
         return t.BD
     if fld == "split_k":
         return t.split_k
+    if fld == "split_k_mode":
+        return t.split_k_mode
     if fld == "wave_size":
         return w.wave_size
     if fld == "warps":
@@ -395,6 +436,18 @@ def _strategy_field_value(sched_ir: ScheduleIR, fld: str) -> Any:
         return r.smem_swizzle
     if fld == "p_reuse":
         return "reg_frag" if r.buffer_reuse == "reg_frag" else "smem"
+    if fld == "contract_layout_mode":
+        return r.contract_layout_mode
+    if fld == "smem_transpose_loads":
+        return 1 if r.smem_transpose_loads else 0
+    if fld == "pair_bias_smem":
+        return 1 if r.pair_bias_smem else 0
+    if fld == "pair_bias_stages":
+        return r.pair_bias_stages
+    if fld == "smem_handoff_policy":
+        return r.smem_handoff_policy
+    if fld == "fp8_xor_swizzle":
+        return 1 if r.fp8_xor_swizzle else 0
     if fld == "vec_width":
         return v.vec_width
     if fld == "elems_per_thread":
@@ -407,14 +460,28 @@ def _strategy_field_value(sched_ir: ScheduleIR, fld: str) -> Any:
         if v.packed_epilogue or fo.epilogue_fusion == "smem_vec":
             return "smem_vec"
         return "direct"
+    if fld == "fp8_vec_load_bits":
+        return v.fp8_vec_load_bits
     if fld == "pipe_stages":
         return p.stages
+    if fld == "fp8_pipe_stages":
+        return p.fp8_pipe_stages
+    if fld == "hopper_consumer_wgs":
+        return p.hopper_consumer_wgs
+    if fld == "hopper_pingpong":
+        return 1 if p.hopper_pingpong else 0
     if fld == "mma_mode":
         return "tc_mma" if ins.mma_mode in ("tc_mma", "wgmma", "wmma", "mfma") else "fma"
     if fld == "mma_shape":
         return ins.mma_shape
     if fld == "math_mode":
         return "fast" if (ins.fp_contract == "fast" or ins.fast_exp2) else "ieee"
+    if fld == "fp8_scale_granularity":
+        return ins.fp8_scale_granularity
+    if fld == "fp8_epilogue_mode":
+        return ins.fp8_epilogue_mode
+    if fld == "blackwell_fp4_isa":
+        return ins.blackwell_fp4_isa
     if fld == "cta_order":
         if fo.cta_order in ("row", "swizzle2", "swizzle4", "swizzle8", "persistent", "rev_causal", "gqa_swizzle"):
             return fo.cta_order
@@ -425,6 +492,12 @@ def _strategy_field_value(sched_ir: ScheduleIR, fld: str) -> Any:
         if fo.persistent:
             return "persistent"
         return "row"
+    if fld == "two_phase_causal":
+        return 1 if fo.two_phase_causal else 0
+    if fld == "multigpu_collective_algo":
+        return fo.multigpu_collective_algo
+    if fld == "multigpu_overlap_chunks":
+        return fo.multigpu_overlap_chunks
     if fld == "reduce_mode":
         return "smem_tree" if fo.sync_mode == "smem_tree" else "warp_shfl"
     if fld == "prefetch":
@@ -456,9 +529,10 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
     bc = int(prim.get("tile_chunk", 32))
     bd = int(prim.get("head_dim_tile", 64))
     sk = int(prim.get("split_k", 1))
+    sk_mode = str(prim.get("split_k_mode", "atomic"))
     tiling = TilingStrategy(
         BM=tm, BN=tn, BK=tk, BD=bd, BR=br, BC=bc,
-        tile_m=tm, tile_n=tn, tile_k=tk, split_k=sk,
+        tile_m=tm, tile_n=tn, tile_k=tk, split_k=sk, split_k_mode=sk_mode,
     )
 
     # Warp
@@ -502,6 +576,12 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
         smem_swizzle=swz,
         kv_buf_mode="ring" if (family == "attention" and q_res == "reg") else "separate",
         buffer_reuse=buf_reuse,
+        contract_layout_mode=str(prim.get("contract_layout_mode", "auto")),
+        smem_transpose_loads=bool(int(prim.get("smem_transpose_loads", 0))) if "smem_transpose_loads" in prim else False,
+        pair_bias_smem=bool(int(prim.get("pair_bias_smem", 0))) if "pair_bias_smem" in prim else False,
+        pair_bias_stages=int(prim.get("pair_bias_stages", 1)),
+        smem_handoff_policy=str(prim.get("smem_handoff_policy", "auto")),
+        fp8_xor_swizzle=bool(int(prim.get("fp8_xor_swizzle", 0))) if "fp8_xor_swizzle" in prim else False,
     )
 
     # Vectorisation
@@ -516,6 +596,7 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
         unroll_factor=unroll,
         grid_stride=gmode,
         packed_epilogue=(ep_mode == "smem_vec"),
+        fp8_vec_load_bits=int(prim.get("fp8_vec_load_bits", 32)),
     )
 
     # Pipeline
@@ -531,6 +612,9 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
         ldmatrix_mode=ldmat,
         warp_specialised=False,
         tma_enabled=False,
+        fp8_pipe_stages=int(prim.get("fp8_pipe_stages", 1)),
+        hopper_consumer_wgs=int(prim.get("hopper_consumer_wgs", 0)),
+        hopper_pingpong=bool(int(prim.get("hopper_pingpong", 0))) if "hopper_pingpong" in prim else False,
     )
 
     # Instruction
@@ -543,6 +627,9 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
         fast_exp2=(math_m == "fast"),
         lazy_rescale=(family == "attention" and math_m == "fast"),
         hoisted_mask=(family == "attention" and br > 1),
+        fp8_scale_granularity=str(prim.get("fp8_scale_granularity", "tensor")),
+        fp8_epilogue_mode=str(prim.get("fp8_epilogue_mode", "f32")),
+        blackwell_fp4_isa=str(prim.get("blackwell_fp4_isa", "auto")),
     )
 
     # Fusion & Order
@@ -558,6 +645,9 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
         persistent=(cta_ord == "persistent"),
         sync_mode=sync_m,
         scan_strategy="none",
+        two_phase_causal=bool(int(prim.get("two_phase_causal", 0))) if "two_phase_causal" in prim else False,
+        multigpu_collective_algo=str(prim.get("multigpu_collective_algo", "auto")),
+        multigpu_overlap_chunks=int(prim.get("multigpu_overlap_chunks", 1)),
     )
 
     prog_name = getattr(getattr(typed, "program", None), "name", "")
@@ -1477,11 +1567,37 @@ def estimate_schedule_smem_bytes(
         bm = max(1, int(t.BM))
         bn = max(1, int(t.BN))
         bk = max(1, int(t.BK))
-        ab_bytes = stages * (bm * bk + bk * bn) * elem_b
-        ep_bytes = (bm * bn * 4) if (v.packed_epilogue or fo.epilogue_fusion == "smem_vec") else 0
-        if r.buffer_reuse == "epilogue_alias":
-            return max(ab_bytes, ep_bytes)
-        return ab_bytes + ep_bytes
+        ins = sched_ir.instruction
+        is_fp8_tile = (
+            (r.smem_prec or "").lower() in ("fp8", "f8e4m3", "f8e5m2")
+            or ins.mma_shape == "m16n8k32"
+            or ins.fp8_epilogue_mode.startswith("fp8_")
+            or int(p.fp8_pipe_stages) > 1
+        )
+        if is_fp8_tile:
+            fp8_stages = max(stages, int(p.fp8_pipe_stages))
+            ab_bytes = fp8_stages * (bm * bk + bk * bn) * 1
+            fp8_ep = (bm * bn) if ins.fp8_epilogue_mode.startswith("fp8_") else 0
+            amax_slot = 128 if ins.fp8_epilogue_mode.endswith("dynamic_amax") else 0
+            total_gemm = max(ab_bytes, fp8_ep) + amax_slot
+        else:
+            ab_bytes = stages * (bm * bk + bk * bn) * elem_b
+            ep_bytes = (bm * bn * 4) if (v.packed_epilogue or fo.epilogue_fusion == "smem_vec") else 0
+            if r.buffer_reuse == "epilogue_alias":
+                total_gemm = max(ab_bytes, ep_bytes)
+            else:
+                total_gemm = ab_bytes + ep_bytes
+        # Hopper consumer WG TMA/mbarrier metadata
+        if int(p.hopper_consumer_wgs) > 0:
+            total_gemm += max(1, stages) * 64
+        # Explicit cross-GEMM SMEM handoff staging overhead
+        if r.smem_handoff_policy == "compact_2d":
+            total_gemm += ((bm * bn * elem_b + 15) & ~15)
+        elif r.smem_handoff_policy == "flat":
+            wide_n = int(problem_dims["N"]) if (problem_dims and "N" in problem_dims) else bn
+            flat_elems = max(bm * bn, (bm - 1) * wide_n + bn)
+            total_gemm += ((flat_elems * elem_b + 15) & ~15)
+        return total_gemm
 
     if fam == "attention":
         br = max(1, int(t.BR))
@@ -1502,7 +1618,11 @@ def estimate_schedule_smem_bytes(
         p_bytes = (br * bc * 4) if r.buffer_reuse == "smem" else 0
         o_bytes = (br * bd * 4) if r.o_resident == "smem" else 0
         softmax_scratch = br * 8
-        return q_bytes + kv_bytes + p_bytes + o_bytes + softmax_scratch
+        pb_bytes = 0
+        if r.pair_bias_smem:
+            pb_stages = max(1, int(r.pair_bias_stages))
+            pb_bytes = pb_stages * br * (bc + 4) * 4
+        return q_bytes + kv_bytes + p_bytes + o_bytes + softmax_scratch + pb_bytes
 
     if fam in ("reduction", "scan"):
         if fo.sync_mode == "smem_tree" or fo.scan_strategy != "none":
@@ -1680,8 +1800,10 @@ def check_schedule_ir_legality(
     if int(v.unroll_factor) <= 0 or int(v.unroll_factor) > 16:
         add("INVALID_UNROLL_FACTOR", f"unroll_factor={v.unroll_factor} outside [1, 16]")
 
-    # 9. Split-K bounds
+    # 9. Split-K bounds & deterministic mode
     sk = int(t.split_k)
+    if t.split_k_mode not in ("atomic", "workspace", "deterministic"):
+        add("INVALID_SPLIT_K_MODE", f"split_k_mode={t.split_k_mode!r} not in ('atomic', 'workspace', 'deterministic')")
     if not _is_power_of_two(sk) or sk > 16:
         add("INVALID_SPLIT_K", f"split_k={sk} must be a power of two in [1, 16]")
     elif problem_dims and "K" in problem_dims and sk > 1:
@@ -1691,6 +1813,114 @@ def check_schedule_ir_legality(
                 "SPLIT_K_EXCEEDS_K_TILES",
                 f"split_k={sk} with BK={t.BK} requires K >= {sk * t.BK}, got K={k_dim}",
             )
+
+    # 10. Bean v0.4 Optimisation Capability & Resource Legality Gates
+    # 10a. Generalised contract layout & SMEM handoff validation
+    if r.contract_layout_mode not in ("auto", "nn", "nt", "tn", "tt"):
+        add("INVALID_CONTRACT_LAYOUT_MODE", f"contract_layout_mode={r.contract_layout_mode!r} invalid")
+    if r.smem_handoff_policy not in ("auto", "compact_2d", "flat", "disabled"):
+        add("INVALID_SMEM_HANDOFF_POLICY", f"smem_handoff_policy={r.smem_handoff_policy!r} invalid")
+
+    # 10b. Pattern-4 PairBias SMEM staging validation
+    if r.pair_bias_smem:
+        if int(r.pair_bias_stages) < 1 or int(r.pair_bias_stages) > 4:
+            add("INVALID_PAIR_BIAS_STAGES", f"pair_bias_stages={r.pair_bias_stages} outside [1, 4]")
+    elif int(r.pair_bias_stages) < 0 or int(r.pair_bias_stages) > 4:
+        add("INVALID_PAIR_BIAS_STAGES", f"pair_bias_stages={r.pair_bias_stages} outside [0, 4]")
+
+    # 10c. FP8 Tensor Core (`m16n8k32` requires sm_89+ / supports_fp8_mma)
+    if ins.fp8_scale_granularity not in ("tensor", "row", "block_1x128", "block_128x128"):
+        add("INVALID_FP8_SCALE_GRANULARITY", f"fp8_scale_granularity={ins.fp8_scale_granularity!r} invalid")
+    if ins.fp8_epilogue_mode not in ("f32", "bf16", "fp8_e4m3_static", "fp8_e4m3_dynamic_amax", "fp8_e5m2_dynamic_amax"):
+        add("INVALID_FP8_EPILOGUE_MODE", f"fp8_epilogue_mode={ins.fp8_epilogue_mode!r} invalid")
+    if int(v.fp8_vec_load_bits) not in (32, 128):
+        add("INVALID_FP8_VEC_LOAD_BITS", f"fp8_vec_load_bits={v.fp8_vec_load_bits} must be 32 or 128")
+    if int(p.fp8_pipe_stages) < 1 or int(p.fp8_pipe_stages) > 4:
+        add("INVALID_FP8_PIPE_STAGES", f"fp8_pipe_stages={p.fp8_pipe_stages} outside [1, 4]")
+
+    uses_native_fp8_mma = (
+        ins.mma_shape == "m16n8k32"
+        or (sprec in ("fp8", "f8e4m3", "f8e5m2") and mma in ("tc_mma", "wgmma"))
+    )
+    if uses_native_fp8_mma:
+        if not hw.supports_fp8_mma or (hw.backend == "cuda" and hw.compute_cap < 89):
+            add(
+                "UNSUPPORTED_FP8_MMA_M16N8K32",
+                f"Native FP8 m16n8k32 Tensor Core MMA requires sm_89+ (or CDNA3/RDNA4); unsupported on {hw.arch}",
+            )
+        if sched_ir.workload_family == "gemm":
+            if int(t.BK) < 32 or (int(t.BK) % 32) != 0:
+                add("FP8_MMA_TILE_K_MISALIGNED", f"FP8 m16n8k32 requires BK multiple of 32, got BK={t.BK}")
+            if int(w.warp_m) > 0 and (int(t.BM) < int(w.warp_m) * 16 or int(t.BM) % (int(w.warp_m) * 16) != 0):
+                add("FP8_WARP_M_MISALIGNED", f"FP8 BM={t.BM} must be a multiple of warp_m*16={w.warp_m * 16}")
+            if int(w.warp_n) > 0 and (int(t.BN) < int(w.warp_n) * 8 or int(t.BN) % (int(w.warp_n) * 8) != 0):
+                add("FP8_WARP_N_MISALIGNED", f"FP8 BN={t.BN} must be a multiple of warp_n*8={w.warp_n * 8}")
+            # Conservative register budget check for FP8 accumulators (especially 2-level block scaling)
+            wm_iters = max(1, int(t.BM) // max(1, int(w.warp_m) * 16))
+            wn_iters = max(1, int(t.BN) // max(1, int(w.warp_n) * 8))
+            acc_regs = wm_iters * wn_iters * 4 * (2 if ins.fp8_scale_granularity in ("block_1x128", "block_128x128") else 1)
+            est_fp8_regs = acc_regs + 4 * min(wm_iters, 2) + 2 * min(wn_iters, 2) + 40
+            if est_fp8_regs > hw.max_regs_per_thread or est_fp8_regs * thr > hw.max_regs_per_block:
+                add(
+                    "FP8_REG_BUDGET_EXCEEDED",
+                    f"FP8 tile requires ~{est_fp8_regs} regs/thr ({est_fp8_regs * thr} regs/CTA) exceeding {hw.arch} register file",
+                )
+
+    # 10d. Hopper sm_90a warp-group consumer WGs & ping-pong scheduling
+    arch_low = (hw.arch or "").lower()
+    if int(p.hopper_consumer_wgs) < 0 or int(p.hopper_consumer_wgs) > 3:
+        add("INVALID_HOPPER_CONSUMER_WGS", f"hopper_consumer_wgs={p.hopper_consumer_wgs} outside [0, 3]")
+    if int(p.hopper_consumer_wgs) > 0 or p.hopper_pingpong:
+        is_hopper_sm90a = (hw.backend == "cuda" and hw.compute_cap == 90 and arch_low.endswith("a") and hw.supports_wgmma)
+        if not is_hopper_sm90a:
+            add(
+                "UNSUPPORTED_HOPPER_SM90A_FEATURE",
+                f"Hopper consumer WGs ({p.hopper_consumer_wgs}) / pingpong ({p.hopper_pingpong}) require CUDA sm_90a; unsupported on {hw.arch}",
+            )
+        if int(p.hopper_consumer_wgs) > 0 and warps < int(p.hopper_consumer_wgs) * 4:
+            add(
+                "HOPPER_CONSUMER_WG_WARPS_TOO_FEW",
+                f"hopper_consumer_wgs={p.hopper_consumer_wgs} requires warps_per_cta >= {int(p.hopper_consumer_wgs) * 4}, got {warps}",
+            )
+        if p.hopper_pingpong and int(p.hopper_consumer_wgs) < 2:
+            add(
+                "HOPPER_PINGPONG_REQUIRES_2_CONSUMER_WGS",
+                f"hopper_pingpong requires hopper_consumer_wgs >= 2, got {p.hopper_consumer_wgs}",
+            )
+
+    # 10e. Blackwell FP4 ISA discrimination (`tcgen05` on sm_100a ONLY; `mma_m16n8k64` on sm_120a ONLY)
+    fp4_isa = (ins.blackwell_fp4_isa or "auto").lower()
+    if fp4_isa not in ("auto", "tcgen05", "mma_m16n8k64", "portable"):
+        add("INVALID_BLACKWELL_FP4_ISA", f"blackwell_fp4_isa={ins.blackwell_fp4_isa!r} invalid")
+    elif fp4_isa == "tcgen05":
+        # Datacenter Blackwell (sm_100 / sm_100a) ONLY; rejected on sm_120/sm_120a and <sm_100!
+        if hw.backend != "cuda" or hw.compute_cap >= 120 or hw.compute_cap < 100 or not hw.supports_nvfp4_mma:
+            code = "UNSUPPORTED_TCGEN05_ON_SM120" if (hw.backend == "cuda" and hw.compute_cap >= 120) else "UNSUPPORTED_TCGEN05"
+            add(
+                code,
+                f"Blackwell tcgen05 UMMA/TMEM FP4 requires datacenter Blackwell sm_100a (not sm_120a or <sm_100a); unsupported on {hw.arch}",
+            )
+        if sched_ir.workload_family == "gemm":
+            if int(t.BM) < 64 or int(t.BM) % 64 != 0 or int(t.BN) < 64 or int(t.BN) % 64 != 0:
+                add("TCGEN05_TILE_MN_MISALIGNED", f"tcgen05 requires BM,BN multiples of 64, got BM={t.BM}, BN={t.BN}")
+            if int(t.BK) < 64 or int(t.BK) % 64 != 0:
+                add("TCGEN05_TILE_K_MISALIGNED", f"tcgen05 FP4 requires BK multiple of 64, got BK={t.BK}")
+    elif fp4_isa == "mma_m16n8k64":
+        # Consumer Blackwell (sm_120 / sm_120a) ONLY; rejected on sm_100/sm_100a and <sm_120!
+        if hw.backend != "cuda" or hw.compute_cap < 120 or not hw.supports_nvfp4_mma:
+            code = "UNSUPPORTED_MMA_M16N8K64_ON_SM100" if (hw.backend == "cuda" and 100 <= hw.compute_cap < 120) else "UNSUPPORTED_MMA_M16N8K64"
+            add(
+                code,
+                f"Warp-level native FP4 mma_m16n8k64 requires consumer Blackwell sm_120a (not sm_100a or <sm_120a); unsupported on {hw.arch}",
+            )
+        if sched_ir.workload_family == "gemm" and (int(t.BK) < 64 or int(t.BK) % 64 != 0):
+            add("FP4_MMA_TILE_K_MISALIGNED", f"FP4 mma_m16n8k64 requires BK multiple of 64, got BK={t.BK}")
+
+    # 10f. Multi-GPU collective schedule validation
+    if fo.multigpu_collective_algo not in ("auto", "ring", "tree", "direct_p2p", "host_staged"):
+        add("INVALID_MULTIGPU_ALGO", f"multigpu_collective_algo={fo.multigpu_collective_algo!r} invalid")
+    if int(fo.multigpu_overlap_chunks) < 1 or int(fo.multigpu_overlap_chunks) > 32:
+        add("INVALID_MULTIGPU_OVERLAP_CHUNKS", f"multigpu_overlap_chunks={fo.multigpu_overlap_chunks} outside [1, 32]")
 
     return LegalityReport(
         legal=(len(viols) == 0),

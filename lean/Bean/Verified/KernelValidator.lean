@@ -1260,14 +1260,34 @@ def extractSrcLoadAddr (inputs : List ParamSpec) (parCoords : List (String × St
       | [] => .unknown
     else .unknown
 
-/-- Compute exact row-major prefix `AddrExpr` for an arbitrary-rank contraction operand
-    `tn[i_0, ..., i_{r-2}, :]` (handles rank 2, 3, 4, ... uniformly!). -/
+/-- Compute exact contraction operand `AddrExpr` for an arbitrary-rank contraction operand:
+    - Trailing `:` slice (`idxs.length + 1 == sh.length`): exact row-major prefix `AddrExpr`
+      (100% backward compatible with all existing trailing-K contracts).
+    - Non-trailing `:` slice (`idxs.length == sh.length` with a single `.absent` at `k_axis`
+      where `sh[k_axis] == kDim`): exact full row-major flat `AddrExpr` with `.coord kDim`
+      at `k_axis`, uniquely encoding the contraction axis and stride (rejecting axis swaps!). -/
 def extractSrcContractRowAddr (inputs : List ParamSpec) (parCoords : List (String × String))
-    (addrEnv : List (String × AddrExpr)) (tn : String) (idxs : List SrcMLExpr) : AddrExpr :=
+    (addrEnv : List (String × AddrExpr)) (tn : String) (idxs : List SrcMLExpr)
+    (kDim : String := "") : AddrExpr :=
   match findParamShape inputs tn with
   | some sh =>
     if idxs.length + 1 == sh.length then
       computeRowMajorAddr sh.dropLast (idxs.map (extractSrcMLAddrExpr inputs parCoords addrEnv))
+    else if idxs.length == sh.length then
+      let absentCount := (idxs.filter (fun ix => match ix with | .absent => true | _ => false)).length
+      if absentCount != 1 then .unknown
+      else
+        let axisOk := (sh.zip idxs).all fun (d, ix) =>
+          match ix with
+          | .absent => kDim.isEmpty || d == kDim
+          | _ => true
+        if !axisOk then .unknown
+        else
+          let aIdxs := (sh.zip idxs).map fun (d, ix) =>
+            match ix with
+            | .absent => .coord d
+            | _       => extractSrcMLAddrExpr inputs parCoords addrEnv ix
+          computeRowMajorAddr sh aIdxs
     else .unknown
   | none => .unknown
 
@@ -1314,9 +1334,9 @@ def extractSrcMLExpr (inputs : List ParamSpec) (parCoords : List (String × Stri
         goBinds ((nm, .localVar nm) :: curEnv) ((nm, ce) :: acc) rest
     let (cbs, env') := goBinds env [] bs
     .letExpr cbs (extractSrcMLExpr inputs parCoords addrEnv env' res)
-  | .contract ltn lidxs rtn ridxs _ =>
-    let lRow := extractSrcContractRowAddr inputs parCoords addrEnv ltn lidxs
-    let rRow := extractSrcContractRowAddr inputs parCoords addrEnv rtn ridxs
+  | .contract ltn lidxs rtn ridxs kDim =>
+    let lRow := extractSrcContractRowAddr inputs parCoords addrEnv ltn lidxs kDim
+    let rRow := extractSrcContractRowAddr inputs parCoords addrEnv rtn ridxs kDim
     .contract ltn lRow rtn rRow
   | .tuple _ => .unknown
 
@@ -1326,8 +1346,8 @@ def collectSrcExprContracts (inputs : List ParamSpec) (parCoords : List (String 
     (addrEnv : List (String × AddrExpr)) :
     SrcMLExpr → List (String × AddrExpr × String × AddrExpr × String)
   | .contract ltn lidxs rtn ridxs kDim =>
-    let lRow := extractSrcContractRowAddr inputs parCoords addrEnv ltn lidxs
-    let rRow := extractSrcContractRowAddr inputs parCoords addrEnv rtn ridxs
+    let lRow := extractSrcContractRowAddr inputs parCoords addrEnv ltn lidxs kDim
+    let rRow := extractSrcContractRowAddr inputs parCoords addrEnv rtn ridxs kDim
     [(ltn, lRow, rtn, rRow, kDim)]
   | .unop _ a => collectSrcExprContracts inputs parCoords addrEnv a
   | .binop _ l r =>
@@ -2251,6 +2271,38 @@ def isValidHelperLoop (kir : KProgram) (cEnv : List (String × CoordInfo))
     | _               => false
   | _, _, _ => false
 
+/-- Combine a strided tile-base offset containing `.tileOff d` with a matching tile-local step
+    `.localIdx _` (or `.localIdx _ * stride`), promoting `.tileOff d` to `.coord d` ONLY when
+    the stride matches identically (fail-closed on mismatched contraction strides!). -/
+def combineStridedTileAdd (al ar : AddrExpr) : AddrExpr :=
+  match al, ar with
+  -- Trailing K (stride 1): `(row + tileOff d) + localIdx _` -> `row + coord d`
+  | .add row (.tileOff d), .localIdx _ => .add row (.coord d)
+  | .tileOff d, .localIdx _            => .coord d
+  -- 2D non-trailing K: `(tileOff d * stride + free) + localIdx _ * stride` -> `coord d * stride + free`
+  | .add (.mul (.tileOff d) st1) free, .mul (.localIdx _) st2 =>
+    if addrExprEq st1 st2 then .add (.mul (.coord d) st1) free else .add al ar
+  -- 3D/4D non-trailing K (2D free suffix or 1D free suffix):
+  -- `((pref * dim d + tileOff d) * st + free) + localIdx _ * st` -> `(pref * dim d + coord d) * st + free`
+  | .add (.mul (.add (.mul pref (.dim d')) (.tileOff d)) st1) free, .mul (.localIdx _) st2 =>
+    if d == d' && addrExprEq st1 st2 then
+      .add (.mul (.add (.mul pref (.dim d')) (.coord d)) st1) free
+    else .add al ar
+  -- 4D non-trailing K with 2 trailing free dims (`A[b, :, m, n]`):
+  -- `(((pref * dim d + tileOff d) * d1 + i1) * d2 + i2) + localIdx _ * (d1 * d2)`
+  | .add (.mul (.add (.mul (.add (.mul pref (.dim d')) (.tileOff d)) d1) i1) d2) i2,
+    .mul (.localIdx _) (.mul d1' d2') =>
+    if d == d' && addrExprEq d1 d1' && addrExprEq d2 d2' then
+      .add (.mul (.add (.mul (.add (.mul pref (.dim d')) (.coord d)) d1) i1) d2) i2
+    else .add al ar
+  -- 3D non-trailing K at axis 0 (`A[:, m, n]`):
+  | .add (.mul (.add (.mul (.tileOff d) d1) i1) d2) i2,
+    .mul (.localIdx _) (.mul d1' d2') =>
+    if addrExprEq d1 d1' && addrExprEq d2 d2' then
+      .add (.mul (.add (.mul (.coord d) d1) i1) d2) i2
+    else .add al ar
+  | _, _ => .add al ar
+
 /-- Evaluate an executable `KExpr` memory offset into an authoritative symbolic `AddrExpr`! -/
 def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
     (arrCEnv : List ((String × List AddrExpr) × CoordInfo)) : KExpr → AddrExpr
@@ -2267,6 +2319,9 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
       | some (.flatRem [d])       => .coord d
       | some (.dimProd (d :: ds)) => ds.foldl (fun acc d' => .mul acc (.dim d')) (.dim d)
       | some (.addrVal a)         => a
+      | some (.tileBase d _)      => .tileOff d
+      | some (.tileOff _ _)       => .localIdx clean
+      | some .localOff            => .localIdx clean
       | _                         => .unknown
   | .arrayRef nm idxs =>
     match lookupArrEnv arrCEnv nm (idxs.map (evalKLocalIdx cEnv)) with
@@ -2289,7 +2344,7 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
       let ar := evalKAddrExpr kir cEnv arrCEnv (.var rv)
       match al, ar with
       | .unknown, _ | _, .unknown => .unknown
-      | _, _ => .add al ar
+      | _, _ => combineStridedTileAdd al ar
   | .binop "+" l r _ =>
     let vecLane : Option AddrExpr := match l, r with
       | .binop "*" (.var vv) (.litI w) _, .litI lane =>
@@ -2308,7 +2363,7 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
         let ar := evalKAddrExpr kir cEnv arrCEnv r
         match al, ar with
         | .unknown, _ | _, .unknown => .unknown
-        | _, _ => .add al ar
+        | _, _ => combineStridedTileAdd al ar
   | .binop "-" l r _ =>
     let al := evalKAddrExpr kir cEnv arrCEnv l
     let ar := evalKAddrExpr kir cEnv arrCEnv r
@@ -2467,6 +2522,8 @@ def evalKVecAddr (kir : KProgram) (cEnv : List (String × CoordInfo))
       let bAddr := evalKAddrExpr kir cEnv arrCEnv baseOff
       match bAddr with
       | .unknown => .unknown
+      | .const 0 => vCoord
+      | .add b (.const 0) => .add b vCoord
       | _ => .add bAddr vCoord
 
 /-- Extract the symbolic row `AddrExpr` from a 2D contraction offset `(row * kDim) + k0` or
@@ -2488,13 +2545,42 @@ def extractKDotRowAddr (kir : KProgram) (cEnv : List (String × CoordInfo))
   | .litI n => .const n
   | _ => .unknown
 
-/-- Extract the symbolic row `AddrExpr` from a 2D flat load address `(row * kDim) + coord kDim`. -/
+def addrHasCoord (d : String) : AddrExpr → Bool
+  | .coord d' => d == d'
+  | .add l r | .sub l r | .mul l r | .floorDiv l r | .mod l r => addrHasCoord d l || addrHasCoord d r
+  | .safeIdx _ a b => addrHasCoord d a || addrHasCoord d b
+  | .selectCmp _ cl cr t f => addrHasCoord d cl || addrHasCoord d cr || addrHasCoord d t || addrHasCoord d f
+  | .loadIdx _ a => addrHasCoord d a
+  | _ => false
+
+def addrHasUnresolvedLocal : AddrExpr → Bool
+  | .tileOff _ | .localIdx _ | .unknown => true
+  | .add l r | .sub l r | .mul l r | .floorDiv l r | .mod l r => addrHasUnresolvedLocal l || addrHasUnresolvedLocal r
+  | .safeIdx _ a b => addrHasUnresolvedLocal a || addrHasUnresolvedLocal b
+  | .selectCmp _ cl cr t f => addrHasUnresolvedLocal cl || addrHasUnresolvedLocal cr || addrHasUnresolvedLocal t || addrHasUnresolvedLocal f
+  | .loadIdx _ a => addrHasUnresolvedLocal a
+  | _ => false
+
+/-- Extract the canonical contraction operand `AddrExpr` from a flat load address:
+    - Trailing `kDim` (`row * dim kDim + coord kDim`): extracts `row` (backward compatible!).
+    - Non-trailing `kDim` (contains `.coord kDim` with zero unresolved `.tileOff`/`.localIdx`):
+      preserves the exact full flat `AddrExpr` (uniquely binding `k_axis` and exact stride!).
+    - Otherwise returns `.unknown` (fail-closed on mismatched contraction dim or corrupted stride!). -/
 def extractRowFromFlatAddr (kDim : String) : AddrExpr → AddrExpr
   | .add (.mul rowA (.dim kd)) (.coord kd') =>
-    if kd == kDim && kd' == kDim then rowA else .unknown
+    if kd == kDim && kd' == kDim && !addrHasUnresolvedLocal rowA then rowA
+    else if addrHasCoord kDim (.add (.mul rowA (.dim kd)) (.coord kd')) &&
+            !addrHasUnresolvedLocal (.add (.mul rowA (.dim kd)) (.coord kd')) then
+      .add (.mul rowA (.dim kd)) (.coord kd')
+    else .unknown
   | .add (.mul rowA (.const n)) (.coord kd') =>
-    if kd' == kDim && addrExprEq (dimSymToAddr kDim) (.const n) then rowA else .unknown
-  | _ => .unknown
+    if kd' == kDim && addrExprEq (dimSymToAddr kDim) (.const n) && !addrHasUnresolvedLocal rowA then rowA
+    else if addrHasCoord kDim (.add (.mul rowA (.const n)) (.coord kd')) &&
+            !addrHasUnresolvedLocal (.add (.mul rowA (.const n)) (.coord kd')) then
+      .add (.mul rowA (.const n)) (.coord kd')
+    else .unknown
+  | a =>
+    if addrHasCoord kDim a && !addrHasUnresolvedLocal a then a else .unknown
 
 /-- Check structural equality of two small index `KExpr`s (used solely to verify OOB bounds
     guards `select(idx >= 0, loadGmem(tn, idx), _)` match the exact same offset expression!). -/
@@ -2852,12 +2938,17 @@ def extractKIRValAssign (kir : KProgram) (st : KExtractState) (lhs : KExpr) (rhs
   match kExprVarName lhs with
   | none => st
   | some nm =>
-    -- 0. Register-resident Q fragment load (`_q_frag[kt][r] = select(..., loadGmemRaw(_Qh, ...), 0)`):
-    if nm == "_q_frag" then
+    -- 0. Register-resident Q/K/V/dO fragment load (`_q_frag*` = `select(..., loadGmemRaw(...), 0)`):
+    let isQFragName : Bool :=
+      nm == "_q_frag" ||
+      match nm.toList with
+      | '_' :: 'q' :: '_' :: 'f' :: 'r' :: 'a' :: 'g' :: '_' :: _ => true
+      | _ => false
+    if isQFragName then
       match extractRegQFragLoad kir coordEnv arrCoordEnv ptrEnv rhs with
       | some (qTn, qAddr) =>
         let qLoad := CanonMLExpr.load qTn qAddr
-        bindVal qLoad folds contracts p4ScoreExpr (("_q_frag", qLoad) :: smemEnv)
+        bindVal qLoad folds contracts p4ScoreExpr ((nm, qLoad) :: smemEnv)
       | none => st
     else
     -- 1. Check contraction accumulation (`acc = fma(a, b, acc)` or `acc = acc + a * b`)
@@ -3267,10 +3358,47 @@ def extractKIRStmt (kir : KProgram)
           let ce := CanonMLExpr.contract sA .unknown sB .unknown
           { st with arrEnv := bindAcc ce, seenTcBks := seenBks' }
       | none, some (fi, .sumVec d, dimSym) =>
-        match lookupAssoc smemEnv sA, lookupAssoc smemEnv sB with
+        let wOpt :=
+          if !regAF32.isEmpty then
+            match lookupArrEnv arrEnv regAF32 [.localIdx "__tc_grid_any"] with
+            | some we => some we
+            | none => (arrEnv.find? (fun p => p.1.1 == regAF32)).map Prod.snd
+          else lookupAssoc smemEnv sA
+        match wOpt, lookupAssoc smemEnv sB with
         | some wE, some vE =>
           let ce := CanonMLExpr.foldState fi (.sumVec d) 0
-          { st with arrEnv := bindAcc ce, folds := (.sumVec d, dimSym, [.binop .mul vE wE]) :: folds, seenTcBks := seenBks' }
+          let bodyE := match wE with
+            | .mask actCond wInner (.lit z) =>
+              if z == ⟨0, 1⟩ then .mask actCond (.binop .mul vE wInner) .absent
+              else .binop .mul vE wE
+            | _ => .binop .mul vE wE
+          { st with arrEnv := bindAcc ce, folds := (.sumVec d, dimSym, [bodyE]) :: folds, seenTcBks := seenBks' }
+        | _, _ =>
+          let ce := CanonMLExpr.contract sA .unknown sB .unknown
+          { st with arrEnv := bindAcc ce, seenTcBks := seenBks' }
+      | none, some (fi, .product [.sumVec d1, .sumVec d2], dimSym) =>
+        let wOpt :=
+          if !regAF32.isEmpty then
+            match lookupArrEnv arrEnv regAF32 [.localIdx "__tc_grid_any"] with
+            | some we => some we
+            | none => (arrEnv.find? (fun p => p.1.1 == regAF32)).map Prod.snd
+          else lookupAssoc smemEnv sA
+        let compIdx := match accArr.toList.reverse with | '1' :: '_' :: _ => 1 | _ => 0
+        match wOpt, lookupAssoc smemEnv sB with
+        | some wE, some vE =>
+          let ce := CanonMLExpr.foldState fi (.product [.sumVec d1, .sumVec d2]) compIdx
+          let bodyE := match wE with
+            | .mask actCond wInner (.lit z) =>
+              if z == ⟨0, 1⟩ then .mask actCond (.binop .mul wInner vE) .absent
+              else .binop .mul wE vE
+            | _ => .binop .mul wE vE
+          let folds' := match folds with
+            | (.product [.sumVec d1', .sumVec d2'], ds', [b0]) :: rest =>
+              if d1' == d1 && d2' == d2 && ds' == dimSym && compIdx == 1 then
+                (.product [.sumVec d1, .sumVec d2], dimSym, [b0, bodyE]) :: rest
+              else (.product [.sumVec d1, .sumVec d2], dimSym, [bodyE]) :: folds
+            | _ => (.product [.sumVec d1, .sumVec d2], dimSym, [bodyE]) :: folds
+          { st with arrEnv := bindAcc ce, folds := folds', seenTcBks := seenBks' }
         | _, _ =>
           let ce := CanonMLExpr.contract sA .unknown sB .unknown
           { st with arrEnv := bindAcc ce, seenTcBks := seenBks' }
@@ -3620,8 +3748,12 @@ def extractDivGuardsFromKExpr (dimArgs : List String) : KExpr → List (String �
     if dimArgs.contains d && w > 1 then [(d, w.toNat)] else []
   | _ => []
 
-/-- Lane-tag propagation for verifying exact per-lane identity in `KVecLoadPack` → `KVecStorePack`
-    and vectorised `KMonoidCombine` reductions! -/
+def extractDivGuardsWithMap (dimArgs : List String)
+    (divVarMap : List (String × List (String × Nat))) : KExpr → List (String × Nat)
+  | .var v => (lookupAssoc divVarMap v).getD []
+  | .binop "&&" l r _ =>
+    extractDivGuardsWithMap dimArgs divVarMap l ++ extractDivGuardsWithMap dimArgs divVarMap r
+  | e => extractDivGuardsFromKExpr dimArgs e
 inductive LaneTag where
   | scalar                           -- lane-independent scalar or broadcast value
   | lane (idx vw : Nat)              -- derived strictly from vector lane `idx < vw`
@@ -4250,9 +4382,7 @@ def auditKIRStmtVec (kir : KProgram)
       let stT := recStmts st tb
       { stT with coordEnv := st.coordEnv, activeDivs := st.activeDivs, deadTailVars := st.deadTailVars, activeGuards := st.activeGuards }
     else
-      let condDivs := match cond with
-        | .var v => (lookupAssoc st.divVarMap v).getD []
-        | _ => extractDivGuardsFromKExpr kir.dimArgs cond
+      let condDivs := extractDivGuardsWithMap kir.dimArgs st.divVarMap cond
       let deadT := disabledTailVarsFromGuard tailNames kir.dimArgs cond
       let cEnvT := match cond with
         | .binop "<" (.var v) (.var nv) _ =>
@@ -6459,5 +6589,121 @@ theorem validateMLOptEquiv_sound (origSrc optSrc : SrcMLProg)
     rw [List.any_eq_true] at hex
     rcases hex with ⟨pc, hpcMem, hpcCond⟩
     exact ⟨pc, hpcMem, fun aenv => contractEntryOptEq_sound aenv sc pc hpcCond⟩
+
+/-! ### 6. P2-13 Area 4: Generalised Transposed Contraction (`NN`/`NT`/`TN`/`TT`) Layout Validator -/
+
+/-- Matrix contraction layout mode (`N` = K trailing / row-major `[..., M, K]`; `T` = K non-trailing `[..., K, M]`). -/
+inductive ContractLayoutMode where
+  | NN   -- A[.., m, :] (trailing K) @ B[.., :, n] (non-trailing K)
+  | NT   -- A[.., m, :] (trailing K) @ B[.., n, :] (trailing K)
+  | TN   -- A[.., :, m] (non-trailing K) @ B[.., :, n] (non-trailing K)
+  | TT   -- A[.., :, m] (non-trailing K) @ B[.., n, :] (trailing K)
+  deriving DecidableEq, Repr, BEq
+
+/-- Complete specification of a generalised `contract()` operand pair across arbitrary rank
+    (2D, 3D, 4D) and arbitrary `lhsKAxis` / `rhsKAxis`, including coalesced SMEM transpose
+    and XOR swizzle parameters. -/
+structure GeneralContractLayoutSpec where
+  layoutMode      : ContractLayoutMode
+  lhsTensor       : String
+  lhsShape        : List String
+  lhsKAxis        : Nat
+  lhsEmittedKAxis : Nat             -- Actual axis traversed along K in lowered KIR/target!
+  lhsKStrideDims  : List String     -- Trailing dims after `lhsKAxis` (determines exact K stride!)
+  rhsTensor       : String
+  rhsShape        : List String
+  rhsKAxis        : Nat
+  rhsEmittedKAxis : Nat             -- Actual axis traversed along K in lowered KIR/target!
+  rhsKStrideDims  : List String     -- Trailing dims after `rhsKAxis`
+  kDim            : String
+  tileBK          : Nat := 16
+  tileBM          : Nat := 16
+  tileBN          : Nat := 16
+  swzMask         : Nat := 0
+  swzChunkPow2    : Nat := 0        -- `2^swzChunkPow2` chunks per row when swizzled
+  deriving DecidableEq, Repr, BEq
+
+def ContractLayoutMode.lhsKTrailing : ContractLayoutMode → Bool
+  | .NN | .NT => true
+  | .TN | .TT => false
+
+def ContractLayoutMode.rhsKTrailing : ContractLayoutMode → Bool
+  | .NT | .TT => true
+  | .NN | .TN => false
+
+/-- Validate a generalised NN/NT/TN/TT contraction layout across 2D/3D/4D shapes:
+    1. `lhsKAxis < lhsShape.length` and `rhsKAxis < rhsShape.length`,
+    2. `lhsShape[lhsKAxis] == kDim` and `rhsShape[rhsKAxis] == kDim`,
+    3. `lhsEmittedKAxis == lhsKAxis` and `rhsEmittedKAxis == rhsKAxis` (rejects axis swaps!),
+    4. Exact layout mode agreement (`NN`/`NT`/`TN`/`TT` matches trailing vs non-trailing axes),
+    5. Exact K-stride suffix `lhsKStrideDims == lhsShape.drop (lhsKAxis + 1)` and
+       `rhsKStrideDims == rhsShape.drop (rhsKAxis + 1)` (rejects mismatched contraction strides!),
+    6. Positive tile dimensions & valid XOR swizzle mask `< 2^swzChunkPow2`. -/
+def validateGeneralContractLayout (s : GeneralContractLayoutSpec) : Bool :=
+  !s.lhsTensor.isEmpty && !s.rhsTensor.isEmpty && !s.kDim.isEmpty &&
+  (s.lhsShape.length ≥ 2) && (s.rhsShape.length ≥ 2) &&
+  (s.lhsKAxis < s.lhsShape.length) && (s.rhsKAxis < s.rhsShape.length) &&
+  (s.lhsShape[s.lhsKAxis]? == some s.kDim) &&
+  (s.rhsShape[s.rhsKAxis]? == some s.kDim) &&
+  (s.lhsEmittedKAxis == s.lhsKAxis) &&
+  (s.rhsEmittedKAxis == s.rhsKAxis) &&
+  ((s.lhsKAxis + 1 == s.lhsShape.length) == s.layoutMode.lhsKTrailing) &&
+  ((s.rhsKAxis + 1 == s.rhsShape.length) == s.layoutMode.rhsKTrailing) &&
+  (s.lhsKStrideDims == s.lhsShape.drop (s.lhsKAxis + 1)) &&
+  (s.rhsKStrideDims == s.rhsShape.drop (s.rhsKAxis + 1)) &&
+  (s.tileBK > 0) && (s.tileBM > 0) && (s.tileBN > 0) &&
+  (s.swzMask == 0 || s.swzMask < 2 ^ s.swzChunkPow2)
+
+theorem validateGeneralContractLayout_sound (s : GeneralContractLayoutSpec)
+    (h : validateGeneralContractLayout s = true) :
+    s.lhsKAxis < s.lhsShape.length ∧
+    s.rhsKAxis < s.rhsShape.length ∧
+    s.lhsShape[s.lhsKAxis]? = some s.kDim ∧
+    s.rhsShape[s.rhsKAxis]? = some s.kDim ∧
+    s.lhsEmittedKAxis = s.lhsKAxis ∧
+    s.rhsEmittedKAxis = s.rhsKAxis ∧
+    s.lhsKStrideDims = s.lhsShape.drop (s.lhsKAxis + 1) ∧
+    s.rhsKStrideDims = s.rhsShape.drop (s.rhsKAxis + 1) ∧
+    s.tileBK > 0 ∧ s.tileBM > 0 ∧ s.tileBN > 0 ∧
+    (s.swzMask > 0 → s.swzMask < 2 ^ s.swzChunkPow2) := by
+  unfold validateGeneralContractLayout at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, hLAx⟩, hRAx⟩, hLDim⟩, hRDim⟩, hLEm⟩, hREm⟩, _⟩, _⟩, hLSt⟩, hRSt⟩, hBK⟩, hBM⟩, hBN⟩, hSwz⟩
+  refine ⟨hLAx, hRAx, hLDim, hRDim, hLEm, hREm, hLSt, hRSt, hBK, hBM, hBN, ?_⟩
+  intro hPos
+  cases hSwz with
+  | inl hZero => omega
+  | inr hLt => exact hLt
+
+/-- Connected KIR-level `reg_pack` validator: verifies BOTH `validateRegPackEpilogue` AND
+    that `kir` passes `checkKIRVecLanesTailsAndAtomics` and contains a `KVecStorePack`
+    targeting `spec.outputTensor` with exact width `spec.vecWidth`! -/
+def kStmtsHasVecStoreForD (tn : String) (vw : Nat) : Nat → List KStmt → Bool
+  | 0, _ => false
+  | d + 1, stmts =>
+    stmts.any fun s =>
+      match s with
+      | .vecStorePack t _ _ w vals _ _ _ => t == tn && w == vw && vals.length == vw
+      | .ifStmt _ _ tb eb => kStmtsHasVecStoreForD tn vw d tb || kStmtsHasVecStoreForD tn vw d eb
+      | .loop _ _ _ _ b _ _ _ _ _ => kStmtsHasVecStoreForD tn vw d b
+      | _ => false
+
+def validateRegPackKIR (src : SrcMLProg) (kir : KProgram) (spec : RegPackEpilogueSpec) : Bool :=
+  validateRegPackEpilogue spec &&
+  checkKIRVecLanesTailsAndAtomics src kir &&
+  kStmtsHasVecStoreForD spec.outputTensor spec.vecWidth 32 kir.body
+
+theorem validateRegPackKIR_sound (src : SrcMLProg) (kir : KProgram) (spec : RegPackEpilogueSpec)
+    (h : validateRegPackKIR src kir spec = true) :
+    spec.vecWidth = spec.packDType.lanes ∧
+    spec.vecWidth > 0 ∧
+    (∀ i, i < spec.vecWidth → spec.laneMapping[i]? = some i) ∧
+    spec.hasScalarTailFallback = true ∧
+    checkKIRVecLanesTailsAndAtomics src kir = true ∧
+    kStmtsHasVecStoreForD spec.outputTensor spec.vecWidth 32 kir.body = true := by
+  unfold validateRegPackKIR at h
+  simp only [Bool.and_eq_true] at h
+  have hE := validateRegPackEpilogue_sound spec h.1.1
+  exact ⟨hE.1, hE.2.1, hE.2.2.2.1, hE.2.2.2.2.2.1, h.1.2, h.2⟩
 
 end Bean.Verified

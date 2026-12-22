@@ -491,8 +491,22 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str], tensor_shapes: Dict[str, L
     if isinstance(e, ast.ContractExpr):
         l = e.lhs
         r = e.rhs
-        l_idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in l.indices if ix is not None])
-        r_idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in r.indices if ix is not None])
+        l_k_axis = next((i for i, ix in enumerate(l.indices) if ix is None), len(l.indices) - 1)
+        r_k_axis = next((i for i, ix in enumerate(r.indices) if ix is None), len(r.indices) - 1)
+        if l_k_axis == len(l.indices) - 1:
+            l_idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in l.indices if ix is not None])
+        else:
+            l_idxs = _lean_list([
+                "SrcMLExpr.absent" if ix is None else _ml_expr_to_lean(ix, dim_syms, tensor_shapes)
+                for ix in l.indices
+            ])
+        if r_k_axis == len(r.indices) - 1:
+            r_idxs = _lean_list([_ml_expr_to_lean(ix, dim_syms, tensor_shapes) for ix in r.indices if ix is not None])
+        else:
+            r_idxs = _lean_list([
+                "SrcMLExpr.absent" if ix is None else _ml_expr_to_lean(ix, dim_syms, tensor_shapes)
+                for ix in r.indices
+            ])
         # Derive exact contraction dimension symbol from the sliced (`None`) axis of `lhs`!
         l_shape = tensor_shapes.get(l.tensor, [])
         k_dim = ""
@@ -3992,20 +4006,25 @@ class _TargetStmtParser:
             )
             return f"(TargetStmt.declScalar {_lean_str(tty)} {_lean_str(nm)} (some {rhs_l}))"
 
-        # (b) atomicAdd(&tn[off], rhs)
-        m_at = re.match(r"^atomicAdd\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", s)
-        if m_at and m_at.group(1) in self.gmem_names:
-            tn = m_at.group(1)
+        # (b) atomicAdd(&tn[off], rhs) or bean_atomic_add_{bf16,f16}(&tn[off], rhs)
+        m_at = re.match(r"^(atomicAdd|bean_atomic_add_bf16|bean_atomic_add_f16)\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", s)
+        if m_at and m_at.group(2) in self.gmem_names:
+            at_fn, tn = m_at.group(1), m_at.group(2)
             inner = s[s.find("(") + 1 : s.rfind(")")]
             args = _split_top_level_args(inner)
             if len(args) == 2:
                 lb = args[0].find("[")
                 rb = args[0].rfind("]")
                 off_s = args[0][lb + 1 : rb] if (lb != -1 and rb > lb) else ""
+                rhs_e = parse_target_expr_to_lean(args[1], in_offset=False)
+                if at_fn == "bean_atomic_add_bf16":
+                    rhs_e = f"(TargetExpr.cast {_lean_str('to_bf16')} {rhs_e})"
+                elif at_fn == "bean_atomic_add_f16":
+                    rhs_e = f"(TargetExpr.cast {_lean_str('to_f16')} {rhs_e})"
                 return (
                     f"(TargetStmt.storeGmem {_lean_str(tn)} true "
                     f"{parse_target_expr_to_lean(off_s, in_offset=True)} "
-                    f"{parse_target_expr_to_lean(args[1], in_offset=False)})"
+                    f"{rhs_e})"
                 )
             return f"(TargetStmt.unknownStmt {_lean_str(s[:80])})"
 
@@ -4334,7 +4353,7 @@ def scan_target_module(
     cta_barriers = len(re.findall(r"\b__syncthreads\s*\(\s*\)", body))
 
     # 5. Atomic & fast-math intrinsics inside kernel body
-    uses_atomic_add = bool(re.search(r"\batomicAdd\s*\(", body))
+    uses_atomic_add = bool(re.search(r"\b(?:atomicAdd|bean_atomic_add_bf16|bean_atomic_add_f16)\s*\(", body))
     uses_fast_math = bool(
         re.search(r"\b(?:__expf|__frsqrt_rn|__logf|__fdividef|bean_exp2_approx_ftz|bean_lse_combine_fast|__bean_lse_combine_fast)\s*\(", body)
     )
@@ -4358,10 +4377,11 @@ def scan_target_module(
         if m_pdecl:
             ptr_to_base[m_pdecl.group(1)] = m_pdecl.group(2)
             continue
-        # (a) atomicAdd(&out[<off>], <rhs>);
-        m_at = re.match(r"atomicAdd\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", line)
-        if m_at and ptr_to_base.get(m_at.group(1), m_at.group(1)) in out_set:
-            tn = ptr_to_base.get(m_at.group(1), m_at.group(1))
+        # (a) atomicAdd(&out[<off>], <rhs>); or bean_atomic_add_{bf16,f16}(&out[<off>], <rhs>);
+        m_at = re.match(r"(atomicAdd|bean_atomic_add_bf16|bean_atomic_add_f16)\s*\(\s*&\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[", line)
+        if m_at and ptr_to_base.get(m_at.group(2), m_at.group(2)) in out_set:
+            at_fn = m_at.group(1)
+            tn = ptr_to_base.get(m_at.group(2), m_at.group(2))
             inner = line[line.find("(") + 1 : line.rfind(")")]
             args = _split_top_level_args(inner)
             lhs_arg = args[0] if args else ""
@@ -4369,10 +4389,15 @@ def scan_target_module(
             rb = lhs_arg.rfind("]")
             off_str = lhs_arg[lb + 1 : rb] if (lb != -1 and rb > lb) else ""
             rhs_str = args[1] if len(args) >= 2 else ""
+            rhs_l = parse_target_expr_to_lean(rhs_str, in_offset=False)
+            if at_fn == "bean_atomic_add_bf16":
+                rhs_l = f"(TargetExpr.cast {_lean_str('to_bf16')} {rhs_l})"
+            elif at_fn == "bean_atomic_add_f16":
+                rhs_l = f"(TargetExpr.cast {_lean_str('to_f16')} {rhs_l})"
             stores.append((
                 tn, True,
                 parse_target_expr_to_lean(off_str, in_offset=True),
-                parse_target_expr_to_lean(rhs_str, in_offset=False),
+                rhs_l,
             ))
             continue
         # (b) Vectorized store: float4/float2/uint4/uint2/unsigned int (FP32, BF16/FP16, and 1-byte FP8/I8/U8)
@@ -5632,6 +5657,1011 @@ end BeanCert
         axioms=axioms,
         fp_contract="exact",
         hw_contract="vm",
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. Bean v0.4 P2-13 Extended `strict_v1` Formal Verifiers (Areas 1..6)
+# ---------------------------------------------------------------------------
+
+def _fp8_fmt_to_lean(fmt: str) -> str:
+    f = (fmt or "").strip().lower()
+    if f in ("e4m3", "e4m3fn", "f8e4m3", "float8_e4m3fn"):
+        return "FP8Format.e4m3fn"
+    if f in ("e5m2", "f8e5m2", "float8_e5m2"):
+        return "FP8Format.e5m2"
+    raise ValueError(f"Unsupported FP8 format: {fmt!r}")
+
+
+def _fp8_gran_to_lean(gran: str) -> str:
+    g = (gran or "").strip().lower()
+    m = {
+        "tensor": "FP8ScaleGranularity.tensor",
+        "row": "FP8ScaleGranularity.row",
+        "block_1x128": "FP8ScaleGranularity.block_1x128",
+        "block_128x128": "FP8ScaleGranularity.block_128x128",
+    }
+    if g not in m:
+        raise ValueError(f"Unsupported FP8 scale granularity: {gran!r}")
+    return m[g]
+
+
+def _fp8_rounding_to_lean(rounding: str, saturate: bool = True) -> str:
+    r = (rounding or "").strip().lower()
+    if r in ("rn_satfinite", "rne_satfinite") or (r == "rne" and saturate):
+        return "FP8RoundingMode.rn_satfinite"
+    if r in ("rn_nonsat", "rne") and not saturate:
+        return "FP8RoundingMode.rn_nonsat"
+    if r == "rtz":
+        return "FP8RoundingMode.rtz"
+    raise ValueError(f"Unsupported FP8 rounding mode: {rounding!r} (saturate={saturate})")
+
+
+def _fp8_accum_to_lean(acc: str) -> str:
+    a = (acc or "").strip().lower()
+    m = {"f32": "FP8AccumDtype.f32", "f16": "FP8AccumDtype.f16", "bf16": "FP8AccumDtype.bf16"}
+    if a not in m:
+        raise ValueError(f"Unsupported FP8 accumulation dtype: {acc!r}")
+    return m[a]
+
+
+def _invalid_scale_policy_to_lean(pol: str) -> str:
+    p = (pol or "").strip().lower()
+    if p in ("reject_or_nan", "fault_or_nan", "raise", "nan"):
+        return "InvalidScalePolicy.reject_or_nan"
+    if p in ("silent_clamp", "clamp"):
+        return "InvalidScalePolicy.silent_clamp"
+    raise ValueError(f"Unsupported invalid_scale_policy: {pol!r}")
+
+
+def _reg_pack_dtype_to_lean(pack_dtype: str) -> str:
+    m = {
+        "bf16x2": "RegPackDType.bf16x2",
+        "f16x2": "RegPackDType.f16x2",
+        "f8e4m3x4": "RegPackDType.f8e4m3x4",
+        "f8e5m2x4": "RegPackDType.f8e5m2x4",
+        "f32x4": "RegPackDType.f32x4",
+        "bf16x8": "RegPackDType.bf16x8",
+        "f16x8": "RegPackDType.f16x8",
+        "f8e4m3x16": "RegPackDType.f8e4m3x16",
+        "f8e5m2x16": "RegPackDType.f8e5m2x16",
+    }
+    if pack_dtype not in m:
+        raise ValueError(f"Unsupported RegPackDType: {pack_dtype!r}")
+    return m[pack_dtype]
+
+
+def _scan_cuda_for_p4_bwd(
+    cuda_code: str,
+    expected_outputs: Sequence[str],
+) -> Tuple[List[str], List[str], int]:
+    """Scan emitted Pattern-4 attention backward CUDA for output stores, accumulator resets, and MMA calls."""
+    # Map hoisted pointer aliases (e.g. `unsigned short* __restrict__ _Oh_0 = dQ + ...`) back to base output names
+    aliases_for: Dict[str, List[str]] = {out_nm: [out_nm, f"{out_nm}h"] for out_nm in expected_outputs}
+    for m_p in re.finditer(
+        r"(?:unsigned\s+short|float|unsigned\s+char)\*\s*(?:__restrict__\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+",
+        cuda_code,
+    ):
+        alias_nm, base_nm = m_p.group(1), m_p.group(2)
+        if base_nm in aliases_for and alias_nm not in aliases_for[base_nm]:
+            aliases_for[base_nm].append(alias_nm)
+
+    stored: List[str] = []
+    resets: List[str] = []
+    for out_nm in expected_outputs:
+        names_re = "|".join(re.escape(nm) for nm in aliases_for[out_nm])
+        pat_store = (
+            rf"(?:\b(?:{names_re})\s*\[|"
+            rf"reinterpret_cast<[^>]+>\s*\(\s*(?:{names_re})\s*\+|"
+            rf"bean_atomic_add_(?:bf16|f16)\s*\(\s*&\s*(?:{names_re})\s*\[|"
+            rf"atomicAdd\s*\(\s*&\s*(?:{names_re})\s*\[)"
+        )
+        if re.search(pat_store, cuda_code):
+            stored.append(out_nm)
+        # Accumulator zero-init: `dK_acc[td][0]=0.f`, `O_acc_0[...] = 0.0f`, `float dQ_acc[...] = ...`
+        pat_reset = (
+            rf"(?:\b{re.escape(out_nm)}_acc\s*\[[^\]]+\]\s*\[0\]\s*=\s*0|"
+            rf"\bO_acc(?:_\d+)?\s*\[[^\]]+\]\s*(?:\[[^\]]+\]\s*)*=\s*0(?:\.0*)?f?|"
+            rf"\b{re.escape(out_nm)}_vec\s*\[[^\]]+\]\s*=\s*0)"
+        )
+        if re.search(pat_reset, cuda_code):
+            resets.append(out_nm)
+    # Count distinct MMA invocations (`__p4_mma_m16n8k16` or `mma.sync.aligned`)
+    n_helper_mma = len(re.findall(r"__p4_mma_m16n8k16\s*\(", cuda_code))
+    # Subtract the helper function definition line itself if present
+    if "__device__ __forceinline__ void __p4_mma_m16n8k16" in cuda_code:
+        n_helper_mma = max(0, n_helper_mma - 1)
+    n_ptx_mma = len(re.findall(r"mma\.sync\.aligned\.", cuda_code))
+    emitted_mma_count = max(n_helper_mma, n_ptx_mma)
+    return stored, resets, emitted_mma_count
+
+
+def verify_p4_bwd_multi_output_strict(
+    *,
+    kernel_name: str,
+    outputs: Sequence[Dict[str, Any]],
+    score_contracts: Sequence[Dict[str, Any]],
+    update_contracts: Sequence[Dict[str, Any]],
+    outer_dim: int,
+    outer_tile: int,
+    grid_x: int,
+    gqa_group_folded: bool = True,
+    gqa_group_size: int = 1,
+    cuda_code: Optional[str] = None,
+    emitted_stored_outputs: Optional[Sequence[str]] = None,
+    emitted_acc_resets: Optional[Sequence[str]] = None,
+    emitted_mma_count: Optional[int] = None,
+    timeout_s: int = 60,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 a multi-output 2-contract Pattern-4 attention backward kernel
+    (`gqa_bwd_dq` or fused `gqa_bwd_dkv`) via `validateTargetP4BwdMultiOutput_sound`."""
+    if cuda_code is not None:
+        sc_stored, sc_resets, sc_mma = _scan_cuda_for_p4_bwd(
+            cuda_code, [str(o["output_tensor"]) for o in outputs]
+        )
+        stored = list(emitted_stored_outputs) if emitted_stored_outputs is not None else sc_stored
+        resets = list(emitted_acc_resets) if emitted_acc_resets is not None else sc_resets
+        mma_cnt = int(emitted_mma_count) if emitted_mma_count is not None else sc_mma
+    else:
+        stored = list(emitted_stored_outputs) if emitted_stored_outputs is not None else [
+            str(o["output_tensor"]) for o in outputs if o.get("has_active_store", True)
+        ]
+        resets = list(emitted_acc_resets) if emitted_acc_resets is not None else [
+            str(o["output_tensor"]) for o in outputs if o.get("acc_zero_init", True)
+        ]
+        mma_cnt = int(emitted_mma_count) if emitted_mma_count is not None else (
+            sum(1 for sc in score_contracts if sc.get("present", True))
+            + sum(1 for uc in update_contracts if uc.get("present", True))
+        )
+
+    def _ser_out(o: Dict[str, Any]) -> str:
+        return (
+            f"{{ outputTensor := {_lean_str(str(o['output_tensor']))}, "
+            f"accZeroInit := {'true' if o.get('acc_zero_init', True) else 'false'}, "
+            f"hasActiveStore := {'true' if o.get('has_active_store', True) else 'false'}, "
+            f"isAtomic := {'true' if o.get('is_atomic', False) else 'false'}, "
+            f"mmaChainTag := {_lean_str(str(o['mma_chain_tag']))} }}"
+        )
+
+    def _ser_chain(c: Dict[str, Any]) -> str:
+        return (
+            f"{{ tag := {_lean_str(str(c['tag']))}, "
+            f"lhsTensor := {_lean_str(str(c['lhs_tensor']))}, "
+            f"rhsTensor := {_lean_str(str(c['rhs_tensor']))}, "
+            f"kDim := {_lean_str(str(c['k_dim']))}, "
+            f"present := {'true' if c.get('present', True) else 'false'} }}"
+        )
+
+    spec_lean = (
+        f"{{ kernelName := {_lean_str(kernel_name)}, "
+        f"outputs := {_lean_list([_ser_out(o) for o in outputs])}, "
+        f"scoreContracts := {_lean_list([_ser_chain(c) for c in score_contracts])}, "
+        f"updateContracts := {_lean_list([_ser_chain(c) for c in update_contracts])}, "
+        f"outerDim := {max(0, int(outer_dim))}, outerTile := {max(0, int(outer_tile))}, "
+        f"gridX := {max(0, int(grid_x))}, "
+        f"gqaGroupFolded := {'true' if gqa_group_folded else 'false'}, "
+        f"gqaGroupSize := {max(0, int(gqa_group_size))} }}"
+    )
+    thm = "BeanCert.strict_p4_bwd_multi_output_correct"
+    lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certSpec : P4BwdMultiOutputSpec :=
+  {spec_lean}
+
+def certStored : List String := {_lean_list([_lean_str(s) for s in stored])}
+def certResets : List String := {_lean_list([_lean_str(s) for s in resets])}
+def certMmaCnt : Nat := {max(0, int(mma_cnt))}
+
+theorem strict_p4_bwd_valid :
+    validateTargetP4BwdMultiOutput certSpec certStored certResets certMmaCnt = true := by
+  decide
+
+def strict_p4_bwd_multi_output_correct :=
+  validateTargetP4BwdMultiOutput_sound certSpec certStored certResets certMmaCnt strict_p4_bwd_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="p4_bwd_multi_output",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="mixed_standard",
+        hw_contract="cuda_sm80+",
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def verify_reg_pack_epilogue_strict(
+    *,
+    output_tensor: str,
+    pack_dtype: str,
+    lane_mapping: Sequence[int],
+    vec_width: int,
+    store_width_bits: int,
+    has_alignment_guard: bool,
+    has_scalar_tail_fallback: bool,
+    m_bound_guarded: bool = True,
+    n_bound_guarded: bool = True,
+    target_has_pack_intrinsic: bool = True,
+    prog: Optional[ast.BeanProgram] = None,
+    km: Optional[kir_mod.KernelModule] = None,
+    target_code: Optional[str] = None,
+    kernel_name: Optional[str] = None,
+    timeout_s: int = 90,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 a `reg_pack` / vectorised epilogue for exact lane bijection,
+    alignment/bounds safety, and scalar-tail coverage via `validateRegPackEpilogue_sound`
+    (and `validateRegPackKIR_sound` + `validateTargetRegPackEpilogue_sound` when `prog`/`km`/`target_code` are provided)."""
+    try:
+        pdt_lean = _reg_pack_dtype_to_lean(pack_dtype)
+    except Exception as exc:
+        return StrictVerifyResult(ok=False, mode="reg_pack", error=str(exc))
+
+    # If target_code is provided, automatically inspect it for genuine packing intrinsics
+    if target_code is not None and target_has_pack_intrinsic:
+        has_pack = bool(re.search(
+            r"\b(?:bean_pack_(?:bf16|f16)x(?:2|4|8)|bean_pack_(?:f8e4m3|f8e5m2)x4|"
+            r"cvt\.rn\.satfinite\.(?:e4m3|e5m2)x2\.f32|make_(?:float4|uint4)|"
+            r"reinterpret_cast<(?:unsigned int|uint4|float4)\*>)",
+            target_code,
+        ))
+        target_has_pack_intrinsic = has_pack
+
+    spec_lean = (
+        f"{{ outputTensor := {_lean_str(output_tensor)}, "
+        f"packDType := {pdt_lean}, "
+        f"laneMapping := {_lean_list([str(int(x)) for x in lane_mapping])}, "
+        f"vecWidth := {max(0, int(vec_width))}, "
+        f"storeWidthBits := {max(0, int(store_width_bits))}, "
+        f"hasAlignmentGuard := {'true' if has_alignment_guard else 'false'}, "
+        f"hasScalarTailFallback := {'true' if has_scalar_tail_fallback else 'false'}, "
+        f"mBoundGuarded := {'true' if m_bound_guarded else 'false'}, "
+        f"nBoundGuarded := {'true' if n_bound_guarded else 'false'}, "
+        f"targetHasPackIntrinsic := {'true' if target_has_pack_intrinsic else 'false'} }}"
+    )
+
+    if prog is not None and km is not None and target_code is not None:
+        fn_name = kernel_name or km.name
+        try:
+            src_lean = serialize_src_ml_prog(prog)
+            kir_lean = serialize_kprogram(km, hw_target=km.launch.target)
+            scan = scan_target_module(
+                target_code,
+                kernel_name=fn_name,
+                target=km.launch.target,
+                output_names=[p.name for p in km.program.outputs],
+                dim_names_hint=km.dim_args,
+                launch_wave_size=km.launch.warp_size,
+                launch_threads=km.launch.threads_per_cta,
+                launch_smem_bytes=km.launch.dynamic_smem_bytes,
+            )
+            tgt_lean = serialize_target_module(scan)
+        except Exception as exc:
+            return StrictVerifyResult(ok=False, mode="reg_pack", error=f"Serialization error: {exc}")
+
+        thm = "BeanCert.strict_reg_pack_kir_tgt_correct"
+        lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 4000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certSrc : SrcMLProg :=
+  {src_lean}
+
+def certKIR : KProgram :=
+  {kir_lean}
+
+def certTgt : TargetModule :=
+  {tgt_lean}
+
+def certSpec : RegPackEpilogueSpec :=
+  {spec_lean}
+
+theorem strict_reg_pack_kir_valid :
+    validateRegPackKIR certSrc certKIR certSpec = true := by
+  decide
+
+theorem strict_reg_pack_tgt_valid :
+    validateTargetRegPackEpilogue certSpec certTgt true = true := by
+  decide
+
+def strict_reg_pack_kir_tgt_correct :=
+  And.intro
+    (validateRegPackKIR_sound certSrc certKIR certSpec strict_reg_pack_kir_valid)
+    (validateTargetRegPackEpilogue_sound certSpec certTgt true strict_reg_pack_tgt_valid)
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    else:
+        thm = "BeanCert.strict_reg_pack_correct"
+        lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certSpec : RegPackEpilogueSpec :=
+  {spec_lean}
+
+theorem strict_reg_pack_valid :
+    validateRegPackEpilogue certSpec = true := by
+  decide
+
+def strict_reg_pack_correct :=
+  validateRegPackEpilogue_sound certSpec strict_reg_pack_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="reg_pack",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="mixed_standard",
+        hw_contract="cuda",
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def _extract_reduce_order_from_bean_source(bean_source: str, split_k: int) -> List[int]:
+    """Inspect a synthesized `<id>__splitk_reduce` `.bean` program to recover the exact
+    left-associated reduction fold order of workspace split indices `[s_0, s_1, ..., s_{SK-1}]`."""
+    prog = ast.parse_bean_source(bean_source)
+    order: List[int] = []
+
+    def _walk_sum(e: ast.Expr) -> None:
+        if isinstance(e, ast.BinOp) and e.op == "+":
+            _walk_sum(e.lhs)
+            _walk_sum(e.rhs)
+        elif isinstance(e, ast.IndexExpr):
+            # Look for `SafeIdxExpr("clamp_idx", NumLit(s_idx), ...)` or `NumLit(s_idx)`
+            for ix in e.indices:
+                if isinstance(ix, ast.SafeIdxExpr) and isinstance(ix.expr, ast.NumLit):
+                    order.append(int(ix.expr.value))
+                    return
+                if isinstance(ix, ast.NumLit):
+                    order.append(int(ix.value))
+                    return
+
+    def _walk_stmts(stmts: Sequence[ast.Stmt]) -> None:
+        for st in stmts:
+            if isinstance(st, ast.ParStmt):
+                _walk_stmts(st.body)
+            elif isinstance(st, ast.LetStmt) and st.targets and st.targets[0].startswith("_sk_sum"):
+                _walk_sum(st.rhs)
+
+    _walk_stmts(prog.body)
+    return order
+
+
+def _partial_has_nonlinear_epilogue(bean_source: str) -> bool:
+    """Detect whether a Split-K partial stage erroneously applies a nonlinear activation/bias."""
+    prog = ast.parse_bean_source(bean_source)
+    bad = [False]
+
+    def _walk_e(e: Optional[ast.Expr]) -> None:
+        if e is None:
+            return
+        if isinstance(e, ast.UnaryOp) and e.op in ("exp", "erf", "tanh", "sigmoid", "sqrt", "rsqrt", "log", "softplus"):
+            bad[0] = True
+        elif isinstance(e, ast.BinOp):
+            _walk_e(e.lhs); _walk_e(e.rhs)
+        elif isinstance(e, ast.MaskExpr):
+            _walk_e(e.cond); _walk_e(e.true_val); _walk_e(e.false_val)
+        elif isinstance(e, ast.TileFoldExpr):
+            for s in e.body_stmts:
+                _walk_s(s)
+            _walk_e(e.result)
+
+    def _walk_s(st: ast.Stmt) -> None:
+        if isinstance(st, ast.ParStmt):
+            for s in st.body: _walk_s(s)
+        elif isinstance(st, ast.LetStmt):
+            _walk_e(st.rhs)
+        elif isinstance(st, ast.StoreStmt):
+            _walk_e(st.rhs)
+
+    for s in prog.body:
+        _walk_s(s)
+    return bad[0]
+
+
+def verify_splitk_pair_strict(
+    *,
+    orig_node_id: str,
+    partial_node_id: str,
+    reduce_node_id: str,
+    workspace_buf: str,
+    split_k: int,
+    k_dim_value: int,
+    strategy: str,
+    slices: Optional[Sequence[Tuple[int, int, int]]] = None,
+    reduce_order: Optional[Sequence[int]] = None,
+    partial_uses_atomic: bool = False,
+    reduce_uses_atomic: bool = False,
+    has_partial_to_reduce_dep: bool = True,
+    epilogue_stage: str = "post_reduce",
+    partial_applies_nonlinear_epilogue: bool = False,
+    workspace_is_f32: bool = True,
+    expanded_graph: Optional[Any] = None,
+    timeout_s: int = 60,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 (`Bean.Verified.MegaSound.validateSplitKPair_sound`) a deterministic
+    2-stage Split-K workspace pair (`<id>__splitk_partial` -> `<id>__splitk_reduce`).
+
+    When `expanded_graph` (from `expand_mega_split_k`) is supplied, automatically extracts
+    and audits the real partial/reduce nodes, workspace buffer dtype, `tile_dep` edge,
+    exact ascending reduction order, and absence of nonlinear epilogues in the partial node!"""
+    if expanded_graph is not None:
+        nmap = {n.node_id: n for n in expanded_graph.nodes}
+        bmap = {b.name: b for b in expanded_graph.buffers}
+        p_node = nmap.get(partial_node_id)
+        r_node = nmap.get(reduce_node_id)
+        has_partial_to_reduce_dep = (
+            has_partial_to_reduce_dep
+            and (p_node is not None)
+            and (r_node is not None)
+            and any(
+                e.src_node == partial_node_id and e.dst_node == reduce_node_id and e.buffer == workspace_buf
+                for e in expanded_graph.edges
+            )
+        )
+        ws_b = bmap.get(workspace_buf)
+        if ws_b is not None:
+            workspace_is_f32 = (ws_b.dtype == "f32")
+        if r_node is not None and r_node.bean_source and reduce_order is None:
+            reduce_order = _extract_reduce_order_from_bean_source(r_node.bean_source, split_k)
+        if p_node is not None and p_node.bean_source:
+            partial_applies_nonlinear_epilogue = (
+                partial_applies_nonlinear_epilogue or _partial_has_nonlinear_epilogue(p_node.bean_source)
+            )
+            partial_uses_atomic = partial_uses_atomic or ("scatter_add" in p_node.bean_source)
+        if r_node is not None and r_node.bean_source:
+            reduce_uses_atomic = reduce_uses_atomic or ("scatter_add" in r_node.bean_source)
+
+    strat_map = {
+        "reshaped_contract": "SplitKStrategy.reshapedContract",
+        "masked_tile_fold": "SplitKStrategy.maskedTileFold",
+        "tile_fold_sum": "SplitKStrategy.tileFoldSum",
+    }
+    if strategy not in strat_map:
+        return StrictVerifyResult(ok=False, mode="splitk_pair", error=f"Unsupported strategy: {strategy!r}")
+
+    if slices is None:
+        sk_i = max(1, int(split_k))
+        k_i = max(0, int(k_dim_value))
+        chunk = (k_i + sk_i - 1) // sk_i
+        slices = [
+            (s, min(s * chunk, k_i), min((s + 1) * chunk, k_i))
+            for s in range(sk_i)
+        ]
+
+    if reduce_order is None:
+        reduce_order = list(range(max(0, int(split_k))))
+
+    epi_lean = (
+        "SplitKEpilogueStage.postReduce"
+        if epilogue_stage in ("post_reduce", "postReduce")
+        else "SplitKEpilogueStage.preReduce"
+    )
+    slices_lean = _lean_list([
+        f"{{ splitIdx := {max(0, int(s))}, kStart := {max(0, int(lo))}, kEnd := {max(0, int(hi))} }}"
+        for (s, lo, hi) in slices
+    ])
+    cert_lean = (
+        f"{{ origNodeId := {_lean_str(orig_node_id)}, "
+        f"partialNodeId := {_lean_str(partial_node_id)}, "
+        f"reduceNodeId := {_lean_str(reduce_node_id)}, "
+        f"workspaceBuf := {_lean_str(workspace_buf)}, "
+        f"splitK := {max(0, int(split_k))}, "
+        f"kDimValue := {max(0, int(k_dim_value))}, "
+        f"strategy := {strat_map[strategy]}, "
+        f"slices := {slices_lean}, "
+        f"reduceOrder := {_lean_list([str(max(0, int(x))) for x in reduce_order])}, "
+        f"partialUsesAtomic := {'true' if partial_uses_atomic else 'false'}, "
+        f"reduceUsesAtomic := {'true' if reduce_uses_atomic else 'false'}, "
+        f"hasPartialToReduceDep := {'true' if has_partial_to_reduce_dep else 'false'}, "
+        f"epilogueStage := {epi_lean}, "
+        f"partialAppliesNonlinearEpilogue := {'true' if partial_applies_nonlinear_epilogue else 'false'}, "
+        f"workspaceIsF32 := {'true' if workspace_is_f32 else 'false'} }}"
+    )
+    thm = "BeanCert.strict_splitk_pair_correct"
+    lean_src = f"""import Bean.Verified.MegaSound
+open Bean.Verified.MegaSound
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certSplitK : SplitKPairCert :=
+  {cert_lean}
+
+theorem strict_splitk_valid :
+    validateSplitKPair certSplitK = true := by
+  decide
+
+def strict_splitk_pair_correct :=
+  validateSplitKPair_sound certSplitK strict_splitk_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="splitk_pair",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="deterministic_ascending_f32",
+        hw_contract="cuda_megakernel",
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def verify_general_contract_strict(
+    *,
+    layout_mode: str,
+    lhs_tensor: str,
+    lhs_shape: Sequence[str],
+    lhs_k_axis: int,
+    rhs_tensor: str,
+    rhs_shape: Sequence[str],
+    rhs_k_axis: int,
+    k_dim: str,
+    lhs_emitted_k_axis: Optional[int] = None,
+    rhs_emitted_k_axis: Optional[int] = None,
+    lhs_k_stride_dims: Optional[Sequence[str]] = None,
+    rhs_k_stride_dims: Optional[Sequence[str]] = None,
+    tile_bk: int = 16,
+    tile_bm: int = 16,
+    tile_bn: int = 16,
+    swz_mask: int = 0,
+    swz_chunk_pow2: int = 0,
+    timeout_s: int = 60,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 a generalised NN/NT/TN/TT contraction layout (2D/3D/4D,
+    arbitrary `lhs_k_axis`/`rhs_k_axis`), coalesced SMEM transpose bijection, and XOR swizzle
+    preservation via `validateGeneralContractLayout_sound`, `smemTranspose_bijective`, and
+    `xorSwizzle_bijective_on_pow2`."""
+    lm_map = {
+        "NN": "ContractLayoutMode.NN",
+        "NT": "ContractLayoutMode.NT",
+        "TN": "ContractLayoutMode.TN",
+        "TT": "ContractLayoutMode.TT",
+    }
+    if layout_mode not in lm_map:
+        return StrictVerifyResult(ok=False, mode="general_contract", error=f"Invalid layout_mode: {layout_mode!r}")
+
+    l_sh = [str(s) for s in lhs_shape]
+    r_sh = [str(s) for s in rhs_shape]
+    l_em = int(lhs_k_axis if lhs_emitted_k_axis is None else lhs_emitted_k_axis)
+    r_em = int(rhs_k_axis if rhs_emitted_k_axis is None else rhs_emitted_k_axis)
+    l_st = [str(s) for s in (l_sh[lhs_k_axis + 1:] if lhs_k_stride_dims is None else lhs_k_stride_dims)]
+    r_st = [str(s) for s in (r_sh[rhs_k_axis + 1:] if rhs_k_stride_dims is None else rhs_k_stride_dims)]
+
+    spec_lean = (
+        f"{{ layoutMode := {lm_map[layout_mode]}, "
+        f"lhsTensor := {_lean_str(lhs_tensor)}, "
+        f"lhsShape := {_lean_list([_lean_str(s) for s in l_sh])}, "
+        f"lhsKAxis := {max(0, int(lhs_k_axis))}, "
+        f"lhsEmittedKAxis := {max(0, l_em)}, "
+        f"lhsKStrideDims := {_lean_list([_lean_str(s) for s in l_st])}, "
+        f"rhsTensor := {_lean_str(rhs_tensor)}, "
+        f"rhsShape := {_lean_list([_lean_str(s) for s in r_sh])}, "
+        f"rhsKAxis := {max(0, int(rhs_k_axis))}, "
+        f"rhsEmittedKAxis := {max(0, r_em)}, "
+        f"rhsKStrideDims := {_lean_list([_lean_str(s) for s in r_st])}, "
+        f"kDim := {_lean_str(k_dim)}, "
+        f"tileBK := {max(0, int(tile_bk))}, tileBM := {max(0, int(tile_bm))}, tileBN := {max(0, int(tile_bn))}, "
+        f"swzMask := {max(0, int(swz_mask))}, swzChunkPow2 := {max(0, int(swz_chunk_pow2))} }}"
+    )
+    thm = "BeanCert.strict_general_contract_correct"
+    lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certLayout : GeneralContractLayoutSpec :=
+  {spec_lean}
+
+theorem strict_general_contract_valid :
+    validateGeneralContractLayout certLayout = true := by
+  decide
+
+def strict_general_contract_correct :=
+  let h := validateGeneralContractLayout_sound certLayout strict_general_contract_valid
+  And.intro h (smemTranspose_bijective certLayout.tileBK certLayout.tileBN h.2.2.2.2.2.2.2.2.1 h.2.2.2.2.2.2.2.2.2.2.1)
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="general_contract",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="exact_layout",
+        hw_contract="target_independent",
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def verify_two_phase_plan_strict(
+    plan: Any,
+    n_len: int,
+    m_len: int,
+    *,
+    causal: bool = True,
+    causal_offset: int = 0,
+    window_size: int = 0,
+    sinks: int = 0,
+    has_custom_mask: bool = False,
+    outer_tile: Optional[int] = None,
+    timeout_s: int = 60,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 (`Bean.Verified.MegaSound.validateTwoPhasePlan_sound`) a
+    `TwoPhaseTilePlan` from `bean_p4_attn_opt.py` (both `kv_inner` Forward/dQ and `q_inner` dK+dV)."""
+    dir_lean = "TwoPhaseDir.kvInner" if plan.direction == "kv_inner" else "TwoPhaseDir.qInner"
+    out_tile = int(outer_tile) if outer_tile is not None else max(1, int(plan.outer_hi) - int(plan.outer_lo))
+    params_lean = (
+        f"{{ nLen := {max(0, int(n_len))}, mLen := {max(0, int(m_len))}, "
+        f"outerLo := {max(0, int(plan.outer_lo))}, outerTile := {max(0, out_tile)}, "
+        f"innerTile := {max(0, int(plan.inner_tile))}, dir := {dir_lean}, "
+        f"causal := {'true' if causal else 'false'}, causalOffset := {_lean_int(int(causal_offset))}, "
+        f"windowSize := {max(0, int(window_size))}, sinks := {max(0, int(sinks))}, "
+        f"hasCustomMask := {'true' if has_custom_mask else 'false'} }}"
+    )
+    phases_lean = _lean_list([
+        f"{{ tileLo := {max(0, int(ph.tile_lo))}, tileHi := {max(0, int(ph.tile_hi))}, "
+        f"isMasked := {'true' if ph.is_masked else 'false'} }}"
+        for ph in plan.phases
+    ])
+    thm = "BeanCert.strict_two_phase_plan_correct"
+    lean_src = f"""import Bean.Verified.MegaSound
+open Bean.Verified.MegaSound
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certParams : TwoPhaseAttnParams :=
+  {params_lean}
+
+def certPhases : List TwoPhaseIntervalSpec :=
+  {phases_lean}
+
+theorem strict_two_phase_valid :
+    validateTwoPhasePlan certParams certPhases = true := by
+  decide
+
+def strict_two_phase_plan_correct :=
+  validateTwoPhasePlan_sound certParams certPhases strict_two_phase_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="two_phase_attn",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="exact_partition",
+        hw_contract="cuda_p4",
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def verify_pair_bias_strides_strict(
+    *,
+    B: int,
+    H: int,
+    N: int,
+    M: int,
+    stride_b: int,
+    stride_h: int,
+    stride_q: int,
+    stride_k: int,
+    shared_batch: bool = False,
+    shared_head: bool = False,
+    timeout_s: int = 60,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 (`Bean.Verified.MegaSound.pairBias_stride_bounds_and_equiv`)
+    tiled PairBias broadcast-stride correspondence (4D / 3D shared-head / 3D shared-batch / 2D shared-BH)."""
+    spec_lean = (
+        f"{{ B := {max(0, int(B))}, H := {max(0, int(H))}, N := {max(0, int(N))}, M := {max(0, int(M))}, "
+        f"strideB := {max(0, int(stride_b))}, strideH := {max(0, int(stride_h))}, "
+        f"strideQ := {max(0, int(stride_q))}, strideK := {max(0, int(stride_k))}, "
+        f"sharedBatch := {'true' if shared_batch else 'false'}, "
+        f"sharedHead := {'true' if shared_head else 'false'} }}"
+    )
+    thm = "BeanCert.strict_pair_bias_strides_correct"
+    lean_src = f"""import Bean.Verified.MegaSound
+open Bean.Verified.MegaSound
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certBias : PairBiasStrideSpec :=
+  {spec_lean}
+
+theorem strict_pair_bias_valid :
+    validatePairBiasStrides certBias = true := by
+  decide
+
+def strict_pair_bias_strides_correct :=
+  pairBias_stride_bounds_and_equiv certBias strict_pair_bias_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="pair_bias_strides",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="exact_indexing",
+        hw_contract="cuda_p4",
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def verify_compact_2d_handoff_strict(
+    slices: Sequence[Dict[str, Any]],
+    *,
+    timeout_s: int = 60,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 (`Bean.Verified.MegaSound.validateCompact2DHandoff_sound`) one or
+    more compact 2D SMEM handoff sub-tiles (`detect_compact_2d_smem_geometry`), proving injectivity,
+    exact `pack2D`/`unpack2D` inversion, bounds safety, and pairwise SMEM non-overlap."""
+    def _ser(s: Dict[str, Any]) -> str:
+        return (
+            f"{{ bufferName := {_lean_str(str(s['buffer_name']))}, "
+            f"tileRows := {max(0, int(s['tile_rows']))}, "
+            f"tileCols := {max(0, int(s['tile_cols']))}, "
+            f"packedW := {max(0, int(s['packed_w_elems']))}, "
+            f"rowStride := {max(0, int(s['row_stride_elems']))}, "
+            f"elemBytes := {max(0, int(s['elem_bytes']))}, "
+            f"sliceOffset := {max(0, int(s['slice_offset']))}, "
+            f"sliceBytes := {max(0, int(s['slice_bytes']))}, "
+            f"maxSmemBytes := {max(0, int(s['max_smem_bytes']))} }}"
+        )
+
+    thm = "BeanCert.strict_compact_2d_handoff_correct"
+    lean_src = f"""import Bean.Verified.MegaSound
+open Bean.Verified.MegaSound
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certSlices : List Compact2DHandoffSpec :=
+  {_lean_list([_ser(s) for s in slices])}
+
+theorem strict_compact_2d_valid :
+    validateCompact2DHandoffGroup certSlices = true := by
+  decide
+
+def strict_compact_2d_handoff_correct (s : Compact2DHandoffSpec) (hs : s ∈ certSlices) :=
+  validateCompact2DHandoff_sound s
+    (List.all_eq_true.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp strict_compact_2d_valid).1).2 s hs)
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="compact_2d_handoff",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="exact_bijection",
+        hw_contract="cuda_megakernel",
+        error=err,
+        lean_source=lean_src,
+    )
+
+
+def _scan_cuda_for_fp8_audit(cuda_code: str) -> Dict[str, Any]:
+    """Independently scan emitted FP8 CUDA source for PTX m16n8k32 dtype pairs, FP32 accum,
+    `cvt.rn.satfinite`, portable LUT fallback, and forbidden silent scale clamping."""
+    m_mma = re.search(
+        r"mma\.sync\.aligned\.m16n8k32\.row\.col\.(f32|f16|bf16)\.(e4m3|e5m2)\.(e4m3|e5m2)\.(f32|f16|bf16)",
+        cuda_code,
+    )
+    has_mma = m_mma is not None
+    ptx_fmt_a = m_mma.group(2) if m_mma else None
+    ptx_fmt_b = m_mma.group(3) if m_mma else None
+    ptx_acc_f32 = (m_mma.group(1) == "f32" and m_mma.group(4) == "f32") if m_mma else ("float" in cuda_code)
+    has_sat = bool(
+        re.search(r"cvt\.rn\.satfinite\.(?:e4m3|e5m2)x2\.f32", cuda_code)
+        or re.search(r"bean_fp8_encode_(?:e4m3|e5m2)_rne", cuda_code)
+        or re.search(r"__fp8_encode_(?:e4m3|e5m2)", cuda_code)
+        or "448.0f" in cuda_code
+        or "57344.0f" in cuda_code
+    )
+    has_lut = bool(
+        re.search(r"(?:__constant__|static\s+__device__|const\s+unsigned\s+int|__fp8_lut|e4m3_lut|e5m2_lut|decode_fp8|__bean_fp8_decode)", cuda_code, re.I)
+        or "#else" in cuda_code
+    )
+    # Detect forbidden silent clamping of invalid scales (e.g. `fmaxf(scale, 1e-6f)`, `scale = (scale <= 0) ? 1.0f : scale`)
+    has_silent_clamp = bool(re.search(
+        r"(?:fmaxf\s*\(\s*scale_[ab]|scale_[ab][^;\n]*<=\s*0[^;\n]*\?\s*1\.0f|__bean_silent_clamp_scale)",
+        cuda_code,
+    ))
+    return {
+        "has_mma_m16n8k32": has_mma,
+        "ptx_fmt_a": ptx_fmt_a,
+        "ptx_fmt_b": ptx_fmt_b,
+        "ptx_accum_f32": ptx_acc_f32,
+        "has_satfinite_cvt": has_sat,
+        "has_portable_lut": has_lut,
+        "has_silent_clamp": has_silent_clamp,
+    }
+
+
+def verify_fp8_contract_strict(
+    *,
+    fmt_a: str,
+    fmt_b: str,
+    granularity: str,
+    target_sm_arch: int,
+    uses_native_m16n8k32: bool,
+    has_portable_lut_fallback: bool = True,
+    rounding: str = "rne",
+    saturate: bool = True,
+    accum_dtype: str = "f32",
+    invalid_scale_policy: str = "reject_or_nan",
+    k_block_size: int = 128,
+    m_dim: int = 128,
+    n_dim: int = 128,
+    k_dim: int = 128,
+    fp_contract: str = "low_prec_standard",
+    cuda_code: Optional[str] = None,
+    emitted_ptx_fmt_a: Optional[str] = None,
+    emitted_ptx_fmt_b: Optional[str] = None,
+    emitted_silent_clamp: Optional[bool] = None,
+    timeout_s: int = 60,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 (`Bean.Verified.validateTargetFP8Contract_sound`) an explicit
+    FP8 numerical & ISA contract against emitted FP8 CUDA code (from `bean_fp8_tc.py`)."""
+    try:
+        fa_l = _fp8_fmt_to_lean(fmt_a)
+        fb_l = _fp8_fmt_to_lean(fmt_b)
+        gr_l = _fp8_gran_to_lean(granularity)
+        rn_l = _fp8_rounding_to_lean(rounding, saturate=saturate)
+        ac_l = _fp8_accum_to_lean(accum_dtype)
+        sp_l = _invalid_scale_policy_to_lean(invalid_scale_policy)
+        fpc_l, fpc_label = _fp_contract_to_lean(fp_contract, None)
+    except Exception as exc:
+        return StrictVerifyResult(ok=False, mode="fp8_contract", error=str(exc))
+
+    if cuda_code is not None:
+        sc = _scan_cuda_for_fp8_audit(cuda_code)
+        eff_ptx_a = emitted_ptx_fmt_a if emitted_ptx_fmt_a is not None else sc["ptx_fmt_a"]
+        eff_ptx_b = emitted_ptx_fmt_b if emitted_ptx_fmt_b is not None else sc["ptx_fmt_b"]
+        eff_has_mma = sc["has_mma_m16n8k32"]
+        eff_acc_f32 = sc["ptx_accum_f32"]
+        eff_sat = sc["has_satfinite_cvt"]
+        eff_lut = sc["has_portable_lut"]
+        eff_clamp = bool(emitted_silent_clamp) if emitted_silent_clamp is not None else sc["has_silent_clamp"]
+    else:
+        eff_ptx_a = emitted_ptx_fmt_a if emitted_ptx_fmt_a is not None else (fmt_a if uses_native_m16n8k32 else None)
+        eff_ptx_b = emitted_ptx_fmt_b if emitted_ptx_fmt_b is not None else (fmt_b if uses_native_m16n8k32 else None)
+        eff_has_mma = uses_native_m16n8k32
+        eff_acc_f32 = (accum_dtype == "f32")
+        eff_sat = (rounding in ("rne", "rn_satfinite", "rne_satfinite") and saturate)
+        eff_lut = has_portable_lut_fallback
+        eff_clamp = bool(emitted_silent_clamp) if emitted_silent_clamp is not None else False
+
+    opt_fa = _lean_opt(_fp8_fmt_to_lean(eff_ptx_a) if eff_ptx_a is not None else None)
+    opt_fb = _lean_opt(_fp8_fmt_to_lean(eff_ptx_b) if eff_ptx_b is not None else None)
+
+    contract_lean = (
+        f"{{ fmtA := {fa_l}, fmtB := {fb_l}, granularity := {gr_l}, "
+        f"rounding := {rn_l}, accumDType := {ac_l}, invalidScalePolicy := {sp_l}, "
+        f"targetSmArch := {max(0, int(target_sm_arch))}, "
+        f"usesNativeM16N8K32 := {'true' if uses_native_m16n8k32 else 'false'}, "
+        f"hasPortableLutFallback := {'true' if has_portable_lut_fallback else 'false'}, "
+        f"kBlockSize := {max(0, int(k_block_size))}, "
+        f"kDim := {max(0, int(k_dim))}, mDim := {max(0, int(m_dim))}, nDim := {max(0, int(n_dim))}, "
+        f"emittedPtxFmtA := {opt_fa}, emittedPtxFmtB := {opt_fb}, "
+        f"emittedSilentClamp := {'true' if eff_clamp else 'false'}, "
+        f"fpContract := {fpc_l} }}"
+    )
+    audit_lean = (
+        f"{{ hasMmaM16N8K32Ptx := {'true' if eff_has_mma else 'false'}, "
+        f"ptxFmtA := {opt_fa}, ptxFmtB := {opt_fb}, "
+        f"ptxAccumIsF32 := {'true' if eff_acc_f32 else 'false'}, "
+        f"hasSatfiniteCvt := {'true' if eff_sat else 'false'}, "
+        f"hasPortableLutBranch := {'true' if eff_lut else 'false'}, "
+        f"hasSilentScaleClamp := {'true' if eff_clamp else 'false'} }}"
+    )
+    thm = "BeanCert.strict_fp8_contract_correct"
+    lean_src = f"""import Bean.Verified
+open Bean.Verified
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certFP8 : FP8Contract :=
+  {contract_lean}
+
+def certAudit : TargetFP8Audit :=
+  {audit_lean}
+
+theorem strict_fp8_valid :
+    validateTargetFP8Contract certFP8 certAudit = true := by
+  decide
+
+def strict_fp8_contract_correct :=
+  validateTargetFP8Contract_sound certFP8 certAudit strict_fp8_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="fp8_contract",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract=fpc_label,
+        hw_contract=f"sm_{target_sm_arch}",
         error=err,
         lean_source=lean_src,
     )

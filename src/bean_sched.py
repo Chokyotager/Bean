@@ -344,6 +344,7 @@ class KnobSpec:
     scope: str = "shared"
     is_v03_ext: bool = False
     v02_compat_idx: int = 0
+    is_v04_ext: bool = False
 
     @property
     def key(self) -> str:
@@ -363,6 +364,8 @@ class ScheduleSchema:
     legacy_v02_dim: int | None = None
     legacy_v02_tail: List[int] = field(default_factory=list)
     split_k_atomic_eligible: bool = True
+    legacy_v03_dim: int | None = None
+    legacy_v03_tail: List[int] = field(default_factory=list)
 
     @property
     def dim(self) -> int:
@@ -373,10 +376,12 @@ class ScheduleSchema:
 
     def normalize_vector(self, q: List[int]) -> List[int]:
         """Accept either a current-schema vector (`len == dim`) or a prefix-compatible
-        `v0.2` schedule vector (`len == legacy_v02_dim`), filling trailing v0.3 extension
-        coordinates with their exact `v0.2`-equivalent values."""
+        `v0.2` or `v0.3` schedule vector, filling trailing extension coordinates with
+        their exact backward-compatible values."""
         if len(q) == len(self.knobs):
             return list(q)
+        if self.legacy_v03_dim is not None and len(q) == self.legacy_v03_dim:
+            return list(q) + list(self.legacy_v03_tail)
         if self.legacy_v02_dim is not None and len(q) == self.legacy_v02_dim:
             return list(q) + list(self.legacy_v02_tail)
         raise ValueError(f"Schedule vector length {len(q)} != schema dim {len(self.knobs)}")
@@ -398,8 +403,16 @@ class ScheduleSchema:
         return q
 
     def canonicalize(self, q: List[int]) -> List[int]:
-        """Map any schedule vector `q` to a unique canonical representative of its equivalence class."""
-        q_full = self.normalize_vector(q)
+        """Map any schedule vector `q` to a unique idempotent canonical representative."""
+        cur = self.normalize_vector(q)
+        for _ in range(3):
+            nxt = self._canonicalize_once(cur)
+            if nxt == cur:
+                return nxt
+            cur = nxt
+        return cur
+
+    def _canonicalize_once(self, q_full: List[int]) -> List[int]:
         s = self.unpack(q_full)
         key_idx = {k.key: i for i, k in enumerate(self.knobs)}
         out = list(q_full)
@@ -445,6 +458,8 @@ class ScheduleSchema:
                 if k.field in (
                     "mma_mode", "smem_prec", "mma_shape", "frag_reuse",
                     "epilogue_mode", "cta_order", "swz_B", "tile_k", "split_k_mode",
+                    "smem_transpose_loads", "fp8_pipe_stages", "fp8_xor_swizzle",
+                    "fp8_vec_load_bits",
                 ):
                     out[key_idx[k.key]] = k.v02_compat_idx
                 elif k.field == "split_k" and not self.split_k_atomic_eligible:
@@ -544,7 +559,11 @@ class ScheduleSchema:
         tq_vals = [int(v) for kk, v in s.items() if kk.endswith(".tile_q")]
         if tq_vals and all(t == 1 for t in tq_vals):
             for k in self.knobs:
-                if k.field in ("mma_mode", "pipe_stages", "smem_prec", "cta_order", "q_resident", "p_reuse", "head_dim_tile"):
+                if k.field in (
+                    "mma_mode", "pipe_stages", "smem_prec", "cta_order",
+                    "q_resident", "p_reuse", "head_dim_tile",
+                    "two_phase_causal", "pair_bias_smem", "pair_bias_stages",
+                ):
                     out[key_idx[k.key]] = k.v02_compat_idx
         elif tq_vals:
             # When Pattern 4 is not using native TC MMA, p_reuse=reg_frag, q_resident=reg, and head_dim_tile are inactive
@@ -571,6 +590,13 @@ class ScheduleSchema:
                     if k.field in ("p_reuse", "pipe_stages"):
                         out[key_idx[k.key]] = k.v02_compat_idx
 
+        # Rule 4b: Pattern-4 v0.4 `pair_bias_stages` is inactive whenever `pair_bias_smem == 0`
+        pb_vals = [int(v) for kk, v in s.items() if kk.endswith(".pair_bias_smem")]
+        if pb_vals and all(pb == 0 for pb in pb_vals):
+            for k in self.knobs:
+                if k.field == "pair_bias_stages":
+                    out[key_idx[k.key]] = k.v02_compat_idx
+
         # Rule 5: Top-level 1D elementwise `unroll` is inactive when `grid_mode == "exact"`
         gm_vals = [str(v) for kk, v in s.items() if kk.endswith(".grid_mode")]
         if gm_vals and all(g == "exact" for g in gm_vals):
@@ -581,10 +607,10 @@ class ScheduleSchema:
         return out
 
     def migrate_vector(self, q: List[int], from_version: str = "v0.2") -> List[int]:
-        """Versioned schedule migration (e.g. historical `v0.2` vectors -> `v0.3`)."""
-        if from_version in ("v0.3", "current") and len(q) == len(self.knobs):
+        """Versioned schedule migration (e.g. historical `v0.2` / `v0.3` vectors -> `v0.4`)."""
+        if from_version in ("v0.4", "v0.3", "current") and len(q) == len(self.knobs):
             return list(q)
-        if from_version in ("v0.2", "v0.1", "legacy"):
+        if from_version in ("v0.3", "v0.2", "v0.1", "legacy"):
             return self.normalize_vector(q)
         raise ValueError(f"Unsupported schedule version {from_version!r} for len(q)={len(q)} (dim={len(self.knobs)})")
 
@@ -996,17 +1022,137 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
     return knobs
 
 
+def derive_v04_schedule_extensions(
+    tp: TypedProgram,
+    target: str = "cuda",
+    arch: Optional[str] = None,
+) -> Tuple[List[KnobSpec], List[str]]:
+    """Derive conditional Bean v0.4 schedule extension knobs & pruned-knob diagnostics from AST + target arch.
+
+    Zero operator-name hardcoding: inspects `tp` AST constructs directly:
+      - Pattern-4 attention (`two_phase_causal`, `pair_bias_smem`, `pair_bias_stages`) ONLY when
+        `analyze_pair_bias_and_causal_ast(tp)` detects causal/window/sinks or 2D PairBias/mask tensors.
+      - Generalised NN/NT/TN/TT contraction SMEM transpose (`smem_transpose_loads`) ONLY when any
+        `contract()` uses non-trailing `:` contraction axes or transposed operands.
+      - FP8 Tensor Core knobs (`fp8_scale_granularity`, `fp8_epilogue_mode`, `fp8_pipe_stages`,
+        `fp8_vec_load_bits`, `fp8_xor_swizzle`) ONLY on FP8 contraction specs AND gated by `arch`
+        (`sm_89+` / `supports_fp8_mma`; pruned on `<sm_89` such as `sm_86`, `sm_80`, `sm_61`).
+      - Deterministic Split-K mode (`split_k_mode`) on contraction kernels.
+    """
+    ext_knobs: List[KnobSpec] = []
+    pruned_v04: List[str] = []
+
+    if target not in ("cuda", "rocm") or tp.program.is_algorithmic:
+        return ext_knobs, pruned_v04
+
+    hw_info = gpu_info_for_arch(arch) if arch else None
+
+    # 1. Pattern-4 attention extensions (AST-driven via bean_p4_attn_opt)
+    has_vec_fold = any(m.vec_dim is not None for m in tp.monoids.values())
+    if has_vec_fold:
+        from bean_p4_attn_opt import analyze_pair_bias_and_causal_ast
+        p4_info = analyze_pair_bias_and_causal_ast(tp)
+        # Find first vector TileFoldExpr node_id deterministically
+        f0_id = next((nid for nid, m in tp.monoids.items() if m.vec_dim is not None), "f0")
+        if p4_info.can_use_two_phase:
+            ext_knobs.append(KnobSpec(
+                f0_id, "two_phase_causal", [0, 1],
+                default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+            ))
+        else:
+            pruned_v04.append(f"{f0_id}.two_phase_causal")
+
+        has_true_pair_bias = any(
+            bt.kind in ("additive_bias", "bool_mask")
+            and bt.kv_axis is not None
+            and (bt.q_axis is not None or bt.kind == "bool_mask")
+            for bt in p4_info.pair_bias_terms
+        )
+        if p4_info.can_use_tiled_pairbias_smem and has_true_pair_bias:
+            ext_knobs.append(KnobSpec(
+                f0_id, "pair_bias_smem", [0, 1],
+                default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+            ))
+            ext_knobs.append(KnobSpec(
+                f0_id, "pair_bias_stages", [1, 2],
+                default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+            ))
+        else:
+            pruned_v04.append(f"{f0_id}.pair_bias_smem")
+            pruned_v04.append(f"{f0_id}.pair_bias_stages")
+
+    # 2. Contraction / GEMM v0.4 extensions (NN/NT/TN/TT + FP8 TC + deterministic Split-K)
+    if tp.contracts and not has_vec_fold:
+        c0_id = next(iter(tp.contracts.keys()))
+        # Non-trailing `:` contraction -> SMEM transpose load knob
+        has_non_trailing = any(
+            ci.lhs_k_axis_resolved != ci.lhs_rank - 1
+            or ci.rhs_k_axis_resolved != ci.rhs_rank - 1
+            for ci in tp.contracts.values()
+        )
+        if has_non_trailing:
+            ext_knobs.append(KnobSpec(
+                c0_id, "smem_transpose_loads", [0, 1],
+                default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+            ))
+        else:
+            pruned_v04.append(f"{c0_id}.smem_transpose_loads")
+
+        # FP8 contraction detection & architecture capability gating (sm_89+ vs <sm_89)
+        fp8_dts = {"f8e4m3", "f8e5m2"}
+        is_fp8_contract = any(
+            (tp.input_map.get(ci.lhs_tensor) is not None and tp.input_map[ci.lhs_tensor].dtype in fp8_dts)
+            or (tp.input_map.get(ci.rhs_tensor) is not None and tp.input_map[ci.rhs_tensor].dtype in fp8_dts)
+            for ci in tp.contracts.values()
+        )
+        if is_fp8_contract:
+            fp8_hw_ok = True if hw_info is None else bool(hw_info.supports_fp8_mma)
+            if fp8_hw_ok:
+                ext_knobs.append(KnobSpec(
+                    c0_id, "fp8_scale_granularity", ["tensor", "row", "block_1x128", "block_128x128"],
+                    default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+                ))
+                ext_knobs.append(KnobSpec(
+                    c0_id, "fp8_epilogue_mode", ["f32", "bf16", "fp8_e4m3_static", "fp8_e4m3_dynamic_amax", "fp8_e5m2_dynamic_amax"],
+                    default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+                ))
+                ext_knobs.append(KnobSpec(
+                    c0_id, "fp8_pipe_stages", [1, 2, 3],
+                    default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+                ))
+                ext_knobs.append(KnobSpec(
+                    c0_id, "fp8_vec_load_bits", [32, 128],
+                    default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+                ))
+                ext_knobs.append(KnobSpec(
+                    c0_id, "fp8_xor_swizzle", [0, 1],
+                    default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+                ))
+            else:
+                for fn in ("fp8_scale_granularity", "fp8_epilogue_mode", "fp8_pipe_stages", "fp8_vec_load_bits", "fp8_xor_swizzle"):
+                    pruned_v04.append(f"{c0_id}.{fn}")
+
+    return ext_knobs, pruned_v04
+
+
 def derive_schedule_schema(
     tp: TypedProgram,
     target: str = "cuda",
     prune_inactive: bool = True,
     mega_envelope: Optional[MegaEnvelope] = None,
+    include_v04_knobs: bool = False,
+    arch: Optional[str] = None,
 ) -> ScheduleSchema:
     """Derive a per-node ScheduleSchema and automatically eliminate inactive coordinates!
 
     When `mega_envelope` is supplied, constrains candidate thread/CTA geometry knobs to
     match `mega_envelope.block_threads` and filters out schedules that violate
     `mega_envelope.max_smem_bytes` or uniform CTA geometry.
+
+    When `include_v04_knobs=True`, appends conditionally active v0.4 extension knobs
+    (Pattern-4 two-phase causal & PairBias SMEM, generalised contraction transpose,
+    architecture-gated FP8 Tensor Core knobs, deterministic Split-K) strictly AFTER all
+    v0.2/v0.3 coordinates so 100% legacy schedule vector replay compatibility is preserved.
     """
     raw_knobs = _candidate_knobs(tp, target)
     if mega_envelope is not None and target in ("cuda", "rocm"):
@@ -1028,7 +1174,24 @@ def derive_schedule_schema(
                 constrained.append(k)
         raw_knobs = constrained
     if not prune_inactive:
-        return ScheduleSchema(tp.program.name, target, raw_knobs)
+        base_knobs = list(raw_knobs)
+        pruned_unpruned: List[str] = []
+        v03_len = len(base_knobs)
+        v04_tail: List[int] = []
+        if include_v04_knobs:
+            v04_ext, pruned_v04 = derive_v04_schedule_extensions(tp, target=target, arch=arch)
+            existing_keys = {k.key for k in base_knobs}
+            for ek in v04_ext:
+                if ek.key not in existing_keys:
+                    base_knobs.append(ek)
+                    v04_tail.append(ek.v02_compat_idx)
+                    existing_keys.add(ek.key)
+            pruned_unpruned.extend(pruned_v04)
+        return ScheduleSchema(
+            tp.program.name, target, base_knobs, pruned_knobs=pruned_unpruned,
+            legacy_v03_dim=(v03_len if v04_tail else None),
+            legacy_v03_tail=v04_tail,
+        )
 
     # Probe every knob across its domain against lowered executable KernelIR!
     # Include a high-perf multi-warp TC probe point so conditionally active v0.3 knobs
@@ -1188,11 +1351,46 @@ def derive_schedule_schema(
         except BeanCompileError:
             sk_atomic_ok = False
 
-    active = active_v02 + active_v03
-    legacy_dim = len(active_v02) if active_v03 else None
-    legacy_tail = [k.v02_compat_idx for k in active_v03] if active_v03 else []
+    active_base = active_v02 + active_v03
+    active_v04: List[KnobSpec] = []
+    if include_v04_knobs:
+        # Upgrade existing `split_k_mode` domain in-place by appending `"deterministic"` at the end
+        # (preserves idx 0="atomic", idx 1="workspace" for 100% legacy vector compatibility!)
+        for idx_k, ak in enumerate(active_base):
+            if ak.field == "split_k_mode" and "deterministic" not in ak.values:
+                active_base[idx_k] = KnobSpec(
+                    ak.node_id, ak.field, list(ak.values) + ["deterministic"],
+                    default_idx=ak.default_idx, scope=ak.scope,
+                    is_v03_ext=ak.is_v03_ext, v02_compat_idx=ak.v02_compat_idx,
+                    is_v04_ext=ak.is_v04_ext,
+                )
+        v04_ext, pruned_v04 = derive_v04_schedule_extensions(tp, target=target, arch=arch)
+        existing_keys = {k.key for k in active_base}
+        for ek in v04_ext:
+            if ek.key not in existing_keys:
+                active_v04.append(ek)
+                existing_keys.add(ek.key)
+        # Also expose deterministic `split_k_mode` on non-low-prec contraction kernels that have `split_k`
+        has_sk = any(k.field == "split_k" for k in active_base)
+        has_skm = any(k.field == "split_k_mode" for k in active_base)
+        if has_sk and not has_skm and tp.contracts:
+            c0_id = next(iter(tp.contracts.keys()))
+            active_v04.append(KnobSpec(
+                c0_id, "split_k_mode", ["atomic", "workspace", "deterministic"],
+                default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0, is_v04_ext=True,
+            ))
+        for pk in pruned_v04:
+            if pk not in pruned:
+                pruned.append(pk)
+
+    active = active_base + active_v04
+    legacy_v02_dim = len(active_v02) if (active_v03 or active_v04) else None
+    legacy_v02_tail = [k.v02_compat_idx for k in (active_v03 + active_v04)] if (active_v03 or active_v04) else []
+    legacy_v03_dim = len(active_base) if active_v04 else None
+    legacy_v03_tail = [k.v02_compat_idx for k in active_v04] if active_v04 else []
     return ScheduleSchema(
         tp.program.name, target, active, pruned_knobs=pruned,
-        legacy_v02_dim=legacy_dim, legacy_v02_tail=legacy_tail,
+        legacy_v02_dim=legacy_v02_dim, legacy_v02_tail=legacy_v02_tail,
         split_k_atomic_eligible=sk_atomic_ok,
+        legacy_v03_dim=legacy_v03_dim, legacy_v03_tail=legacy_v03_tail,
     )

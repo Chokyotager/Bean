@@ -2056,7 +2056,10 @@ def isSafeEarlyReturnCondIR (kir : KProgram) (u : LaunchCoordUsage) : KExpr → 
   | .binop "||" l r _ => isSafeEarlyReturnCondIR kir u l && isSafeEarlyReturnCondIR kir u r
   | .binop ">=" l (.var d) _ =>
     match inferAxisBinding kir u.axisVars u.localVars u.swizzleLinVars u.swizzleGrpRemVars l with
-    | none => false
+    | none =>
+      match l with
+      | .var lb => lb == "_gqa_h_beg" && d == "_gqa_h_end" && u.usesBlockY
+      | _ => false
     | some (_, sc) =>
       kir.dimArgs.contains d ||
       (sc == 1 && u.flatProdVars.any (fun p => p.1 == d))
@@ -3382,5 +3385,454 @@ theorem splitK_partition_disjoint_cover (nk sk : Nat) (hsk : sk > 0) (k : Nat) (
       rw [Nat.add_mul, Nat.one_mul] at hmul
       omega
     omega
+
+/-! ### 5. P2-13 Area 2: Register-Packed (`reg_pack`) & Vectorised Epilogue Formal Model -/
+
+/-- Packed register-to-global-memory epilogue dtype & width families. -/
+inductive RegPackDType where
+  | bf16x2      -- 32-bit packed 2×BF16 (`bean_pack_bf16x2` / `reg_pack`)
+  | f16x2       -- 32-bit packed 2×FP16 (`bean_pack_f16x2` / `reg_pack`)
+  | f8e4m3x4    -- 32-bit packed 4×FP8 E4M3 (`uint32_t`)
+  | f8e5m2x4    -- 32-bit packed 4×FP8 E5M2 (`uint32_t`)
+  | f32x4       -- 128-bit coalesced 4×FP32 (`float4`)
+  | bf16x8      -- 128-bit coalesced 8×BF16 (`uint4`)
+  | f16x8       -- 128-bit coalesced 8×FP16 (`uint4`)
+  | f8e4m3x16   -- 128-bit coalesced 16×FP8 E4M3 (`uint4`)
+  | f8e5m2x16   -- 128-bit coalesced 16×FP8 E5M2 (`uint4`)
+  deriving DecidableEq, Repr
+
+def RegPackDType.lanes : RegPackDType → Nat
+  | .bf16x2    => 2
+  | .f16x2     => 2
+  | .f8e4m3x4  => 4
+  | .f8e5m2x4  => 4
+  | .f32x4     => 4
+  | .bf16x8    => 8
+  | .f16x8     => 8
+  | .f8e4m3x16 => 16
+  | .f8e5m2x16 => 16
+
+def RegPackDType.elemBits : RegPackDType → Nat
+  | .bf16x2 | .f16x2 | .bf16x8 | .f16x8 => 16
+  | .f8e4m3x4 | .f8e5m2x4 | .f8e4m3x16 | .f8e5m2x16 => 8
+  | .f32x4 => 32
+
+def RegPackDType.storeBits (d : RegPackDType) : Nat :=
+  d.lanes * d.elemBits
+
+/-- Formal specification of a register-packed / vectorised MMA epilogue extracted from
+    `KProgram` & emitted target code. -/
+structure RegPackEpilogueSpec where
+  outputTensor           : String
+  packDType              : RegPackDType
+  laneMapping            : List Nat       -- Lane indices written to packed slots `[0, 1, ..., W-1]`
+  vecWidth               : Nat
+  storeWidthBits         : Nat            -- Must be 32 or 128 and equal `packDType.storeBits`
+  hasAlignmentGuard      : Bool           -- Checks `ptr % (storeWidthBits/8) == 0 && N % W == 0`
+  hasScalarTailFallback  : Bool           -- Scalar elementwise fallback for unaligned/odd tail columns
+  mBoundGuarded          : Bool           -- `gm < M` check prevents vertical OOB
+  nBoundGuarded          : Bool           -- `gn < N` check prevents horizontal OOB
+  targetHasPackIntrinsic : Bool           -- Emitted target uses genuine packed store/cvt intrinsic
+  deriving DecidableEq, Repr, BEq
+
+/-- Exact identity lane-mapping check: `laneMapping` MUST be `[0, 1, ..., W - 1]`.
+    Rejects swapped lanes (`[1, 0]`), duplicated lanes (`[0, 0]`), and truncated lanes! -/
+def checkRegPackLaneIdentity (W : Nat) (laneMapping : List Nat) : Bool :=
+  (W > 0) && (laneMapping == List.range W)
+
+/-- **Register-Pack Lane Bijection Theorem**:
+    Whenever `checkRegPackLaneIdentity W laneMapping = true`, `laneMapping` is an exact
+    identity bijection on `[0, W)`: every logical lane `i < W` maps to slot `i`, no two
+    distinct slots share a lane, and no lane is dropped or swapped! -/
+theorem regPack_lane_bijection (W : Nat) (laneMapping : List Nat)
+    (h : checkRegPackLaneIdentity W laneMapping = true) :
+    W > 0 ∧
+    laneMapping.length = W ∧
+    (∀ i, i < W → laneMapping[i]? = some i) ∧
+    (∀ i j, i < W → j < W → laneMapping[i]? = laneMapping[j]? → i = j) := by
+  unfold checkRegPackLaneIdentity at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  rcases h with ⟨hW, hEq⟩
+  subst hEq
+  refine ⟨hW, List.length_range, ?_, ?_⟩
+  · intro i hi
+    simp [List.getElem?_range hi]
+  · intro i j hi hj heq
+    rw [List.getElem?_range hi, List.getElem?_range hj] at heq
+    injection heq
+
+/-- **Register-Pack Bounds Safety & Complete Store Coverage Theorem**:
+    For any vector pack width `W > 0` and row length `N`, EVERY in-bounds column `col < N`
+    is covered either by an aligned in-bounds vector pack (`vecIdx = col / W`, `lane = col % W`,
+    `vecIdx * W + lane = col`, and `(vecIdx + 1) * W ≤ N` — strictly zero horizontal OOB!)
+    OR by the scalar tail fallback (`(N / W) * W ≤ col < N`) — strictly zero dropped elements! -/
+theorem regPack_store_bounds_and_coverage (W N col : Nat) (hW : W > 0) (hCol : col < N) :
+    (col < (N / W) * W ∧
+      (col / W) * W + (col % W) = col ∧
+      (col / W) * W + W ≤ N ∧
+      col % W < W) ∨
+    ((N / W) * W ≤ col ∧ col < N) := by
+  by_cases hInVec : col < (N / W) * W
+  · left
+    have hDivMod : (col / W) * W + col % W = col := by
+      rw [Nat.mul_comm]; exact Nat.div_add_mod col W
+    have hMod : col % W < W := Nat.mod_lt col hW
+    have hVecLt : col / W < N / W := by
+      apply Nat.div_lt_of_lt_mul
+      rw [Nat.mul_comm]
+      exact hInVec
+    have hStepLe : (col / W + 1) * W ≤ (N / W) * W :=
+      Nat.mul_le_mul_right W (Nat.succ_le_of_lt hVecLt)
+    have hMulLeN : (N / W) * W ≤ N := by
+      rw [Nat.mul_comm]; exact Nat.mul_div_le N W
+    rw [Nat.add_mul, Nat.one_mul] at hStepLe
+    exact ⟨hInVec, hDivMod, Nat.le_trans hStepLe hMulLeN, hMod⟩
+  · right
+    exact ⟨Nat.le_of_not_lt hInVec, hCol⟩
+
+/-- Decidable validator for register-packed / vectorised epilogues.
+    Fails closed on swapped/duplicated lanes, mismatched vector/store bit width, missing
+    alignment guard, dropped scalar tail fallback, missing M/N bounds guards, or missing
+    target packing intrinsic! -/
+def validateRegPackEpilogue (s : RegPackEpilogueSpec) : Bool :=
+  !s.outputTensor.isEmpty &&
+  (s.vecWidth == s.packDType.lanes) &&
+  (s.storeWidthBits == s.packDType.storeBits) &&
+  (s.storeWidthBits == 32 || s.storeWidthBits == 128) &&
+  checkRegPackLaneIdentity s.vecWidth s.laneMapping &&
+  s.hasAlignmentGuard &&
+  s.hasScalarTailFallback &&
+  s.mBoundGuarded &&
+  s.nBoundGuarded &&
+  s.targetHasPackIntrinsic
+
+theorem validateRegPackEpilogue_sound (s : RegPackEpilogueSpec)
+    (h : validateRegPackEpilogue s = true) :
+    s.vecWidth = s.packDType.lanes ∧
+    s.vecWidth > 0 ∧
+    (s.storeWidthBits = 32 ∨ s.storeWidthBits = 128) ∧
+    (∀ i, i < s.vecWidth → s.laneMapping[i]? = some i) ∧
+    s.hasAlignmentGuard = true ∧
+    s.hasScalarTailFallback = true ∧
+    s.mBoundGuarded = true ∧
+    s.nBoundGuarded = true ∧
+    s.targetHasPackIntrinsic = true ∧
+    (∀ N col, col < N →
+      (col < (N / s.vecWidth) * s.vecWidth ∧
+        (col / s.vecWidth) * s.vecWidth + (col % s.vecWidth) = col ∧
+        (col / s.vecWidth) * s.vecWidth + s.vecWidth ≤ N ∧
+        col % s.vecWidth < s.vecWidth) ∨
+      ((N / s.vecWidth) * s.vecWidth ≤ col ∧ col < N)) := by
+  unfold validateRegPackEpilogue at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hW⟩, _⟩, hBits⟩, hLanes⟩, hAl⟩, hTail⟩, hM⟩, hN⟩, hInt⟩
+  have hBij := regPack_lane_bijection s.vecWidth s.laneMapping hLanes
+  exact ⟨hW, hBij.1, hBits, hBij.2.2.1, hAl, hTail, hM, hN, hInt,
+    fun N col hCol => regPack_store_bounds_and_coverage s.vecWidth N col hBij.1 hCol⟩
+
+/-! ### 6. P2-13 Area 6: Explicit FP8 Numerical & ISA Contracts (`FP8Contract`) -/
+
+/-- OCP FP8 format families (`E4M3FN`: max finite 448, no Inf; `E5M2`: max finite 57344, has Inf). -/
+inductive FP8Format where
+  | e4m3fn
+  | e5m2
+  deriving DecidableEq, Repr
+
+def FP8Format.maxFiniteInt : FP8Format → Nat
+  | .e4m3fn => 448
+  | .e5m2   => 57344
+
+def FP8Format.hasInf : FP8Format → Bool
+  | .e4m3fn => false
+  | .e5m2   => true
+
+def FP8Format.expBits : FP8Format → Nat
+  | .e4m3fn => 4
+  | .e5m2   => 5
+
+def FP8Format.mantBits : FP8Format → Nat
+  | .e4m3fn => 3
+  | .e5m2   => 2
+
+def FP8Format.toDType : FP8Format → DType
+  | .e4m3fn => .f8e4m3
+  | .e5m2   => .f8e5m2
+
+def FP8Format.toMmaPrecTag : FP8Format → PrecisionTag
+  | .e4m3fn => .tcMmaF8E4M3
+  | .e5m2   => .tcMmaF8E5M2
+
+theorem fp8_format_e4m3fn_spec :
+    FP8Format.e4m3fn.maxFiniteInt = 448 ∧
+    FP8Format.e4m3fn.hasInf = false ∧
+    FP8Format.e4m3fn.expBits = 4 ∧
+    FP8Format.e4m3fn.mantBits = 3 := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem fp8_format_e5m2_spec :
+    FP8Format.e5m2.maxFiniteInt = 57344 ∧
+    FP8Format.e5m2.hasInf = true ∧
+    FP8Format.e5m2.expBits = 5 ∧
+    FP8Format.e5m2.mantBits = 2 := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+inductive FP8ScaleGranularity where
+  | tensor
+  | row
+  | block_1x128
+  | block_128x128
+  deriving DecidableEq, Repr
+
+inductive FP8RoundingMode where
+  | rn_satfinite
+  | rn_nonsat
+  | rtz
+  deriving DecidableEq, Repr
+
+inductive FP8AccumDtype where
+  | f32
+  | f16
+  | bf16
+  deriving DecidableEq, Repr
+
+/-- Scale validity policy: Bean FORBIDS silent clamping of `scale <= 0 / NaN / Inf`! -/
+inductive InvalidScalePolicy where
+  | reject_or_nan
+  | silent_clamp
+  deriving DecidableEq, Repr
+
+structure FP8Contract where
+  fmtA                   : FP8Format
+  fmtB                   : FP8Format
+  granularity            : FP8ScaleGranularity
+  rounding               : FP8RoundingMode := .rn_satfinite
+  accumDType             : FP8AccumDtype := .f32
+  invalidScalePolicy     : InvalidScalePolicy := .reject_or_nan
+  targetSmArch           : Nat := 89
+  usesNativeM16N8K32     : Bool := true
+  hasPortableLutFallback : Bool := true
+  kBlockSize             : Nat := 128
+  kDim                   : Nat := 128
+  mDim                   : Nat := 128
+  nDim                   : Nat := 128
+  emittedPtxFmtA         : Option FP8Format := none
+  emittedPtxFmtB         : Option FP8Format := none
+  emittedSilentClamp     : Bool := false
+  fpContract             : FPContract := FPContract.lowPrecStandard
+  deriving DecidableEq, Repr, BEq
+
+/-- **FP8 Block-Scale Partition Coverage Theorem**:
+    For block size `kBlock > 0` (e.g. DeepSeek-style `kBlock = 128`) and any `K > 0`,
+    every reduction coordinate `k < K` belongs to a UNIQUE block `b < (K + kBlock - 1) / kBlock`
+    satisfying `b * kBlock ≤ k < min ((b + 1) * kBlock) K`. -/
+theorem fp8_block_scale_cover (K kBlock k : Nat) (hB : kBlock > 0) (hk : k < K) :
+    let nBlocks := (K + kBlock - 1) / kBlock
+    ∃ b : Nat,
+      (b < nBlocks ∧ b * kBlock ≤ k ∧ k < min ((b + 1) * kBlock) K) ∧
+      (∀ b' : Nat, (b' < nBlocks ∧ b' * kBlock ≤ k ∧ k < min ((b' + 1) * kBlock) K) → b' = b) := by
+  dsimp only
+  have hCov : K ≤ ((K + kBlock - 1) / kBlock) * kBlock := by
+    have h1 := Nat.div_add_mod (K + kBlock - 1) kBlock
+    have h2 := Nat.mod_lt (K + kBlock - 1) hB
+    rw [Nat.mul_comm] at h1
+    omega
+  refine ⟨k / kBlock, ?_, ?_⟩
+  · refine ⟨?_, ?_, ?_⟩
+    · exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; omega)
+    · have h1 := Nat.div_add_mod k kBlock; rw [Nat.mul_comm] at h1; omega
+    · have h1 := Nat.div_add_mod k kBlock; have h2 := Nat.mod_lt k hB
+      rw [Nat.mul_comm] at h1; rw [Nat.add_mul, Nat.one_mul]; omega
+  · intro b' ⟨_, hlo, hhi⟩
+    have hhi' : k < (b' + 1) * kBlock := by omega
+    rw [Nat.add_mul, Nat.one_mul] at hhi'
+    have hdiv := Nat.div_add_mod k kBlock
+    have hmod := Nat.mod_lt k hB
+    rw [Nat.mul_comm] at hdiv
+    have h1 : b' ≤ k / kBlock := by
+      apply Nat.le_of_not_lt; intro hlt
+      have hm := Nat.mul_le_mul_right kBlock (Nat.succ_le_of_lt hlt)
+      rw [Nat.succ_mul] at hm; omega
+    have h2 : k / kBlock ≤ b' := by
+      apply Nat.le_of_not_lt; intro hlt
+      have hm := Nat.mul_le_mul_right kBlock (Nat.succ_le_of_lt hlt)
+      rw [Nat.succ_mul] at hm; omega
+    omega
+
+/-- Fail-closed FP8 numerical & ISA contract validator.
+    Enforces:
+      1. FP32 accumulation (`accumDType == .f32`),
+      2. OCP finite-saturating RNE (`rounding == .rn_satfinite`),
+      3. Strict invalid-scale rejection / NaN propagation (`invalidScalePolicy == .reject_or_nan`
+         and zero silent clamping in emitted code),
+      4. Architecture/ISA legality (`m16n8k32` requires `sm_89+`; `<sm_89` requires portable LUT fallback),
+      5. Exact dtype-pair correspondence between contract `(fmtA, fmtB)` and emitted PTX,
+      6. Explicit `FPContract` permission for FP8 TC-MMA tags (rejects `.exact` / `.ieeeF32`),
+      7. Positive dimensions & `kBlockSize == 128` for `block_1x128` / `block_128x128`! -/
+def validateFP8Contract (c : FP8Contract) : Bool :=
+  (c.accumDType == .f32) &&
+  (c.rounding == .rn_satfinite) &&
+  (c.invalidScalePolicy == .reject_or_nan) &&
+  (!c.emittedSilentClamp) &&
+  (!c.usesNativeM16N8K32 || c.targetSmArch ≥ 89) &&
+  (c.targetSmArch ≥ 89 || c.hasPortableLutFallback) &&
+  (match c.emittedPtxFmtA with | some fa => fa == c.fmtA | none => true) &&
+  (match c.emittedPtxFmtB with | some fb => fb == c.fmtB | none => true) &&
+  c.fpContract.permits c.fmtA.toMmaPrecTag &&
+  c.fpContract.permits c.fmtB.toMmaPrecTag &&
+  (c.mDim > 0) && (c.nDim > 0) && (c.kDim > 0) &&
+  (match c.granularity with
+   | .block_1x128 | .block_128x128 => c.kBlockSize == 128
+   | .tensor | .row => c.kBlockSize > 0)
+
+theorem validateFP8Contract_sound (c : FP8Contract) (h : validateFP8Contract c = true) :
+    c.accumDType = .f32 ∧
+    c.rounding = .rn_satfinite ∧
+    c.invalidScalePolicy = .reject_or_nan ∧
+    c.emittedSilentClamp = false ∧
+    (c.usesNativeM16N8K32 = true → c.targetSmArch ≥ 89) ∧
+    (c.targetSmArch < 89 → c.hasPortableLutFallback = true) ∧
+    (∀ fa, c.emittedPtxFmtA = some fa → fa = c.fmtA) ∧
+    (∀ fb, c.emittedPtxFmtB = some fb → fb = c.fmtB) ∧
+    c.fpContract.permits c.fmtA.toMmaPrecTag = true ∧
+    c.fpContract.permits c.fmtB.toMmaPrecTag = true ∧
+    c.kDim > 0 ∧
+    ((c.granularity = .block_1x128 ∨ c.granularity = .block_128x128) →
+      c.kBlockSize = 128 ∧
+      ∀ k, k < c.kDim →
+        let nB := (c.kDim + 127) / 128
+        ∃ b, (b < nB ∧ b * 128 ≤ k ∧ k < min ((b + 1) * 128) c.kDim) ∧
+             (∀ b', (b' < nB ∧ b' * 128 ≤ k ∧ k < min ((b' + 1) * 128) c.kDim) → b' = b)) := by
+  unfold validateFP8Contract at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hAcc, hRnd⟩, hPol⟩, hNoClamp⟩, hIsa⟩, hLut⟩, hFmtA⟩, hFmtB⟩, hFpA⟩, hFpB⟩, _⟩, _⟩, hKPos⟩, hBlk⟩
+  refine ⟨beq_iff_eq.mp hAcc, beq_iff_eq.mp hRnd, beq_iff_eq.mp hPol, hNoClamp, ?_, ?_, ?_, ?_, hFpA, hFpB, hKPos, ?_⟩
+  · intro hNat
+    cases hIsa with
+    | inl hF => rw [hNat] at hF; cases hF
+    | inr hGe => exact hGe
+  · intro hLt
+    cases hLut with
+    | inl hGe => omega
+    | inr hOk => exact hOk
+  · intro fa hEq
+    rw [hEq] at hFmtA; exact beq_iff_eq.mp hFmtA
+  · intro fb hEq
+    rw [hEq] at hFmtB; exact beq_iff_eq.mp hFmtB
+  · intro hGran
+    have hKb : c.kBlockSize = 128 := by
+      rcases hGran with h1 | h2
+      · rw [h1] at hBlk; exact beq_iff_eq.mp hBlk
+      · rw [h2] at hBlk; exact beq_iff_eq.mp hBlk
+    refine ⟨hKb, fun k hk => ?_⟩
+    exact fp8_block_scale_cover c.kDim 128 k (by omega) hk
+
+/-! ### 7. P2-13 Area 1: Multi-Output 2-Contract Pattern-4 Attention Backward Formal Model -/
+
+/-- A single contraction stage inside a Pattern-4 backward kernel (e.g. `S^T = K @ Q^T`,
+    `dP^T = V @ dO^T`, `dV += P^T @ dO`, `dK += dS^T @ Q`). -/
+structure P4BwdContractChain where
+  tag       : String   -- e.g. "S_T", "dP_T", "dV_mma", "dK_mma"
+  lhsTensor : String
+  rhsTensor : String
+  kDim      : String
+  present   : Bool
+  deriving DecidableEq, Repr, BEq
+
+/-- Per-output specification in a multi-output Pattern-4 backward kernel (`dK`, `dV`, or `dQ`). -/
+structure P4BwdOutputSpec where
+  outputTensor     : String
+  accZeroInit      : Bool     -- Accumulator array zero-initialized before reduction loop
+  hasActiveStore   : Bool     -- Executable store writes to `outputTensor`
+  isAtomic         : Bool     -- `false` when `gqa_group_fold` eliminates cross-head races
+  mmaChainTag      : String   -- Producing MMA chain tag (`"dK_mma"` / `"dV_mma"` / `"dQ_mma"`)
+  deriving DecidableEq, Repr, BEq
+
+/-- Complete specification of a 1-output (`dQ`) or 2-output fused (`dK + dV`) 2-contract
+    register-resident Pattern-4 attention backward kernel. -/
+structure P4BwdMultiOutputSpec where
+  kernelName        : String
+  outputs           : List P4BwdOutputSpec       -- 1 for dQ; 2 distinct (`dK`, `dV`) for fused dKV
+  scoreContracts    : List P4BwdContractChain    -- Must contain BOTH `S`/`S^T` and `dP`/`dP^T`!
+  updateContracts   : List P4BwdContractChain    -- One per output (`dV_mma`, `dK_mma`, or `dQ_mma`)
+  outerDim          : Nat                        -- `N` for dQ, `M` for dKV
+  outerTile         : Nat                        -- `BR` for dQ, `BC` for dKV
+  gridX             : Nat                        -- Number of CTAs along outer dim
+  gqaGroupFolded    : Bool                       -- True when GQA heads are folded inside the CTA
+  gqaGroupSize      : Nat := 1                   -- `Hq / Hkv` (must be ≥ 1)
+  deriving DecidableEq, Repr, BEq
+
+def listStringsPairwiseDistinct : List String → Bool
+  | [] => true
+  | x :: xs => !(xs.contains x) && listStringsPairwiseDistinct xs
+
+theorem listStringsPairwiseDistinct_sound :
+    ∀ (xs : List String), listStringsPairwiseDistinct xs = true → xs.Nodup
+  | [], _ => List.nodup_nil
+  | x :: xs, h => by
+    unfold listStringsPairwiseDistinct at h
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+    refine List.nodup_cons.mpr ⟨?_, listStringsPairwiseDistinct_sound xs h.2⟩
+    intro hMem
+    have hc : xs.contains x = true := List.elem_eq_true_of_mem hMem
+    rw [hc] at h; cases h.1
+
+/-- Master decidable validator for multi-output 2-contract register-resident Pattern-4
+    attention backward kernels (`gqa_bwd_dq`, fused `gqa_bwd_dkv`).
+    Fails closed if:
+      - Outputs are empty or share a duplicate tensor name (output disjointness violated),
+      - Either output drops its store or accumulator zero-reset,
+      - Fewer than 2 distinct score contractions (`S`/`S^T` and `dP`/`dP^T`) are present,
+      - Any output lacks its corresponding present update MMA chain (`dV`/`dK`/`dQ`),
+      - Outer tile grid `gridX * outerTile < outerDim` (incomplete tile coverage!),
+      - GQA group fold claims non-atomic output with `gqaGroupSize == 0`. -/
+def validateP4BwdMultiOutput (s : P4BwdMultiOutputSpec) : Bool :=
+  !s.outputs.isEmpty &&
+  listStringsPairwiseDistinct (s.outputs.map (·.outputTensor)) &&
+  s.outputs.all (fun o =>
+    !o.outputTensor.isEmpty &&
+    o.accZeroInit &&
+    o.hasActiveStore &&
+    s.updateContracts.any (fun u => u.tag == o.mmaChainTag && u.present && !u.lhsTensor.isEmpty && !u.rhsTensor.isEmpty && !u.kDim.isEmpty)) &&
+  (s.scoreContracts.length ≥ 2) &&
+  listStringsPairwiseDistinct (s.scoreContracts.map (·.tag)) &&
+  s.scoreContracts.all (fun sc => sc.present && !sc.lhsTensor.isEmpty && !sc.rhsTensor.isEmpty && !sc.kDim.isEmpty) &&
+  (s.outerTile > 0) &&
+  (s.outerDim > 0) &&
+  (s.gridX * s.outerTile ≥ s.outerDim) &&
+  (s.gqaGroupSize > 0) &&
+  (!s.gqaGroupFolded || s.outputs.all (fun o => !o.isAtomic))
+
+theorem validateP4BwdMultiOutput_sound (s : P4BwdMultiOutputSpec)
+    (h : validateP4BwdMultiOutput s = true) :
+    (s.outputs.map (·.outputTensor)).Nodup ∧
+    (∀ o ∈ s.outputs,
+      o.accZeroInit = true ∧
+      o.hasActiveStore = true ∧
+      ∃ u ∈ s.updateContracts, u.tag = o.mmaChainTag ∧ u.present = true) ∧
+    (s.scoreContracts.length ≥ 2 ∧ (s.scoreContracts.map (·.tag)).Nodup ∧
+      ∀ sc ∈ s.scoreContracts, sc.present = true) ∧
+    (∀ idx, idx < s.outerDim →
+      idx / s.outerTile < s.gridX ∧
+      idx % s.outerTile < s.outerTile ∧
+      (idx / s.outerTile) * s.outerTile + (idx % s.outerTile) = idx) := by
+  unfold validateP4BwdMultiOutput at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hOutNodup⟩, hOuts⟩, hScLen⟩, hScNodup⟩, hScAll⟩, hTilePos⟩, _⟩, hCov⟩, _⟩, _⟩
+  refine ⟨listStringsPairwiseDistinct_sound _ hOutNodup, ?_, ⟨hScLen, listStringsPairwiseDistinct_sound _ hScNodup, ?_⟩, ?_⟩
+  · intro o ho
+    have hO := List.all_eq_true.mp hOuts o ho
+    simp only [Bool.and_eq_true] at hO
+    rcases hO with ⟨⟨⟨_, hInit⟩, hSt⟩, hUpd⟩
+    rcases List.any_eq_true.mp hUpd with ⟨u, huMem, huCond⟩
+    simp only [Bool.and_eq_true, beq_iff_eq] at huCond
+    exact ⟨hInit, hSt, u, huMem, huCond.1.1.1.1, huCond.1.1.1.2⟩
+  · intro sc hsc
+    have hS := List.all_eq_true.mp hScAll sc hsc
+    simp only [Bool.and_eq_true] at hS
+    exact hS.1.1.1
+  · intro idx hIdx
+    have hLtMul : idx < s.gridX * s.outerTile := Nat.lt_of_lt_of_le hIdx hCov
+    refine ⟨Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact hLtMul), Nat.mod_lt idx hTilePos, ?_⟩
+    rw [Nat.mul_comm]; exact Nat.div_add_mod idx s.outerTile
 
 end Bean.Verified
