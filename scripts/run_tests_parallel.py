@@ -58,6 +58,10 @@ GPU_SUITES: List[str] = [
     "tests/test_v04_m5_companion_lowerings.py",
     "tests/test_v04_m6_llama_e2e_bench.py",
     "tests/test_v04_audit_remediation.py",
+    "tests/test_v04_alpha2_p0.py",
+    "tests/test_v04_alpha2_p1_kernels.py",
+    "tests/test_v04_alpha2_p1_mega.py",
+    "tests/test_v04_alpha2_p2_mutable.py",
 ]
 
 

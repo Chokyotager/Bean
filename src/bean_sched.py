@@ -362,6 +362,7 @@ class ScheduleSchema:
     pruned_knobs: List[str] = field(default_factory=list)
     legacy_v02_dim: int | None = None
     legacy_v02_tail: List[int] = field(default_factory=list)
+    split_k_atomic_eligible: bool = True
 
     @property
     def dim(self) -> int:
@@ -446,6 +447,8 @@ class ScheduleSchema:
                     "epilogue_mode", "cta_order", "swz_B", "tile_k", "split_k_mode",
                 ):
                     out[key_idx[k.key]] = k.v02_compat_idx
+                elif k.field == "split_k" and not self.split_k_atomic_eligible:
+                    out[key_idx[k.key]] = k.v02_compat_idx
                 elif k.field == "pipe_stages" and k.node_id.startswith("c"):
                     out[key_idx[k.key]] = k.v02_compat_idx
             if wm_k is not None and wn_k is not None:
@@ -521,7 +524,18 @@ class ScheduleSchema:
                 for k in self.knobs:
                     if k.field == "swz_B" and k.node_id.startswith("c"):
                         out[key_idx[k.key]] = 0
-            if all(int(s.get(kk, 1)) <= 1 for kk in s if kk.endswith(".split_k")):
+            sk_vals = [int(s[k.key]) for k in self.knobs if k.field == "split_k"]
+            skm_vals = [str(s[k.key]) for k in self.knobs if k.field == "split_k_mode"]
+            if sk_vals and max(sk_vals) > 1 and (not self.split_k_atomic_eligible) and skm_vals and all(m == "atomic" for m in skm_vals):
+                for k in self.knobs:
+                    if k.field == "split_k":
+                        out[key_idx[k.key]] = k.v02_compat_idx
+                sk_vals = [1]
+            if sk_vals and max(sk_vals) > 1:
+                for k in self.knobs:
+                    if k.field == "epilogue_mode":
+                        out[key_idx[k.key]] = k.v02_compat_idx
+            else:
                 for k in self.knobs:
                     if k.field == "split_k_mode":
                         out[key_idx[k.key]] = k.v02_compat_idx
@@ -1054,6 +1068,8 @@ def derive_schedule_schema(
     for k in raw_knobs:
         if k.field == "split_k" and 2 in k.values:
             base_splitk[k.key] = 2
+        elif k.field == "split_k_mode" and "workspace" in k.values:
+            base_splitk[k.key] = "workspace"
         elif k.field == "skinny_gemv" and 0 in k.values:
             base_splitk[k.key] = 0
     # Probe bases pinned to v0.2 semantics (all v0.3 extension knobs fixed at `v02_compat_idx`,
@@ -1154,10 +1170,29 @@ def derive_schedule_schema(
                     pruned.remove(rk.key)
                 break
 
+    # Determine whether atomic Split-K is eligible (used by canonicalize for 1:1 diversity)
+    sk_atomic_ok = True
+    sk_knob = next((k for k in active_v03 if k.field == "split_k"), None)
+    skm_knob = next((k for k in active_v03 if k.field == "split_k_mode"), None)
+    if sk_knob is not None and skm_knob is not None and 2 in sk_knob.values and "atomic" in skm_knob.values:
+        try:
+            s1 = dict(base_hp)
+            s1[sk_knob.key] = 1
+            s1[skm_knob.key] = "atomic"
+            s2 = dict(base_hp)
+            s2[sk_knob.key] = 2
+            s2[skm_knob.key] = "atomic"
+            km1 = lower_typed_program(tp, target, s1, [0] * len(raw_knobs), mega_envelope=mega_envelope)
+            km2 = lower_typed_program(tp, target, s2, [0] * len(raw_knobs), mega_envelope=mega_envelope)
+            sk_atomic_ok = (kernel_ir_fingerprint(km1) != kernel_ir_fingerprint(km2))
+        except BeanCompileError:
+            sk_atomic_ok = False
+
     active = active_v02 + active_v03
     legacy_dim = len(active_v02) if active_v03 else None
     legacy_tail = [k.v02_compat_idx for k in active_v03] if active_v03 else []
     return ScheduleSchema(
         tp.program.name, target, active, pruned_knobs=pruned,
         legacy_v02_dim=legacy_dim, legacy_v02_tail=legacy_tail,
+        split_k_atomic_eligible=sk_atomic_ok,
     )

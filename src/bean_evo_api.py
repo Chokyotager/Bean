@@ -361,6 +361,7 @@ class HardwareLimits:
     max_threads_per_cta: int = 1024
     max_spill_bytes: int = 0
     supported_wave_sizes: Optional[Tuple[int, ...]] = None
+    hw: Optional[GpuHardwareInfo] = None
 
     @staticmethod
     def for_target(target: str, hw: Optional[GpuHardwareInfo] = None) -> HardwareLimits:
@@ -371,6 +372,7 @@ class HardwareLimits:
                 max_threads_per_cta=info.max_threads_per_cta,
                 max_spill_bytes=0,
                 supported_wave_sizes=info.supported_wave_sizes if info.available else (64, 32),
+                hw=hw,
             )
         if target == "cuda":
             info = hw or detect_gpu_hardware("cuda")
@@ -379,8 +381,9 @@ class HardwareLimits:
                 max_threads_per_cta=info.max_threads_per_cta,
                 max_spill_bytes=0,
                 supported_wave_sizes=(32,),
+                hw=hw,
             )
-        return HardwareLimits()
+        return HardwareLimits(hw=hw)
 
 
 @dataclass
@@ -451,8 +454,9 @@ def check_schedule_validity(
                 violations.append(f"tile_m={tm_vals[0]} not divisible by warps_m={wm_vals[0]}*16")
             if tn_vals and wn_vals and (tn_vals[0] // 8 < wn_vals[0] or (tn_vals[0] // 8) % wn_vals[0] != 0):
                 violations.append(f"tile_n={tn_vals[0]} not divisible by warps_n={wn_vals[0]}*8")
-        if hw is not None:
-            res_est = estimate_kernel_resources(km, hw)
+        eff_hw = hw if hw is not None else limits.hw
+        if eff_hw is not None:
+            res_est = estimate_kernel_resources(km, eff_hw)
             if not res_est.fits_hardware:
                 for vmsg in res_est.violations:
                     if vmsg not in violations:
