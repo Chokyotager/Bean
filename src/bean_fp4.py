@@ -44,6 +44,8 @@ from bean_hw import (
 # ============================================================================
 
 STATUS_EMULATED = "emulated"
+STATUS_PTX_ONLY = "ptx_emission_only"
+STATUS_ARCH_UNSUPPORTED = "arch_unsupported"
 STATUS_CROSS_COMPILED = "cross_compiled_and_disassembled"
 STATUS_FORMALLY_VERIFIED = "formally_verified"
 STATUS_PHYSICALLY_EXECUTED = "physically_executed"
@@ -1569,16 +1571,20 @@ extern "C" __global__ void {kernel_name}(
 """
 
 
-def _hopper_wgmma_dtype_spec(dtype: str) -> Dict[str, Any]:
-    """Return PTX / CUDA element specification for Hopper sm_90a WGMMA precisions."""
+def _hopper_wgmma_dtype_spec(dtype: str, bn: int = 64) -> Dict[str, Any]:
+    """Return PTX / CUDA element specification for Hopper sm_90a WGMMA precisions (`m64nNk{16,32}`)."""
     dt = (dtype or "bf16").strip().lower()
+    if bn not in (64, 128):
+        raise ValueError(f"Hopper WGMMA bn must be 64 or 128, got bn={bn}")
+    acc_regs = bn // 2  # 32 FP32 regs per thread for N=64, 64 FP32 regs per thread for N=128
     if dt == "bf16":
         return {
             "dtype": "bf16",
             "elem_bytes": 2,
             "c_type": "unsigned short",
             "wgmma_k": 16,
-            "wgmma_inst": "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16",
+            "acc_regs": acc_regs,
+            "wgmma_inst": f"wgmma.mma_async.sync.aligned.m64n{bn}k16.f32.bf16.bf16",
             "wgmma_imms": "1, 1, 1, 0, 0",
             "cvt_fn": "bean_bf16_bits_to_f32",
         }
@@ -1588,7 +1594,8 @@ def _hopper_wgmma_dtype_spec(dtype: str) -> Dict[str, Any]:
             "elem_bytes": 2,
             "c_type": "unsigned short",
             "wgmma_k": 16,
-            "wgmma_inst": "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16",
+            "acc_regs": acc_regs,
+            "wgmma_inst": f"wgmma.mma_async.sync.aligned.m64n{bn}k16.f32.f16.f16",
             "wgmma_imms": "1, 1, 1, 0, 0",
             "cvt_fn": "bean_f16_bits_to_f32",
         }
@@ -1598,11 +1605,34 @@ def _hopper_wgmma_dtype_spec(dtype: str) -> Dict[str, Any]:
             "elem_bytes": 1,
             "c_type": "uint8_t",
             "wgmma_k": 32,
-            "wgmma_inst": "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3",
+            "acc_regs": acc_regs,
+            "wgmma_inst": f"wgmma.mma_async.sync.aligned.m64n{bn}k32.f32.e4m3.e4m3",
             "wgmma_imms": "1, 1, 1",
             "cvt_fn": "bean_f8e4m3_bits_to_f32",
         }
     raise ValueError(f"Unsupported Hopper WGMMA dtype {dtype!r}; expected 'bf16', 'f16', or 'f8e4m3'")
+
+
+def _wgmma_asm_call(wgmma_inst: str, wgmma_imms: str, acc_regs: int, indent: str = "                ") -> str:
+    """Build exact inline PTX `wgmma.mma_async` operand list for 32 (N=64) or 64 (N=128) FP32 accumulators."""
+    reg_placeholders = ",".join(f"%{i}" for i in range(acc_regs))
+    desc_a_idx = acc_regs
+    desc_b_idx = acc_regs + 1
+    out_lines = []
+    for base in range(0, acc_regs, 8):
+        chunk = ",".join(f'"+f"(d[{j}])' for j in range(base, min(base + 8, acc_regs)))
+        out_lines.append(f"{indent}      {chunk}")
+    out_clause = ",\n".join(out_lines)
+    return (
+        f'{indent}asm volatile(\n'
+        f'{indent}    "{wgmma_inst} "\n'
+        f'{indent}    "{{{reg_placeholders}}}, "\n'
+        f'{indent}    "%{desc_a_idx}, %{desc_b_idx}, {wgmma_imms};"\n'
+        f'{indent}    : {out_clause.lstrip()}\n'
+        f'{indent}    : "l"(desc_a), "l"(desc_b)\n'
+        f'{indent}    : "memory"\n'
+        f'{indent});'
+    )
 
 
 _HOPPER_COMMON_HELPERS = """
@@ -1682,9 +1712,9 @@ def emit_hopper_wgmma_attention_cuda(
         raise ValueError(
             f"Hopper WGMMA attention requires br=64, bc=64, head_dim in (64,128), got ({br},{bc},{head_dim})"
         )
-    if stages not in (1, 2, 3):
-        raise ValueError(f"stages must be 1..3, got {stages}")
-    spec = _hopper_wgmma_dtype_spec(dtype)
+    if stages not in (1, 2, 3, 4):
+        raise ValueError(f"stages must be 1..4, got {stages}")
+    spec = _hopper_wgmma_dtype_spec(dtype, bn=bc)
     elem_bytes = spec["elem_bytes"]
     c_type = spec["c_type"]
     wgmma_k = spec["wgmma_k"]
@@ -1727,22 +1757,27 @@ def emit_hopper_wgmma_attention_cuda(
 
     if use_ping_pong:
         sm90_body = f"""    __shared__ alignas(8) uint64_t mbar_q[2];
-    __shared__ alignas(8) uint64_t mbar_k[STAGES];
+    __shared__ alignas(8) uint64_t mbar_k_full[STAGES];
+    __shared__ alignas(8) uint64_t mbar_k_empty[STAGES];
     if (tid == 0) {{
         for (int q = 0; q < 2; ++q) {{
             uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q[q]));
             asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mq), "r"(1u));
         }}
         for (int s = 0; s < STAGES; ++s) {{
-            uint32_t mk = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[s]));
-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mk), "r"(1u));
+            uint32_t mkf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k_full[s]));
+            uint32_t mke = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k_empty[s]));
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mkf), "r"(1u));
+            // Both consumer warpgroups (WG1 and WG2) arrive once they finish reading K stage s
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mke), "r"(2u));
         }}
     }}
     __syncthreads();
 
     const int wg_id = tid >> 7;
-    if (wg_id == 2) {{
-        // WG2: TMA producer warpgroup releases registers to CTA pool
+    const int num_kv_tiles = (M + BC - 1) / BC;
+    if (wg_id == 0) {{
+        // WG0: TMA producer warpgroup releases registers to CTA pool
         asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
         if ((tid & 127) == 0) {{
             for (int q = 0; q < 2; ++q) {{
@@ -1755,22 +1790,34 @@ def emit_hopper_wgmma_attention_cuda(
                     :: "r"(sq), "l"(&q_map), "r"(0), "r"(q_blk + q * BR), "r"(mq) : "memory"
                 );
             }}
-            for (int s = 0; s < STAGES; ++s) {{
-                uint32_t mk = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[s]));
+            // Multi-stage async circular ring pipeline over KV blocks
+            for (int kt = 0; kt < num_kv_tiles; ++kt) {{
+                const int s = kt % STAGES;
+                const uint32_t phase = (uint32_t)((kt / STAGES) & 1);
+                if (kt >= STAGES) {{
+                    uint32_t mke = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k_empty[s]));
+                    uint32_t done = 0u;
+                    while (!done) {{
+                        asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], %2;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
+                                     : "=r"(done) : "r"(mke), "r"(phase ^ 1u) : "memory");
+                    }}
+                }}
+                uint32_t mkf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k_full[s]));
                 uint32_t sk = static_cast<uint32_t>(__cvta_generic_to_shared(sK_base + s * BC * D));
-                asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mk), "r"(K_BYTES));
+                asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mkf), "r"(K_BYTES));
                 asm volatile(
                     "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
                     "[%0], [%1, {{%2, %3}}], [%4];"
-                    :: "r"(sk), "l"(&k_map), "r"(0), "r"(k_blk + s * BC), "r"(mk) : "memory"
+                    :: "r"(sk), "l"(&k_map), "r"(0), "r"(k_blk + kt * BC), "r"(mkf) : "memory"
                 );
             }}
         }}
     }} else {{
-        // WG0 & WG1: Ping-pong consumer warpgroups claim 168 regs each
+        // WG1 & WG2: Ping-pong WGMMA consumer warpgroups claim 168 regs each
         asm volatile("setmaxnreg.inc.sync.aligned.u32 {consumer_regs};");
+        const int c_wg = wg_id - 1;  // 0 for WG1, 1 for WG2
         const int wg_tid = tid & 127;
-        uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q[wg_id]));
+        uint32_t mq = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_q[c_wg]));
         uint32_t done = 0u;
         while (!done) {{
             asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], 0;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
@@ -1784,17 +1831,19 @@ def emit_hopper_wgmma_attention_cuda(
         #pragma unroll
         for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
 
-        for (int s = 0; s < STAGES; ++s) {{
-            uint32_t mk = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k[s]));
+        for (int kt = 0; kt < num_kv_tiles; ++kt) {{
+            const int s = kt % STAGES;
+            const uint32_t phase = (uint32_t)((kt / STAGES) & 1);
+            uint32_t mkf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k_full[s]));
             done = 0u;
             while (!done) {{
-                asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], 0;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
-                             : "=r"(done) : "r"(mk) : "memory");
+                asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], %2;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
+                             : "=r"(done) : "r"(mkf), "r"(phase) : "memory");
             }}
 
-            // Ping-pong WGMMA entry barrier: overlaps WG0 WGMMA with WG1 ex2 softmax
-            if (wg_id == 0) {{
-                if (s > 0) asm volatile("bar.sync 2, 256;" ::: "memory");
+            // Ping-pong WGMMA entry barrier: overlaps WG1 WGMMA with WG2 ex2 softmax
+            if (c_wg == 0) {{
+                if (kt > 0) asm volatile("bar.sync 2, 256;" ::: "memory");
             }} else {{
                 asm volatile("bar.sync 1, 256;" ::: "memory");
             }}
@@ -1806,7 +1855,7 @@ def emit_hopper_wgmma_attention_cuda(
             asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
             #pragma unroll
             for (int kk = 0; kk < D; kk += {wgmma_k}) {{
-                uint64_t desc_a = bean_wgmma_desc(sQ_base + wg_id * BR * D + kk);
+                uint64_t desc_a = bean_wgmma_desc(sQ_base + c_wg * BR * D + kk);
                 uint64_t desc_b = bean_wgmma_desc(sK_base + s * BC * D + kk);
                 asm volatile(
                     "{wgmma_inst} "
@@ -1824,10 +1873,16 @@ def emit_hopper_wgmma_attention_cuda(
             asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
             asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
 
+            // Signal consumer warpgroup finished reading sK[s] so WG0 can reuse slot s
+            if (wg_tid == 0) {{
+                uint32_t mke = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_k_empty[s]));
+                asm volatile("mbarrier.arrive.shared.b64 _, [%0];" :: "r"(mke) : "memory");
+            }}
+
             // Ping-pong handoff: release WGMMA unit to peer warpgroup before running softmax ex2
-            if (wg_id == 0) {{
+            if (c_wg == 0) {{
                 asm volatile("bar.arrive 1, 256;" ::: "memory");
-            }} else if (s + 1 < STAGES) {{
+            }} else if (kt + 1 < num_kv_tiles) {{
                 asm volatile("bar.arrive 2, 256;" ::: "memory");
             }}
 
@@ -1852,7 +1907,7 @@ def emit_hopper_wgmma_attention_cuda(
         const float inv_sum = 1.0f / fmaxf(row_sum, 1e-20f);
         for (int i = 0; i < 32; ++i) {{
             int flat = wg_tid * 32 + i;
-            int r = q_blk + wg_id * BR + (flat / BC);
+            int r = q_blk + c_wg * BR + (flat / BC);
             int c = k_blk + (flat % BC);
             if (r < N && c < M) S_out[(size_t)r * M + c] = acc[i] * inv_sum;
         }}
@@ -2039,6 +2094,7 @@ def emit_hopper_wgmma_gemm_cuda(
     stages: int = 2,
     dtype: str = "bf16",
     warp_specialised: bool = True,
+    consumer_warpgroups: int = 1,
     target_hw: Optional[GpuHardwareInfo] = None,
     require_native_hw: bool = False,
 ) -> str:
@@ -2046,38 +2102,49 @@ def emit_hopper_wgmma_gemm_cuda(
 
     On `sm_90a` (Hopper):
       - Uses `CUtensorMap` + `cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes`
-        with multi-stage `mbar_full`/`mbar_empty` ring-buffer `mbarrier` handshaking.
-      - When `warp_specialised=True` (2 warpgroups = 256 threads):
-        WG1 TMA producer calls `setmaxnreg.dec.sync.aligned.u32 40`, while WG0 consumer calls
-        `setmaxnreg.inc.sync.aligned.u32 232`.
-      - Executes `wgmma.fence.sync.aligned`, `wgmma.mma_async.sync.aligned.m64n64k{16,32}.f32.{bf16,f16,e4m3}`,
+        with multi-stage `mbar_full`/`mbar_empty` circular ring-buffer `mbarrier` handshaking (`stages in 1..4`).
+      - Supports `bn in (64, 128)` (`wgmma.mma_async.sync.aligned.m64n{64,128}k{16,32}`) and
+        `consumer_warpgroups in (1, 2)`:
+        * `warp_specialised=True`, `consumer_warpgroups=1` (256 threads):
+          WG0 TMA producer calls `setmaxnreg.dec.sync.aligned.u32 40`, while WG1 consumer calls
+          `setmaxnreg.inc.sync.aligned.u32 232`.
+        * `warp_specialised=True`, `consumer_warpgroups=2` (384 threads, CTA M-tile = 128):
+          WG0 TMA producer calls `setmaxnreg.dec.sync.aligned.u32 40`, while WG1 & WG2 consumers call
+          `setmaxnreg.inc.sync.aligned.u32 168`.
+      - Executes `wgmma.fence.sync.aligned`, `wgmma.mma_async.sync.aligned.m64nNk{16,32}.f32.{bf16,f16,e4m3}`,
         `wgmma.commit_group.sync.aligned`, and `wgmma.wait_group.sync.aligned 0`.
     On `< sm_90`:
       - Portable exact FMA fallback runnable on RTX 3090 (`sm_86`) and GTX 1070 Ti (`sm_61`).
     """
     if require_native_hw and target_hw is not None:
         validate_tma_capability(target_hw)
-    spec = _hopper_wgmma_dtype_spec(dtype)
+    if bm != 64 or bn not in (64, 128):
+        raise ValueError(f"Hopper WGMMA GEMM requires bm=64, bn in (64, 128), got ({bm}, {bn})")
+    if consumer_warpgroups not in (1, 2):
+        raise ValueError(f"consumer_warpgroups must be 1 or 2, got {consumer_warpgroups}")
+    spec = _hopper_wgmma_dtype_spec(dtype, bn=bn)
     elem_bytes = spec["elem_bytes"]
     c_type = spec["c_type"]
     wgmma_k = spec["wgmma_k"]
+    acc_regs = spec["acc_regs"]
     wgmma_inst = spec["wgmma_inst"]
     wgmma_imms = spec["wgmma_imms"]
     cvt_fn = spec["cvt_fn"]
 
-    if bm != 64 or bn != 64:
-        raise ValueError(f"Hopper WGMMA GEMM requires bm=64, bn=64, got ({bm}, {bn})")
     if bk <= 0 or (bk % wgmma_k != 0):
         raise ValueError(f"Hopper WGMMA GEMM requires bk > 0 divisible by {wgmma_k}, got bk={bk}")
     if stages not in (1, 2, 3, 4):
         raise ValueError(f"stages must be 1..4, got {stages}")
 
-    a_tile_bytes = bm * bk * elem_bytes
+    c_wgs = consumer_warpgroups if warp_specialised else 1
+    cta_bm = bm * c_wgs
+    a_tile_bytes = cta_bm * bk * elem_bytes
     b_tile_bytes = bn * bk * elem_bytes
     if (a_tile_bytes % 128 != 0) or (b_tile_bytes % 128 != 0):
         raise ValueError("Hopper TMA GEMM requires 128-byte aligned SMEM tiles")
 
-    threads = 256 if warp_specialised else 128
+    threads = (1 + c_wgs) * 128 if warp_specialised else 128
+    consumer_regs = 232 if c_wgs == 1 else 168
     total_smem_bytes = stages * (a_tile_bytes + b_tile_bytes)
     use_dyn_smem = total_smem_bytes > 45056
     if use_dyn_smem:
@@ -2087,12 +2154,24 @@ def emit_hopper_wgmma_gemm_cuda(
     {c_type}* sA_base = reinterpret_cast<{c_type}*>(smem_raw);
     {c_type}* sB_base = reinterpret_cast<{c_type}*>(smem_raw + STAGES * A_BYTES);"""
     else:
-        smem_decl = f"""    alignas(128) __shared__ {c_type} sA_arr[STAGES * BM * BK];
+        smem_decl = f"""    alignas(128) __shared__ {c_type} sA_arr[STAGES * CTA_BM * BK];
     alignas(128) __shared__ {c_type} sB_arr[STAGES * BN * BK];
     {c_type}* sA_base = sA_arr;
     {c_type}* sB_base = sB_arr;"""
 
+    wgmma_call_ws = _wgmma_asm_call(wgmma_inst, wgmma_imms, acc_regs, indent="                ")
+    wgmma_call_nows = _wgmma_asm_call(wgmma_inst, wgmma_imms, acc_regs, indent="            ")
+
     if warp_specialised:
+        prod_a_loads = "\n".join(
+            f"""                asm volatile(
+                    "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
+                    "[%0], [%1, {{%2, %3}}], [%4];"
+                    :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(sA_base + (s * CTA_BM + {cw} * BM) * BK))),
+                       "l"(&a_map), "r"(kt * BK), "r"(m_blk + {cw} * BM), "r"(mf) : "memory"
+                );"""
+            for cw in range(c_wgs)
+        )
         sm90_gemm_body = f"""    __shared__ alignas(8) uint64_t mbar_full[STAGES];
     __shared__ alignas(8) uint64_t mbar_empty[STAGES];
     if (tid == 0) {{
@@ -2100,15 +2179,15 @@ def emit_hopper_wgmma_gemm_cuda(
             uint32_t mf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_full[s]));
             uint32_t me = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_empty[s]));
             asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mf), "r"(1u));
-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(me), "r"(1u));
+            asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(me), "r"({c_wgs}u));
         }}
     }}
     __syncthreads();
 
     const int wg_id = tid >> 7;
     const int num_k_tiles = (K + BK - 1) / BK;
-    if (wg_id == 1) {{
-        // WG1: TMA producer warpgroup releases registers to CTA pool
+    if (wg_id == 0) {{
+        // WG0: TMA producer warpgroup releases registers to CTA pool
         asm volatile("setmaxnreg.dec.sync.aligned.u32 40;");
         if ((tid & 127) == 0) {{
             for (int kt = 0; kt < num_k_tiles; ++kt) {{
@@ -2123,14 +2202,9 @@ def emit_hopper_wgmma_gemm_cuda(
                     }}
                 }}
                 uint32_t mf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_full[s]));
-                uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sA_base + s * BM * BK));
                 uint32_t sb = static_cast<uint32_t>(__cvta_generic_to_shared(sB_base + s * BN * BK));
                 asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mf), "r"(A_BYTES + B_BYTES));
-                asm volatile(
-                    "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
-                    "[%0], [%1, {{%2, %3}}], [%4];"
-                    :: "r"(sa), "l"(&a_map), "r"(kt * BK), "r"(m_blk), "r"(mf) : "memory"
-                );
+{prod_a_loads}
                 asm volatile(
                     "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
                     "[%0], [%1, {{%2, %3}}], [%4];"
@@ -2139,11 +2213,13 @@ def emit_hopper_wgmma_gemm_cuda(
             }}
         }}
     }} else {{
-        // WG0: WGMMA consumer warpgroup claims 232 regs
-        asm volatile("setmaxnreg.inc.sync.aligned.u32 232;");
-        float d[32];
+        // WG1..WG{c_wgs}: WGMMA consumer warpgroup(s) claim {consumer_regs} regs each
+        asm volatile("setmaxnreg.inc.sync.aligned.u32 {consumer_regs};");
+        const int c_wg = wg_id - 1;
+        const int wg_tid = tid & 127;
+        float d[{acc_regs}];
         #pragma unroll
-        for (int i = 0; i < 32; ++i) d[i] = 0.0f;
+        for (int i = 0; i < {acc_regs}; ++i) d[i] = 0.0f;
 
         for (int kt = 0; kt < num_k_tiles; ++kt) {{
             const int s = kt % STAGES;
@@ -2158,34 +2234,22 @@ def emit_hopper_wgmma_gemm_cuda(
             asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
             #pragma unroll
             for (int kk = 0; kk < BK; kk += {wgmma_k}) {{
-                uint64_t desc_a = bean_wgmma_desc(sA_base + s * BM * BK + kk);
+                uint64_t desc_a = bean_wgmma_desc(sA_base + (s * CTA_BM + c_wg * BM) * BK + kk);
                 uint64_t desc_b = bean_wgmma_desc(sB_base + s * BN * BK + kk);
-                asm volatile(
-                    "{wgmma_inst} "
-                    "{{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
-                    "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}}, "
-                    "%32, %33, {wgmma_imms};"
-                    : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
-                      "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
-                      "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
-                      "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
-                    : "l"(desc_a), "l"(desc_b)
-                    : "memory"
-                );
+{wgmma_call_ws}
             }}
             asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
             asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
 
-            asm volatile("bar.sync 1, 128;" ::: "memory");
-            if (tid == 0) {{
+            if (wg_tid == 0) {{
                 uint32_t me = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_empty[s]));
                 asm volatile("mbarrier.arrive.shared.b64 _, [%0];" :: "r"(me) : "memory");
             }}
         }}
 
-        for (int i = 0; i < 32; ++i) {{
-            int flat = tid * 32 + i;
-            int r = m_blk + (flat / BN);
+        for (int i = 0; i < {acc_regs}; ++i) {{
+            int flat = wg_tid * {acc_regs} + i;
+            int r = m_blk + c_wg * BM + (flat / BN);
             int c = n_blk + (flat % BN);
             if (r < M && c < N) C_out[(size_t)r * N + c] = d[i];
         }}
@@ -2200,9 +2264,9 @@ def emit_hopper_wgmma_gemm_cuda(
     }}
     __syncthreads();
 
-    float d[32];
+    float d[{acc_regs}];
     #pragma unroll
-    for (int i = 0; i < 32; ++i) d[i] = 0.0f;
+    for (int i = 0; i < {acc_regs}; ++i) d[i] = 0.0f;
 
     const int num_k_tiles = (K + BK - 1) / BK;
     for (int kt = 0; kt < num_k_tiles; ++kt) {{
@@ -2210,7 +2274,7 @@ def emit_hopper_wgmma_gemm_cuda(
         const uint32_t phase = (uint32_t)((kt / STAGES) & 1);
         uint32_t mf = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_full[s]));
         if (tid == 0) {{
-            uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sA_base + s * BM * BK));
+            uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sA_base + s * CTA_BM * BK));
             uint32_t sb = static_cast<uint32_t>(__cvta_generic_to_shared(sB_base + s * BN * BK));
             asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" :: "r"(mf), "r"(A_BYTES + B_BYTES));
             asm volatile(
@@ -2233,36 +2297,25 @@ def emit_hopper_wgmma_gemm_cuda(
         asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
         #pragma unroll
         for (int kk = 0; kk < BK; kk += {wgmma_k}) {{
-            uint64_t desc_a = bean_wgmma_desc(sA_base + s * BM * BK + kk);
+            uint64_t desc_a = bean_wgmma_desc(sA_base + s * CTA_BM * BK + kk);
             uint64_t desc_b = bean_wgmma_desc(sB_base + s * BN * BK + kk);
-            asm volatile(
-                "{wgmma_inst} "
-                "{{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
-                "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}}, "
-                "%32, %33, {wgmma_imms};"
-                : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
-                  "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
-                  "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
-                  "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
-                : "l"(desc_a), "l"(desc_b)
-                : "memory"
-            );
+{wgmma_call_nows}
         }}
         asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
         asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
         __syncthreads();
     }}
 
-    for (int i = 0; i < 32; ++i) {{
-        int flat = tid * 32 + i;
+    for (int i = 0; i < {acc_regs}; ++i) {{
+        int flat = tid * {acc_regs} + i;
         int r = m_blk + (flat / BN);
         int c = n_blk + (flat % BN);
         if (r < M && c < N) C_out[(size_t)r * N + c] = d[i];
     }}"""
 
     return f"""// Auto-generated by Bean (bean_fp4.py) — Hopper sm_90a TMA + WGMMA GEMM
-// Tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, dtype={spec['dtype']},
-//       warp_specialised={warp_specialised}, threads={threads}
+// Tile: CTA_BM={cta_bm} (BM={bm} x {c_wgs} consumer WGs), BN={bn}, BK={bk}, stages={stages},
+//       dtype={spec['dtype']}, warp_specialised={warp_specialised}, threads={threads}
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -2278,14 +2331,15 @@ extern "C" __global__ __launch_bounds__({threads}, 1) void {kernel_name}(
     int M, int N, int K)
 {{
     constexpr int BM = {bm};
+    constexpr int CTA_BM = {cta_bm};
     constexpr int BN = {bn};
     constexpr int BK = {bk};
     constexpr int STAGES = {stages};
     constexpr uint32_t A_BYTES = {a_tile_bytes}u;
     constexpr uint32_t B_BYTES = {b_tile_bytes}u;
-    (void)BK; (void)STAGES; (void)A_BYTES; (void)B_BYTES;
+    (void)BM; (void)CTA_BM; (void)BK; (void)STAGES; (void)A_BYTES; (void)B_BYTES;
     const int tid = (int)threadIdx.x;
-    const int m_blk = (int)blockIdx.y * BM;
+    const int m_blk = (int)blockIdx.y * CTA_BM;
     const int n_blk = (int)blockIdx.x * BN;
 
 {smem_decl}
@@ -2295,7 +2349,7 @@ extern "C" __global__ __launch_bounds__({threads}, 1) void {kernel_name}(
 {sm90_gemm_body}
 #else
     // Portable <sm_90 exact FMA fallback (C = A @ B^T, runs on sm_86 RTX 3090 & sm_61 GTX 1070 Ti)
-    for (int idx = tid; idx < BM * BN; idx += {threads}) {{
+    for (int idx = tid; idx < CTA_BM * BN; idx += {threads}) {{
         const int r = m_blk + (idx / BN);
         const int c = n_blk + (idx % BN);
         if (r < M && c < N) {{
@@ -2309,6 +2363,366 @@ extern "C" __global__ __launch_bounds__({threads}, 1) void {kernel_name}(
 #endif
 }}
 """
+
+
+# ============================================================================
+# 3b. Blackwell sm_100a (tcgen05/UMMA) vs sm_120a (warp mma.sync) Strict ISA Backends
+# ============================================================================
+
+def emit_blackwell_sm100a_tcgen05_cuda(
+    mode: str = "nvfp4",
+    kernel_name: str = "bean_sm100a_tcgen05_gemm",
+    include_host_launcher: bool = False,
+) -> str:
+    """Emit a strictly datacenter Blackwell (`sm_100a`, B100/B200/GB200) kernel using
+    CTA-level `tcgen05.mma` / UMMA + TMEM descriptor (`tcgen05.alloc`, `tcgen05.commit`,
+    `tcgen05.ld`, `tcgen05.dealloc`).
+
+    Supports `mode` in `("nvfp4", "mxfp4", "fp8")`.
+    NEVER emits warp-level `mma.sync.aligned...kind::mxf4nvf4` (which is illegal on `sm_100a`).
+    Includes bit-accurate `<sm_100` portable fallback runnable on RTX 3090 / GTX 1070 Ti.
+    """
+    m = (mode or "").strip().lower()
+    if m not in ("nvfp4", "mxfp4", "fp8"):
+        raise ValueError(f"sm_100a tcgen05 mode must be 'nvfp4', 'mxfp4', or 'fp8', got {mode!r}")
+
+    if m == "fp8":
+        return f"""// Auto-generated by Bean (bean_fp4.py) — Datacenter Blackwell sm_100a FP8 tcgen05/UMMA
+// Strictly excludes consumer sm_120a warp-level mma.sync.kind::mxf4nvf4
+#include <stdint.h>
+#include <stddef.h>
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#endif
+
+__device__ __forceinline__ float bean_sm100a_decode_f8e4m3(uint8_t b) {{
+    const uint32_t sign = (b >> 7) & 1u;
+    const uint32_t exp = (b >> 3) & 0xFu;
+    const uint32_t mant = b & 0x7u;
+    if (exp == 0xFu && mant == 0x7u) return 0.0f;
+    float val = (exp == 0u) ? ((float)mant * (1.0f / 512.0f))
+                            : __uint_as_float(((exp + 120u) << 23) | (mant << 20));
+    return sign ? -val : val;
+}}
+
+extern "C" __global__ void {kernel_name}(
+    const uint8_t* __restrict__ A_fp8,
+    const uint8_t* __restrict__ B_fp8,
+    float* __restrict__ C,
+    int M, int N, int K,
+    float global_scale)
+{{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)
+    // Native datacenter Blackwell sm_100a FP8 tcgen05.mma + TMEM lifecycle
+    const int tid = (int)(threadIdx.y * blockDim.x + threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int tile_m = (int)blockIdx.y * 64;
+    const int tile_n = (int)blockIdx.x * 64;
+    if (tile_m >= M || tile_n >= N) return;
+
+    alignas(128) __shared__ uint8_t sA[64 * 32];
+    alignas(128) __shared__ uint8_t sB[64 * 32];
+    __shared__ alignas(8) uint64_t mbar_tcgen05;
+    __shared__ alignas(4) uint32_t tmem_base_smem;
+
+    constexpr uint32_t TMEM_COLS = 64u;
+    const uint32_t tmem_ptr_smem = static_cast<uint32_t>(__cvta_generic_to_shared(&tmem_base_smem));
+    const uint32_t mbar_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&mbar_tcgen05));
+    if (wid == 0) {{
+        asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
+                     :: "r"(tmem_ptr_smem), "r"(TMEM_COLS) : "memory");
+    }}
+    if (tid == 0) {{
+        asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(mbar_addr), "r"(1u) : "memory");
+    }}
+    __syncthreads();
+
+    const uint32_t tmem_d = tmem_base_smem;
+    const uint64_t desc_a = ((uint64_t)((static_cast<uint32_t>(__cvta_generic_to_shared(sA)) & 0x3FFFFu) >> 4)) | (2ull << 16) | (16ull << 32);
+    const uint64_t desc_b = ((uint64_t)((static_cast<uint32_t>(__cvta_generic_to_shared(sB)) & 0x3FFFFu) >> 4)) | (2ull << 16) | (16ull << 32);
+    const uint32_t idesc = 0x10400010u; // M=64, N=64, K=32, A/B=E4M3, D=F32
+
+    uint32_t parity = 0u;
+    for (int k = 0; k < K; k += 32) {{
+        for (int idx = tid; idx < 64 * 32; idx += (int)(blockDim.x * blockDim.y)) {{
+            const int r = idx >> 5;
+            const int c = idx & 31;
+            sA[idx] = (tile_m + r < M && k + c < K) ? A_fp8[(size_t)(tile_m + r) * K + k + c] : 0u;
+            sB[idx] = (tile_n + r < N && k + c < K) ? B_fp8[(size_t)(tile_n + r) * K + k + c] : 0u;
+        }}
+        __syncthreads();
+        if (tid == 0) {{
+            const uint32_t enable_d = (k == 0) ? 0u : 1u;
+            asm volatile(
+                "{{\\n\\t.reg .pred p;\\n\\tsetp.ne.u32 p, %4, 0;\\n\\t"
+                "tcgen05.mma.cta_group::1.kind::f8f6f4 [%0], %1, %2, %3, p;\\n\\t}}\\n\\t"
+                :: "r"(tmem_d), "l"(desc_a), "l"(desc_b), "r"(idesc), "r"(enable_d) : "memory"
+            );
+            asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];"
+                         :: "r"(mbar_addr) : "memory");
+        }}
+        uint32_t done = 0u;
+        while (!done) {{
+            asm volatile("{{\\n\\t.reg .pred p;\\n\\tmbarrier.try_wait.parity.shared.b64 p, [%1], %2;\\n\\tselp.b32 %0, 1, 0, p;\\n\\t}}"
+                         : "=r"(done) : "r"(mbar_addr), "r"(parity) : "memory");
+        }}
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        parity ^= 1u;
+        __syncthreads();
+    }}
+    if (wid < 4) {{
+        uint32_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
+        asm volatile("tcgen05.ld.sync.aligned.32x32b.x4.b32 {{%0, %1, %2, %3}}, [%4];"
+                     : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(tmem_d + (uint32_t)(wid * 4)) : "memory");
+        asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+        const int out_r = tile_m + lane;
+        const int out_c = tile_n + wid * 4;
+        if (out_r < M) {{
+            if (out_c + 0 < N) C[(size_t)out_r * N + out_c + 0] = __uint_as_float(r0) * global_scale;
+            if (out_c + 1 < N) C[(size_t)out_r * N + out_c + 1] = __uint_as_float(r1) * global_scale;
+            if (out_c + 2 < N) C[(size_t)out_r * N + out_c + 2] = __uint_as_float(r2) * global_scale;
+            if (out_c + 3 < N) C[(size_t)out_r * N + out_c + 3] = __uint_as_float(r3) * global_scale;
+        }}
+    }}
+    __syncthreads();
+    if (wid == 0) {{
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
+                     :: "r"(tmem_d), "r"(TMEM_COLS) : "memory");
+    }}
+#else
+    const int m = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+    const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (m >= M || n >= N) return;
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {{
+        acc = fmaf(bean_sm100a_decode_f8e4m3(A_fp8[(size_t)m * K + k]),
+                   bean_sm100a_decode_f8e4m3(B_fp8[(size_t)n * K + k]), acc);
+    }}
+    C[(size_t)m * N + n] = acc * global_scale;
+#endif
+}}
+"""
+
+    # NVFP4 or MXFP4 strictly on sm_100a (strip sm_120a warp-level mma.sync branch completely)
+    full_src = emit_fp4_gemm_cuda(
+        mode=m,
+        kernel_name=kernel_name,
+        include_host_launcher=include_host_launcher,
+    )
+    # Remove the header comment referencing mma.sync and strip the #if >= 1200 branch
+    full_src = re.sub(r"// Blackwell native PTX: mma\.sync[^\n]*\n", "", full_src)
+    full_src = re.sub(
+        r"#if defined\(__CUDA_ARCH__\) && \(__CUDA_ARCH__ >= 1200\).*?"
+        r"#elif defined\(__CUDA_ARCH__\) && \(__CUDA_ARCH__ >= 1000\) && \(__CUDA_ARCH__ < 1200\)",
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && (__CUDA_ARCH__ < 1200)",
+        full_src,
+        flags=re.S,
+    )
+    return full_src
+
+
+def emit_blackwell_sm120a_mma_cuda(
+    mode: str = "nvfp4",
+    kernel_name: str = "bean_sm120a_mma_gemm",
+    include_host_launcher: bool = False,
+) -> str:
+    """Emit a strictly consumer Blackwell (`sm_120a`, RTX 5090/5080) kernel using
+    warp-level `mma.sync.aligned.kind::mxf4nvf4.block_scale`:
+      - NVFP4: `.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3` (16-elem blocks)
+      - MXFP4: `.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0` (32-elem blocks)
+
+    NEVER emits datacenter-only `tcgen05` / TMEM instructions.
+    Includes bit-accurate `<sm_120` portable fallback runnable on RTX 3090 / GTX 1070 Ti.
+    """
+    m = (mode or "").strip().lower()
+    if m not in ("nvfp4", "mxfp4"):
+        raise ValueError(f"sm_120a warp MMA mode must be 'nvfp4' or 'mxfp4', got {mode!r}")
+    full_src = emit_fp4_gemm_cuda(
+        mode=m,
+        kernel_name=kernel_name,
+        include_host_launcher=include_host_launcher,
+    )
+    # Remove header comment referencing tcgen05 and strip the #elif >= 1000 && < 1200 branch
+    full_src = re.sub(r"// Blackwell UMMA/tcgen05 descriptor:[^\n]*\n", "", full_src)
+    full_src = re.sub(
+        r"#elif defined\(__CUDA_ARCH__\) && \(__CUDA_ARCH__ >= 1000\) && \(__CUDA_ARCH__ < 1200\).*?#else",
+        "#else",
+        full_src,
+        flags=re.S,
+    )
+    return full_src
+
+
+def _extract_blackwell_arch_branch(cuda_src: str, target_arch: str) -> str:
+    """Extract the code region active when compiling for `target_arch` (`sm_100a` or `sm_120a`)."""
+    a = (target_arch or "").strip().lower()
+    if a in ("sm_100", "sm_100a"):
+        m = re.search(
+            r"#(?:el)?if\s+defined\(__CUDA_ARCH__\)\s*&&\s*\(__CUDA_ARCH__\s*>=\s*1000\)\s*&&\s*\(__CUDA_ARCH__\s*<\s*1200\)(.*?)(?:#elif|#else|#endif)",
+            cuda_src,
+            flags=re.S,
+        )
+        return m.group(1) if m else cuda_src
+    if a in ("sm_120", "sm_120a"):
+        m = re.search(
+            r"#if\s+defined\(__CUDA_ARCH__\)\s*&&\s*\(__CUDA_ARCH__\s*>=\s*1200\)(.*?)(?:#elif|#else|#endif)",
+            cuda_src,
+            flags=re.S,
+        )
+        return m.group(1) if m else cuda_src
+    return cuda_src
+
+
+def validate_blackwell_isa_separation(
+    cuda_src: str,
+    target_arch: str,
+    mode: str = "nvfp4",
+) -> Dict[str, Any]:
+    """Strictly verify Blackwell `sm_100a` vs `sm_120a` ISA separation and PTX legality:
+      - `sm_100a`: requires `tcgen05.mma` + `tcgen05.commit` + `tcgen05.alloc`/`dealloc`,
+        and REJECTS warp-level `mma.sync.aligned...kind::mxf4nvf4`.
+      - `sm_120a`: requires `mma.sync.aligned...kind::mxf4nvf4.block_scale` with exact
+        `.scale_vec::4X...ue4m3` (NVFP4) or `.scale_vec::2X...ue8m0` (MXFP4),
+        and REJECTS `tcgen05` and illegal scale combos (`.scale_vec::2X...ue4m3` / `.scale_vec::4X...ue8m0`).
+    """
+    a = (target_arch or "").strip().lower()
+    m = (mode or "").strip().lower()
+    if a not in ("sm_100", "sm_100a", "sm_120", "sm_120a"):
+        raise ValueError(f"Expected Blackwell arch sm_100a/sm_120a, got {target_arch!r}")
+    if m not in ("nvfp4", "mxfp4", "fp8"):
+        raise ValueError(f"Expected mode 'nvfp4', 'mxfp4', or 'fp8', got {mode!r}")
+
+    active = _extract_blackwell_arch_branch(cuda_src, a)
+    # Strip line comments inside active branch for exact instruction auditing
+    active_code = re.sub(r"//[^\n]*", "", active)
+    errors: List[str] = []
+
+    if a in ("sm_100", "sm_100a"):
+        if re.search(r"mma\.sync\.aligned[^\"]*kind::mxf4nvf4", active_code):
+            errors.append("Illegal on sm_100a: warp-level mma.sync.aligned.kind::mxf4nvf4 is sm_120a-only")
+        if "tcgen05.mma" not in active_code:
+            errors.append("Missing sm_100a datacenter tcgen05.mma instruction")
+        if "tcgen05.commit" not in active_code:
+            errors.append("Missing sm_100a tcgen05.commit mbarrier synchronization")
+        if "tcgen05.alloc" not in active_code or "tcgen05.dealloc" not in active_code:
+            errors.append("Missing sm_100a TMEM tcgen05.alloc / tcgen05.dealloc lifecycle")
+        if m == "nvfp4" and "scale_vec::4X" not in active_code:
+            errors.append("NVFP4 on sm_100a requires scale_vec::4X (16-elem blocks)")
+        if m == "mxfp4" and "scale_vec::2X" not in active_code:
+            errors.append("MXFP4 on sm_100a requires scale_vec::2X (32-elem blocks)")
+        if m == "fp8" and "kind::f8f6f4" not in active_code:
+            errors.append("FP8 on sm_100a requires tcgen05.mma...kind::f8f6f4")
+    else:
+        # sm_120 / sm_120a
+        if "tcgen05." in active_code:
+            errors.append("Illegal on sm_120a: datacenter tcgen05/TMEM instructions are sm_100a-only")
+        if m == "fp8":
+            errors.append("Consumer Blackwell FP4 block-scaled validator expects mode 'nvfp4' or 'mxfp4'")
+        if re.search(r"scale_vec::2X[^\"]*ue4m3", active_code):
+            errors.append("Illegal PTX on sm_120a: .scale_vec::2X cannot pair with .ue4m3")
+        if re.search(r"scale_vec::4X[^\"]*ue8m0", active_code):
+            errors.append("Illegal PTX on sm_120a: .scale_vec::4X cannot pair with .ue8m0")
+        if m == "nvfp4":
+            expected_ptx = "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3"
+            if expected_ptx not in active_code:
+                errors.append(f"Missing exact sm_120a NVFP4 PTX: {expected_ptx}")
+        elif m == "mxfp4":
+            expected_ptx = "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0"
+            if expected_ptx not in active_code:
+                errors.append(f"Missing exact sm_120a MXFP4 PTX: {expected_ptx}")
+
+    braces_ok = (cuda_src.count("{") == cuda_src.count("}")) and (cuda_src.count("(") == cuda_src.count(")"))
+    if not braces_ok:
+        errors.append("Unbalanced braces/parentheses in emitted CUDA source")
+
+    return {
+        "arch": a,
+        "mode": m,
+        "isa_separation_ok": len(errors) == 0,
+        "ptx_syntax_ok": len(errors) == 0 and braces_ok,
+        "errors": errors,
+    }
+
+
+def probe_and_audit_blackwell(
+    cuda_src: str,
+    arch: str,
+    mode: str = "nvfp4",
+    expected_sass_patterns: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Honest Blackwell (`sm_100a` / `sm_120a`) toolchain probing, ISA separation & SASS audit.
+
+    - Always validates strict `sm_100a` vs `sm_120a` ISA separation and PTX syntax.
+    - If `nvcc` supports `arch` (CUDA >= 12.8/12.9): cross-compiles to cubin & disassembles SASS.
+    - If `nvcc` is present (e.g. `nvcc 12.5`) but does NOT support `arch`: explicitly reports
+      `status="arch_unsupported"`, `compiled=False`, `sass_verified=False`,
+      `verification_level="ptx_emission_only"` — NEVER falsely claiming cross-compilation!
+    - If `nvcc` is absent: reports `status="nvcc_unavailable"`.
+    """
+    a = (arch or "").strip().lower()
+    isa_check = validate_blackwell_isa_separation(cuda_src, target_arch=a, mode=mode)
+    tc = detect_toolchain(probe_python_pkgs=False)
+
+    if not isa_check["isa_separation_ok"]:
+        return {
+            "arch": a,
+            "mode": mode,
+            "compiled": False,
+            "sass_verified": False,
+            "isa_separation_ok": False,
+            "ptx_syntax_ok": isa_check["ptx_syntax_ok"],
+            "errors": isa_check["errors"],
+            "nvcc_version": tc.nvcc_version,
+            "status": "isa_contract_violation",
+            "verification_level": STATUS_EMULATED,
+            "detail": "; ".join(isa_check["errors"]),
+        }
+
+    if not tc.nvcc_path:
+        return {
+            "arch": a,
+            "mode": mode,
+            "compiled": False,
+            "sass_verified": False,
+            "isa_separation_ok": True,
+            "ptx_syntax_ok": True,
+            "errors": [],
+            "nvcc_version": None,
+            "status": "nvcc_unavailable",
+            "verification_level": STATUS_PTX_ONLY,
+            "detail": "nvcc not found in PATH; PTX emission and ISA separation verified only",
+        }
+
+    if not tc.supports_cuda_arch(a):
+        return {
+            "arch": a,
+            "mode": mode,
+            "compiled": False,
+            "sass_verified": False,
+            "isa_separation_ok": True,
+            "ptx_syntax_ok": True,
+            "errors": [],
+            "nvcc_version": tc.nvcc_version,
+            "status": STATUS_ARCH_UNSUPPORTED,
+            "verification_level": STATUS_PTX_ONLY,
+            "detail": (
+                f"Host nvcc {tc.nvcc_version} does not support {a} "
+                f"(supported max: {tc.supported_cuda_arches[-1] if tc.supported_cuda_arches else 'none'}); "
+                f"PTX emission and Blackwell ISA separation verified only (NOT cross-compiled)"
+            ),
+        }
+
+    pats = list(expected_sass_patterns) if expected_sass_patterns else (
+        [r"UTCMMA|TCGEN05|MMA"] if a in ("sm_100", "sm_100a") else [r"OMMA|QGMMA|MMA"]
+    )
+    xc = cross_compile_and_audit(cuda_src, arch=a, expected_sass_patterns=pats)
+    xc["mode"] = mode
+    xc["isa_separation_ok"] = True
+    xc["ptx_syntax_ok"] = True
+    xc["errors"] = []
+    xc["nvcc_version"] = tc.nvcc_version
+    return xc
 
 
 # ============================================================================

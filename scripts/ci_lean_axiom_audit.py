@@ -62,6 +62,15 @@ AUDITED_THEOREMS = [
     "Bean.Verified.MegaSound.sym_ready_queue_deadlock_free_and_complete",
     "Bean.Verified.MegaSound.sym_mutable_buffers_sound",
     "Bean.Verified.MegaSound.sym_param_table_loops_sound",
+    "Bean.Verified.NextGenHW.hopper_ring_pipeline_sound",
+    "Bean.Verified.NextGenHW.hopper_warp_spec_roles_disjoint",
+    "Bean.Verified.NextGenHW.fp4_block_scale_k64_contract",
+    "Bean.Verified.NextGenHW.blackwell_isa_disjoint",
+    "Bean.Verified.NextGenHW.tma_pipeline_race_free",
+    "Bean.Verified.MultiGPU.multiGpu_collective_matching",
+    "Bean.Verified.MultiGPU.multiGpu_no_cross_device_race",
+    "Bean.Verified.MultiGPU.multiGpu_deadlock_free",
+    "Bean.Verified.MultiGPU.tp_mlp_2gpu_valid",
 ]
 
 
@@ -89,6 +98,8 @@ def audit_theorem_axioms() -> None:
     lines = [
         "import Bean.Verified",
         "import Bean.Verified.MegaSound",
+        "import Bean.Verified.NextGenHW",
+        "import Bean.Verified.MultiGPU",
     ]
     for thm in AUDITED_THEOREMS:
         lines.append(f"#print axioms {thm}")

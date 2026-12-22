@@ -434,4 +434,327 @@ theorem cdna_mfma_16x16_coverage :
       change ((row.val / 4) * 16 + col.val) % 16 = col.val
       omega
 
+
+/-! ==========================================================================
+    4. Hopper `sm_90a` WGMMA + TMA Warp-Specialised Circular Ring Pipeline
+    ========================================================================== -/
+
+/-- Configuration of a Hopper `sm_90a` warp-specialised CTA (1 TMA producer WG +
+    `numConsumerWgs` WGMMA consumer WGs, each warpgroup = 128 threads). -/
+structure HopperWarpSpecConfig where
+  stages         : Nat
+  numProducerWgs : Nat
+  numConsumerWgs : Nat
+  producerRegs   : Nat
+  consumerRegs   : Nat
+  mTile          : Nat
+  nTile          : Nat
+  kTile          : Nat
+  deriving DecidableEq, Repr
+
+/-- Hopper `sm_90a` CTA register file ceiling: 65,536 32-bit registers per CTA,
+    dynamic reallocation via `setmaxnreg.dec` / `setmaxnreg.inc` in multiples of 8. -/
+def hopperRegBudgetValid (cfg : HopperWarpSpecConfig) : Bool :=
+  (cfg.stages >= 2) && (cfg.stages <= 4) &&
+  (cfg.numProducerWgs == 1) &&
+  (cfg.numConsumerWgs >= 1) && (cfg.numConsumerWgs <= 2) &&
+  (cfg.producerRegs % 8 == 0) && (cfg.consumerRegs % 8 == 0) &&
+  (cfg.producerRegs <= cfg.consumerRegs) &&
+  ((cfg.numProducerWgs * cfg.producerRegs + cfg.numConsumerWgs * cfg.consumerRegs) * 128 <= 65536)
+
+/-- Concrete Hopper 2-WG (256-thread) GEMM config: WG0 producer 40 regs, WG1 consumer 232 regs. -/
+def hopperGemm1ConsumerCfg : HopperWarpSpecConfig :=
+  { stages := 2, numProducerWgs := 1, numConsumerWgs := 1,
+    producerRegs := 40, consumerRegs := 232, mTile := 64, nTile := 64, kTile := 16 }
+
+/-- Concrete Hopper 3-WG (384-thread) GEMM/Attention config: WG0 producer 40 regs, WG1..2 consumers 168 regs. -/
+def hopperPingPong2ConsumerCfg : HopperWarpSpecConfig :=
+  { stages := 3, numProducerWgs := 1, numConsumerWgs := 2,
+    producerRegs := 40, consumerRegs := 168, mTile := 64, nTile := 128, kTile := 16 }
+
+theorem hopper_gemm_1wg_reg_budget_valid :
+    hopperRegBudgetValid hopperGemm1ConsumerCfg = true := rfl
+
+theorem hopper_pingpong_2wg_reg_budget_valid :
+    hopperRegBudgetValid hopperPingPong2ConsumerCfg = true := rfl
+
+/-- Warpgroup role assignment in Hopper warp-specialised kernels:
+    WG0 = TMA producer (`setmaxnreg.dec`), WG1..WGk = WGMMA consumers (`setmaxnreg.inc`). -/
+inductive HopperWgRole where
+  | tmaProducer
+  | wgmmaConsumer
+  deriving DecidableEq, Repr
+
+def hopperRoleOfWg (wgId : Nat) : HopperWgRole :=
+  if wgId == 0 then .tmaProducer else .wgmmaConsumer
+
+/-- Producer and consumer warpgroup roles are strictly disjoint:
+    WG0 never issues WGMMA, and WG >= 1 never issues TMA producer loads. -/
+theorem hopper_warp_spec_roles_disjoint (wgId : Nat) :
+    (hopperRoleOfWg wgId = .tmaProducer ↔ wgId = 0) ∧
+    (hopperRoleOfWg wgId = .wgmmaConsumer ↔ 0 < wgId) := by
+  unfold hopperRoleOfWg
+  by_cases h : wgId = 0
+  · subst h
+    simp
+  · have hpos : 0 < wgId := Nat.pos_of_ne_zero h
+    have hbeq : (wgId == 0) = false := by
+      cases wgId with
+      | zero => exact absurd rfl h
+      | succ _ => rfl
+    simp [hbeq, h, hpos]
+
+/-- Multi-stage circular ring buffer pipeline state for `S` stages (`S ∈ {2, 3, 4}`).
+    - `prodStep`: total TMA tiles issued by WG0 producer so far
+    - `consStep`: total tiles fully consumed & released by WGMMA consumer WGs so far -/
+structure RingPipelineState (stages : Nat) where
+  prodStep : Nat
+  consStep : Nat
+  deriving DecidableEq, Repr
+
+/-- Producer/consumer ring-buffer transitions matching `mbar_full[s]` / `mbar_empty[s]`:
+    - `prodIssue`: allowed iff `prodStep < consStep + stages` (enforced by waiting on `mbar_empty[s]`
+      with parity `((prodStep / stages) % 2) ^ 1` whenever `prodStep ≥ stages`)
+    - `consFinish`: allowed iff `consStep < prodStep` (enforced by waiting on `mbar_full[s]`
+      with parity `(consStep / stages) % 2`) -/
+inductive RingStep (stages : Nat) : RingPipelineState stages → RingPipelineState stages → Prop where
+  | prodIssue {st : RingPipelineState stages} (hroom : st.prodStep < st.consStep + stages) :
+      RingStep stages st { prodStep := st.prodStep + 1, consStep := st.consStep }
+  | consFinish {st : RingPipelineState stages} (havail : st.consStep < st.prodStep) :
+      RingStep stages st { prodStep := st.prodStep, consStep := st.consStep + 1 }
+
+inductive RingReachable (stages : Nat) : RingPipelineState stages → Prop where
+  | start : RingReachable stages ⟨0, 0⟩
+  | step {s1 s2 : RingPipelineState stages} :
+      RingReachable stages s1 → RingStep stages s1 s2 → RingReachable stages s2
+
+/-- Ring slot index and alternating `mbarrier` phase parity for iteration `kt`. -/
+def ringSlot (stages kt : Nat) : Nat := kt % stages
+def ringParity (stages kt : Nat) : Bool := ((kt / stages) % 2) == 1
+
+/-- Every full wraparound of `stages` iterations strictly flips the `mbarrier` parity bit. -/
+theorem ring_parity_flips_per_wrap (stages kt : Nat) (hS : 0 < stages) :
+    ringParity stages (kt + stages) = !(ringParity stages kt) := by
+  unfold ringParity
+  have hdiv : (kt + stages) / stages = kt / stages + 1 := by
+    rw [Nat.add_div_right _ hS]
+  rw [hdiv]
+  have hmod : (kt / stages + 1) % 2 = 1 - (kt / stages) % 2 := by omega
+  rw [hmod]
+  cases h : (kt / stages) % 2 with
+  | zero => rfl
+  | succ m =>
+    have hm : m = 0 := by omega
+    subst hm
+    rfl
+
+/-- **Hopper Multi-Stage Circular Ring Pipeline Soundness Theorem**:
+    For every reachable state of an `S`-stage (`S ≥ 2`) producer/consumer TMA+WGMMA ring buffer:
+      1. `consStep ≤ prodStep` (consumer never reads an unissued tile),
+      2. `prodStep ≤ consStep + stages` (producer never overwrites an in-flight unconsumed slot),
+      3. No two simultaneously in-flight tiles `k1 < k2` in `[consStep, prodStep)` ever alias
+         the same SMEM ring slot (`ringSlot stages k1 ≠ ringSlot stages k2`)! -/
+theorem hopper_ring_pipeline_sound {stages : Nat} (_hS : 0 < stages)
+    {st : RingPipelineState stages} (hr : RingReachable stages st) :
+    st.consStep ≤ st.prodStep ∧
+    st.prodStep ≤ st.consStep + stages ∧
+    (∀ k1 k2, st.consStep ≤ k1 → k1 < k2 → k2 < st.prodStep →
+      ringSlot stages k1 ≠ ringSlot stages k2) := by
+  have hbounds : st.consStep ≤ st.prodStep ∧ st.prodStep ≤ st.consStep + stages := by
+    induction hr with
+    | start => exact ⟨Nat.le_refl 0, Nat.zero_le _⟩
+    | step _ hstep ih =>
+      cases hstep with
+      | prodIssue hroom => exact ⟨by dsimp; omega, by dsimp; omega⟩
+      | consFinish havail => exact ⟨havail, by dsimp; omega⟩
+  refine ⟨hbounds.1, hbounds.2, ?_⟩
+  intro k1 k2 hk1 hlt hk2 heq
+  unfold ringSlot at heq
+  have hdiff_lt : k2 - k1 < stages := by omega
+  have hdiff_pos : 0 < k2 - k1 := by omega
+  have hdiv_sub : (k2 - k1) % stages = 0 := by
+    have h1 := Nat.div_add_mod k1 stages
+    have h2 := Nat.div_add_mod k2 stages
+    have hq_le : k1 / stages ≤ k2 / stages := Nat.div_le_div_right (Nat.le_of_lt hlt)
+    have hsub : k2 - k1 = stages * (k2 / stages - k1 / stages) := by
+      rw [Nat.mul_sub_left_distrib]
+      omega
+    rw [hsub, Nat.mul_mod_right]
+  have hlt_mod : (k2 - k1) % stages = k2 - k1 := Nat.mod_eq_of_lt hdiff_lt
+  omega
+
+
+/-! ==========================================================================
+    5. Blackwell `sm_100a` vs `sm_120a` Strict ISA Capability Soundness
+    ========================================================================== -/
+
+/-- Supported NVIDIA CUDA SM architecture targets in Bean v0.4. -/
+inductive GpuArchTarget where
+  | sm_61
+  | sm_70
+  | sm_75
+  | sm_80
+  | sm_86
+  | sm_89
+  | sm_90a
+  | sm_100a
+  | sm_120a
+  deriving DecidableEq, Repr
+
+/-- Block-scaled FP4 scale vector multiplicity across `K = 64`. -/
+inductive Fp4ScaleVec where
+  | scaleVec2X  -- 2 scales per K=64 (block_size = 32, MXFP4)
+  | scaleVec4X  -- 4 scales per K=64 (block_size = 16, NVFP4)
+  deriving DecidableEq, Repr
+
+/-- Block-scaled FP4 scale factor element dtype. -/
+inductive Fp4ScaleDtype where
+  | ue8m0       -- OCP MXFP4 power-of-two exponent scale
+  | ue4m3       -- NVIDIA NVFP4 unsigned FP8 E4M3FN scale
+  deriving DecidableEq, Repr
+
+/-- Block-scaled FP4 format mode. -/
+inductive Fp4Mode where
+  | mxfp4
+  | nvfp4
+  deriving DecidableEq, Repr
+
+/-- Exact block size for each FP4 mode. -/
+def fp4BlockSize : Fp4Mode → Nat
+  | .mxfp4 => 32
+  | .nvfp4 => 16
+
+/-- Exact number of block scales per `K = 64` MMA tile. -/
+def fp4ScaleVecCount : Fp4ScaleVec → Nat
+  | .scaleVec2X => 2
+  | .scaleVec4X => 4
+
+/-- Exact Blackwell block-scaled FP4 `(mode, scale_vec, scale_dtype)` pairing contract:
+    - NVFP4: 16-element blocks ↔ `.scale_vec::4X` + `.ue4m3`
+    - MXFP4: 32-element blocks ↔ `.scale_vec::2X` + `.ue8m0` -/
+def fp4ScaleSpecValid (mode : Fp4Mode) (sv : Fp4ScaleVec) (sd : Fp4ScaleDtype) : Bool :=
+  match mode, sv, sd with
+  | .nvfp4, .scaleVec4X, .ue4m3 => true
+  | .mxfp4, .scaleVec2X, .ue8m0 => true
+  | _, _, _ => false
+
+/-- Numerical contract: whenever `fp4ScaleSpecValid mode sv sd = true`,
+    `fp4BlockSize mode * fp4ScaleVecCount sv = 64` (exact K-tile coverage with zero remainder). -/
+theorem fp4_block_scale_k64_contract (mode : Fp4Mode) (sv : Fp4ScaleVec) (sd : Fp4ScaleDtype)
+    (h : fp4ScaleSpecValid mode sv sd = true) :
+    fp4BlockSize mode * fp4ScaleVecCount sv = 64 := by
+  cases mode <;> cases sv <;> cases sd <;> simp [fp4ScaleSpecValid, fp4BlockSize, fp4ScaleVecCount] at h ⊢
+
+/-- Hardware Tensor Core / TMA operations modeled for strict ISA capability soundness. -/
+inductive TensorCoreOp where
+  | wgmmaAsync (m n k : Nat)
+  | tmaBulkLoad2D (tileBytes rowBytes : Nat)
+  | tcgen05Mma (mode : Fp4Mode) (sv : Fp4ScaleVec) (sd : Fp4ScaleDtype)
+  | tcgen05Fp8Mma
+  | mmaSyncMxf4Nvf4 (sv : Fp4ScaleVec) (sd : Fp4ScaleDtype)
+  | portableFp4Emu (mode : Fp4Mode)
+  deriving DecidableEq, Repr
+
+/-- Strict architecture-to-ISA legality predicate enforcing Hopper & Blackwell separation:
+    - `wgmmaAsync`: Hopper `sm_90a` only (`m = 64`, `n ∈ {64, 128}`, `k ∈ {16, 32}`)
+    - `tmaBulkLoad2D`: `sm_90a` / `sm_100a` / `sm_120a` with 128B SMEM & 16B global row alignment
+    - `tcgen05Mma` / `tcgen05Fp8Mma`: datacenter Blackwell `sm_100a` ONLY (TMEM + UMMA)
+    - `mmaSyncMxf4Nvf4`: consumer Blackwell `sm_120a` ONLY with exact `(.scaleVec4X, .ue4m3)` or
+      `(.scaleVec2X, .ue8m0)`
+    - `portableFp4Emu`: legal on ALL CUDA architectures (`sm_61`..`sm_120a`) -/
+def opLegalOnArch (arch : GpuArchTarget) (op : TensorCoreOp) : Bool :=
+  match op with
+  | .wgmmaAsync m n k =>
+      (arch == .sm_90a) && (m == 64) && ((n == 64) || (n == 128)) && ((k == 16) || (k == 32))
+  | .tmaBulkLoad2D tileBytes rowBytes =>
+      ((arch == .sm_90a) || (arch == .sm_100a) || (arch == .sm_120a)) &&
+      (tileBytes > 0) && (tileBytes % 128 == 0) && (rowBytes > 0) && (rowBytes % 16 == 0)
+  | .tcgen05Mma mode sv sd =>
+      (arch == .sm_100a) && fp4ScaleSpecValid mode sv sd
+  | .tcgen05Fp8Mma =>
+      (arch == .sm_100a)
+  | .mmaSyncMxf4Nvf4 sv sd =>
+      (arch == .sm_120a) &&
+      (((sv == .scaleVec4X) && (sd == .ue4m3)) || ((sv == .scaleVec2X) && (sd == .ue8m0)))
+  | .portableFp4Emu _ =>
+      true
+
+/-- Datacenter Blackwell `sm_100a` strictly rejects warp-level `mma.sync.kind::mxf4nvf4`. -/
+theorem sm100a_rejects_warp_mma_mxf4nvf4 (sv : Fp4ScaleVec) (sd : Fp4ScaleDtype) :
+    opLegalOnArch .sm_100a (.mmaSyncMxf4Nvf4 sv sd) = false := by
+  cases sv <;> cases sd <;> rfl
+
+/-- Consumer Blackwell `sm_120a` strictly rejects datacenter `tcgen05.mma` FP4 instructions. -/
+theorem sm120a_rejects_tcgen05 (mode : Fp4Mode) (sv : Fp4ScaleVec) (sd : Fp4ScaleDtype) :
+    opLegalOnArch .sm_120a (.tcgen05Mma mode sv sd) = false := by
+  cases mode <;> cases sv <;> cases sd <;> rfl
+
+/-- Consumer Blackwell `sm_120a` strictly rejects datacenter `tcgen05.mma` FP8 instructions. -/
+theorem sm120a_rejects_tcgen05_fp8 :
+    opLegalOnArch .sm_120a .tcgen05Fp8Mma = false := rfl
+
+/-- **Blackwell ISA Separation Theorem**:
+    Datacenter `sm_100a` and Consumer `sm_120a` share ZERO native Tensor Core MMA instructions
+    (any op legal on both must be TMA bulk load or portable FP4 emulation). -/
+theorem blackwell_isa_disjoint (op : TensorCoreOp)
+    (h100 : opLegalOnArch .sm_100a op = true)
+    (h120 : opLegalOnArch .sm_120a op = true) :
+    (∃ tb rb, op = .tmaBulkLoad2D tb rb) ∨ (∃ m, op = .portableFp4Emu m) := by
+  cases op with
+  | wgmmaAsync m n k => simp [opLegalOnArch] at h100
+  | tmaBulkLoad2D tb rb => exact Or.inl ⟨tb, rb, rfl⟩
+  | tcgen05Mma mode sv sd => simp [opLegalOnArch] at h120
+  | tcgen05Fp8Mma => simp [opLegalOnArch] at h120
+  | mmaSyncMxf4Nvf4 sv sd => simp [opLegalOnArch] at h100
+  | portableFp4Emu m => exact Or.inr ⟨m, rfl⟩
+
+/-- Ampere `sm_86` (RTX 3090) strictly rejects Hopper/Blackwell native ops and accepts portable FP4. -/
+theorem sm86_rejects_nextgen_native :
+    (∀ m n k, opLegalOnArch .sm_86 (.wgmmaAsync m n k) = false) ∧
+    (∀ tb rb, opLegalOnArch .sm_86 (.tmaBulkLoad2D tb rb) = false) ∧
+    (∀ mode sv sd, opLegalOnArch .sm_86 (.tcgen05Mma mode sv sd) = false) ∧
+    (∀ sv sd, opLegalOnArch .sm_86 (.mmaSyncMxf4Nvf4 sv sd) = false) ∧
+    (∀ mode, opLegalOnArch .sm_86 (.portableFp4Emu mode) = true) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro m n k; rfl
+  · intro tb rb; rfl
+  · intro mode sv sd; rfl
+  · intro sv sd; rfl
+  · intro mode; rfl
+
+-- Concrete negative `rfl` rejection witnesses required by P3-15
+theorem sm120a_rejects_scale2x_ue4m3 :
+    opLegalOnArch .sm_120a (.mmaSyncMxf4Nvf4 .scaleVec2X .ue4m3) = false := rfl
+
+theorem sm120a_rejects_scale4x_ue8m0 :
+    opLegalOnArch .sm_120a (.mmaSyncMxf4Nvf4 .scaleVec4X .ue8m0) = false := rfl
+
+theorem sm100a_rejects_m16n8k64_nvfp4 :
+    opLegalOnArch .sm_100a (.mmaSyncMxf4Nvf4 .scaleVec4X .ue4m3) = false := rfl
+
+theorem sm100a_rejects_m16n8k64_mxfp4 :
+    opLegalOnArch .sm_100a (.mmaSyncMxf4Nvf4 .scaleVec2X .ue8m0) = false := rfl
+
+-- Concrete positive `rfl` acceptance witnesses
+theorem sm120a_accepts_nvfp4_4x_ue4m3 :
+    opLegalOnArch .sm_120a (.mmaSyncMxf4Nvf4 .scaleVec4X .ue4m3) = true := rfl
+
+theorem sm120a_accepts_mxfp4_2x_ue8m0 :
+    opLegalOnArch .sm_120a (.mmaSyncMxf4Nvf4 .scaleVec2X .ue8m0) = true := rfl
+
+theorem sm100a_accepts_tcgen05_nvfp4 :
+    opLegalOnArch .sm_100a (.tcgen05Mma .nvfp4 .scaleVec4X .ue4m3) = true := rfl
+
+theorem sm100a_accepts_tcgen05_mxfp4 :
+    opLegalOnArch .sm_100a (.tcgen05Mma .mxfp4 .scaleVec2X .ue8m0) = true := rfl
+
+theorem sm100a_accepts_tcgen05_fp8 :
+    opLegalOnArch .sm_100a .tcgen05Fp8Mma = true := rfl
+
+theorem sm90a_accepts_wgmma_m64n64k16 :
+    opLegalOnArch .sm_90a (.wgmmaAsync 64 64 16) = true := rfl
+
+theorem sm90a_accepts_wgmma_m64n128k16 :
+    opLegalOnArch .sm_90a (.wgmmaAsync 64 128 16) = true := rfl
+
 end Bean.Verified.NextGenHW
