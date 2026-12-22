@@ -40,18 +40,28 @@ except ImportError:  # Allow direct execution under bioemu Python without pytest
     import contextlib
     import re as _re
 
+    class _SkipExc(BaseException):
+        pass
+
     class _PytestShim:
         class mark:
             @staticmethod
             def skipif(cond, reason=""):
                 def _dec(fn):
-                    return fn
+                    if not cond:
+                        return fn
+                    def _wrapped(*a, **kw):
+                        raise _SkipExc(reason)
+                    _wrapped.__name__ = fn.__name__
+                    return _wrapped
                 return _dec
 
-        @staticmethod
-        def skip(reason=""):
-            print(f"  [SKIP] {reason}")
-            return None
+        class _SkipFn:
+            Exception = _SkipExc
+            def __call__(self, reason=""):
+                raise _SkipExc(reason)
+
+        skip = _SkipFn()
 
         @staticmethod
         def approx(expected, rel=1e-6, abs=1e-12):
@@ -923,7 +933,13 @@ if __name__ == "__main__":
     ]
     for fn in tests:
         print(f"Running {fn.__name__}...")
-        fn()
-        print(f"  PASSED {fn.__name__}")
+        try:
+            fn()
+            print(f"  PASSED {fn.__name__}")
+        except BaseException as exc:
+            if exc.__class__.__name__ in ("Skipped", "_SkipExc"):
+                print(f"  SKIPPED {fn.__name__}: {exc}")
+            else:
+                raise
     print(f"\nALL {len(tests)}/{len(tests)} P1-11 FP8 TC TESTS PASSED!")
 

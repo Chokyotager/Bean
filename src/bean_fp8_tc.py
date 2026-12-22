@@ -56,7 +56,10 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-import numpy as np
+try:
+    import numpy as np  # type: ignore
+except ImportError:  # pragma: no cover - optional numerical reference dependency
+    np = None  # type: ignore
 
 from bean_hw import (
     GpuHardwareInfo,
@@ -251,10 +254,11 @@ def _build_e5m2_lut() -> Tuple[Tuple[float, ...], Tuple[int, ...]]:
 E4M3_LUT, E4M3_F32_BITS_LUT = _build_e4m3_lut()
 E5M2_LUT, E5M2_F32_BITS_LUT = _build_e5m2_lut()
 
-_E4M3_LUT_NP = np.array(E4M3_LUT, dtype=np.float32)
-_E5M2_LUT_NP = np.array(E5M2_LUT, dtype=np.float32)
-_E4M3_LUT_F64_NP = np.array(E4M3_LUT, dtype=np.float64)
-_E5M2_LUT_F64_NP = np.array(E5M2_LUT, dtype=np.float64)
+_E4M3_LUT_NP = np.array(E4M3_LUT, dtype=np.float32) if np is not None else None
+_E5M2_LUT_NP = np.array(E5M2_LUT, dtype=np.float32) if np is not None else None
+_E4M3_LUT_F64_NP = np.array(E4M3_LUT, dtype=np.float64) if np is not None else None
+_E5M2_LUT_F64_NP = np.array(E5M2_LUT, dtype=np.float64) if np is not None else None
+_INT_TYPES = (int, np.integer) if np is not None else (int,)
 
 _E4M3_POS_MAGS = tuple(E4M3_LUT[c] for c in range(0x7F))  # 0x00..0x7E (127 sorted values)
 _E5M2_POS_MAGS = tuple(E5M2_LUT[c] for c in range(0x7C))  # 0x00..0x7B (124 sorted values)
@@ -262,14 +266,14 @@ _E5M2_POS_MAGS = tuple(E5M2_LUT[c] for c in range(0x7C))  # 0x00..0x7B (124 sort
 
 def decode_fp8_e4m3(byte: int) -> float:
     """Decode an OCP FP8 E4M3FN uint8 byte (0..255) to its exact float value."""
-    if not isinstance(byte, (int, np.integer)) or isinstance(byte, bool) or int(byte) < 0 or int(byte) > 255:
+    if not isinstance(byte, _INT_TYPES) or isinstance(byte, bool) or int(byte) < 0 or int(byte) > 255:
         raise ValueError(f"FP8 E4M3 byte must be int in [0, 255], got {byte!r}")
     return E4M3_LUT[int(byte)]
 
 
 def decode_fp8_e5m2(byte: int) -> float:
     """Decode an OCP FP8 E5M2 uint8 byte (0..255) to its exact float value."""
-    if not isinstance(byte, (int, np.integer)) or isinstance(byte, bool) or int(byte) < 0 or int(byte) > 255:
+    if not isinstance(byte, _INT_TYPES) or isinstance(byte, bool) or int(byte) < 0 or int(byte) > 255:
         raise ValueError(f"FP8 E5M2 byte must be int in [0, 255], got {byte!r}")
     return E5M2_LUT[int(byte)]
 

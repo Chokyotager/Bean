@@ -3979,9 +3979,18 @@ def emit_mega_cuda(
             "",
         ])
 
-    # Emit persistent __global__ megakernel with envelope-consistent __launch_bounds__
+    # Emit persistent __global__ megakernel with envelope-consistent __launch_bounds__.
+    # For non-cooperative dynamic schedulers (`dynamic_ready` / `work_steal`), pass the
+    # envelope's implied minBlocksPerSM so ptxas uses the declared `max_regs` budget
+    # without artificial 64-reg spilling; for `static` cooperative schedules keep
+    # occupancy-maximising `__launch_bounds__(block_threads)` so cooperative residency
+    # (`req_ctas <= max_resident_ctas`) is never degraded.
     _lb_str = f"{block_threads}"
-    if envelope is not None and getattr(envelope, "max_regs", 0) > 64:
+    if (
+        scheduling_mode in ("dynamic_ready", "work_steal")
+        and envelope is not None
+        and getattr(envelope, "max_regs", 0) > 64
+    ):
         _min_blks = max(1, min(16, 65536 // (block_threads * int(envelope.max_regs))))
         _lb_str = f"{block_threads}, {_min_blks}"
     lines.append(f'extern "C" __global__ void __launch_bounds__({_lb_str})')

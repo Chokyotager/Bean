@@ -6,9 +6,41 @@ build-backend = "setuptools.build_meta"
 name = "bean-lang"
 version = "0.4.0a2"
 description = "Bean: Hardware-adaptive, formally verified, evolutionary numerical programming language and GPU/CPU compiler"
-readme = "README.md"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = { text = "MIT" }
+authors = [{ name = "Hilbert Lam" }]
 requires-python = ">=3.9"
+keywords = [
+    "compiler",
+    "cuda",
+    "rocm",
+    "gpu",
+    "formal-verification",
+    "lean4",
+    "megakernel",
+    "evolutionary-algorithms",
+    "machine-learning",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Compilers",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Chokyotager/Bean"
+Repository = "https://github.com/Chokyotager/Bean"
+Issues = "https://github.com/Chokyotager/Bean/issues"
 
 [project.optional-dependencies]
 torch = ["torch>=2.0"]
@@ -32,6 +64,7 @@ py-modules = [
     "bean_emit_triton",
     "bean_evo_api",
     "bean_fp4",
+    "bean_fp8_tc",
     "bean_fuzz",
     "bean_gbean",
     "bean_gbean_v2",
@@ -48,9 +81,12 @@ py-modules = [
     "bean_mega_genome",
     "bean_mega_ir",
     "bean_mega_plan",
+    "bean_mega_splitk",
     "bean_mega_verify",
     "bean_meta",
+    "bean_multigpu",
     "bean_opt",
+    "bean_p4_attn_opt",
     "bean_perf_model",
     "bean_scan",
     "bean_sched",

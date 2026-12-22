@@ -1,0 +1,154 @@
+name: Publish bean-lang to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Package index to publish to"
+        required: true
+        default: "testpypi"
+        type: choice
+        options:
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Build sdist/wheel, verify metadata, Lean axiom gate & clean-venv install
+  # ---------------------------------------------------------------------------
+  build-and-verify:
+    name: Build, audit & verify wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Verify release tag matches pyproject.toml version
+        if: github.event_name == 'release'
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          with open("pyproject.toml", "rb") as f:
+              pkg_ver = tomllib.load(f)["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          # Allow PEP 440 normalisation (e.g. v0.4.0-alpha.2 == 0.4.0a2, v0.4.0-rc1 == 0.4.0rc1)
+          norm = lambda s: s.replace("-alpha.", "a").replace("-beta.", "b").replace("-rc.", "rc").replace("-rc", "rc")
+          assert norm(tag) == norm(pkg_ver), (
+              f"Release tag {os.environ['GITHUB_REF_NAME']!r} does not match pyproject.toml version {pkg_ver!r}"
+          )
+          print(f"[PASS] Tag {os.environ['GITHUB_REF_NAME']} matches bean-lang=={pkg_ver}")
+          PY
+
+      - name: Read pinned Lean toolchain
+        id: toolchain
+        run: echo "ver=$(tr -d '[:space:]' < lean/lean-toolchain)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache elan & Lake build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            lean/.lake/build
+          key: lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-${{ hashFiles('lean/lakefile.lean', 'lean/Bean/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}-
+
+      - name: Install Lean 4 (elan) & verify zero-sorry axiom audit
+        run: |
+          if ! command -v elan >/dev/null 2>&1; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "${{ steps.toolchain.outputs.ver }}"
+          (cd lean && "$HOME/.elan/bin/lake" build Bean Bean.Verified Bean.Verified.MegaSound Bean.Verified.NextGenHW Bean.Verified.MultiGPU)
+          PATH="$HOME/.elan/bin:$PATH" python3 scripts/ci_lean_axiom_audit.py
+
+      - name: Build sdist & wheel and validate with twine
+        run: |
+          python3 -m pip install --upgrade pip build twine
+          python3 -m build --sdist --wheel --outdir dist/
+          python3 -m twine check --strict dist/*
+
+      - name: Verify clean stdlib-only wheel install outside repository
+        run: |
+          python3 -m venv /tmp/bean_release_smoke
+          /tmp/bean_release_smoke/bin/pip install --no-deps dist/*.whl
+          cd /tmp
+          /tmp/bean_release_smoke/bin/beanc --help >/dev/null
+          /tmp/bean_release_smoke/bin/python - <<'PY'
+          import importlib, pathlib, tomllib
+          mods = tomllib.loads((pathlib.Path("${{ github.workspace }}") / "pyproject.toml").read_text())["tool"]["setuptools"]["py-modules"]
+          for m in mods:
+              importlib.import_module(m)
+          print(f"[PASS] Clean stdlib-only wheel imported all {len(mods)}/{len(mods)} bean-lang modules!")
+          PY
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 2. Publish to TestPyPI (manual workflow_dispatch with target=testpypi)
+  # ---------------------------------------------------------------------------
+  publish-testpypi:
+    name: Publish bean-lang to TestPyPI
+    needs: [build-and-verify]
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/bean-lang
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+      - name: Publish to TestPyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+
+  # ---------------------------------------------------------------------------
+  # 3. Publish to PyPI (GitHub Release published or manual target=pypi)
+  # ---------------------------------------------------------------------------
+  publish-pypi:
+    name: Publish bean-lang to PyPI
+    needs: [build-and-verify]
+    if: >
+      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/bean-lang
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

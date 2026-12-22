@@ -46,12 +46,23 @@ from bean_verify_strict import verify_ml_strict
 
 
 def _get_physical_gpus() -> List[Tuple[int, str, str]]:
-    """Return list of (pci_index, name, sm_arch) for all physical CUDA devices."""
+    """Return list of (cuda_runtime_index, name, sm_arch) for all physical CUDA devices."""
+    # Query CUDA runtime indices directly (immune to PCI_BUS_ID vs FASTEST_FIRST mismatch!)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            out = []
+            for idx in range(torch.cuda.device_count()):
+                maj, min_ = torch.cuda.get_device_capability(idx)
+                name = torch.cuda.get_device_name(idx)
+                out.append((idx, name, f"sm_{maj}{min_}"))
+            if out:
+                return out
+    except Exception:
+        pass
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     devs = detect_all_cuda_devices()
-    out = []
-    for idx, d in enumerate(devs):
-        out.append((idx, d.device_name, d.arch))
-    return out
+    return [(idx, d.device_name, d.arch) for idx, d in enumerate(devs)]
 
 
 def _compile_and_run_cpu(prog, km, arrays: Dict[str, list], dims: Dict[str, int], work: Path) -> Dict[str, list]:

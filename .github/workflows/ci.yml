@@ -51,9 +51,9 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "${{ steps.toolchain.outputs.ver }}"
 
-      - name: Build Bean, Bean.Verified & Bean.Verified.MegaSound
+      - name: Build Bean, Bean.Verified, MegaSound, NextGenHW & MultiGPU
         working-directory: lean
-        run: lake build Bean Bean.Verified Bean.Verified.MegaSound
+        run: lake build Bean Bean.Verified Bean.Verified.MegaSound Bean.Verified.NextGenHW Bean.Verified.MultiGPU
 
       - name: Audit zero sorry, zero native_decide & standard axioms only
         run: python3 scripts/ci_lean_axiom_audit.py
@@ -110,7 +110,7 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install . numpy pytest
           beanc --help
-          python3 -c "import bean_ast, bean_mega_ir, bean_mega_emit, bean_mega_footprint, bean_mega_verify; print('All packaged Bean modules imported cleanly')"
+          python3 -c "import bean_ast, bean_mega_ir, bean_mega_emit, bean_mega_footprint, bean_mega_verify, bean_mega_splitk, bean_p4_attn_opt, bean_fp8_tc, bean_multigpu; print('All packaged Bean modules imported cleanly')"
           beanc compile examples/flce_fwd.bean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke
           beanc compile examples/rmsnorm_swiglu.gbean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke_gb
 
@@ -172,6 +172,11 @@ jobs:
           python3 tests/test_v04_m4_genome_and_cache.py
           python3 tests/test_v04_m5_companion_lowerings.py
           python3 tests/test_v04_m6_llama_e2e_bench.py
+          python3 tests/test_v04_p1_contract_general.py
+          python3 tests/test_v04_p1_causal_pairbias.py
+          python3 tests/test_v04_p1_fp8_tc.py
+          python3 tests/test_v04_p2_evolution.py
+          python3 tests/test_v04_p3_nextgen_multigpu.py
 
   # ---------------------------------------------------------------------------
   # 4. Backward Compatibility & Differential Tests (Every push and PR)
@@ -306,6 +311,13 @@ jobs:
               python3 tests/test_v04_alpha2_p1_kernels.py
               python3 tests/test_v04_alpha2_p1_mega.py
               python3 tests/test_v04_alpha2_p2_mutable.py
+              python3 tests/test_v04_p0_remediation.py
+              python3 tests/test_v04_p0_footprint.py
+              python3 tests/test_v04_p0_spills.py
+              python3 tests/test_v04_p1_mega_splitk_handoff.py
+              python3 tests/test_v04_p2_strict_lean.py
+              python3 tests/test_v04_surgical_additions.py
+              python3 tests/test_v04_p4_validation_and_sanitizer.py
               python3 tests/test_bean_fuzz.py
               ;;
           esac

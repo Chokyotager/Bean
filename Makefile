@@ -12,7 +12,7 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 lean_core:
-	cd lean && lake build && lake build Bean.Verified Bean.Verified.MegaSound
+	cd lean && lake build && lake build Bean.Verified Bean.Verified.MegaSound Bean.Verified.NextGenHW Bean.Verified.MultiGPU
 
 runtime: $(BUILD)/bean_run_cuda $(BUILD)/bean_run_cpu $(BUILD)/libbean_alg_vm.so
 
@@ -77,6 +77,22 @@ test: runtime lean_core
 	python3 tests/test_v04_m6_llama_e2e_bench.py
 	python3 tests/test_v04_m7_adversarial_fuzz_and_gates.py
 	python3 tests/test_v04_audit_remediation.py
+	python3 tests/test_v04_alpha2_p0.py
+	python3 tests/test_v04_alpha2_p1_kernels.py
+	python3 tests/test_v04_alpha2_p1_mega.py
+	python3 tests/test_v04_alpha2_p2_mutable.py
+	python3 tests/test_v04_p0_remediation.py
+	python3 tests/test_v04_p0_footprint.py
+	python3 tests/test_v04_p0_spills.py
+	python3 tests/test_v04_p1_contract_general.py
+	python3 tests/test_v04_p1_causal_pairbias.py
+	python3 tests/test_v04_p1_mega_splitk_handoff.py
+	python3 tests/test_v04_p1_fp8_tc.py
+	python3 tests/test_v04_p2_strict_lean.py
+	python3 tests/test_v04_p2_evolution.py
+	python3 tests/test_v04_p3_nextgen_multigpu.py
+	python3 tests/test_v04_surgical_additions.py
+	python3 tests/test_v04_p4_validation_and_sanitizer.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py

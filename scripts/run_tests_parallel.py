@@ -29,6 +29,14 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Pure CPU / Lean verification suites (safe to run concurrently across CPU cores)
 CPU_LEAN_SUITES: List[str] = [
+    "tests/test_bean_suite.py",
+    "tests/test_bean_opt.py",
+    "tests/test_bean_extensions.py",
+    "tests/test_gbean_v2.py",
+    "tests/test_gbean_v2_differential.py",
+    "tests/test_audit_v03.py",
+    "tests/test_numerical_unification.py",
+    "tests/test_bean_scans.py",
     "tests/test_strict_v1_exec_coverage.py",
     "tests/test_strict_v1_batched_moe_fp8.py",
     "tests/test_vjp_soundness_v03.py",
@@ -40,10 +48,15 @@ CPU_LEAN_SUITES: List[str] = [
     "tests/test_v03_extensions.py",
     "tests/test_v04_m4_genome_and_cache.py",
     "tests/test_v04_m7_adversarial_fuzz_and_gates.py",
+    "tests/test_v04_p0_footprint.py",
+    "tests/test_v04_p2_strict_lean.py",
+    "tests/test_v04_p2_evolution.py",
 ]
 
 # Suites that execute kernels on physical GPUs or run Compute Sanitizer (serialized GPU lane)
 GPU_SUITES: List[str] = [
+    "tests/test_ws7_gpu_lowering.py",
+    "tests/test_triton_emitter.py",
     "tests/test_p4_attention_fast.py",
     "tests/test_nextgen_legacy_hw.py",
     "tests/test_sched_ir_and_perf_v03.py",
@@ -62,6 +75,15 @@ GPU_SUITES: List[str] = [
     "tests/test_v04_alpha2_p1_kernels.py",
     "tests/test_v04_alpha2_p1_mega.py",
     "tests/test_v04_alpha2_p2_mutable.py",
+    "tests/test_v04_p0_remediation.py",
+    "tests/test_v04_p0_spills.py",
+    "tests/test_v04_p1_contract_general.py",
+    "tests/test_v04_p1_causal_pairbias.py",
+    "tests/test_v04_p1_mega_splitk_handoff.py",
+    "tests/test_v04_p1_fp8_tc.py",
+    "tests/test_v04_p3_nextgen_multigpu.py",
+    "tests/test_v04_surgical_additions.py",
+    "tests/test_v04_p4_validation_and_sanitizer.py",
 ]
 
 
@@ -99,7 +121,7 @@ def main() -> int:
     if args.build_lean:
         print("[runner] Building Lean 4 Bean.Verified...", flush=True)
         tb0 = time.perf_counter()
-        br = subprocess.run(["lake", "build", "Bean.Verified", "Bean.Verified.MegaSound"], cwd=str(ROOT / "lean"), env=env)
+        br = subprocess.run(["lake", "build", "Bean.Verified", "Bean.Verified.MegaSound", "Bean.Verified.NextGenHW", "Bean.Verified.MultiGPU"], cwd=str(ROOT / "lean"), env=env)
         if br.returncode != 0:
             print("[runner] FAIL: lake build Bean.Verified failed!", file=sys.stderr)
             return br.returncode

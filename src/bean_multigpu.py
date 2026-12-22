@@ -40,7 +40,10 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np  # type: ignore
+except ImportError:  # pragma: no cover - optional numerical runtime dependency
+    np = None  # type: ignore
 
 from bean_hw import detect_all_cuda_devices, detect_toolchain
 
