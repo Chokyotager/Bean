@@ -6393,10 +6393,13 @@ def run_real_cuda_mega_adversarial_suite(
             "errors": list(res.errors[:3]),
         }
 
-    # 1. Baseline
+    # 1. Baseline (full strict when nvcc is available; explicit partial_no_ptxas only on CPU-only hosts)
+    import shutil as _shutil
+    _has_nvcc = _shutil.which("nvcc") is not None
     base_res = verify_mega_end_to_end_strict(
         graph, cu, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
-        arch=arch, run_ptxas=False, verify_tiles_strict_v1=True, timeout_s=timeout_s,
+        arch=arch, run_ptxas=_has_nvcc, verify_tiles_strict_v1=True,
+        allow_partial=(not _has_nvcc), timeout_s=timeout_s,
     )
     _classify_end_to_end("baseline", base_res, expect_pass=True)
 
@@ -6405,7 +6408,7 @@ def run_real_cuda_mega_adversarial_suite(
     if cu_no_waits != cu:
         r = verify_mega_end_to_end_strict(
             graph, cu_no_waits, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
-            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
         )
         _classify_end_to_end("remove_all_waits_rehash", r, expect_pass=False)
 
@@ -6414,9 +6417,51 @@ def run_real_cuda_mega_adversarial_suite(
     if cu_one_wait != cu:
         r = verify_mega_end_to_end_strict(
             graph, cu_one_wait, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
-            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
         )
         _classify_end_to_end("remove_single_wait_rehash", r, expect_pass=False)
+
+    # 3b. P0-3: Multiply consumer wait target by zero (`* 0`)
+    m_wait_zero = re.search(r"(__wait_cyc \+= bean_mega_wait_counter\(__mega_counters,\s*\d+,\s*)([^;]+)(\);)", cu)
+    if m_wait_zero is not None:
+        cu_wait_zero = cu[: m_wait_zero.start()] + m_wait_zero.group(1) + f"(({m_wait_zero.group(2)}) * 0u)" + m_wait_zero.group(3) + cu[m_wait_zero.end() :]
+        r = verify_mega_end_to_end_strict(
+            graph, cu_wait_zero, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+        )
+        _classify_end_to_end("multiply_wait_target_by_zero", r, expect_pass=False)
+
+    # 3c. P0-3: Wrap producer tile invocation in `if (false) { ... }`
+    k_pos = cu.find(f"{em.kernel_name}(")
+    m_call = re.search(r"([ \t]+)([A-Za-z_]\w*_tile\([^;]+\);)", cu[k_pos:]) if k_pos >= 0 else None
+    if m_call is not None and k_pos >= 0:
+        abs_s = k_pos + m_call.start()
+        abs_e = k_pos + m_call.end()
+        cu_if_false = cu[:abs_s] + f"{m_call.group(1)}if (false) {{ {m_call.group(2)} }}" + cu[abs_e:]
+        r = verify_mega_end_to_end_strict(
+            graph, cu_if_false, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+        )
+        _classify_end_to_end("wrap_producer_in_if_false", r, expect_pass=False)
+
+        cu_if_0 = cu[:abs_s] + f"{m_call.group(1)}if (0) {m_call.group(2)}" + cu[abs_e:]
+        r2 = verify_mega_end_to_end_strict(
+            graph, cu_if_0, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+        )
+        _classify_end_to_end("wrap_producer_in_unbraced_if_0", r2, expect_pass=False)
+
+    # 3d. P0-3: Wrap signal counter in `if (false) { ... }`
+    m_sig = re.search(r"([ \t]+)(bean_mega_signal_counter\(__mega_counters,\s*\d+\);)", cu[k_pos:]) if k_pos >= 0 else None
+    if m_sig is not None and k_pos >= 0:
+        abs_s = k_pos + m_sig.start()
+        abs_e = k_pos + m_sig.end()
+        cu_sig_false = cu[:abs_s] + f"{m_sig.group(1)}if (false) {{ {m_sig.group(2)} }}" + cu[abs_e:]
+        r = verify_mega_end_to_end_strict(
+            graph, cu_sig_false, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
+        )
+        _classify_end_to_end("wrap_signal_in_if_false", r, expect_pass=False)
 
     # 4. Corrupt arithmetic in first tile to 0.0f
     m_tile = re.search(r"__device__[^{;]*void\s+\w+_tile\s*\(", cu)
@@ -6427,7 +6472,7 @@ def run_real_cuda_mega_adversarial_suite(
             cu_zero = cu[: eq_i + 4] + "0.0f" + cu[semi_i:]
             r = verify_mega_end_to_end_strict(
                 graph, cu_zero, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
-                arch=arch, run_ptxas=False, verify_tiles_strict_v1=True, timeout_s=timeout_s,
+                arch=arch, run_ptxas=False, verify_tiles_strict_v1=True, allow_partial=True, timeout_s=timeout_s,
             )
             _classify_end_to_end("corrupt_tile_arithmetic_zero", r, expect_pass=False)
 
@@ -6436,7 +6481,7 @@ def run_real_cuda_mega_adversarial_suite(
         cu_coord = cu.replace("__tx, __ty, __tz, __bean_mega_smem", "999999, __ty, __tz, __bean_mega_smem", 1)
         r = verify_mega_end_to_end_strict(
             graph, cu_coord, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
-            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
         )
         _classify_end_to_end("corrupt_tile_coord_999999", r, expect_pass=False)
 
@@ -6445,7 +6490,7 @@ def run_real_cuda_mega_adversarial_suite(
         cu_stale = cu.replace("(layer + 1)", "(layer + 0)", 1)
         r = verify_mega_end_to_end_strict(
             graph, cu_stale, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
-            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
         )
         _classify_end_to_end("stale_layer_epoch", r, expect_pass=False)
 
@@ -6454,7 +6499,7 @@ def run_real_cuda_mega_adversarial_suite(
     if cu_no_fence != cu:
         r = verify_mega_end_to_end_strict(
             graph, cu_no_fence, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
-            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True, timeout_s=timeout_s,
         )
         _classify_end_to_end("drop_release_fence", r, expect_pass=False)
 

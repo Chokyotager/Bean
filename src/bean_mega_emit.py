@@ -34,6 +34,8 @@ from bean_mega_footprint import (
     check_intra_node_write_disjointness,
     derive_stage_memory_footprints,
     derive_tile_memory_footprints,
+    prove_tile_local_locality,
+    prove_universal_intra_node_disjointness,
 )
 from bean_mega_ir import MegaBuffer, MegaEdge, MegaGraph, MegaLayerLoop, MegaNode, MegaIRValidationError
 from bean_typecheck import typecheck_program
@@ -73,7 +75,8 @@ def _eval_dim_val(v: Any, dims: Dict[str, int]) -> int:
         "min": min,
     }
     safe_ns.update({k: int(val) for k, val in dims.items()})
-    return int(eval(s, safe_ns, {}))
+    s_int = s.replace("//", "/").replace("/", "//")
+    return int(eval(s_int, safe_ns, {}))
 
 
 def _load_node_program(node: MegaNode, dtype_map_override: Optional[Dict[str, str]] = None):
@@ -130,10 +133,12 @@ class MegaEmitResult:
     sym_counters: List[Dict[str, Any]] = field(default_factory=list)
     sym_footprints: List[Dict[str, Any]] = field(default_factory=list)
     sym_layer_spec: Optional[Dict[str, Any]] = None
+    sym_layer_loops: List[Dict[str, Any]] = field(default_factory=list)
     concrete_tables_materialized: bool = True
     abi_buffer_order: Tuple[str, ...] = ()
     abi_dim_order: Tuple[str, ...] = ()
     enable_telemetry: bool = False
+    demoted_tile_local_edges: Tuple[str, ...] = ()
 
 
 def _lower_unique_ops(
@@ -196,28 +201,137 @@ def _lower_unique_ops(
     return tile_modules, tile_sources, tile_contracts, tile_kir_fps
 
 
+def _subst_dims_simultaneous(expr: str, dim_bindings: Dict[str, Any]) -> str:
+    """Simultaneous, capture-free identifier substitution over `dim_bindings`.
+
+    Prevents sequential capture bugs such as `{B -> N, N -> B}` collapsing both
+    dimensions into `B` (P0-1).
+    """
+    import re
+    if not dim_bindings:
+        return expr
+    keys = sorted(dim_bindings.keys(), key=len, reverse=True)
+    pat = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keys) + r")\b")
+
+    def _repl(m: re.Match) -> str:
+        val_s = str(dim_bindings[m.group(0)]).strip()
+        if re.fullmatch(r"[A-Za-z_]\w*|\d+", val_s):
+            return val_s
+        return f"({val_s})"
+
+    return pat.sub(_repl, expr)
+
+
+def _required_node_grid_exprs(
+    graph: MegaGraph,
+    tile_modules: Dict[str, Any],
+) -> Dict[str, Tuple[str, str, str]]:
+    """Derive the authoritative required execution grid for every node from its lowered `KernelModule`."""
+    out: Dict[str, Tuple[str, str, str]] = {}
+    for n in graph.nodes:
+        _, km = tile_modules[n.op_name]
+        req = tuple(
+            _subst_dims_simultaneous(str(km.launch.grid_expr[ax]), n.dim_bindings)
+            for ax in range(3)
+        )
+        out[n.node_id] = (req[0], req[1], req[2])
+    return out
+
+
 def _resolve_node_grid_exprs(
     graph: MegaGraph,
     tile_modules: Dict[str, Any],
 ) -> Dict[str, Tuple[Any, Any, Any]]:
-    """Resolve `"auto"` grid_dims on each node directly from lowered `km.launch.grid_expr`."""
-    import re
+    """Resolve `"auto"` grid_dims on each node directly from lowered `km.launch.grid_expr`
+    using simultaneous capture-free dimension substitution."""
+    req_all = _required_node_grid_exprs(graph, tile_modules)
     out: Dict[str, Tuple[Any, Any, Any]] = {}
     for n in graph.nodes:
-        _, km = tile_modules[n.op_name]
+        req = req_all[n.node_id]
         g_raw = list(n.grid_dims)
         resolved = []
         for ax in range(3):
             if str(g_raw[ax]).strip().lower() == "auto":
-                expr = str(km.launch.grid_expr[ax])
-                # Substitute kernel dim names with node.dim_bindings (whole-identifier match!)
-                for k_dim, g_dim in sorted(n.dim_bindings.items(), key=lambda kv: -len(kv[0])):
-                    expr = re.sub(rf"\b{re.escape(k_dim)}\b", str(g_dim), expr)
-                resolved.append(expr)
+                resolved.append(req[ax])
             else:
                 resolved.append(g_raw[ax])
         out[n.node_id] = (resolved[0], resolved[1], resolved[2])
     return out
+
+
+def _validate_layer_loops_structure(
+    graph: MegaGraph,
+    topo: Sequence[str],
+) -> Tuple[Dict[str, MegaLayerLoop], Dict[str, int], List[MegaLayerLoop]]:
+    """Validate disjoint, non-nested, contiguous sequential `MegaLayerLoop`s (P0-4).
+
+    Returns `(loop_by_node, loop_order_by_id, ordered_loops)`.
+    Fails closed on nested/overlapping loops, empty loops, or interleaving that
+    would split a single loop across non-contiguous execution segments.
+    """
+    loop_by_node: Dict[str, MegaLayerLoop] = {}
+    for lp in graph.layer_loops:
+        if not lp.body_node_ids:
+            raise MegaIRValidationError(f"MegaLayerLoop {lp.loop_id!r} has empty body_node_ids")
+        for nid in lp.body_node_ids:
+            if nid in loop_by_node:
+                raise MegaIRValidationError(
+                    f"Node {nid!r} belongs to multiple MegaLayerLoops "
+                    f"({loop_by_node[nid].loop_id!r} and {lp.loop_id!r}); nested/overlapping loops are unsupported"
+                )
+            loop_by_node[nid] = lp
+
+    # Determine topological loop sequence and verify each loop's body forms a contiguous segment
+    ordered_loops: List[MegaLayerLoop] = []
+    loop_order: Dict[str, int] = {}
+    seen_closed: Set[str] = set()
+    active_lp: Optional[str] = None
+    for nid in topo:
+        lp = loop_by_node.get(nid)
+        lid = lp.loop_id if lp is not None else None
+        if lid != active_lp:
+            if active_lp is not None:
+                seen_closed.add(active_lp)
+            if lid is not None:
+                if lid in seen_closed:
+                    raise MegaIRValidationError(
+                        f"MegaLayerLoop {lid!r} is non-contiguous in topological order; "
+                        f"nodes outside the loop cannot interleave between nodes inside the same loop"
+                    )
+                loop_order[lid] = len(ordered_loops)
+                ordered_loops.append(lp)  # type: ignore[arg-type]
+            active_lp = lid
+
+    return loop_by_node, loop_order, ordered_loops
+
+
+def _edge_wait_context(
+    edge: MegaEdge,
+    loop_by_node: Dict[str, MegaLayerLoop],
+    loop_order: Dict[str, int],
+) -> Tuple[str, str]:
+    """Derive exact producer-context counter wait multiplier `(wait_mult_kind, c_mult_expr)` (P0-4).
+
+    - Producer outside any loop (`src_lp is None`):
+      runs ONCE -> multiplier `"1"` (`wait_mult_kind = "one"`), even if consumer is inside a loop!
+    - Producer and consumer in the SAME loop (`src_lp == dst_lp`):
+      runs once per layer `0..layer` -> multiplier `f"({src_lp.layer_var} + 1)"` (`"layer_plus_one"`).
+    - Producer in a completed preceding loop (`src_lp != dst_lp`, i.e. loop -> post-loop or loop1 -> loop2):
+      ran `src_lp.num_layers_dim` times -> multiplier `str(src_lp.num_layers_dim)` (`"prev_loop_total"`).
+    """
+    src_lp = loop_by_node.get(edge.src_node)
+    dst_lp = loop_by_node.get(edge.dst_node)
+    if src_lp is None:
+        return "one", "1"
+    if dst_lp is not None and src_lp.loop_id == dst_lp.loop_id:
+        return "layer_plus_one", f"({src_lp.layer_var} + 1)"
+    if dst_lp is not None:
+        if loop_order[src_lp.loop_id] >= loop_order[dst_lp.loop_id]:
+            raise MegaIRValidationError(
+                f"Cross-loop edge {edge.edge_id!r} from loop {src_lp.loop_id!r} to "
+                f"{dst_lp.loop_id!r} violates sequential loop ordering"
+            )
+    return "prev_loop_total", str(src_lp.num_layers_dim)
 
 
 def _build_symbolic_stage_tables(
@@ -225,6 +339,8 @@ def _build_symbolic_stage_tables(
     dims: Dict[str, int],
     tile_modules: Dict[str, Any],
     resolved_grid_exprs: Dict[str, Tuple[Any, Any, Any]],
+    *,
+    effective_edges: Optional[Sequence[MegaEdge]] = None,
 ) -> Tuple[
     List[Dict[str, Any]],
     List[Dict[str, Any]],
@@ -244,6 +360,7 @@ def _build_symbolic_stage_tables(
     nmap = graph.node_map()
     bmap = graph.buffer_map()
     node_idx_map = {nid: i for i, nid in enumerate(topo)}
+    edges_use = list(effective_edges) if effective_edges is not None else list(graph.edges)
 
     phys_buf_ids: Dict[str, int] = {}
     for b in graph.buffers:
@@ -251,31 +368,40 @@ def _build_symbolic_stage_tables(
         if phys_name not in phys_buf_ids:
             phys_buf_ids[phys_name] = len(phys_buf_ids)
 
+    req_grid_exprs = _required_node_grid_exprs(graph, tile_modules)
     node_grids: Dict[str, Tuple[int, int, int]] = {}
+    node_req_grids: Dict[str, Tuple[int, int, int]] = {}
     for nid in topo:
-        n = nmap[nid]
         ge = resolved_grid_exprs[nid]
         gx = max(1, _eval_dim_val(ge[0], dims))
         gy = max(1, _eval_dim_val(ge[1], dims))
         gz = max(1, _eval_dim_val(ge[2], dims))
         node_grids[nid] = (gx, gy, gz)
 
-    loop_by_node: Dict[str, MegaLayerLoop] = {}
-    for lp in graph.layer_loops:
-        for nid in lp.body_node_ids:
-            loop_by_node[nid] = lp
+        rq = req_grid_exprs[nid]
+        rgx = max(1, _eval_dim_val(rq[0], dims))
+        rgy = max(1, _eval_dim_val(rq[1], dims))
+        rgz = max(1, _eval_dim_val(rq[2], dims))
+        node_req_grids[nid] = (rgx, rgy, rgz)
+
+    loop_by_node, loop_order, ordered_loops = _validate_layer_loops_structure(graph, topo)
 
     sym_stages: List[Dict[str, Any]] = []
     sym_footprints: List[Dict[str, Any]] = []
     for idx, nid in enumerate(topo):
         n = nmap[nid]
         gx, gy, gz = node_grids[nid]
+        rgx, rgy, rgz = node_req_grids[nid]
         ntiles = gx * gy * gz
+        grid_ok = (gx == rgx and gy == rgy and gz == rgz)
         _, km = tile_modules[n.op_name]
-        disj_ok, disj_issues = check_intra_node_write_disjointness(
+        fp_res = prove_universal_intra_node_disjointness(
             km, n, bmap, phys_buf_ids, dims, (gx, gy, gz)
         )
+        disj_ok = fp_res.is_safe
+        disj_issues = list(fp_res.reasons)
         sfps = derive_stage_memory_footprints(km, n, bmap, phys_buf_ids, dims, (gx, gy, gz))
+        lp_for_n = loop_by_node.get(nid)
         sym_stages.append({
             "node_idx": idx,
             "node_id": nid,
@@ -283,11 +409,19 @@ def _build_symbolic_stage_tables(
             "grid_x": gx,
             "grid_y": gy,
             "grid_z": gz,
+            "required_grid_x": rgx,
+            "required_grid_y": rgy,
+            "required_grid_z": rgz,
+            "grid_matches_lowered": bool(grid_ok),
             "num_tiles": ntiles,
             "grid_expr": tuple(str(x) for x in resolved_grid_exprs[nid]),
+            "required_grid_expr": tuple(str(x) for x in req_grid_exprs[nid]),
             "layer_scoped": nid in loop_by_node,
+            "loop_id": lp_for_n.loop_id if lp_for_n is not None else None,
             "intra_node_writes_disjoint": bool(disj_ok),
-            "intra_node_disjoint_issues": list(disj_issues),
+            "intra_node_disjoint_issues": disj_issues,
+            "footprint_proof_status": fp_res.status,
+            "footprint_proof_kind": fp_res.proof_kind,
         })
         for fp in sfps:
             sym_footprints.append({
@@ -311,14 +445,38 @@ def _build_symbolic_stage_tables(
     sym_counter_map: Dict[int, Dict[str, Any]] = {}
     est_cartesian_deps = 0
 
-    for e in graph.edges:
+    for e in edges_use:
         b = bmap[e.buffer]
         phys_id = phys_buf_ids[b.alias_of if b.alias_of is not None else b.name]
         u_idx = node_idx_map[e.src_node]
         v_idx = node_idx_map[e.dst_node]
-        u_nt = node_grids[e.src_node][0] * node_grids[e.src_node][1] * node_grids[e.src_node][2]
-        v_nt = node_grids[e.dst_node][0] * node_grids[e.dst_node][1] * node_grids[e.dst_node][2]
+        u_grid = node_grids[e.src_node]
+        v_grid = node_grids[e.dst_node]
+        u_nt = u_grid[0] * u_grid[1] * u_grid[2]
+        v_nt = v_grid[0] * v_grid[1] * v_grid[2]
         if e.kind == "tile_local":
+            # Universally prove tile_local locality (P0-2)
+            src_lp = loop_by_node.get(e.src_node)
+            dst_lp = loop_by_node.get(e.dst_node)
+            if src_lp != dst_lp:
+                loc_ok = False
+                loc_status = "proven_unsafe"
+                loc_issues = [f"tile_local edge {e.edge_id!r} cannot cross MegaLayerLoop boundary"]
+            elif u_grid != v_grid:
+                loc_ok = False
+                loc_status = "proven_unsafe"
+                loc_issues = [f"tile_local edge {e.edge_id!r} grid mismatch {u_grid} != {v_grid}"]
+            else:
+                _, prod_km = tile_modules[nmap[e.src_node].op_name]
+                _, cons_km = tile_modules[nmap[e.dst_node].op_name]
+                loc_res = prove_tile_local_locality(
+                    prod_km, nmap[e.src_node],
+                    cons_km, nmap[e.dst_node],
+                    e.buffer, bmap, phys_buf_ids, dims, u_grid,
+                )
+                loc_ok = loc_res.is_safe
+                loc_status = loc_res.status
+                loc_issues = list(loc_res.reasons)
             sym_edges.append({
                 "edge_id": e.edge_id,
                 "prod_node": u_idx,
@@ -326,14 +484,20 @@ def _build_symbolic_stage_tables(
                 "prod_node_id": e.src_node,
                 "cons_node_id": e.dst_node,
                 "is_tile_local": True,
+                "tile_local_locality_proven": bool(loc_ok),
+                "tile_local_proof_status": loc_status,
+                "tile_local_issues": loc_issues,
                 "phys_buf_id": phys_id,
                 "buffer": e.buffer,
                 "version": e.version,
                 "counter_id": 0,
                 "prod_tiles": u_nt,
+                "wait_mult_kind": "one",
+                "wait_mult_expr": "1",
             })
             est_cartesian_deps += u_nt
         else:
+            w_kind, w_expr = _edge_wait_context(e, loop_by_node, loop_order)
             key = f"{e.src_node}:{e.buffer}:{e.version}"
             if key not in cid_by_key:
                 cid_by_key[key] = len(cid_by_key)
@@ -345,11 +509,16 @@ def _build_symbolic_stage_tables(
                 "prod_node_id": e.src_node,
                 "cons_node_id": e.dst_node,
                 "is_tile_local": False,
+                "tile_local_locality_proven": True,
+                "tile_local_proof_status": "not_applicable",
+                "tile_local_issues": [],
                 "phys_buf_id": phys_id,
                 "buffer": e.buffer,
                 "version": e.version,
                 "counter_id": cid,
                 "prod_tiles": u_nt,
+                "wait_mult_kind": w_kind,
+                "wait_mult_expr": w_expr,
             })
             sym_counter_map[cid] = {
                 "counter_id": cid,
@@ -359,15 +528,17 @@ def _build_symbolic_stage_tables(
                 "has_release_fence": True,
                 "has_acquire_wait": True,
                 "uses_layer_epoch_mult": (e.src_node in loop_by_node),
+                "prod_num_layers": (
+                    max(1, _eval_dim_val(loop_by_node[e.src_node].num_layers_dim, dims))
+                    if e.src_node in loop_by_node
+                    else 1
+                ),
             }
             est_cartesian_deps += u_nt * v_nt
 
-    sym_layer_spec: Optional[Dict[str, Any]] = None
-    num_layers_total = 1
-    if len(graph.layer_loops) == 1:
-        lp = graph.layer_loops[0]
+    sym_layer_loops: List[Dict[str, Any]] = []
+    for lp in ordered_loops:
         n_layers = max(1, _eval_dim_val(lp.num_layers_dim, dims))
-        num_layers_total = n_layers
         ordered_body = [nid for nid in topo if nid in set(lp.body_node_ids)]
         last_nid = ordered_body[-1]
         first_nid = ordered_body[0]
@@ -386,11 +557,12 @@ def _build_symbolic_stage_tables(
             "has_acquire_wait": True,
             "uses_layer_epoch_mult": True,
             "is_layer_barrier": True,
+            "prod_num_layers": n_layers,
         }
         tasks_per_layer = sum(
             node_grids[nid][0] * node_grids[nid][1] * node_grids[nid][2] for nid in ordered_body
         )
-        sym_layer_spec = {
+        sym_layer_loops.append({
             "loop_id": lp.loop_id,
             "num_layers": n_layers,
             "num_layers_dim": lp.num_layers_dim,
@@ -402,10 +574,18 @@ def _build_symbolic_stage_tables(
             "barrier_expected_tiles": last_nt,
             "tasks_per_layer": tasks_per_layer,
             "uses_epoch_counters": True,
-        }
-        est_cartesian_deps = est_cartesian_deps * n_layers + max(0, n_layers - 1) * last_nt * (
+        })
+        est_cartesian_deps = est_cartesian_deps + max(0, n_layers - 1) * last_nt * (
             node_grids[first_nid][0] * node_grids[first_nid][1] * node_grids[first_nid][2]
         )
+
+    # Preserve single-loop Cartesian estimate scale for large loops (e.g. Llama-3 8B 32L)
+    if len(sym_layer_loops) == 1:
+        est_cartesian_deps = max(est_cartesian_deps, est_cartesian_deps * sym_layer_loops[0]["num_layers"])
+
+    sym_layer_spec: Optional[Dict[str, Any]] = sym_layer_loops[0] if len(sym_layer_loops) == 1 else (
+        {"loops": sym_layer_loops, **sym_layer_loops[0]} if sym_layer_loops else None
+    )
 
     total_tasks = 0
     for nid in topo:
@@ -428,23 +608,22 @@ def _build_concrete_task_schedule(
     scheduling_mode: str,
     resolved_grid_exprs: Optional[Dict[str, Tuple[Any, Any, Any]]] = None,
     tile_modules: Optional[Dict[str, Any]] = None,
+    effective_edges: Optional[Sequence[MegaEdge]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Expand `graph` + `dims` into concrete `(tasks, deps, counters, accesses, layer_spec)`.
 
     Preserves exact topological stage ordering, `tile_local` co-location on the
     same worker CTA, cross-CTA `tile_dep` counter counts, monotonic per-layer
-    epochs, and physical buffer byte intervals (including aliased scratch arenas).
+    epochs (including cross-MegaLayerLoop pre-loop/loop/post-loop/loop->loop),
+    and physical buffer byte intervals (including aliased scratch arenas).
     """
     topo = graph.validate()
     nmap = graph.node_map()
     bmap = graph.buffer_map()
     node_idx_map = {nid: i for i, nid in enumerate(topo)}
+    edges_use = list(effective_edges) if effective_edges is not None else list(graph.edges)
 
-    # Identify layer loop structure (supports 0 or 1 primary layer loop; multi-loop expands sequentially)
-    loop_by_node: Dict[str, MegaLayerLoop] = {}
-    for lp in graph.layer_loops:
-        for nid in lp.body_node_ids:
-            loop_by_node[nid] = lp
+    loop_by_node, loop_order, _ordered_loops = _validate_layer_loops_structure(graph, topo)
 
     # Compute concrete grid sizes per node
     node_grids: Dict[str, Tuple[int, int, int]] = {}
@@ -458,7 +637,7 @@ def _build_concrete_task_schedule(
 
     # Identify tile_local fusion groups (connected components along tile_local edges)
     local_parent: Dict[str, str] = {nid: nid for nid in topo}
-    for e in graph.edges:
+    for e in edges_use:
         if e.kind == "tile_local":
             # Consumer inherits producer's tile->worker mapping
             local_parent[e.dst_node] = local_parent[e.src_node]
@@ -563,17 +742,17 @@ def _build_concrete_task_schedule(
         for nid in seg_nodes:
             seen_layers_for_nodes.setdefault(nid, []).append(l_idx)
 
-    for e in graph.edges:
+    for e in edges_use:
         src_layers = seen_layers_for_nodes.get(e.src_node, [0])
         dst_layers = seen_layers_for_nodes.get(e.dst_node, [0])
-        common_layers = sorted(set(src_layers) & set(dst_layers))
-        if not common_layers:
-            common_layers = [0]
         b = bmap[e.buffer]
         phys_id = phys_buf_ids[b.alias_of if b.alias_of is not None else b.name]
-        for l_idx in common_layers:
-            epoch = l_idx + 1
-            if e.kind == "tile_local":
+        w_kind, _w_expr = _edge_wait_context(e, loop_by_node, loop_order)
+
+        if e.kind == "tile_local":
+            common_layers = sorted(set(src_layers) & set(dst_layers)) or [0]
+            for l_idx in common_layers:
+                epoch = l_idx + 1
                 gx, gy, gz = node_grids[e.src_node]
                 for tz in range(gz):
                     for ty in range(gy):
@@ -589,25 +768,78 @@ def _build_concrete_task_schedule(
                                 "counter_id": 0,
                                 "epoch": epoch,
                             })
-            else:
-                cid = _get_counter_id(e.src_node, e.buffer, e.version)
-                p_tids = node_layer_tasks[(l_idx, e.src_node)]
-                c_tids = node_layer_tasks[(l_idx, e.dst_node)]
-                for p_tid in p_tids:
-                    for c_tid in c_tids:
-                        deps.append({
-                            "prod_task": p_tid,
-                            "cons_task": c_tid,
-                            "is_tile_local": False,
-                            "buf_id": phys_id,
-                            "version": e.version,
-                            "counter_id": cid,
-                            "epoch": epoch,
-                        })
-                counter_records[(cid, epoch)] = {
+        else:
+            cid = _get_counter_id(e.src_node, e.buffer, e.version)
+            if w_kind == "one":
+                # Pre-loop producer runs ONCE (layer 0); EVERY consumer layer waits on epoch 1!
+                p_tids = node_layer_tasks[(0, e.src_node)]
+                for dl in dst_layers:
+                    c_tids = node_layer_tasks[(dl, e.dst_node)]
+                    for p_tid in p_tids:
+                        for c_tid in c_tids:
+                            deps.append({
+                                "prod_task": p_tid,
+                                "cons_task": c_tid,
+                                "is_tile_local": False,
+                                "buf_id": phys_id,
+                                "version": e.version,
+                                "counter_id": cid,
+                                "epoch": 1,
+                            })
+                counter_records[(cid, 1)] = {
                     "counter_id": cid,
                     "expected_count": len(p_tids),
-                    "epoch": epoch,
+                    "epoch": 1,
+                    "has_release_fence": True,
+                    "has_acquire_wait": True,
+                }
+            elif w_kind == "layer_plus_one":
+                # Same-loop producer & consumer: layer l waits on epoch l + 1
+                common_layers = sorted(set(src_layers) & set(dst_layers)) or [0]
+                for l_idx in common_layers:
+                    epoch = l_idx + 1
+                    p_tids = node_layer_tasks[(l_idx, e.src_node)]
+                    c_tids = node_layer_tasks[(l_idx, e.dst_node)]
+                    for p_tid in p_tids:
+                        for c_tid in c_tids:
+                            deps.append({
+                                "prod_task": p_tid,
+                                "cons_task": c_tid,
+                                "is_tile_local": False,
+                                "buf_id": phys_id,
+                                "version": e.version,
+                                "counter_id": cid,
+                                "epoch": epoch,
+                            })
+                    counter_records[(cid, epoch)] = {
+                        "counter_id": cid,
+                        "expected_count": len(p_tids),
+                        "epoch": epoch,
+                        "has_release_fence": True,
+                        "has_acquire_wait": True,
+                    }
+            else:
+                # Producer in a completed preceding loop -> post-loop or subsequent loop:
+                # consumer waits on ALL producer layers completing (epoch = len(src_layers))!
+                final_epoch = len(src_layers)
+                all_p_tids = [tid for sl in src_layers for tid in node_layer_tasks[(sl, e.src_node)]]
+                for dl in dst_layers:
+                    c_tids = node_layer_tasks[(dl, e.dst_node)]
+                    for p_tid in all_p_tids:
+                        for c_tid in c_tids:
+                            deps.append({
+                                "prod_task": p_tid,
+                                "cons_task": c_tid,
+                                "is_tile_local": False,
+                                "buf_id": phys_id,
+                                "version": e.version,
+                                "counter_id": cid,
+                                "epoch": final_epoch,
+                            })
+                counter_records[(cid, final_epoch)] = {
+                    "counter_id": cid,
+                    "expected_count": len(all_p_tids),
+                    "epoch": final_epoch,
                     "has_release_fence": True,
                     "has_acquire_wait": True,
                 }
@@ -770,6 +1002,7 @@ def emit_mega_cuda(
     allow_fallback: bool = True,
     build_concrete_tables: Optional[bool] = None,
     max_concrete_deps: int = 50000,
+    auto_demote_nonlocal_tile_local: bool = False,
 ) -> MegaEmitResult:
     """Emit a complete persistent CUDA megakernel (`.cu`) with launcher & fallback."""
     if scheduling_mode not in ("static", "dynamic_ready", "work_steal", "fallback_multikernel"):
@@ -777,6 +1010,7 @@ def emit_mega_cuda(
     topo = graph.validate()
     bmap = graph.buffer_map()
     nmap = graph.node_map()
+    loop_by_node, loop_order, ordered_loops = _validate_layer_loops_structure(graph, topo)
 
     # Lower all unique ops under uniform MegaEnvelope
     tile_modules, tile_sources, tile_contracts, tile_kir_fps = _lower_unique_ops(
@@ -794,19 +1028,79 @@ def emit_mega_cuda(
     # 128-byte align total dynamic SMEM allocation
     required_smem = ((required_smem + 127) // 128) * 128
 
-    # Resolve exact logical grids (expanding `"auto"` from lowered `km.launch.grid_expr`)
+    # Resolve exact logical grids (expanding `"auto"` from lowered `km.launch.grid_expr`
+    # via simultaneous capture-free substitution!) and validate against required execution grids (P0-1)
+    req_grids = _required_node_grid_exprs(graph, tile_modules)
     resolved_grids = _resolve_node_grid_exprs(graph, tile_modules)
 
-    # Validate that every tile_local edge connects nodes with identical resolved grids!
+    for nid in topo:
+        res_g = tuple(max(1, _eval_dim_val(resolved_grids[nid][ax], dims)) for ax in range(3))
+        req_g = tuple(max(1, _eval_dim_val(req_grids[nid][ax], dims)) for ax in range(3))
+        if res_g != req_g:
+            raise MegaIRValidationError(
+                f"Execution-grid completeness violation on node {nid!r}: "
+                f"configured grid_dims {resolved_grids[nid]} evaluates to {res_g}, "
+                f"but lowered kernel requires {req_grids[nid]} == {req_g} "
+                f"(use grid_dims=('auto','auto','auto') or match the exact lowered kernel domain)"
+            )
+
+    # Validate (or safely demote when requested) every tile_local edge using universal locality prover (P0-2)
+    phys_buf_ids_pre: Dict[str, int] = {}
+    for b in graph.buffers:
+        pn = b.alias_of if b.alias_of is not None else b.name
+        if pn not in phys_buf_ids_pre:
+            phys_buf_ids_pre[pn] = len(phys_buf_ids_pre)
+
+    effective_edges: List[MegaEdge] = []
+    demoted_edges: List[str] = []
     for e in graph.edges:
         if e.kind == "tile_local":
-            gs = resolved_grids[e.src_node]
-            gd = resolved_grids[e.dst_node]
-            if gs != gd:
+            gs_expr = resolved_grids[e.src_node]
+            gd_expr = resolved_grids[e.dst_node]
+            gs_val = tuple(max(1, _eval_dim_val(gs_expr[ax], dims)) for ax in range(3))
+            gd_val = tuple(max(1, _eval_dim_val(gd_expr[ax], dims)) for ax in range(3))
+            src_lp = loop_by_node.get(e.src_node)
+            dst_lp = loop_by_node.get(e.dst_node)
+            if src_lp != dst_lp:
+                if auto_demote_nonlocal_tile_local:
+                    from dataclasses import replace as _dc_replace
+                    effective_edges.append(_dc_replace(e, kind="tile_dep"))
+                    demoted_edges.append(e.edge_id)
+                    continue
+                raise MegaIRValidationError(
+                    f"tile_local edge {e.edge_id!r} crosses MegaLayerLoop boundary "
+                    f"({e.src_node} vs {e.dst_node}); use tile_dep"
+                )
+            if gs_val != gd_val:
+                if auto_demote_nonlocal_tile_local:
+                    from dataclasses import replace as _dc_replace
+                    effective_edges.append(_dc_replace(e, kind="tile_dep"))
+                    demoted_edges.append(e.edge_id)
+                    continue
                 raise MegaIRValidationError(
                     f"tile_local edge {e.edge_id!r} requires identical resolved grids: "
-                    f"{e.src_node}={gs} != {e.dst_node}={gd} (use tile_dep for cross-grid dependencies)"
+                    f"{e.src_node}={gs_expr} ({gs_val}) != {e.dst_node}={gd_expr} ({gd_val}) "
+                    f"(use tile_dep for cross-grid dependencies)"
                 )
+            _, prod_km = tile_modules[nmap[e.src_node].op_name]
+            _, cons_km = tile_modules[nmap[e.dst_node].op_name]
+            loc_res = prove_tile_local_locality(
+                prod_km, nmap[e.src_node],
+                cons_km, nmap[e.dst_node],
+                e.buffer, bmap, phys_buf_ids_pre, dims, gs_val,
+            )
+            if not loc_res.is_safe:
+                if auto_demote_nonlocal_tile_local:
+                    from dataclasses import replace as _dc_replace
+                    effective_edges.append(_dc_replace(e, kind="tile_dep"))
+                    demoted_edges.append(e.edge_id)
+                    continue
+                raise MegaIRValidationError(
+                    f"tile_local edge {e.edge_id!r} ({e.src_node} -> {e.dst_node} on {e.buffer}) "
+                    f"failed universal dependency locality proof ({loc_res.status}): "
+                    f"{'; '.join(loc_res.reasons)} (use tile_dep or pass auto_demote_nonlocal_tile_local=True)"
+                )
+        effective_edges.append(e)
 
     # Always build compact O(|V|+|E|) symbolic stage/edge/counter/footprint tables (scales to Llama-3 8B!)
     (
@@ -817,20 +1111,32 @@ def emit_mega_cuda(
         sym_layer_spec,
         total_tasks_sym,
         est_cartesian_deps,
-    ) = _build_symbolic_stage_tables(graph, dims, tile_modules, resolved_grids)
+    ) = _build_symbolic_stage_tables(
+        graph, dims, tile_modules, resolved_grids, effective_edges=effective_edges
+    )
+
+    sym_layer_loops: List[Dict[str, Any]] = []
+    if sym_layer_spec is not None:
+        if "loops" in sym_layer_spec:
+            sym_layer_loops = list(sym_layer_spec["loops"])
+        else:
+            sym_layer_loops = [sym_layer_spec]
 
     # Reject unsafe intra-node non-atomic write overlap or out-of-bounds detected by KIR footprint analysis
     for st in sym_stages:
         if not st["intra_node_writes_disjoint"]:
             raise MegaIRValidationError(
-                f"Unsafe memory footprint on node {st['node_id']!r}: {'; '.join(st['intra_node_disjoint_issues'])}"
+                f"Unsafe memory footprint on node {st['node_id']!r} ({st['footprint_proof_status']}): "
+                f"{'; '.join(st['intra_node_disjoint_issues'])}"
             )
 
-    # Materialize concrete Cartesian tables ONLY when explicitly requested or compact (<= max_concrete_deps)
+    # Materialize concrete Cartesian tables ONLY when explicitly requested or compact
+    # (both edge Cartesian deps <= max_concrete_deps AND total_tasks <= 512 so large single-node
+    # graphs like 4096x1024 GEMM with 32,768 tiles stay O(1)!)
     do_concrete = (
         bool(build_concrete_tables)
         if build_concrete_tables is not None
-        else (est_cartesian_deps <= int(max_concrete_deps))
+        else (est_cartesian_deps <= int(max_concrete_deps) and total_tasks_sym <= 512)
     )
     if do_concrete:
         tasks, deps, counters, accesses, layer_spec = _build_concrete_task_schedule(
@@ -840,6 +1146,7 @@ def emit_mega_cuda(
             scheduling_mode=scheduling_mode,
             resolved_grid_exprs=resolved_grids,
             tile_modules=tile_modules,
+            effective_edges=effective_edges,
         )
     else:
         tasks, deps, counters, accesses = [], [], [], []
@@ -854,7 +1161,7 @@ def emit_mega_cuda(
             else None
         )
 
-    # Determine unique counter IDs and per-node counter bindings
+    # Determine unique counter IDs and per-node counter bindings (deriving wait multiplier from PRODUCER context!)
     num_counters = max(
         max((int(c["counter_id"]) + 1 for c in counters), default=1),
         max((int(c["counter_id"]) + 1 for c in sym_counters), default=1),
@@ -868,32 +1175,39 @@ def emit_mega_cuda(
         g = resolved_grids[nid]
         return f"(({_c_grid_expr(g[0])}) * ({_c_grid_expr(g[1])}) * ({_c_grid_expr(g[2])}))"
 
-    # Map (node_id -> list of (counter_id, symbolic_exp_cnt_c_expr) to wait on / signal)
+    # Map node_id -> list of (counter_id, symbolic_exp_cnt_c_expr) to signal,
+    # and node_id -> list of (counter_id, symbolic_exp_cnt_c_expr, producer_mult_c_expr) to wait on!
     node_signal_cids: Dict[str, List[Tuple[int, str]]] = {}
-    node_wait_cids: Dict[str, List[Tuple[int, str]]] = {}
+    node_wait_cids: Dict[str, List[Tuple[int, str, str]]] = {}
+    counter_prod_node: Dict[int, str] = {}
     edge_counter_id: Dict[Tuple[str, str, str, int], int] = {}
     cid_by_key: Dict[str, int] = {}
-    for e in graph.edges:
+    for e in effective_edges:
         if e.kind == "tile_dep":
             key = f"{e.src_node}:{e.buffer}:{e.version}"
             if key not in cid_by_key:
                 cid_by_key[key] = len(cid_by_key)
             cid = cid_by_key[key]
             edge_counter_id[(e.src_node, e.dst_node, e.buffer, e.version)] = cid
+            counter_prod_node[cid] = e.src_node
             exp_expr = _c_ntiles_expr(e.src_node)
+            _w_kind, mult_expr = _edge_wait_context(e, loop_by_node, loop_order)
             if (cid, exp_expr) not in node_signal_cids.setdefault(e.src_node, []):
                 node_signal_cids[e.src_node].append((cid, exp_expr))
-            if (cid, exp_expr) not in node_wait_cids.setdefault(e.dst_node, []):
-                node_wait_cids[e.dst_node].append((cid, exp_expr))
+            if (cid, exp_expr, mult_expr) not in node_wait_cids.setdefault(e.dst_node, []):
+                node_wait_cids[e.dst_node].append((cid, exp_expr, mult_expr))
 
     # Layer-loop end barrier counter (symbolic tile count so one binary works for ANY runtime dims!)
     loop_barrier_cid: Dict[str, Tuple[int, str]] = {}
-    for lp in graph.layer_loops:
+    for lp in ordered_loops:
         carried_buf = lp.carried_out_buffer or lp.carried_in_buffer
         key = f"__layer_end_{lp.loop_id}:{carried_buf or 'carry'}:0"
         if key not in cid_by_key:
             cid_by_key[key] = len(cid_by_key)
-        loop_barrier_cid[lp.loop_id] = (cid_by_key[key], _c_ntiles_expr(lp.body_node_ids[-1]))
+        ordered_body_lp = [nid for nid in topo if nid in set(lp.body_node_ids)]
+        last_nid_lp = ordered_body_lp[-1]
+        loop_barrier_cid[lp.loop_id] = (cid_by_key[key], _c_ntiles_expr(last_nid_lp))
+        counter_prod_node[cid_by_key[key]] = last_nid_lp
     num_counters = max(num_counters, len(cid_by_key)) + 1
 
     # Determine top-level ABI buffers (exclude aliased sub-buffers; caller passes their parent arena!)
@@ -1007,7 +1321,7 @@ def emit_mega_cuda(
         local_succ: Dict[str, List[str]] = {}
         local_has_pred: Set[str] = set()
         node_set = set(node_ids)
-        for e in graph.edges:
+        for e in effective_edges:
             if e.kind == "tile_local" and e.src_node in node_set and e.dst_node in node_set:
                 local_succ.setdefault(e.src_node, []).append(e.dst_node)
                 local_has_pred.add(e.dst_node)
@@ -1041,7 +1355,7 @@ def emit_mega_cuda(
                 node_to_grp[nid] = gi
         g_adj: Dict[int, Set[int]] = {i: set() for i in range(len(raw_groups))}
         g_indeg: Dict[int, int] = {i: 0 for i in range(len(raw_groups))}
-        for e in graph.edges:
+        for e in effective_edges:
             if e.src_node in node_to_grp and e.dst_node in node_to_grp:
                 gu, gv = node_to_grp[e.src_node], node_to_grp[e.dst_node]
                 if gu != gv and gv not in g_adj[gu]:
@@ -1076,16 +1390,17 @@ def emit_mega_cuda(
             lines.append(f"{ind}  const int __ntiles = __gx * __gy * __gz;")
 
             # Wait on any cross-CTA tile_dep inputs to any node in this group
-            waited: Set[Tuple[int, str]] = set()
+            # (using producer-context wait multiplier `prod_mult_expr`, NEVER consumer's loop epoch!)
+            waited: Set[Tuple[int, str, str]] = set()
             lines.append(f"{ind}  unsigned long long __wait_cyc = 0ULL;")
             for nid in grp:
-                for cid, exp_expr in node_wait_cids.get(nid, []):
-                    if (cid, exp_expr) in waited:
+                for cid, exp_expr, prod_mult_expr in node_wait_cids.get(nid, []):
+                    if (cid, exp_expr, prod_mult_expr) in waited:
                         continue
-                    waited.add((cid, exp_expr))
+                    waited.add((cid, exp_expr, prod_mult_expr))
                     lines.append(
                         f"{ind}  __wait_cyc += bean_mega_wait_counter("
-                        f"__mega_counters, {cid}, (unsigned int)({epoch_mult_expr}) * (unsigned int)({exp_expr}));"
+                        f"__mega_counters, {cid}, (unsigned int)({prod_mult_expr}) * (unsigned int)({exp_expr}));"
                     )
 
             # Dispatch tiles according to scheduling_mode
@@ -1139,9 +1454,11 @@ def emit_mega_cuda(
                 for cid, _ in node_signal_cids.get(nid, []):
                     lines.append(f"{ind}      bean_mega_signal_counter(__mega_counters, {cid});")
                 # If this is the last node in a layer loop, signal layer-end barrier
-                if loop_obj is not None and nid == loop_obj.body_node_ids[-1]:
-                    l_cid, _ = loop_barrier_cid[loop_obj.loop_id]
-                    lines.append(f"{ind}      bean_mega_signal_counter(__mega_counters, {l_cid});")
+                if loop_obj is not None:
+                    ordered_body_chk = [x for x in topo if x in set(loop_obj.body_node_ids)]
+                    if nid == ordered_body_chk[-1]:
+                        l_cid, _ = loop_barrier_cid[loop_obj.loop_id]
+                        lines.append(f"{ind}      bean_mega_signal_counter(__mega_counters, {l_cid});")
                 lines.append(f"{ind}    }}")
 
             lines.append(f"{ind}  }}")
@@ -1156,23 +1473,18 @@ def emit_mega_cuda(
     if scheduling_mode in ("dynamic_ready", "work_steal"):
         lines.append("  __shared__ int __smem_claimed_tile;")
 
-    loop_by_node: Dict[str, MegaLayerLoop] = {}
-    for lp in graph.layer_loops:
-        for nid in lp.body_node_ids:
-            loop_by_node[nid] = lp
-
     emitted_loops: Set[str] = set()
     cursor_stride = max(1, len(topo))
     non_loop_buf: List[str] = []
-    stage_cursor_offset = 0
+    stage_cursor_expr = "0"
 
     def _flush_non_loop() -> None:
-        nonlocal stage_cursor_offset
+        nonlocal stage_cursor_expr
         if non_loop_buf:
             _emit_node_block(
-                non_loop_buf, "  ", None, "1", str(stage_cursor_offset), loop_obj=None
+                non_loop_buf, "  ", None, "1", stage_cursor_expr, loop_obj=None
             )
-            stage_cursor_offset += len(non_loop_buf)
+            stage_cursor_expr = f"(({stage_cursor_expr}) + {len(non_loop_buf)})"
             non_loop_buf.clear()
 
     for nid in topo:
@@ -1198,11 +1510,11 @@ def emit_mega_cuda(
                 "    ",
                 lp.layer_var,
                 f"({lp.layer_var} + 1)",
-                f"({stage_cursor_offset} + ({lp.layer_var}) * {cursor_stride})",
+                f"(({stage_cursor_expr}) + ({lp.layer_var}) * {cursor_stride})",
                 loop_obj=lp,
             )
             lines.append("  }")
-            stage_cursor_offset += cursor_stride
+            stage_cursor_expr = f"(({stage_cursor_expr}) + ({nl_expr}) * {cursor_stride})"
         else:
             non_loop_buf.append(nid)
     _flush_non_loop()
@@ -1271,6 +1583,27 @@ def emit_mega_cuda(
             lines.append(
                 f"  if (({rt_sz_expr}) > {planned_sz}ULL) return -5; // Runtime dims exceed planned alias slot for {b.name}"
             )
+    # Verify runtime explicit grid_dims overrides (if any) still match the lowered kernel domain (P0-1)
+    for nid in topo:
+        for ax in range(3):
+            res_s = _c_grid_expr(resolved_grids[nid][ax]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
+            req_s = _c_grid_expr(req_grids[nid][ax]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
+            if res_s != req_s:
+                lines.append(
+                    f"  if (({res_s}) != ({req_s})) return -10; // Runtime grid override mismatch on {nid} axis {ax}"
+                )
+    # Guard against 32-bit unsigned completion-counter overflow across runtime dimensions & layers (P0-4)
+    for cid, prod_nid in sorted(counter_prod_node.items()):
+        g_p = resolved_grids[prod_nid]
+        gx_h = _c_grid_expr(g_p[0]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
+        gy_h = _c_grid_expr(g_p[1]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
+        gz_h = _c_grid_expr(g_p[2]).replace("bean_mega_cdiv", "bean_mega_host_cdiv")
+        lp_p = loop_by_node.get(prod_nid)
+        mult_h = f"(unsigned long long)({lp_p.num_layers_dim})" if lp_p is not None else "1ULL"
+        lines.append(
+            f"  if ({mult_h} * (unsigned long long)({gx_h}) * (unsigned long long)({gy_h}) * (unsigned long long)({gz_h}) > 0xFFFFFFFFULL) "
+            f"return -11; // 32-bit counter overflow on counter {cid} ({prod_nid})"
+        )
     lines.append("  cudaStream_t stream = reinterpret_cast<cudaStream_t>(__stream_ptr);")
     lines.append(f"  const int smem_bytes = {required_smem};")
     lines.append(f"  const int block_threads = {block_threads};")
@@ -1291,7 +1624,7 @@ def emit_mega_cuda(
     lines.append("  if (err != cudaSuccess) return (int)err;")
     lines.append("  int max_resident_ctas = max_blks_per_sm * sm_count;")
     lines.append("  int req_ctas = (__mega_num_ctas > 0) ? __mega_num_ctas : (max_resident_ctas > 0 ? max_resident_ctas : sm_count);")
-    has_cross_cta = any(e.kind == "tile_dep" for e in graph.edges) or bool(graph.layer_loops)
+    has_cross_cta = any(e.kind == "tile_dep" for e in effective_edges) or bool(graph.layer_loops)
     use_fallback_only = (scheduling_mode == "fallback_multikernel")
     lines.append(f"  bool need_fallback = {'true' if use_fallback_only else 'false'};")
     if has_cross_cta and scheduling_mode == "static":
@@ -1418,8 +1751,10 @@ def emit_mega_cuda(
         sym_counters=sym_counters,
         sym_footprints=sym_footprints,
         sym_layer_spec=sym_layer_spec,
+        sym_layer_loops=sym_layer_loops,
         concrete_tables_materialized=do_concrete,
         abi_buffer_order=abi_buf_names,
         abi_dim_order=abi_dim_names,
         enable_telemetry=enable_telemetry,
+        demoted_tile_local_edges=tuple(demoted_edges),
     )

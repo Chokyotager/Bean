@@ -818,6 +818,287 @@ def _extract_top_level_brace_blocks(body_inner: str) -> List[Tuple[int, int, str
     return blocks
 
 
+# ============================================================================
+# Structured C++ Expression Parser & Control-Flow Guard Auditor (P0-3)
+# ============================================================================
+
+_CPP_TOK_RE = re.compile(
+    r"\s*(?:"
+    r"(?P<NUM>0[xX][0-9a-fA-F]+[uUlL]*|\d+[uUlL]*)"
+    r"|(?P<ID>[A-Za-z_]\w*)"
+    r"|(?P<OP><<|>>|<=|>=|==|!=|&&|\|\||[+\-*/%&|^~!<>=?:(),;])"
+    r"|(?P<BAD>\S)"
+    r")"
+)
+
+_CPP_TYPE_WORDS: Set[str] = {"unsigned", "signed", "int", "long", "short", "char", "size_t", "uint32_t", "uint64_t", "int32_t", "int64_t"}
+
+
+def _tokenize_cpp_expr(expr: str) -> Optional[List[Tuple[str, str]]]:
+    toks: List[Tuple[str, str]] = []
+    pos = 0
+    n = len(expr)
+    while pos < n:
+        if expr[pos].isspace():
+            pos += 1
+            continue
+        m = _CPP_TOK_RE.match(expr, pos)
+        if m is None or m.lastgroup == "BAD":
+            return None
+        toks.append((m.lastgroup or "", m.group(0).strip()))
+        pos = m.end()
+    return toks
+
+
+def _parse_cpp_expr(expr: str) -> Optional[Any]:
+    """Strict recursive-descent parser for C++ integer/arithmetic expressions (P0-3).
+
+    Returns a canonical tuple AST (`('num', int)`, `('id', str)`, `('cast', type_str, sub)`,
+    `('call', name, args_tuple)`, `('unop', op, sub)`, `('binop', op, lhs, rhs)`, `('tern', c, t, f)`),
+    or `None` on any syntax error / unexpected tokens.
+    """
+    toks = _tokenize_cpp_expr(expr)
+    if not toks:
+        return None
+    idx = 0
+    n = len(toks)
+
+    def _peek() -> Tuple[str, str]:
+        return toks[idx] if idx < n else ("EOF", "")
+
+    def _eat(expected: Optional[str] = None) -> Optional[Tuple[str, str]]:
+        nonlocal idx
+        if idx >= n:
+            return None
+        t = toks[idx]
+        if expected is not None and t[1] != expected:
+            return None
+        idx += 1
+        return t
+
+    def _parse_ternary() -> Optional[Any]:
+        c = _parse_log_or()
+        if c is None:
+            return None
+        if _peek()[1] == "?":
+            _eat("?")
+            t = _parse_ternary()
+            if t is None or _eat(":") is None:
+                return None
+            f = _parse_ternary()
+            if f is None:
+                return None
+            return ("tern", c, t, f)
+        return c
+
+    def _parse_bin_left(next_fn, ops: Set[str]) -> Optional[Any]:
+        lhs = next_fn()
+        if lhs is None:
+            return None
+        while _peek()[1] in ops:
+            op = _eat()[1]  # type: ignore[index]
+            rhs = next_fn()
+            if rhs is None:
+                return None
+            lhs = ("binop", op, lhs, rhs)
+        return lhs
+
+    def _parse_log_or():
+        return _parse_bin_left(_parse_log_and, {"||"})
+
+    def _parse_log_and():
+        return _parse_bin_left(_parse_bit_or, {"&&"})
+
+    def _parse_bit_or():
+        return _parse_bin_left(_parse_bit_xor, {"|"})
+
+    def _parse_bit_xor():
+        return _parse_bin_left(_parse_bit_and, {"^"})
+
+    def _parse_bit_and():
+        return _parse_bin_left(_parse_eq, {"&"})
+
+    def _parse_eq():
+        return _parse_bin_left(_parse_rel, {"==", "!="})
+
+    def _parse_rel():
+        return _parse_bin_left(_parse_shift, {"<", "<=", ">", ">="})
+
+    def _parse_shift():
+        return _parse_bin_left(_parse_add, {"<<", ">>"})
+
+    def _parse_add():
+        return _parse_bin_left(_parse_mul, {"+", "-"})
+
+    def _parse_mul():
+        return _parse_bin_left(_parse_unary, {"*", "/", "%"})
+
+    def _parse_unary() -> Optional[Any]:
+        nonlocal idx
+        kind, val = _peek()
+        if val in ("+", "-", "!", "~"):
+            _eat()
+            sub = _parse_unary()
+            if sub is None:
+                return None
+            if val == "+":
+                return sub
+            return ("unop", val, sub)
+        # Check for C-style cast `(unsigned int) expr`
+        if val == "(":
+            save = idx
+            _eat("(")
+            type_parts: List[str] = []
+            while _peek()[0] == "ID" and _peek()[1] in _CPP_TYPE_WORDS:
+                type_parts.append(_eat()[1])  # type: ignore[index]
+            if type_parts and _peek()[1] == ")":
+                _eat(")")
+                sub = _parse_unary()
+                if sub is not None:
+                    return ("cast", " ".join(type_parts), sub)
+            idx = save
+        return _parse_primary()
+
+    def _parse_primary() -> Optional[Any]:
+        kind, val = _peek()
+        if kind == "NUM":
+            _eat()
+            cleaned = val.rstrip("uUlL")
+            try:
+                return ("num", int(cleaned, 0))
+            except ValueError:
+                return None
+        if kind == "ID":
+            _eat()
+            if _peek()[1] == "(":
+                _eat("(")
+                args: List[Any] = []
+                if _peek()[1] != ")":
+                    while True:
+                        a = _parse_ternary()
+                        if a is None:
+                            return None
+                        args.append(a)
+                        if _peek()[1] == ",":
+                            _eat(",")
+                        else:
+                            break
+                if _eat(")") is None:
+                    return None
+                return ("call", val, tuple(args))
+            return ("id", val)
+        if val == "(":
+            _eat("(")
+            sub = _parse_ternary()
+            if sub is None or _eat(")") is None:
+                return None
+            return sub
+        return None
+
+    ast = _parse_ternary()
+    if ast is None or idx != n:
+        return None
+    return ast
+
+
+def _strip_u32_cast(ast: Any) -> Any:
+    if isinstance(ast, tuple) and ast[0] == "cast" and ast[1] in ("unsigned int", "int", "unsigned", "uint32_t"):
+        return _strip_u32_cast(ast[2])
+    return ast
+
+
+def _cpp_ast_eq(a: Any, b: Any) -> bool:
+    """Structural AST equivalence (allowing only exact commutativity of `*` and `+` on identical factors)."""
+    if a == b:
+        return True
+    if not (isinstance(a, tuple) and isinstance(b, tuple) and a[0] == b[0]):
+        return False
+    tag = a[0]
+    if tag == "cast":
+        return a[1] == b[1] and _cpp_ast_eq(a[2], b[2])
+    if tag == "unop":
+        return a[1] == b[1] and _cpp_ast_eq(a[2], b[2])
+    if tag == "call":
+        return a[1] == b[1] and len(a[2]) == len(b[2]) and all(_cpp_ast_eq(x, y) for x, y in zip(a[2], b[2]))
+    if tag == "binop":
+        op = a[1]
+        if op != b[1]:
+            return False
+        if _cpp_ast_eq(a[2], b[2]) and _cpp_ast_eq(a[3], b[3]):
+            return True
+        if op in ("+", "*"):
+            return _cpp_ast_eq(a[2], b[3]) and _cpp_ast_eq(a[3], b[2])
+        return False
+    return False
+
+
+def _cpp_wait_target_matches(target_str: str, expected_mult_str: str, expected_tiles_str: str) -> bool:
+    """Verify `target_str` parses cleanly as `(unsigned int)(expected_mult) * (unsigned int)(expected_tiles)`
+    with ZERO extra factors (`* 0`, `/ 2`, `+ 1`, ternary spoofing, etc.)!"""
+    t_ast = _parse_cpp_expr(target_str)
+    m_ast = _parse_cpp_expr(expected_mult_str)
+    g_ast = _parse_cpp_expr(expected_tiles_str)
+    if t_ast is None or m_ast is None or g_ast is None:
+        return False
+    # Exact canonical product `(unsigned int)(mult) * (unsigned int)(tiles)` (or commuted)
+    if not (isinstance(t_ast, tuple) and t_ast[0] == "binop" and t_ast[1] == "*"):
+        return False
+    lhs_s = _strip_u32_cast(t_ast[2])
+    rhs_s = _strip_u32_cast(t_ast[3])
+    m_s = _strip_u32_cast(m_ast)
+    g_s = _strip_u32_cast(g_ast)
+    return (
+        (_cpp_ast_eq(lhs_s, m_s) and _cpp_ast_eq(rhs_s, g_s))
+        or (_cpp_ast_eq(lhs_s, g_s) and _cpp_ast_eq(rhs_s, m_s))
+    )
+
+
+def _has_spurious_control_guard_before(container: str, target_pos: int, *, allow_telemetry_if: bool = False) -> bool:
+    """Return True iff `container[target_pos]` is enclosed inside or directly prefixed by
+    ANY unapproved control-flow statement (`if`, `else`, `while`, `for`, `switch`, `do`).
+
+    Kills `if (false) { prod_tile(...); }`, `if (0) prod_tile(...);`, `while (false) { ... }`,
+    `if (blockIdx.x == 0) { bean_mega_signal_counter(...); }`, etc. (P0-3).
+    """
+    prefix = container[:target_pos]
+
+    # 1. Track all currently-open `{` braces at `target_pos` and inspect the statement header right before each `{`
+    open_braces: List[int] = []
+    for i, ch in enumerate(prefix):
+        if ch == "{":
+            open_braces.append(i)
+        elif ch == "}":
+            if open_braces:
+                open_braces.pop()
+
+    ctrl_hdr_re = re.compile(r"(?:^|[;{}])\s*(if|else|while|for|switch|do)\b(.*)$", flags=re.DOTALL)
+    for b_idx in open_braces:
+        # Look back from `b_idx` to the previous `;`, `{`, or `}`
+        seg_start = max(prefix.rfind(";", 0, b_idx), prefix.rfind("{", 0, b_idx), prefix.rfind("}", 0, b_idx))
+        hdr = prefix[seg_start + 1 : b_idx].strip()
+        if not hdr:
+            continue  # Plain unconditional `{ ... }` scoping block
+        m = re.match(r"^(if|else|while|for|switch|do)\b", hdr)
+        if m is not None:
+            kw = m.group(1)
+            if allow_telemetry_if and kw == "if" and "__mega_enable_telemetry" in hdr:
+                continue
+            return True
+        # Any other non-empty text immediately before `{` (e.g. `else if (...)`) is suspicious
+        return True
+
+    # 2. Check the current statement immediately preceding `target_pos` (after the last `;`, `{`, `}`)
+    #    for unbraced single-statement guards such as `if (false) prod_tile(...);` or `if (0) __wait_cyc += ...;`
+    stmt_start = max(prefix.rfind(";"), prefix.rfind("{"), prefix.rfind("}"))
+    stmt_prefix = prefix[stmt_start + 1 :].strip()
+    if re.match(r"^(if|else|while|for|switch|do)\b", stmt_prefix):
+        return True
+    # Also detect `?:` ternary short-circuiting the call (e.g. `false ? prod_tile(...) : ...`)
+    if "?" in stmt_prefix or "&&" in stmt_prefix or "||" in stmt_prefix:
+        return True
+    return False
+
+
 def reconstruct_standalone_from_extracted_tile(
     cu_src: str,
     op_name: str,
@@ -878,6 +1159,24 @@ def reconstruct_standalone_from_extracted_tile(
     inner = re.sub(r"\btile_x\b", "blockIdx.x", inner)
     inner = re.sub(r"\btile_y\b", "blockIdx.y", inner)
     inner = re.sub(r"\btile_z\b", "blockIdx.z", inner)
+
+    # 1b. Verify & invert mechanical `__bean_tile_grid_{x,y,z}` declarations emitted by
+    #     `emit_cuda_device_tile` for grid-stride tiles -> restore `gridDim.{x,y,z}`!
+    from bean_emit import _grid_expr_to_cuda
+    for ax_i, ax_nm in enumerate(("x", "y", "z")):
+        gvar = f"__bean_tile_grid_{ax_nm}"
+        if gvar in inner:
+            exp_ge = _norm_ws(_grid_expr_to_cuda(km.launch.grid_expr[ax_i]))
+            decl_re = re.compile(rf"const\s+int\s+{gvar}\s*=\s*([^;]+);")
+            dm = decl_re.search(inner)
+            if dm is None or _norm_ws(dm.group(1)) != exp_ge:
+                issues.append(
+                    f"Extracted tile {fn_name} has mismatched {gvar} declaration "
+                    f"(got {dm.group(1).strip() if dm else None!r}, expected {exp_ge!r})"
+                )
+            else:
+                inner = inner[: dm.start()] + inner[dm.end() :]
+                inner = re.sub(rf"\b{gvar}\b", f"gridDim.{ax_nm}", inner)
 
     # 2. Restore caller-supplied SMEM pointer slices back to `__shared__ T sm_name[elems];`
     smem_decls: Dict[str, Tuple[str, int]] = {}
@@ -974,6 +1273,7 @@ class ParsedMegaCudaResult:
     has_acquire_wait: bool
     parsed_stages: List[Dict[str, Any]]
     layer_loop_parsed: Optional[Dict[str, Any]]
+    layer_loops_parsed: List[Dict[str, Any]]
     issues: Tuple[str, ...]
 
 
@@ -985,17 +1285,21 @@ def parse_emitted_mega_cuda(
     *,
     scheduling_mode: str = "static",
     expected_block_threads: Optional[int] = None,
+    effective_edges: Optional[Sequence[MegaEdge]] = None,
 ) -> ParsedMegaCudaResult:
-    """Independently parse the ACTUAL emitted CUDA persistent megakernel source.
+    """Independently parse the ACTUAL emitted CUDA persistent megakernel source (P0-1..P0-4).
 
-    Extracts and verifies against `graph`:
-      - `bean_mega_signal_counter` & `bean_mega_wait_counter` helper semantics,
+    Extracts and verifies against `graph` using structured AST & control-flow analysis:
+      - `bean_mega_signal_counter` & `bean_mega_wait_counter` helper semantics across ALL `#if/#else` branches,
       - persistent `__global__ void bean_mega_<name>_kernel` launch bounds,
-      - bounded `for (int <lv> = 0; <lv> < <num_layers_dim>; ++<lv>)` layer loop & cross-layer wait,
-      - every stage block's `__gx/__gy/__gz/__ntiles`, tile-dispatch loop coverage,
-        exact `(__tx, __ty, __tz, __bean_mega_smem)` tile coordinates (rejects `999999`!),
-        exact call arguments, emitted `bean_mega_wait_counter` calls (counterId + epoch mult + target expr),
-        and emitted `bean_mega_signal_counter` calls.
+      - ALL sequential bounded `for (int <lv> = 0; <lv> < <num_layers_dim>; ++<lv>)` layer loops
+        and exact AST-parsed cross-layer barrier waits,
+      - every stage block's `__gx/__gy/__gz/__ntiles` (against BOTH resolved and required lowered grids!),
+        unguarded tile-dispatch loop coverage, exact `(__tx, __ty, __tz, __bean_mega_smem)` coordinates,
+        exact call arguments, ZERO spurious `if (false)` / `while (false)` control-flow guards around
+        waits/tile-calls/signals, exact AST-parsed `bean_mega_wait_counter` target expressions
+        with producer-context `wait_mult_kind`, unguarded `bean_mega_signal_counter` calls,
+        and matching per-node fallback kernels `bean_mega_fb_<graph.name>_<nid>`.
     """
     issues: List[str] = []
     emitted_sha = _sha256_str(cu_src)
@@ -1003,9 +1307,28 @@ def parse_emitted_mega_cuda(
     topo = graph.validate()
     nmap = graph.node_map()
     bmap = graph.buffer_map()
+    edges_use = list(effective_edges) if effective_edges is not None else list(graph.edges)
+
+    from bean_mega_emit import (
+        _edge_wait_context,
+        _emit_tile_call_args,
+        _required_node_grid_exprs,
+        _validate_layer_loops_structure,
+    )
+
+    try:
+        loop_by_node, loop_order, ordered_loops = _validate_layer_loops_structure(graph, topo)
+    except Exception as exc:
+        issues.append(f"Invalid MegaLayerLoop structure: {exc}")
+        return ParsedMegaCudaResult(
+            ok=False, emitted_sha256=emitted_sha, kernel_found=False, block_threads=0,
+            has_release_fence=False, has_acquire_wait=False,
+            parsed_stages=[], layer_loop_parsed=None, layer_loops_parsed=[], issues=tuple(issues),
+        )
+
+    req_grids = _required_node_grid_exprs(graph, tile_modules)
 
     # 1. Inspect helper definitions (`bean_mega_signal_counter` & `bean_mega_wait_counter`)
-    #    requiring release/acquire semantics across ALL `#if ... #else ...` branches!
     sig_m = re.search(r"void\s+bean_mega_signal_counter\s*\([^)]*\)", clean)
     sig_body = _extract_brace_body(clean, sig_m.end()) if sig_m else None
     has_release_fence = _check_sync_helper_branches(sig_body, kind="signal")
@@ -1034,6 +1357,7 @@ def parse_emitted_mega_cuda(
             has_acquire_wait=has_acquire_wait,
             parsed_stages=[],
             layer_loop_parsed=None,
+            layer_loops_parsed=[],
             issues=tuple(issues),
         )
     parsed_bt = int(km_re.group(1))
@@ -1045,7 +1369,7 @@ def parse_emitted_mega_cuda(
         return ParsedMegaCudaResult(
             ok=False, emitted_sha256=emitted_sha, kernel_found=False, block_threads=parsed_bt,
             has_release_fence=has_release_fence, has_acquire_wait=has_acquire_wait,
-            parsed_stages=[], layer_loop_parsed=None, issues=tuple(issues),
+            parsed_stages=[], layer_loop_parsed=None, layer_loops_parsed=[], issues=tuple(issues),
         )
     kbody_braced = _extract_brace_body(clean, kpar[1] + 1)
     if kbody_braced is None:
@@ -1053,20 +1377,18 @@ def parse_emitted_mega_cuda(
         return ParsedMegaCudaResult(
             ok=False, emitted_sha256=emitted_sha, kernel_found=False, block_threads=parsed_bt,
             has_release_fence=has_release_fence, has_acquire_wait=has_acquire_wait,
-            parsed_stages=[], layer_loop_parsed=None, issues=tuple(issues),
+            parsed_stages=[], layer_loop_parsed=None, layer_loops_parsed=[], issues=tuple(issues),
         )
     kbody = kbody_braced[1:-1]
-
-    # Helper to format expected C++ grid expression and call args (mirrors bean_mega_emit)
-    from bean_mega_emit import _emit_tile_call_args
 
     def _c_grid(v: Any) -> str:
         return _norm_ws(str(v).strip().replace("cdiv(", "bean_mega_cdiv("))
 
-    # Build expected counter -> producer grid expression map
+    # Build expected counter -> (producer_nid, producer_grid_expr, producer_loop) map
     cid_by_key: Dict[str, int] = {}
     cid_expected_grid_expr: Dict[int, str] = {}
-    for e in graph.edges:
+    cid_prod_loop: Dict[int, Optional[MegaLayerLoop]] = {}
+    for e in edges_use:
         if e.kind == "tile_dep":
             key = f"{e.src_node}:{e.buffer}:{e.version}"
             if key not in cid_by_key:
@@ -1074,98 +1396,140 @@ def parse_emitted_mega_cuda(
             cid = cid_by_key[key]
             g = resolved_grids[e.src_node]
             cid_expected_grid_expr[cid] = _norm_ws(f"(({_c_grid(g[0])}) * ({_c_grid(g[1])}) * ({_c_grid(g[2])}))")
+            cid_prod_loop[cid] = loop_by_node.get(e.src_node)
 
-    layer_loop_parsed: Optional[Dict[str, Any]] = None
-    stage_containers: List[Tuple[str, bool, Optional[str]]] = []  # (container_src, in_layer_loop, layer_var)
+    # Parse ALL sequential layer loops (0, 1, or N loops) and partition `kbody` into ordered containers!
+    layer_loops_parsed: List[Dict[str, Any]] = []
+    stage_containers: List[Tuple[str, bool, Optional[str], Optional[MegaLayerLoop]]] = []
 
-    if graph.layer_loops:
-        lp = graph.layer_loops[0]
-        carried_buf = lp.carried_out_buffer or lp.carried_in_buffer
-        key = f"__layer_end_{lp.loop_id}:{carried_buf or 'carry'}:0"
-        if key not in cid_by_key:
-            cid_by_key[key] = len(cid_by_key)
-        l_cid = cid_by_key[key]
-        ordered_body = [nid for nid in topo if nid in set(lp.body_node_ids)]
-        last_g = resolved_grids[ordered_body[-1]]
-        l_exp = _norm_ws(f"(({_c_grid(last_g[0])}) * ({_c_grid(last_g[1])}) * ({_c_grid(last_g[2])}))")
+    if ordered_loops:
+        cursor = 0
+        for lp_idx, lp in enumerate(ordered_loops):
+            carried_buf = lp.carried_out_buffer or lp.carried_in_buffer
+            key = f"__layer_end_{lp.loop_id}:{carried_buf or 'carry'}:0"
+            if key not in cid_by_key:
+                cid_by_key[key] = len(cid_by_key)
+            l_cid = cid_by_key[key]
+            ordered_body = [nid for nid in topo if nid in set(lp.body_node_ids)]
+            last_g = resolved_grids[ordered_body[-1]]
+            l_exp = _norm_ws(f"(({_c_grid(last_g[0])}) * ({_c_grid(last_g[1])}) * ({_c_grid(last_g[2])}))")
 
-        # Locate `for (int <lv> = 0; <lv> < <num_layers_dim>; ++<lv>) { ... }`
-        lv = lp.layer_var
-        nl = lp.num_layers_dim
-        lp_re = re.search(
-            rf"for\s*\(\s*int\s+{re.escape(lv)}\s*=\s*0\s*;\s*{re.escape(lv)}\s*<\s*{re.escape(nl)}\s*;\s*\+\+\s*{re.escape(lv)}\s*\)",
-            kbody,
-        )
-        if lp_re is None:
-            issues.append(f"Missing bounded layer loop for({lv}=0; {lv}<{nl}; ++{lv})")
-            layer_loop_parsed = {
-                "emitted_loop_present": False,
-                "emitted_layer_barrier_wait": False,
-                "emitted_layer_barrier_signal": False,
-                "barrier_counter_id": l_cid,
-            }
-        else:
-            lbody_braced = _extract_brace_body(kbody, lp_re.end())
-            if lbody_braced is None:
-                issues.append("Unbalanced braces in layer loop")
-                layer_loop_parsed = {
+            lv = lp.layer_var
+            nl = lp.num_layers_dim
+            lp_re = re.search(
+                rf"for\s*\(\s*int\s+{re.escape(lv)}\s*=\s*0\s*;\s*{re.escape(lv)}\s*<\s*{re.escape(nl)}\s*;\s*\+\+\s*{re.escape(lv)}\s*\)",
+                kbody[cursor:],
+            )
+            if lp_re is None:
+                issues.append(f"Missing bounded layer loop {lp.loop_id!r} for({lv}=0; {lv}<{nl}; ++{lv})")
+                layer_loops_parsed.append({
+                    "loop_idx": lp_idx,
+                    "loop_id": lp.loop_id,
                     "emitted_loop_present": False,
                     "emitted_layer_barrier_wait": False,
                     "emitted_layer_barrier_signal": False,
                     "barrier_counter_id": l_cid,
-                }
-            else:
-                lbody = lbody_braced[1:-1]
-                # Check cross-layer barrier wait `if (layer > 0) { bean_mega_wait_counter(__mega_counters, l_cid, (unsigned int)(layer) * (unsigned int)(l_exp)); }`
-                lb_wait_ok = False
-                if_re = re.search(rf"if\s*\(\s*{re.escape(lv)}\s*>\s*0\s*\)", lbody)
-                if if_re is not None:
-                    if_blk = _extract_brace_body(lbody, if_re.end())
-                    if if_blk is not None:
-                        wm = re.search(r"bean_mega_wait_counter\s*\(", if_blk)
-                        if wm is not None:
-                            wpar = _extract_balanced_parens(if_blk, wm.end() - 1)
-                            if wpar is not None:
-                                wargs = _split_top_level_args(wpar[0])
-                                if len(wargs) == 3 and _norm_ws(wargs[0]) == "__mega_counters":
-                                    if wargs[1].strip().isdigit() and int(wargs[1].strip()) == l_cid:
-                                        tgt_n = _norm_ws(wargs[2])
-                                        if f"(unsigned int)({lv})" in tgt_n and l_exp in tgt_n:
-                                            lb_wait_ok = True
-                layer_loop_parsed = {
-                    "emitted_loop_present": True,
-                    "emitted_layer_barrier_wait": lb_wait_ok,
-                    "emitted_layer_barrier_signal": False,  # updated after parsing stage blocks
-                    "barrier_counter_id": l_cid,
-                }
-                # Collect any top-level blocks BEFORE and AFTER the layer loop as non-loop stages,
-                # plus all stage blocks INSIDE the layer loop (excluding the `if (layer > 0) { ... }` block)
-                prefix_src = kbody[: lp_re.start()]
-                suffix_src = kbody[lp_re.end() + len(lbody_braced) :]
-                if prefix_src.strip():
-                    stage_containers.append((prefix_src, False, None))
-                # Strip the `if (layer > 0) { ... }` block before extracting stage blocks from `lbody`
-                lbody_stages = lbody
-                if if_re is not None:
-                    if_blk = _extract_brace_body(lbody, if_re.end())
-                    if if_blk is not None:
-                        b_start = lbody.find("{", if_re.end())
-                        lbody_stages = lbody[: if_re.start()] + lbody[b_start + len(if_blk) :]
-                stage_containers.append((lbody_stages, True, lv))
-                if suffix_src.strip():
-                    stage_containers.append((suffix_src, False, None))
-    else:
-        stage_containers.append((kbody, False, None))
+                })
+                continue
 
-    # 3. Parse every stage block and every tile invocation inside it!
-    # Map expected `(op_name, normalized_call_args_without_coords)` -> list of node_ids (disambiguating repeated ops!)
+            abs_lp_start = cursor + lp_re.start()
+            abs_lp_end_hdr = cursor + lp_re.end()
+            # Ensure the layer loop itself is NOT enclosed in `if (false)`!
+            if _has_spurious_control_guard_before(kbody, abs_lp_start):
+                issues.append(f"Layer loop {lp.loop_id!r} is enclosed in a spurious control-flow guard")
+            lbody_braced = _extract_brace_body(kbody, abs_lp_end_hdr)
+            if lbody_braced is None:
+                issues.append(f"Unbalanced braces in layer loop {lp.loop_id!r}")
+                layer_loops_parsed.append({
+                    "loop_idx": lp_idx,
+                    "loop_id": lp.loop_id,
+                    "emitted_loop_present": False,
+                    "emitted_layer_barrier_wait": False,
+                    "emitted_layer_barrier_signal": False,
+                    "barrier_counter_id": l_cid,
+                })
+                continue
+
+            brace_open_abs = kbody.find("{", abs_lp_end_hdr)
+            abs_lp_close = brace_open_abs + len(lbody_braced)
+
+            # Any top-level stages between previous cursor and this loop
+            seg_before = kbody[cursor:abs_lp_start]
+            if seg_before.strip():
+                stage_containers.append((seg_before, False, None, None))
+
+            lbody = lbody_braced[1:-1]
+            # Verify cross-layer barrier wait with EXACT AST parser!
+            lb_wait_ok = False
+            if_re = re.search(rf"if\s*\(\s*{re.escape(lv)}\s*>\s*0\s*\)", lbody)
+            lbody_stages = lbody
+            if if_re is not None and not _has_spurious_control_guard_before(lbody, if_re.start()):
+                if_blk = _extract_brace_body(lbody, if_re.end())
+                if if_blk is not None:
+                    if_inner = if_blk[1:-1]
+                    wm = re.search(r"bean_mega_wait_counter\s*\(", if_inner)
+                    if wm is not None and not _has_spurious_control_guard_before(if_inner, wm.start()):
+                        wpar = _extract_balanced_parens(if_inner, wm.end() - 1)
+                        if wpar is not None:
+                            wargs = _split_top_level_args(wpar[0])
+                            if (
+                                len(wargs) == 3
+                                and _norm_ws(wargs[0]) == "__mega_counters"
+                                and wargs[1].strip().isdigit()
+                                and int(wargs[1].strip()) == l_cid
+                                and _cpp_wait_target_matches(wargs[2], lv, l_exp)
+                            ):
+                                lb_wait_ok = True
+                    b_start = lbody.find("{", if_re.end())
+                    lbody_stages = lbody[: if_re.start()] + lbody[b_start + len(if_blk) :]
+
+            layer_loops_parsed.append({
+                "loop_idx": lp_idx,
+                "loop_id": lp.loop_id,
+                "emitted_loop_present": (not _has_spurious_control_guard_before(kbody, abs_lp_start)),
+                "emitted_layer_barrier_wait": lb_wait_ok,
+                "emitted_layer_barrier_signal": False,
+                "barrier_counter_id": l_cid,
+            })
+            stage_containers.append((lbody_stages, True, lv, lp))
+            cursor = abs_lp_close
+
+        seg_after = kbody[cursor:]
+        if seg_after.strip():
+            stage_containers.append((seg_after, False, None, None))
+    else:
+        stage_containers.append((kbody, False, None, None))
+
+    layer_loop_parsed: Optional[Dict[str, Any]] = layer_loops_parsed[0] if layer_loops_parsed else None
+
+    # 3. Pre-audit per-node fallback kernels `bean_mega_fb_<graph.name>_<nid>`
+    fallback_valid_by_nid: Dict[str, bool] = {}
+    for nid in topo:
+        n = nmap[nid]
+        fb_re = re.search(
+            rf"__global__\s+void\s+__launch_bounds__\(\s*(\d+)\s*\)\s*bean_mega_fb_{re.escape(graph.name)}_{re.escape(nid)}\s*\(",
+            clean,
+        )
+        fb_ok = False
+        if fb_re is not None and int(fb_re.group(1)) == parsed_bt:
+            fb_par = _extract_balanced_parens(clean, fb_re.end() - 1)
+            if fb_par is not None:
+                fb_blk = _extract_brace_body(clean, fb_par[1] + 1)
+                if fb_blk is not None:
+                    fb_in = fb_blk[1:-1]
+                    cm_fb = re.search(rf"\b{re.escape(n.op_name)}_tile\s*\(", fb_in)
+                    if cm_fb is not None and not _has_spurious_control_guard_before(fb_in, cm_fb.start()):
+                        fb_ok = True
+        fallback_valid_by_nid[nid] = fb_ok
+
+    # 4. Parse every stage block and every tile invocation inside it!
     expected_nodes_by_sig: Dict[Tuple[str, str], List[str]] = {}
     for nid in topo:
         n = nmap[nid]
         _, km = tile_modules[n.op_name]
-        in_lp = any(nid in lp.body_node_ids for lp in graph.layer_loops)
-        lv = next((lp.layer_var for lp in graph.layer_loops if nid in lp.body_node_ids), None)
-        full_expected = _emit_tile_call_args(n, km, bmap, lv if in_lp else None, "__tx", "__ty", "__tz", "__bean_mega_smem")
+        lp_n = loop_by_node.get(nid)
+        lv = lp_n.layer_var if lp_n is not None else None
+        full_expected = _emit_tile_call_args(n, km, bmap, lv, "__tx", "__ty", "__tz", "__bean_mega_smem")
         exp_args = [_norm_ws(a) for a in _split_top_level_args(full_expected)]
         sig_key = (n.op_name, "|".join(exp_args[:-4]))
         expected_nodes_by_sig.setdefault(sig_key, []).append(nid)
@@ -1174,10 +1538,10 @@ def parse_emitted_mega_cuda(
     matched_nids: Set[str] = set()
     exec_order = 0
 
-    for cont_src, in_lp, lv in stage_containers:
-        for _bs, _be, blk in _extract_top_level_brace_blocks(cont_src):
+    for cont_src, in_lp, lv, cur_lp in stage_containers:
+        for bs, _be, blk in _extract_top_level_brace_blocks(cont_src):
+            stage_guarded = _has_spurious_control_guard_before(cont_src, bs)
             blk_inner = blk[1:-1]
-            # Parse grid declarations
             m_gx = re.search(r"const\s+int\s+__gx\s*=\s*([^;]+);", blk_inner)
             m_gy = re.search(r"const\s+int\s+__gy\s*=\s*([^;]+);", blk_inner)
             m_gz = re.search(r"const\s+int\s+__gz\s*=\s*([^;]+);", blk_inner)
@@ -1198,6 +1562,7 @@ def parse_emitted_mega_cuda(
             if loop_m is None:
                 issues.append(f"Stage block {exec_order} missing valid tile dispatch loop for mode={scheduling_mode}")
                 continue
+            dispatch_guarded = stage_guarded or _has_spurious_control_guard_before(blk_inner, loop_m.start())
             loop_body_braced = _extract_brace_body(blk_inner, loop_m.end())
             if loop_body_braced is None:
                 issues.append(f"Stage block {exec_order} unbalanced tile loop braces")
@@ -1205,8 +1570,7 @@ def parse_emitted_mega_cuda(
             pre_loop = blk_inner[: loop_m.start()]
             loop_body = loop_body_braced[1:-1]
 
-            # Verify dynamic_ready / work_steal cursor claim + termination guard
-            tile_loop_ok = True
+            tile_loop_ok = (not dispatch_guarded)
             if scheduling_mode in ("dynamic_ready", "work_steal"):
                 if not (
                     "atomicAdd(&__mega_work_cursors[" in loop_body
@@ -1215,7 +1579,6 @@ def parse_emitted_mega_cuda(
                 ):
                     tile_loop_ok = False
 
-            # Verify exact coordinate unpacking from `__tlin`
             norm_lb = _norm_ws(loop_body)
             coords_unpack_ok = (
                 "const int __tx = __tlin % __gx;" in norm_lb
@@ -1223,9 +1586,13 @@ def parse_emitted_mega_cuda(
                 and "const int __tz = __tlin / (__gx * __gy);" in norm_lb
             )
 
-            # Parse ALL `bean_mega_wait_counter(__mega_counters, cid, target)` calls in `pre_loop`!
-            emitted_waits: List[Tuple[int, bool]] = []
+            # Parse ALL `bean_mega_wait_counter(__mega_counters, cid, target)` calls in `pre_loop`
+            # using STRICT AST equivalence AND unguarded-call verification (P0-3 & P0-4)!
+            emitted_waits: List[Tuple[int, str]] = []
             for wm in re.finditer(r"bean_mega_wait_counter\s*\(", pre_loop):
+                if _has_spurious_control_guard_before(pre_loop, wm.start()):
+                    issues.append(f"Stage block {exec_order} wraps bean_mega_wait_counter in spurious control guard")
+                    continue
                 wpar = _extract_balanced_parens(pre_loop, wm.end() - 1)
                 if wpar is None:
                     continue
@@ -1235,27 +1602,35 @@ def parse_emitted_mega_cuda(
                 if not wargs[1].strip().isdigit():
                     continue
                 cid = int(wargs[1].strip())
-                tgt_n = _norm_ws(wargs[2])
-                has_epoch = bool(in_lp and lv and f"(unsigned int)(({lv} + 1))" in tgt_n)
                 exp_g = cid_expected_grid_expr.get(cid)
-                # Verify the target expression ALSO multiplies by the exact producer tile count!
-                if exp_g is not None and exp_g in tgt_n:
-                    if in_lp:
-                        if has_epoch:
-                            emitted_waits.append((cid, True))
-                    else:
-                        if "(unsigned int)(1)" in tgt_n:
-                            emitted_waits.append((cid, False))
+                if exp_g is None:
+                    continue
+                prod_lp = cid_prod_loop.get(cid)
+                # Classify exact AST match against the three valid producer-context multipliers!
+                if _cpp_wait_target_matches(wargs[2], "1", exp_g):
+                    emitted_waits.append((cid, "one"))
+                elif in_lp and lv and _cpp_wait_target_matches(wargs[2], f"({lv} + 1)", exp_g):
+                    emitted_waits.append((cid, "layer_plus_one"))
+                elif prod_lp is not None and _cpp_wait_target_matches(wargs[2], str(prod_lp.num_layers_dim), exp_g):
+                    emitted_waits.append((cid, "prev_loop_total"))
+                else:
+                    issues.append(
+                        f"Stage block {exec_order} wait counter {cid} has invalid target expression: {wargs[2]!r}"
+                    )
 
             # Extract each inner `{ ... }` node execution block inside `loop_body`
             inner_blocks = _extract_top_level_brace_blocks(loop_body)
-            for _ibs, _ibe, iblk in inner_blocks:
+            for ibs, _ibe, iblk in inner_blocks:
+                ib_guarded = dispatch_guarded or _has_spurious_control_guard_before(loop_body, ibs)
                 ib_inner = iblk[1:-1]
                 # Find `<op>_tile(...)` invocation
                 cm = re.search(r"\b([A-Za-z_]\w*)_tile\s*\(", ib_inner)
                 if cm is None:
                     continue
                 op_called = cm.group(1)
+                call_guarded = ib_guarded or _has_spurious_control_guard_before(ib_inner, cm.start())
+                if call_guarded:
+                    issues.append(f"Tile call {op_called}_tile in stage {exec_order} is enclosed in a spurious control guard")
                 cpar = _extract_balanced_parens(ib_inner, cm.end() - 1)
                 if cpar is None:
                     continue
@@ -1267,14 +1642,12 @@ def parse_emitted_mega_cuda(
                 tail4 = call_args[-4:]
                 coords_ok = coords_unpack_ok and (tail4 == ["__tx", "__ty", "__tz", "__bean_mega_smem"])
 
-                # Identify which graph node this call belongs to
                 sig_key = (op_called, "|".join(prefix_args))
                 cand_nids = [nid for nid in expected_nodes_by_sig.get(sig_key, []) if nid not in matched_nids]
                 call_args_ok = True
                 if cand_nids:
                     nid = cand_nids[0]
                 else:
-                    # Fallback match by op_name among unmatched nodes, marking call_args_ok = False!
                     op_cands = [nid for nid in topo if nmap[nid].op_name == op_called and nid not in matched_nids]
                     if not op_cands:
                         issues.append(f"Unmatched tile invocation {op_called}_tile in stage {exec_order}")
@@ -1283,18 +1656,30 @@ def parse_emitted_mega_cuda(
                     call_args_ok = False
 
                 matched_nids.add(nid)
-                # Verify grid expressions match this node's resolved grid!
+                # Verify grid expressions match BOTH resolved grid AND required lowered grid!
                 exp_g = resolved_grids[nid]
+                req_g = req_grids[nid]
+                node_tile_loop_ok = tile_loop_ok
                 if gx_s != _c_grid(exp_g[0]) or gy_s != _c_grid(exp_g[1]) or gz_s != _c_grid(exp_g[2]):
-                    tile_loop_ok = False
+                    node_tile_loop_ok = False
                     issues.append(f"Node {nid} grid mismatch in emitted CUDA: ({gx_s},{gy_s},{gz_s}) != {exp_g}")
+                if _parse_cpp_expr(gx_s) is None or _parse_cpp_expr(gy_s) is None or _parse_cpp_expr(gz_s) is None:
+                    node_tile_loop_ok = False
+                    issues.append(f"Node {nid} malformed grid expression in emitted CUDA: ({gx_s},{gy_s},{gz_s})")
 
-                # Verify `__syncthreads();` and parse `bean_mega_signal_counter(__mega_counters, cid)` AFTER call
+                # Verify unguarded `__syncthreads();` and unguarded `bean_mega_signal_counter` AFTER call!
                 after_call = ib_inner[cpar[1] + 1 :]
-                if "__syncthreads();" not in after_call:
-                    tile_loop_ok = False
+                sync_m = re.search(r"__syncthreads\s*\(\s*\)\s*;", after_call)
+                if sync_m is None or _has_spurious_control_guard_before(after_call, sync_m.start()):
+                    node_tile_loop_ok = False
+                    call_guarded = True
+
                 emitted_signals: List[int] = []
                 for sm in re.finditer(r"bean_mega_signal_counter\s*\(", after_call):
+                    if _has_spurious_control_guard_before(after_call, sm.start()):
+                        call_guarded = True
+                        issues.append(f"Node {nid} wraps bean_mega_signal_counter in spurious control guard")
+                        continue
                     spar = _extract_balanced_parens(after_call, sm.end() - 1)
                     if spar is None:
                         continue
@@ -1302,17 +1687,20 @@ def parse_emitted_mega_cuda(
                     if len(sargs) == 2 and _norm_ws(sargs[0]) == "__mega_counters" and sargs[1].strip().isdigit():
                         emitted_signals.append(int(sargs[1].strip()))
 
-                if layer_loop_parsed is not None and layer_loop_parsed["barrier_counter_id"] in emitted_signals:
-                    layer_loop_parsed["emitted_layer_barrier_signal"] = True
+                for lp_p in layer_loops_parsed:
+                    if lp_p["barrier_counter_id"] in emitted_signals and cur_lp is not None and lp_p["loop_id"] == cur_lp.loop_id:
+                        lp_p["emitted_layer_barrier_signal"] = True
 
                 parsed_stages.append({
                     "exec_order": exec_order,
                     "node_id": nid,
                     "op_name": op_called,
                     "in_layer_loop": in_lp,
-                    "tile_loop_covers_all_tiles": tile_loop_ok,
+                    "tile_loop_covers_all_tiles": node_tile_loop_ok,
                     "coords_match_tile_lin": coords_ok,
                     "call_args_match_graph": call_args_ok,
+                    "no_spurious_control_guards": (not call_guarded),
+                    "fallback_kernel_valid": bool(fallback_valid_by_nid.get(nid, False)),
                     "emitted_waits": emitted_waits,
                     "emitted_signals": emitted_signals,
                 })
@@ -1331,6 +1719,7 @@ def parse_emitted_mega_cuda(
         has_acquire_wait=has_acquire_wait,
         parsed_stages=parsed_stages,
         layer_loop_parsed=layer_loop_parsed,
+        layer_loops_parsed=layer_loops_parsed,
         issues=tuple(issues),
     )
 
@@ -1412,7 +1801,10 @@ def build_symbolic_mega_lean_cert(
     emitted_has_acquire_wait: bool,
     sym_layer_spec: Optional[Dict[str, Any]] = None,
     layer_loop_parsed: Optional[Dict[str, Any]] = None,
+    sym_layer_loops: Optional[Sequence[Dict[str, Any]]] = None,
+    layer_loops_parsed: Optional[Sequence[Dict[str, Any]]] = None,
     required_buf_param_counts: Optional[Dict[int, int]] = None,
+    structural_only: bool = False,
 ) -> str:
     """Serialize a compact O(|V| + |E|) `SymbolicMegaCert` into Lean 4 syntax."""
     mode_map = {
@@ -1423,6 +1815,29 @@ def build_symbolic_mega_lean_cert(
     }
     if scheduling_mode not in mode_map:
         raise ValueError(f"Unsupported scheduling_mode: {scheduling_mode!r}")
+
+    wmult_map = {
+        "one": ".one",
+        "layer_plus_one": ".layerPlusOne",
+        "prev_loop_total": ".prevLoopTotal",
+    }
+
+    # Normalize layer loops list (supporting both legacy single `sym_layer_spec` and multi-loop `sym_layer_loops`)
+    if sym_layer_loops is not None:
+        loops_list = list(sym_layer_loops)
+    elif sym_layer_spec is not None:
+        loops_list = list(sym_layer_spec["loops"]) if "loops" in sym_layer_spec else [sym_layer_spec]
+    else:
+        loops_list = []
+
+    if layer_loops_parsed is not None:
+        parsed_loops_by_id = {str(p.get("loop_id", i)): p for i, p in enumerate(layer_loops_parsed)}
+    elif layer_loop_parsed is not None and loops_list:
+        parsed_loops_by_id = {str(loops_list[0].get("loop_id", 0)): layer_loop_parsed}
+    else:
+        parsed_loops_by_id = {}
+
+    loop_idx_by_id = {str(lp.get("loop_id", i)): i for i, lp in enumerate(loops_list)}
 
     node_idx_by_id = {str(s["node_id"]): int(s["node_idx"]) for s in sym_stages}
     ranks, hb_pairs, _ = _compute_sym_ranks_and_hb(
@@ -1454,29 +1869,49 @@ def build_symbolic_mega_lean_cert(
             if (required_buf_param_counts and nidx in required_buf_param_counts)
             else max(1, int(s.get("required_buf_param_count", 1)))
         )
+        gx, gy, gz = int(s["grid_x"]), int(s["grid_y"]), int(s["grid_z"])
+        rgx = int(s.get("required_grid_x", gx))
+        rgy = int(s.get("required_grid_y", gy))
+        rgz = int(s.get("required_grid_z", gz))
+        g_ok = bool(s.get("grid_matches_lowered", gx == rgx and gy == rgy and gz == rgz))
+        lp_id = s.get("loop_id")
+        if lp_id is not None and str(lp_id) in loop_idx_by_id:
+            lp_opt = f"some {loop_idx_by_id[str(lp_id)]}"
+        elif bool(s.get("layer_scoped", False)) and loops_list:
+            lp_opt = "some 0"
+        else:
+            lp_opt = "none"
         return (
             "{ "
             f"nodeIdx := {nidx}, "
             f"nodeId := {_lean_str(str(s['node_id']))}, "
             f"opName := {_lean_str(str(s['op_name']))}, "
-            f"gridX := {int(s['grid_x'])}, "
-            f"gridY := {int(s['grid_y'])}, "
-            f"gridZ := {int(s['grid_z'])}, "
+            f"gridX := {gx}, "
+            f"gridY := {gy}, "
+            f"gridZ := {gz}, "
+            f"requiredGridX := {rgx}, "
+            f"requiredGridY := {rgy}, "
+            f"requiredGridZ := {rgz}, "
+            f"gridMatchesLowered := {_lean_bool(g_ok)}, "
             f"requiredBufParamCount := {req_cnt}, "
             f"intraNodeWritesDisjoint := {_lean_bool(bool(s['intra_node_writes_disjoint']))}, "
-            f"inLayerLoop := {_lean_bool(bool(s['layer_scoped']))}"
+            f"inLayerLoop := {_lean_bool(bool(s['layer_scoped']))}, "
+            f"loopIdx := {lp_opt}"
             " }"
         )
 
     def _fmt_edge(e: Dict[str, Any]) -> str:
+        wmk = wmult_map.get(str(e.get("wait_mult_kind", "one")), ".one")
         return (
             "{ "
             f"prodNode := {int(e['prod_node'])}, "
             f"consNode := {int(e['cons_node'])}, "
             f"isTileLocal := {_lean_bool(bool(e['is_tile_local']))}, "
+            f"tileLocalLocalityProven := {_lean_bool(bool(e.get('tile_local_locality_proven', True)))}, "
             f"physBufId := {int(e['phys_buf_id'])}, "
             f"version := {int(e['version'])}, "
-            f"counterId := {int(e['counter_id'])}"
+            f"counterId := {int(e['counter_id'])}, "
+            f"waitMultKind := {wmk}"
             " }"
         )
 
@@ -1508,8 +1943,16 @@ def build_symbolic_mega_lean_cert(
             " }"
         )
 
+    def _fmt_wait_entry(w: Tuple[Any, Any]) -> str:
+        cid, wk = w
+        if isinstance(wk, bool):
+            wk_s = ".layerPlusOne" if wk else ".one"
+        else:
+            wk_s = wmult_map.get(str(wk), ".one")
+        return f"({int(cid)}, {wk_s})"
+
     def _fmt_ps(ps: Dict[str, Any]) -> str:
-        waits_s = ", ".join(f"({int(cid)}, {_lean_bool(bool(ep))})" for cid, ep in ps["emitted_waits"])
+        waits_s = ", ".join(_fmt_wait_entry(w) for w in ps["emitted_waits"])
         sigs_s = ", ".join(str(int(cid)) for cid in ps["emitted_signals"])
         return (
             "{ "
@@ -1520,6 +1963,8 @@ def build_symbolic_mega_lean_cert(
             f"tileLoopCoversAllTiles := {_lean_bool(bool(ps['tile_loop_covers_all_tiles']))}, "
             f"coordsMatchTileLin := {_lean_bool(bool(ps['coords_match_tile_lin']))}, "
             f"callArgsMatchGraph := {_lean_bool(bool(ps['call_args_match_graph']))}, "
+            f"noSpuriousControlGuards := {_lean_bool(bool(ps.get('no_spurious_control_guards', True)))}, "
+            f"fallbackKernelValid := {_lean_bool(bool(ps.get('fallback_kernel_valid', True)))}, "
             f"emittedWaits := [{waits_s}], "
             f"emittedSignals := [{sigs_s}]"
             " }"
@@ -1535,28 +1980,31 @@ def build_symbolic_mega_lean_cert(
         f"zeroSpill := {_lean_bool(bool(envelope.get('zero_spill', True)))}, "
         f"actualRegs := {int(envelope.get('actual_regs', 0))}, "
         f"actualSpillBytes := {int(envelope.get('actual_spill_bytes', 0))}, "
-        f"actualSmemBytes := {int(envelope.get('actual_smem_bytes', 0))}"
+        f"actualSmemBytes := {int(envelope.get('actual_smem_bytes', 0))}, "
+        f"ptxasInspected := {_lean_bool(bool(envelope.get('ptxas_inspected', True)))}"
         " }"
     )
 
-    if sym_layer_spec is None:
-        lp_s = "none"
-    else:
-        lp_p = layer_loop_parsed or {}
-        bidxs = ", ".join(str(int(i)) for i in sym_layer_spec["body_node_indices"])
-        lp_s = (
-            "some { "
-            f"numLayers := {int(sym_layer_spec['num_layers'])}, "
+    def _fmt_loop(li: int, lp: Dict[str, Any]) -> str:
+        lid = str(lp.get("loop_id", li))
+        lp_p = parsed_loops_by_id.get(lid, {})
+        bidxs = ", ".join(str(int(i)) for i in lp["body_node_indices"])
+        return (
+            "{ "
+            f"loopIdx := {li}, "
+            f"numLayers := {int(lp['num_layers'])}, "
             f"bodyNodeIndices := [{bidxs}], "
-            f"firstNodeIdx := {int(sym_layer_spec['first_node_idx'])}, "
-            f"lastNodeIdx := {int(sym_layer_spec['last_node_idx'])}, "
-            f"barrierCounterId := {int(sym_layer_spec['barrier_counter_id'])}, "
-            f"barrierExpectedTiles := {int(sym_layer_spec['barrier_expected_tiles'])}, "
+            f"firstNodeIdx := {int(lp['first_node_idx'])}, "
+            f"lastNodeIdx := {int(lp['last_node_idx'])}, "
+            f"barrierCounterId := {int(lp['barrier_counter_id'])}, "
+            f"barrierExpectedTiles := {int(lp['barrier_expected_tiles'])}, "
             f"emittedLoopPresent := {_lean_bool(bool(lp_p.get('emitted_loop_present', False)))}, "
             f"emittedLayerBarrierWait := {_lean_bool(bool(lp_p.get('emitted_layer_barrier_wait', False)))}, "
             f"emittedLayerBarrierSignal := {_lean_bool(bool(lp_p.get('emitted_layer_barrier_signal', False)))}"
             " }"
         )
+
+    loops_s = "[" + ", ".join(_fmt_loop(i, lp) for i, lp in enumerate(loops_list)) + "]"
 
     lines = [
         "import Bean.Verified.MegaSound",
@@ -1579,15 +2027,26 @@ def build_symbolic_mega_lean_cert(
         f"  emittedHasAcquireWait := {_lean_bool(emitted_has_acquire_wait)},",
         "  stageRanks := [" + ", ".join(str(r) for r in ranks) + "],",
         "  stageHBPairs := [" + ", ".join(f"({u}, {v})" for u, v in hb_pairs) + "],",
-        f"  layerLoop := {lp_s}",
+        f"  layerLoops := {loops_s}",
         "}",
         "",
-        "theorem sym_mega_cert_ok : validateSymbolicMegaEndToEnd symCert = true := by decide",
-        "set_option linter.defProp false in",
-        "def mega_cert_sound := validateSymbolicMegaEndToEnd_sound symCert sym_mega_cert_ok",
-        "#print axioms mega_cert_sound",
-        "",
     ]
+    if structural_only:
+        lines.extend([
+            "theorem sym_mega_cert_ok : validateSymbolicMegaStructural symCert = true := by decide",
+            "set_option linter.defProp false in",
+            "def mega_cert_sound := sym_mega_cert_ok",
+            "#print axioms mega_cert_sound",
+            "",
+        ])
+    else:
+        lines.extend([
+            "theorem sym_mega_cert_ok : validateSymbolicMegaEndToEnd symCert = true := by decide",
+            "set_option linter.defProp false in",
+            "def mega_cert_sound := validateSymbolicMegaEndToEnd_sound symCert sym_mega_cert_ok",
+            "#print axioms mega_cert_sound",
+            "",
+        ])
     return "\n".join(lines)
 
 
@@ -1603,6 +2062,8 @@ class MegaEndToEndVerifyResult:
     graph_fingerprint: str
     cert_sha256: str
     elapsed_ms: float
+    strict_complete: bool = False
+    verification_scope: str = "failed"
     per_tile_strict_v1: Dict[str, bool] = field(default_factory=dict)
     ptxas_report: Optional[Dict[str, Any]] = None
     parsed_stage_count: int = 0
@@ -1616,6 +2077,8 @@ class MegaEndToEndVerifyResult:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "passed": self.passed,
+            "strict_complete": self.strict_complete,
+            "verification_scope": self.verification_scope,
             "lean_verified": self.lean_verified,
             "axioms_clean": self.axioms_clean,
             "axioms": list(self.axioms),
@@ -1645,23 +2108,25 @@ def verify_mega_end_to_end_strict(
     max_resident_ctas: Optional[int] = None,
     run_ptxas: bool = True,
     verify_tiles_strict_v1: bool = True,
+    allow_partial: bool = False,
     timeout_s: float = 90.0,
 ) -> MegaEndToEndVerifyResult:
     """Authoritative, fail-closed end-to-end verifier binding `MegaGraph` directly to ACTUAL `cu_src`.
 
     NEVER trusts caller-supplied verification booleans, tile hashes, task lists,
     dependency lists, access lists, or resource metrics:
-      1. Independently lowers `graph` under `envelope` and resolves symbolic grids & KIR footprints.
+      1. Independently lowers `graph` under `envelope`, checks execution-grid completeness (P0-1),
+         universal intra-node write disjointness (Addendum A/B/C), and universal `tile_local` locality (P0-2).
       2. Independently extracts EVERY `<op>_tile` body directly from `cu_src` and verifies THAT
-         EXACT EXTRACTED BODY with Lean `verify_ml_strict` (`TargetValidator` + `KernelValidator`).
-      3. Independently parses the persistent `__global__` body in `cu_src` for exact stage order,
-         tile-dispatch coverage, exact `(__tx, __ty, __tz, __bean_mega_smem)` coordinates,
-         argument bindings, consumer `bean_mega_wait_counter` calls (counterId + epoch mult + target),
-         producer `bean_mega_signal_counter` calls, and bounded layer-loop barrier.
+         EXACT EXTRACTED BODY with Lean `verify_ml_strict` (NEVER forging `strictV1Passed = true`
+         when `verify_tiles_strict_v1=False`!).
+      3. Independently parses the persistent `__global__` body in `cu_src` using structured AST
+         and control-flow guard checks (P0-3) and producer-context cross-loop epoch rules (P0-4).
       4. Independently compiles `cu_src` with `nvcc --ptxas-options=-v` to measure actual
-         registers, spills, and static SMEM (when `run_ptxas=True`).
-      5. Generates and runs the O(|V| + |E|) Lean 4 `Bean.Verified.MegaSound.validateSymbolicMegaEndToEnd`
-         proof and audits `#print axioms` (`⊆ {propext, Classical.choice, Quot.sound}`).
+         registers, spills, and static SMEM (NEVER forging `ptxasInspected = true` when skipped!).
+      5. Generates and runs Lean 4 `Bean.Verified.MegaSound.validateSymbolicMegaEndToEnd`
+         (fail-closed unless `allow_partial=True` explicitly requests non-certifying structural check,
+         in which case `strict_complete` is ALWAYS `False` and `verification_scope` starts with `"partial_"`!).
     """
     from concurrent.futures import ThreadPoolExecutor
     from bean_mega_emit import _build_symbolic_stage_tables, _lower_unique_ops, _resolve_node_grid_exprs
@@ -1690,6 +2155,8 @@ def verify_mega_end_to_end_strict(
     except Exception as exc:
         return MegaEndToEndVerifyResult(
             passed=False,
+            strict_complete=False,
+            verification_scope="failed",
             lean_verified=False,
             axioms_clean=False,
             axioms=(),
@@ -1699,6 +2166,30 @@ def verify_mega_end_to_end_strict(
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             errors=[f"Graph lowering/footprint extraction failed: {exc}"],
         )
+
+    sym_layer_loops: List[Dict[str, Any]] = []
+    if sym_layer_spec is not None:
+        sym_layer_loops = list(sym_layer_spec["loops"]) if "loops" in sym_layer_spec else [sym_layer_spec]
+
+    # Check P0-1 execution-grid completeness & P0-2 universal tile_local locality directly on symbolic tables
+    for st in sym_stages:
+        if not st.get("grid_matches_lowered", False):
+            errors.append(
+                f"Execution-grid completeness violation on node {st['node_id']!r}: "
+                f"({st['grid_x']},{st['grid_y']},{st['grid_z']}) != required "
+                f"({st['required_grid_x']},{st['required_grid_y']},{st['required_grid_z']})"
+            )
+        if not st.get("intra_node_writes_disjoint", False):
+            errors.append(
+                f"Node {st['node_id']!r} footprint safety failed ({st.get('footprint_proof_status')}): "
+                f"{'; '.join(st.get('intra_node_disjoint_issues', ()))}"
+            )
+    for se in sym_edges:
+        if se["is_tile_local"] and not se.get("tile_local_locality_proven", False):
+            errors.append(
+                f"tile_local edge {se['edge_id']!r} failed universal locality proof "
+                f"({se.get('tile_local_proof_status')}): {'; '.join(se.get('tile_local_issues', ()))}"
+            )
 
     # 1. Parse ACTUAL emitted CUDA persistent megakernel
     parsed = parse_emitted_mega_cuda(
@@ -1736,9 +2227,14 @@ def verify_mega_end_to_end_strict(
                 if not ok:
                     errors.append(f"Tile {op_name} extracted from emitted CUDA failed strict_v1: {err[:240]}")
     else:
+        # NEVER fabricate `strictV1Passed = True` when per-tile verification was skipped (P0-3)!
         for op_name in sorted(unique_ops.keys()):
-            recon_cu, _bsha, t_iss = extracted_tiles[op_name]
-            per_tile_strict[op_name] = (recon_cu is not None and not t_iss)
+            per_tile_strict[op_name] = False
+        if not allow_partial:
+            errors.append(
+                "Per-tile strict_v1 verification was skipped (verify_tiles_strict_v1=False); "
+                "strict end-to-end verification fails closed"
+            )
 
     # 3. Independently inspect post-compile PTXAS resources on ACTUAL `cu_src`
     kname = f"bean_mega_{graph.name}_kernel"
@@ -1748,6 +2244,7 @@ def verify_mega_end_to_end_strict(
     required_smem = max((int(c["smem_bytes"]) for c in tile_contracts.values()), default=0)
     required_smem = ((required_smem + 127) // 128) * 128
     actual_smem = required_smem
+    ptxas_inspected = False
     if run_ptxas:
         ptx = inspect_cuda_ptxas_resources(cu_src, kname, arch=arch, timeout_s=timeout_s)
         ptx_dict = ptx.to_dict()
@@ -1755,12 +2252,20 @@ def verify_mega_end_to_end_strict(
             errors.append(f"nvcc ptxas compilation failed on emitted CUDA: {ptx.error[:300]}")
             actual_regs = int(envelope.max_regs) + 1  # fail closed in Lean too!
             actual_spill = 1
+            ptxas_inspected = False
         else:
             actual_regs = int(ptx.registers)
             actual_spill = int(ptx.total_spill_bytes)
             actual_smem = max(required_smem, int(ptx.smem_static_bytes))
+            ptxas_inspected = True
+    else:
+        if not allow_partial:
+            errors.append(
+                "PTXAS resource inspection was skipped (run_ptxas=False); "
+                "strict end-to-end verification fails closed"
+            )
 
-    # 4. Build independently derived TileCertRecords bound to extracted body SHA-256 & strict_v1 results
+    # 4. Build independently derived TileCertRecords bound to extracted body SHA-256 & genuine strict_v1 results
     tile_certs: List[Dict[str, Any]] = []
     for op_name in sorted(unique_ops.keys()):
         node = unique_ops[op_name]
@@ -1782,14 +2287,12 @@ def verify_mega_end_to_end_strict(
             "strict_v1_passed": bool(per_tile_strict.get(op_name, False)),
         })
 
-    # Compute exact required buffer-param count per stage (so Lean rejects ANY omitted footprint!)
     nmap = graph.node_map()
     req_param_counts: Dict[int, int] = {}
     for idx, nid in enumerate(topo):
         n = nmap[nid]
         req_param_counts[idx] = max(1, len(n.input_bindings) + len(n.output_bindings))
 
-    # Derive conservative max_resident_ctas from envelope if not supplied
     if max_resident_ctas is not None:
         eff_max_res = int(max_resident_ctas)
     else:
@@ -1806,9 +2309,12 @@ def verify_mega_end_to_end_strict(
         "actual_regs": actual_regs,
         "actual_spill_bytes": actual_spill,
         "actual_smem_bytes": actual_smem,
+        "ptxas_inspected": ptxas_inspected,
     }
 
-    # 5. Build and run Lean 4 `Bean.Verified.MegaSound.validateSymbolicMegaEndToEnd`
+    is_partial_mode = allow_partial and ((not verify_tiles_strict_v1) or (not ptxas_inspected))
+
+    # 5. Build and run Lean 4 `Bean.Verified.MegaSound` proof
     lean_src = build_symbolic_mega_lean_cert(
         graph_fingerprint=graph_fp,
         emitted_sha256=emitted_sha,
@@ -1822,9 +2328,10 @@ def verify_mega_end_to_end_strict(
         parsed_stages=parsed.parsed_stages,
         emitted_has_release_fence=parsed.has_release_fence,
         emitted_has_acquire_wait=parsed.has_acquire_wait,
-        sym_layer_spec=sym_layer_spec,
-        layer_loop_parsed=parsed.layer_loop_parsed,
+        sym_layer_loops=sym_layer_loops,
+        layer_loops_parsed=parsed.layer_loops_parsed,
         required_buf_param_counts=req_param_counts,
+        structural_only=is_partial_mode,
     )
     lean_res = verify_mega_lean_cert(
         lean_src,
@@ -1836,17 +2343,42 @@ def verify_mega_end_to_end_strict(
         errors.extend(lean_res.errors)
 
     elapsed = (time.perf_counter() - t0) * 1000.0
-    all_tiles_ok = all(per_tile_strict.values()) if per_tile_strict else False
-    passed = (
-        lean_res.passed
-        and lean_res.lean_verified
-        and lean_res.axioms_clean
-        and parsed.ok
-        and all_tiles_ok
-        and len(errors) == 0
-    )
+    all_tiles_ok = bool(per_tile_strict) and all(per_tile_strict.values())
+    if is_partial_mode:
+        passed = (
+            lean_res.passed
+            and lean_res.lean_verified
+            and lean_res.axioms_clean
+            and parsed.ok
+            and (all_tiles_ok if verify_tiles_strict_v1 else True)
+            and len(errors) == 0
+        )
+        strict_complete = False
+        if not passed:
+            scope = "failed"
+        elif (not verify_tiles_strict_v1) and (not ptxas_inspected):
+            scope = "partial_no_tiles_no_ptxas"
+        elif not verify_tiles_strict_v1:
+            scope = "partial_no_tiles"
+        else:
+            scope = "partial_no_ptxas"
+    else:
+        passed = (
+            lean_res.passed
+            and lean_res.lean_verified
+            and lean_res.axioms_clean
+            and parsed.ok
+            and all_tiles_ok
+            and ptxas_inspected
+            and len(errors) == 0
+        )
+        strict_complete = passed
+        scope = "full_strict" if passed else "failed"
+
     return MegaEndToEndVerifyResult(
         passed=passed,
+        strict_complete=strict_complete,
+        verification_scope=scope,
         lean_verified=lean_res.lean_verified,
         axioms_clean=lean_res.axioms_clean,
         axioms=lean_res.axioms,

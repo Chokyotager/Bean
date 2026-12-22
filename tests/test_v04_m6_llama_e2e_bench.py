@@ -521,37 +521,99 @@ class TestLlamaDecodeMegakernelE2E(unittest.TestCase):
                 Vc_s = torch.stack(v_caches, dim=0).contiguous()
 
                 def _whole_32l_model(h, wn1, wq, wk, wv, wo, wn2, wg, wu, wd, kc, vc, c_p, s_p):
+                    """Full 32-layer Llama decode matching Bean & PyTorch eager identically:
+                    computes Q, K, V projections (`wq`, `wk`, `wv`), applies per-head RoPE to BOTH Q and K,
+                    updates KV caches at `POS` for every layer, runs GQA attention, O projection,
+                    RMSNorm2, SwiGLU MLP, and residual adds."""
                     cur = h
                     B_ = cur.shape[0]
                     hq_, hkv_, hd_ = dims["HQ"], dims["HKV"], dims["HD"]
                     gqa_ = hq_ // hkv_
                     inv_s = 1.0 / math.sqrt(float(hd_))
+                    pos_ = dims["POS"]
                     sl_ = dims["SEQ_LEN"]
                     for li in range(dims["NUM_LAYERS"]):
                         hf = cur.float()
                         xn1 = (hf * torch.rsqrt((hf * hf).mean(dim=-1, keepdim=True) + 1e-6) * wn1[li].float()).to(cur.dtype)
-                        q = (xn1.float() @ wq[li].float().T).view(B_, hq_, hd_)
-                        q = (q * c_p + torch.cat([-q[..., hd_ // 2:], q[..., :hd_ // 2]], dim=-1) * s_p)
+                        q = (xn1.float() @ wq[li].float().T).to(cur.dtype).view(B_, hq_, hd_).float()
+                        k = (xn1.float() @ wk[li].float().T).to(cur.dtype).view(B_, hkv_, hd_).float()
+                        v = (xn1.float() @ wv[li].float().T).to(cur.dtype)
+                        q = (q * c_p + torch.cat([-q[..., hd_ // 2:], q[..., :hd_ // 2]], dim=-1) * s_p).to(cur.dtype)
+                        k = (k * c_p + torch.cat([-k[..., hd_ // 2:], k[..., :hd_ // 2]], dim=-1) * s_p).to(cur.dtype)
+                        kc[li, :, pos_, :] = k.reshape(B_, hkv_ * hd_)
+                        vc[li, :, pos_, :] = v
                         k_c = kc[li, :, :sl_, :].view(B_, sl_, hkv_, hd_).float()
                         v_c = vc[li, :, :sl_, :].view(B_, sl_, hkv_, hd_).float()
                         if gqa_ > 1:
                             k_c = k_c.repeat_interleave(gqa_, dim=2)
                             v_c = v_c.repeat_interleave(gqa_, dim=2)
-                        sc = torch.einsum("bhd,bshd->bhs", q, k_c) * inv_s
+                        sc = torch.einsum("bhd,bshd->bhs", q.float(), k_c) * inv_s
                         pr = torch.softmax(sc, dim=-1)
                         ao = torch.einsum("bhs,bshd->bhd", pr, v_c).reshape(B_, hq_ * hd_).to(cur.dtype)
                         hm = (cur.float() + ao.float() @ wo[li].float().T).to(cur.dtype)
                         hmf = hm.float()
                         xn2 = (hmf * torch.rsqrt((hmf * hmf).mean(dim=-1, keepdim=True) + 1e-6) * wn2[li].float()).to(cur.dtype)
-                        gate = (xn2.float() @ wg[li].float().T)
-                        up = (xn2.float() @ wu[li].float().T)
-                        mid = (F.silu(gate) * up).to(cur.dtype)
+                        gate = (xn2.float() @ wg[li].float().T).to(cur.dtype)
+                        up = (xn2.float() @ wu[li].float().T).to(cur.dtype)
+                        mid = (F.silu(gate.float()) * up.float()).to(cur.dtype)
                         cur = (hm.float() + mid.float() @ wd[li].float().T).to(cur.dtype)
                     return cur
 
                 cos_p = cos_t[dims["POS"]].view(1, 1, dims["HD"])
                 sin_p = sin_t[dims["POS"]].view(1, 1, dims["HD"])
                 compiled_32l = torch.compile(_whole_32l_model)
+
+                # Validate numerical parity across PyTorch eager, uncompiled _whole_32l_model (bit-exact!),
+                # and whole-model torch.compile (including updated K and V caches across all 32 layers!)
+                kc_eag = [t.clone() for t in k_caches]
+                vc_eag = [t.clone() for t in v_caches]
+                h_eag = _torch_llama_decode_ref(
+                    H0, weights, kc_eag, vc_eag, cos_t, sin_t,
+                    hq=dims["HQ"], hkv=dims["HKV"], hd=dims["HD"],
+                    pos=dims["POS"], seq_len=dims["SEQ_LEN"], update_caches=True,
+                )
+                Kc_u = torch.stack([t.clone() for t in k_caches], dim=0).contiguous()
+                Vc_u = torch.stack([t.clone() for t in v_caches], dim=0).contiguous()
+                h_uncomp = _whole_32l_model(
+                    H0, W_n1_s, W_q_s, W_k_s, W_v_s, W_o_s, W_n2_s, W_g_s, W_u_s, W_d_s,
+                    Kc_u, Vc_u, cos_p, sin_p,
+                )
+                self.assertEqual(
+                    float((h_uncomp.float() - h_eag.float()).abs().max().item()), 0.0,
+                    f"Uncompiled _whole_32l_model diverged from eager reference ({dt})",
+                )
+                for li in range(dims["NUM_LAYERS"]):
+                    self.assertEqual(
+                        float((Kc_u[li, :, dims["POS"], :].float() - kc_eag[li][:, dims["POS"], :].float()).abs().max().item()), 0.0
+                    )
+                    self.assertEqual(
+                        float((Vc_u[li, :, dims["POS"], :].float() - vc_eag[li][:, dims["POS"], :].float()).abs().max().item()), 0.0
+                    )
+
+                Kc_val = torch.stack([t.clone() for t in k_caches], dim=0).contiguous()
+                Vc_val = torch.stack([t.clone() for t in v_caches], dim=0).contiguous()
+                h_tc = compiled_32l(
+                    H0, W_n1_s, W_q_s, W_k_s, W_v_s, W_o_s, W_n2_s, W_g_s, W_u_s, W_d_s,
+                    Kc_val, Vc_val, cos_p, sin_p,
+                )
+                torch.cuda.synchronize()
+                tc_out_err = float((h_tc.float() - h_eag.float()).abs().max().item())
+                h_scale = max(1.0, float(h_eag.float().abs().max().item()))
+                tc_out_rel = tc_out_err / h_scale
+                tc_k0_err = float((Kc_val[0, :, dims["POS"], :].float() - kc_eag[0][:, dims["POS"], :].float()).abs().max().item())
+                tc_v0_err = float((Vc_val[0, :, dims["POS"], :].float() - vc_eag[0][:, dims["POS"], :].float()).abs().max().item())
+                if dt == "f32":
+                    self.assertLess(tc_out_err, 5e-3, f"torch.compile 32L output mismatch ({dt}): {tc_out_err}")
+                    self.assertLess(tc_k0_err, 5e-4)
+                    self.assertLess(tc_v0_err, 5e-4)
+                else:
+                    # Across 32 BF16 residual layers (|H|~91), 1-ULP Inductor fusion differences compound to ~5-6% relative
+                    self.assertLess(tc_out_rel, 0.10, f"torch.compile 32L relative mismatch ({dt}): {tc_out_rel:.4f} (abs={tc_out_err})")
+                    self.assertLess(tc_k0_err, 5e-2, f"torch.compile L0 K-cache mismatch ({dt}): {tc_k0_err}")
+                    self.assertLess(tc_v0_err, 5e-2, f"torch.compile L0 V-cache mismatch ({dt}): {tc_v0_err}")
+                dt_res["pytorch_compile_rel_err_vs_eager"] = round(tc_out_rel, 6)
+                dt_res["pytorch_compile_l0_kv_err"] = round(max(tc_k0_err, tc_v0_err), 6)
+
                 tc_ms = _time_cuda(
                     lambda: compiled_32l(
                         H0, W_n1_s, W_q_s, W_k_s, W_v_s, W_o_s, W_n2_s, W_g_s, W_u_s, W_d_s,

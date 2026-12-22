@@ -6582,8 +6582,37 @@ def _lower_vector_fold(
                 ))
 
                 # Detect packable direct 32-bit bf16x2/f16x2 epilogue output stores & hoist per-head output pointers!
+                # Supports BOTH BHSD [B, H, N, D] (row_stride = D) AND BSHD [B, N, H, D] / general layouts (row_stride = prod(shape[ax+1:]))!
+                def _analyze_p4_row_hoist(
+                    shape: Tuple[str, ...],
+                    pref_exprs: Sequence[Expr],
+                    row_var: str,
+                    other_var: str,
+                    col_dim: str,
+                ) -> Tuple[bool, Optional[int], KExpr]:
+                    """Return `(hoist_ok, row_axis, row_stride_kexpr)` for CTA-uniform per-head pointer hoisting."""
+                    if len(pref_exprs) + 1 != len(shape) or len(pref_exprs) < 1:
+                        return False, None, KVar(col_dim)
+                    match_axes = [
+                        ax for ax, ix in enumerate(pref_exprs)
+                        if isinstance(ix, VarRef) and ix.name == row_var
+                    ]
+                    if len(match_axes) != 1:
+                        return False, None, KVar(col_dim)
+                    r_ax = match_axes[0]
+                    for ax, ix in enumerate(pref_exprs):
+                        if ax == r_ax:
+                            continue
+                        fvs = _free_vars_expr(ix)
+                        if row_var in fvs or (other_var and other_var in fvs):
+                            return False, None, KVar(col_dim)
+                    stride_e: KExpr = KVar(shape[r_ax + 1])
+                    for d_nm in shape[r_ax + 2 :]:
+                        stride_e = KBinOp("*", stride_e, KVar(d_nm))
+                    return True, r_ax, stride_e
+
                 packable_par_stores: Dict[int, StoreStmt] = {}
-                hoisted_o_ptrs: Dict[int, str] = {}
+                hoisted_o_ptrs: Dict[int, Tuple[str, KExpr]] = {}
                 for pi, pst in enumerate(post_stmts):
                     if isinstance(pst, ParStmt) and len(pst.body) == 1 and isinstance(pst.body[0], StoreStmt):
                         ist = pst.body[0]
@@ -6602,16 +6631,21 @@ def _lower_vector_fold(
                                 KBinOp("&&", KBinOp("==", KBinOp("&", KVar(f"(u64){ist.target}"), KLit(3, "u64")), KLit(0, "u64")),
                                        KBinOp("==", KBinOp("&", KVar(vdim), KLit(1, "i32")), KLit(0, "i32"))),
                             ))
-                            if (
-                                len(ist.indices) >= 2
-                                and isinstance(ist.indices[-2], VarRef)
-                                and ist.indices[-2].name == q_var
-                                and all(q_var not in _free_vars_expr(ix) for ix in ist.indices[:-2])
-                            ):
-                                o_pref_zero = _lower_prefix_kexprs(ist.indices[:-2], tp, {}, fast_math) + [KLit(0, "i32"), KLit(0, "i32")]
+                            o_hok, o_rax, o_stride_e = _analyze_p4_row_hoist(
+                                op_out.shape, ist.indices[:-1], q_var, c_var, vdim
+                            )
+                            if o_hok and o_rax is not None:
+                                o_pref_zero = _lower_prefix_kexprs(
+                                    ist.indices[:-1], tp, {q_var: KLit(0, "i32")}, fast_math
+                                ) + [KLit(0, "i32")]
                                 oh_nm = f"_Oh_{pi}"
                                 body.append(KDeclPtr(oh_nm, ist.target, _u64_offset(op_out.shape, o_pref_zero), op_out.dtype, is_const=False))
-                                hoisted_o_ptrs[pi] = oh_nm
+                                if o_rax < len(ist.indices) - 2:
+                                    os_nm = f"_o_rstride_{pi}"
+                                    body.append(KDeclScalar(os_nm, "i32", o_stride_e))
+                                    hoisted_o_ptrs[pi] = (oh_nm, KVar(os_nm))
+                                else:
+                                    hoisted_o_ptrs[pi] = (oh_nm, KVar(vdim))
 
                 if is_softmax:
                     pure_scale_expr, score_mask_cond, score_mask_sentinel = _analyze_p4_pure_scale(
@@ -6652,48 +6686,49 @@ def _lower_vector_fold(
                 a_pref_r1 = _lower_prefix_kexprs(a_pref, tp, {q_var: KVar("_qr1")}, fast_math)
 
                 # Universal Per-Head Base Pointer Hoisting (`_Qh`, `_Kh`, `_Vh`) once at CTA entry!
-                # Turns all inner-loop Q/K/V addressing into cheap 32-bit offsets (`row * D + col`)
+                # Supports BOTH BHSD `[B, H, N, D]` (`row_stride = D`) AND BSHD `[B, N, H, D]` (`row_stride = H * D`)
+                # as well as arbitrary single-axis row-strided layouts!
+                # Turns all inner-loop Q/K/V addressing into cheap 32-bit offsets (`row * row_stride + col`)
                 # and eliminates 100+ 64-bit `(u64)` multiplications from the hot KV loop!
-                q_hoist_ok = (
-                    len(a_pref) >= 1
-                    and isinstance(a_pref[-1], VarRef)
-                    and a_pref[-1].name == q_var
-                    and all(q_var not in _free_vars_expr(ix) and c_var not in _free_vars_expr(ix) for ix in a_pref[:-1])
-                )
-                k_hoist_ok = (
-                    len(b_pref) >= 1
-                    and isinstance(b_pref[-1], VarRef)
-                    and b_pref[-1].name == c_var
-                    and all(c_var not in _free_vars_expr(ix) and q_var not in _free_vars_expr(ix) for ix in b_pref[:-1])
-                )
-                v_hoist_ok = (
-                    len(v_pref_exprs) >= 1
-                    and isinstance(v_pref_exprs[-1], VarRef)
-                    and v_pref_exprs[-1].name == c_var
-                    and all(c_var not in _free_vars_expr(ix) and q_var not in _free_vars_expr(ix) for ix in v_pref_exprs[:-1])
-                )
+                q_hoist_ok, q_rax, q_rstride_raw = _analyze_p4_row_hoist(a_shape, a_pref, q_var, c_var, ci0.k_dim)
+                k_hoist_ok, k_rax, k_rstride_raw = _analyze_p4_row_hoist(b_shape, b_pref, c_var, q_var, ci0.k_dim)
+                v_hoist_ok, v_rax, v_rstride_raw = _analyze_p4_row_hoist(v_shape, v_pref_exprs, c_var, q_var, vdim)
                 q_ptr_nm = "_Qh" if q_hoist_ok else a_t
                 k_ptr_nm = "_Kh" if k_hoist_ok else b_t
                 v_ptr_nm = "_Vh" if v_hoist_ok else v_tensor
-                if q_hoist_ok:
-                    a_pref_zero = _lower_prefix_kexprs(a_pref[:-1], tp, {}, fast_math) + [KLit(0, "i32"), KLit(0, "i32")]
+                q_row_stride_e: KExpr = KVar(ci0.k_dim)
+                k_row_stride_e: KExpr = KVar(ci0.k_dim)
+                v_row_stride_e: KExpr = KVar(vdim)
+                if q_hoist_ok and q_rax is not None:
+                    a_pref_zero = _lower_prefix_kexprs(a_pref, tp, {q_var: KLit(0, "i32")}, fast_math) + [KLit(0, "i32")]
                     body.append(KDeclPtr("_Qh", a_t, _u64_offset(a_shape, a_pref_zero), v_dt, is_const=True))
-                if k_hoist_ok:
-                    b_pref_zero = _lower_prefix_kexprs(b_pref[:-1], tp, {}, fast_math) + [KLit(0, "i32"), KLit(0, "i32")]
+                    if q_rax < len(a_pref) - 1:
+                        body.append(KDeclScalar("_q_rstride", "i32", q_rstride_raw))
+                        q_row_stride_e = KVar("_q_rstride")
+                if k_hoist_ok and k_rax is not None:
+                    b_pref_zero = _lower_prefix_kexprs(b_pref, tp, {c_var: KLit(0, "i32")}, fast_math) + [KLit(0, "i32")]
                     body.append(KDeclPtr("_Kh", b_t, _u64_offset(b_shape, b_pref_zero), v_dt, is_const=True))
-                if v_hoist_ok:
-                    v_pref_zero = _lower_prefix_kexprs(v_pref_exprs[:-1], tp, {}, fast_math) + [KLit(0, "i32"), KLit(0, "i32")]
+                    if k_rax < len(b_pref) - 1:
+                        body.append(KDeclScalar("_k_rstride", "i32", k_rstride_raw))
+                        k_row_stride_e = KVar("_k_rstride")
+                if v_hoist_ok and v_rax is not None:
+                    v_pref_zero = _lower_prefix_kexprs(v_pref_exprs, tp, {c_var: KLit(0, "i32")}, fast_math) + [KLit(0, "i32")]
                     body.append(KDeclPtr("_Vh", v_tensor, _u64_offset(v_shape, v_pref_zero), v_dt, is_const=True))
+                    if v_rax < len(v_pref_exprs) - 1:
+                        body.append(KDeclScalar("_v_rstride", "i32", v_rstride_raw))
+                        v_row_stride_e = KVar("_v_rstride")
 
                 def _k_elem_off(gkv_e: KExpr, gk_e: KExpr) -> KExpr:
                     if k_hoist_ok:
-                        return KBinOp("+", KBinOp("*", gkv_e, KVar(ci0.k_dim)), gk_e)
-                    return _u64_offset(b_shape, b_pref_k + [gk_e])
+                        return KBinOp("+", KBinOp("*", gkv_e, k_row_stride_e), gk_e)
+                    # Always re-lower prefix expressions using the caller's actual `gkv_e` (never stale `_gkv`!)
+                    return _u64_offset(b_shape, _lower_prefix_kexprs(b_pref, tp, {c_var: gkv_e}, fast_math) + [gk_e])
 
                 def _v_elem_off(vkv_e: KExpr, vd_e: KExpr) -> KExpr:
                     if v_hoist_ok:
-                        return KBinOp("+", KBinOp("*", vkv_e, KVar(vdim)), vd_e)
-                    return _u64_offset(v_shape, v_pref_k + [vd_e])
+                        return KBinOp("+", KBinOp("*", vkv_e, v_row_stride_e), vd_e)
+                    # Always re-lower prefix expressions using the caller's actual `vkv_e` (never stale `_vkv`!)
+                    return _u64_offset(v_shape, _lower_prefix_kexprs(v_pref_exprs, tp, {c_var: vkv_e}, fast_math) + [vd_e])
 
                 def _emit_load_q_reg(k_off_base: Optional[KExpr] = None) -> List[KStmt]:
                     """Load warp's 16 x bk_qk Q tile directly from GMEM into `_q_frag[bk_qk//mma_k][4]` (zero SMEM!).
@@ -6756,8 +6791,8 @@ def _lower_vector_fold(
                                 ))
                     q_off_decls = (
                         [
-                            KDeclScalar("_q_off0", "i32", KBinOp("*", KVar("_qr0"), KVar(ci0.k_dim))),
-                            KDeclScalar("_q_off1", "i32", KBinOp("*", KVar("_qr1"), KVar(ci0.k_dim))),
+                            KDeclScalar("_q_off0", "i32", KBinOp("*", KVar("_qr0"), q_row_stride_e)),
+                            KDeclScalar("_q_off1", "i32", KBinOp("*", KVar("_qr1"), q_row_stride_e)),
                         ]
                         if q_hoist_ok else [
                             KDeclScalar("_q_off0", "u64", _u64_offset(a_shape, a_pref_r0 + [KLit(0, "i32")])),
@@ -7060,8 +7095,8 @@ def _lower_vector_fold(
                         # Rare runtime D_qk > bk_qk exact tail fallback (32-bit head offsets + reused scalars + #pragma unroll 1 -> 0 spill!)
                         _xk_r0 = KBinOp("+", KVar("q_base"), KBinOp("+", KBinOp("*", KVar("wid"), KLit(16, "i32")), KVar("mg")))
                         _xk_r1 = KBinOp("+", _xk_r0, KLit(8, "i32"))
-                        _xk_q0_base = KBinOp("*", KVar("_xqr0"), KVar(ci0.k_dim)) if q_hoist_ok else _u64_offset(a_shape, _lower_prefix_kexprs(a_pref, tp, {q_var: KVar("_xqr0")}, fast_math) + [KLit(0, "i32")])
-                        _xk_q1_base = KBinOp("*", KVar("_xqr1"), KVar(ci0.k_dim)) if q_hoist_ok else _u64_offset(a_shape, _lower_prefix_kexprs(a_pref, tp, {q_var: KVar("_xqr1")}, fast_math) + [KLit(0, "i32")])
+                        _xk_q0_base = KBinOp("*", KVar("_xqr0"), q_row_stride_e) if q_hoist_ok else _u64_offset(a_shape, _lower_prefix_kexprs(a_pref, tp, {q_var: KVar("_xqr0")}, fast_math) + [KLit(0, "i32")])
+                        _xk_q1_base = KBinOp("*", KVar("_xqr1"), q_row_stride_e) if q_hoist_ok else _u64_offset(a_shape, _lower_prefix_kexprs(a_pref, tp, {q_var: KVar("_xqr1")}, fast_math) + [KLit(0, "i32")])
                         xk_body: List[KStmt] = [
                             KDeclScalar("_xq0", "f32", KSelect(KVar("_xq0_ok"), KLoadGmem(q_ptr_nm, KBinOp("+", KVar("_xq0_b"), KVar("_kb")), dtype=v_dt, use_i32_offset=q_hoist_ok), KLit(0.0, "f32"))),
                             KDeclScalar("_xq1", "f32", KSelect(KVar("_xq1_ok"), KLoadGmem(q_ptr_nm, KBinOp("+", KVar("_xq1_b"), KVar("_kb")), dtype=v_dt, use_i32_offset=q_hoist_ok), KLit(0.0, "f32"))),
@@ -7072,8 +7107,8 @@ def _lower_vector_fold(
                             j0_x = KBinOp("+", KLit(tn_x * 8, "i32"), KBinOp("*", KVar("mt"), KLit(2, "i32")))
                             j1_x = KBinOp("+", j0_x, KLit(1, "i32"))
                             if k_hoist_ok:
-                                k0_off = KBinOp("+", KVar("_xk_c0"), KBinOp("+", KBinOp("*", KLit(tn_x * 8, "i32"), KVar(ci0.k_dim)), KVar("_kb")))
-                                k1_off = KBinOp("+", k0_off, KVar(ci0.k_dim))
+                                k0_off = KBinOp("+", KVar("_xk_c0"), KBinOp("+", KBinOp("*", KLit(tn_x * 8, "i32"), k_row_stride_e), KVar("_kb")))
+                                k1_off = KBinOp("+", k0_off, k_row_stride_e)
                             else:
                                 k0_off = _k_elem_off(KBinOp("+", KVar("c0"), j0_x), KVar("_kb"))
                                 k1_off = _k_elem_off(KBinOp("+", KVar("c0"), j1_x), KVar("_kb"))
@@ -7492,10 +7527,11 @@ def _lower_vector_fold(
                                 ist = packable_par_stores[pi]
                                 op = tp.output_map[ist.target]
                                 o_hoisted = pi in hoisted_o_ptrs
-                                o_tgt_nm = hoisted_o_ptrs[pi] if o_hoisted else ist.target
                                 if o_hoisted:
-                                    ep_in.append(KDeclScalar(f"_o_row_{pi}", "i32", KBinOp("*", KVar("_gq_out"), KVar(vdim))))
+                                    o_tgt_nm, o_rstride_e = hoisted_o_ptrs[pi]
+                                    ep_in.append(KDeclScalar(f"_o_row_{pi}", "i32", KBinOp("*", KVar("_gq_out"), o_rstride_e)))
                                 else:
+                                    o_tgt_nm = ist.target
                                     pref_kidxs = [_lower_index_expr(ix, tp, vmap_p, {}, fast_math) for ix in ist.indices[:-1]]
                                     row_off_e = _u64_offset(op.shape, pref_kidxs + [KLit(0, "i32")])
                                     ep_in.append(KDeclScalar(f"_o_row_{pi}", "u64", row_off_e))

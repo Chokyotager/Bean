@@ -43,7 +43,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples")]
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "examples"), str(ROOT / "tests")]
 
 from bean_ast import parse_bean_source
 from bean_emit import emit_cuda
@@ -145,19 +145,22 @@ class TestV04AuditRemediation(unittest.TestCase):
             arch="sm_86",
             run_ptxas=_has_nvcc(),
             verify_tiles_strict_v1=True,
+            allow_partial=(not _has_nvcc()),
         )
         self.assertTrue(res.passed, f"Llama-3 8B 32L BF16 baseline failed: {res.errors}")
+        self.assertEqual(res.strict_complete, _has_nvcc())
+        self.assertEqual(res.verification_scope, "full_strict" if _has_nvcc() else "partial_no_ptxas")
         self.assertTrue(res.lean_verified)
         self.assertTrue(res.axioms_clean)
         self.assertEqual(len(res.per_tile_strict_v1), 7)
         self.assertTrue(all(res.per_tile_strict_v1.values()))
 
-        # Attack 1: Remove ALL 17 decoder dependency waits
+        # Attack 1: Remove ALL 17 decoder dependency waits (allow_partial=True ensures structural Lean rejects!)
         cu_no_waits = re.sub(r"__wait_cyc \+= bean_mega_wait_counter\([^;]+;", "", em.cu_source)
         self.assertNotEqual(cu_no_waits, em.cu_source)
         r1 = verify_mega_end_to_end_strict(
             g8b, cu_no_waits, dims_8b, env, scheduling_mode="static", num_ctas=32,
-            run_ptxas=False, verify_tiles_strict_v1=False,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
         )
         self.assertFalse(r1.passed)
         self.assertFalse(r1.lean_verified)
@@ -166,7 +169,7 @@ class TestV04AuditRemediation(unittest.TestCase):
         cu_one_wait = re.sub(r"__wait_cyc \+= bean_mega_wait_counter\([^;]+;", "", em.cu_source, count=1)
         r2 = verify_mega_end_to_end_strict(
             g8b, cu_one_wait, dims_8b, env, scheduling_mode="static", num_ctas=32,
-            run_ptxas=False, verify_tiles_strict_v1=False,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
         )
         self.assertFalse(r2.passed)
         self.assertFalse(r2.lean_verified)
@@ -178,7 +181,7 @@ class TestV04AuditRemediation(unittest.TestCase):
         cu_zero_arith = em.cu_source[: idx_eq + 4] + "bean_f32_to_bf16(0.0f)" + em.cu_source[idx_semi:]
         r3 = verify_mega_end_to_end_strict(
             g8b, cu_zero_arith, dims_8b, env, scheduling_mode="static", num_ctas=32,
-            run_ptxas=False, verify_tiles_strict_v1=True,
+            run_ptxas=False, verify_tiles_strict_v1=True, allow_partial=False,
         )
         self.assertFalse(r3.passed)
         self.assertFalse(r3.lean_verified)
@@ -190,7 +193,7 @@ class TestV04AuditRemediation(unittest.TestCase):
         )
         r4 = verify_mega_end_to_end_strict(
             g8b, cu_bad_coord, dims_8b, env, scheduling_mode="static", num_ctas=32,
-            run_ptxas=False, verify_tiles_strict_v1=False,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
         )
         self.assertFalse(r4.passed)
         self.assertFalse(r4.lean_verified)

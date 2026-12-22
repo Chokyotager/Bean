@@ -2262,11 +2262,12 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
     else if isScalarInputParam kir.inputs clean then .scalarIn clean
     else
       match lookupAssoc cEnv clean with
-      | some (.fullDim d)   => .coord d
-      | some (.vecIdx d _)  => .coord d
-      | some (.flatRem [d]) => .coord d
-      | some (.addrVal a)   => a
-      | _                   => .unknown
+      | some (.fullDim d)         => .coord d
+      | some (.vecIdx d _)        => .coord d
+      | some (.flatRem [d])       => .coord d
+      | some (.dimProd (d :: ds)) => ds.foldl (fun acc d' => .mul acc (.dim d')) (.dim d)
+      | some (.addrVal a)         => a
+      | _                         => .unknown
   | .arrayRef nm idxs =>
     match lookupArrEnv arrCEnv nm (idxs.map (evalKLocalIdx cEnv)) with
     | some (.fullDim d) => .coord d
@@ -2361,6 +2362,7 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
     `(((pref) * R + row) * C) + col` (exact algebraic identity on `Int`!). -/
 def combinePtrAddr (baseOff localOff : AddrExpr) : AddrExpr :=
   match baseOff, localOff with
+  -- BHSD `[..., R, C]`: `(((pref * R + 0) * C) + 0) + (row * C + col)` -> `(((pref * R + row) * C) + col)`
   | .add (.mul (.add (.mul pref dimRow) (.const 0)) dimCol) (.const 0),
     .add (.mul rowA dimCol') colA =>
     if addrExprEq dimCol dimCol' then
@@ -2380,6 +2382,40 @@ def combinePtrAddr (baseOff localOff : AddrExpr) : AddrExpr :=
     .mul rowA dimCol' =>
     if addrExprEq dimCol dimCol' then
       .add (.mul (.add (.mul pref dimRow) rowA) dimCol) (.const 0)
+    else .add baseOff localOff
+  -- BSHD `[..., R, H, C]`: `(((((pref * R + 0) * H + h) * C) + 0) + (row * (H * C) + col))`
+  --   -> `((((pref * R + row) * H + h) * C) + col)` (exact algebraic identity on `Int`!)
+  | .add (.mul (.add (.mul (.add (.mul pref dimRow) (.const 0)) dimH) hIdx) dimCol) (.const 0),
+    .add (.mul rowA (.mul dimH' dimCol')) colA =>
+    if addrExprEq dimH dimH' && addrExprEq dimCol dimCol' then
+      .add (.mul (.add (.mul (.add (.mul pref dimRow) rowA) dimH) hIdx) dimCol) colA
+    else .add baseOff localOff
+  | .add (.mul (.add (.mul (.add (.mul pref dimRow) (.const 0)) dimH) hIdx) dimCol) (.const 0),
+    .add (.add (.mul rowA (.mul dimH' dimCol')) (.const 0)) (.add (.mul (.const _) (.mul dimH'' dimCol'')) colA) =>
+    if addrExprEq dimH dimH' && addrExprEq dimCol dimCol' && addrExprEq dimH dimH'' && addrExprEq dimCol dimCol'' then
+      .add (.mul (.add (.mul (.add (.mul pref dimRow) rowA) dimH) hIdx) dimCol) colA
+    else .add baseOff localOff
+  | .add (.mul (.add (.mul (.add (.mul pref dimRow) (.const 0)) dimH) hIdx) dimCol) (.const 0),
+    .add (.add (.add (.mul rowA (.mul dimH' dimCol')) (.const 0)) (.add (.mul (.const _) (.mul dimH'' dimCol'')) colA)) (.mul dimH''' dimCol''') =>
+    if addrExprEq dimH dimH' && addrExprEq dimCol dimCol' && addrExprEq dimH dimH'' && addrExprEq dimCol dimCol'' && addrExprEq dimH dimH''' && addrExprEq dimCol dimCol''' then
+      .add (.mul (.add (.mul (.add (.mul pref dimRow) rowA) dimH) hIdx) dimCol) colA
+    else .add baseOff localOff
+  | .add (.mul (.add (.mul (.add (.mul pref dimRow) (.const 0)) dimH) hIdx) dimCol) (.const 0),
+    .mul rowA (.mul dimH' dimCol') =>
+    if addrExprEq dimH dimH' && addrExprEq dimCol dimCol' then
+      .add (.mul (.add (.mul (.add (.mul pref dimRow) rowA) dimH) hIdx) dimCol) (.const 0)
+    else .add baseOff localOff
+  -- 3D SHD `[R, H, C]`: `((((0 * H + h) * C) + 0) + (row * (H * C) + col))`
+  --   -> `(((row * H + h) * C) + col)`
+  | .add (.mul (.add (.mul (.const 0) dimH) hIdx) dimCol) (.const 0),
+    .add (.mul rowA (.mul dimH' dimCol')) colA =>
+    if addrExprEq dimH dimH' && addrExprEq dimCol dimCol' then
+      .add (.mul (.add (.mul rowA dimH) hIdx) dimCol) colA
+    else .add baseOff localOff
+  | .add (.mul (.add (.mul (.const 0) dimH) hIdx) dimCol) (.const 0),
+    .mul rowA (.mul dimH' dimCol') =>
+    if addrExprEq dimH dimH' && addrExprEq dimCol dimCol' then
+      .add (.mul (.add (.mul rowA dimH) hIdx) dimCol) (.const 0)
     else .add baseOff localOff
   | _, .const 0 => baseOff
   | .const 0, _ => localOff

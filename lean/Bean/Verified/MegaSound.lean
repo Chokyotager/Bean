@@ -54,6 +54,7 @@ structure MegaEnvelopeSpec where
   actualRegs       : Nat
   actualSpillBytes : Nat
   actualSmemBytes  : Nat
+  ptxasInspected   : Bool := true
   deriving Repr, DecidableEq, BEq
 
 /-- Independently certified per-tile contract bound to `strict_v1`. -/
@@ -193,6 +194,7 @@ def checkTileCert (env : MegaEnvelopeSpec) (tc : TileCertRecord) : Bool :=
 
 /-- Check linked megakernel resource envelope compliance. -/
 def checkEnvelope (env : MegaEnvelopeSpec) (mode : SchedMode) (hasCrossCtaDep : Bool) : Bool :=
+  env.ptxasInspected &&
   (env.blockThreads > 0) &&
   (env.blockThreads <= 1024) &&
   (env.numCtas > 0) &&
@@ -537,7 +539,7 @@ theorem envelope_sound (cert : MegaCert)
       cert.envelope.numCtas ≤ cert.envelope.maxResidentCtas) := by
   unfold checkEnvelope at hEnv
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true'] at hEnv
-  rcases hEnv with ⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hSmem⟩, hRegs⟩, hSpill⟩, hRes⟩
+  rcases hEnv with ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hSmem⟩, hRegs⟩, hSpill⟩, hRes⟩
   refine ⟨hSmem, hRegs, ?_, ?_⟩
   · intro hZ
     cases hSpill with
@@ -701,8 +703,18 @@ theorem smoke_bad_zero_target_hash_rejected :
 
 -- ============================================================================
 -- 5. Compact O(|V| + |E|) Symbolic Stage-Graph & Executable CUDA End-to-End Verifier
---    (Closes P0-1 Executable Gap + P1-7 Llama-3 8B 32-Layer Parametric Scaling!)
+--    (Closes P0-1..P0-4 Executable & Soundness Gaps + Llama-3 8B Parametric Scaling!)
 -- ============================================================================
+
+/-- Producer-context wait-target multiplier kind for cross-CTA `tile_dep` edges (P0-4).
+    - `one`: producer runs once outside any `MegaLayerLoop` (wait target = `1 * prod_tiles`).
+    - `layerPlusOne`: producer & consumer share the same `MegaLayerLoop` (wait target = `(layer + 1) * prod_tiles`).
+    - `prevLoopTotal`: producer ran inside a completed preceding loop (wait target = `SRC_NUM_LAYERS * prod_tiles`). -/
+inductive SymWaitMultKind where
+  | one
+  | layerPlusOne
+  | prevLoopTotal
+  deriving Repr, DecidableEq, BEq
 
 /-- Parametric stage node representing all `gridX * gridY * gridZ` tiles of one graph node. -/
 structure SymStageNode where
@@ -712,22 +724,29 @@ structure SymStageNode where
   gridX                   : Nat
   gridY                   : Nat
   gridZ                   : Nat
+  requiredGridX           : Nat
+  requiredGridY           : Nat
+  requiredGridZ           : Nat
+  gridMatchesLowered      : Bool
   requiredBufParamCount   : Nat
   intraNodeWritesDisjoint : Bool
   inLayerLoop             : Bool
+  loopIdx                 : Option Nat := none
   deriving Repr, DecidableEq, BEq
 
 /-- Compact symbolic dependency edge between stage nodes (replaces Cartesian tile pairs!). -/
 structure SymDepEdge where
-  prodNode    : Nat
-  consNode    : Nat
-  isTileLocal : Bool
-  physBufId   : Nat
-  version     : Nat
-  counterId   : Nat
+  prodNode                : Nat
+  consNode                : Nat
+  isTileLocal             : Bool
+  tileLocalLocalityProven : Bool
+  physBufId               : Nat
+  version                 : Nat
+  counterId               : Nat
+  waitMultKind            : SymWaitMultKind
   deriving Repr, DecidableEq, BEq
 
-/-- Parametric counter specification reused across all layers via `(layer + 1) * expectedTilesPerLayer`. -/
+/-- Parametric counter specification reused across layers via producer-derived epoch thresholds. -/
 structure SymCounterSpec where
   counterId             : Nat
   prodNode              : Nat
@@ -753,19 +772,22 @@ structure SymFootprint where
 
 /-- Executable CUDA stage parsed directly from the actual emitted persistent `__global__` body. -/
 structure ParsedEmittedStage where
-  execOrder              : Nat
-  nodeId                 : String
-  opName                 : String
-  inLayerLoop            : Bool
-  tileLoopCoversAllTiles : Bool
-  coordsMatchTileLin     : Bool
-  callArgsMatchGraph     : Bool
-  emittedWaits           : List (Nat × Bool)  -- `(counterId, hasLayerEpochMult)` actually emitted!
-  emittedSignals         : List Nat           -- `counterId` actually signaled after tile execution!
+  execOrder               : Nat
+  nodeId                  : String
+  opName                  : String
+  inLayerLoop             : Bool
+  tileLoopCoversAllTiles  : Bool
+  coordsMatchTileLin      : Bool
+  callArgsMatchGraph      : Bool
+  noSpuriousControlGuards : Bool
+  fallbackKernelValid     : Bool
+  emittedWaits            : List (Nat × SymWaitMultKind) -- exact AST-verified `(counterId, waitMultKind)`!
+  emittedSignals          : List Nat                      -- `counterId` signaled unguarded after tile call!
   deriving Repr, DecidableEq, BEq
 
 /-- Parametric bounded layer-loop specification (`for (int layer = 0; layer < NUM_LAYERS; ++layer)`). -/
 structure SymLayerLoopSpec where
+  loopIdx                   : Nat
   numLayers                 : Nat
   bodyNodeIndices           : List Nat
   firstNodeIdx              : Nat
@@ -794,7 +816,7 @@ structure SymbolicMegaCert where
   emittedHasAcquireWait  : Bool
   stageRanks             : List Nat
   stageHBPairs           : List (Nat × Nat)
-  layerLoop              : Option SymLayerLoopSpec
+  layerLoops             : List SymLayerLoopSpec
   deriving Repr, DecidableEq, BEq
 
 def symNodeTiles (s : SymStageNode) : Nat :=
@@ -816,7 +838,15 @@ def symFootprintsConflict (a b : SymFootprint) : Bool :=
   (a.isWrite || b.isWrite) &&
   !(a.isAtomic && b.isAtomic)
 
-/-- Validate complete stage coverage & exact correspondence with independently parsed emitted CUDA. -/
+/-- Expected producer-context wait-multiplier kind derived purely from `(prodStage, consStage)` loop contexts. -/
+def expectedWaitMultKind (ps cs : SymStageNode) : SymWaitMultKind :=
+  match ps.loopIdx, cs.loopIdx with
+  | none, _ => .one
+  | some lpP, some lpC => if lpP == lpC then .layerPlusOne else .prevLoopTotal
+  | some _, none => .prevLoopTotal
+
+/-- Validate complete stage coverage, execution-grid completeness (P0-1), and exact
+    correspondence with independently parsed emitted CUDA (P0-3). -/
 def checkSymStagesAndParsedCuda (cert : SymbolicMegaCert) : Bool :=
   let n := cert.stages.length
   (n > 0) &&
@@ -827,6 +857,11 @@ def checkSymStagesAndParsedCuda (cert : SymbolicMegaCert) : Bool :=
     (s.nodeIdx < n) &&
     !s.nodeId.isEmpty &&
     (s.gridX > 0) && (s.gridY > 0) && (s.gridZ > 0) &&
+    (s.gridX == s.requiredGridX) &&
+    (s.gridY == s.requiredGridY) &&
+    (s.gridZ == s.requiredGridZ) &&
+    s.gridMatchesLowered &&
+    (s.inLayerLoop == s.loopIdx.isSome) &&
     (s.requiredBufParamCount > 0) &&
     s.intraNodeWritesDisjoint &&
     (match lookupTileCert cert.tileCerts s.opName with
@@ -838,16 +873,19 @@ def checkSymStagesAndParsedCuda (cert : SymbolicMegaCert) : Bool :=
        (ps.inLayerLoop == s.inLayerLoop) &&
        ps.tileLoopCoversAllTiles &&
        ps.coordsMatchTileLin &&
-       ps.callArgsMatchGraph
+       ps.callArgsMatchGraph &&
+       ps.noSpuriousControlGuards &&
+       ps.fallbackKernelValid
      | none => false)) &&
   -- No duplicate nodeIds in parsedStages
   cert.parsedStages.all (fun p1 =>
     cert.parsedStages.all (fun p2 =>
       (p1.execOrder == p2.execOrder) || (p1.nodeId != p2.nodeId)))
 
-/-- Validate every symbolic dependency edge AND verify exact wait/signal placement in parsed CUDA. -/
+/-- Validate every symbolic dependency edge, universal `tile_local` locality (P0-2),
+    producer-context cross-loop wait multipliers (P0-4), and exact wait/signal placement in parsed CUDA (P0-3). -/
 def checkSymEdgesAndEmittedSync (cert : SymbolicMegaCert) : Bool :=
-  let hasCrossCta := cert.edges.any (fun e => !e.isTileLocal) || cert.layerLoop.isSome
+  let hasCrossCta := cert.edges.any (fun e => !e.isTileLocal) || !cert.layerLoops.isEmpty
   (!hasCrossCta || (cert.emittedHasReleaseFence && cert.emittedHasAcquireWait)) &&
   cert.edges.all (fun e =>
     (e.prodNode != e.consNode) &&
@@ -856,9 +894,16 @@ def checkSymEdgesAndEmittedSync (cert : SymbolicMegaCert) : Bool :=
       match lookupParsedStage cert.parsedStages ps.nodeId, lookupParsedStage cert.parsedStages cs.nodeId with
       | some pEm, some cEm =>
         if e.isTileLocal then
+          e.tileLocalLocalityProven &&
+          (ps.loopIdx == cs.loopIdx) &&
           (ps.gridX == cs.gridX) && (ps.gridY == cs.gridY) && (ps.gridZ == cs.gridZ) &&
           (pEm.execOrder < cEm.execOrder)
         else
+          (e.waitMultKind == expectedWaitMultKind ps cs) &&
+          -- Cross-loop edges must go forward in sequential loop index order
+          (match ps.loopIdx, cs.loopIdx with
+           | some lpP, some lpC => lpP <= lpC
+           | _, _ => true) &&
           match lookupSymCounter cert.counters e.counterId with
           | some ctr =>
             (ctr.prodNode == e.prodNode) &&
@@ -867,9 +912,9 @@ def checkSymEdgesAndEmittedSync (cert : SymbolicMegaCert) : Bool :=
             (ctr.usesLayerEpochMult == ps.inLayerLoop) &&
             ctr.hasReleaseFence &&
             ctr.hasAcquireWait &&
-            -- ACTUAL emitted CUDA MUST contain BOTH producer signal AND consumer wait with epoch flag!
+            -- ACTUAL emitted CUDA MUST contain unguarded producer signal AND exact AST-verified consumer wait!
             pEm.emittedSignals.contains e.counterId &&
-            cEm.emittedWaits.contains (e.counterId, ctr.usesLayerEpochMult)
+            cEm.emittedWaits.contains (e.counterId, e.waitMultKind)
           | none => false
       | _, _ => false
     | _, _ => false) &&
@@ -880,16 +925,19 @@ def checkSymEdgesAndEmittedSync (cert : SymbolicMegaCert) : Bool :=
     (c.expectedTilesPerLayer > 0) &&
     cert.counters.all (fun c2 => (c.counterId != c2.counterId) || (c == c2)))
 
-/-- Validate parametric layer loop & cross-layer barrier synchronization in emitted CUDA. -/
-def checkSymLayerLoop (cert : SymbolicMegaCert) : Bool :=
-  match cert.layerLoop with
-  | none => true
-  | some ls =>
+/-- Validate ALL sequential disjoint parametric layer loops & cross-layer barrier sync in emitted CUDA (P0-4). -/
+def checkSymLayerLoops (cert : SymbolicMegaCert) : Bool :=
+  cert.layerLoops.all (fun ls =>
     (ls.numLayers > 0) &&
     !ls.bodyNodeIndices.isEmpty &&
     ls.emittedLoopPresent &&
     ls.emittedLayerBarrierWait &&
     ls.emittedLayerBarrierSignal &&
+    -- Every body node belongs to this exact loopIdx
+    ls.bodyNodeIndices.all (fun nidx =>
+      match lookupSymStage cert.stages nidx with
+      | some st => st.loopIdx == some ls.loopIdx
+      | none => false) &&
     match lookupSymStage cert.stages ls.lastNodeIdx, lookupSymCounter cert.counters ls.barrierCounterId with
     | some lastS, some bCtr =>
       match lookupParsedStage cert.parsedStages lastS.nodeId with
@@ -903,7 +951,13 @@ def checkSymLayerLoop (cert : SymbolicMegaCert) : Bool :=
         bCtr.hasAcquireWait &&
         lastEm.emittedSignals.contains ls.barrierCounterId
       | none => false
-    | _, _ => false
+    | _, _ => false) &&
+  -- Distinct loops have distinct loopIdx and disjoint bodyNodeIndices (no nested/overlapping loops!)
+  cert.layerLoops.all (fun l1 =>
+    cert.layerLoops.all (fun l2 =>
+      (l1.loopIdx == l2.loopIdx && l1 == l2) ||
+      ((l1.loopIdx != l2.loopIdx) &&
+       l1.bodyNodeIndices.all (fun idx => !l2.bodyNodeIndices.contains idx))))
 
 /-- Strict stage-level topological rank witness proving deadlock freedom across all stages & layers. -/
 def checkSymStageRankWitness (cert : SymbolicMegaCert) : Bool :=
@@ -955,9 +1009,11 @@ def checkSymFootprintsRaceFree (cert : SymbolicMegaCert) : Bool :=
       isSymHBOrdered cert a.nodeIdx b.nodeIdx ||
       isSymHBOrdered cert b.nodeIdx a.nodeIdx))
 
-/-- Master Compact O(|V| + |E|) Symbolic Compositional Megakernel Validator. -/
+/-- Master Compact O(|V| + |E|) FULL-STRICT Symbolic Compositional Megakernel Validator.
+    Requires genuine per-tile `strictV1Passed = true` AND real PTXAS resource inspection
+    (`envelope.ptxasInspected = true`) — NEVER accepts skipped tiles or uninspected resources! -/
 def validateSymbolicMegaEndToEnd (cert : SymbolicMegaCert) : Bool :=
-  let hasCrossCta := cert.edges.any (fun e => !e.isTileLocal) || cert.layerLoop.isSome
+  let hasCrossCta := cert.edges.any (fun e => !e.isTileLocal) || !cert.layerLoops.isEmpty
   isNonTrivialHash cert.graphFingerprint &&
   isNonTrivialHash cert.emittedSha256 &&
   !cert.tileCerts.isEmpty &&
@@ -965,7 +1021,20 @@ def validateSymbolicMegaEndToEnd (cert : SymbolicMegaCert) : Bool :=
   checkEnvelope cert.envelope cert.schedulingMode hasCrossCta &&
   checkSymStagesAndParsedCuda cert &&
   checkSymEdgesAndEmittedSync cert &&
-  checkSymLayerLoop cert &&
+  checkSymLayerLoops cert &&
+  checkSymStageRankWitness cert &&
+  checkSymFootprintsRaceFree cert
+
+/-- Explicit NON-CERTIFYING structural-only symbolic validator (for CPU-only CI without `nvcc`).
+    Does NOT assert `ptxasInspected` or per-tile `strictV1Passed` — callers MUST NOT report
+    this as completed strict verification (`strict_complete = false`). -/
+def validateSymbolicMegaStructural (cert : SymbolicMegaCert) : Bool :=
+  isNonTrivialHash cert.graphFingerprint &&
+  isNonTrivialHash cert.emittedSha256 &&
+  !cert.tileCerts.isEmpty &&
+  checkSymStagesAndParsedCuda cert &&
+  checkSymEdgesAndEmittedSync cert &&
+  checkSymLayerLoops cert &&
   checkSymStageRankWitness cert &&
   checkSymFootprintsRaceFree cert
 
@@ -979,6 +1048,15 @@ def validateSymbolicMegaEndToEnd (cert : SymbolicMegaCert) : Bool :=
 theorem sym_epoch_strict_mono (l1 l2 c : Nat) (hc : c > 0) (hlt : l1 < l2) :
     (l1 + 1) * c < (l2 + 1) * c :=
   Nat.mul_lt_mul_of_pos_right (Nat.add_lt_add_right hlt 1) hc
+
+/-- Cross-Loop Final-Epoch Soundness Theorem (P0-4):
+    For any preceding loop of `N > 0` layers with `c > 0` tiles per layer, the final
+    layer `N - 1` reaches exact counter value `N * c`, strictly greater than every
+    intermediate layer `l < N - 1` (`(l + 1) * c < N * c`), so waiting on `N * c`
+    blocks until ALL `N` layers complete and never deadlocks. -/
+theorem sym_prev_loop_total_sound (n l c : Nat) (hc : c > 0) (hl : l + 1 < n) :
+    (l + 1) * c < n * c :=
+  Nat.mul_lt_mul_of_pos_right hl hc
 
 /-- Parametric stage wait-for edge relation (union of graph deps and emitted kernel stage order). -/
 def SymWaitEdge (cert : SymbolicMegaCert) (u v : Nat) : Prop :=
@@ -1013,7 +1091,6 @@ theorem checkSymStageRankWitness_edges_lt (cert : SymbolicMegaCert)
     have hOuter := hOrd su hsuMem
     have hInner := List.all_eq_true.mp hOuter sv hsvMem
     rw [hLkU, hLkV] at hInner
-    have hIf : decide (pu.execOrder < pv.execOrder) = true := decide_eq_true hOrdLt
     simp only [hOrdLt, ↓reduceIte] at hInner
     rw [hsuId, hsvId] at hInner
     exact rank_match_lt cert.stageRanks u v hInner
@@ -1034,8 +1111,107 @@ theorem sym_deadlock_free (cert : SymbolicMegaCert)
   intro u hcyc
   exact Nat.lt_irrefl _ (symWaitPath_rank_lt cert hRank hcyc)
 
-/-- Executable Synchronization Placement Theorem: every cross-CTA dependency edge has BOTH
-    an emitted producer signal AND an emitted epoch-matched consumer wait in the parsed CUDA source. -/
+/-- Execution-Grid Completeness & Control-Flow Guard Integrity Theorem (P0-1 & P0-3). -/
+theorem sym_stages_grid_and_guards_sound (cert : SymbolicMegaCert)
+    (hSt : checkSymStagesAndParsedCuda cert = true) :
+    ∀ s ∈ cert.stages,
+      s.gridX = s.requiredGridX ∧
+      s.gridY = s.requiredGridY ∧
+      s.gridZ = s.requiredGridZ ∧
+      s.gridMatchesLowered = true ∧
+      ∃ ps,
+        lookupParsedStage cert.parsedStages s.nodeId = some ps ∧
+        ps.tileLoopCoversAllTiles = true ∧
+        ps.coordsMatchTileLin = true ∧
+        ps.callArgsMatchGraph = true ∧
+        ps.noSpuriousControlGuards = true ∧
+        ps.fallbackKernelValid = true := by
+  unfold checkSymStagesAndParsedCuda at hSt
+  have h1 := Bool.and_eq_true_iff.mp hSt
+  have h2 := Bool.and_eq_true_iff.mp h1.1
+  have hAll := List.all_eq_true.mp h2.2
+  intro s hsMem
+  have hS := hAll s hsMem
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hS
+  rcases hS with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, hGX⟩, hGY⟩, hGZ⟩, hGM⟩, _⟩, _⟩, _⟩, _⟩, hPS⟩
+  refine ⟨hGX, hGY, hGZ, hGM, ?_⟩
+  cases hLk : lookupParsedStage cert.parsedStages s.nodeId with
+  | none => rw [hLk] at hPS; cases hPS
+  | some ps =>
+    rw [hLk] at hPS
+    simp only [Bool.and_eq_true, beq_iff_eq] at hPS
+    rcases hPS with ⟨⟨⟨⟨⟨⟨_, _⟩, hCov⟩, hCoord⟩, hArgs⟩, hGuard⟩, hFb⟩
+    exact ⟨ps, rfl, hCov, hCoord, hArgs, hGuard, hFb⟩
+
+/-- Executable Synchronization Placement & Universal `tile_local` Locality Theorem (P0-2, P0-3, P0-4). -/
+theorem sym_all_edges_sync_and_locality_sound (cert : SymbolicMegaCert)
+    (hSync : checkSymEdgesAndEmittedSync cert = true) :
+    (∀ e ∈ cert.edges, e.isTileLocal = true → e.tileLocalLocalityProven = true) ∧
+    (∀ e ∈ cert.edges, e.isTileLocal = false →
+      ∃ ps cs pEm cEm ctr,
+        lookupSymStage cert.stages e.prodNode = some ps ∧
+        lookupSymStage cert.stages e.consNode = some cs ∧
+        lookupParsedStage cert.parsedStages ps.nodeId = some pEm ∧
+        lookupParsedStage cert.parsedStages cs.nodeId = some cEm ∧
+        lookupSymCounter cert.counters e.counterId = some ctr ∧
+        e.waitMultKind = expectedWaitMultKind ps cs ∧
+        ctr.expectedTilesPerLayer = symNodeTiles ps ∧
+        ctr.expectedTilesPerLayer > 0 ∧
+        pEm.emittedSignals.contains e.counterId = true ∧
+        cEm.emittedWaits.contains (e.counterId, e.waitMultKind) = true) := by
+  unfold checkSymEdgesAndEmittedSync at hSync
+  have h1 := Bool.and_eq_true_iff.mp hSync
+  have h2 := Bool.and_eq_true_iff.mp h1.1
+  have hEdges := List.all_eq_true.mp h2.2
+  constructor
+  · intro e heMem hLoc
+    have hE := (Bool.and_eq_true_iff.mp (hEdges e heMem)).2
+    cases hPs : lookupSymStage cert.stages e.prodNode with
+    | none => rw [hPs] at hE; cases hE
+    | some ps =>
+      cases hCs : lookupSymStage cert.stages e.consNode with
+      | none => rw [hPs, hCs] at hE; cases hE
+      | some cs =>
+        rw [hPs, hCs] at hE; dsimp only at hE
+        cases hPEm : lookupParsedStage cert.parsedStages ps.nodeId with
+        | none => rw [hPEm] at hE; cases hE
+        | some pEm =>
+          cases hCEm : lookupParsedStage cert.parsedStages cs.nodeId with
+          | none => rw [hPEm, hCEm] at hE; cases hE
+          | some cEm =>
+            rw [hPEm, hCEm, hLoc] at hE
+            simp only [↓reduceIte, Bool.and_eq_true] at hE
+            exact hE.1.1.1.1.1
+  · intro e heMem hNotLoc
+    have hE := (Bool.and_eq_true_iff.mp (hEdges e heMem)).2
+    cases hPs : lookupSymStage cert.stages e.prodNode with
+    | none => rw [hPs] at hE; cases hE
+    | some ps =>
+      cases hCs : lookupSymStage cert.stages e.consNode with
+      | none => rw [hPs, hCs] at hE; cases hE
+      | some cs =>
+        rw [hPs, hCs] at hE; dsimp only at hE
+        cases hPEm : lookupParsedStage cert.parsedStages ps.nodeId with
+        | none => rw [hPEm] at hE; cases hE
+        | some pEm =>
+          cases hCEm : lookupParsedStage cert.parsedStages cs.nodeId with
+          | none => rw [hPEm, hCEm] at hE; cases hE
+          | some cEm =>
+            rw [hPEm, hCEm, hNotLoc] at hE
+            simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hE
+            rcases hE with ⟨⟨hMultB, _⟩, hCtrM⟩
+            have hMult : e.waitMultKind = expectedWaitMultKind ps cs := by
+              cases h1 : e.waitMultKind <;> cases h2 : expectedWaitMultKind ps cs <;>
+                (try rw [h1] at hMultB) <;> (try rw [h2] at hMultB) <;> first | rfl | cases hMultB
+            cases hCtr : lookupSymCounter cert.counters e.counterId with
+            | none => rw [hCtr] at hCtrM; cases hCtrM
+            | some ctr =>
+              rw [hCtr] at hCtrM; dsimp only at hCtrM
+              simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hCtrM
+              rcases hCtrM with ⟨⟨⟨⟨⟨⟨⟨_, hPos⟩, hCnt⟩, _⟩, _⟩, _⟩, hSig⟩, hWait⟩
+              exact ⟨ps, cs, pEm, cEm, ctr, rfl, rfl, hPEm, hCEm, rfl, hMult, hCnt, hPos, hSig, hWait⟩
+
+/-- Backward-compatible alias for cross-CTA executable sync placement theorem. -/
 theorem sym_all_cross_cta_sync_emitted (cert : SymbolicMegaCert)
     (hSync : checkSymEdgesAndEmittedSync cert = true) :
     ∀ e ∈ cert.edges, e.isTileLocal = false →
@@ -1045,41 +1221,12 @@ theorem sym_all_cross_cta_sync_emitted (cert : SymbolicMegaCert)
         lookupParsedStage cert.parsedStages ps.nodeId = some pEm ∧
         lookupParsedStage cert.parsedStages cs.nodeId = some cEm ∧
         lookupSymCounter cert.counters e.counterId = some ctr ∧
+        e.waitMultKind = expectedWaitMultKind ps cs ∧
         ctr.expectedTilesPerLayer = symNodeTiles ps ∧
         ctr.expectedTilesPerLayer > 0 ∧
         pEm.emittedSignals.contains e.counterId = true ∧
-        cEm.emittedWaits.contains (e.counterId, ctr.usesLayerEpochMult) = true := by
-  unfold checkSymEdgesAndEmittedSync at hSync
-  have h1 := Bool.and_eq_true_iff.mp hSync
-  have h2 := Bool.and_eq_true_iff.mp h1.1
-  have hEdges := List.all_eq_true.mp h2.2
-  intro e heMem hNotLoc
-  have hE := hEdges e heMem
-  have hMatch := (Bool.and_eq_true_iff.mp hE).2
-  cases hPs : lookupSymStage cert.stages e.prodNode with
-  | none => rw [hPs] at hMatch; cases hMatch
-  | some ps =>
-    cases hCs : lookupSymStage cert.stages e.consNode with
-    | none => rw [hPs, hCs] at hMatch; cases hMatch
-    | some cs =>
-      rw [hPs, hCs] at hMatch
-      dsimp only at hMatch
-      cases hPEm : lookupParsedStage cert.parsedStages ps.nodeId with
-      | none => rw [hPEm] at hMatch; cases hMatch
-      | some pEm =>
-        cases hCEm : lookupParsedStage cert.parsedStages cs.nodeId with
-        | none => rw [hPEm, hCEm] at hMatch; cases hMatch
-        | some cEm =>
-          rw [hPEm, hCEm, hNotLoc] at hMatch
-          simp only [Bool.false_eq_true, ↓reduceIte] at hMatch
-          cases hCtr : lookupSymCounter cert.counters e.counterId with
-          | none => rw [hCtr] at hMatch; cases hMatch
-          | some ctr =>
-            rw [hCtr] at hMatch
-            dsimp only at hMatch
-            simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hMatch
-            rcases hMatch with ⟨⟨⟨⟨⟨⟨⟨_, hPos⟩, hCnt⟩, _⟩, _⟩, _⟩, hSig⟩, hWait⟩
-            exact ⟨ps, cs, pEm, cEm, ctr, rfl, rfl, hPEm, hCEm, rfl, hCnt, hPos, hSig, hWait⟩
+        cEm.emittedWaits.contains (e.counterId, e.waitMultKind) = true :=
+  (sym_all_edges_sync_and_locality_sound cert hSync).2
 
 /-- Complete Footprint Coverage & Race-Freedom Theorem for Symbolic Megakernels. -/
 theorem sym_footprints_sound (cert : SymbolicMegaCert)
@@ -1109,6 +1256,7 @@ theorem sym_footprints_sound (cert : SymbolicMegaCert)
 theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
     (hValid : validateSymbolicMegaEndToEnd cert = true) :
     (isNonTrivialHash cert.graphFingerprint = true ∧ isNonTrivialHash cert.emittedSha256 = true) ∧
+    (cert.envelope.ptxasInspected = true) ∧
     (∀ tc ∈ cert.tileCerts,
       tc.strictV1Passed = true ∧
       tc.blockThreads = cert.envelope.blockThreads ∧
@@ -1116,7 +1264,20 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
       tc.earlyReturnsEliminated = true ∧
       tc.uniformCollectives = true ∧
       (tc.usesAsync = true → tc.asyncDrainedBeforeExit = true)) ∧
+    (∀ s ∈ cert.stages,
+      s.gridX = s.requiredGridX ∧
+      s.gridY = s.requiredGridY ∧
+      s.gridZ = s.requiredGridZ ∧
+      s.gridMatchesLowered = true ∧
+      ∃ ps,
+        lookupParsedStage cert.parsedStages s.nodeId = some ps ∧
+        ps.tileLoopCoversAllTiles = true ∧
+        ps.coordsMatchTileLin = true ∧
+        ps.callArgsMatchGraph = true ∧
+        ps.noSpuriousControlGuards = true ∧
+        ps.fallbackKernelValid = true) ∧
     (∀ u, ¬ SymWaitPath cert u u) ∧
+    (∀ e ∈ cert.edges, e.isTileLocal = true → e.tileLocalLocalityProven = true) ∧
     (∀ e ∈ cert.edges, e.isTileLocal = false →
       ∃ ps cs pEm cEm ctr,
         lookupSymStage cert.stages e.prodNode = some ps ∧
@@ -1124,10 +1285,11 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
         lookupParsedStage cert.parsedStages ps.nodeId = some pEm ∧
         lookupParsedStage cert.parsedStages cs.nodeId = some cEm ∧
         lookupSymCounter cert.counters e.counterId = some ctr ∧
+        e.waitMultKind = expectedWaitMultKind ps cs ∧
         ctr.expectedTilesPerLayer = symNodeTiles ps ∧
         ctr.expectedTilesPerLayer > 0 ∧
         pEm.emittedSignals.contains e.counterId = true ∧
-        cEm.emittedWaits.contains (e.counterId, ctr.usesLayerEpochMult) = true) ∧
+        cEm.emittedWaits.contains (e.counterId, e.waitMultKind) = true) ∧
     (∀ s ∈ cert.stages,
       (cert.footprints.filter (fun fp => fp.nodeIdx == s.nodeIdx)).length ≥ s.requiredBufParamCount) ∧
     (∀ a ∈ cert.footprints, ∀ b ∈ cert.footprints,
@@ -1136,7 +1298,11 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
     (∀ l1 l2 c, c > 0 → l1 < l2 → (l1 + 1) * c < (l2 + 1) * c) := by
   unfold validateSymbolicMegaEndToEnd at hValid
   simp only [Bool.and_eq_true] at hValid
-  rcases hValid with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hGfp, hSha⟩, _⟩, hTiles⟩, _⟩, _⟩, hSync⟩, _⟩, hRank⟩, hRF⟩
+  rcases hValid with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hGfp, hSha⟩, _⟩, hTiles⟩, hEnv⟩, hSt⟩, hSync⟩, _⟩, hRank⟩, hRF⟩
+  have hPtxas : cert.envelope.ptxasInspected = true := by
+    unfold checkEnvelope at hEnv
+    simp only [Bool.and_eq_true] at hEnv
+    exact hEnv.1.1.1.1.1.1.1
   have hT := tile_certs_sound {
     graphFingerprint := cert.graphFingerprint, emittedSha256 := cert.emittedSha256,
     schedulingMode := cert.schedulingMode, envelope := cert.envelope,
@@ -1144,24 +1310,30 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
     deps := [], counters := [], accesses := [], ranks := [], hbPairs := [],
     layerSpec := none, counterResetMonotonic := true
   } hTiles
+  have hG := sym_stages_grid_and_guards_sound cert hSt
   have hD := sym_deadlock_free cert hRank
-  have hS := sym_all_cross_cta_sync_emitted cert hSync
+  have hS := sym_all_edges_sync_and_locality_sound cert hSync
   have hF := sym_footprints_sound cert hRF
-  exact ⟨⟨hGfp, hSha⟩, hT, hD, hS, hF.1, hF.2, sym_epoch_strict_mono⟩
+  exact ⟨⟨hGfp, hSha⟩, hPtxas, hT, hG, hD, hS.1, hS.2, hF.1, hF.2, sym_epoch_strict_mono⟩
 
--- Built-in P0-1 Symbolic Smoke Checks (Proved via `rfl`)
+-- Built-in P0-1..P0-4 Symbolic Smoke Checks (Proved via `rfl`)
 private def smokeSymGood : SymbolicMegaCert := {
   graphFingerprint := "gfp01", emittedSha256 := "sha01",
   schedulingMode := .static, envelope := smokeEnvelope,
   tileCerts := [smokeTileA, smokeTileB],
   stages := [
-    { nodeIdx := 0, nodeId := "n0", opName := "rmsnorm_tile", gridX := 4, gridY := 1, gridZ := 1,
-      requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := true },
-    { nodeIdx := 1, nodeId := "n1", opName := "proj_tile", gridX := 8, gridY := 1, gridZ := 1,
-      requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := true }
+    { nodeIdx := 0, nodeId := "n0", opName := "rmsnorm_tile",
+      gridX := 4, gridY := 1, gridZ := 1,
+      requiredGridX := 4, requiredGridY := 1, requiredGridZ := 1, gridMatchesLowered := true,
+      requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := true, loopIdx := some 0 },
+    { nodeIdx := 1, nodeId := "n1", opName := "proj_tile",
+      gridX := 8, gridY := 1, gridZ := 1,
+      requiredGridX := 8, requiredGridY := 1, requiredGridZ := 1, gridMatchesLowered := true,
+      requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := true, loopIdx := some 0 }
   ],
   edges := [
-    { prodNode := 0, consNode := 1, isTileLocal := false, physBufId := 1, version := 1, counterId := 0 }
+    { prodNode := 0, consNode := 1, isTileLocal := false, tileLocalLocalityProven := true,
+      physBufId := 1, version := 1, counterId := 0, waitMultKind := .layerPlusOne }
   ],
   counters := [
     { counterId := 0, prodNode := 0, expectedTilesPerLayer := 4, usesLayerEpochMult := true,
@@ -1178,20 +1350,22 @@ private def smokeSymGood : SymbolicMegaCert := {
   parsedStages := [
     { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := true,
       tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+      noSpuriousControlGuards := true, fallbackKernelValid := true,
       emittedWaits := [], emittedSignals := [0] },
     { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := true,
       tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
-      emittedWaits := [(0, true)], emittedSignals := [1] }
+      noSpuriousControlGuards := true, fallbackKernelValid := true,
+      emittedWaits := [(0, .layerPlusOne)], emittedSignals := [1] }
   ],
   emittedHasReleaseFence := true,
   emittedHasAcquireWait := true,
   stageRanks := [0, 1],
   stageHBPairs := [(0, 1)],
-  layerLoop := some {
-    numLayers := 32, bodyNodeIndices := [0, 1], firstNodeIdx := 0, lastNodeIdx := 1,
+  layerLoops := [{
+    loopIdx := 0, numLayers := 32, bodyNodeIndices := [0, 1], firstNodeIdx := 0, lastNodeIdx := 1,
     barrierCounterId := 1, barrierExpectedTiles := 8,
     emittedLoopPresent := true, emittedLayerBarrierWait := true, emittedLayerBarrierSignal := true
-  }
+  }]
 }
 
 theorem smoke_sym_good_valid : validateSymbolicMegaEndToEnd smokeSymGood = true := rfl
@@ -1201,9 +1375,11 @@ theorem smoke_sym_missing_wait_rejected :
       parsedStages := [
         { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := true,
           tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
           emittedWaits := [], emittedSignals := [0] },
         { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := true,
           tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
           emittedWaits := [], emittedSignals := [1] }
       ]
     } = false := rfl
@@ -1213,14 +1389,76 @@ theorem smoke_sym_bad_coords_999999_rejected :
       parsedStages := [
         { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := true,
           tileLoopCoversAllTiles := true, coordsMatchTileLin := false, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
           emittedWaits := [], emittedSignals := [0] },
         { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := true,
           tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
-          emittedWaits := [(0, true)], emittedSignals := [1] }
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [(0, .layerPlusOne)], emittedSignals := [1] }
       ]
     } = false := rfl
 
 theorem smoke_sym_deleted_footprints_rejected :
     validateSymbolicMegaEndToEnd { smokeSymGood with footprints := [] } = false := rfl
+
+/-- P0-1 Adversarial smoke: truncated grid (gridX=1 vs requiredGridX=4) is rejected. -/
+theorem smoke_sym_truncated_grid_rejected :
+    validateSymbolicMegaEndToEnd { smokeSymGood with
+      stages := [
+        { nodeIdx := 0, nodeId := "n0", opName := "rmsnorm_tile",
+          gridX := 1, gridY := 1, gridZ := 1,
+          requiredGridX := 4, requiredGridY := 1, requiredGridZ := 1, gridMatchesLowered := false,
+          requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := true, loopIdx := some 0 },
+        { nodeIdx := 1, nodeId := "n1", opName := "proj_tile",
+          gridX := 8, gridY := 1, gridZ := 1,
+          requiredGridX := 8, requiredGridY := 1, requiredGridZ := 1, gridMatchesLowered := true,
+          requiredBufParamCount := 2, intraNodeWritesDisjoint := true, inLayerLoop := true, loopIdx := some 0 }
+      ]
+    } = false := rfl
+
+/-- P0-2 Adversarial smoke: unproven tile_local locality (e.g. Tmp[N-1-i]) is rejected. -/
+theorem smoke_sym_nonlocal_tile_local_rejected :
+    validateSymbolicMegaEndToEnd { smokeSymGood with
+      edges := [
+        { prodNode := 0, consNode := 1, isTileLocal := true, tileLocalLocalityProven := false,
+          physBufId := 1, version := 1, counterId := 0, waitMultKind := .one }
+      ]
+    } = false := rfl
+
+/-- P0-3 Adversarial smoke: spurious control guard `if (false)` around producer tile is rejected. -/
+theorem smoke_sym_if_false_guard_rejected :
+    validateSymbolicMegaEndToEnd { smokeSymGood with
+      parsedStages := [
+        { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := true,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := false, fallbackKernelValid := true,
+          emittedWaits := [], emittedSignals := [0] },
+        { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := true,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [(0, .layerPlusOne)], emittedSignals := [1] }
+      ]
+    } = false := rfl
+
+/-- P0-3 Adversarial smoke: uninspected PTXAS resources cannot pass full strict validation. -/
+theorem smoke_sym_uninspected_ptxas_rejected :
+    validateSymbolicMegaEndToEnd { smokeSymGood with
+      envelope := { smokeEnvelope with ptxasInspected := false }
+    } = false := rfl
+
+/-- P0-4 Adversarial smoke: wrong wait-multiplier kind (`.one` instead of `.layerPlusOne`) is rejected. -/
+theorem smoke_sym_wrong_wait_mult_kind_rejected :
+    validateSymbolicMegaEndToEnd { smokeSymGood with
+      parsedStages := [
+        { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := true,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [], emittedSignals := [0] },
+        { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := true,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [(0, .one)], emittedSignals := [1] }
+      ]
+    } = false := rfl
 
 end Bean.Verified.MegaSound
