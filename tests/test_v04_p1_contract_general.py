@@ -961,6 +961,273 @@ int main() {{
                         f"compute-sanitizer --tool {tool} failed:\n{res.stdout}\n{res.stderr}",
                     )
 
+    # ------------------------------------------------------------------
+    # 8. Transposed 128-bit cp.async + ldmatrix.trans (NN/TN/TT/ADD2_NN)
+    # ------------------------------------------------------------------
+    def test_09_transposed_cp_async_ldmatrix_trans_and_fail_closed_strict_v1(self) -> None:
+        """Transposed BF16/FP16 contract operands (NN, TN, TT, multi-contract ADD2_NN,
+        3D batched TN) must use 128-bit cp.async + ldmatrix.trans with zero scalar
+        bf16->f32->bf16 SMEM transpose loops, 0 B spills, and fail-closed strict_v1."""
+        import re
+        from bean_verify_strict import _kstmt_to_lean
+
+        add2_nn_src = (
+            "bean add2_nn(A1: bf16[M, K], B1: bf16[K, N], A2: bf16[M, K], B2: bf16[K, N]) -> (Y: bf16[M, N]) {\n"
+            "  par m in 0..M { par n in 0..N {\n"
+            "    Y[m, n] := contract(A1[m, :], B1[:, n]) + contract(A2[m, :], B2[:, n])\n"
+            "  } }\n"
+            "}\n"
+        )
+        specs = [
+            ("NN_bf16", _gemm_bean("bf16", "NN"), False, False),
+            ("TN_bf16", _gemm_bean("bf16", "TN"), False, False),
+            ("TT_bf16", _gemm_bean("bf16", "TT"), False, False),
+            ("TN_f16", _gemm_bean("f16", "TN"), False, False),
+            ("ADD2_NN", add2_nn_src, True, False),
+            ("B3D_TN", GEMM_3D_TN_BEAN.format(dt="bf16"), False, True),
+        ]
+        nvcc = shutil.which("nvcc")
+        for tag, src, is_add2, is_3d in specs:
+            tp = typecheck_program(parse_bean_source(src))
+            schema = derive_schedule_schema(tp, "cuda")
+            q = schema.default_vector()
+            sched = schema.unpack(q)
+            if is_3d:
+                sched.update({
+                    "p1.tile_m": 64, "p2.tile_n": 64, "p1.warps_m": 2, "p2.warps_n": 2,
+                    "c0.mma_mode": "tc_mma", "c0.smem_prec": "native", "c0.tile_k": 64,
+                    "c0.pipe_stages": 2, "c0.swz_B": 3, "p2.epilogue_mode": "reg_pack",
+                })
+            else:
+                sched.update({
+                    "p0.tile_m": 64, "p1.tile_n": 64, "p0.warps_m": 2, "p1.warps_n": 2,
+                    "c0.mma_mode": "tc_mma", "c0.smem_prec": "native", "c0.tile_k": 64,
+                    "c0.pipe_stages": 2, "c0.swz_B": 3, "p1.epilogue_mode": "reg_pack",
+                })
+                if is_add2:
+                    sched.update({"c1.tile_k": 64, "c1.swz_B": 3})
+            km = lower_typed_program(tp, "cuda", sched, q)
+            cu = emit_cuda(km, f"tr_{tag}")
+            kbody = cu[cu.index("__global__"):]
+            self.assertIn("bean_cp_async_cg_16_unpred(", kbody, f"{tag} missing unpred cp.async")
+            self.assertTrue(
+                ("bean_ldmatrix_x2_trans(" in kbody) or ("bean_ldmatrix_x4_trans(" in kbody),
+                f"{tag} missing hardware ldmatrix.trans",
+            )
+            self.assertIsNone(
+                re.search(r"s[AB]_c\d+\[.*\]\s*=\s*bean_f32_to_(bf16|f16)\(", kbody),
+                f"{tag} regressed to scalar bf16/f16->f32->bf16 SMEM transpose loop",
+            )
+            # Fail-closed strict_v1 guard for trans_a=True (TN & TT)
+            if tag in ("TN_bf16", "TT_bf16"):
+                def _find_mma(stmts):
+                    from bean_kir import KIf, KLoop, KTcMmaGrid
+                    for st in stmts:
+                        if isinstance(st, KTcMmaGrid):
+                            return st
+                        if isinstance(st, KLoop):
+                            r = _find_mma(st.body)
+                            if r is not None:
+                                return r
+                        if isinstance(st, KIf):
+                            r = _find_mma(st.then_body) or _find_mma(st.else_body)
+                            if r is not None:
+                                return r
+                    return None
+
+                mma_st = _find_mma(km.body)
+                self.assertIsNotNone(mma_st)
+                self.assertTrue(getattr(mma_st, "trans_a", False))
+                with self.assertRaises(ValueError):
+                    _kstmt_to_lean(mma_st)
+
+            if nvcc is not None:
+                with tempfile.TemporaryDirectory() as td_s:
+                    cu_p = Path(td_s) / f"tr_{tag}.cu"
+                    cb_p = Path(td_s) / f"tr_{tag}.cubin"
+                    cu_p.write_text(cu, encoding="utf-8")
+                    r = subprocess.run(
+                        [nvcc, "-O3", "-arch=sm_86", "-cubin", "-Xptxas=-v", "-o", str(cb_p), str(cu_p)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(r.returncode, 0, f"nvcc failed on {tag}:\n{r.stderr}")
+                    sp = re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads", r.stderr)
+                    if sp:
+                        self.assertEqual((int(sp.group(1)), int(sp.group(2))), (0, 0), f"Spills on {tag}: {r.stderr}")
+
+        if _has_rtx3090():
+            torch.manual_seed(909)
+            with tempfile.TemporaryDirectory() as td_s:
+                td = Path(td_s)
+                for layout, dt in (("NN", "bf16"), ("TN", "bf16"), ("TT", "bf16"), ("TN", "f16")):
+                    tp = typecheck_program(parse_bean_source(_gemm_bean(dt, layout)))
+                    tdt = _torch_dtype(dt)
+                    tol = 0.0625 if dt == "bf16" else 0.015
+                    for M, N, K in ((64, 64, 128), (73, 97, 113), (13, 17, 19)):
+                        a_sh = (M, K) if layout[0] == "N" else (K, M)
+                        b_sh = (K, N) if layout[1] == "N" else (N, K)
+                        A = (torch.randn(a_sh, dtype=torch.float32) * 0.25).to(tdt)
+                        B = (torch.randn(b_sh, dtype=torch.float32) * 0.25).to(tdt)
+                        ref = _ref_gemm_torch(A, B, layout)
+                        out, cu_src = _run_cuda_compiled(
+                            tp, {"A": A, "B": B}, {"M": M, "N": N, "K": K}, td, f"r_{layout}_{dt}_{M}",
+                            sched_overrides={
+                                "p0.tile_m": 64, "p1.tile_n": 64, "p0.warps_m": 2, "p1.warps_n": 2,
+                                "c0.mma_mode": "tc_mma", "c0.smem_prec": "native", "c0.tile_k": 64,
+                                "c0.pipe_stages": 2, "c0.swz_B": 3, "p1.epilogue_mode": "reg_pack",
+                            },
+                        )
+                        self.assertIn("bean_cp_async_cg_16_unpred(", cu_src)
+                        self.assertLess((out["C"].float().cpu() - ref).abs().max().item(), tol, f"{layout}/{dt} {M}x{N}x{K}")
+
+    # ------------------------------------------------------------------
+    # 9. 256-thread (4x2 warps) 128x128 + smem_vec uint4 & MegaGraph
+    # ------------------------------------------------------------------
+    def test_10_256thread_128x128_smem_vec_uint4_and_megagraph(self) -> None:
+        """256-thread (4x2 warps) 128x128x{32,64} TC-MMA with offset-0 aliased sEpi,
+        direct 128-bit SMEM->GMEM uint4 epilogue copy, ldmatrix.x4 ping-pong, and
+        multi-stage MegaGraph Lean 4 verification + physical RTX 3090 execution."""
+        import re
+        from bean_mega_verify import verify_mega_end_to_end_strict
+
+        fwd_src = (
+            "bean fwd_nt(X: bf16[M, K], W: bf16[N, K]) -> (Y: bf16[M, N]) {\n"
+            "  par m in 0..M { par n in 0..N { Y[m, n] := contract(X[m, :], W[n, :]) } }\n"
+            "}\n"
+        )
+        dx_src = (
+            "bean dx_nn(dY: bf16[M, N], W: bf16[N, K]) -> (dX: bf16[M, K]) {\n"
+            "  par m in 0..M { par k in 0..K { dX[m, k] := contract(dY[m, :], W[:, k]) } }\n"
+            "}\n"
+        )
+        dw_src = (
+            "bean dw_tn(dY: bf16[M, N], X: bf16[M, K]) -> (dW: bf16[N, K]) {\n"
+            "  par n in 0..N { par k in 0..K { dW[n, k] := contract(dY[:, n], X[:, k]) } }\n"
+            "}\n"
+        )
+        env256 = MegaEnvelope(block_threads=256, max_regs=128, max_smem_bytes=65536)
+        sched128_s3 = {
+            "p0.tile_m": 128, "p1.tile_n": 128, "p0.warps_m": 4, "p1.warps_n": 2,
+            "c0.mma_mode": "tc_mma", "c0.smem_prec": "native", "c0.tile_k": 32,
+            "c0.pipe_stages": 3, "c0.swz_B": 3, "p1.epilogue_mode": "smem_vec",
+        }
+        sched128_s2 = dict(sched128_s3, **{"c0.tile_k": 64, "c0.pipe_stages": 2})
+
+        for tag, src in (("fwd_nt", fwd_src), ("dx_nn", dx_src), ("dw_tn", dw_src)):
+            tp = typecheck_program(parse_bean_source(src))
+            schema = derive_schedule_schema(tp, "cuda")
+            q = schema.default_vector()
+            for cfg_nm, ov, exp_smem in (("s3_k32", sched128_s3, 49152), ("s2_k64", sched128_s2, 65536)):
+                sched = schema.unpack(q)
+                sched.update(ov)
+                km = lower_typed_program(tp, "cuda", sched, q)
+                self.assertEqual(km.launch.dynamic_smem_bytes, exp_smem, f"{tag}/{cfg_nm} sEpi offset-0 aliasing")
+                chk = env256.check_pre_compile(km)
+                self.assertTrue(chk.feasible, f"{tag}/{cfg_nm} envelope check failed: {chk.reasons}")
+                self.assertEqual(chk.smem_bytes, exp_smem)
+                cu = emit_cuda(km, f"{tag}_{cfg_nm}")
+                kbody = cu[cu.index("__global__"):]
+                self.assertIn("*reinterpret_cast<const uint4*>(&sEpi[", kbody, f"{tag}/{cfg_nm} missing direct uint4 sEpi")
+                self.assertIn("__kv[2][4]", kbody, f"{tag}/{cfg_nm} missing ldmatrix.x4 ping-pong")
+
+        # Multi-stage 256-thread MegaGraph: FWD_NT -> DX_NN & DW_TN at irregular shape
+        dims_rt = {"M": 137, "K": 149, "N": 163}
+        g = MegaGraph(
+            name="mk2_256_bwd_reg",
+            dim_args=("M", "K", "N"),
+            buffers=[
+                MegaBuffer("X", "bf16", ("M", "K"), kind="input"),
+                MegaBuffer("W", "bf16", ("N", "K"), kind="weight"),
+                MegaBuffer("Y", "bf16", ("M", "N"), kind="activation"),
+                MegaBuffer("dX", "bf16", ("M", "K"), kind="output"),
+                MegaBuffer("dW", "bf16", ("N", "K"), kind="output"),
+            ],
+            nodes=[
+                MegaNode(
+                    "fwd", "fwd_nt", fwd_src, grid_dims=("auto", "auto", "auto"), inline_policy="forceinline",
+                    input_bindings={"X": BufferBinding("X"), "W": BufferBinding("W")},
+                    output_bindings={"Y": BufferBinding("Y")}, sched_overrides=sched128_s3,
+                ),
+                MegaNode(
+                    "dx", "dx_nn", dx_src, grid_dims=("auto", "auto", "auto"), inline_policy="forceinline",
+                    input_bindings={"dY": BufferBinding("Y"), "W": BufferBinding("W")},
+                    output_bindings={"dX": BufferBinding("dX")}, sched_overrides=sched128_s3,
+                ),
+                MegaNode(
+                    "dw", "dw_tn", dw_src, grid_dims=("auto", "auto", "auto"), inline_policy="forceinline",
+                    input_bindings={"dY": BufferBinding("Y"), "X": BufferBinding("X")},
+                    output_bindings={"dW": BufferBinding("dW")}, sched_overrides=sched128_s3,
+                ),
+            ],
+            edges=[
+                MegaEdge("e_dx", "fwd", "dx", "tile_dep", "Y"),
+                MegaEdge("e_dw", "fwd", "dw", "tile_dep", "Y"),
+            ],
+        )
+        em = emit_mega_cuda(g, envelope=env256, dims=dims_rt)
+        self.assertEqual(em.required_smem_bytes, 49152)
+        self.assertIn("*reinterpret_cast<const uint4*>(&sEpi[", em.cu_source)
+        self.assertIn("bean_ldmatrix_x4_trans(", em.cu_source)
+        self.assertIn("bean_cp_async_cg_16_unpred(", em.cu_source)
+
+        has_nvcc = shutil.which("nvcc") is not None
+        vres = verify_mega_end_to_end_strict(
+            g, em.cu_source, dims=dims_rt, envelope=env256,
+            run_ptxas=has_nvcc, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertTrue(vres.passed, f"256-thread MegaGraph verify failed: {vres.errors}")
+        self.assertTrue(vres.lean_verified)
+        self.assertTrue(vres.axioms_clean)
+        if has_nvcc:
+            self.assertEqual(vres.ptxas_report.get("total_spill_bytes", -1), 0)
+
+        if _has_rtx3090():
+            M, K, N = dims_rt["M"], dims_rt["K"], dims_rt["N"]
+            torch.manual_seed(1010)
+            X = (torch.randn((M, K), device="cuda", dtype=torch.float32) * 0.2).to(torch.bfloat16).contiguous()
+            W = (torch.randn((N, K), device="cuda", dtype=torch.float32) * 0.2).to(torch.bfloat16).contiguous()
+            Y_out = torch.zeros((M, N), device="cuda", dtype=torch.bfloat16).contiguous()
+            dX_out = torch.zeros((M, K), device="cuda", dtype=torch.bfloat16).contiguous()
+            dW_out = torch.zeros((N, K), device="cuda", dtype=torch.bfloat16).contiguous()
+            ctrs = torch.zeros(64, dtype=torch.int32, device="cuda")
+            curs = torch.zeros(256, dtype=torch.int32, device="cuda")
+            with tempfile.TemporaryDirectory() as td_s:
+                td = Path(td_s)
+                cu_p = td / "mk2_256.cu"
+                so_p = td / "libmk2_256.so"
+                cu_p.write_text(em.cu_source, encoding="utf-8")
+                subprocess.run(
+                    ["nvcc", "-O3", "-arch=sm_86", "--shared", "-Xcompiler", "-fPIC", str(cu_p), "-o", str(so_p)],
+                    check=True, capture_output=True, text=True,
+                )
+                lib = ct.CDLL(str(so_p))
+                m_sig = re.search(r'extern "C" int\s+(\w+)\s*\(', em.cu_source)
+                self.assertIsNotNone(m_sig)
+                fn = getattr(lib, m_sig.group(1))
+                fn.restype = ct.c_int
+                fn.argtypes = (
+                    [ct.c_void_p] * len(em.abi_buffer_order)
+                    + [ct.c_int, ct.c_int, ct.c_int]
+                    + [ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, ct.c_void_p]
+                )
+                bmap = {
+                    "X": X.data_ptr(), "W": W.data_ptr(),
+                    "Y": Y_out.data_ptr(), "dX": dX_out.data_ptr(), "dW": dW_out.data_ptr(),
+                }
+                call_args = (
+                    [bmap[bn] for bn in em.abi_buffer_order]
+                    + [M, K, N, ctrs.data_ptr(), curs.data_ptr(), 0, 0, 8, 0]
+                )
+                rc = fn(*call_args)
+                torch.cuda.synchronize()
+                self.assertEqual(int(rc), 0)
+                ref_Y = (X.double() @ W.double().T).to(torch.bfloat16)
+                ref_dX = (Y_out.double() @ W.double()).to(torch.bfloat16)
+                ref_dW = (Y_out.double().T @ X.double()).to(torch.bfloat16)
+                self.assertLess((Y_out.float() - ref_Y.float()).abs().max().item(), 0.0625)
+                self.assertLess((dX_out.float() - ref_dX.float()).abs().max().item(), 0.125)
+                self.assertLess((dW_out.float() - ref_dW.float()).abs().max().item(), 0.125)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

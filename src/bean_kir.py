@@ -195,6 +195,7 @@ class KDeclSmem(KStmt):
     stages: int
     swizzle: Optional[SwizzleSpec] = None
     dynamic: bool = True
+    alias_offset_zero: bool = False  # Reuse dynamic SMEM from offset 0 (when prior slabs are dead & barrier-separated)
 
 
 @dataclass(eq=True)
@@ -430,6 +431,7 @@ class KTcMmaGrid(KStmt):
     warps_n: int = 1
     reg_a_array: Optional[str] = None  # Optional warp-local u32[bk//16][4] packed A fragments (zero SMEM round-trip!)
     trans_b: bool = False              # True when smem_b is row-major [bk, bn] (uses ldmatrix.m8n8.x{2,4}.trans on sm_80+!)
+    trans_a: bool = False              # True when smem_a is row-major [bk, bm] (uses ldmatrix.m8n8.x{2,4}.trans on sm_80+!)
     dtype_b: Optional[str] = None      # Optional distinct B dtype for mixed-precision MMA (e.g. f8e4m3 x f8e5m2)
     use_ldmatrix_x4_pingpong: bool = False  # 2-slot u32[2][4] ping-pong B buffer with ldmatrix.x4 / ldmatrix.x4.trans!
     reg_a_from_f32_acc: Optional[str] = None  # Optional in-place packed A inside f32 S_acc[0][tn][0/2] (frees 16 regs!)

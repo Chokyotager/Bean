@@ -253,6 +253,9 @@ def _build_smem_tile_load_gpu(
     use_fast_unpred: bool = False,
     loop_unroll: int = 1,
     row_idx_var: str = "r_i",
+    trans_smem: bool = False,
+    r_chunks: int = 0,
+    swz_mask_r: int = 0,
 ) -> List[KStmt]:
     """Cooperative GMEM -> SMEM tile loader supporting BOTH trailing-K and non-trailing-K.
 
@@ -343,6 +346,71 @@ def _build_smem_tile_load_gpu(
         ], unroll=loop_unroll)]
 
     # Non-trailing contraction axis (`k_axis < rank - 1`):
+    # Fast path (`trans_smem=True`): when the free/row axis is contiguous (trailing in GMEM) and
+    # native BF16/FP16 SMEM is enabled, issue 128-bit `cp.async.cg.shared.global` directly into
+    # XOR-swizzled `[bk, tile_rows]` SMEM (zero bf16->f32->bf16 round-trips, full multi-stage async
+    # overlap with MMA via hardware `ldmatrix.m8n8.x{2,4}.trans`!).
+    if trans_smem and use_native_smem and r_chunks > 0:
+        assert aligned_guard is not None
+        gmem_off_tr = _u64_offset_with_k(tensor_shape, pref_k, k_axis, KVar("gk"))
+        if r_chunks > 0 and (r_chunks & (r_chunks - 1)) == 0:
+            log2_rc = r_chunks.bit_length() - 1
+            tr_k_init: KExpr = KBinOp(">>", KVar("idx"), KLit(log2_rc, "i32"))
+            tr_r8_init: KExpr = KBinOp("&", KVar("idx"), KLit(r_chunks - 1, "i32"))
+        else:
+            tr_k_init = KBinOp("/", KVar("idx"), KLit(r_chunks, "i32"))
+            tr_r8_init = KBinOp("-", KVar("idx"), KBinOp("*", KVar("k_i"), KLit(r_chunks, "i32")))
+        if use_fast_unpred:
+            unroll_tr = min(8, max(1, (bk * r_chunks) // thr))
+            fast_c_tr = KBinOp(
+                "&&", KVar(aligned_guard),
+                KBinOp(
+                    "&&",
+                    KBinOp("<=", KBinOp("+", KVar(row_base_var), KLit(tile_rows, "i32")), KVar(row_bound)),
+                    KBinOp("<=", KBinOp("+", k0_expr, KLit(bk, "i32")), k_dim_e),
+                ),
+            )
+            fast_lp_tr = KLoop("idx", KVar("tid"), KLit(bk * r_chunks, "i32"), KLit(thr, "i32"), [
+                KDeclScalar("k_i", "i32", tr_k_init),
+                KDeclScalar("r8_i", "i32", tr_r8_init),
+                KDeclScalar("gk", "i32", KBinOp("+", k0_expr, KVar("k_i"))),
+                KDeclScalar(g_row_var, "i32", KBinOp("+", KVar(row_base_var), KBinOp("<<", KVar("r8_i"), KLit(shift16_c, "i32")))),
+                KAsyncCopyG2S(
+                    buf_name=buf_name, slot_expr=slot_expr, row_expr=KVar("k_i"), vec_col_expr=KVar("r8_i"),
+                    gmem_tensor=tensor_name, gmem_offset_u64=gmem_off_tr,
+                    row_valid=KLit(True, "bool"), col_base_expr=KVar(g_row_var), col_bound_expr=KVar(row_bound),
+                    dtype=tensor_dtype, row_stride_elems=tile_rows, swz_mask=swz_mask_r, aligned_guard=aligned_guard,
+                    coop_threads=thr, coop_elems=bk * r_chunks, unpredicated=True,
+                ),
+            ], unroll=unroll_tr)
+            slow_lp_tr = KLoop("idx", KVar("tid"), KLit(bk * r_chunks, "i32"), KLit(thr, "i32"), [
+                KDeclScalar("k_i", "i32", tr_k_init),
+                KDeclScalar("r8_i", "i32", tr_r8_init),
+                KDeclScalar("gk", "i32", KBinOp("+", k0_expr, KVar("k_i"))),
+                KDeclScalar(g_row_var, "i32", KBinOp("+", KVar(row_base_var), KBinOp("<<", KVar("r8_i"), KLit(shift16_c, "i32")))),
+                KAsyncCopyG2S(
+                    buf_name=buf_name, slot_expr=slot_expr, row_expr=KVar("k_i"), vec_col_expr=KVar("r8_i"),
+                    gmem_tensor=tensor_name, gmem_offset_u64=gmem_off_tr,
+                    row_valid=KBinOp("<", KVar("gk"), k_dim_e), col_base_expr=KVar(g_row_var), col_bound_expr=KVar(row_bound),
+                    dtype=tensor_dtype, row_stride_elems=tile_rows, swz_mask=swz_mask_r, aligned_guard=aligned_guard,
+                    coop_threads=thr, coop_elems=bk * r_chunks, unpredicated=False,
+                ),
+            ])
+            return [KIf(fast_c_tr, uniformity="ctaUniform", then_body=[fast_lp_tr], else_body=[slow_lp_tr])]
+        return [KLoop("idx", KVar("tid"), KLit(bk * r_chunks, "i32"), KLit(thr, "i32"), [
+            KDeclScalar("k_i", "i32", tr_k_init),
+            KDeclScalar("r8_i", "i32", tr_r8_init),
+            KDeclScalar("gk", "i32", KBinOp("+", k0_expr, KVar("k_i"))),
+            KDeclScalar(g_row_var, "i32", KBinOp("+", KVar(row_base_var), KBinOp("<<", KVar("r8_i"), KLit(shift16_c, "i32")))),
+            KAsyncCopyG2S(
+                buf_name, slot_expr, KVar("k_i"), KVar("r8_i"),
+                tensor_name, gmem_off_tr,
+                KBinOp("<", KVar("gk"), k_dim_e), KVar(g_row_var), KVar(row_bound),
+                tensor_dtype, tile_rows, swz_mask_r, aligned_guard, thr, bk * r_chunks,
+            ),
+        ])]
+
+    # Fallback non-trailing contraction axis (`f32` SMEM or non-contiguous row axis):
     # Coalesced GMEM reads along the contiguous row/free axis (`row_idx_var` varies across adjacent threads),
     # transposed directly into SMEM `[row_idx_var, k_i]` with matching XOR swizzle (zero GMEM transpose!).
     is_i8_native = use_native_smem and (tensor_dtype == "i8")
@@ -1739,21 +1807,27 @@ def _resolve_nonscalar_expr(e: Expr, tp: TypedProgram, ns: _NonScalarEnv, depth:
 def _compute_km_envelope_smem_bytes(km: KernelModule) -> int:
     """Compute exact aligned SMEM byte footprint (both dynamic & static KDeclSmem)."""
     cur = 0
+    max_b = 0
     def _walk(stmts: List[KStmt]) -> None:
-        nonlocal cur
+        nonlocal cur, max_b
         for st in stmts:
             if isinstance(st, KDeclSmem):
                 eb = 1 if st.dtype in ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2") else (
                     2 if st.dtype in ("bf16", "f16") else 4
                 )
-                cur = ((cur + 127) & ~127) + st.stages * st.elems_per_stage * eb
+                slab_b = st.stages * st.elems_per_stage * eb
+                if getattr(st, "alias_offset_zero", False):
+                    max_b = max(max_b, slab_b)
+                else:
+                    cur = ((cur + 127) & ~127) + slab_b
+                    max_b = max(max_b, cur)
             elif isinstance(st, KLoop):
                 _walk(st.body)
             elif isinstance(st, KIf):
                 _walk(st.then_body)
                 _walk(st.else_body)
     _walk(km.body)
-    return max(int(km.launch.dynamic_smem_bytes), ((cur + 127) & ~127) if cur > 0 else 0)
+    return max(int(km.launch.dynamic_smem_bytes), ((max_b + 127) & ~127) if max_b > 0 else 0)
 
 
 def _mega_envelope_sched_candidates(sched: Dict[str, Any], envelope: Any) -> List[Dict[str, Any]]:
@@ -1768,10 +1842,12 @@ def _mega_envelope_sched_candidates(sched: Dict[str, Any], envelope: Any) -> Lis
     cands: List[Dict[str, Any]] = [base]
 
     # Candidate 2: adapt multi-warp TC-MMA / Pattern-4 warp counts to exactly `warps`
+    # For 256-thread (8-warp) CTAs, prefer 4x2 warps (better register pressure on 128x128 tiles!)
     tc_cand = dict(base)
     wm = 1
     wn = warps
-    for cand_wm in (2, 4, 1, 8):
+    wm_order = (4, 2, 1, 8) if warps == 8 else (2, 4, 1, 8)
+    for cand_wm in wm_order:
         if warps % cand_wm == 0:
             wm = cand_wm
             wn = warps // cand_wm
@@ -4947,13 +5023,21 @@ def _compute_dyn_smem_bytes(stmts: List[KStmt]) -> int:
     _lp1 = ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2")
     uses_typed = any(st.dtype in ("bf16", "f16") or st.dtype in _lp1 for st in dyn_decls)
     if not uses_typed:
-        return sum(st.stages * st.elems_per_stage for st in dyn_decls) * 4
+        seq_f = sum(st.stages * st.elems_per_stage for st in dyn_decls if not getattr(st, "alias_offset_zero", False))
+        ov_f = max((st.stages * st.elems_per_stage for st in dyn_decls if getattr(st, "alias_offset_zero", False)), default=0)
+        return max(seq_f, ov_f) * 4
     cur = 0
+    max_b = 0
     for st in dyn_decls:
-        cur = (cur + 15) & ~15
         eb = 1 if st.dtype in _lp1 else (2 if st.dtype in ("bf16", "f16") else 4)
-        cur += st.stages * st.elems_per_stage * eb
-    return cur
+        slab_b = st.stages * st.elems_per_stage * eb
+        if getattr(st, "alias_offset_zero", False):
+            max_b = max(max_b, slab_b)
+        else:
+            cur = (cur + 15) & ~15
+            cur += slab_b
+            max_b = max(max_b, cur)
+    return max_b
 
 
 def _snap_divisor(n: int, req: int) -> int:
@@ -5782,11 +5866,13 @@ def _lower_par2d(
             epi_out_dt = tp.output_map[p1_stores[0].target].dtype if can_smem_vec_epi else "f32"
 
             # Declare all dynamic SMEM slabs at top-level `km.body`
-            c_grid_specs: List[Tuple[ContractExpr, str, str, str, int, int, int, int, int, str, List[Expr], str, List[Expr], Optional[SwizzleSpec], Optional[SwizzleSpec], int, int]] = []
+            c_grid_specs: List[Tuple[ContractExpr, str, str, str, int, int, int, int, int, int, int, str, List[Expr], str, List[Expr], Optional[SwizzleSpec], Optional[SwizzleSpec], int, int, bool, bool]] = []
             for c in contracts:
                 ci = tp.contracts[c.node_id]
                 _, swp_mw, a_t, a_pref, b_t, b_pref = _resolve_2axis_contract(ci, m_var, n_var)
                 a_k_ax, b_k_ax = _resolve_contract_k_axes(ci, swp_mw)
+                a_shape_c = tp.input_map[a_t].shape
+                b_shape_c = tp.input_map[b_t].shape
                 dt_a = tp.input_map[a_t].dtype
                 dt_b = tp.input_map[b_t].dtype
                 is_1b = dt_a in _tc_1b_dtypes
@@ -5800,26 +5886,72 @@ def _lower_par2d(
                 swz_B = int(sched.get(f"{c.node_id}.swz_B", 0))
                 eff_B = min(swz_B, log2_kc) if use_native_smem else 0
                 swz_mask = ((1 << eff_B) - 1) if eff_B > 0 else 0
+
+                # Detect 128-bit cp.async + ldmatrix.trans fast path for transposed BF16/FP16 operands (NN/TN/TT/multi-contract):
+                # When `k_axis == rank - 2` and the trailing axis is the contiguous free dim (`m_var` / `n_var`),
+                # stage `[bk, bm]` / `[bk, bn]` directly in XOR-swizzled SMEM via 16B cp.async (zero bf16->f32->bf16!).
+                a_trans_smem = (
+                    target == "cuda"
+                    and use_native_smem
+                    and dt_a in ("bf16", "f16")
+                    and a_k_ax == len(a_shape_c) - 2
+                    and len(a_pref) >= 1
+                    and isinstance(a_pref[-1], VarRef) and a_pref[-1].name == m_var
+                    and all(m_var not in _free_vars_expr(px) for px in a_pref[:-1])
+                    and (bm % 8 == 0)
+                )
+                b_trans_smem = (
+                    target == "cuda"
+                    and use_native_smem
+                    and dt_b in ("bf16", "f16")
+                    and b_k_ax == len(b_shape_c) - 2
+                    and len(b_pref) >= 1
+                    and isinstance(b_pref[-1], VarRef) and b_pref[-1].name == n_var
+                    and all(n_var not in _free_vars_expr(px) for px in b_pref[:-1])
+                    and (bn % 8 == 0)
+                )
+                a_rchunks = bm // 8
+                b_rchunks = bn // 8
+                if a_trans_smem:
+                    log2_ac = a_rchunks.bit_length() - 1
+                    eff_Ba = min(swz_B, log2_ac)
+                    swz_mask_a = ((1 << eff_Ba) - 1) if eff_Ba > 0 else 0
+                    swz_a_spec = (
+                        SwizzleSpec(B=eff_Ba, M=3, S=log2_ac, slab_elems=bk * bm, width_bytes=16, active_lanes=min(8, bk), row_stride=bm)
+                        if eff_Ba > 0 else None
+                    )
+                else:
+                    swz_mask_a = swz_mask
+                    swz_a_spec = (
+                        SwizzleSpec(B=eff_B, M=shift16_c, S=log2_kc, slab_elems=bm * bk, width_bytes=16, active_lanes=min(8, bm), row_stride=bk)
+                        if eff_B > 0 else None
+                    )
+                if b_trans_smem:
+                    log2_bc = b_rchunks.bit_length() - 1
+                    eff_Bb = min(swz_B, log2_bc)
+                    swz_mask_b = ((1 << eff_Bb) - 1) if eff_Bb > 0 else 0
+                    swz_b_spec = (
+                        SwizzleSpec(B=eff_Bb, M=3, S=log2_bc, slab_elems=bk * bn, width_bytes=16, active_lanes=min(8, bk), row_stride=bn)
+                        if eff_Bb > 0 else None
+                    )
+                else:
+                    swz_mask_b = swz_mask
+                    swz_b_spec = (
+                        SwizzleSpec(B=eff_B, M=shift16_c, S=log2_kc, slab_elems=bn * bk, width_bytes=16, active_lanes=min(8, bn), row_stride=bk)
+                        if eff_B > 0 else None
+                    )
                 a_slab = bm * bk
                 b_slab = bn * bk
-                swz_a_spec = (
-                    SwizzleSpec(B=eff_B, M=shift16_c, S=log2_kc, slab_elems=a_slab, width_bytes=16, active_lanes=min(8, bm), row_stride=bk)
-                    if eff_B > 0 else None
-                )
-                swz_b_spec = (
-                    SwizzleSpec(B=eff_B, M=shift16_c, S=log2_kc, slab_elems=b_slab, width_bytes=16, active_lanes=min(8, bn), row_stride=bk)
-                    if eff_B > 0 else None
-                )
                 body.append(KDeclSmem(f"sA_{c.node_id}", smem_dt_a, elems_per_stage=a_slab, stages=stages, swizzle=swz_a_spec, dynamic=True))
                 body.append(KDeclSmem(f"sB_{c.node_id}", smem_dt_b, elems_per_stage=b_slab, stages=stages, swizzle=swz_b_spec, dynamic=True))
-                c_grid_specs.append((c, dt_a, dt_b, smem_dt_a, bk, k_chunks, shift16_c, swz_mask, int(sched.get(f"{c.node_id}.unroll", 1)), a_t, a_pref, b_t, b_pref, swz_a_spec, swz_b_spec, a_k_ax, b_k_ax))
+                c_grid_specs.append((c, dt_a, dt_b, smem_dt_a, bk, k_chunks, shift16_c, swz_mask_a, swz_mask_b, a_rchunks, b_rchunks, a_t, a_pref, b_t, b_pref, swz_a_spec, swz_b_spec, a_k_ax, b_k_ax, a_trans_smem, b_trans_smem))
 
             if can_smem_vec_epi:
-                body.append(KDeclSmem("sEpi", epi_out_dt, elems_per_stage=bm * bn, stages=1, dynamic=True))
+                body.append(KDeclSmem("sEpi", epi_out_dt, elems_per_stage=bm * bn, stages=1, dynamic=True, alias_offset_zero=True))
 
             # Precompute CTA-uniform alignment guards for 16B cp.async & 16B epilogue stores
             if use_native_smem:
-                for c, dt_a, dt_b, smem_dt_a, bk, k_chunks, shift16_c, swz_mask, unroll_c, a_t, a_pref, b_t, b_pref, swz_a_spec, swz_b_spec, a_k_ax, b_k_ax in c_grid_specs:
+                for c, dt_a, dt_b, smem_dt_a, bk, k_chunks, shift16_c, swz_mask_a, swz_mask_b, a_rchunks, b_rchunks, a_t, a_pref, b_t, b_pref, swz_a_spec, swz_b_spec, a_k_ax, b_k_ax, a_trans_smem, b_trans_smem in c_grid_specs:
                     ci = tp.contracts[c.node_id]
                     al_k_mask = (1 << shift16_c) - 1
                     k_dim_e = _k_dim_kexpr(ci.k_dim)
@@ -5832,6 +5964,15 @@ def _lower_par2d(
                                 KBinOp("==", KBinOp("&", k_dim_e, KLit(al_k_mask, "i32")), KLit(0, "i32")),
                             ),
                         ))
+                    elif a_trans_smem:
+                        body.append(KDeclScalar(
+                            f"al_a_{c.node_id}", "bool",
+                            KBinOp(
+                                "&&",
+                                KBinOp("==", KBinOp("&", KVar(f"(u64){a_t}"), KLit(15, "u64")), KLit(0, "u64")),
+                                KBinOp("==", KBinOp("&", KVar(m_bound), KLit(al_k_mask, "i32")), KLit(0, "i32")),
+                            ),
+                        ))
                     if b_k_ax == len(tp.input_map[b_t].shape) - 1:
                         body.append(KDeclScalar(
                             f"al_b_{c.node_id}", "bool",
@@ -5839,6 +5980,15 @@ def _lower_par2d(
                                 "&&",
                                 KBinOp("==", KBinOp("&", KVar(f"(u64){b_t}"), KLit(15, "u64")), KLit(0, "u64")),
                                 KBinOp("==", KBinOp("&", k_dim_e, KLit(al_k_mask, "i32")), KLit(0, "i32")),
+                            ),
+                        ))
+                    elif b_trans_smem:
+                        body.append(KDeclScalar(
+                            f"al_b_{c.node_id}", "bool",
+                            KBinOp(
+                                "&&",
+                                KBinOp("==", KBinOp("&", KVar(f"(u64){b_t}"), KLit(15, "u64")), KLit(0, "u64")),
+                                KBinOp("==", KBinOp("&", KVar(n_bound), KLit(al_k_mask, "i32")), KLit(0, "i32")),
                             ),
                         ))
             if can_reg_pack_epi:
@@ -5866,14 +6016,15 @@ def _lower_par2d(
             # Build per-tile execution body (reused directly for row/swizzle or inside persistent loop)
             def _build_tile_exec() -> List[KStmt]:
                 tstmts: List[KStmt] = []
-                for c, dt_a, dt_b, smem_dt_a, bk, k_chunks, shift16_c, swz_mask, unroll_c, a_t, a_pref, b_t, b_pref, swz_a_spec, swz_b_spec, a_k_ax, b_k_ax in c_grid_specs:
+                for c, dt_a, dt_b, smem_dt_a, bk, k_chunks, shift16_c, swz_mask_a, swz_mask_b, a_rchunks, b_rchunks, a_t, a_pref, b_t, b_pref, swz_a_spec, swz_b_spec, a_k_ax, b_k_ax, a_trans_smem, b_trans_smem in c_grid_specs:
                     ci = tp.contracts[c.node_id]
+                    unroll_c = int(sched.get(f"{c.node_id}.unroll", 1))
                     a_pref_k = _lower_prefix_kexprs(a_pref, tp, {m_var: KVar("gm")}, fast_math)
                     b_pref_k = _lower_prefix_kexprs(b_pref, tp, {n_var: KVar("gn")}, fast_math)
                     a_shape = tp.input_map[a_t].shape
                     b_shape = tp.input_map[b_t].shape
                     smem_dt_b_c = dt_b if use_native_smem else "f32"
-                    uses_async_c = use_native_smem and (a_k_ax == len(a_shape) - 1 or b_k_ax == len(b_shape) - 1)
+                    uses_async_c = use_native_smem and (a_k_ax == len(a_shape) - 1 or a_trans_smem or b_k_ax == len(b_shape) - 1 or b_trans_smem)
                     acc_name = f"acc_{c.node_id}"
                     acc_dt = "i32" if dt_a == "i8" else "f32"
                     acc_zero = KLit(0, "i32") if dt_a == "i8" else KLit(0.0, "f32")
@@ -5920,8 +6071,9 @@ def _lower_par2d(
                                 row_base_var="m_base", row_bound=m_bound, g_row_var="gm",
                                 k0_expr=k0_e, k_dim=ci.k_dim, swz=swz_a_spec, smem_dtype=smem_dt_a,
                                 use_native_smem=use_native_smem, k_chunks=k_chunks, shift16_c=shift16_c,
-                                swz_mask=swz_mask, aligned_guard=f"al_a_{c.node_id}",
+                                swz_mask=swz_mask_a, aligned_guard=f"al_a_{c.node_id}",
                                 use_fast_unpred=True, row_idx_var="r_i",
+                                trans_smem=a_trans_smem, r_chunks=a_rchunks, swz_mask_r=swz_mask_a,
                             )
                             + _build_smem_tile_load_gpu(
                                 buf_name=f"sB_{c.node_id}", slot_expr=slot_e,
@@ -5930,8 +6082,9 @@ def _lower_par2d(
                                 row_base_var="n_base", row_bound=n_bound, g_row_var="gn",
                                 k0_expr=k0_e, k_dim=ci.k_dim, swz=swz_b_spec, smem_dtype=smem_dt_b_c,
                                 use_native_smem=use_native_smem, k_chunks=k_chunks, shift16_c=shift16_c,
-                                swz_mask=swz_mask, aligned_guard=f"al_b_{c.node_id}",
+                                swz_mask=swz_mask_b, aligned_guard=f"al_b_{c.node_id}",
                                 use_fast_unpred=True, row_idx_var="c_i",
+                                trans_smem=b_trans_smem, r_chunks=b_rchunks, swz_mask_r=swz_mask_b,
                             )
                         )
 
@@ -5956,19 +6109,21 @@ def _lower_par2d(
                             warp_n_off=KBinOp("*", KVar("wn_id"), KLit(wn_dim, "i32")),
                             slot_a=slot_e, slot_b=slot_e,
                             mma_m=mma_m, mma_n=mma_n, mma_k=mma_k,
-                            swz_mask_a=swz_mask, swz_mask_b=swz_mask,
+                            swz_mask_a=swz_mask_a, swz_mask_b=swz_mask_b,
                             use_ldmatrix=use_native_smem,
                             frag_reuse=frag_reuse,
                             unroll_k=unroll_c,
                             warp_size=(64 if use_cdna_p3 else 32),
                             warps_m=warps_m,
                             warps_n=warps_n,
+                            trans_b=b_trans_smem,
+                            trans_a=a_trans_smem,
                             dtype_b=(dt_b if dt_b != dt_a else None),
                             use_cdna_mfma=use_cdna_p3,
                             use_ldmatrix_x4_pingpong=(
                                 (target == "cuda")
                                 and use_native_smem
-                                and wm_tiles == 1
+                                and (wm_tiles == 1 or wn_tiles >= 8)
                                 and wn_tiles >= 2
                                 and (wn_tiles % 2 == 0)
                                 and mma_k == 16
@@ -6017,6 +6172,10 @@ def _lower_par2d(
                         if uses_async_c:
                             pipe_stmts.append(KAsyncWait(0))
                         tstmts.append(KIf(KBinOp(">", KVar(f"nk_cnt_{c.node_id}"), KLit(0, "i32")), uniformity="ctaUniform", then_body=pipe_stmts))
+
+                if can_smem_vec_epi:
+                    # Ensure all warps have finished reading sA/sB and drained cp.async before reusing offset-0 SMEM for sEpi!
+                    tstmts.append(KCtaBarrier())
 
                 # Multi-warp fragment epilogue over (_tm, _tn) in [0..wm_tiles) x [0..wn_tiles)
                 frag_coords = [

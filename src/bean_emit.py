@@ -1788,12 +1788,19 @@ def _emit_gpu(
     if is_tile:
         all_smem_decls = _collect_all_smem_decls(effective_body)
         smem_align = 128 if (uses_v03_ptx or any(st.swizzle is not None for st in all_smem_decls)) else 16
+        max_smem_bytes = 0
         for st in all_smem_decls:
             smem_dtypes[st.name] = st.dtype
-            dyn_cursor = (dyn_cursor + (smem_align - 1)) & ~(smem_align - 1)
-            smem_offsets[st.name] = (dyn_cursor, st.elems_per_stage)
-            dyn_cursor += st.stages * st.elems_per_stage * _smem_elem_bytes(st.dtype)
-        _device_tile_opts["_computed_smem_bytes"] = ((dyn_cursor + (smem_align - 1)) & ~(smem_align - 1)) if dyn_cursor > 0 else 0
+            slab_b = st.stages * st.elems_per_stage * _smem_elem_bytes(st.dtype)
+            if getattr(st, "alias_offset_zero", False):
+                smem_offsets[st.name] = (0, st.elems_per_stage)
+                max_smem_bytes = max(max_smem_bytes, slab_b)
+            else:
+                dyn_cursor = (dyn_cursor + (smem_align - 1)) & ~(smem_align - 1)
+                smem_offsets[st.name] = (dyn_cursor, st.elems_per_stage)
+                dyn_cursor += slab_b
+                max_smem_bytes = max(max_smem_bytes, dyn_cursor)
+        _device_tile_opts["_computed_smem_bytes"] = ((max_smem_bytes + (smem_align - 1)) & ~(smem_align - 1)) if max_smem_bytes > 0 else 0
         _device_tile_opts["_computed_smem_align"] = smem_align
     else:
         dyn_decls = [st for st in effective_body if isinstance(st, KDeclSmem) and st.dynamic]
@@ -1803,7 +1810,9 @@ def _emit_gpu(
                 smem_dtypes[st.name] = st.dtype
                 if st.dynamic:
                     has_dyn_smem = True
-                    if uses_typed_dyn_smem:
+                    if getattr(st, "alias_offset_zero", False):
+                        smem_offsets[st.name] = (0, st.elems_per_stage)
+                    elif uses_typed_dyn_smem:
                         # 16-byte aligned byte offsets for native low-precision & mixed dynamic SMEM
                         dyn_cursor = (dyn_cursor + 15) & ~15
                         smem_offsets[st.name] = (dyn_cursor, st.elems_per_stage)
@@ -2013,6 +2022,7 @@ def _emit_gpu(
                 use_reg_a = bool(st.reg_a_array) or bool(getattr(st, "reg_a_from_f32_acc", None))
                 reg_a_f32 = getattr(st, "reg_a_from_f32_acc", None)
                 use_x4_pp = bool(getattr(st, "use_ldmatrix_x4_pingpong", False))
+                trans_a = bool(getattr(st, "trans_a", False))
                 trans_b = bool(st.trans_b)
                 dt_b = st.dtype_b or st.dtype
                 if not use_reg_a:
@@ -2025,7 +2035,7 @@ def _emit_gpu(
                 sb_base = f"({_emit_kexpr(st.slot_b, smem_offsets, True)}) * {stride_b} + " if st.slot_b is not None else ""
                 mo = _emit_kexpr(st.warp_m_off, smem_offsets, True)
                 no = _emit_kexpr(st.warp_n_off, smem_offsets, True)
-                sa, sb, bk, bn = st.smem_a, st.smem_b, st.bk, st.bn
+                sa, sb, bm, bk, bn = st.smem_a, st.smem_b, st.bm, st.bk, st.bn
                 wm_t, wn_t = st.wm_tiles, st.wn_tiles
                 mk = st.mma_k
                 swz_a, swz_b = st.swz_mask_a, st.swz_mask_b
@@ -2045,7 +2055,7 @@ def _emit_gpu(
                             return f"({r_sym}) * {stride_e} + (((({k_sym}) >> 4) ^ (({r_sym}) & {swz_m})) << 4) + (({k_sym}) & 15)"
                         return f"({r_sym}) * {stride_e} + ({k_sym})"
 
-                    use_cdna_fp8 = is_rocm and getattr(st, "use_cdna_mfma", False) and (not is_i8_mma) and (not use_reg_a) and (not trans_b) and (wn_t >= 2) and (wn_t % 2 == 0) and (st.warp_size == 64)
+                    use_cdna_fp8 = is_rocm and getattr(st, "use_cdna_mfma", False) and (not is_i8_mma) and (not use_reg_a) and (not trans_a) and (not trans_b) and (wn_t >= 2) and (wn_t % 2 == 0) and (st.warp_size == 64)
                     if st.unroll_k > 1:
                         lines.append(f"{pad}#pragma unroll {st.unroll_k}")
                     lines.append(f"{pad}for (int __ks = 0; __ks < {bk}; __ks += 32) {{")
@@ -2214,6 +2224,7 @@ def _emit_gpu(
                     and getattr(st, "use_cdna_mfma", False)
                     and mk == 16
                     and (not use_reg_a)
+                    and (not trans_a)
                     and (not trans_b)
                     and wn_t >= 2
                     and (wn_t % 2 == 0)
@@ -2265,7 +2276,7 @@ def _emit_gpu(
                     a_regs = 4 if mk == 16 else 2
                     b_regs = 2 if mk == 16 else 1
                     use_x4_branch = (
-                        use_x4_pp and wm_t == 1 and wn_t >= 2 and (wn_t % 2 == 0)
+                        use_x4_pp and (wm_t == 1 or wn_t >= 8) and wn_t >= 2 and (wn_t % 2 == 0)
                         and mk == 16 and st.smem_dtype in ("bf16", "f16") and st.use_ldmatrix
                     )
                     lines.append(f"{pad}  unsigned int __fA[{wm_t}][{a_regs}];")
@@ -2286,6 +2297,21 @@ def _emit_gpu(
                             if mk == 16:
                                 lines.append(f"{pad}  __fA[0][2] = {reg_a}[__kt][2];")
                                 lines.append(f"{pad}  __fA[0][3] = {reg_a}[__kt][3];")
+                    elif trans_a and st.smem_dtype in ("bf16", "f16") and st.use_ldmatrix:
+                        # Row-major sA[bk, bm] transposed directly into MMA A-fragments via ldmatrix.m8n8.x{4,2}.trans!
+                        lines.append(f"{pad}  #pragma unroll")
+                        lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
+                        if mk == 16:
+                            lines.append(f"{pad}    int __rA = __ks + ((lane >> 4) << 3) + (lane & 7);")
+                            lines.append(f"{pad}    int __m8A = (__mo >> 3) + __tm * 2 + ((lane >> 3) & 1);")
+                            m8a_swz = f"(__m8A ^ (__rA & {swz_a}))" if swz_a > 0 else "__m8A"
+                            lines.append(f"{pad}    bean_ldmatrix_x4_trans(__fA[__tm], &{sa}[{sa_base}__rA * {bm} + ({m8a_swz} << 3)]);")
+                        else:
+                            lines.append(f"{pad}    int __rA = __ks + (lane & 7);")
+                            lines.append(f"{pad}    int __m8A = (__mo >> 3) + __tm * 2 + ((lane >> 3) & 1);")
+                            m8a_swz = f"(__m8A ^ (__rA & {swz_a}))" if swz_a > 0 else "__m8A"
+                            lines.append(f"{pad}    bean_ldmatrix_x2_trans(__fA[__tm], &{sa}[{sa_base}__rA * {bm} + ({m8a_swz} << 3)]);")
+                        lines.append(f"{pad}  }}")
                     elif st.smem_dtype in ("bf16", "f16") and st.use_ldmatrix:
                         lines.append(f"{pad}  #pragma unroll")
                         lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
@@ -2303,11 +2329,18 @@ def _emit_gpu(
                         lines.append(f"{pad}  #pragma unroll")
                         lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
                         lines.append(f"{pad}    int __r0 = __mo + __tm * 16 + mg, __r1 = __r0 + 8;")
-                        lines.append(f"{pad}    __fA[__tm][0] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__ks + 2 * mt', swz_a))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__ks + 2 * mt + 1', swz_a))});")
-                        lines.append(f"{pad}    __fA[__tm][1] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__ks + 2 * mt', swz_a))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__ks + 2 * mt + 1', swz_a))});")
-                        if mk == 16:
-                            lines.append(f"{pad}    __fA[__tm][2] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__ks + 2 * mt + 8', swz_a))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__ks + 2 * mt + 9', swz_a))});")
-                            lines.append(f"{pad}    __fA[__tm][3] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__ks + 2 * mt + 8', swz_a))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__ks + 2 * mt + 9', swz_a))});")
+                        if trans_a:
+                            lines.append(f"{pad}    __fA[__tm][0] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__ks + 2 * mt', '__r0', swz_a, bm))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__ks + 2 * mt + 1', '__r0', swz_a, bm))});")
+                            lines.append(f"{pad}    __fA[__tm][1] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__ks + 2 * mt', '__r1', swz_a, bm))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__ks + 2 * mt + 1', '__r1', swz_a, bm))});")
+                            if mk == 16:
+                                lines.append(f"{pad}    __fA[__tm][2] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__ks + 2 * mt + 8', '__r0', swz_a, bm))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__ks + 2 * mt + 9', '__r0', swz_a, bm))});")
+                                lines.append(f"{pad}    __fA[__tm][3] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__ks + 2 * mt + 8', '__r1', swz_a, bm))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__ks + 2 * mt + 9', '__r1', swz_a, bm))});")
+                        else:
+                            lines.append(f"{pad}    __fA[__tm][0] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__ks + 2 * mt', swz_a))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__ks + 2 * mt + 1', swz_a))});")
+                            lines.append(f"{pad}    __fA[__tm][1] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__ks + 2 * mt', swz_a))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__ks + 2 * mt + 1', swz_a))});")
+                            if mk == 16:
+                                lines.append(f"{pad}    __fA[__tm][2] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__ks + 2 * mt + 8', swz_a))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__ks + 2 * mt + 9', swz_a))});")
+                                lines.append(f"{pad}    __fA[__tm][3] = {pack_fn}({_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__ks + 2 * mt + 8', swz_a))}, {_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__ks + 2 * mt + 9', swz_a))});")
                         lines.append(f"{pad}  }}")
 
                     if use_x4_branch:
@@ -2339,12 +2372,23 @@ def _emit_gpu(
                         _emit_x4_load_lines("__tp + 1", "(__tp + 1) & 1", f"{pad}      ")
                         lines.append(f"{pad}    }}")
                         lines.append(f"{pad}    int __cur = __tp & 1;")
-                        lines.append(f'{pad}    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
-                        lines.append(f'{pad}        : "+f"({acc}[0][2 * __tp][0]), "+f"({acc}[0][2 * __tp][1]), "+f"({acc}[0][2 * __tp][2]), "+f"({acc}[0][2 * __tp][3])')
-                        lines.append(f'{pad}        : "r"(__fA[0][0]), "r"(__fA[0][1]), "r"(__fA[0][2]), "r"(__fA[0][3]), "r"(__kv[__cur][0]), "r"(__kv[__cur][1]));')
-                        lines.append(f'{pad}    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
-                        lines.append(f'{pad}        : "+f"({acc}[0][2 * __tp + 1][0]), "+f"({acc}[0][2 * __tp + 1][1]), "+f"({acc}[0][2 * __tp + 1][2]), "+f"({acc}[0][2 * __tp + 1][3])')
-                        lines.append(f'{pad}        : "r"(__fA[0][0]), "r"(__fA[0][1]), "r"(__fA[0][2]), "r"(__fA[0][3]), "r"(__kv[__cur][2]), "r"(__kv[__cur][3]));')
+                        if wm_t == 1:
+                            lines.append(f'{pad}    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                            lines.append(f'{pad}        : "+f"({acc}[0][2 * __tp][0]), "+f"({acc}[0][2 * __tp][1]), "+f"({acc}[0][2 * __tp][2]), "+f"({acc}[0][2 * __tp][3])')
+                            lines.append(f'{pad}        : "r"(__fA[0][0]), "r"(__fA[0][1]), "r"(__fA[0][2]), "r"(__fA[0][3]), "r"(__kv[__cur][0]), "r"(__kv[__cur][1]));')
+                            lines.append(f'{pad}    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                            lines.append(f'{pad}        : "+f"({acc}[0][2 * __tp + 1][0]), "+f"({acc}[0][2 * __tp + 1][1]), "+f"({acc}[0][2 * __tp + 1][2]), "+f"({acc}[0][2 * __tp + 1][3])')
+                            lines.append(f'{pad}        : "r"(__fA[0][0]), "r"(__fA[0][1]), "r"(__fA[0][2]), "r"(__fA[0][3]), "r"(__kv[__cur][2]), "r"(__kv[__cur][3]));')
+                        else:
+                            lines.append(f"{pad}    #pragma unroll")
+                            lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
+                            lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                            lines.append(f'{pad}          : "+f"({acc}[__tm][2 * __tp][0]), "+f"({acc}[__tm][2 * __tp][1]), "+f"({acc}[__tm][2 * __tp][2]), "+f"({acc}[__tm][2 * __tp][3])')
+                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__kv[__cur][0]), "r"(__kv[__cur][1]));')
+                            lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                            lines.append(f'{pad}          : "+f"({acc}[__tm][2 * __tp + 1][0]), "+f"({acc}[__tm][2 * __tp + 1][1]), "+f"({acc}[__tm][2 * __tp + 1][2]), "+f"({acc}[__tm][2 * __tp + 1][3])')
+                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__kv[__cur][2]), "r"(__kv[__cur][3]));')
+                            lines.append(f"{pad}    }}")
                         lines.append(f"{pad}  }}")
                     else:
                         if trans_b and st.smem_dtype in ("bf16", "f16") and st.use_ldmatrix:
@@ -2426,8 +2470,12 @@ def _emit_gpu(
                     lines.append(f"{pad}    #pragma unroll")
                     lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
                     lines.append(f"{pad}      int __r0 = __mo + __tm * 16 + mg, __r1 = __r0 + 8;")
-                    lines.append(f"{pad}      __va0[__tm] = {_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__k_cur', swz_a))};")
-                    lines.append(f"{pad}      __va1[__tm] = {_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__k_cur', swz_a))};")
+                    if trans_a:
+                        lines.append(f"{pad}      __va0[__tm] = {_rd_f32(sa, sa_base, _swz_elem_idx('__k_cur', '__r0', swz_a, bm))};")
+                        lines.append(f"{pad}      __va1[__tm] = {_rd_f32(sa, sa_base, _swz_elem_idx('__k_cur', '__r1', swz_a, bm))};")
+                    else:
+                        lines.append(f"{pad}      __va0[__tm] = {_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__k_cur', swz_a))};")
+                        lines.append(f"{pad}      __va1[__tm] = {_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__k_cur', swz_a))};")
                     lines.append(f"{pad}    }}")
                 lines.append(f"{pad}    #pragma unroll")
                 lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
@@ -2563,9 +2611,43 @@ def _emit_gpu(
                     else:
                         lines.append(f"{pad}reinterpret_cast<unsigned int*>({st.tensor} + {base})[{vidx}] = {p4[0]};")
                 elif st.dtype in ("bf16", "f16"):
-                    vt = "uint4" if st.vec_width == 8 else ("uint2" if st.vec_width == 4 else "unsigned int")
-                    mk = f"bean_pack_{st.dtype}x{st.vec_width}"
-                    lines.append(f"{pad}reinterpret_cast<{vt}*>({st.tensor} + {base})[{vidx}] = {mk}({vs});")
+                    # Direct 128-bit SMEM->GMEM uint4 copy when all 8 vals are contiguous KLoadSmem of exact same dtype
+                    direct_smem_u4: Optional[str] = None
+                    if (
+                        st.vec_width == 8
+                        and len(st.vals) == 8
+                        and all(
+                            isinstance(v, KLoadSmem) and v.slot_expr is None and v.swizzle is None
+                            and v.buf_name == st.vals[0].buf_name and smem_dtypes.get(v.buf_name) == st.dtype
+                            for v in st.vals
+                        )
+                    ):
+                        v0_ix = st.vals[0].idx_expr
+                        if (
+                            isinstance(v0_ix, KBinOp) and v0_ix.op == "+"
+                            and isinstance(v0_ix.lhs, KBinOp) and v0_ix.lhs.op == "*"
+                            and isinstance(v0_ix.lhs.rhs, KLit) and isinstance(v0_ix.lhs.rhs.value, int) and (v0_ix.lhs.rhs.value % 8 == 0)
+                            and isinstance(v0_ix.rhs, KBinOp) and v0_ix.rhs.op == "+"
+                            and isinstance(v0_ix.rhs.lhs, KBinOp) and v0_ix.rhs.lhs.op == "<<"
+                            and isinstance(v0_ix.rhs.lhs.rhs, KLit) and isinstance(v0_ix.rhs.lhs.rhs.value, int) and (v0_ix.rhs.lhs.rhs.value >= 3)
+                            and isinstance(v0_ix.rhs.rhs, KLit) and v0_ix.rhs.rhs.value == 0
+                            and all(
+                                isinstance(st.vals[li].idx_expr, KBinOp) and st.vals[li].idx_expr.op == "+"
+                                and st.vals[li].idx_expr.lhs == v0_ix.lhs
+                                and isinstance(st.vals[li].idx_expr.rhs, KBinOp) and st.vals[li].idx_expr.rhs.op == "+"
+                                and st.vals[li].idx_expr.rhs.lhs == v0_ix.rhs.lhs
+                                and isinstance(st.vals[li].idx_expr.rhs.rhs, KLit) and st.vals[li].idx_expr.rhs.rhs.value == li
+                                for li in range(8)
+                            )
+                        ):
+                            sm_base_c = _emit_kexpr(KBinOp("+", v0_ix.lhs, v0_ix.rhs.lhs), smem_offsets, True)
+                            direct_smem_u4 = f"*reinterpret_cast<const uint4*>(&{st.vals[0].buf_name}[{sm_base_c}])"
+                    if direct_smem_u4 is not None:
+                        lines.append(f"{pad}reinterpret_cast<uint4*>({st.tensor} + {base})[{vidx}] = {direct_smem_u4};")
+                    else:
+                        vt = "uint4" if st.vec_width == 8 else ("uint2" if st.vec_width == 4 else "unsigned int")
+                        mk = f"bean_pack_{st.dtype}x{st.vec_width}"
+                        lines.append(f"{pad}reinterpret_cast<{vt}*>({st.tensor} + {base})[{vidx}] = {mk}({vs});")
                 else:
                     vt = "float4" if st.vec_width == 4 else "float2"
                     mk = "make_float4" if st.vec_width == 4 else "make_float2"

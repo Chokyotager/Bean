@@ -181,17 +181,23 @@ class MegaEnvelope:
             reasons.append(f"CTA threads_per_cta={thr} != envelope.block_threads={self.block_threads}")
 
         # Sum all SMEM declarations (both dynamic & static carved into caller smem_base)
-        smem_bytes = 0
+        smem_cur = 0
+        smem_max = 0
         est_regs = 24
 
         def _walk(stmts: List[KStmt]) -> None:
-            nonlocal smem_bytes, est_regs
+            nonlocal smem_cur, smem_max, est_regs
             for st in stmts:
                 if isinstance(st, KDeclSmem):
                     eb = 1 if st.dtype in ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2") else (
                         2 if st.dtype in ("bf16", "f16") else 4
                     )
-                    smem_bytes = ((smem_bytes + 127) & ~127) + st.stages * st.elems_per_stage * eb
+                    slab_b = st.stages * st.elems_per_stage * eb
+                    if getattr(st, "alias_offset_zero", False):
+                        smem_max = max(smem_max, slab_b)
+                    else:
+                        smem_cur = ((smem_cur + 127) & ~127) + slab_b
+                        smem_max = max(smem_max, smem_cur)
                 elif isinstance(st, KDeclScalar):
                     est_regs += 2 if st.dtype == "u64" else 1
                 elif isinstance(st, KDeclArray):
@@ -200,7 +206,10 @@ class MegaEnvelope:
                         tot *= max(1, int(d))
                     est_regs += tot
                 elif isinstance(st, KTcMmaGrid):
-                    est_regs += st.wm_tiles * st.wn_tiles * 4 + 16
+                    # Accumulators are already counted in KDeclArray; add only fragment buffers (__fA + __fB/__kv)
+                    a_r = st.wm_tiles * (4 if st.mma_k == 16 else 2)
+                    b_r = 8 if getattr(st, "use_ldmatrix_x4_pingpong", False) and (st.wm_tiles == 1 or st.wn_tiles >= 8) else st.wn_tiles * (2 if st.mma_k == 16 else 1)
+                    est_regs += a_r + b_r
                 elif isinstance(st, KTcMmaTile):
                     est_regs += 16
                 elif isinstance(st, KLoop):
@@ -210,7 +219,7 @@ class MegaEnvelope:
                     _walk(st.else_body)
 
         _walk(km.body)
-        smem_bytes = max(int(km.launch.dynamic_smem_bytes), ((smem_bytes + 127) & ~127) if smem_bytes > 0 else 0)
+        smem_bytes = max(int(km.launch.dynamic_smem_bytes), ((smem_max + 127) & ~127) if smem_max > 0 else 0)
         est_regs = min(255, max(24, est_regs))
 
         if smem_bytes > self.max_smem_bytes:

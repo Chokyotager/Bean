@@ -1238,6 +1238,8 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False, ptr_dtypes: Opti
             f"{_kexpr_to_lean(st.warp_n_off, prefer_512, ptr_dtypes)} {st.warp_size})"
         )
     if isinstance(st, kir_mod.KTcMmaGrid):
+        if bool(getattr(st, "trans_a", False)):
+            raise ValueError("Unsupported KTcMmaGrid trans_a=True in strict_v1 (fail-closed)")
         sl_a = _lean_opt(None if st.slot_a is None else _kexpr_to_lean(st.slot_a, prefer_512, ptr_dtypes))
         sl_b = _lean_opt(None if st.slot_b is None else _kexpr_to_lean(st.slot_b, prefer_512, ptr_dtypes))
         dt_b = _lean_opt(None if not getattr(st, "dtype_b", "") else _dtype_to_lean(st.dtype_b))
