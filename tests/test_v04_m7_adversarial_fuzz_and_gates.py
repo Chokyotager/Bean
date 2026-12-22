@@ -305,30 +305,103 @@ class TestV04M7AdversarialMegaFuzz(unittest.TestCase):
         self.assertEqual(min_b.minimized_counts["tasks"], 2)
         self.assertEqual(min_b.minimized_counts["deps"], 1)
         self.assertEqual(min_b.minimized_counts["counters"], 1)
-        self.assertEqual(min_b.minimized_counts["accesses"], 0)
+        # Hardened P0-1 validator requires per-task memory access coverage (deleted accesses are rejected!),
+        # so 2 tasks retain 2 minimal accesses (1 per task) rather than 0.
+        self.assertEqual(min_b.minimized_counts["accesses"], 2)
         prod_lean_b = verify_mega_cert_lean(min_b.minimized_cert, timeout_s=60.0)
         self.assertFalse(prod_lean_b.passed, "Production Lean MegaSound MUST reject minimized fence counterexample!")
 
     # ------------------------------------------------------------------
-    # Test 6: Watchdog timeout enforcement
+    # Test 6: Watchdog timeout & infrastructure exception classification (P1-6)
     # ------------------------------------------------------------------
-    def test_6_watchdog_timeout_enforcement(self) -> None:
+    def test_6_watchdog_timeout_and_infra_error_classification(self) -> None:
         base = generate_valid_mega_cert(random.Random(606), num_stages=2, tiles_per_stage=2, num_layers=1)
 
+        # 6a. Hanging validator -> watchdog_timeout (NEVER verified_rejected, NEVER inflates kill_rate!)
         def hanging_validator(_cert: MegaCertSpec) -> tuple[bool, str]:
             time.sleep(0.5)
             return True, ""
 
-        engine = MegaFuzzEngine(
+        engine_to = MegaFuzzEngine(
             seed=606,
             timeout_s_per_case=0.05,
             use_lean=False,
             validator_fn=hanging_validator,
         )
-        res = engine.evaluate_case(0, base, ("missing_task",))
-        self.assertEqual(res.outcome, "watchdog_timeout")
-        self.assertIsNone(res.validator_accepted)
-        self.assertIn("timeout", res.validator_error.lower())
+        res_to = engine_to.evaluate_case(0, base, ("missing_task",))
+        self.assertEqual(res_to.outcome, "watchdog_timeout")
+        self.assertIsNone(res_to.validator_accepted)
+        self.assertIn("timeout", res_to.validator_error.lower())
+
+        rep_to = engine_to.run_campaign(budget=3, include_noop_probes=False)
+        self.assertEqual(rep_to.verified_rejected, 0)
+        self.assertGreaterEqual(rep_to.watchdog_timeouts, 2)
+        self.assertEqual(rep_to.kill_rate, 0.0)
+
+        # 6b. Crashing validator -> infra_error (NEVER verified_rejected, NEVER inflates kill_rate!)
+        def crashing_validator(_cert: MegaCertSpec) -> tuple[bool, str]:
+            raise RuntimeError("simulated validator crash")
+
+        engine_err = MegaFuzzEngine(
+            seed=606,
+            timeout_s_per_case=5.0,
+            use_lean=False,
+            validator_fn=crashing_validator,
+        )
+        res_err = engine_err.evaluate_case(0, base, ("missing_task",))
+        self.assertEqual(res_err.outcome, "infra_error")
+        self.assertIsNone(res_err.validator_accepted)
+        self.assertIn("simulated validator crash", res_err.validator_error)
+
+        rep_err = engine_err.run_campaign(budget=3, include_noop_probes=False)
+        self.assertEqual(rep_err.verified_rejected, 0)
+        self.assertGreaterEqual(rep_err.infra_errors, 2)
+        self.assertEqual(rep_err.kill_rate, 0.0)
+
+        # 6c. Genuine Lean subprocess timeout (0.001s) -> watchdog_timeout (NEVER verified_rejected!)
+        engine_lean_to = MegaFuzzEngine(seed=606, timeout_s_per_case=0.001, use_lean=True)
+        res_lean_to = engine_lean_to.evaluate_case(0, base, ("missing_task",))
+        self.assertEqual(
+            res_lean_to.outcome,
+            "watchdog_timeout",
+            f"Genuine Lean timeout MUST classify as watchdog_timeout, got {res_lean_to.outcome} ({res_lean_to.validator_error})",
+        )
+        self.assertIsNone(res_lean_to.validator_accepted)
+
+        # 6d. Real-emitted-CUDA & joint certificate adversarial suite (P0-1 + P1-6)
+        from bean_mega_ir import BufferBinding, MegaBuffer, MegaEdge, MegaGraph, MegaLayerLoop, MegaNode
+        from bean_sched import MegaEnvelope
+        from bean_fuzz import run_real_cuda_mega_adversarial_suite
+
+        src_a = "bean s_a(X: f32[B, D]) -> (T: f32[B, D]) { par b in 0..B { par d in 0..D { T[b, d] := X[b, d] * 2.0 } } }"
+        src_b = "bean s_b(T: f32[B, D]) -> (Y: f32[B, D]) { par b in 0..B { par d in 0..D { Y[b, d] := T[b, d] + 1.0 } } }"
+        g = MegaGraph(
+            name="fuzz_real_cuda",
+            buffers=[
+                MegaBuffer("X", "f32", ("B", "D"), kind="input", owner="caller"),
+                MegaBuffer("T", "f32", ("B", "D"), kind="scratch", owner="megakernel"),
+                MegaBuffer("Y", "f32", ("B", "D"), kind="output", owner="caller"),
+            ],
+            nodes=[
+                MegaNode("n0", "s_a", bean_source=src_a, grid_dims=("auto", "auto", "auto"),
+                         input_bindings={"X": BufferBinding("X", 0)}, output_bindings={"T": BufferBinding("T", 1)},
+                         dim_bindings={"B": "B", "D": "D"}, stage=0, layer_scoped=True),
+                MegaNode("n1", "s_b", bean_source=src_b, grid_dims=("auto", "auto", "auto"),
+                         input_bindings={"T": BufferBinding("T", 1)}, output_bindings={"Y": BufferBinding("Y", 1)},
+                         dim_bindings={"B": "B", "D": "D"}, stage=1, layer_scoped=True),
+            ],
+            edges=[MegaEdge("e0", "n0", "n1", "tile_dep", "T", 1)],
+            dim_args=("B", "D", "NUM_LAYERS"),
+            layer_loops=[MegaLayerLoop("lp", "NUM_LAYERS", ("n0", "n1"), "layer", (), (), "X", "Y")],
+        )
+        env = MegaEnvelope.for_arch("sm_86", block_threads=128, max_regs=128, max_smem_bytes=49152)
+        suite = run_real_cuda_mega_adversarial_suite(g, {"B": 2, "D": 32, "NUM_LAYERS": 2}, env, num_ctas=4)
+        self.assertTrue(suite["baseline_accepted"], suite["outcomes"])
+        self.assertEqual(suite["soundness_counterexamples"], 0, suite["outcomes"])
+        self.assertEqual(suite["watchdog_timeouts"], 0, suite["outcomes"])
+        self.assertEqual(suite["infra_errors"], 0, suite["outcomes"])
+        self.assertAlmostEqual(suite["kill_rate"], 1.0)
+        self.assertGreaterEqual(suite["verified_rejected"], 7)
 
     # ------------------------------------------------------------------
     # Test 7: Full `run_mega_fuzz_campaign` (Structural & Real Lean 4)

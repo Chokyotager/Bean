@@ -70,13 +70,21 @@ bean llama_linear_resid(X: f32[B, K], W: f32[N, K], R: f32[B, N]) -> (Y: f32[B, 
 """
 
 ROPE_APPLY_BEAN = """
-bean llama_rope(X: f32[B, D], Cos: f32[D], Sin: f32[D]) -> (Y: f32[B, D]) {
+bean llama_rope(
+    X: f32[B, H, HD],
+    Cos: f32[MAX_S, HD],
+    Sin: f32[MAX_S, HD],
+    pos: i32
+) -> (Y: f32[B, H, HD]) {
   par b in 0..B {
-    par d in 0..D {
-      let half = floordiv(D, 2)
-      let partner = mask(d < half, d + half, d - half)
-      let sgn = mask(d < half, -1.0, 1.0)
-      Y[b, d] := X[b, d] * Cos[d] + sgn * X[b, clamp_idx(partner, D)] * Sin[d]
+    par h in 0..H {
+      par d in 0..HD {
+        let half = floordiv(HD, 2)
+        let partner = mask(d < half, d + half, d - half)
+        let sgn = mask(d < half, -1.0, 1.0)
+        let p = clamp_idx(pos, MAX_S)
+        Y[b, h, d] := X[b, h, d] * Cos[p, d] + sgn * X[b, h, clamp_idx(partner, HD)] * Sin[p, d]
+      }
     }
   }
 }
@@ -159,6 +167,14 @@ def build_llama_decode_megagraph(
     dmap_io = {} if dtype == "f32" else {"X": dtype, "W": dtype, "Y": dtype}
     dmap_lin = {} if dtype == "f32" else {"X": dtype, "W": dtype, "Y": dtype}
     dmap_res = {} if dtype == "f32" else {"X": dtype, "W": dtype, "R": dtype, "Y": dtype}
+    dmap_rope = {} if dtype == "f32" else {"X": dtype, "Y": dtype}
+    dmap_kv = {} if dtype == "f32" else {
+        "K_cur": dtype, "V_cur": dtype, "K_cache": dtype, "V_cache": dtype
+    }
+    dmap_attn = {} if dtype == "f32" else {
+        "Q": dtype, "K_cache": dtype, "V_cache": dtype, "O": dtype
+    }
+    dmap_swiglu = {} if dtype == "f32" else {"Gate": dtype, "Up": dtype, "Out": dtype}
     lin_sched = {"c0.skinny_gemv": 1} if use_skinny_gemv else {}
 
     is_arr = bool(use_layer_loop)
@@ -179,11 +195,9 @@ def build_llama_decode_megagraph(
         MegaBuffer("Gate", dtype, ("B", "I"), kind="scratch", owner="megakernel"),
         MegaBuffer("Up", dtype, ("B", "I"), kind="scratch", owner="megakernel"),
         MegaBuffer("Swiglu_mid", dtype, ("B", "I"), kind="scratch", owner="megakernel"),
-        # Shared RoPE tables (caller-owned)
-        MegaBuffer("Cos_q", "f32", ("D",), kind="input", owner="caller"),
-        MegaBuffer("Sin_q", "f32", ("D",), kind="input", owner="caller"),
-        MegaBuffer("Cos_k", "f32", ("NKV",), kind="input", owner="caller"),
-        MegaBuffer("Sin_k", "f32", ("NKV",), kind="input", owner="caller"),
+        # Shared position-dependent per-head RoPE tables [MAX_S, HD] (caller-owned FP32)
+        MegaBuffer("Cos", "f32", ("MAX_S", "HD"), kind="input", owner="caller"),
+        MegaBuffer("Sin", "f32", ("MAX_S", "HD"), kind="input", owner="caller"),
         # Per-layer weights (const T* const* when use_layer_loop=True)
         MegaBuffer("W_norm1", dtype, ("D",), kind="weight", owner=w_owner, is_layer_array=is_arr, l2_persist=True),
         MegaBuffer("W_q", dtype, ("D", "D"), kind="weight", owner=w_owner, is_layer_array=is_arr, l2_persist=True),
@@ -255,14 +269,16 @@ def build_llama_decode_megagraph(
             node_id="n_rope_q",
             op_name="llama_rope",
             bean_source=ROPE_APPLY_BEAN,
+            dtype_map=dmap_rope,
             grid_dims=("auto", "auto", "auto"),
             input_bindings={
                 "X": BufferBinding("Q_raw", 1),
-                "Cos": BufferBinding("Cos_q", 0),
-                "Sin": BufferBinding("Sin_q", 0),
+                "Cos": BufferBinding("Cos", 0),
+                "Sin": BufferBinding("Sin", 0),
             },
             output_bindings={"Y": BufferBinding("Q_rope", 1)},
-            dim_bindings={"B": "B", "D": "D"},
+            scalar_bindings={"pos": "POS"},
+            dim_bindings={"B": "B", "H": "HQ", "HD": "HD", "MAX_S": "MAX_S"},
             stage=2,
             layer_scoped=use_layer_loop,
         ),
@@ -270,14 +286,16 @@ def build_llama_decode_megagraph(
             node_id="n_rope_k",
             op_name="llama_rope",
             bean_source=ROPE_APPLY_BEAN,
+            dtype_map=dmap_rope,
             grid_dims=("auto", "auto", "auto"),
             input_bindings={
                 "X": BufferBinding("K_raw", 1),
-                "Cos": BufferBinding("Cos_k", 0),
-                "Sin": BufferBinding("Sin_k", 0),
+                "Cos": BufferBinding("Cos", 0),
+                "Sin": BufferBinding("Sin", 0),
             },
             output_bindings={"Y": BufferBinding("K_rope", 1)},
-            dim_bindings={"B": "B", "D": "NKV"},
+            scalar_bindings={"pos": "POS"},
+            dim_bindings={"B": "B", "H": "HKV", "HD": "HD", "MAX_S": "MAX_S"},
             stage=2,
             layer_scoped=use_layer_loop,
         ),
@@ -285,6 +303,7 @@ def build_llama_decode_megagraph(
             node_id="n_kv_write",
             op_name="llama_kv_write",
             bean_source=KV_CACHE_WRITE_BEAN,
+            dtype_map=dmap_kv,
             grid_dims=("auto", "auto", "auto"),
             input_bindings={"K_cur": BufferBinding("K_rope", 1), "V_cur": BufferBinding("V_cur", 1)},
             output_bindings={"K_cache": BufferBinding("K_cache", 1), "V_cache": BufferBinding("V_cache", 1)},
@@ -297,6 +316,7 @@ def build_llama_decode_megagraph(
             node_id="n_gqa_attn",
             op_name="llama_gqa_decode",
             bean_source=GQA_DECODE_ATTN_BEAN,
+            dtype_map=dmap_attn,
             grid_dims=("auto", "auto", "auto"),
             input_bindings={
                 "Q": BufferBinding("Q_rope", 1),
@@ -368,6 +388,7 @@ def build_llama_decode_megagraph(
             node_id="n_swiglu",
             op_name="llama_swiglu_mul",
             bean_source=SWIGLU_ELEM_BEAN,
+            dtype_map=dmap_swiglu,
             grid_dims=("auto", "auto", "auto"),
             input_bindings={"Gate": BufferBinding("Gate", 1), "Up": BufferBinding("Up", 1)},
             output_bindings={"Out": BufferBinding("Swiglu_mid", 1)},

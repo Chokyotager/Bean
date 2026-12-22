@@ -415,6 +415,7 @@ inductive AddrExpr where
   | floorDiv (lhs rhs : AddrExpr)
   | mod      (lhs rhs : AddrExpr)
   | safeIdx  (op : SafeIdxOp) (arg bound : AddrExpr)
+  | selectCmp (op : CmpOp) (cl cr t f : AddrExpr)
   | loadIdx  (tensor : String) (addr : AddrExpr)
   | unknown
   deriving Repr
@@ -424,6 +425,8 @@ def addrHasLoadIdx : AddrExpr → Bool
   | .add l r | .sub l r | .mul l r | .floorDiv l r | .mod l r =>
     addrHasLoadIdx l || addrHasLoadIdx r
   | .safeIdx _ a b    => addrHasLoadIdx a || addrHasLoadIdx b
+  | .selectCmp _ cl cr t f =>
+    addrHasLoadIdx cl || addrHasLoadIdx cr || addrHasLoadIdx t || addrHasLoadIdx f
   | _                 => false
 
 def addrExprEq : AddrExpr → AddrExpr → Bool
@@ -439,6 +442,8 @@ def addrExprEq : AddrExpr → AddrExpr → Bool
   | .floorDiv l1 r1, .floorDiv l2 r2 => addrExprEq l1 l2 && addrExprEq r1 r2
   | .mod l1 r1, .mod l2 r2         => addrExprEq l1 l2 && addrExprEq r1 r2
   | .safeIdx o1 a1 b1, .safeIdx o2 a2 b2 => (o1 == o2) && addrExprEq a1 a2 && addrExprEq b1 b2
+  | .selectCmp o1 cl1 cr1 t1 f1, .selectCmp o2 cl2 cr2 t2 f2 =>
+    (o1 == o2) && addrExprEq cl1 cl2 && addrExprEq cr1 cr2 && addrExprEq t1 t2 && addrExprEq f1 f2
   | .loadIdx t1 a1, .loadIdx t2 a2 => (t1 == t2) && addrExprEq a1 a2
   | _, _                           => false  -- `unknown` NEVER equals anything (fail-closed!)
 
@@ -491,6 +496,11 @@ def evalAddr (env : AddrValEnv) : AddrExpr → Option Int
         | .clampIdx => some (if va < 0 then 0 else if va >= vb then vb - 1 else va)
         | .wrapIdx  => some (Int.fmod va vb)
     | _, _ => none
+  | .selectCmp op cl cr t f =>
+    match evalAddr env cl, evalAddr env cr with
+    | some vl, some vr =>
+      if evalIntCmp op vl vr then evalAddr env t else evalAddr env f
+    | _, _ => none
   | .loadIdx tn a => env.loadIdxVal tn (evalAddr env a)
   | .unknown    => none
 
@@ -537,6 +547,10 @@ theorem addrExprEq_sound (env : AddrValEnv) :
     intro b h; cases b <;> simp [addrExprEq] at h
     rcases h with ⟨⟨ho, ha⟩, hb⟩; subst ho
     rw [evalAddr, evalAddr, iha _ ha, ihb _ hb]
+  | selectCmp o1 cl1 cr1 t1 f1 ihcl ihcr iht ihf =>
+    intro b h; cases b <;> simp [addrExprEq] at h
+    rcases h with ⟨⟨⟨⟨ho, hcl⟩, hcr⟩, ht⟩, hf⟩; subst ho
+    rw [evalAddr, evalAddr, ihcl _ hcl, ihcr _ hcr, iht _ ht, ihf _ hf]
   | loadIdx t1 a1 iha =>
     intro b h; cases b <;> simp [addrExprEq] at h
     rcases h with ⟨ht, ha⟩; subst ht
@@ -566,6 +580,8 @@ def normOptAddr : AddrExpr → AddrExpr
   | .floorDiv l r => .floorDiv (normOptAddr l) (normOptAddr r)
   | .mod l r      => .mod (normOptAddr l) (normOptAddr r)
   | .safeIdx o a b => .safeIdx o (normOptAddr a) (normOptAddr b)
+  | .selectCmp o cl cr t f =>
+    .selectCmp o (normOptAddr cl) (normOptAddr cr) (normOptAddr t) (normOptAddr f)
   | .loadIdx t a  => .loadIdx t (normOptAddr a)
   | e             => e
 
@@ -608,6 +624,7 @@ theorem normOptAddr_sound (env : AddrValEnv) :
   | floorDiv l r ihl ihr => simp [normOptAddr, evalAddr, ihl, ihr]
   | mod l r ihl ihr      => simp [normOptAddr, evalAddr, ihl, ihr]
   | safeIdx o a b iha ihb => simp [normOptAddr, evalAddr, iha, ihb]
+  | selectCmp o cl cr t f ihcl ihcr iht ihf => simp [normOptAddr, evalAddr, ihcl, ihcr, iht, ihf]
   | loadIdx t a iha      => simp [normOptAddr, evalAddr, iha]
 
 def addrExprOptEqCore : AddrExpr → AddrExpr → Bool
@@ -627,6 +644,9 @@ def addrExprOptEqCore : AddrExpr → AddrExpr → Bool
   | .floorDiv l1 r1, .floorDiv l2 r2 => addrExprOptEqCore l1 l2 && addrExprOptEqCore r1 r2
   | .mod l1 r1, .mod l2 r2         => addrExprOptEqCore l1 l2 && addrExprOptEqCore r1 r2
   | .safeIdx o1 a1 b1, .safeIdx o2 a2 b2 => (o1 == o2) && addrExprOptEqCore a1 a2 && addrExprOptEqCore b1 b2
+  | .selectCmp o1 cl1 cr1 t1 f1, .selectCmp o2 cl2 cr2 t2 f2 =>
+    (o1 == o2) && addrExprOptEqCore cl1 cl2 && addrExprOptEqCore cr1 cr2 &&
+    addrExprOptEqCore t1 t2 && addrExprOptEqCore f1 f2
   | .loadIdx t1 a1, .loadIdx t2 a2 => (t1 == t2) && addrExprOptEqCore a1 a2
   | _, _                           => false
 
@@ -662,6 +682,10 @@ theorem addrExprOptEqCore_sound (env : AddrValEnv) :
     intro b h; cases b <;> simp [addrExprOptEqCore] at h
     rcases h with ⟨⟨ho, ha⟩, hb⟩; subst ho
     rw [evalAddr, evalAddr, iha _ ha, ihb _ hb]
+  | selectCmp o1 cl1 cr1 t1 f1 ihcl ihcr iht ihf =>
+    intro b h; cases b <;> simp [addrExprOptEqCore] at h
+    rcases h with ⟨⟨⟨⟨ho, hcl⟩, hcr⟩, ht⟩, hf⟩; subst ho
+    rw [evalAddr, evalAddr, ihcl _ hcl, ihcr _ hcr, iht _ ht, ihf _ hf]
   | loadIdx t1 a1 iha =>
     intro b h; cases b <;> simp [addrExprOptEqCore] at h
     rcases h with ⟨ht, ha⟩; subst ht
@@ -1199,6 +1223,13 @@ def extractSrcMLAddrExprFuel (inputs : List ParamSpec) (parCoords : List (String
       match extractSrcMLAddrExprFuel inputs parCoords addrEnv d arg with
       | .unknown => .unknown
       | aa => .safeIdx op aa (dimSymToAddr bd)
+    | .mask (.cmp op cl cr) t f =>
+      match extractSrcMLAddrExprFuel inputs parCoords addrEnv d cl,
+            extractSrcMLAddrExprFuel inputs parCoords addrEnv d cr,
+            extractSrcMLAddrExprFuel inputs parCoords addrEnv d t,
+            extractSrcMLAddrExprFuel inputs parCoords addrEnv d f with
+      | .unknown, _, _, _ | _, .unknown, _, _ | _, _, .unknown, _ | _, _, _, .unknown => .unknown
+      | acl, acr, at_, af => .selectCmp op acl acr at_ af
     | _ => .unknown
 
 def extractSrcMLAddrExpr (inputs : List ParamSpec) (parCoords : List (String × String))
@@ -2307,6 +2338,17 @@ def evalKAddrExpr (kir : KProgram) (cEnv : List (String × CoordInfo))
     match ae, abd with
     | .unknown, _ | _, .unknown => .unknown
     | _, _ => .safeIdx op ae abd
+  | .select (.binop cop cl cr _) t f =>
+    match parseKCmpOp cop with
+    | none => .unknown
+    | some op =>
+      let acl := evalKAddrExpr kir cEnv arrCEnv cl
+      let acr := evalKAddrExpr kir cEnv arrCEnv cr
+      let at_ := evalKAddrExpr kir cEnv arrCEnv t
+      let af  := evalKAddrExpr kir cEnv arrCEnv f
+      match acl, acr, at_, af with
+      | .unknown, _, _, _ | _, .unknown, _, _ | _, _, .unknown, _ | _, _, _, .unknown => .unknown
+      | _, _, _, _ => .selectCmp op acl acr at_ af
   | .loadGmem tn off _ _ _ =>
     let aoff := evalKAddrExpr kir cEnv arrCEnv off
     match aoff with
@@ -3412,26 +3454,41 @@ def resolveSrcIdxAlias : Nat → List (String × SrcMLExpr) → SrcMLExpr → Sr
 
 /-- Classify a single output-tensor index axis for non-atomic store injectivity:
     - `Sum.inl parVar` when the axis is a direct enclosing `par` loop variable (injective coordinate!),
-    - `Sum.inr staticConst` when the axis is an in-bounds integer literal on a static dimension
+    - `Sum.inr (some staticConst)` when the axis is an in-bounds integer literal on a static dimension
       (e.g. `Out[bh, t, 0, d]` and `Out[bh, t, 1, d]` in `rope_fwd`),
-    - `none` for ANY non-injective expression (`clamp_idx`, `wrap_idx`, `loadIdx`, `floordiv`,
+    - `Sum.inr none` when the axis is a `par`-invariant bounded scalar input `safeIdx op scalarIn dimSym`
+      where `scalarIn` is a declared `i32` scalar input parameter (`shape == []`) and `dimSym` matches
+      the axis dimension (e.g. `K_cache[b, clamp_idx(pos, MAX_S), c]`). Because `allParsCovered` still
+      strictly requires EVERY enclosing `par` variable to appear in a distinct `Sum.inl` axis, distinct
+      `par` iterations still map injectively to distinct output addresses!
+    - `none` for ANY other non-injective expression (`clamp_idx(0, N)`, `loadIdx`, `floordiv`,
       `mod`, non-static constant, or arbitrary arithmetic) — FAIL CLOSED! -/
-def classifyInjectiveAxis (parVars : List (String × String)) (aliases : List (String × SrcMLExpr))
-    (dimSym : String) (ix : SrcMLExpr) : Option (Sum String Int) :=
+def classifyInjectiveAxis (inputs : List ParamSpec) (parVars : List (String × String))
+    (aliases : List (String × SrcMLExpr)) (dimSym : String) (ix : SrcMLExpr) :
+    Option (Sum String (Option Int)) :=
   match resolveSrcIdxAlias 8 aliases ix with
   | .var nm =>
     if parVars.any (fun p => p.1 == nm) then some (.inl nm) else none
   | .lit r =>
     if r.denom == 1 && r.num >= 0 then
       match parseNatStr dimSym with
-      | some staticBound => if r.num < Int.ofNat staticBound then some (.inr r.num) else none
+      | some staticBound => if r.num < Int.ofNat staticBound then some (.inr (some r.num)) else none
       | none => none
     else none
   | .unop .toI32 (.lit r) =>
     if r.denom == 1 && r.num >= 0 then
       match parseNatStr dimSym with
-      | some staticBound => if r.num < Int.ofNat staticBound then some (.inr r.num) else none
+      | some staticBound => if r.num < Int.ofNat staticBound then some (.inr (some r.num)) else none
       | none => none
+    else none
+  | .safeIdx _ arg bd =>
+    if bd == dimSym then
+      match resolveSrcIdxAlias 8 aliases arg with
+      | .var snm =>
+        if isIntScalarInputParam inputs snm && !(parVars.any (fun p => p.1 == snm)) then
+          some (.inr none)
+        else none
+      | _ => none
     else none
   | _ => none
 
@@ -3441,11 +3498,12 @@ def hasNoDupStrings : List String → Bool
 
 /-- Alias-aware sequential walk for `checkSrcNonAtomicInjectivity` so `let r = i; Y[r] := ...`
     resolves cleanly while rejecting every non-injective or partial-dimension non-atomic store
-    (including `Y[clamp_idx(0, N)] := X[i]` and duplicate non-atomic writes to the same slice).
+    (including `Y[clamp_idx(0, N)] := X[i]`, `Y[clamp_idx(pos, N)] := X[i]`, and duplicate
+    non-atomic writes to potentially overlapping slices).
     Purely structurally recursive on `fuel : Nat` so Lean kernel `decide` reduces it directly. -/
 def collectSrcInjectiveStoresSeq (src : SrcMLProg) :
     Nat → List (String × String) → List (String × SrcMLExpr) → List SrcMLStmt →
-    Option (List (String × List (Nat × Int)))
+    Option (List (String × List (Nat × Option Int)))
   | 0, _, _, _ => none
   | _ + 1, _, _, [] => some []
   | d + 1, parVars, aliases, st :: rest =>
@@ -3468,29 +3526,41 @@ def collectSrcInjectiveStoresSeq (src : SrcMLProg) :
         | some sh =>
           if idxs.length != sh.length then none
           else
-            let classified : List (Option (Sum String Int)) :=
-              (sh.zip idxs).map (fun p => classifyInjectiveAxis parVars aliases p.1 p.2)
+            let classified : List (Option (Sum String (Option Int))) :=
+              (sh.zip idxs).map (fun p => classifyInjectiveAxis src.inputs parVars aliases p.1 p.2)
             if classified.any Option.isNone then none
             else
               let usedParVars : List String := classified.filterMap fun
                 | some (Sum.inl v) => some v
                 | _ => none
-              let staticSig : List (Nat × Int) :=
+              let sliceSig : List (Nat × Option Int) :=
                 (List.range classified.length).filterMap fun i =>
                   match classified[i]? with
-                  | some (some (Sum.inr c)) => some (i, c)
+                  | some (some (Sum.inr oc)) => some (i, oc)
                   | _ => none
               let allParsCovered := parVars.all (fun p => usedParVars.contains p.1)
               if allParsCovered && hasNoDupStrings usedParVars then
                 match collectSrcInjectiveStoresSeq src d parVars aliases rest with
-                | some s2 => some ((tn, staticSig) :: s2)
+                | some s2 => some ((tn, sliceSig) :: s2)
                 | none => none
               else none
 
-def noOverlappingNonAtomicSlices : List (String × List (Nat × Int)) → Bool
+/-- Two non-atomic store signatures to the same tensor are provably disjoint iff there exists
+    some axis where BOTH select distinct known static constants (`some c1 ≠ some c2`).
+    Runtime-constant slices (`none`) are conservatively treated as potentially overlapping! -/
+def sliceSigsProvablyDisjoint (s1 s2 : List (Nat × Option Int)) : Bool :=
+  s1.any (fun (ax1, oc1) =>
+    match oc1 with
+    | some c1 =>
+      s2.any (fun (ax2, oc2) =>
+        ax1 == ax2 && match oc2 with | some c2 => c1 != c2 | none => false)
+    | none => false)
+
+def noOverlappingNonAtomicSlices : List (String × List (Nat × Option Int)) → Bool
   | [] => true
   | (tn, sig) :: rest =>
-    !(rest.any (fun p => p.1 == tn && p.2 == sig)) && noOverlappingNonAtomicSlices rest
+    !(rest.any (fun p => p.1 == tn && !sliceSigsProvablyDisjoint sig p.2)) &&
+    noOverlappingNonAtomicSlices rest
 
 def checkSrcNonAtomicInjectivity (src : SrcMLProg) : Bool :=
   match collectSrcInjectiveStoresSeq src 256 [] [] src.body with

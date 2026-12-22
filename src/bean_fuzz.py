@@ -4800,10 +4800,13 @@ def validate_mega_cert_structural(cert: MegaCertSpec) -> Tuple[bool, List[str]]:
     plus optional emitted CUDA source & SHA-256 binding audit."""
     reasons: List[str] = []
 
-    if not cert.graph_fingerprint:
-        reasons.append("empty graph_fingerprint")
-    if not cert.emitted_sha256:
-        reasons.append("empty emitted_sha256")
+    def _is_nontrivial_hash(s: str) -> bool:
+        return bool(s) and any(ch != "0" for ch in s)
+
+    if not _is_nontrivial_hash(cert.graph_fingerprint):
+        reasons.append("empty or all-zero graph_fingerprint")
+    if not _is_nontrivial_hash(cert.emitted_sha256):
+        reasons.append("empty or all-zero emitted_sha256")
     if not cert.tile_certs:
         reasons.append("empty tile_certs")
 
@@ -4855,8 +4858,9 @@ def validate_mega_cert_structural(cert: MegaCertSpec) -> Tuple[bool, List[str]]:
         if not bool(tc.get("uniform_collectives", False)):
             reasons.append(f"tile {op}: uniform_collectives=False")
         for fld in ("op_name", "spec_hash", "kir_fingerprint", "target_sha256"):
-            if not str(tc.get(fld, "")):
-                reasons.append(f"tile {op}: empty {fld}")
+            val_s = str(tc.get(fld, ""))
+            if not val_s or (fld != "op_name" and not _is_nontrivial_hash(val_s)):
+                reasons.append(f"tile {op}: empty or all-zero {fld}")
 
     # 2. Envelope & cooperative residency check
     has_cross_cta = any(not bool(e.get("is_tile_local", False)) for e in cert.deps)
@@ -5079,6 +5083,14 @@ def validate_mega_cert_structural(cert: MegaCertSpec) -> Tuple[bool, List[str]]:
     def _is_hb(u: int, v: int) -> bool:
         return _direct_hb(u, v) or (u, v) in hb_set
 
+    if not cert.accesses:
+        reasons.append("empty accesses: deleted memory access records")
+    acc_tids = {int(a["task_id"]) for a in cert.accesses}
+    for t in cert.tasks:
+        tid = int(t["task_id"])
+        if tid not in acc_tids:
+            reasons.append(f"missing memory access records for task {tid}")
+
     for a in cert.accesses:
         if not (int(a["byte_start"]) < int(a["byte_end"])):
             reasons.append(f"invalid access range [{a['byte_start']}, {a['byte_end']})")
@@ -5189,9 +5201,12 @@ def verify_mega_cert_lean(
             cert_sha256=cert_sha,
             elapsed_ms=elapsed,
             errors=[f"Lean watchdog timeout after {timeout_s}s"],
+            timed_out=True,
+            infra_error=False,
         )
     except Exception as exc:
         elapsed = (time.perf_counter() - t0) * 1000.0
+        is_to = "timed out" in str(exc).lower() or "timeout" in str(exc).lower()
         return MegaVerifyResult(
             passed=False,
             lean_verified=False,
@@ -5202,6 +5217,8 @@ def verify_mega_cert_lean(
             cert_sha256=cert_sha,
             elapsed_ms=elapsed,
             errors=[f"Lean invocation failed: {exc}"],
+            timed_out=is_to,
+            infra_error=(not is_to),
         )
 
     elapsed = (time.perf_counter() - t0) * 1000.0
@@ -5913,7 +5930,7 @@ class MegaFuzzCaseResult:
     case_id: int
     mutations: Tuple[str, ...]
     mutation_descriptions: Tuple[str, ...]
-    outcome: str  # 'baseline_accepted' | 'baseline_rejected' | 'verified_rejected' | 'soundness_counterexample' | 'unknown_equivalence' | 'watchdog_timeout'
+    outcome: str  # 'baseline_accepted' | 'baseline_rejected' | 'verified_rejected' | 'soundness_counterexample' | 'unknown_equivalence' | 'watchdog_timeout' | 'infra_error'
     validator_accepted: Optional[bool]
     structural_valid: bool
     structural_reasons: Tuple[str, ...]
@@ -5957,8 +5974,9 @@ class MegaFuzzReport:
     false_acceptances: int
     unknown_equivalence: int
     watchdog_timeouts: int
-    kill_rate: float
-    elapsed_s: float
+    infra_errors: int = 0
+    kill_rate: float = 0.0
+    elapsed_s: float = 0.0
     per_family_stats: Dict[str, Dict[str, int]] = field(default_factory=dict)
     counterexamples: List[Dict[str, Any]] = field(default_factory=list)
     case_records: List[Dict[str, Any]] = field(default_factory=list)
@@ -5977,6 +5995,7 @@ class MegaFuzzReport:
             "false_acceptances": self.false_acceptances,
             "unknown_equivalence": self.unknown_equivalence,
             "watchdog_timeouts": self.watchdog_timeouts,
+            "infra_errors": self.infra_errors,
             "kill_rate": round(self.kill_rate, 6),
             "elapsed_s": round(self.elapsed_s, 3),
             "per_family_stats": copy.deepcopy(self.per_family_stats),
@@ -6018,10 +6037,13 @@ class MegaFuzzEngine:
         self,
         cert: MegaCertSpec,
         timeout_s: float,
-    ) -> Tuple[Optional[bool], str, bool]:
+    ) -> Tuple[Optional[bool], str, bool, bool]:
         """Run active validator with strict per-case watchdog timeout.
 
-        Returns `(accepted_or_none, error_msg, timed_out)`.
+        Returns `(accepted_or_none, error_msg, timed_out, infra_error)`.
+        Distinguishes genuine semantic rejection (`(False, err, False, False)`) from
+        timeouts (`(None, err, True, False)`) and validator/infrastructure exceptions
+        (`(None, err, False, True)`).
         """
         if self._custom_validator is not None:
             ex = ThreadPoolExecutor(max_workers=1)
@@ -6029,23 +6051,41 @@ class MegaFuzzEngine:
             try:
                 ok, err = fut.result(timeout=timeout_s)
                 ex.shutdown(wait=False)
-                return bool(ok), str(err), False
-            except (TimeoutError, _FuturesTimeoutError):
+                return bool(ok), str(err), False, False
+            except (TimeoutError, _FuturesTimeoutError, subprocess.TimeoutExpired):
                 ex.shutdown(wait=False)
-                return None, f"Watchdog timeout after {timeout_s}s", True
+                return None, f"Watchdog timeout after {timeout_s}s", True, False
             except Exception as exc:
                 ex.shutdown(wait=False)
-                return False, f"Validator exception: {exc}", False
+                return None, f"Infrastructure / validator exception: {type(exc).__name__}: {exc}", False, True
 
         if self.use_lean:
-            res = verify_mega_cert_lean(cert, timeout_s=timeout_s)
-            timed_out = any("watchdog timeout" in e.lower() for e in res.errors)
-            if timed_out:
-                return None, "; ".join(res.errors), True
-            return res.passed, "; ".join(res.errors), False
+            try:
+                res = verify_mega_cert_lean(cert, timeout_s=timeout_s)
+            except subprocess.TimeoutExpired as exc:
+                return None, f"Lean watchdog timeout after {timeout_s}s: {exc}", True, False
+            except Exception as exc:
+                return None, f"Infrastructure exception: {type(exc).__name__}: {exc}", False, True
 
-        ok, reasons = validate_mega_cert_structural(cert)
-        return ok, "; ".join(reasons), False
+            err_joined = "; ".join(res.errors)
+            err_low = err_joined.lower()
+            timed_out = bool(getattr(res, "timed_out", False)) or (
+                "watchdog timeout" in err_low or "timed out" in err_low
+            )
+            if timed_out:
+                return None, err_joined, True, False
+            infra_err = bool(getattr(res, "infra_error", False)) or (
+                "lean invocation failed" in err_low
+            )
+            if infra_err:
+                return None, err_joined, False, True
+            return res.passed, err_joined, False, False
+
+        try:
+            ok, reasons = validate_mega_cert_structural(cert)
+            return ok, "; ".join(reasons), False, False
+        except Exception as exc:
+            return None, f"Structural validator exception: {type(exc).__name__}: {exc}", False, True
 
     def evaluate_case(
         self,
@@ -6079,9 +6119,14 @@ class MegaFuzzEngine:
         # No-op / self-canceling mutation producing a canonically identical cert ->
         # ALWAYS classify as "unknown_equivalence", NEVER as "soundness_counterexample"!
         if mutations and (not applied or canon_same):
-            v_ok, v_err, timed_out = self._run_validator_with_watchdog(mut_cert, eff_timeout)
+            v_ok, v_err, timed_out, infra_err = self._run_validator_with_watchdog(mut_cert, eff_timeout)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            outcome = "watchdog_timeout" if timed_out else "unknown_equivalence"
+            if timed_out:
+                outcome = "watchdog_timeout"
+            elif infra_err:
+                outcome = "infra_error"
+            else:
+                outcome = "unknown_equivalence"
             return MegaFuzzCaseResult(
                 case_id=case_id,
                 mutations=tuple(mutations),
@@ -6095,16 +6140,18 @@ class MegaFuzzEngine:
                 used_lean=(self.use_lean and self._custom_validator is None),
             )
 
-        v_ok, v_err, timed_out = self._run_validator_with_watchdog(mut_cert, eff_timeout)
+        v_ok, v_err, timed_out, infra_err = self._run_validator_with_watchdog(mut_cert, eff_timeout)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         min_ce: Optional[MegaMinimizedCounterexample] = None
         if timed_out:
             outcome = "watchdog_timeout"
+        elif infra_err:
+            outcome = "infra_error"
         elif not mutations:
             outcome = "baseline_accepted" if v_ok else "baseline_rejected"
         else:
-            if not v_ok:
+            if v_ok is False:
                 outcome = "verified_rejected"
             elif not struct_ok:
                 # Demonstrably invalid certificate falsely accepted -> SOUNDNESS COUNTEREXAMPLE!
@@ -6114,8 +6161,8 @@ class MegaFuzzEngine:
                         c_struct_ok, _ = validate_mega_cert_structural(cand)
                         if c_struct_ok:
                             return False
-                        c_val_ok, _, c_to = self._run_validator_with_watchdog(cand, eff_timeout)
-                        return (not c_to) and (c_val_ok is True)
+                        c_val_ok, _, c_to, c_inf = self._run_validator_with_watchdog(cand, eff_timeout)
+                        return (not c_to) and (not c_inf) and (c_val_ok is True)
 
                     min_ce = minimize_mega_counterexample(mut_cert, _repro)
             else:
@@ -6219,6 +6266,7 @@ class MegaFuzzEngine:
         sound_ce = 0
         unk_eq = 0
         timeouts = 0
+        infra_errs = 0
         per_family: Dict[str, Dict[str, int]] = {}
         counterexamples: List[Dict[str, Any]] = []
 
@@ -6240,6 +6288,8 @@ class MegaFuzzEngine:
                 unk_eq += 1
             elif r.outcome == "watchdog_timeout":
                 timeouts += 1
+            elif r.outcome == "infra_error":
+                infra_errs += 1
 
             fams = r.mutations if r.mutations else ("baseline",)
             for fam in fams:
@@ -6252,14 +6302,19 @@ class MegaFuzzEngine:
                         "unknown_equivalence": 0,
                         "baseline_accepted": 0,
                         "watchdog_timeout": 0,
+                        "infra_error": 0,
                     },
                 )
                 st["total"] += 1
                 if r.outcome in st:
                     st[r.outcome] += 1
 
-        denom = ver_rej + sound_ce
-        kill_rate = (ver_rej / float(denom)) if denom > 0 else 1.0
+        # ONLY genuine semantic rejections (`verified_rejected`) count in numerator;
+        # timeouts and infrastructure errors NEVER inflate kill_rate!
+        mut_timeouts = sum(1 for r in results if r.mutations and r.outcome == "watchdog_timeout")
+        mut_infra = sum(1 for r in results if r.mutations and r.outcome == "infra_error")
+        denom = ver_rej + sound_ce + mut_timeouts + mut_infra
+        kill_rate = (ver_rej / float(denom)) if denom > 0 else 0.0
         elapsed_s = time.perf_counter() - t0
 
         return MegaFuzzReport(
@@ -6274,6 +6329,7 @@ class MegaFuzzEngine:
             false_acceptances=sound_ce,
             unknown_equivalence=unk_eq,
             watchdog_timeouts=timeouts,
+            infra_errors=infra_errs,
             kill_rate=kill_rate,
             elapsed_s=elapsed_s,
             per_family_stats=per_family,
@@ -6281,6 +6337,216 @@ class MegaFuzzEngine:
             case_records=[r.to_dict() for r in results],
             disclaimer=EMPIRICAL_DISCLAIMER,
         )
+
+
+def run_real_cuda_mega_adversarial_suite(
+    graph: Any,
+    dims: Dict[str, int],
+    envelope: Any,
+    *,
+    scheduling_mode: str = "static",
+    num_ctas: int = 8,
+    arch: str = "sm_86",
+    timeout_s: float = 90.0,
+) -> Dict[str, Any]:
+    """Adversarial mutation suite operating directly on REAL emitted CUDA megakernels
+    and certificates independently & jointly (P0-1 + P1-6).
+
+    Covers:
+      1. Baseline valid emitted CUDA -> MUST be accepted (`baseline_accepted`).
+      2. Remove ALL dependency waits (with recomputed hashes) -> MUST be `verified_rejected`.
+      3. Remove single consumer wait (with recomputed hashes) -> MUST be `verified_rejected`.
+      4. Corrupt tile arithmetic to 0.0f (with recomputed hashes) -> MUST be `verified_rejected`.
+      5. Corrupt tile coordinate `__tx -> 999999` (with recomputed hashes) -> MUST be `verified_rejected`.
+      6. Stale layer epoch (`(layer + 1) -> (layer + 0)`, with recomputed hashes) -> MUST be `verified_rejected`.
+      7. Drop GPU-scope release fence in signal helper -> MUST be `verified_rejected`.
+      8. Joint cert mutation: delete all memory footprint records -> MUST be `verified_rejected`.
+      9. Joint cert mutation: zero out tile `targetSha256` -> MUST be `verified_rejected`.
+    """
+    from bean_mega_emit import emit_mega_cuda
+    from bean_mega_verify import (
+        build_symbolic_mega_lean_cert,
+        parse_emitted_mega_cuda,
+        verify_mega_end_to_end_strict,
+        verify_mega_lean_cert,
+    )
+
+    em = emit_mega_cuda(graph, dims, envelope=envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas, arch=arch)
+    cu = em.cu_source
+
+    outcomes: Dict[str, Dict[str, Any]] = {}
+
+    def _classify_end_to_end(name: str, res: Any, expect_pass: bool) -> None:
+        errs_low = " ".join(res.errors).lower()
+        if "timeout" in errs_low or "timed out" in errs_low:
+            oc = "watchdog_timeout"
+        elif "invocation failed" in errs_low:
+            oc = "infra_error"
+        elif expect_pass:
+            oc = "baseline_accepted" if res.passed else "baseline_rejected"
+        else:
+            oc = "verified_rejected" if (not res.passed) else "soundness_counterexample"
+        outcomes[name] = {
+            "outcome": oc,
+            "passed": bool(res.passed),
+            "lean_verified": bool(res.lean_verified),
+            "errors": list(res.errors[:3]),
+        }
+
+    # 1. Baseline
+    base_res = verify_mega_end_to_end_strict(
+        graph, cu, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+        arch=arch, run_ptxas=False, verify_tiles_strict_v1=True, timeout_s=timeout_s,
+    )
+    _classify_end_to_end("baseline", base_res, expect_pass=True)
+
+    # 2. Remove ALL dependency waits (recomputed hashes handled automatically by verifier!)
+    cu_no_waits = re.sub(r"__wait_cyc \+= bean_mega_wait_counter\([^;]+;", "", cu)
+    if cu_no_waits != cu:
+        r = verify_mega_end_to_end_strict(
+            graph, cu_no_waits, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+        )
+        _classify_end_to_end("remove_all_waits_rehash", r, expect_pass=False)
+
+    # 3. Remove ONE consumer wait + recomputed hashes
+    cu_one_wait = re.sub(r"__wait_cyc \+= bean_mega_wait_counter\([^;]+;", "", cu, count=1)
+    if cu_one_wait != cu:
+        r = verify_mega_end_to_end_strict(
+            graph, cu_one_wait, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+        )
+        _classify_end_to_end("remove_single_wait_rehash", r, expect_pass=False)
+
+    # 4. Corrupt arithmetic in first tile to 0.0f
+    m_tile = re.search(r"__device__[^{;]*void\s+\w+_tile\s*\(", cu)
+    if m_tile is not None:
+        eq_i = cu.find("] = ", m_tile.end())
+        semi_i = cu.find(";", eq_i) if eq_i >= 0 else -1
+        if eq_i >= 0 and semi_i > eq_i:
+            cu_zero = cu[: eq_i + 4] + "0.0f" + cu[semi_i:]
+            r = verify_mega_end_to_end_strict(
+                graph, cu_zero, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+                arch=arch, run_ptxas=False, verify_tiles_strict_v1=True, timeout_s=timeout_s,
+            )
+            _classify_end_to_end("corrupt_tile_arithmetic_zero", r, expect_pass=False)
+
+    # 5. Corrupt tile coord __tx -> 999999
+    if "__tx, __ty, __tz, __bean_mega_smem" in cu:
+        cu_coord = cu.replace("__tx, __ty, __tz, __bean_mega_smem", "999999, __ty, __tz, __bean_mega_smem", 1)
+        r = verify_mega_end_to_end_strict(
+            graph, cu_coord, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+        )
+        _classify_end_to_end("corrupt_tile_coord_999999", r, expect_pass=False)
+
+    # 6. Stale layer epoch `(layer + 1)` -> `(layer + 0)`
+    if "(layer + 1)" in cu:
+        cu_stale = cu.replace("(layer + 1)", "(layer + 0)", 1)
+        r = verify_mega_end_to_end_strict(
+            graph, cu_stale, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+        )
+        _classify_end_to_end("stale_layer_epoch", r, expect_pass=False)
+
+    # 7. Drop release fence in signal helper
+    cu_no_fence = cu.replace("red.release.gpu.global.add.u32", "red.relaxed.gpu.global.add.u32").replace("__threadfence();", "")
+    if cu_no_fence != cu:
+        r = verify_mega_end_to_end_strict(
+            graph, cu_no_fence, dims, envelope, scheduling_mode=scheduling_mode, num_ctas=num_ctas,
+            arch=arch, run_ptxas=False, verify_tiles_strict_v1=False, timeout_s=timeout_s,
+        )
+        _classify_end_to_end("drop_release_fence", r, expect_pass=False)
+
+    # 8 & 9. Joint certificate mutations (omitted footprints & zeroed tile target hash)
+    from bean_mega_emit import _resolve_node_grid_exprs
+    resolved_grids = _resolve_node_grid_exprs(graph, em.tile_modules)
+    parsed = parse_emitted_mega_cuda(cu, graph, em.tile_modules, resolved_grids, scheduling_mode=scheduling_mode)
+    env_d = {
+        "block_threads": int(envelope.block_threads),
+        "max_regs": int(envelope.max_regs),
+        "max_smem_bytes": int(envelope.max_smem_bytes),
+        "num_ctas": int(num_ctas),
+        "max_resident_ctas": max(int(num_ctas), 32),
+        "zero_spill": True,
+        "actual_regs": 64,
+        "actual_spill_bytes": 0,
+        "actual_smem_bytes": int(em.required_smem_bytes),
+    }
+    good_tiles = [
+        {
+            "op_name": op,
+            "spec_hash": _mega_sha256(op)[:16],
+            "kir_fingerprint": em.tile_kir_fingerprints[op],
+            "target_sha256": _mega_sha256(em.tile_sources[op]),
+            "block_threads": int(c["block_threads"]),
+            "smem_bytes": int(c["smem_bytes"]),
+            "smem_align": int(c["smem_align"]),
+            "uses_async": bool(c["uses_async"]),
+            "async_drained_before_exit": bool(c["async_drained_before_exit"]),
+            "early_returns_eliminated": bool(c["early_returns_eliminated"]),
+            "uniform_collectives": bool(c["uniform_collectives"]),
+            "strict_v1_passed": True,
+        }
+        for op, c in sorted(em.tile_contracts.items())
+    ]
+
+    cert_no_fp = build_symbolic_mega_lean_cert(
+        graph_fingerprint=em.graph_fingerprint,
+        emitted_sha256=em.cu_sha256,
+        scheduling_mode=scheduling_mode,
+        envelope=env_d,
+        tile_certs=good_tiles,
+        sym_stages=em.sym_stages,
+        sym_edges=em.sym_edges,
+        sym_counters=em.sym_counters,
+        sym_footprints=[],  # OMITTED ACCESSES!
+        parsed_stages=parsed.parsed_stages,
+        emitted_has_release_fence=parsed.has_release_fence,
+        emitted_has_acquire_wait=parsed.has_acquire_wait,
+        sym_layer_spec=em.sym_layer_spec,
+        layer_loop_parsed=parsed.layer_loop_parsed,
+    )
+    r_nofp = verify_mega_lean_cert(cert_no_fp, graph_fingerprint=em.graph_fingerprint, emitted_sha256=em.cu_sha256, timeout_s=timeout_s)
+    _classify_end_to_end("joint_cert_omitted_footprints", r_nofp, expect_pass=False)
+
+    zero_tiles = copy.deepcopy(good_tiles)
+    zero_tiles[0]["target_sha256"] = "0" * 64
+    cert_zero_hash = build_symbolic_mega_lean_cert(
+        graph_fingerprint=em.graph_fingerprint,
+        emitted_sha256=em.cu_sha256,
+        scheduling_mode=scheduling_mode,
+        envelope=env_d,
+        tile_certs=zero_tiles,  # ZEROED TARGET HASH!
+        sym_stages=em.sym_stages,
+        sym_edges=em.sym_edges,
+        sym_counters=em.sym_counters,
+        sym_footprints=em.sym_footprints,
+        parsed_stages=parsed.parsed_stages,
+        emitted_has_release_fence=parsed.has_release_fence,
+        emitted_has_acquire_wait=parsed.has_acquire_wait,
+        sym_layer_spec=em.sym_layer_spec,
+        layer_loop_parsed=parsed.layer_loop_parsed,
+    )
+    r_zh = verify_mega_lean_cert(cert_zero_hash, graph_fingerprint=em.graph_fingerprint, emitted_sha256=em.cu_sha256, timeout_s=timeout_s)
+    _classify_end_to_end("joint_cert_zeroed_tile_hash", r_zh, expect_pass=False)
+
+    mut_entries = [v for k, v in outcomes.items() if k != "baseline"]
+    kills = sum(1 for v in mut_entries if v["outcome"] == "verified_rejected")
+    sound_ces = sum(1 for v in mut_entries if v["outcome"] == "soundness_counterexample")
+    timeouts = sum(1 for v in mut_entries if v["outcome"] == "watchdog_timeout")
+    infras = sum(1 for v in mut_entries if v["outcome"] == "infra_error")
+    denom = len(mut_entries)
+    return {
+        "baseline_accepted": outcomes.get("baseline", {}).get("outcome") == "baseline_accepted",
+        "total_mutations": denom,
+        "verified_rejected": kills,
+        "soundness_counterexamples": sound_ces,
+        "watchdog_timeouts": timeouts,
+        "infra_errors": infras,
+        "kill_rate": (kills / float(denom)) if denom > 0 else 0.0,
+        "outcomes": outcomes,
+    }
 
 
 def run_mega_fuzz_campaign(

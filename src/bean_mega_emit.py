@@ -30,6 +30,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import parse_bean_file, parse_bean_source
+from bean_mega_footprint import (
+    check_intra_node_write_disjointness,
+    derive_stage_memory_footprints,
+    derive_tile_memory_footprints,
+)
 from bean_mega_ir import MegaBuffer, MegaEdge, MegaGraph, MegaLayerLoop, MegaNode, MegaIRValidationError
 from bean_typecheck import typecheck_program
 
@@ -113,12 +118,19 @@ class MegaEmitResult:
     tile_kir_fingerprints: Dict[str, str]
     tile_sources: Dict[str, str]
     tile_modules: Dict[str, Any]                # op_name -> (BeanProgram, KernelModule)
-    # Concrete schedule/dependency/counter/access tables for Lean MegaSound
+    # Concrete schedule/dependency/counter/access tables (materialized for small graphs / legacy checks)
     tasks: List[Dict[str, Any]] = field(default_factory=list)
     deps: List[Dict[str, Any]] = field(default_factory=list)
     counters: List[Dict[str, Any]] = field(default_factory=list)
     accesses: List[Dict[str, Any]] = field(default_factory=list)
     layer_spec: Optional[Dict[str, Any]] = None
+    # Compact O(|V|+|E|) symbolic stage/edge/counter/footprint tables (scales to Llama-3 8B 32L!)
+    sym_stages: List[Dict[str, Any]] = field(default_factory=list)
+    sym_edges: List[Dict[str, Any]] = field(default_factory=list)
+    sym_counters: List[Dict[str, Any]] = field(default_factory=list)
+    sym_footprints: List[Dict[str, Any]] = field(default_factory=list)
+    sym_layer_spec: Optional[Dict[str, Any]] = None
+    concrete_tables_materialized: bool = True
     abi_buffer_order: Tuple[str, ...] = ()
     abi_dim_order: Tuple[str, ...] = ()
     enable_telemetry: bool = False
@@ -208,6 +220,206 @@ def _resolve_node_grid_exprs(
     return out
 
 
+def _build_symbolic_stage_tables(
+    graph: MegaGraph,
+    dims: Dict[str, int],
+    tile_modules: Dict[str, Any],
+    resolved_grid_exprs: Dict[str, Tuple[Any, Any, Any]],
+) -> Tuple[
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    List[Dict[str, Any]],
+    Optional[Dict[str, Any]],
+    int,
+    int,
+]:
+    """Build compact O(|V| + |E|) symbolic stage, dependency, counter, and KIR-derived footprint tables.
+
+    Never enumerates Cartesian producer x consumer tile pairs — scales to Llama-3 8B
+    (D=4096, I=14336, MAX_S=2048, 32 layers) in milliseconds!
+    Returns `(sym_stages, sym_edges, sym_counters, sym_footprints, sym_layer_spec, total_tasks, est_cartesian_deps)`.
+    """
+    topo = graph.validate()
+    nmap = graph.node_map()
+    bmap = graph.buffer_map()
+    node_idx_map = {nid: i for i, nid in enumerate(topo)}
+
+    phys_buf_ids: Dict[str, int] = {}
+    for b in graph.buffers:
+        phys_name = b.alias_of if b.alias_of is not None else b.name
+        if phys_name not in phys_buf_ids:
+            phys_buf_ids[phys_name] = len(phys_buf_ids)
+
+    node_grids: Dict[str, Tuple[int, int, int]] = {}
+    for nid in topo:
+        n = nmap[nid]
+        ge = resolved_grid_exprs[nid]
+        gx = max(1, _eval_dim_val(ge[0], dims))
+        gy = max(1, _eval_dim_val(ge[1], dims))
+        gz = max(1, _eval_dim_val(ge[2], dims))
+        node_grids[nid] = (gx, gy, gz)
+
+    loop_by_node: Dict[str, MegaLayerLoop] = {}
+    for lp in graph.layer_loops:
+        for nid in lp.body_node_ids:
+            loop_by_node[nid] = lp
+
+    sym_stages: List[Dict[str, Any]] = []
+    sym_footprints: List[Dict[str, Any]] = []
+    for idx, nid in enumerate(topo):
+        n = nmap[nid]
+        gx, gy, gz = node_grids[nid]
+        ntiles = gx * gy * gz
+        _, km = tile_modules[n.op_name]
+        disj_ok, disj_issues = check_intra_node_write_disjointness(
+            km, n, bmap, phys_buf_ids, dims, (gx, gy, gz)
+        )
+        sfps = derive_stage_memory_footprints(km, n, bmap, phys_buf_ids, dims, (gx, gy, gz))
+        sym_stages.append({
+            "node_idx": idx,
+            "node_id": nid,
+            "op_name": n.op_name,
+            "grid_x": gx,
+            "grid_y": gy,
+            "grid_z": gz,
+            "num_tiles": ntiles,
+            "grid_expr": tuple(str(x) for x in resolved_grid_exprs[nid]),
+            "layer_scoped": nid in loop_by_node,
+            "intra_node_writes_disjoint": bool(disj_ok),
+            "intra_node_disjoint_issues": list(disj_issues),
+        })
+        for fp in sfps:
+            sym_footprints.append({
+                "node_idx": idx,
+                "node_id": nid,
+                "param_name": fp.param_name,
+                "buffer_name": fp.buffer_name,
+                "phys_buf_id": fp.phys_buf_id,
+                "is_write": fp.is_write,
+                "is_atomic": fp.is_atomic,
+                "byte_start": fp.byte_start,
+                "byte_end": fp.byte_end,
+                "is_conservative_overapprox": fp.is_conservative_overapprox,
+                "has_indirect_index": fp.has_indirect_index,
+                "out_of_bounds_detected": fp.out_of_bounds_detected,
+                "intra_node_tile_disjoint": bool(disj_ok or fp.is_atomic or not fp.is_write),
+            })
+
+    cid_by_key: Dict[str, int] = {}
+    sym_edges: List[Dict[str, Any]] = []
+    sym_counter_map: Dict[int, Dict[str, Any]] = {}
+    est_cartesian_deps = 0
+
+    for e in graph.edges:
+        b = bmap[e.buffer]
+        phys_id = phys_buf_ids[b.alias_of if b.alias_of is not None else b.name]
+        u_idx = node_idx_map[e.src_node]
+        v_idx = node_idx_map[e.dst_node]
+        u_nt = node_grids[e.src_node][0] * node_grids[e.src_node][1] * node_grids[e.src_node][2]
+        v_nt = node_grids[e.dst_node][0] * node_grids[e.dst_node][1] * node_grids[e.dst_node][2]
+        if e.kind == "tile_local":
+            sym_edges.append({
+                "edge_id": e.edge_id,
+                "prod_node": u_idx,
+                "cons_node": v_idx,
+                "prod_node_id": e.src_node,
+                "cons_node_id": e.dst_node,
+                "is_tile_local": True,
+                "phys_buf_id": phys_id,
+                "buffer": e.buffer,
+                "version": e.version,
+                "counter_id": 0,
+                "prod_tiles": u_nt,
+            })
+            est_cartesian_deps += u_nt
+        else:
+            key = f"{e.src_node}:{e.buffer}:{e.version}"
+            if key not in cid_by_key:
+                cid_by_key[key] = len(cid_by_key)
+            cid = cid_by_key[key]
+            sym_edges.append({
+                "edge_id": e.edge_id,
+                "prod_node": u_idx,
+                "cons_node": v_idx,
+                "prod_node_id": e.src_node,
+                "cons_node_id": e.dst_node,
+                "is_tile_local": False,
+                "phys_buf_id": phys_id,
+                "buffer": e.buffer,
+                "version": e.version,
+                "counter_id": cid,
+                "prod_tiles": u_nt,
+            })
+            sym_counter_map[cid] = {
+                "counter_id": cid,
+                "prod_node": u_idx,
+                "prod_node_id": e.src_node,
+                "expected_tiles_per_layer": u_nt,
+                "has_release_fence": True,
+                "has_acquire_wait": True,
+                "uses_layer_epoch_mult": (e.src_node in loop_by_node),
+            }
+            est_cartesian_deps += u_nt * v_nt
+
+    sym_layer_spec: Optional[Dict[str, Any]] = None
+    num_layers_total = 1
+    if len(graph.layer_loops) == 1:
+        lp = graph.layer_loops[0]
+        n_layers = max(1, _eval_dim_val(lp.num_layers_dim, dims))
+        num_layers_total = n_layers
+        ordered_body = [nid for nid in topo if nid in set(lp.body_node_ids)]
+        last_nid = ordered_body[-1]
+        first_nid = ordered_body[0]
+        carried_buf = lp.carried_out_buffer or lp.carried_in_buffer
+        key = f"__layer_end_{lp.loop_id}:{carried_buf or 'carry'}:0"
+        if key not in cid_by_key:
+            cid_by_key[key] = len(cid_by_key)
+        l_cid = cid_by_key[key]
+        last_nt = node_grids[last_nid][0] * node_grids[last_nid][1] * node_grids[last_nid][2]
+        sym_counter_map[l_cid] = {
+            "counter_id": l_cid,
+            "prod_node": node_idx_map[last_nid],
+            "prod_node_id": last_nid,
+            "expected_tiles_per_layer": last_nt,
+            "has_release_fence": True,
+            "has_acquire_wait": True,
+            "uses_layer_epoch_mult": True,
+            "is_layer_barrier": True,
+        }
+        tasks_per_layer = sum(
+            node_grids[nid][0] * node_grids[nid][1] * node_grids[nid][2] for nid in ordered_body
+        )
+        sym_layer_spec = {
+            "loop_id": lp.loop_id,
+            "num_layers": n_layers,
+            "num_layers_dim": lp.num_layers_dim,
+            "layer_var": lp.layer_var,
+            "body_node_indices": [node_idx_map[nid] for nid in ordered_body],
+            "first_node_idx": node_idx_map[first_nid],
+            "last_node_idx": node_idx_map[last_nid],
+            "barrier_counter_id": l_cid,
+            "barrier_expected_tiles": last_nt,
+            "tasks_per_layer": tasks_per_layer,
+            "uses_epoch_counters": True,
+        }
+        est_cartesian_deps = est_cartesian_deps * n_layers + max(0, n_layers - 1) * last_nt * (
+            node_grids[first_nid][0] * node_grids[first_nid][1] * node_grids[first_nid][2]
+        )
+
+    total_tasks = 0
+    for nid in topo:
+        nt = node_grids[nid][0] * node_grids[nid][1] * node_grids[nid][2]
+        if nid in loop_by_node:
+            nl = max(1, _eval_dim_val(loop_by_node[nid].num_layers_dim, dims))
+            total_tasks += nt * nl
+        else:
+            total_tasks += nt
+
+    sym_counters = [sym_counter_map[k] for k in sorted(sym_counter_map.keys())]
+    return sym_stages, sym_edges, sym_counters, sym_footprints, sym_layer_spec, total_tasks, est_cartesian_deps
+
+
 def _build_concrete_task_schedule(
     graph: MegaGraph,
     dims: Dict[str, int],
@@ -215,6 +427,7 @@ def _build_concrete_task_schedule(
     num_ctas: int,
     scheduling_mode: str,
     resolved_grid_exprs: Optional[Dict[str, Tuple[Any, Any, Any]]] = None,
+    tile_modules: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Expand `graph` + `dims` into concrete `(tasks, deps, counters, accesses, layer_spec)`.
 
@@ -436,63 +649,60 @@ def _build_concrete_task_schedule(
 
     counters = [counter_records[k] for k in sorted(counter_records.keys())]
 
-    # Build physical memory access records (disjoint per tile along output rows/elements where non-overlapping,
-    # conservative full-buffer for cross-CTA shared buffers)
+    # Build physical memory access records directly from executable KernelIR address expressions
+    # (NEVER fabricated equal-sized contiguous slices!).
     accesses: List[Dict[str, Any]] = []
     for t in tasks:
         nid = t["node_id"]
         n = nmap[nid]
         tid = t["task_id"]
         gx, gy, gz = node_grids[nid]
-        n_tiles = max(1, gx * gy * gz)
-        tile_lin = (t["tile_z"] * gy + t["tile_y"]) * gx + t["tile_x"]
-        for bind in n.input_bindings.values():
-            b = bmap[bind.buffer]
-            phys_name = b.alias_of if b.alias_of is not None else b.name
-            phys_id = phys_buf_ids[phys_name]
-            sz = max(1, b.num_bytes_concrete(dims))
-            base = b.alias_byte_offset if b.alias_of is not None else 0
-            if bind.region == "tile_slice":
-                slice_sz = max(1, (sz + n_tiles - 1) // n_tiles)
-                b0 = base + tile_lin * slice_sz
-                b1 = min(base + sz, b0 + slice_sz)
-                if b1 <= b0:
-                    b0 = base + tile_lin
-                    b1 = b0 + 1
-            else:
-                b0, b1 = base, base + sz
-            accesses.append({
-                "task_id": tid,
-                "phys_buf_id": phys_id,
-                "is_write": False,
-                "is_atomic": False,
-                "byte_start": b0,
-                "byte_end": b1,
-            })
-        for bind in n.output_bindings.values():
-            b = bmap[bind.buffer]
-            phys_name = b.alias_of if b.alias_of is not None else b.name
-            phys_id = phys_buf_ids[phys_name]
-            sz = max(1, b.num_bytes_concrete(dims))
-            base = b.alias_byte_offset if b.alias_of is not None else 0
-            if bind.is_atomic:
-                b0, b1 = base, base + sz
-            else:
-                # Non-atomic tiles own disjoint slices of the output buffer (certified per tile by strict_v1!)
-                slice_sz = max(1, (sz + n_tiles - 1) // n_tiles)
-                b0 = base + tile_lin * slice_sz
-                b1 = min(base + sz, b0 + slice_sz)
-                if b1 <= b0:
-                    b0 = base + tile_lin
-                    b1 = b0 + 1
-            accesses.append({
-                "task_id": tid,
-                "phys_buf_id": phys_id,
-                "is_write": True,
-                "is_atomic": bind.is_atomic,
-                "byte_start": b0,
-                "byte_end": b1,
-            })
+        if tile_modules is not None and n.op_name in tile_modules:
+            _, km = tile_modules[n.op_name]
+            derived_fps = derive_tile_memory_footprints(
+                km,
+                n,
+                bmap,
+                phys_buf_ids,
+                dims,
+                (int(t["tile_x"]), int(t["tile_y"]), int(t["tile_z"])),
+                (gx, gy, gz),
+            )
+            for fp in derived_fps:
+                accesses.extend(fp.to_access_dicts(tid))
+        else:
+            # Fallback when called standalone without lowered KIR: conservative full-buffer overapproximation
+            # (NEVER fabricate optimistic disjoint slices without executable KIR derivation!).
+            for bind in n.input_bindings.values():
+                b = bmap[bind.buffer]
+                phys_name = b.alias_of if b.alias_of is not None else b.name
+                phys_id = phys_buf_ids[phys_name]
+                sz = max(1, b.num_bytes_concrete(dims))
+                base = b.alias_byte_offset if b.alias_of is not None else 0
+                accesses.append({
+                    "task_id": tid,
+                    "phys_buf_id": phys_id,
+                    "is_write": False,
+                    "is_atomic": False,
+                    "byte_start": base,
+                    "byte_end": base + sz,
+                    "is_conservative_overapprox": True,
+                })
+            for bind in n.output_bindings.values():
+                b = bmap[bind.buffer]
+                phys_name = b.alias_of if b.alias_of is not None else b.name
+                phys_id = phys_buf_ids[phys_name]
+                sz = max(1, b.num_bytes_concrete(dims))
+                base = b.alias_byte_offset if b.alias_of is not None else 0
+                accesses.append({
+                    "task_id": tid,
+                    "phys_buf_id": phys_id,
+                    "is_write": True,
+                    "is_atomic": bind.is_atomic,
+                    "byte_start": base,
+                    "byte_end": base + sz,
+                    "is_conservative_overapprox": True,
+                })
 
     return tasks, deps, counters, accesses, layer_spec
 
@@ -521,6 +731,13 @@ def _emit_tile_call_args(
         if bind is None:
             raise MegaIRValidationError(f"Unbound parameter {p.name!r} on node {node.node_id!r}")
         buf = bmap[bind.buffer]
+        if buf.dtype != p.dtype:
+            raise MegaIRValidationError(
+                f"Dtype mismatch on node {node.node_id!r} param {p.name!r}: "
+                f"kernel parameter expects {p.dtype!r} ({_c_scalar_dtype(p.dtype)}*) "
+                f"but bound MegaBuffer {buf.name!r} has dtype {buf.dtype!r} ({_c_scalar_dtype(buf.dtype)}*). "
+                f"Propagate dtype_map consistently on node {node.node_id!r}."
+            )
         ct = _c_scalar_dtype(p.dtype)
         qual = "" if (p.is_output or p.is_state) else "const "
         if buf.is_layer_array and layer_var is not None:
@@ -551,6 +768,8 @@ def emit_mega_cuda(
     arch: str = "sm_86",
     enable_telemetry: bool = False,
     allow_fallback: bool = True,
+    build_concrete_tables: Optional[bool] = None,
+    max_concrete_deps: int = 50000,
 ) -> MegaEmitResult:
     """Emit a complete persistent CUDA megakernel (`.cu`) with launcher & fallback."""
     if scheduling_mode not in ("static", "dynamic_ready", "work_steal", "fallback_multikernel"):
@@ -589,13 +808,57 @@ def emit_mega_cuda(
                     f"{e.src_node}={gs} != {e.dst_node}={gd} (use tile_dep for cross-grid dependencies)"
                 )
 
-    # Build concrete schedule/deps/counters/accesses for Lean MegaSound + codegen
-    tasks, deps, counters, accesses, layer_spec = _build_concrete_task_schedule(
-        graph, dims, num_ctas=num_ctas, scheduling_mode=scheduling_mode, resolved_grid_exprs=resolved_grids
+    # Always build compact O(|V|+|E|) symbolic stage/edge/counter/footprint tables (scales to Llama-3 8B!)
+    (
+        sym_stages,
+        sym_edges,
+        sym_counters,
+        sym_footprints,
+        sym_layer_spec,
+        total_tasks_sym,
+        est_cartesian_deps,
+    ) = _build_symbolic_stage_tables(graph, dims, tile_modules, resolved_grids)
+
+    # Reject unsafe intra-node non-atomic write overlap or out-of-bounds detected by KIR footprint analysis
+    for st in sym_stages:
+        if not st["intra_node_writes_disjoint"]:
+            raise MegaIRValidationError(
+                f"Unsafe memory footprint on node {st['node_id']!r}: {'; '.join(st['intra_node_disjoint_issues'])}"
+            )
+
+    # Materialize concrete Cartesian tables ONLY when explicitly requested or compact (<= max_concrete_deps)
+    do_concrete = (
+        bool(build_concrete_tables)
+        if build_concrete_tables is not None
+        else (est_cartesian_deps <= int(max_concrete_deps))
     )
+    if do_concrete:
+        tasks, deps, counters, accesses, layer_spec = _build_concrete_task_schedule(
+            graph,
+            dims,
+            num_ctas=num_ctas,
+            scheduling_mode=scheduling_mode,
+            resolved_grid_exprs=resolved_grids,
+            tile_modules=tile_modules,
+        )
+    else:
+        tasks, deps, counters, accesses = [], [], [], []
+        layer_spec = (
+            {
+                "num_layers": sym_layer_spec["num_layers"],
+                "nodes_per_layer": len(sym_layer_spec["body_node_indices"]),
+                "tasks_per_layer": sym_layer_spec["tasks_per_layer"],
+                "uses_epoch_counters": True,
+            }
+            if sym_layer_spec is not None
+            else None
+        )
 
     # Determine unique counter IDs and per-node counter bindings
-    num_counters = max((int(c["counter_id"]) + 1 for c in counters), default=1)
+    num_counters = max(
+        max((int(c["counter_id"]) + 1 for c in counters), default=1),
+        max((int(c["counter_id"]) + 1 for c in sym_counters), default=1),
+    )
     # Helper to format C++ grid expression for a node (device-side)
     def _c_grid_expr(v: Any) -> str:
         s = str(v).strip()
@@ -679,24 +942,32 @@ def emit_mega_cuda(
         "__device__ __forceinline__ void bean_mega_signal_counter(unsigned int* counters, int cid) {",
         "  __syncthreads();",
         "  if (threadIdx.x == 0) {",
+        "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)",
+        "    asm volatile(\"red.release.gpu.global.add.u32 [%0], 1;\" :: \"l\"(&counters[cid]) : \"memory\");",
+        "#else",
         "    __threadfence();",
         "    atomicAdd(&counters[cid], 1u);",
+        "#endif",
         "  }",
         "  __syncthreads();",
         "}",
         "__device__ __forceinline__ unsigned long long bean_mega_wait_counter(",
         "    unsigned int* counters, int cid, unsigned int target) {",
-        "  unsigned long long w0 = clock64();",
+        ("  unsigned long long w0 = clock64();" if enable_telemetry else "  unsigned long long w0 = 0ULL;"),
         "  if (threadIdx.x == 0) {",
-        "    while (atomicAdd(&counters[cid], 0u) < target) {",
         "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)",
-        "      __nanosleep(32);",
-        "#endif",
+        "    unsigned int __cur = 0u;",
+        "    for (;;) {",
+        "      asm volatile(\"ld.acquire.gpu.global.u32 %0, [%1];\" : \"=r\"(__cur) : \"l\"(&counters[cid]) : \"memory\");",
+        "      if (__cur >= target) break;",
         "    }",
+        "#else",
+        "    while (atomicAdd(&counters[cid], 0u) < target) {}",
         "    __threadfence();",
+        "#endif",
         "  }",
         "  __syncthreads();",
-        "  return clock64() - w0;",
+        ("  return clock64() - w0;" if enable_telemetry else "  return w0;"),
         "}",
         "",
     ]
@@ -973,6 +1244,33 @@ def emit_mega_cuda(
     lines.append(f'extern "C" int {launcher_name}(')
     lines.append("    " + ",\n    ".join(launch_params) + ")")
     lines.append("{")
+    # Runtime dimension, pointer, alias-slot, counter & cursor bounds validation (P0-3)
+    abi_dim_set = set(abi_dim_names)
+    for d in abi_dim_names:
+        if d.upper() == "POS":
+            lines.append(f"  if ({d} < 0) return -3; // Invalid negative position")
+            if "MAX_S" in abi_dim_set:
+                lines.append(f"  if ({d} >= MAX_S) return -3; // Position out of KV cache bounds")
+        else:
+            lines.append(f"  if ({d} <= 0) return -3; // Runtime dimension must be positive")
+    if "SEQ_LEN" in abi_dim_set and "MAX_S" in abi_dim_set:
+        lines.append("  if (SEQ_LEN > MAX_S) return -3; // SEQ_LEN exceeds MAX_S")
+    if {"HQ", "HKV", "HD", "D"}.issubset(abi_dim_set):
+        lines.append("  if ((HQ % HKV) != 0 || (HQ * HD) != D) return -3; // Invalid GQA head geometry")
+    if {"HKV", "HD", "NKV"}.issubset(abi_dim_set):
+        lines.append("  if ((HKV * HD) != NKV) return -3; // Invalid KV head geometry")
+    for b in abi_buffers:
+        lines.append(f"  if ({b.name} == nullptr) return -4; // Null required buffer pointer")
+    # Verify every aliased scratch sub-buffer still fits within its planned non-overlapping arena slot!
+    for b in graph.buffers:
+        if b.alias_of is not None:
+            planned_sz = max(1, b.num_bytes_concrete(dims))
+            # Express runtime byte size safely in uint64_t
+            terms = [f"(unsigned long long)({s})" for s in b.shape] + [f"(unsigned long long)({b.elem_bytes}ULL)"]
+            rt_sz_expr = " * ".join(terms)
+            lines.append(
+                f"  if (({rt_sz_expr}) > {planned_sz}ULL) return -5; // Runtime dims exceed planned alias slot for {b.name}"
+            )
     lines.append("  cudaStream_t stream = reinterpret_cast<cudaStream_t>(__stream_ptr);")
     lines.append(f"  const int smem_bytes = {required_smem};")
     lines.append(f"  const int block_threads = {block_threads};")
@@ -1003,14 +1301,19 @@ def emit_mega_cuda(
         else:
             lines.append("    return -2; // Cooperative residency exceeded and fallback disabled")
         lines.append("  }")
+    # Compute runtime required work cursors accurately for ANY runtime NUM_LAYERS
+    if graph.layer_loops:
+        rt_layers_expr = " + ".join(f"(unsigned long long)({lp.num_layers_dim})" for lp in graph.layer_loops)
+    else:
+        rt_layers_expr = "1ULL"
+    lines.append(f"  const unsigned long long req_cursors = (({rt_layers_expr}) + 2ULL) * (unsigned long long){cursor_stride}ULL;")
     lines.append("  if (!need_fallback) {")
+    if has_cross_cta:
+        lines.append("    if (__mega_counters == nullptr) return -6; // Missing counters buffer for cross-CTA sync")
+    if scheduling_mode in ("dynamic_ready", "work_steal"):
+        lines.append("    if (__mega_work_cursors == nullptr) return -7; // Missing work cursors buffer")
     lines.append(f"    if (__mega_counters != nullptr) cudaMemsetAsync(__mega_counters, 0, {num_counters} * sizeof(unsigned int), stream);")
-    max_layers_hint = max(
-        (_eval_dim_val(lp.num_layers_dim, dims) for lp in graph.layer_loops),
-        default=1,
-    )
-    num_cursors = max(1, (max_layers_hint + 2) * cursor_stride)
-    lines.append(f"    if (__mega_work_cursors != nullptr) cudaMemsetAsync(__mega_work_cursors, 0, {num_cursors} * sizeof(unsigned int), stream);")
+    lines.append("    if (__mega_work_cursors != nullptr) cudaMemsetAsync(__mega_work_cursors, 0, (size_t)(req_cursors * sizeof(unsigned int)), stream);")
     call_k_args = [b.name for b in abi_buffers] + list(abi_dim_names) + [
         "__mega_counters", "__mega_work_cursors", "__mega_telemetry", "__mega_enable_telemetry"
     ]
@@ -1058,6 +1361,33 @@ def emit_mega_cuda(
     lines.append("}")
     lines.append("")
 
+    # Emit capacity-checked host launcher verifying caller counter/cursor/arena buffer allocations!
+    checked_params = list(launch_params) + [
+        "unsigned long long __mega_counters_cap",
+        "unsigned long long __mega_cursors_cap",
+    ]
+    checked_forward_args = (
+        [b.name for b in abi_buffers]
+        + list(abi_dim_names)
+        + [
+            "__mega_counters",
+            "__mega_work_cursors",
+            "__mega_telemetry",
+            "__mega_enable_telemetry",
+            "__mega_num_ctas",
+            "__stream_ptr",
+        ]
+    )
+    lines.append(f'extern "C" int {launcher_name}_checked(')
+    lines.append("    " + ",\n    ".join(checked_params) + ")")
+    lines.append("{")
+    lines.append(f"  if (__mega_counters_cap < {num_counters}ULL) return -8; // Counter allocation too small")
+    lines.append(f"  const unsigned long long req_cursors = (({rt_layers_expr}) + 2ULL) * (unsigned long long){cursor_stride}ULL;")
+    lines.append("  if (__mega_cursors_cap < req_cursors) return -9; // Work cursor allocation too small")
+    lines.append(f"  return {launcher_name}(" + ", ".join(checked_forward_args) + ");")
+    lines.append("}")
+    lines.append("")
+
     cu_src = "\n".join(lines)
     cu_sha = hashlib.sha256(cu_src.encode("utf-8")).hexdigest()
 
@@ -1073,7 +1403,7 @@ def emit_mega_cuda(
         required_smem_bytes=required_smem,
         num_ctas=num_ctas,
         num_counters=num_counters,
-        total_tasks=len(tasks),
+        total_tasks=total_tasks_sym,
         tile_contracts=tile_contracts,
         tile_kir_fingerprints=tile_kir_fps,
         tile_sources=tile_sources,
@@ -1083,6 +1413,12 @@ def emit_mega_cuda(
         counters=counters,
         accesses=accesses,
         layer_spec=layer_spec,
+        sym_stages=sym_stages,
+        sym_edges=sym_edges,
+        sym_counters=sym_counters,
+        sym_footprints=sym_footprints,
+        sym_layer_spec=sym_layer_spec,
+        concrete_tables_materialized=do_concrete,
         abi_buffer_order=abi_buf_names,
         abi_dim_order=abi_dim_names,
         enable_telemetry=enable_telemetry,

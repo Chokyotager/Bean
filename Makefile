@@ -76,6 +76,7 @@ test: runtime lean_core
 	python3 tests/test_v04_m5_companion_lowerings.py
 	python3 tests/test_v04_m6_llama_e2e_bench.py
 	python3 tests/test_v04_m7_adversarial_fuzz_and_gates.py
+	python3 tests/test_v04_audit_remediation.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py
