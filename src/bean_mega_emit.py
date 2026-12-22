@@ -478,7 +478,9 @@ def analyze_inplace_kir_safety(
                         return False
                     earlier_stores = [
                         se for se in p_stores
-                        if se[0] < le[0] and not _scopes_mutually_exclusive(se[2], le[2])
+                        if se[0] < le[0]
+                        and not _scopes_mutually_exclusive(se[2], le[2])
+                        and (se[4] == le[4] or (se[5] == le[5] and se[2] == le[2]))
                     ]
                     if earlier_stores:
                         return False
@@ -627,113 +629,120 @@ def canonicalize_param_table_grid_expr(
 ) -> str:
     """Sound symbolic normalizer for `MegaParamTableLoop` per-entry grid expressions (Audit Finding 1).
 
-    Proves exact algebraic equivalence for ALL `N >= 1` ONLY for structurally proven forms
-    (constants independent of `length_dim_name`, `cdiv(N, C)`, `(N + (C - 1)) / C`, and nested
-    `cdiv(cdiv(N, C1), C2)`). Unproved custom expressions such as
-    `min((N + 127) / 128, max(16, N / 128))` are NEVER collapsed to `cdiv` and fail closed!
+    Uses a real AST parser (`ast.parse(..., mode='eval')`) with exact left-associative C++/Python
+    precedence so chained divisions such as `(N + 127) / 256 / 2` parse as `((N + 127) / 256) / 2`
+    and NEVER collapse to `cdiv(N, 128)`. Proves exact algebraic equivalence for ALL `N >= 1` ONLY
+    for structurally proven forms: constants independent of `length_dim_name`, `N`, `cdiv(N, C)`,
+    `(N + (C - 1)) / C`, and nested `cdiv(cdiv(N, C1), C2)`. All unproved custom expressions
+    (e.g. `min((N + 127) / 128, max(16, N / 128))`, `(N + 127) / 256 / 2`, `N / 128`) fail closed!
     """
-    if isinstance(expr, int):
+    import ast as _ast
+
+    if isinstance(expr, int) and not isinstance(expr, bool):
         return str(expr)
     s = _strip_outer_parens(re.sub(r"\s+", " ", str(expr).strip()))
     if not s:
         return ""
-    # If `length_dim_name` does not occur as a free identifier, evaluate strictly on fixed dims
-    if not re.search(rf"\b{re.escape(length_dim_name)}\b", s):
+
+    def _has_len_dim(node: _ast.AST) -> bool:
+        for sub in _ast.walk(node):
+            if isinstance(sub, _ast.Name) and sub.id == length_dim_name:
+                return True
+        return False
+
+    def _eval_int_const(node: _ast.AST) -> Optional[int]:
+        """Pure-integer evaluator for expressions independent of `length_dim_name`."""
+        if _has_len_dim(node):
+            return None
+        if isinstance(node, _ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+            return int(node.value)
+        if isinstance(node, _ast.Name):
+            if node.id in dims:
+                return int(dims[node.id])
+            return None
+        if isinstance(node, _ast.UnaryOp):
+            v = _eval_int_const(node.operand)
+            if v is None:
+                return None
+            if isinstance(node.op, _ast.UAdd):
+                return v
+            if isinstance(node.op, _ast.USub):
+                return -v
+            return None
+        if isinstance(node, _ast.BinOp):
+            lv = _eval_int_const(node.left)
+            rv = _eval_int_const(node.right)
+            if lv is None or rv is None:
+                return None
+            if isinstance(node.op, _ast.Add):
+                return lv + rv
+            if isinstance(node.op, _ast.Sub):
+                return lv - rv
+            if isinstance(node.op, _ast.Mult):
+                return lv * rv
+            if isinstance(node.op, (_ast.Div, _ast.FloorDiv)):
+                if rv <= 0 or lv < 0:
+                    return None
+                return lv // rv
+            return None
+        if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name) and len(node.args) == 2:
+            if node.func.id in ("cdiv", "bean_mega_cdiv", "bean_mega_host_cdiv"):
+                lv = _eval_int_const(node.args[0])
+                rv = _eval_int_const(node.args[1])
+                if lv is not None and rv is not None and lv >= 0 and rv > 0:
+                    return (lv + rv - 1) // rv
+        return None
+
+    def _canon_cdiv_factor(node: _ast.AST) -> Optional[int]:
+        """Return `C >= 1` iff `node` is algebraically proven equal to `ceil(N / C)` for ALL `N >= 1`."""
+        # Form C: trivial identity `N` == ceil(N / 1)
+        if isinstance(node, _ast.Name) and node.id == length_dim_name:
+            return 1
+        # Form A: cdiv(A, B) / bean_mega_cdiv(A, B) / bean_mega_host_cdiv(A, B)
+        if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name) and not node.keywords and len(node.args) == 2:
+            if node.func.id in ("cdiv", "bean_mega_cdiv", "bean_mega_host_cdiv"):
+                c_val = _eval_int_const(node.args[1])
+                if c_val is not None and c_val > 0:
+                    sub_c = _canon_cdiv_factor(node.args[0])
+                    if sub_c is not None:
+                        return sub_c * c_val
+                return None
+        # Form B: (A + (C - 1)) / C  (with strict AST precedence: left-associative `/`!)
+        if isinstance(node, _ast.BinOp) and isinstance(node.op, (_ast.Div, _ast.FloorDiv)):
+            c_val = _eval_int_const(node.right)
+            if c_val is not None and c_val > 0:
+                if c_val == 1:
+                    sub_c = _canon_cdiv_factor(node.left)
+                    if sub_c is not None:
+                        return sub_c
+                if isinstance(node.left, _ast.BinOp) and isinstance(node.left.op, _ast.Add):
+                    for var_node, off_node in ((node.left.left, node.left.right), (node.left.right, node.left.left)):
+                        off_v = _eval_int_const(off_node)
+                        if off_v is not None and off_v == c_val - 1:
+                            sub_c = _canon_cdiv_factor(var_node)
+                            if sub_c is not None:
+                                return sub_c * c_val
+            return None
+        return None
+
+    try:
+        tree = _ast.parse(s, mode="eval").body
+    except SyntaxError:
+        return s
+
+    if not _has_len_dim(tree):
+        cv = _eval_int_const(tree)
+        if cv is not None:
+            return str(cv)
         try:
             return str(int(_eval_dim_val(s, dims)))
         except Exception:
             return s
 
-    def _eval_pos_const(tok: str) -> Optional[int]:
-        tok = _strip_outer_parens(tok)
-        if re.search(rf"\b{re.escape(length_dim_name)}\b", tok):
-            return None
-        try:
-            v = int(_eval_dim_val(tok, dims))
-            return v if v > 0 else None
-        except Exception:
-            return None
+    c_factor = _canon_cdiv_factor(tree)
+    if c_factor is not None:
+        return f"cdiv({length_dim_name},{c_factor})"
 
-    # Form A: cdiv(A, B) / bean_mega_cdiv(A, B) / bean_mega_host_cdiv(A, B)
-    m_cdiv = re.fullmatch(r"(?:bean_mega_(?:host_)?)?cdiv\s*\((.+)\)", s)
-    if m_cdiv:
-        inner = m_cdiv.group(1)
-        # Split on top-level comma
-        depth = 0
-        split_idx = -1
-        for i, ch in enumerate(inner):
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-            elif ch == "," and depth == 0:
-                split_idx = i
-                break
-        if split_idx > 0:
-            lhs = _strip_outer_parens(inner[:split_idx])
-            rhs = _strip_outer_parens(inner[split_idx + 1 :])
-            c_val = _eval_pos_const(rhs)
-            if c_val is not None:
-                if lhs == length_dim_name:
-                    return f"cdiv({length_dim_name},{c_val})"
-                # Nested cdiv(cdiv(N, C1), C2) == cdiv(N, C1 * C2) for all N >= 1, C1, C2 >= 1
-                sub = canonicalize_param_table_grid_expr(lhs, length_dim_name, dims)
-                m_sub = re.fullmatch(rf"cdiv\({re.escape(length_dim_name)},(\d+)\)", sub)
-                if m_sub:
-                    return f"cdiv({length_dim_name},{int(m_sub.group(1)) * c_val})"
-
-    # Form B: (A + K) / C where K == C - 1 and C > 0
-    # Find top-level `/`
-    depth = 0
-    div_idx = -1
-    for i, ch in enumerate(s):
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-        elif ch == "/" and depth == 0:
-            div_idx = i
-            break
-    if div_idx > 0:
-        num = _strip_outer_parens(s[:div_idx])
-        den = _strip_outer_parens(s[div_idx + 1 :])
-        c_val = _eval_pos_const(den)
-        if c_val is not None:
-            # Find top-level `+` in numerator
-            depth = 0
-            plus_idx = -1
-            for i, ch in enumerate(num):
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                elif ch == "+" and depth == 0:
-                    plus_idx = i
-                    break
-            if plus_idx > 0:
-                a_part = _strip_outer_parens(num[:plus_idx])
-                b_part = _strip_outer_parens(num[plus_idx + 1 :])
-                # Handle both N + (C - 1) and (C - 1) + N
-                for var_p, off_p in ((a_part, b_part), (b_part, a_part)):
-                    off_v = _eval_pos_const(off_p)
-                    if off_v is None:
-                        # Allow C == 1 => offset 0
-                        try:
-                            if not re.search(rf"\b{re.escape(length_dim_name)}\b", off_p):
-                                off_v = int(_eval_dim_val(off_p, dims))
-                        except Exception:
-                            off_v = None
-                    if off_v is not None and off_v == c_val - 1:
-                        if var_p == length_dim_name:
-                            return f"cdiv({length_dim_name},{c_val})"
-                        sub = canonicalize_param_table_grid_expr(var_p, length_dim_name, dims)
-                        m_sub = re.fullmatch(rf"cdiv\({re.escape(length_dim_name)},(\d+)\)", sub)
-                        if m_sub:
-                            return f"cdiv({length_dim_name},{int(m_sub.group(1)) * c_val})"
-
-    # Form C: trivial identity `N` with C=1
-    if s == length_dim_name:
-        return f"cdiv({length_dim_name},1)"
     return s
 
 

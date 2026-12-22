@@ -606,6 +606,317 @@ bean causal_dkv_bwd(
         res_oob = prove_universal_intra_node_disjointness(km_oob, g.nodes[0], bmap, pids, dims_128, (4, 8, 1))
         self.assertEqual(res_oob.status, "proven_unsafe", f"Genuine +1 Delta OOB was missed: {res_oob}")
 
+    def test_finding1_chained_div_precedence_rejected(self) -> None:
+        from bean_mega_emit import canonicalize_param_table_grid_expr, check_param_table_grid_completeness
+
+        dims = {"NUM_PARAMS": 3, "N": 4096}
+        env = MegaEnvelope(block_threads=128, max_regs=128, max_smem_bytes=16384, zero_spill=True)
+
+        # `(N + 127) / 256 / 2` in C++ is `((N + 127) / 256) / 2` (covers only 1,024 of 4,096 elements!).
+        for bad_expr in (
+            "(N + 127) / 256 / 2",
+            "(N + 127) / 128 / 2",
+            "N + 127 / 128",
+            "min((N + 127) / 128, max(16, N / 128))",
+        ):
+            self.assertNotEqual(
+                canonicalize_param_table_grid_expr(bad_expr, "N", dims),
+                "cdiv(N,128)",
+                f"Precedence/associativity bug: {bad_expr!r} collapsed to cdiv(N,128)!",
+            )
+            ok, _iss = check_param_table_grid_completeness((bad_expr, 1, 1), ("(N + 127) / 128", 1, 1), "N", dims)
+            self.assertFalse(ok, f"check_param_table_grid_completeness falsely accepted {bad_expr!r}")
+
+            g_bad = _build_adamw_pt_graph_with_grid((bad_expr, 1, 1), name="audit_chain_div_bad")
+            with self.assertRaises(MegaIRValidationError):
+                emit_mega_cuda(g_bad, dims, envelope=env, scheduling_mode="static", num_ctas=4)
+
+        # Even if an adversarial CUDA source is fed directly to verify_mega_end_to_end_strict with
+        # `(N + 127) / 256 / 2`, strict verification MUST reject it!
+        g_auto = _build_adamw_pt_graph_with_grid(("auto", "auto", "auto"), name="audit_chain_div_ref")
+        em_auto = emit_mega_cuda(g_auto, dims, envelope=env, scheduling_mode="static", num_ctas=4)
+        g_bad_strict = _build_adamw_pt_graph_with_grid(("(N + 127) / 256 / 2", 1, 1), name="audit_chain_div_ref")
+        ver_bad = verify_mega_end_to_end_strict(
+            g_bad_strict, em_auto.cu_source, dims, env,
+            scheduling_mode="static", num_ctas=4,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertFalse(ver_bad.passed, "verify_mega_end_to_end_strict MUST reject `(N + 127) / 256 / 2`!")
+
+        # Legitimate algebraically equivalent forms MUST remain accepted
+        for good_expr in ("(N + 127) / 128", "cdiv(N, 128)", "(N + 127) / (256 / 2)", "((N + 63) / 64 + 1) / 2"):
+            self.assertEqual(canonicalize_param_table_grid_expr(good_expr, "N", dims), "cdiv(N,128)")
+            ok, iss = check_param_table_grid_completeness((good_expr, 1, 1), ("cdiv(N, 128)", 1, 1), "N", dims)
+            self.assertTrue(ok, f"Valid equivalent {good_expr!r} rejected: {iss}")
+
+    def test_vec_width4_megaclip_adamw_inplace_regression(self) -> None:
+        from test_v04_alpha2_p2_mutable import _build_adamw_param_table_graph
+
+        # vec_width=4 AdamW has sibling `if (_vi < _n_vecs) { vec_load; vec_store; }` followed by
+        # disjoint scalar tail `if (_tail_i < N) { load; store; }`. MUST pass both emit and strict verify!
+        g_vw4 = _build_adamw_param_table_graph(name="reg_vw4_adamw", weight_dtype="f32", vec_width=4)
+        dims = {"NUM_PARAMS": 4, "N": 4096, "HL": 8}
+        env = MegaEnvelope(block_threads=128, max_regs=128, max_smem_bytes=16384, zero_spill=True)
+        for mode in ("static", "dynamic_ready"):
+            em = emit_mega_cuda(g_vw4, dims, envelope=env, scheduling_mode=mode, num_ctas=4)
+            ver = verify_mega_end_to_end_strict(
+                g_vw4, em.cu_source, dims, env,
+                scheduling_mode=mode, num_ctas=4,
+                run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+            )
+            self.assertTrue(ver.passed, f"vec_width=4 AdamW mode={mode} failed strict verify: {ver.errors}")
+            self.assertTrue(ver.axioms_clean)
+
+    def test_multi_store_tid0_sinking_homeo_inplace(self) -> None:
+        from bean_ast import parse_bean_source
+        from bean_kir import KIf, KLoadGmem
+        from bean_lower import lower_typed_program
+        from bean_mega_emit import analyze_inplace_kir_safety
+        from bean_sched import derive_schedule_schema
+        from bean_typecheck import typecheck_program
+
+        # Multi-store tid==0: `c_prev = C_st[r]` -> `c_new` -> BOTH `C_st_out[r]` AND `S_homeo[r]`!
+        homeo_src = """
+bean homeo_inplace(X: f32[R, C], C_st: f32[R]) -> (C_st_out: f32[R], S_homeo: f32[R]) {
+  par r in 0..R {
+    let s = tile_fold c in 0..C using Sum { X[r, c] * X[r, c] }
+    let c_prev = C_st[r]
+    let c_new = 0.9 * c_prev + 0.1 * s
+    C_st_out[r] := c_new
+    S_homeo[r] := c_new * 2.0
+  }
+}
+"""
+        tp_h = typecheck_program(parse_bean_source(homeo_src))
+        sc_h = derive_schedule_schema(tp_h, target="cuda")
+        q_h = sc_h.default_vector()
+        km_h = lower_typed_program(tp_h, "cuda", sc_h.unpack(q_h), q_h)
+
+        # Confirm NO top-level KLoadGmem("C_st") remains outside `if (tid == 0)`
+        top_has_cst_load = any(
+            not isinstance(st, KIf) and "KLoadGmem(tensor='C_st'" in repr(st)
+            for st in km_h.body
+        )
+        self.assertFalse(top_has_cst_load, "C_st load should have been sunk inside merged if (tid == 0) guard!")
+
+        ip_h = analyze_inplace_kir_safety(
+            km_h, [("C_st", "C_st_out")], tile_contained=True, grid_vals=(8, 1, 1), intra_node_writes_disjoint=True
+        )
+        self.assertTrue(ip_h["is_safe"], ip_h)
+        self.assertEqual(ip_h["mode"], "pointwise")
+
+        g_h = MegaGraph(
+            name="reg_homeo_inplace",
+            dim_args=("R", "C"),
+            buffers=[
+                MegaBuffer("X", "f32", ("R", "C"), kind="input"),
+                MegaBuffer("C_st", "f32", ("R",), kind="weight", mutable=True, access_mode="read_write"),
+                MegaBuffer("S_homeo", "f32", ("R",), kind="output"),
+            ],
+            nodes=[
+                MegaNode(
+                    node_id="n_homeo",
+                    op_name="homeo_inplace",
+                    bean_source=homeo_src,
+                    grid_dims=("auto", "auto", "auto"),
+                    input_bindings={"X": BufferBinding("X", 0), "C_st": BufferBinding("C_st", 0)},
+                    output_bindings={"C_st_out": BufferBinding("C_st", 1), "S_homeo": BufferBinding("S_homeo", 1)},
+                )
+            ],
+        )
+        dims_h = {"R": 8, "C": 256}
+        env_h = MegaEnvelope(block_threads=256, max_regs=128, max_smem_bytes=16384, zero_spill=True)
+        em_h = emit_mega_cuda(g_h, dims_h, envelope=env_h, scheduling_mode="static", num_ctas=4)
+        ver_h = verify_mega_end_to_end_strict(
+            g_h, em_h.cu_source, dims_h, env_h,
+            scheduling_mode="static", num_ctas=4,
+            run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
+        )
+        self.assertTrue(ver_h.passed, f"Multi-store tid==0 homeo failed strict verify: {ver_h.errors}")
+        self.assertTrue(ver_h.axioms_clean)
+
+        # Negative guard: if `c_prev` is ALSO used in a CTA-wide `par c in 0..C` loop, it MUST NOT sink into `tid == 0`!
+        cta_use_src = """
+bean homeo_cta_use(X: f32[R, C], C_st: f32[R]) -> (Y: f32[R, C], S_out: f32[R]) {
+  par r in 0..R {
+    let c_prev = C_st[r]
+    par c in 0..C {
+      Y[r, c] := X[r, c] + c_prev
+    }
+    S_out[r] := c_prev * 2.0
+  }
+}
+"""
+        tp_u = typecheck_program(parse_bean_source(cta_use_src))
+        sc_u = derive_schedule_schema(tp_u, target="cuda")
+        q_u = sc_u.default_vector()
+        km_u = lower_typed_program(tp_u, "cuda", sc_u.unpack(q_u), q_u)
+        self.assertTrue(
+            any(not isinstance(st, KIf) and "KLoadGmem(tensor='C_st'" in repr(st) for st in km_u.body),
+            "CTA-wide used load C_st must stay at CTA scope!",
+        )
+
+    def test_bshd_4d_symbolic_disjointness_and_negative_overlap(self) -> None:
+        from bean_ast import parse_bean_source
+        from bean_lower import lower_typed_program
+        from bean_mega_footprint import prove_universal_intra_node_disjointness
+        from bean_sched import derive_schedule_schema
+        from bean_typecheck import typecheck_program
+
+        # 1. BSHD [B=8, T=512, H=32, HD=64] Forward (2048 tiles) -> universal_symbolic_affine_periodic!
+        bshd_fwd = """
+bean bshd_flash_attn(
+    Q: bf16[B, T, H, HD], K: bf16[B, T, H, HD], V: bf16[B, T, H, HD], scale: f32
+) -> (O: bf16[B, T, H, HD], LSE: f32[B, H, T]) {
+  par b in 0..B {
+    par h in 0..H {
+      par q in 0..T {
+        let (m, l, o_vec) = tile_fold kv in 0..T using OnlineSoftmax(HD) {
+          let s = contract(Q[b, q, h, :], K[b, kv, h, :]^T) * scale
+          mask(kv <= q, (lift_lse(s), V[b, kv, h, :]), absent)
+        }
+        LSE[b, h, q] := m + log(l)
+        par d in 0..HD {
+          O[b, q, h, d] := o_vec[d] / l
+        }
+      }
+    }
+  }
+}
+"""
+        tp_f = typecheck_program(parse_bean_source(bshd_fwd))
+        sc_f = derive_schedule_schema(tp_f, target="cuda")
+        cfg_f = sc_f.unpack(sc_f.default_vector())
+        cfg_f["p0.tile_q"] = 64
+        cfg_f["f0.mma_mode"] = "tc_mma"
+        cfg_f["f0.smem_prec"] = "native"
+        cfg_f["f0.q_resident"] = "reg"
+        cfg_f["f0.tile_chunk"] = 64
+        qf = tuple(sc_f.pack(cfg_f))
+        km_f = lower_typed_program(tp_f, "cuda", sc_f.unpack(list(qf)), list(qf))
+        g_f = MegaGraph(
+            name="reg_bshd_fwd",
+            dim_args=("B", "T", "H", "HD"),
+            buffers=[
+                MegaBuffer("Q", "bf16", ("B", "T", "H", "HD"), kind="input"),
+                MegaBuffer("K", "bf16", ("B", "T", "H", "HD"), kind="input"),
+                MegaBuffer("V", "bf16", ("B", "T", "H", "HD"), kind="input"),
+                MegaBuffer("O", "bf16", ("B", "T", "H", "HD"), kind="output"),
+                MegaBuffer("LSE", "f32", ("B", "H", "T"), kind="output"),
+            ],
+            nodes=[
+                MegaNode(
+                    node_id="l_att",
+                    op_name="bshd_flash_attn",
+                    bean_source=bshd_fwd,
+                    sched_q=qf,
+                    grid_dims=("auto", "auto", "auto"),
+                    input_bindings={k: BufferBinding(k, 0) for k in ("Q", "K", "V")},
+                    output_bindings={"O": BufferBinding("O", 1), "LSE": BufferBinding("LSE", 1)},
+                    scalar_bindings={"scale": 0.125},
+                )
+            ],
+        )
+        dims = {"B": 8, "T": 512, "H": 32, "HD": 64}
+        res_f = prove_universal_intra_node_disjointness(
+            km_f, g_f.nodes[0], g_f.buffer_map(), {b.name: i for i, b in enumerate(g_f.buffers)}, dims, (8, 256, 1)
+        )
+        self.assertEqual(res_f.status, "proven_safe", res_f)
+        self.assertEqual(res_f.proof_kind, "universal_symbolic_affine_periodic")
+
+        # 2. BSHD [B=8, T=512, H=32, HD=64] Causal Fused dK+dV (4096 tiles) -> universal_symbolic_affine_periodic!
+        bshd_dkv = """
+bean bshd_dkv_bwd(
+    Q: bf16[B, T, H, HD], K: bf16[B, T, H, HD], V: bf16[B, T, H, HD],
+    dO: bf16[B, T, H, HD], LSE: f32[B, H, T], Delta: f32[B, H, T], scale: f32
+) -> (dK: bf16[B, T, H, HD], dV: bf16[B, T, H, HD]) {
+  par b in 0..B {
+    par h in 0..H {
+      par kv in 0..T {
+        let (dk_v, dv_v) = tile_fold q in 0..T using Product(SumVec(HD), SumVec(HD)) {
+          let s = contract(K[b, kv, h, :], Q[b, q, h, :]^T) * scale
+          let dp = contract(V[b, kv, h, :], dO[b, q, h, :]^T)
+          let p = exp(s - LSE[b, h, q])
+          let ds = p * (dp - Delta[b, h, q]) * scale
+          mask(q >= kv, (ds * Q[b, q, h, :], p * dO[b, q, h, :]), absent)
+        }
+        par d in 0..HD {
+          dK[b, kv, h, d] := dk_v[d]
+          dV[b, kv, h, d] := dv_v[d]
+        }
+      }
+    }
+  }
+}
+"""
+        tp_d = typecheck_program(parse_bean_source(bshd_dkv))
+        sc_d = derive_schedule_schema(tp_d, target="cuda")
+        cfg_d = sc_d.unpack(sc_d.default_vector())
+        cfg_d["p0.tile_q"] = 32
+        cfg_d["f0.mma_mode"] = "tc_mma"
+        cfg_d["f0.smem_prec"] = "native"
+        cfg_d["f0.q_resident"] = "reg"
+        cfg_d["f0.tile_chunk"] = 32
+        qd = tuple(sc_d.pack(cfg_d))
+        km_d = lower_typed_program(tp_d, "cuda", sc_d.unpack(list(qd)), list(qd))
+        g_d = MegaGraph(
+            name="reg_bshd_dkv",
+            dim_args=("B", "T", "H", "HD"),
+            buffers=[
+                MegaBuffer("Q", "bf16", ("B", "T", "H", "HD"), kind="input"),
+                MegaBuffer("K", "bf16", ("B", "T", "H", "HD"), kind="input"),
+                MegaBuffer("V", "bf16", ("B", "T", "H", "HD"), kind="input"),
+                MegaBuffer("dO", "bf16", ("B", "T", "H", "HD"), kind="input"),
+                MegaBuffer("LSE", "f32", ("B", "H", "T"), kind="input"),
+                MegaBuffer("Delta", "f32", ("B", "H", "T"), kind="input"),
+                MegaBuffer("dK", "bf16", ("B", "T", "H", "HD"), kind="output"),
+                MegaBuffer("dV", "bf16", ("B", "T", "H", "HD"), kind="output"),
+            ],
+            nodes=[
+                MegaNode(
+                    node_id="b_a_dkv",
+                    op_name="bshd_dkv_bwd",
+                    bean_source=bshd_dkv,
+                    sched_q=qd,
+                    grid_dims=("auto", "auto", "auto"),
+                    input_bindings={k: BufferBinding(k, 0) for k in ("Q", "K", "V", "dO", "LSE", "Delta")},
+                    output_bindings={"dK": BufferBinding("dK", 1), "dV": BufferBinding("dV", 1)},
+                    scalar_bindings={"scale": 0.125},
+                )
+            ],
+        )
+        res_d = prove_universal_intra_node_disjointness(
+            km_d, g_d.nodes[0], g_d.buffer_map(), {b.name: i for i, b in enumerate(g_d.buffers)}, dims, (16, 256, 1)
+        )
+        self.assertEqual(res_d.status, "proven_safe", res_d)
+        self.assertEqual(res_d.proof_kind, "universal_symbolic_affine_periodic")
+
+        # 3. Negative BSHD collision check: if `h` is dropped (`O[b, q, clamp_idx(0, H), d]`),
+        # multiple heads collide on head 0 -> MUST NOT be proven_safe!
+        from copy import deepcopy
+        from bean_kir import KDeclPtr, KLit
+        km_bad = deepcopy(km_f)
+        def _zero_h_in_oh(stmts):
+            for st in stmts:
+                if isinstance(st, KDeclPtr) and st.name == "_Oh_1":
+                    # Replace `KVar('h')` with `KLit(0, 'i32')` inside `_Oh_1` offset
+                    def _rep(e):
+                        if e is None or isinstance(e, (int, float, str, bool)):
+                            return e
+                        if type(e).__name__ == "KVar" and e.name == "h":
+                            return KLit(0, "i32")
+                        for attr in ("lhs", "rhs", "arg"):
+                            if hasattr(e, attr):
+                                setattr(e, attr, _rep(getattr(e, attr)))
+                        return e
+                    st.offset_u64 = _rep(st.offset_u64)
+        _zero_h_in_oh(km_bad.body)
+        dims_small = {"B": 2, "T": 64, "H": 4, "HD": 64}
+        res_bad = prove_universal_intra_node_disjointness(
+            km_bad, g_f.nodes[0], g_f.buffer_map(), {b.name: i for i, b in enumerate(g_f.buffers)}, dims_small, (1, 8, 1)
+        )
+        self.assertNotEqual(res_bad.status, "proven_safe", f"Colliding BSHD head-0 write falsely accepted: {res_bad}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

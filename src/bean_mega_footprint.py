@@ -524,6 +524,9 @@ class _SymTileAff:
     euclid_div_mul: Optional[Tuple["_SymTileAff", int]] = None
     radix_shift: int = 0
     xy_space: str = ""  # "" (x,y-independent) | "raw" | "swizzle"
+    # Optional Euclidean quotient/remainder linear terms `(axis, divisor_M, c_div, c_rem)`
+    # representing `c_div * (t_axis // M) + c_rem * (t_axis % M)` (e.g. BSHD `b = ty // H, h = ty % H`).
+    euclid_terms: Tuple[Tuple[str, int, int, int], ...] = ()
 
     @staticmethod
     def const(v: int) -> "_SymTileAff":
@@ -535,7 +538,8 @@ class _SymTileAff:
 
 
 def _sym_xy_space(a: _SymTileAff) -> str:
-    return a.xy_space if (a.c_tx != 0 or a.c_ty != 0) else ""
+    has_xy = (a.c_tx != 0 or a.c_ty != 0 or any(ax in ("x", "y") for ax, _, _, _ in a.euclid_terms))
+    return a.xy_space if has_xy else ""
 
 
 def _sym_is_const_zero(a: _SymTileAff) -> bool:
@@ -547,27 +551,93 @@ def _sym_is_const_zero(a: _SymTileAff) -> bool:
         and a.local_lo == 0
         and a.local_hi == 0
         and not a.period_elems
+        and not a.euclid_terms
     )
 
 
 def _sym_is_nonneg(a: _SymTileAff) -> bool:
-    return a.exact and a.c_tx >= 0 and a.c_ty >= 0 and a.c_tz >= 0 and a.local_lo >= 0
+    return (
+        a.exact
+        and a.c_tx >= 0
+        and a.c_ty >= 0
+        and a.c_tz >= 0
+        and a.local_lo >= 0
+        and all(cd >= 0 and cr >= 0 for _, _, cd, cr in a.euclid_terms)
+    )
+
+
+def _sym_min_val(a: _SymTileAff, grid_dims: Tuple[int, int, int]) -> Optional[int]:
+    if not a.exact:
+        return None
+    gx, gy, gz = grid_dims
+    gmap = {"x": gx, "y": gy, "z": gz}
+    lo = (
+        a.local_lo
+        + min(0, a.c_tx * (gx - 1))
+        + min(0, a.c_ty * (gy - 1))
+        + min(0, a.c_tz * (gz - 1))
+    )
+    for ax, div_m, cd, cr in a.euclid_terms:
+        g_ax = gmap[ax]
+        max_q = (g_ax - 1) // div_m if g_ax > 0 else 0
+        max_r = min(div_m - 1, max(0, g_ax - 1))
+        lo += min(0, cd * max_q) + min(0, cr * max_r)
+    return lo
 
 
 def _sym_max_val(a: _SymTileAff, grid_dims: Tuple[int, int, int]) -> Optional[int]:
     if not a.exact:
         return None
-    if a.upper_bound is not None:
-        return a.upper_bound - 1
     if a.period_elems:
-        return None
+        return (a.upper_bound - 1) if a.upper_bound is not None else None
     gx, gy, gz = grid_dims
-    return (
+    gmap = {"x": gx, "y": gy, "z": gz}
+    hi = (
         a.local_hi
         + max(0, a.c_tx * (gx - 1))
         + max(0, a.c_ty * (gy - 1))
         + max(0, a.c_tz * (gz - 1))
     )
+    for ax, div_m, cd, cr in a.euclid_terms:
+        g_ax = gmap[ax]
+        max_q = (g_ax - 1) // div_m if g_ax > 0 else 0
+        max_r = min(div_m - 1, max(0, g_ax - 1))
+        hi += max(0, cd * max_q) + max(0, cr * max_r)
+    if a.upper_bound is not None:
+        return min(a.upper_bound - 1, hi)
+    return hi
+
+
+def _combine_euclid_terms(
+    t1: Tuple[Tuple[str, int, int, int], ...],
+    t2: Tuple[Tuple[str, int, int, int], ...],
+    sign2: int = 1,
+) -> Tuple[int, int, int, Tuple[Tuple[str, int, int, int], ...]]:
+    """Combine Euclidean `(axis, M, c_div, c_rem)` terms; auto-fold `c_div == c_rem * M` into linear `c_axis`."""
+    acc: Dict[Tuple[str, int], List[int]] = {}
+    for ax, m, cd, cr in t1:
+        v = acc.setdefault((ax, m), [0, 0])
+        v[0] += cd
+        v[1] += cr
+    for ax, m, cd, cr in t2:
+        v = acc.setdefault((ax, m), [0, 0])
+        v[0] += sign2 * cd
+        v[1] += sign2 * cr
+    dx, dy, dz = 0, 0, 0
+    out_terms: List[Tuple[str, int, int, int]] = []
+    for (ax, m), (cd, cr) in sorted(acc.items()):
+        if cd == 0 and cr == 0:
+            continue
+        if cd == cr * m:
+            if ax == "x":
+                dx += cr
+            elif ax == "y":
+                dy += cr
+            else:
+                dz += cr
+        else:
+            out_terms.append((ax, m, cd, cr))
+    return dx, dy, dz, tuple(out_terms)
 
 
 def _sym_add(
@@ -590,16 +660,18 @@ def _sym_add(
     sp_b = _sym_xy_space(b)
     if sp_a and sp_b and sp_a != sp_b:
         return _SymTileAff.unknown()
-    out_c_tx = a.c_tx + b.c_tx
-    out_c_ty = a.c_ty + b.c_ty
-    out_c_tz = a.c_tz + b.c_tz
-    out_xy = (sp_a or sp_b) if (out_c_tx != 0 or out_c_ty != 0) else ""
+    dx, dy, dz, out_euclid = _combine_euclid_terms(a.euclid_terms, b.euclid_terms, sign2=1)
+    out_c_tx = a.c_tx + b.c_tx + dx
+    out_c_ty = a.c_ty + b.c_ty + dy
+    out_c_tz = a.c_tz + b.c_tz + dz
+    has_xy = (out_c_tx != 0 or out_c_ty != 0 or any(ax in ("x", "y") for ax, _, _, _ in out_euclid))
+    out_xy = (sp_a or sp_b) if has_xy else ""
 
     p = a.period_elems or b.period_elems
-    a_is_const = (a.c_tx == 0 and a.c_ty == 0 and a.c_tz == 0 and a.local_lo == a.local_hi and not a.period_elems)
-    b_is_const = (b.c_tx == 0 and b.c_ty == 0 and b.c_tz == 0 and b.local_lo == b.local_hi and not b.period_elems)
-    a_tile_indep = (a.c_tx == 0 and a.c_ty == 0 and a.c_tz == 0 and not a.period_elems)
-    b_tile_indep = (b.c_tx == 0 and b.c_ty == 0 and b.c_tz == 0 and not b.period_elems)
+    a_is_const = (a.c_tx == 0 and a.c_ty == 0 and a.c_tz == 0 and not a.euclid_terms and a.local_lo == a.local_hi and not a.period_elems)
+    b_is_const = (b.c_tx == 0 and b.c_ty == 0 and b.c_tz == 0 and not b.euclid_terms and b.local_lo == b.local_hi and not b.period_elems)
+    a_tile_indep = (a.c_tx == 0 and a.c_ty == 0 and a.c_tz == 0 and not a.euclid_terms and not a.period_elems)
+    b_tile_indep = (b.c_tx == 0 and b.c_ty == 0 and b.c_tz == 0 and not b.euclid_terms and not b.period_elems)
     ub: Optional[int] = None
     if a.upper_bound is not None and b_tile_indep:
         ub = a.upper_bound + b.local_hi
@@ -643,6 +715,51 @@ def _sym_add(
                 if ni_max is not None and ni_max < stride:
                     rpair = (stride, outer, ni)
                     rshift = 0
+    # Distributive mixed-radix addition (BSHD / multi-axis stride merging):
+    # (1) `(outer_a * S_a + inner_a) + outer_b * S_b == (outer_a + outer_b * (S_b // S_a)) * S_a + inner_a`
+    # (2) `(outer_a * S_a + inner_a) + (outer_b * S_b + inner_b) == (outer_a + outer_b * (S_b // S_a)) * S_a + (inner_a + inner_b)`
+    # when `S_b` is a positive multiple of `S_a` and `0 <= inner_a + inner_b < S_a`!
+    if rpair is None and a.radix_pair is not None and a.radix_shift == 0 and b.mul_factor is not None and not b.period_elems:
+        s_a, out_a, in_a = a.radix_pair
+        s_b, out_b = b.mul_factor
+        if s_a > 0 and s_b > 0 and (s_b % s_a == 0):
+            merged_out = _sym_add(out_a, _sym_mul_const(out_b, s_b // s_a), grid_dims)
+            if merged_out.exact:
+                rpair = (s_a, merged_out, in_a)
+                rshift = 0
+    if rpair is None and b.radix_pair is not None and b.radix_shift == 0 and a.mul_factor is not None and not a.period_elems:
+        s_b, out_b, in_b = b.radix_pair
+        s_a, out_a = a.mul_factor
+        if s_b > 0 and s_a > 0 and (s_a % s_b == 0):
+            merged_out = _sym_add(out_b, _sym_mul_const(out_a, s_a // s_b), grid_dims)
+            if merged_out.exact:
+                rpair = (s_b, merged_out, in_b)
+                rshift = 0
+    if (
+        rpair is None
+        and a.radix_pair is not None and a.radix_shift == 0
+        and b.radix_pair is not None and b.radix_shift == 0
+        and not a.period_elems and not b.period_elems
+    ):
+        s_a, out_a, in_a = a.radix_pair
+        s_b, out_b, in_b = b.radix_pair
+        if s_a > 0 and s_b > 0 and _sym_is_nonneg(in_a) and _sym_is_nonneg(in_b):
+            if s_b % s_a == 0:
+                ni = _sym_add(in_a, in_b, grid_dims)
+                ni_max = _sym_max_val(ni, grid_dims) if _sym_is_nonneg(ni) else None
+                if ni_max is not None and ni_max < s_a:
+                    merged_out = _sym_add(out_a, _sym_mul_const(out_b, s_b // s_a), grid_dims)
+                    if merged_out.exact:
+                        rpair = (s_a, merged_out, ni)
+                        rshift = 0
+            elif s_a % s_b == 0:
+                ni = _sym_add(in_a, in_b, grid_dims)
+                ni_max = _sym_max_val(ni, grid_dims) if _sym_is_nonneg(ni) else None
+                if ni_max is not None and ni_max < s_b:
+                    merged_out = _sym_add(out_b, _sym_mul_const(out_a, s_a // s_b), grid_dims)
+                    if merged_out.exact:
+                        rpair = (s_b, merged_out, ni)
+                        rshift = 0
     # Uniform constant shift invariance (e.g. `phys_base + sym_bytes` for arena `alias_byte_offset > 0`!)
     if rpair is None and a.radix_pair is not None and b_is_const:
         rpair = a.radix_pair
@@ -667,6 +784,7 @@ def _sym_add(
         None,
         rshift,
         out_xy,
+        out_euclid,
     )
 
 
@@ -677,11 +795,13 @@ def _sym_sub(a: _SymTileAff, b: _SymTileAff) -> _SymTileAff:
     sp_b = _sym_xy_space(b)
     if sp_a and sp_b and sp_a != sp_b:
         return _SymTileAff.unknown()
-    out_c_tx = a.c_tx - b.c_tx
-    out_c_ty = a.c_ty - b.c_ty
-    out_c_tz = a.c_tz - b.c_tz
-    out_xy = (sp_a or sp_b) if (out_c_tx != 0 or out_c_ty != 0) else ""
-    b_is_const = (b.c_tx == 0 and b.c_ty == 0 and b.c_tz == 0 and b.local_lo == b.local_hi and not b.period_elems)
+    dx, dy, dz, out_euclid = _combine_euclid_terms(a.euclid_terms, b.euclid_terms, sign2=-1)
+    out_c_tx = a.c_tx - b.c_tx + dx
+    out_c_ty = a.c_ty - b.c_ty + dy
+    out_c_tz = a.c_tz - b.c_tz + dz
+    has_xy = (out_c_tx != 0 or out_c_ty != 0 or any(ax in ("x", "y") for ax, _, _, _ in out_euclid))
+    out_xy = (sp_a or sp_b) if has_xy else ""
+    b_is_const = (b.c_tx == 0 and b.c_ty == 0 and b.c_tz == 0 and not b.euclid_terms and b.local_lo == b.local_hi and not b.period_elems)
     if a.period_elems or b.period_elems:
         if a.period_elems and b_is_const:
             return _SymTileAff(
@@ -691,6 +811,7 @@ def _sym_sub(a: _SymTileAff, b: _SymTileAff) -> _SymTileAff:
                 (a.upper_bound - b.local_lo) if a.upper_bound is not None else None,
                 True,
                 xy_space=out_xy,
+                euclid_terms=out_euclid,
             )
         return _SymTileAff.unknown()
     ub = (a.upper_bound - b.local_lo) if (a.upper_bound is not None and b_is_const) else None
@@ -712,15 +833,16 @@ def _sym_sub(a: _SymTileAff, b: _SymTileAff) -> _SymTileAff:
         None,
         rshift,
         out_xy,
+        out_euclid,
     )
 
 
 def _sym_mul_const(a: _SymTileAff, k: int) -> _SymTileAff:
     if k == 0:
         return _SymTileAff.const(0)
-    if a.euclid_div is not None and k == a.euclid_div[1]:
-        return _SymTileAff(exact=False, euclid_div_mul=a.euclid_div)
     if not a.exact:
+        if a.euclid_div is not None and k == a.euclid_div[1]:
+            return _SymTileAff(exact=False, euclid_div_mul=a.euclid_div)
         return _SymTileAff.unknown()
     lo, hi = (a.local_lo * k, a.local_hi * k) if k > 0 else (a.local_hi * k, a.local_lo * k)
     ub = (a.upper_bound * k) if (k > 0 and a.upper_bound is not None) else None
@@ -728,6 +850,8 @@ def _sym_mul_const(a: _SymTileAff, k: int) -> _SymTileAff:
     # Scale-consistent mixed-radix wrapper: `a * k == a * k + 0` with `0 < k`!
     rp = (k, a, _SymTileAff.const(0)) if (k > 0 and not a.period_elems) else None
     out_xy = _sym_xy_space(a)
+    out_euclid = tuple((ax, m, cd * k, cr * k) for ax, m, cd, cr in a.euclid_terms)
+    ediv_mul = a.euclid_div if (a.euclid_div is not None and k == a.euclid_div[1]) else None
     if a.period_elems:
         if k < 0:
             return _SymTileAff.unknown()
@@ -741,11 +865,12 @@ def _sym_mul_const(a: _SymTileAff, k: int) -> _SymTileAff:
             None,
             None,
             None,
-            None,
+            ediv_mul,
             0,
             out_xy,
+            out_euclid,
         )
-    return _SymTileAff(a.c_tx * k, a.c_ty * k, a.c_tz * k, lo, hi, 0, ub, True, mf, rp, None, None, None, 0, out_xy)
+    return _SymTileAff(a.c_tx * k, a.c_ty * k, a.c_tz * k, lo, hi, 0, ub, True, mf, rp, None, None, ediv_mul, 0, out_xy, out_euclid)
 
 
 # ============================================================================
@@ -1156,21 +1281,21 @@ def _tighten_val_and_sym_hi(
     out_s = sym
     if sym.exact:
         new_ub = upper_incl + 1 if sym.upper_bound is None else min(sym.upper_bound, upper_incl + 1)
-        if sym.c_tx == 0 and sym.c_ty == 0 and sym.c_tz == 0 and not sym.period_elems:
+        if sym.c_tx == 0 and sym.c_ty == 0 and sym.c_tz == 0 and not sym.euclid_terms and not sym.period_elems:
             new_hi = min(sym.local_hi, upper_incl)
             if sym.local_lo <= new_hi:
                 out_s = _SymTileAff(
                     0, 0, 0, sym.local_lo, new_hi, 0, new_ub, True,
-                    sym.mul_factor, sym.radix_pair, None, None, None,
-                    sym.radix_shift, sym.xy_space,
+                    sym.mul_factor, sym.radix_pair, sym.euclid_div, sym.euclid_rem, sym.euclid_div_mul,
+                    sym.radix_shift, sym.xy_space, sym.euclid_terms,
                 )
         elif new_ub != sym.upper_bound:
             out_s = _SymTileAff(
                 sym.c_tx, sym.c_ty, sym.c_tz,
                 sym.local_lo, sym.local_hi,
                 sym.period_elems, new_ub, True,
-                sym.mul_factor, sym.radix_pair, None, None, None,
-                sym.radix_shift, sym.xy_space,
+                sym.mul_factor, sym.radix_pair, sym.euclid_div, sym.euclid_rem, sym.euclid_div_mul,
+                sym.radix_shift, sym.xy_space, sym.euclid_terms,
             )
     return out_v, out_s
 
@@ -1805,7 +1930,7 @@ class _KIRFootprintAnalyzer:
                     x_iv = _val_to_interval(xv, active)
                     rem_v = _abs_binop("%", xv, _AbsVal.const(c_val), active)
                     xsy = sym_env.get(x_nm, _SymTileAff.unknown())
-                    x_tile_indep = (xsy.exact and xsy.c_tx == 0 and xsy.c_ty == 0 and xsy.c_tz == 0)
+                    x_tile_indep = (xsy.exact and xsy.c_tx == 0 and xsy.c_ty == 0 and xsy.c_tz == 0 and not xsy.euclid_terms)
                     if x_tile_indep and x_iv is not None and x_iv[0] >= 0:
                         rem_sym = _SymTileAff(local_lo=0, local_hi=min(x_iv[1], c_val - 1))
                     elif _sym_is_nonneg(xsy):
@@ -1902,16 +2027,16 @@ class _KIRFootprintAnalyzer:
                     if u not in out_rel or bnd < out_rel[u]:
                         out_rel[u] = bnd
                 iv_o = _val_to_interval(out_v, active)
-                l_tile_indep = (lsy.exact and lsy.c_tx == 0 and lsy.c_ty == 0 and lsy.c_tz == 0)
-                r_tile_indep = (rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0)
+                l_tile_indep = (lsy.exact and lsy.c_tx == 0 and lsy.c_ty == 0 and lsy.c_tz == 0 and not lsy.euclid_terms)
+                r_tile_indep = (rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0 and not rsy.euclid_terms)
                 if l_tile_indep and r_tile_indep and iv_o is not None and iv_o[0] <= iv_o[1]:
                     out_sy = _SymTileAff(local_lo=iv_o[0], local_hi=iv_o[1])
             elif e.op == "*":
-                if rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0 and rsy.local_lo == rsy.local_hi and not rsy.period_elems:
+                if rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0 and not rsy.euclid_terms and rsy.local_lo == rsy.local_hi and not rsy.period_elems:
                     out_sy = _sym_mul_const(lsy, rsy.local_lo)
-                elif lsy.exact and lsy.c_tx == 0 and lsy.c_ty == 0 and lsy.c_tz == 0 and lsy.local_lo == lsy.local_hi and not lsy.period_elems:
+                elif lsy.exact and lsy.c_tx == 0 and lsy.c_ty == 0 and lsy.c_tz == 0 and not lsy.euclid_terms and lsy.local_lo == lsy.local_hi and not lsy.period_elems:
                     out_sy = _sym_mul_const(rsy, lsy.local_lo)
-            elif e.op == "<<" and rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0 and rsy.local_lo == rsy.local_hi and 0 <= rsy.local_lo <= 30:
+            elif e.op == "<<" and rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0 and not rsy.euclid_terms and rsy.local_lo == rsy.local_hi and 0 <= rsy.local_lo <= 30:
                 out_sy = _sym_mul_const(lsy, 1 << rsy.local_lo)
             else:
                 # Blocker 3: Verified bijective 2D group CTA swizzle coordinate `in_grp / grp_w`!
@@ -1937,8 +2062,8 @@ class _KIRFootprintAnalyzer:
                                 swz_div_matched = True
                 if not swz_div_matched:
                     iv_o = _val_to_interval(out_v, active)
-                    l_tile_indep = (lsy.exact and lsy.c_tx == 0 and lsy.c_ty == 0 and lsy.c_tz == 0)
-                    r_tile_indep = (rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0)
+                    l_tile_indep = (lsy.exact and lsy.c_tx == 0 and lsy.c_ty == 0 and lsy.c_tz == 0 and not lsy.euclid_terms)
+                    r_tile_indep = (rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0 and not rsy.euclid_terms)
                     r_is_pos_const = (r_tile_indep and rsy.local_lo == rsy.local_hi and rsy.local_lo > 0 and not rsy.period_elems)
                     r_is_shift_const = (r_tile_indep and rsy.local_lo == rsy.local_hi and 0 <= rsy.local_lo <= 30 and not rsy.period_elems)
                     l_univ_nonneg = _sym_is_nonneg(lsy) or (lsy.euclid_div is not None)
@@ -1951,6 +2076,10 @@ class _KIRFootprintAnalyzer:
                         div_k = rsy.local_lo
                     if l_tile_indep and r_tile_indep and iv_o is not None and iv_o[0] == iv_o[1]:
                         out_sy = _SymTileAff.const(iv_o[0])
+                    elif div_k == 1 and lsy.exact:
+                        out_sy = lsy
+                    elif e.op in ("%", "mod") and r_is_pos_const and rsy.local_lo == 1 and l_univ_nonneg:
+                        out_sy = _SymTileAff.const(0)
                     elif (
                         div_k is not None
                         and _sym_is_nonneg(lsy)
@@ -1981,11 +2110,38 @@ class _KIRFootprintAnalyzer:
                     elif e.op in ("/", "floordiv") and r_is_pos_const and l_univ_nonneg:
                         if l_tile_indep and iv_o is not None and iv_o[0] <= iv_o[1]:
                             out_sy = _SymTileAff(local_lo=iv_o[0], local_hi=iv_o[1], euclid_div=(lsy, rsy.local_lo))
+                        elif (
+                            lsy.exact and not lsy.period_elems and not lsy.euclid_terms
+                            and lsy.local_lo == 0 and lsy.local_hi == 0
+                            and sum(1 for c in (lsy.c_tx, lsy.c_ty, lsy.c_tz) if c != 0) == 1
+                            and (lsy.c_tx == 1 or lsy.c_ty == 1 or lsy.c_tz == 1)
+                        ):
+                            ax_tag = "x" if lsy.c_tx == 1 else ("y" if lsy.c_ty == 1 else "z")
+                            d_m = rsy.local_lo
+                            ub_q = ((lsy.upper_bound + d_m - 1) // d_m) if lsy.upper_bound is not None else None
+                            out_sy = _SymTileAff(
+                                0, 0, 0, 0, 0, 0, ub_q, True,
+                                None, None, (lsy, d_m), None, None, 0,
+                                lsy.xy_space, ((ax_tag, d_m, 1, 0),),
+                            )
                         else:
                             out_sy = _SymTileAff(exact=False, euclid_div=(lsy, rsy.local_lo))
                     elif e.op in ("%", "mod") and r_is_pos_const and l_univ_nonneg:
                         if l_tile_indep and iv_o is not None and iv_o[0] <= iv_o[1]:
                             out_sy = _SymTileAff(local_lo=iv_o[0], local_hi=iv_o[1], euclid_rem=(lsy, rsy.local_lo))
+                        elif (
+                            lsy.exact and not lsy.period_elems and not lsy.euclid_terms
+                            and lsy.local_lo == 0 and lsy.local_hi == 0
+                            and sum(1 for c in (lsy.c_tx, lsy.c_ty, lsy.c_tz) if c != 0) == 1
+                            and (lsy.c_tx == 1 or lsy.c_ty == 1 or lsy.c_tz == 1)
+                        ):
+                            ax_tag = "x" if lsy.c_tx == 1 else ("y" if lsy.c_ty == 1 else "z")
+                            d_m = rsy.local_lo
+                            out_sy = _SymTileAff(
+                                0, 0, 0, 0, 0, 0, d_m, True,
+                                None, None, None, (lsy, d_m), None, 0,
+                                lsy.xy_space, ((ax_tag, d_m, 0, 1),),
+                            )
                         else:
                             out_sy = _SymTileAff(exact=False, euclid_rem=(lsy, rsy.local_lo))
                     elif (
@@ -2065,7 +2221,7 @@ class _KIRFootprintAnalyzer:
                         return _AbsVal.from_lanes(out_l), _SymTileAff.unknown(), sel_rel, (ci or ti or fi)
             ivc = _val_to_interval(cv, active)
             c_tile_indep = (
-                _csy.exact and _csy.c_tx == 0 and _csy.c_ty == 0 and _csy.c_tz == 0 and not _csy.period_elems
+                _csy.exact and _csy.c_tx == 0 and _csy.c_ty == 0 and _csy.c_tz == 0 and not _csy.euclid_terms and not _csy.period_elems
             )
             if t_live and not f_live:
                 return tv, (tsy if c_tile_indep else _SymTileAff.unknown()), sel_rel, (ci or ti)
@@ -2085,8 +2241,8 @@ class _KIRFootprintAnalyzer:
             sv = _abs_safe_idx(e.op, av, bv, active)
             iv_s = _val_to_interval(sv, active)
             ab_tile_indep = (
-                _asy.exact and _asy.c_tx == 0 and _asy.c_ty == 0 and _asy.c_tz == 0 and not _asy.period_elems
-                and _bsy.exact and _bsy.c_tx == 0 and _bsy.c_ty == 0 and _bsy.c_tz == 0 and not _bsy.period_elems
+                _asy.exact and _asy.c_tx == 0 and _asy.c_ty == 0 and _asy.c_tz == 0 and not _asy.euclid_terms and not _asy.period_elems
+                and _bsy.exact and _bsy.c_tx == 0 and _bsy.c_ty == 0 and _bsy.c_tz == 0 and not _bsy.euclid_terms and not _bsy.period_elems
             )
             ssy = _SymTileAff.const(iv_s[0]) if (ab_tile_indep and iv_s is not None and iv_s[0] == iv_s[1]) else _SymTileAff.unknown()
             return sv, ssy, {}, (ai or bi)
@@ -2305,15 +2461,15 @@ class _KIRFootprintAnalyzer:
                 eff_ub = new_ub if cur_s.upper_bound is None else min(cur_s.upper_bound, new_ub)
                 new_hi = (
                     min(cur_s.local_hi, bound_val)
-                    if (cur_s.c_tx == 0 and cur_s.c_ty == 0 and cur_s.c_tz == 0 and not cur_s.period_elems and cur_s.local_lo <= bound_val)
+                    if (cur_s.c_tx == 0 and cur_s.c_ty == 0 and cur_s.c_tz == 0 and not cur_s.euclid_terms and not cur_s.period_elems and cur_s.local_lo <= bound_val)
                     else cur_s.local_hi
                 )
                 out_sym[vname] = _SymTileAff(
                     cur_s.c_tx, cur_s.c_ty, cur_s.c_tz,
                     cur_s.local_lo, new_hi,
                     cur_s.period_elems, eff_ub, True,
-                    cur_s.mul_factor, cur_s.radix_pair, None, None, None,
-                    cur_s.radix_shift, cur_s.xy_space,
+                    cur_s.mul_factor, cur_s.radix_pair, cur_s.euclid_div, cur_s.euclid_rem, cur_s.euclid_div_mul,
+                    cur_s.radix_shift, cur_s.xy_space, cur_s.euclid_terms,
                 )
         return True
 
@@ -3014,7 +3170,7 @@ class _KIRFootprintAnalyzer:
                                 if ssy.exact:
                                     shifted = _sym_add(ssy, _SymTileAff.const(it * step_c), self._eff_grid_for(ssy))
                                     sh_lo, sh_hi = shifted.local_lo, shifted.local_hi
-                                    if shifted.c_tx == 0 and shifted.c_ty == 0 and shifted.c_tz == 0 and not shifted.period_elems:
+                                    if shifted.c_tx == 0 and shifted.c_ty == 0 and shifted.c_tz == 0 and not shifted.euclid_terms and not shifted.period_elems:
                                         act_vals = [lv for is_a, lv in zip(it_act, lane_vals) if is_a and lv is not None]
                                         if act_vals:
                                             sh_lo = max(sh_lo, min(act_vals))
@@ -3074,7 +3230,7 @@ class _KIRFootprintAnalyzer:
 
                         loop_var_val = _AbsVal.periodic(sv.lanes, step_c, end_c)
                         if ssy.exact:
-                            if ssy.c_tx == 0 and ssy.c_ty == 0 and ssy.c_tz == 0 and not ssy.period_elems:
+                            if ssy.c_tx == 0 and ssy.c_ty == 0 and ssy.c_tz == 0 and not ssy.euclid_terms and not ssy.period_elems:
                                 # CTA-internal periodic loop (independent of `blockIdx`!):
                                 # exact closed-form CTA symbolic interval `[l_lo, l_hi]` with finite `upper_bound = l_hi + 1`!
                                 loop_var_sym = _SymTileAff(
@@ -3146,7 +3302,7 @@ class _KIRFootprintAnalyzer:
                                 lo_reach, hi_reach,
                                 period_elems=st_iv[0] if (st_iv[0] == st_iv[1] and (ssy.c_tx != 0 or ssy.c_ty != 0 or ssy.c_tz != 0)) else 0,
                                 upper_bound=hi_reach + 1,
-                                exact=ssy.exact and (ssy.c_tx == 0 and ssy.c_ty == 0 and ssy.c_tz == 0),
+                                exact=ssy.exact and (ssy.c_tx == 0 and ssy.c_ty == 0 and ssy.c_tz == 0 and not ssy.euclid_terms),
                             )
                             if ssy.exact
                             else _SymTileAff.unknown()
@@ -3553,6 +3709,17 @@ def _tile_writes_overlap(fps1: Sequence[DerivedMemoryFootprint], fps2: Sequence[
     return None
 
 
+def _close_euclid_determined_axes(det: Set[str]) -> Set[str]:
+    """Apply Euclidean Division Theorem: `(t_a // M, t_a % M)` uniquely determines `t_a`."""
+    out = set(det)
+    for ax in ("x", "y", "z"):
+        divs = {tok.split(":", 2)[2] for tok in out if tok.startswith(f"ediv:{ax}:")}
+        rems = {tok.split(":", 2)[2] for tok in out if tok.startswith(f"erem:{ax}:")}
+        if divs & rems:
+            out.add(ax)
+    return out
+
+
 def _sym_determined_axes(s: _SymTileAff, span_units: int, grid_dims: Tuple[int, int, int]) -> Set[str]:
     """Return the subset of active grid axes `{'x','y','z'}` uniquely determined by `s(tx,ty,tz,lane)`.
 
@@ -3566,6 +3733,8 @@ def _sym_determined_axes(s: _SymTileAff, span_units: int, grid_dims: Tuple[int, 
       - At a leaf affine expression `c_a * t_a + local`, if `s` depends ONLY on axis `a`
         and `|c_a| >= (local_hi - local_lo) + span_units` (and if periodic, `period == g_a * |c_a|`),
         then `s(t1) + d1 == s(t2) + d2` implies `t1_a == t2_a`!
+      - At a Euclidean quotient/remainder leaf (`c_div * (t_a // M) + local` or `c_rem * (t_a % M) + local`),
+        uniquely determines `ediv:a:M` or `erem:a:M`; when BOTH are determined, `t_a` is uniquely determined!
     """
     if not s.exact:
         return set()
@@ -3576,20 +3745,32 @@ def _sym_determined_axes(s: _SymTileAff, span_units: int, grid_dims: Tuple[int, 
         stride, outer, inner = s.radix_pair
         if stride > 0:
             if _sym_is_const_zero(inner) and sp >= stride and (sp % stride == 0):
-                det_scaled = _sym_determined_axes(outer, sp // stride, grid_dims)
+                det_scaled = _close_euclid_determined_axes(_sym_determined_axes(outer, sp // stride, grid_dims))
                 if det_scaled:
                     return det_scaled
             if _sym_is_nonneg(inner):
                 in_max = _sym_max_val(inner, grid_dims)
                 if in_max is not None and in_max + sp <= stride:
-                    det_rad = _sym_determined_axes(outer, 1, grid_dims) | _sym_determined_axes(inner, sp, grid_dims)
+                    det_rad = _close_euclid_determined_axes(
+                        _sym_determined_axes(outer, 1, grid_dims) | _sym_determined_axes(inner, sp, grid_dims)
+                    )
                     if det_rad:
                         return det_rad
 
     span = (s.local_hi - s.local_lo) + sp
     if s.period_elems > 0:
-        if s.c_tx > 0 and s.c_ty == 0 and s.c_tz == 0 and s.period_elems == gx * s.c_tx and span <= s.c_tx:
+        if not s.euclid_terms and s.c_tx > 0 and s.c_ty == 0 and s.c_tz == 0 and s.period_elems == gx * s.c_tx and span <= s.c_tx:
             return {"x"}
+        return set()
+
+    # Euclidean quotient/remainder leaf check
+    if s.euclid_terms:
+        if len(s.euclid_terms) == 1 and s.c_tx == 0 and s.c_ty == 0 and s.c_tz == 0:
+            ax, div_m, cd, cr = s.euclid_terms[0]
+            if cd != 0 and cr == 0 and abs(cd) >= span:
+                return {f"ediv:{ax}:{div_m}"}
+            if cr != 0 and cd == 0 and abs(cr) >= span:
+                return {f"erem:{ax}:{div_m}"}
         return set()
 
     # Single-axis leaf check
@@ -3628,7 +3809,7 @@ def _radix_pair_compatible_disjoint(
 ) -> bool:
     """Prove `[sa(t1), sa(t1)+span_a) ∩ [sb(t2), sb(t2)+span_b) == ∅` for ALL `t1 != t2`
     when both share a compatible mixed-radix decomposition and identical constant `radix_shift`
-    (e.g. multiple unrolled rows/cols or `reg_pack`/`smem_vec` stores written by the same 2D/3D tile)."""
+    (e.g. multiple unrolled rows/cols or `reg_pack`/`smem_vec` stores written by the same 2D/3D/4D tile)."""
     req_axes: Set[str] = set()
     if grid_dims[0] > 1:
         req_axes.add("x")
@@ -3651,22 +3832,38 @@ def _radix_pair_compatible_disjoint(
             s2, o2, i2 = b.radix_pair
             if s1 == s2 and s1 > 0:
                 if _sym_is_const_zero(i1) and _sym_is_const_zero(i2) and spa >= s1 and spb >= s1 and (spa % s1 == 0) and (spb % s1 == 0):
-                    det_s = _collect_pair_axes(o1, o2, spa // s1, spb // s1)
+                    det_s = _close_euclid_determined_axes(_collect_pair_axes(o1, o2, spa // s1, spb // s1))
                     if det_s:
                         return det_s
                 if _sym_is_nonneg(i1) and _sym_is_nonneg(i2):
                     i1_max = _sym_max_val(i1, grid_dims)
                     i2_max = _sym_max_val(i2, grid_dims)
                     if i1_max is not None and i2_max is not None and (i1_max + spa <= s1) and (i2_max + spb <= s1):
-                        det_r = _collect_pair_axes(o1, o2, 1, 1) | _collect_pair_axes(i1, i2, spa, spb)
+                        det_r = _close_euclid_determined_axes(
+                            _collect_pair_axes(o1, o2, 1, 1) | _collect_pair_axes(i1, i2, spa, spb)
+                        )
                         if det_r:
                             return det_r
-        # Leaf pair: same single axis & combined local span fits inside |c_axis|
+        # Leaf pair: same single axis (or identical Euclidean quotient/remainder leaf) & combined local span fits!
         if a.period_elems or b.period_elems:
             return set()
         comb_lo = min(a.local_lo, b.local_lo)
         comb_hi = max(a.local_hi + spa, b.local_hi + spb)
         comb_span = comb_hi - comb_lo
+        if a.euclid_terms or b.euclid_terms:
+            if (
+                len(a.euclid_terms) == 1
+                and a.euclid_terms == b.euclid_terms
+                and a.c_tx == 0 == b.c_tx
+                and a.c_ty == 0 == b.c_ty
+                and a.c_tz == 0 == b.c_tz
+            ):
+                ax, div_m, cd, cr = a.euclid_terms[0]
+                if cd != 0 and cr == 0 and abs(cd) >= comb_span:
+                    return {f"ediv:{ax}:{div_m}"}
+                if cr != 0 and cd == 0 and abs(cr) >= comb_span:
+                    return {f"erem:{ax}:{div_m}"}
+            return set()
         if a.c_tx != 0 and a.c_tx == b.c_tx and a.c_ty == 0 == b.c_ty and a.c_tz == 0 == b.c_tz and abs(a.c_tx) >= comb_span:
             return {"x"}
         if a.c_ty != 0 and a.c_ty == b.c_ty and a.c_tx == 0 == b.c_tx and a.c_tz == 0 == b.c_tz and abs(a.c_ty) >= comb_span:
@@ -3675,7 +3872,7 @@ def _radix_pair_compatible_disjoint(
             return {"z"}
         return set()
 
-    return req_axes.issubset(_collect_pair_axes(sa, sb, span_a, span_b))
+    return req_axes.issubset(_close_euclid_determined_axes(_collect_pair_axes(sa, sb, span_a, span_b)))
 
 
 def _prove_symbolic_affine_disjoint(
@@ -3721,18 +3918,21 @@ def _prove_symbolic_affine_disjoint(
             # If their global ranges `[lo, hi)` are disjoint (e.g., main `[0, (N//W)*W)` vs tail `[(N//W)*W, N)`),
             # they can NEVER collide across ANY pair of tiles `(t1, t2)`!
             if i != j:
-                a_max = sa.upper_bound if (sa.upper_bound is not None) else (
-                    sa.local_hi + max(0, sa.c_tx * (gx - 1)) + max(0, sa.c_ty * (gy - 1)) + max(0, sa.c_tz * (gz - 1)) + pa.elem_span_bytes
-                )
-                b_min = sb.local_lo + min(0, sb.c_tx * (gx - 1)) + min(0, sb.c_ty * (gy - 1)) + min(0, sb.c_tz * (gz - 1))
-                b_max = sb.upper_bound if (sb.upper_bound is not None) else (
-                    sb.local_hi + max(0, sb.c_tx * (gx - 1)) + max(0, sb.c_ty * (gy - 1)) + max(0, sb.c_tz * (gz - 1)) + pb.elem_span_bytes
-                )
-                a_min = sa.local_lo + min(0, sa.c_tx * (gx - 1)) + min(0, sa.c_ty * (gy - 1)) + min(0, sa.c_tz * (gz - 1))
-                if a_max <= b_min or b_max <= a_min:
+                a_min_v = _sym_min_val(sa, grid_dims)
+                a_max_v = _sym_max_val(sa, grid_dims)
+                b_min_v = _sym_min_val(sb, grid_dims)
+                b_max_v = _sym_max_val(sb, grid_dims)
+                a_max = (a_max_v + pa.elem_span_bytes) if a_max_v is not None else None
+                b_max = (b_max_v + pb.elem_span_bytes) if b_max_v is not None else None
+                if (
+                    a_min_v is not None and a_max is not None and b_min_v is not None and b_max is not None
+                    and (a_max <= b_min_v or b_max <= a_min_v)
+                ):
                     continue
                 if _radix_pair_compatible_disjoint(sa, sb, grid_dims, pa.elem_span_bytes, pb.elem_span_bytes):
                     continue
+                if sa.euclid_terms or sb.euclid_terms:
+                    return None
                 if (sa.c_tx, sa.c_ty, sa.c_tz) != (sb.c_tx, sb.c_ty, sb.c_tz):
                     return None
 
@@ -3741,6 +3941,8 @@ def _prove_symbolic_affine_disjoint(
                 det = _sym_determined_axes(sa, pa.elem_span_bytes, grid_dims)
                 if req_axes.issubset(det):
                     continue
+                if sa.euclid_terms:
+                    return None
 
             # Span of one tile's local byte offsets:
             span_a = (sa.local_hi - sa.local_lo) + pa.elem_span_bytes

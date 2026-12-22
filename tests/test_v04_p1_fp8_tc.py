@@ -689,12 +689,14 @@ def test_rtx3090_live_gemm_differential_all_modes_and_irregular_shapes() -> None
                 got_amax = float(amax_t.cpu().item())
 
                 # Verify fused amax accuracy against FP64 reference
-                assert got_amax == pytest.approx(ref["amax"], rel=1e-4, abs=1e-4), (
+                # Native sm_89+ QMMA.16832 uses FP22 internal accumulation (slightly wider than portable FP32)
+                f32_tol = 5e-4 if use_ldm else 1e-4
+                assert got_amax == pytest.approx(ref["amax"], rel=f32_tol, abs=f32_tol), (
                     f"{nm} ({M},{N},{K}) amax mismatch: gpu={got_amax} ref={ref['amax']}"
                 )
 
                 if cfg.epilogue_mode == "f32":
-                    np.testing.assert_allclose(got, ref["output"], rtol=1e-4, atol=1e-4)
+                    np.testing.assert_allclose(got, ref["output"], rtol=f32_tol, atol=f32_tol)
                 elif cfg.epilogue_mode == "bf16":
                     got_f = fp8._decode_bf16_array_f32(got)
                     ref_f = fp8._decode_bf16_array_f32(ref["output"])

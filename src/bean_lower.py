@@ -1880,43 +1880,142 @@ def _sink_tid0_only_loads(stmts: List[KStmt]) -> List[KStmt]:
     if not any(_is_tid0_guard(st) for st in stmts):
         return stmts
 
-    res = list(stmts)
-    # Iterate backwards so chains like `let v = V[r]; let w = f(v); if (tid == 0) V_out[r] = w;` sink cleanly
+    # Step 1: Merge adjacent `if (tid == 0)` guards so multi-store kernels such as
+    # `C_st_out[r] := c_new; S_homeo[r] := expr(c_new)` share one `if (tid == 0)` block.
+    res: List[KStmt] = []
+    for st in stmts:
+        if res and _is_tid0_guard(res[-1]) and _is_tid0_guard(st):
+            prev = res[-1]
+            res[-1] = KIf(
+                cond=prev.cond,
+                uniformity=prev.uniformity,
+                then_body=list(prev.then_body) + list(st.then_body),
+                else_body=[],
+            )
+        else:
+            res.append(st)
+
+    # Step 2: Generalise sinking to ALL `KDeclScalar` chains whose transitive uses all live inside
+    # `if (tid == 0)` guards (when rooted in a `KLoadGmem`), merging spanning `if (tid == 0)` blocks
+    # if separated only by pure scalar decls that also belong to `tid == 0`.
     changed = True
     while changed:
         changed = False
+        # Identify every `KDeclScalar` index whose direct+transitive uses are ALL inside `tid == 0` guards
+        # (and whose definition chain depends on a `KLoadGmem`).
+        # First pass (backward): mark `tid0_only_idx` (all uses are in `tid0_only_idx` or `_is_tid0_guard`).
+        tid0_only: Set[int] = set()
         for i in range(len(res) - 1, -1, -1):
             st = res[i]
-            if not (isinstance(st, KDeclScalar) and st.init is not None and _expr_has_gmem_load(st.init)):
+            if not (isinstance(st, KDeclScalar) and st.init is not None):
                 continue
             vname = st.name
-            # Find all later statements referencing `vname`
             users: List[int] = []
             for j in range(i + 1, len(res)):
                 used: Set[str] = set()
                 _collect_vars_in(res[j], used)
                 if vname in used:
                     users.append(j)
-            if len(users) != 1:
-                continue
-            tgt_j = users[0]
-            tgt = res[tgt_j]
-            if not _is_tid0_guard(tgt):
-                continue
-            # Ensure no intervening barrier/store/mutation of `st.init`'s free vars between i+1 and tgt_j-1
+            if users and all(_is_tid0_guard(res[j]) or (j in tid0_only) for j in users):
+                tid0_only.add(i)
+
+        if not tid0_only:
+            break
+
+        # Second pass (forward): keep only `tid0_only` decls that contain a `KLoadGmem` or transitively
+        # depend on a `tid0_only` decl containing a `KLoadGmem`.
+        gmem_tainted_vars: Set[str] = set()
+        sink_set: Set[int] = set()
+        for i in sorted(tid0_only):
+            st = res[i]
+            assert isinstance(st, KDeclScalar)
             init_vars: Set[str] = set()
             _collect_vars_in(st.init, init_vars)
-            if any(_stmt_is_barrier_or_side_effect(res[k], init_vars) for k in range(i + 1, tgt_j)):
+            if _expr_has_gmem_load(st.init) or bool(init_vars & gmem_tainted_vars):
+                sink_set.add(i)
+                gmem_tainted_vars.add(st.name)
+
+        if not sink_set:
+            break
+
+        # Find the earliest sinkable decl `i` and sink its entire closure `[i, ...]` into the first
+        # `if (tid == 0)` guard after it (merging subsequent `if (tid == 0)` guards if no barriers/other
+        # side effects lie between them).
+        for i in sorted(sink_set):
+            # Collect all indices in `sink_set` reachable from `i` plus all `tid == 0` guard users
+            group_decls: Set[int] = {i}
+            group_guards: Set[int] = set()
+            q_idx = [i]
+            while q_idx:
+                cur = q_idx.pop()
+                cname = res[cur].name  # type: ignore[attr-defined]
+                for j in range(cur + 1, len(res)):
+                    used = set()
+                    _collect_vars_in(res[j], used)
+                    if cname in used:
+                        if j in sink_set and j not in group_decls:
+                            group_decls.add(j)
+                            q_idx.append(j)
+                        elif _is_tid0_guard(res[j]):
+                            group_guards.add(j)
+            if not group_guards:
                 continue
-            # Safe to sink `st` into the start of `tgt.then_body`!
-            new_tgt = KIf(
-                cond=tgt.cond,
-                uniformity=tgt.uniformity,
-                then_body=[st] + list(tgt.then_body),
-                else_body=list(tgt.else_body),
+            first_guard = min(group_guards)
+            last_guard = max(group_guards)
+            # Check no barrier/side-effect between `min(group_decls)` and `last_guard`
+            # (other than statements inside `group_decls` or `group_guards` themselves)
+            all_init_vars: Set[str] = set()
+            for d_i in group_decls:
+                _collect_vars_in(res[d_i].init, all_init_vars)  # type: ignore[attr-defined]
+            # Also check that every statement strictly between `first_guard` and `last_guard`
+            # (when merging multiple guards) is either a `tid0_only` decl or another `tid == 0` guard
+            can_sink = True
+            for k in range(min(group_decls) + 1, first_guard):
+                if k in group_decls:
+                    continue
+                if _stmt_is_barrier_or_side_effect(res[k], all_init_vars):
+                    can_sink = False
+                    break
+            if can_sink and last_guard > first_guard:
+                for k in range(first_guard + 1, last_guard):
+                    if k in group_decls or k in group_guards or _is_tid0_guard(res[k]):
+                        continue
+                    if isinstance(res[k], KDeclScalar) and k in tid0_only:
+                        group_decls.add(k)
+                        continue
+                    can_sink = False
+                    break
+            if not can_sink:
+                continue
+
+            # Build single merged `if (tid == 0)` block preserving exact relative order of sunk decls + guards!
+            merged_body: List[KStmt] = []
+            merged_indices: Set[int] = set(group_decls)
+            for k in range(first_guard, last_guard + 1):
+                if _is_tid0_guard(res[k]):
+                    merged_indices.add(k)
+            for k in sorted(merged_indices):
+                if _is_tid0_guard(res[k]):
+                    merged_body.extend(res[k].then_body)  # type: ignore[attr-defined]
+                else:
+                    merged_body.append(res[k])
+            base_g = res[first_guard]
+            new_guard = KIf(
+                cond=base_g.cond,  # type: ignore[attr-defined]
+                uniformity=base_g.uniformity,  # type: ignore[attr-defined]
+                then_body=merged_body,
+                else_body=[],
             )
-            res[tgt_j] = new_tgt
-            del res[i]
+            new_res: List[KStmt] = []
+            inserted = False
+            for k, st_k in enumerate(res):
+                if k in merged_indices:
+                    if k == first_guard and not inserted:
+                        new_res.append(new_guard)
+                        inserted = True
+                    continue
+                new_res.append(st_k)
+            res = new_res
             changed = True
             break
     return res
