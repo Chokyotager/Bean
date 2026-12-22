@@ -893,6 +893,10 @@ structure SymParamTableLoopSpec where
   emittedRuntimeDisjointChecked : Bool := true
   emittedOverflowGuarded        : Bool := true
   emittedNoParamSkipContinue    : Bool := true
+  -- Audit remediation (36dda71): In-Lean syntactic grid-expression equivalence & fallback disjointness/args
+  emittedGridExprs              : List String := []
+  requiredGridExprs             : List String := []
+  fallbackDisjointAndArgsValid  : Bool := true
   deriving Repr, DecidableEq, BEq
 
 /-- Complete compact O(|V| + |E|) symbolic megakernel certificate binding BOTH the graph
@@ -1309,6 +1313,9 @@ def checkSymParamTableLoops (cert : SymbolicMegaCert) : Bool :=
     pt.emittedRuntimeDisjointChecked &&
     pt.emittedOverflowGuarded &&
     pt.emittedNoParamSkipContinue &&
+    (pt.emittedGridExprs == pt.requiredGridExprs) &&
+    (pt.emittedGridExprs.isEmpty || pt.emittedGridExprs.length == pt.bodyNodeIndices.length * 3) &&
+    pt.fallbackDisjointAndArgsValid &&
     pt.bodyNodeIndices.all (fun nIdx =>
       (lookupSymStage cert.stages nIdx).isSome &&
       cert.layerLoops.all (fun lp => !lp.bodyNodeIndices.contains nIdx)) &&
@@ -2441,6 +2448,8 @@ theorem sym_param_table_loops_sound (cert : SymbolicMegaCert)
       pt.emittedRuntimeDisjointChecked = true ∧
       pt.emittedOverflowGuarded = true ∧
       pt.emittedNoParamSkipContinue = true ∧
+      pt.emittedGridExprs = pt.requiredGridExprs ∧
+      pt.fallbackDisjointAndArgsValid = true ∧
       (∀ nIdx ∈ pt.bodyNodeIndices,
         (lookupSymStage cert.stages nIdx).isSome = true ∧
         ∀ lp ∈ cert.layerLoops, lp.bodyNodeIndices.contains nIdx = false) ∧
@@ -2453,8 +2462,8 @@ theorem sym_param_table_loops_sound (cert : SymbolicMegaCert)
   intro pt hpt
   have hP := hAll pt hpt
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hP
-  rcases hP with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hNum, _⟩, _⟩, hDisj⟩, hLp⟩, hLenG⟩, hNullG⟩, hIdx⟩, hHost⟩, hCeil⟩, hCap⟩, hRtDisj⟩, hOvf⟩, hNoSkip⟩, hBody⟩, hLenRO⟩
-  refine ⟨hNum, hDisj, hLp, hLenG, hNullG, hIdx, hHost, hCeil, hCap, hRtDisj, hOvf, hNoSkip, ?_, ?_⟩
+  rcases hP with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hNum, _⟩, _⟩, hDisj⟩, hLp⟩, hLenG⟩, hNullG⟩, hIdx⟩, hHost⟩, hCeil⟩, hCap⟩, hRtDisj⟩, hOvf⟩, hNoSkip⟩, hGridEq⟩, _⟩, hFbOk⟩, hBody⟩, hLenRO⟩
+  refine ⟨hNum, hDisj, hLp, hLenG, hNullG, hIdx, hHost, hCeil, hCap, hRtDisj, hOvf, hNoSkip, beq_iff_eq.mp hGridEq, hFbOk, ?_, ?_⟩
   · intro nIdx hn
     have hB := Bool.and_eq_true_iff.mp (List.all_eq_true.mp hBody nIdx hn)
     refine ⟨hB.1, ?_⟩

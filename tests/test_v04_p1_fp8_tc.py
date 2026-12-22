@@ -444,6 +444,8 @@ def test_fp8_schedule_schema_canonicalization_diversity_and_legality() -> None:
 
 @pytest.mark.skipif(not _has_nvcc(), reason="nvcc unavailable")
 def test_nvcc_cross_compile_sm89_sm90a_all_dtypes_and_zero_spills() -> None:
+    if not _has_nvcc():
+        pytest.skip("nvcc unavailable")
     # Verify all 4 FP8 dtype pairs compile cleanly on sm_89 & sm_90a with native MMA + 0 B spills
     for af, bf in FP8_DTYPE_PAIRS:
         cfg = FP8GemmConfig(
@@ -583,6 +585,8 @@ def _launch_gemm_on_torch(
 
 @pytest.mark.skipif(not _has_nvcc(), reason="nvcc unavailable")
 def test_rtx3090_live_gemm_differential_all_modes_and_irregular_shapes() -> None:
+    if not _has_nvcc():
+        pytest.skip("nvcc unavailable")
     torch, dev = _get_rtx3090_torch_device()
     if dev is None:
         pytest.skip("Physical RTX 3090 (sm_86) not available")
@@ -708,6 +712,8 @@ def test_rtx3090_live_gemm_differential_all_modes_and_irregular_shapes() -> None
 
 @pytest.mark.skipif(not _has_nvcc(), reason="nvcc unavailable")
 def test_rtx3090_live_quantize_amax_all_granularities_bit_exact() -> None:
+    if not _has_nvcc():
+        pytest.skip("nvcc unavailable")
     torch, dev = _get_rtx3090_torch_device()
     if dev is None:
         pytest.skip("Physical RTX 3090 (sm_86) not available")
@@ -792,6 +798,8 @@ def test_rtx3090_live_quantize_amax_all_granularities_bit_exact() -> None:
 
 @pytest.mark.skipif(not _has_nvcc(), reason="nvcc unavailable")
 def test_rtx3090_benchmark_and_honest_capability_report() -> None:
+    if not _has_nvcc():
+        pytest.skip("nvcc unavailable")
     torch, dev = _get_rtx3090_torch_device()
     if dev is None:
         pytest.skip("Physical RTX 3090 (sm_86) not available")
@@ -931,15 +939,22 @@ if __name__ == "__main__":
         test_rtx3090_live_quantize_amax_all_granularities_bit_exact,
         test_rtx3090_benchmark_and_honest_capability_report,
     ]
+    n_ran = 0
+    n_skipped = 0
     for fn in tests:
         print(f"Running {fn.__name__}...")
         try:
             fn()
+            n_ran += 1
             print(f"  PASSED {fn.__name__}")
         except BaseException as exc:
             if exc.__class__.__name__ in ("Skipped", "_SkipExc"):
+                n_skipped += 1
                 print(f"  SKIPPED {fn.__name__}: {exc}")
             else:
                 raise
-    print(f"\nALL {len(tests)}/{len(tests)} P1-11 FP8 TC TESTS PASSED!")
+    if n_skipped:
+        print(f"\nP1-11 FP8 TC TESTS: {n_ran} PASSED, {n_skipped} SKIPPED (out of {len(tests)}; skipped tests require nvcc / physical GPU).")
+    else:
+        print(f"\nALL {n_ran}/{len(tests)} P1-11 FP8 TC TESTS PASSED (0 skipped)!")
 

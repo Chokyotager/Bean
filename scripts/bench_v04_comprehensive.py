@@ -352,7 +352,7 @@ def bench_llama_32L_decode(device, arch: str, tmpdir: Path) -> Dict[str, Any]:
     from bean_mega_plan import plan_megakernel_memory
     from bean_sched import MegaEnvelope
     from mega_llama_decode import build_llama_decode_megagraph
-    from test_v04_m6_llama_e2e_bench import _make_standard_llama_rope_tables, _torch_llama_decode_ref
+    from test_v04_m6_llama_e2e_bench import _alloc_llama_inputs, _torch_llama_decode_ref
 
     B, D, HQ, HKV, HD, I, MAX_S, L = 1, 256, 4, 2, 64, 512, 64, 32
     dims = {"B": B, "D": D, "NKV": HKV * HD, "HQ": HQ, "HKV": HKV, "HD": HD, "I": I, "MAX_S": MAX_S, "POS": 4, "SEQ_LEN": 5, "NUM_LAYERS": L}
@@ -361,47 +361,16 @@ def bench_llama_32L_decode(device, arch: str, tmpdir: Path) -> Dict[str, Any]:
     graph = plan.apply_to_graph(graph)
     env = MegaEnvelope(block_threads=128, max_regs=255, max_smem_bytes=49152, arch=arch, zero_spill=True)
 
-    # Prepare weights and caches
+    # Prepare weights and caches with exact BF16 layout matching build_llama_decode_megagraph(dtype="bf16")
     torch.manual_seed(7)
-    H0 = (torch.randn(B, D, device=device, dtype=torch.bfloat16) * 0.2).contiguous()
-    cos_t, sin_t = _make_standard_llama_rope_tables(MAX_S, HD, device=str(device))
-    weights_py = []
-    K_caches = []
-    V_caches = []
-    w_names = ["W_norm1", "W_q", "W_k", "W_v", "W_o", "W_norm2", "W_gate", "W_up", "W_down"]
-    w_shapes = {
-        "W_norm1": (D,), "W_q": (HQ * HD, D), "W_k": (HKV * HD, D), "W_v": (HKV * HD, D),
-        "W_o": (D, HQ * HD), "W_norm2": (D,), "W_gate": (I, D), "W_up": (I, D), "W_down": (D, I),
-    }
-    w_ptrs_host: Dict[str, List[int]] = {wn: [] for wn in w_names}
-    k_ptrs_host: List[int] = []
-    v_ptrs_host: List[int] = []
-    for _ in range(L):
-        wl = {}
-        for wn in w_names:
-            dt = torch.float32 if "norm" in wn else torch.bfloat16
-            t = (torch.randn(w_shapes[wn], device=device, dtype=dt) * 0.05).contiguous()
-            wl[wn] = t
-            w_ptrs_host[wn].append(t.data_ptr())
-        weights_py.append(wl)
-        kc = (torch.randn(B, MAX_S, HKV * HD, device=device, dtype=torch.bfloat16) * 0.05).contiguous()
-        vc = (torch.randn(B, MAX_S, HKV * HD, device=device, dtype=torch.bfloat16) * 0.05).contiguous()
-        K_caches.append(kc)
-        V_caches.append(vc)
-        k_ptrs_host.append(kc.data_ptr())
-        v_ptrs_host.append(vc.data_ptr())
-
-    # Pointer-array tensors on device
-    ptr_dev: Dict[str, Any] = {}
-    for wn in w_names:
-        ptr_dev[wn] = torch.tensor(w_ptrs_host[wn], device=device, dtype=torch.int64).contiguous()
-    ptr_dev["K_cache"] = torch.tensor(k_ptrs_host, device=device, dtype=torch.int64).contiguous()
-    ptr_dev["V_cache"] = torch.tensor(v_ptrs_host, device=device, dtype=torch.int64).contiguous()
+    H0, weights_py, K_caches, V_caches, cos_t, sin_t, ptr_arrays = _alloc_llama_inputs(dims, dtype="bf16")
+    ptrs_k = torch.tensor([t.data_ptr() for t in K_caches], dtype=torch.int64, device=device)
+    ptrs_v = torch.tensor([t.data_ptr() for t in V_caches], dtype=torch.int64, device=device)
 
     # PyTorch eager reference (note: clone caches so reference matches exact inputs)
     ref_out = _torch_llama_decode_ref(
         H0, weights_py, [k.clone() for k in K_caches], [v.clone() for v in V_caches],
-        cos_t, sin_t, hq=HQ, hkv=HKV, hd=HD, pos=4, seq_len=5, update_caches=False,
+        cos_t, sin_t, hq=HQ, hkv=HKV, hd=HD, pos=4, seq_len=5, update_caches=True,
     )
     t_eager = _time_cuda_fn(
         lambda: _torch_llama_decode_ref(
@@ -416,13 +385,53 @@ def bench_llama_32L_decode(device, arch: str, tmpdir: Path) -> Dict[str, Any]:
         "pytorch_eager": t_eager,
     }
 
-    # Emit persistent `dynamic_ready` megakernel + `fallback_multikernel`
-    for mode in ("dynamic_ready", "fallback_multikernel"):
-        art = emit_mega_cuda(graph, dims, envelope=env, scheduling_mode=mode, num_ctas=16, arch=arch)
-        # Compile megakernel launcher .so
+    # Scratch arena size from planned graph
+    arena_bytes = max(4096, int(plan.peak_arena_bytes))
+    arena = torch.zeros(arena_bytes, device=device, dtype=torch.uint8)
+
+    # Emit, compile, numerically verify, AND time Bean persistent megakernels + fallback!
+    for mode in ("static", "dynamic_ready", "fallback_multikernel"):
+        n_ctas = 32
+        art = emit_mega_cuda(graph, dims, envelope=env, scheduling_mode=mode, num_ctas=n_ctas, arch=arch)
         lib, ptx = _compile_cuda_so(art.cu_source, arch, tmpdir, f"llama32_{mode}")
         assert ptx["spill_stores"] == 0 and ptx["spill_loads"] == 0, f"llama32_{mode} spilled: {ptx}"
-        out[f"bean_{mode}_ptxas"] = ptx
+        fn = getattr(lib, art.launcher_name)
+        fn.argtypes = (
+            [ct.c_void_p] * len(art.abi_buffer_order)
+            + [ct.c_int] * len(art.abi_dim_order)
+            + [ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, ct.c_void_p]
+        )
+        fn.restype = ct.c_int
+        ctrs = torch.zeros(max(64, art.num_counters + 16), device=device, dtype=torch.int32)
+        curs = torch.zeros(max(256, art.required_work_cursors + 64), device=device, dtype=torch.int32)
+        H_cur = H0.clone()
+        buf_ptr_map = {
+            plan.arena_name: arena.data_ptr(),
+            "H": H_cur.data_ptr(),
+            "Cos": cos_t.data_ptr(),
+            "Sin": sin_t.data_ptr(),
+            **{k: v.data_ptr() for k, v in ptr_arrays.items()},
+            "K_cache": ptrs_k.data_ptr(),
+            "V_cache": ptrs_v.data_ptr(),
+        }
+        buf_args = [buf_ptr_map[bn] for bn in art.abi_buffer_order]
+        dim_args = [dims[d] for d in art.abi_dim_order]
+        rc = fn(*buf_args, *dim_args, ctrs.data_ptr(), curs.data_ptr(), None, 0, n_ctas, None)
+        assert rc == 0, f"llama32_{mode} launch failed rc={rc}"
+        torch.cuda.synchronize()
+        max_err = (H_cur.float() - ref_out.float()).abs().max().item()
+        assert max_err < 5e-2, f"llama32_{mode} numerical mismatch: max_err={max_err}"
+
+        t_bean = _time_cuda_fn(
+            lambda: fn(*buf_args, *dim_args, ctrs.data_ptr(), curs.data_ptr(), None, 0, n_ctas, None),
+            warmup=5, iters=30,
+        )
+        out[f"bean_{mode}"] = {
+            **t_bean,
+            "verified_max_err": round(max_err, 5),
+            "speedup_vs_pytorch_eager": round(t_eager["p50_ms"] / t_bean["p50_ms"], 2),
+            **ptx,
+        }
 
     return out
 
@@ -455,7 +464,7 @@ def bench_heterogeneous_adamw(device, arch: str, tmpdir: Path) -> Dict[str, Any]
         p.grad = g
     t_pt_fused = _time_cuda_fn(lambda: opt_fused.step(), warmup=5, iters=30)
 
-    # Bean MegaParamTableLoop AdamW megakernel (vec_width=4, 128-bit coalesced!)
+    # Bean MegaParamTableLoop AdamW megakernel (vec_width=4, 128-bit coalesced!) — execute, verify, AND time!
     g = _build_adamw_param_table_graph(name="bench_hetero_adamw", weight_dtype="f32", vec_width=4)
     dims = {"NUM_PARAMS": num_p, "N": max(sizes), "HL": 8}
     env = MegaEnvelope(block_threads=128, max_regs=128, max_smem_bytes=32768, arch=arch, zero_spill=True)
@@ -463,10 +472,59 @@ def bench_heterogeneous_adamw(device, arch: str, tmpdir: Path) -> Dict[str, Any]
     lib, ptx = _compile_cuda_so(art.cu_source, arch, tmpdir, "bench_hetero_adamw")
     assert ptx["spill_stores"] == 0 and ptx["spill_loads"] == 0, f"adamw spilled: {ptx}"
 
+    # Prepare independent 1-step numerical check against PyTorch AdamW
+    p_ref = [torch.nn.Parameter(t.clone()) for t in params]
+    opt_ref = torch.optim.AdamW(p_ref, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+    for rp, gg in zip(p_ref, grads):
+        rp.grad = gg.clone()
+    opt_ref.step()
+
+    p_b = [t.clone() for t in params]
+    g_b = [t.clone() for t in grads]
+    m_b = [torch.zeros(s, device=device, dtype=torch.float32) for s in sizes]
+    v_b = [torch.zeros(s, device=device, dtype=torch.float32) for s in sizes]
+    p_ptrs = torch.tensor([t.data_ptr() for t in p_b], device=device, dtype=torch.int64)
+    g_ptrs = torch.tensor([t.data_ptr() for t in g_b], device=device, dtype=torch.int64)
+    m_ptrs = torch.tensor([t.data_ptr() for t in m_b], device=device, dtype=torch.int64)
+    v_ptrs = torch.tensor([t.data_ptr() for t in v_b], device=device, dtype=torch.int64)
+    lens_dev = torch.tensor(sizes, device=device, dtype=torch.int32)
+    ctrs = torch.zeros(max(64, art.num_counters + 16), device=device, dtype=torch.int32)
+    curs = torch.zeros(max(256, art.required_work_cursors + 64), device=device, dtype=torch.int32)
+    fn_aw = getattr(lib, art.launcher_name)
+    fn_aw.argtypes = (
+        [ct.c_void_p] * len(art.abi_buffer_order)
+        + [ct.c_int] * len(art.abi_dim_order)
+        + [ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, ct.c_void_p]
+    )
+    fn_aw.restype = ct.c_int
+    aw_ptr_map = {
+        "P": p_ptrs.data_ptr(), "G": g_ptrs.data_ptr(), "M": m_ptrs.data_ptr(), "V": v_ptrs.data_ptr(),
+        "H": hparams.data_ptr(), "param_lengths": lens_dev.data_ptr(),
+    }
+    aw_buf_args = [aw_ptr_map[bn] for bn in art.abi_buffer_order]
+    aw_dim_args = [dims[d] for d in art.abi_dim_order]
+    rc = fn_aw(*aw_buf_args, *aw_dim_args, ctrs.data_ptr(), curs.data_ptr(), None, 0, 82, None)
+    assert rc == 0, f"bench_hetero_adamw launch failed rc={rc}"
+    torch.cuda.synchronize()
+    max_err_aw = max((bp - rp.detach()).abs().max().item() for bp, rp in zip(p_b, p_ref))
+    assert max_err_aw < 1e-5, f"bench_hetero_adamw numerical mismatch: {max_err_aw}"
+
+    t_bean_aw = _time_cuda_fn(
+        lambda: fn_aw(*aw_buf_args, *aw_dim_args, ctrs.data_ptr(), curs.data_ptr(), None, 0, 82, None),
+        warmup=5, iters=30,
+    )
+
     nbytes = total_elems * 4 * 7  # read P,G,M,V + write P,M,V
     return {
         "config": f"{num_p} heterogeneous tensors, total_elems={total_elems}",
-        "bean_ptxas": ptx,
+        "bean_adamw_megakernel": {
+            **t_bean_aw,
+            "gbps": round(nbytes / (t_bean_aw["p50_ms"] * 1e-3) / 1e9, 1),
+            "verified_max_err": round(max_err_aw, 7),
+            "speedup_vs_foreach": round(t_pt_foreach["p50_ms"] / t_bean_aw["p50_ms"], 2),
+            "speedup_vs_fused": round(t_pt_fused["p50_ms"] / t_bean_aw["p50_ms"], 2),
+            **ptx,
+        },
         "pytorch_foreach_adamw": {**t_pt_foreach, "gbps": round(nbytes / (t_pt_foreach["p50_ms"] * 1e-3) / 1e9, 1)},
         "pytorch_fused_adamw": {**t_pt_fused, "gbps": round(nbytes / (t_pt_fused["p50_ms"] * 1e-3) / 1e9, 1)},
     }

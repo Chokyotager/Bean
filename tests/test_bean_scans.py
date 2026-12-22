@@ -205,14 +205,20 @@ def _np_dtype(dtype: str) -> Any:
 
 
 def _discover_gpus() -> List[Tuple[int, str, str]]:
-    """Return list of `(gpu_idx, name, arch)` under PCI_BUS_ID ordering."""
+    """Return list of `(gpu_idx, name, arch)` under PCI_BUS_ID ordering (empty on CPU-only hosts)."""
+    if os.environ.get("CUDA_VISIBLE_DEVICES", None) == "":
+        return []
+    if shutil.which("nvidia-smi") is None or shutil.which("nvcc") is None:
+        return []
     env = dict(os.environ)
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     pr = subprocess.run(
         ["nvidia-smi", "--query-gpu=index,name,compute_cap", "--format=csv,noheader"],
-        capture_output=True, text=True, check=True, env=env,
+        capture_output=True, text=True, check=False, env=env,
     )
+    if pr.returncode != 0:
+        return []
     devs: List[Tuple[int, str, str]] = []
     for ln in pr.stdout.splitlines():
         parts = [p.strip() for p in ln.split(",")]
@@ -1204,7 +1210,10 @@ def main() -> None:
         elif not gpus:
             print("[7-8/8] Skipped RTX 3090 Compute Sanitizer & NVRTC checks on CPU-only host.")
 
-    print("\nALL BEAN PARALLEL ALGORITHMS + LEAN 4 + MULTI-GPU + COMPUTE-SANITIZER TESTS PASSED 100%!")
+    if gpus:
+        print(f"\nALL BEAN PARALLEL ALGORITHMS + LEAN 4 + MULTI-GPU ({len(gpus)} GPU(s)) + COMPUTE-SANITIZER TESTS PASSED (0 skipped)!")
+    else:
+        print("\nBEAN PARALLEL ALGORITHMS + LEAN 4 + CPU TESTS PASSED (GPU & Compute-Sanitizer checks skipped on CPU-only host).")
 
 
 if __name__ == "__main__":

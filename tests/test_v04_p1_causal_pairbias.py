@@ -357,11 +357,11 @@ extern "C" int launch_{dkv_name}(
 """
 
 
-def test_p1_8_and_9_physical_cuda_fwd_bwd_and_bench() -> None:
+def test_p1_8_and_9_physical_cuda_fwd_bwd_and_bench() -> bool:
     dev_info = _select_sm80_plus_device()
     if dev_info is None:
         print("[SKIP] test_p1_8_and_9_physical_cuda_fwd_bwd_and_bench (no sm_80+ CUDA GPU available)")
-        return
+        return False
 
     import torch
     dev_idx, arch = dev_info
@@ -658,10 +658,14 @@ def test_p1_8_and_9_physical_cuda_fwd_bwd_and_bench() -> None:
             f"PyTorch SDPA={ms_sdpa:.3f}ms ({tf_sdpa:.1f} TFLOPS)"
         )
         assert results["two_phase"][0] <= results["single_phase"][0] * 1.05, "Two-phase should not regress vs single-phase!"
+        return True
 
 
 if __name__ == "__main__":
     test_p1_8_two_phase_plan_exhaustive()
     test_p1_9_ast_pairbias_and_causal_analysis()
-    test_p1_8_and_9_physical_cuda_fwd_bwd_and_bench()
-    print("ALL P1-8 & P1-9 TESTS PASSED!")
+    ran_gpu = test_p1_8_and_9_physical_cuda_fwd_bwd_and_bench()
+    if ran_gpu:
+        print("ALL P1-8 & P1-9 TESTS PASSED (CPU + physical GPU, 0 skipped)!")
+    else:
+        print("P1-8 & P1-9 TESTS: 2 CPU suites PASSED, 1 physical GPU suite SKIPPED (no sm_80+ GPU).")

@@ -168,6 +168,7 @@ jobs:
           python3 tests/test_bean_suite.py
           python3 tests/test_bean_opt.py
           python3 tests/test_bean_extensions.py
+          python3 tests/test_bean_scans.py
           python3 tests/test_numerical_unification.py
           python3 tests/test_v04_m4_genome_and_cache.py
           python3 tests/test_v04_m5_companion_lowerings.py
@@ -318,6 +319,7 @@ jobs:
               python3 tests/test_v04_p2_strict_lean.py
               python3 tests/test_v04_surgical_additions.py
               python3 tests/test_v04_p4_validation_and_sanitizer.py
+              python3 tests/test_v04_audit_36dda71_regressions.py
               python3 tests/test_bean_fuzz.py
               ;;
           esac

@@ -1786,6 +1786,8 @@ def _check_launch_geometry_in_launcher(
     *,
     resolved_grids: Dict[str, Tuple[Any, Any, Any]],
     pt_node_ids: Set[str],
+    expected_fb_base_args: Optional[List[str]] = None,
+    loop_node_ids: Optional[Set[str]] = None,
 ) -> Tuple[bool, List[str]]:
     """Verify exact `<<<grid, block, smem, stream>>>` launch geometry in host launcher (P0-3).
 
@@ -1851,6 +1853,17 @@ def _check_launch_geometry_in_launcher(
             exp_g3 = _norm_ws(f"dim3({_c_host_grid(g[0])}, {_c_host_grid(g[1])}, {_c_host_grid(g[2])})")
             if fb_args[0] != exp_g3:
                 issues.append(f"Fallback launch {fb_nm} grid {fb_args[0]!r} != expected {exp_g3!r}")
+        if expected_fb_base_args is not None:
+            fb_call_par = _extract_balanced_parens(launcher_body, m_fb.end())
+            if fb_call_par is None:
+                issues.append(f"Host launcher malformed fallback argument list for {fb_nm}")
+            else:
+                got_call_args = [_norm_ws(a) for a in _split_top_level_args(fb_call_par[0])]
+                exp_call_args = list(expected_fb_base_args) + (["layer"] if (loop_node_ids and nid in loop_node_ids) else [])
+                if got_call_args != exp_call_args:
+                    issues.append(
+                        f"Host launcher fallback call {fb_nm} arguments {got_call_args!r} != expected {exp_call_args!r}"
+                    )
     return (len(issues) == 0), issues
 
 
@@ -1885,15 +1898,126 @@ def _has_unauthorized_early_exit(
     return issues
 
 
+def _check_kernel_pt_disjoint_prologue(
+    body_src: str,
+    pt_loops: Sequence[MegaParamTableLoop],
+    bmap: Dict[str, Any],
+    *,
+    kernel_label: str,
+) -> Tuple[bool, List[str]]:
+    """Verify exact value-flow of device-side param-table disjointness prologue (Audit Finding 3).
+
+    Checks strictly ordered, tamper-proof value flow BEFORE any tile loop or tile invocation:
+      1. `__shared__ int __bean_pt_valid;`
+      2. `if (threadIdx.x == 0) __bean_pt_valid = 1;`
+      3. `__syncthreads();`
+      4. `int __pt_ok = 0;`
+      5. Every required `if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device(...);`
+      6. Exact failure propagation setting `__bean_pt_valid` to literal `0` (rejects `= 1`,
+         `atomicExch(&__bean_pt_valid, 1)`, missing negation, or post-check overwrites!)
+      7. `__syncthreads();`
+      8. `if (__bean_pt_valid == 0) return;`
+    """
+    issues: List[str] = []
+    if not pt_loops:
+        return True, []
+
+    # Locate the prologue prefix strictly before the first `for (` loop or `_tile(` call
+    first_for = re.search(r"\bfor\s*\(", body_src)
+    first_tile = re.search(r"\b[A-Za-z_][A-Za-z0-9_]*_tile\s*\(", body_src)
+    cut_positions = [m.start() for m in (first_for, first_tile) if m is not None]
+    prologue_raw = body_src[: min(cut_positions)] if cut_positions else body_src
+    pn = _norm_ws(prologue_raw)
+
+    m_decl = re.search(r"__shared__\s+int\s+__bean_pt_valid\s*;", pn)
+    m_init = re.search(r"if\s*\(\s*threadIdx\.x\s*==\s*0\s*\)\s*__bean_pt_valid\s*=\s*1\s*;", pn)
+    m_pt_ok = re.search(r"int\s+__pt_ok\s*=\s*0\s*;", pn)
+    m_exit = re.search(r"if\s*\(\s*__bean_pt_valid\s*==\s*0\s*\)\s*return\s*;", pn)
+    if not (m_decl and m_init and m_pt_ok and m_exit):
+        issues.append(f"{kernel_label} missing required __bean_pt_valid / __pt_ok prologue structure")
+        return False, issues
+    if not (m_decl.end() <= m_init.start() and m_init.end() < m_pt_ok.start() and m_pt_ok.end() < m_exit.start()):
+        issues.append(f"{kernel_label} has out-of-order __bean_pt_valid prologue statements")
+        return False, issues
+
+    # Sync barrier strictly between init and validation block
+    between_init_val = pn[m_init.end() : m_pt_ok.start()]
+    if "__syncthreads();" not in between_init_val:
+        issues.append(f"{kernel_label} missing __syncthreads() after __bean_pt_valid = 1 init")
+        return False, issues
+
+    # Region between `int __pt_ok = 0;` and `if (__bean_pt_valid == 0) return;`
+    val_region = pn[m_pt_ok.end() : m_exit.start()]
+
+    # Verify strict error propagation: `if (__pt_ok != 0) atomicExch(&__bean_pt_valid, 0);`
+    # (or equivalent setting literal 0 on `__pt_ok != 0` / `__pt_ok < 0`).
+    m_prop = re.search(
+        r"if\s*\(\s*__pt_ok\s*(?:!=\s*0|<\s*0)\s*\)\s*(?:atomicExch\s*\(\s*&__bean_pt_valid\s*,\s*0\s*\)|__bean_pt_valid\s*=\s*0)\s*;",
+        val_region,
+    )
+    if m_prop is None:
+        issues.append(
+            f"{kernel_label} missing valid error propagation setting __bean_pt_valid to 0 when __pt_ok != 0 "
+            f"(broken flag propagation / guard mutation rejected)"
+        )
+        return False, issues
+
+    # Verify every required table buffer is validated strictly BEFORE error propagation!
+    pre_prop = val_region[: m_prop.start()]
+    seen_req: Set[Tuple[str, str, str, int]] = set()
+    for pt in pt_loops:
+        np_expr = str(pt.num_params_dim)
+        for tb in pt.table_buffers:
+            eb = bmap[tb].elem_bytes
+            ck = (tb, pt.lengths_buffer, np_expr, eb)
+            if ck in seen_req:
+                continue
+            seen_req.add(ck)
+            expected_stmt = (
+                f"if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device("
+                f"reinterpret_cast<const void* const*>({tb}), {pt.lengths_buffer}, {np_expr}, {eb});"
+            )
+            if expected_stmt not in pre_prop:
+                issues.append(f"{kernel_label} missing validated call for table buffer {tb!r} before error propagation")
+                return False, issues
+
+    # Reject ANY statement overwriting `__bean_pt_valid` with a non-zero value after init!
+    after_init = pn[m_init.end() : m_exit.start()]
+    for m_ae in re.finditer(r"atomicExch\s*\(\s*&__bean_pt_valid\s*,\s*([^)]+)\)", after_init):
+        if m_ae.group(1).strip() != "0":
+            issues.append(f"{kernel_label} sets __bean_pt_valid to non-zero ({m_ae.group(1).strip()!r}) via atomicExch after init")
+            return False, issues
+    for m_as in re.finditer(r"__bean_pt_valid\s*=\s*([^;]+);", after_init):
+        if m_as.group(1).strip() != "0":
+            issues.append(f"{kernel_label} overwrites __bean_pt_valid with non-zero ({m_as.group(1).strip()!r}) after init")
+            return False, issues
+
+    # Reject any overwrite of `__pt_ok = 0` after the first validator call
+    first_call_pos = pre_prop.find("bean_validate_param_table_device(")
+    if first_call_pos >= 0 and re.search(r"__pt_ok\s*=\s*0\s*;", pre_prop[first_call_pos:]):
+        issues.append(f"{kernel_label} resets __pt_ok = 0 after calling bean_validate_param_table_device")
+        return False, issues
+
+    # Verify __syncthreads() strictly AFTER error propagation and BEFORE `if (__bean_pt_valid == 0) return;`
+    post_prop = val_region[m_prop.end() :]
+    if "__syncthreads();" not in post_prop:
+        issues.append(f"{kernel_label} missing __syncthreads() between __bean_pt_valid update and exit check")
+        return False, issues
+
+    return True, []
+
+
 def _check_device_param_table_validator(
     clean_src: str,
     kbody: str,
     ordered_pt_loops: Sequence[MegaParamTableLoop],
     bmap: Dict[str, Any],
 ) -> Tuple[bool, bool, List[str]]:
-    """Verify actual emitted device-side runtime disjointness & overflow checks for MegaParamTableLoop (P0-2).
+    """Verify actual emitted device-side runtime disjointness & overflow checks for MegaParamTableLoop (P0-2 / Finding 3).
 
-    NEVER trusts `pt.require_disjoint_entries` as evidence — parses the actual emitted CUDA code!
+    NEVER trusts `pt.require_disjoint_entries` as evidence — parses the actual emitted CUDA code
+    and verifies complete value-flow from `bean_validate_param_table_device` through `__pt_ok` and
+    `__bean_pt_valid` + `__syncthreads()` to `if (__bean_pt_valid == 0) return;`!
     Returns `(runtime_disjoint_ok, overflow_guarded_ok, issues)`.
     """
     issues: List[str] = []
@@ -1923,21 +2047,13 @@ def _check_device_param_table_validator(
         if not ovf_ok:
             issues.append("bean_validate_param_table_device missing 64-bit byte-span overflow checks")
 
-    # Verify kernel prologue invokes `bean_validate_param_table_device` on EVERY table buffer and aborts if invalid!
-    kn = _norm_ws(kbody)
-    if "if (__bean_pt_valid == 0) return;" not in kn:
+    # Verify persistent kernel prologue value-flow end-to-end!
+    prol_ok, prol_issues = _check_kernel_pt_disjoint_prologue(
+        kbody, ordered_pt_loops, bmap, kernel_label="Persistent kernel"
+    )
+    if not prol_ok:
         disj_ok = False
-        issues.append("Persistent kernel missing prologue abort `if (__bean_pt_valid == 0) return;`")
-    for pt in ordered_pt_loops:
-        for tb in pt.table_buffers:
-            eb = bmap[tb].elem_bytes
-            expected_call = (
-                f"bean_validate_param_table_device(reinterpret_cast<const void* const*>({tb}), "
-                f"{pt.lengths_buffer}, {pt.num_params_dim}, {eb})"
-            )
-            if expected_call not in kn:
-                disj_ok = False
-                issues.append(f"Persistent kernel missing device disjointness call for table buffer {tb!r}")
+        issues.extend(prol_issues)
 
     return disj_ok, ovf_ok, issues
 
@@ -2079,14 +2195,26 @@ def parse_emitted_mega_cuda(
     launcher_name = f"bean_launch_mega_{graph.name}"
     l_re = re.search(rf"\bint\s+{re.escape(launcher_name)}\s*\(", clean)
     launcher_body = ""
+    launcher_base_arg_names: Optional[List[str]] = None
     if l_re is not None:
         l_par = _extract_balanced_parens(clean, l_re.end() - 1)
         if l_par is not None:
+            # Extract base parameter names (all buffer + dim args preceding `__mega_counters`)
+            l_pnames: List[str] = []
+            for p_decl in _split_top_level_args(l_par[0]):
+                m_pn = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", p_decl.strip())
+                if m_pn:
+                    nm = m_pn.group(1)
+                    if nm == "__mega_counters":
+                        break
+                    l_pnames.append(nm)
+            if l_pnames:
+                launcher_base_arg_names = l_pnames
             l_blk = _extract_brace_body(clean, l_par[1] + 1)
             if l_blk is not None:
                 launcher_body = l_blk[1:-1]
 
-    # P0-3: Verify exact `<<<grid, block, smem, stream>>>` launch geometry in host launcher
+    # P0-3 / Audit Finding 2: Verify exact `<<<grid, block, smem, stream>>>(args...)` launch geometry & args
     launch_geom_ok, launch_geom_issues = _check_launch_geometry_in_launcher(
         launcher_body,
         kname,
@@ -2095,6 +2223,8 @@ def parse_emitted_mega_cuda(
         int(expected_block_threads if expected_block_threads is not None else parsed_bt),
         resolved_grids=resolved_grids,
         pt_node_ids=set(pt_loop_by_node.keys()),
+        expected_fb_base_args=launcher_base_arg_names,
+        loop_node_ids=set(loop_by_node.keys()),
     )
     issues.extend(launch_geom_issues)
 
@@ -2474,10 +2604,17 @@ def parse_emitted_mega_cuda(
 
     layer_loop_parsed: Optional[Dict[str, Any]] = layer_loops_parsed[0] if layer_loops_parsed else None
 
-    # 3. Pre-audit per-node fallback kernels `bean_mega_fb_<graph.name>_<nid>`
+    # 3. Exhaustive audit of per-node fallback kernels `bean_mega_fb_<graph.name>_<nid>` (Audit Findings 2 & 3)
+    #    Verifies exact ABI parameters, grid expressions, tile coordinate unpacking, complete
+    #    `_tile(...)` operand/binding correspondence, AND (for param-table nodes) full on-device
+    #    pairwise disjointness prologue value-flow!
     fallback_valid_by_nid: Dict[str, bool] = {}
+    fallback_pt_disjoint_ok_by_loop: Dict[str, bool] = {pt.loop_id: True for pt in ordered_pt_loops}
     for nid in topo:
         n = nmap[nid]
+        _, km_fb = tile_modules[n.op_name]
+        is_in_loop_fb = nid in loop_by_node
+        lp_var_fb = "layer" if is_in_loop_fb else None
         fb_re = re.search(
             rf"__global__\s+void\s+__launch_bounds__\(\s*(\d+)\s*(?:,\s*\d+\s*)?\)\s*bean_mega_fb_{re.escape(graph.name)}_{re.escape(nid)}\s*\(",
             clean,
@@ -2493,28 +2630,97 @@ def parse_emitted_mega_cuda(
                         pt_fb = pt_loop_by_node[nid]
                         pv_fb = pt_fb.param_var
                         np_fb = str(pt_fb.num_params_dim)
+                        len_d_fb = pt_fb.length_dim_name
+                        # Finding 3: Fallback kernel MUST enforce full on-device pairwise disjointness prologue!
+                        fb_pt_ok, fb_pt_iss = _check_kernel_pt_disjoint_prologue(
+                            fb_in, [pt_fb], bmap, kernel_label=f"Fallback kernel bean_mega_fb_{graph.name}_{nid}"
+                        )
+                        if not fb_pt_ok:
+                            fallback_pt_disjoint_ok_by_loop[pt_fb.loop_id] = False
+                            issues.extend(fb_pt_iss)
                         m_pt_fb = re.search(
                             rf"for\s*\(\s*int\s+{re.escape(pv_fb)}\s*=\s*0\s*;\s*{re.escape(pv_fb)}\s*<\s*{re.escape(np_fb)}\s*;\s*\+\+\s*{re.escape(pv_fb)}\s*\)",
                             fb_in,
                         )
-                        if m_pt_fb is not None and not _has_spurious_control_guard_before(fb_in, m_pt_fb.start()):
+                        if fb_pt_ok and m_pt_fb is not None and not _has_spurious_control_guard_before(fb_in, m_pt_fb.start()):
                             pt_fb_blk = _extract_brace_body(fb_in, m_pt_fb.end())
                             if pt_fb_blk is not None:
+                                pt_fb_norm = _norm_ws(pt_fb_blk)
+                                # Verify length binding, length <= 0 guard, grid expressions, and ntiles
+                                m_gx_fb = re.search(r"const\s+int\s+__gx\s*=\s*([^;]+);", pt_fb_blk)
+                                m_gy_fb = re.search(r"const\s+int\s+__gy\s*=\s*([^;]+);", pt_fb_blk)
+                                m_gz_fb = re.search(r"const\s+int\s+__gz\s*=\s*([^;]+);", pt_fb_blk)
+                                g_exp_fb = resolved_grids[nid]
+                                def _fb_grid_eq(got_expr: str, exp_val: Any) -> bool:
+                                    exp_c = str(exp_val).strip().replace("cdiv(", "bean_mega_cdiv(")
+                                    a_ast = _parse_cpp_expr(got_expr)
+                                    b_ast = _parse_cpp_expr(exp_c)
+                                    if a_ast is not None and b_ast is not None:
+                                        return _cpp_ast_eq(a_ast, b_ast)
+                                    return _norm_ws(got_expr) == _norm_ws(exp_c)
+
+                                fb_grid_ok = (
+                                    m_gx_fb is not None and m_gy_fb is not None and m_gz_fb is not None
+                                    and _fb_grid_eq(m_gx_fb.group(1), g_exp_fb[0])
+                                    and _fb_grid_eq(m_gy_fb.group(1), g_exp_fb[1])
+                                    and _fb_grid_eq(m_gz_fb.group(1), g_exp_fb[2])
+                                    and "const int __ntiles = __gx * __gy * __gz;" in pt_fb_norm
+                                    and f"const int {len_d_fb} = {pt_fb.lengths_buffer}[{pv_fb}];" in pt_fb_norm
+                                    and f"if ({len_d_fb} <= 0) continue;" in pt_fb_norm
+                                )
                                 m_tl_fb = re.search(
                                     r"for\s*\(\s*int\s+__tlin\s*=\s*\(\s*int\s*\)\s*blockIdx\.x\s*;\s*__tlin\s*<\s*__ntiles\s*;\s*__tlin\s*\+=\s*\(\s*int\s*\)\s*gridDim\.x\s*\)",
                                     pt_fb_blk,
                                 )
-                                if m_tl_fb is not None:
+                                if fb_grid_ok and m_tl_fb is not None:
                                     tl_fb_blk = _extract_brace_body(pt_fb_blk, m_tl_fb.end())
                                     if tl_fb_blk is not None:
                                         tl_in = tl_fb_blk[1:-1]
+                                        tl_norm = _norm_ws(tl_in)
+                                        fb_coords_ok = (
+                                            "const int __tx = __tlin % __gx;" in tl_norm
+                                            and "const int __ty = (__tlin / __gx) % __gy;" in tl_norm
+                                            and "const int __tz = __tlin / (__gx * __gy);" in tl_norm
+                                        )
                                         cm_fb = re.search(rf"\b{re.escape(n.op_name)}_tile\s*\(", tl_in)
-                                        if cm_fb is not None and not _has_spurious_control_guard_before(tl_in, cm_fb.start()):
-                                            fb_ok = True
+                                        if fb_coords_ok and cm_fb is not None and not _has_spurious_control_guard_before(tl_in, cm_fb.start()):
+                                            # Finding 2: Compare EVERY actual fallback tile argument against graph bindings!
+                                            call_par = _extract_balanced_parens(tl_in, cm_fb.end() - 1)
+                                            if call_par is not None:
+                                                actual_fb_args = [_norm_ws(a) for a in _split_top_level_args(call_par[0])]
+                                                exp_fb_call = _emit_tile_call_args(
+                                                    n, km_fb, bmap, None, "__tx", "__ty", "__tz", "__bean_fb_smem", param_var=pv_fb
+                                                )
+                                                exp_fb_args = [_norm_ws(a) for a in _split_top_level_args(exp_fb_call)]
+                                                if actual_fb_args == exp_fb_args:
+                                                    fb_ok = True
+                                                else:
+                                                    fallback_pt_disjoint_ok_by_loop[pt_fb.loop_id] = False
+                                                    issues.append(
+                                                        f"Fallback kernel bean_mega_fb_{graph.name}_{nid} tile call arguments "
+                                                        f"mismatch graph bindings: got {actual_fb_args!r}, expected {exp_fb_args!r}"
+                                                    )
                     else:
                         cm_fb = re.search(rf"\b{re.escape(n.op_name)}_tile\s*\(", fb_in)
                         if cm_fb is not None and not _has_spurious_control_guard_before(fb_in, cm_fb.start()):
-                            fb_ok = True
+                            call_par = _extract_balanced_parens(fb_in, cm_fb.end() - 1)
+                            if call_par is not None:
+                                actual_fb_args = [_norm_ws(a) for a in _split_top_level_args(call_par[0])]
+                                exp_fb_call = _emit_tile_call_args(
+                                    n, km_fb, bmap, lp_var_fb, "(int)blockIdx.x", "(int)blockIdx.y", "(int)blockIdx.z", "__bean_fb_smem"
+                                )
+                                exp_fb_args = [_norm_ws(a) for a in _split_top_level_args(exp_fb_call)]
+                                if actual_fb_args == exp_fb_args:
+                                    fb_ok = True
+                                else:
+                                    issues.append(
+                                        f"Fallback kernel bean_mega_fb_{graph.name}_{nid} tile call arguments "
+                                        f"mismatch graph bindings: got {actual_fb_args!r}, expected {exp_fb_args!r}"
+                                    )
+        if not fb_ok:
+            if nid in pt_loop_by_node:
+                fallback_pt_disjoint_ok_by_loop[pt_loop_by_node[nid].loop_id] = False
+            issues.append(f"Fallback kernel bean_mega_fb_{graph.name}_{nid} failed strict argument/grid/guard audit")
         fallback_valid_by_nid[nid] = fb_ok
 
     # 4. Parse every stage block (static/fallback) OR unified region block (dynamic_ready/work_steal)
@@ -3340,6 +3546,10 @@ def parse_emitted_mega_cuda(
         missing = sorted(set(topo) - matched_nids)
         issues.append(f"Emitted CUDA missing stages for graph nodes: {missing}")
 
+    for pt_rec in param_table_loops_parsed:
+        lid = str(pt_rec["loop_id"])
+        pt_rec["fallback_disjoint_and_args_valid"] = bool(fallback_pt_disjoint_ok_by_loop.get(lid, False))
+
     return ParsedMegaCudaResult(
         ok=(len(issues) == 0),
         emitted_sha256=emitted_sha,
@@ -3777,7 +3987,10 @@ def build_symbolic_mega_lean_cert(
             f"emittedLengthsCapacityChecked := {_lean_bool(bool(pt.get('emitted_lengths_capacity_checked', True)))}, "
             f"emittedRuntimeDisjointChecked := {_lean_bool(bool(pt.get('emitted_runtime_disjoint_checked', True)))}, "
             f"emittedOverflowGuarded := {_lean_bool(bool(pt.get('emitted_overflow_guarded', True)))}, "
-            f"emittedNoParamSkipContinue := {_lean_bool(bool(pt.get('emitted_no_param_skip_continue', True)))}"
+            f"emittedNoParamSkipContinue := {_lean_bool(bool(pt.get('emitted_no_param_skip_continue', True)))}, "
+            f"emittedGridExprs := [" + ", ".join(_lean_str(x) for x in pt.get("emitted_grid_exprs", ())) + "], "
+            f"requiredGridExprs := [" + ", ".join(_lean_str(x) for x in pt.get("required_grid_exprs", ())) + "], "
+            f"fallbackDisjointAndArgsValid := {_lean_bool(bool(pt.get('fallback_disjoint_and_args_valid', True)))}"
             " }"
         )
 
@@ -4247,6 +4460,7 @@ def verify_mega_end_to_end_strict(
         _required_node_grid_exprs,
         _validate_parallel_entries_safety,
         analyze_inplace_kir_safety,
+        canonicalize_param_table_grid_expr,
         check_param_table_grid_completeness,
     )
     req_grids_v = _required_node_grid_exprs(graph, tile_modules)
@@ -4382,8 +4596,11 @@ def verify_mega_end_to_end_strict(
                 _validate_parallel_entries_safety(graph, pt, tile_modules)
             except Exception as exc:
                 errors.append(f"Parallel-entry safety check failed on ParamTableLoop {pt.loop_id!r}: {exc}")
-        # P0-2: Prove grid completeness across ALL admissible runtime lengths for every body node!
+        # P0-2 / Audit Finding 1: Prove symbolic grid equivalence across ALL runtime lengths (NO sample probing!)
+        # AND pass exact canonicalized emitted vs derived grid expressions into Lean `MegaSound.lean`!
         pt_grid_ok = True
+        pt_emitted_grid_exprs: List[str] = []
+        pt_required_grid_exprs: List[str] = []
         for bnid in ordered_body_pt:
             ok_g, g_iss = check_param_table_grid_completeness(
                 resolved_grids[bnid], req_grids_v[bnid], pt.length_dim_name, dims
@@ -4393,15 +4610,23 @@ def verify_mega_end_to_end_strict(
                 errors.append(
                     f"ParamTableLoop {pt.loop_id!r} node {bnid!r} failed grid completeness: {'; '.join(g_iss)}"
                 )
-        # P0-2: NEVER treat `pt.require_disjoint_entries` flag as evidence of runtime disjointness!
+            for ax in range(3):
+                pt_emitted_grid_exprs.append(
+                    canonicalize_param_table_grid_expr(resolved_grids[bnid][ax], pt.length_dim_name, dims)
+                )
+                pt_required_grid_exprs.append(
+                    canonicalize_param_table_grid_expr(req_grids_v[bnid][ax], pt.length_dim_name, dims)
+                )
+        # P0-2 / Audit Finding 3: NEVER treat `pt.require_disjoint_entries` flag as evidence of runtime disjointness!
         rt_disj_checked = bool(pp.get("emitted_runtime_disjoint_checked", False))
+        fb_disj_args_ok = bool(pp.get("fallback_disjoint_and_args_valid", False))
         sym_param_table_loops_v.append({
             "loop_idx": pt_i,
             "num_params": max(1, _eval_dim_val(pt.num_params_dim, dims)),
             "body_node_indices": [node_idx_by_id_v[nid] for nid in ordered_body_pt],
             "table_phys_buf_ids": [phys_buf_ids_v[bmap_v[tb].alias_of or tb] for tb in pt.table_buffers],
             "lengths_phys_buf_id": phys_buf_ids_v[bmap_v[pt.lengths_buffer].alias_of or pt.lengths_buffer],
-            "entries_pairwise_disjoint": rt_disj_checked,
+            "entries_pairwise_disjoint": rt_disj_checked and fb_disj_args_ok,
             "emitted_loop_present": bool(pp.get("emitted_loop_present", False)),
             "emitted_length_bound_guard": bool(pp.get("emitted_length_bound_guard", False)),
             "emitted_null_entry_guard": bool(pp.get("emitted_null_entry_guard", False)),
@@ -4412,6 +4637,9 @@ def verify_mega_end_to_end_strict(
             "emitted_runtime_disjoint_checked": rt_disj_checked,
             "emitted_overflow_guarded": bool(pp.get("emitted_overflow_guarded", False)),
             "emitted_no_param_skip_continue": bool(pp.get("emitted_no_param_skip_continue", False)),
+            "emitted_grid_exprs": pt_emitted_grid_exprs,
+            "required_grid_exprs": pt_required_grid_exprs,
+            "fallback_disjoint_and_args_valid": fb_disj_args_ok,
         })
 
     # 5. Build and run Lean 4 `Bean.Verified.MegaSound` proof

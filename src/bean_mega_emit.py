@@ -28,6 +28,7 @@ import copy
 import hashlib
 import math
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import Param, parse_bean_file, parse_bean_source
@@ -528,39 +529,166 @@ def _rewrite_km_for_inplace_snapshot_barrier(
     return km_new
 
 
+def _strip_outer_parens(s: str) -> str:
+    s = s.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        ok = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    ok = False
+                    break
+        if ok and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def canonicalize_param_table_grid_expr(
+    expr: Any,
+    length_dim_name: str,
+    dims: Dict[str, int],
+) -> str:
+    """Sound symbolic normalizer for `MegaParamTableLoop` per-entry grid expressions (Audit Finding 1).
+
+    Proves exact algebraic equivalence for ALL `N >= 1` ONLY for structurally proven forms
+    (constants independent of `length_dim_name`, `cdiv(N, C)`, `(N + (C - 1)) / C`, and nested
+    `cdiv(cdiv(N, C1), C2)`). Unproved custom expressions such as
+    `min((N + 127) / 128, max(16, N / 128))` are NEVER collapsed to `cdiv` and fail closed!
+    """
+    if isinstance(expr, int):
+        return str(expr)
+    s = _strip_outer_parens(re.sub(r"\s+", " ", str(expr).strip()))
+    if not s:
+        return ""
+    # If `length_dim_name` does not occur as a free identifier, evaluate strictly on fixed dims
+    if not re.search(rf"\b{re.escape(length_dim_name)}\b", s):
+        try:
+            return str(int(_eval_dim_val(s, dims)))
+        except Exception:
+            return s
+
+    def _eval_pos_const(tok: str) -> Optional[int]:
+        tok = _strip_outer_parens(tok)
+        if re.search(rf"\b{re.escape(length_dim_name)}\b", tok):
+            return None
+        try:
+            v = int(_eval_dim_val(tok, dims))
+            return v if v > 0 else None
+        except Exception:
+            return None
+
+    # Form A: cdiv(A, B) / bean_mega_cdiv(A, B) / bean_mega_host_cdiv(A, B)
+    m_cdiv = re.fullmatch(r"(?:bean_mega_(?:host_)?)?cdiv\s*\((.+)\)", s)
+    if m_cdiv:
+        inner = m_cdiv.group(1)
+        # Split on top-level comma
+        depth = 0
+        split_idx = -1
+        for i, ch in enumerate(inner):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                split_idx = i
+                break
+        if split_idx > 0:
+            lhs = _strip_outer_parens(inner[:split_idx])
+            rhs = _strip_outer_parens(inner[split_idx + 1 :])
+            c_val = _eval_pos_const(rhs)
+            if c_val is not None:
+                if lhs == length_dim_name:
+                    return f"cdiv({length_dim_name},{c_val})"
+                # Nested cdiv(cdiv(N, C1), C2) == cdiv(N, C1 * C2) for all N >= 1, C1, C2 >= 1
+                sub = canonicalize_param_table_grid_expr(lhs, length_dim_name, dims)
+                m_sub = re.fullmatch(rf"cdiv\({re.escape(length_dim_name)},(\d+)\)", sub)
+                if m_sub:
+                    return f"cdiv({length_dim_name},{int(m_sub.group(1)) * c_val})"
+
+    # Form B: (A + K) / C where K == C - 1 and C > 0
+    # Find top-level `/`
+    depth = 0
+    div_idx = -1
+    for i, ch in enumerate(s):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "/" and depth == 0:
+            div_idx = i
+            break
+    if div_idx > 0:
+        num = _strip_outer_parens(s[:div_idx])
+        den = _strip_outer_parens(s[div_idx + 1 :])
+        c_val = _eval_pos_const(den)
+        if c_val is not None:
+            # Find top-level `+` in numerator
+            depth = 0
+            plus_idx = -1
+            for i, ch in enumerate(num):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                elif ch == "+" and depth == 0:
+                    plus_idx = i
+                    break
+            if plus_idx > 0:
+                a_part = _strip_outer_parens(num[:plus_idx])
+                b_part = _strip_outer_parens(num[plus_idx + 1 :])
+                # Handle both N + (C - 1) and (C - 1) + N
+                for var_p, off_p in ((a_part, b_part), (b_part, a_part)):
+                    off_v = _eval_pos_const(off_p)
+                    if off_v is None:
+                        # Allow C == 1 => offset 0
+                        try:
+                            if not re.search(rf"\b{re.escape(length_dim_name)}\b", off_p):
+                                off_v = int(_eval_dim_val(off_p, dims))
+                        except Exception:
+                            off_v = None
+                    if off_v is not None and off_v == c_val - 1:
+                        if var_p == length_dim_name:
+                            return f"cdiv({length_dim_name},{c_val})"
+                        sub = canonicalize_param_table_grid_expr(var_p, length_dim_name, dims)
+                        m_sub = re.fullmatch(rf"cdiv\({re.escape(length_dim_name)},(\d+)\)", sub)
+                        if m_sub:
+                            return f"cdiv({length_dim_name},{int(m_sub.group(1)) * c_val})"
+
+    # Form C: trivial identity `N` with C=1
+    if s == length_dim_name:
+        return f"cdiv({length_dim_name},1)"
+    return s
+
+
 def check_param_table_grid_completeness(
     res_grid: Tuple[Any, Any, Any],
     req_grid: Tuple[Any, Any, Any],
     length_dim_name: str,
     dims: Dict[str, int],
 ) -> Tuple[bool, List[str]]:
-    """Prove grid completeness across ALL admissible runtime lengths `N >= 1` for a param-table node (P0-2).
+    """Prove symbolic grid equivalence across ALL admissible runtime lengths `N >= 1` (P0-2 / Audit Finding 1).
 
-    Rejects truncating overrides such as `floor(N/128)` or `N / 128` when `cdiv(N, 128)` is required!
+    NEVER relies on finite sample probing! Rejects any unproved custom expression
+    (such as `min((N + 127) / 128, max(16, N / 128))` or `floor(N/128)`) fail-closed
+    unless algebraically proven equivalent to the lowered kernel's derived required grid.
     """
     issues: List[str] = []
-    # Admissible boundary lengths covering 1, primes, powers of 2 ± 1, and large values
-    probe_lengths = (1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025)
     for ax in range(3):
-        r_s = str(res_grid[ax]).strip()
-        q_s = str(req_grid[ax]).strip()
-        if r_s == q_s:
-            continue
-        for probe_n in probe_lengths:
-            probe_dims = dict(dims)
-            probe_dims[length_dim_name] = probe_n
-            try:
-                rv = _eval_dim_val(res_grid[ax], probe_dims)
-                qv = _eval_dim_val(req_grid[ax], probe_dims)
-            except Exception as exc:
-                issues.append(f"axis {ax} unprovable at {length_dim_name}={probe_n}: {exc}")
-                break
-            if rv != qv:
-                issues.append(
-                    f"axis {ax} grid override {r_s!r} evaluates to {rv} != required {qv} ({q_s!r}) "
-                    f"at {length_dim_name}={probe_n}"
-                )
-                break
+        c_res = canonicalize_param_table_grid_expr(res_grid[ax], length_dim_name, dims)
+        c_req = canonicalize_param_table_grid_expr(req_grid[ax], length_dim_name, dims)
+        if c_res != c_req:
+            issues.append(
+                f"axis {ax} grid override {str(res_grid[ax])!r} (canonical {c_res!r}) is NOT provably "
+                f"equivalent to derived required grid {str(req_grid[ax])!r} (canonical {c_req!r}) "
+                f"for all runtime lengths {length_dim_name} >= 1 (use grid_dims=('auto','auto','auto') "
+                f"or an exact equivalent ceiling-division expression)"
+            )
     return (len(issues) == 0), issues
 
 
@@ -3979,19 +4107,22 @@ def emit_mega_cuda(
             "",
         ])
 
-    # Emit persistent __global__ megakernel with envelope-consistent __launch_bounds__.
-    # For non-cooperative dynamic schedulers (`dynamic_ready` / `work_steal`), pass the
-    # envelope's implied minBlocksPerSM so ptxas uses the declared `max_regs` budget
-    # without artificial 64-reg spilling; for `static` cooperative schedules keep
-    # occupancy-maximising `__launch_bounds__(block_threads)` so cooperative residency
-    # (`req_ctas <= max_resident_ctas`) is never degraded.
+    # Emit persistent __global__ megakernel with hardware-grounded __launch_bounds__ (Audit Finding 4).
+    # Derives minBlocksPerSM from BOTH the envelope's register budget (`regs_per_sm // (block_threads * max_regs)`)
+    # AND (for cooperative `static` schedules) the required cooperative residency (`ceil(num_ctas / sm_count)`),
+    # eliminating artificial 64-reg spills on CUDA 12.5 sm_90a and CUDA 12.9 sm_80/sm_86 while preserving full
+    # cooperative residency for high-CTA static megakernels.
     _lb_str = f"{block_threads}"
-    if (
-        scheduling_mode in ("dynamic_ready", "work_steal")
-        and envelope is not None
-        and getattr(envelope, "max_regs", 0) > 64
-    ):
-        _min_blks = max(1, min(16, 65536 // (block_threads * int(envelope.max_regs))))
+    if envelope is not None and getattr(envelope, "max_regs", 0) > 64:
+        _hw_lb = gpu_info_for_arch(arch)
+        _regs_sm = max(65536, int(getattr(_hw_lb, "regs_per_sm", 65536) or 65536))
+        _min_blks_reg = max(1, min(16, _regs_sm // (block_threads * int(envelope.max_regs))))
+        if scheduling_mode == "static":
+            _sm_cnt = max(1, int(getattr(_hw_lb, "sm_count", 1) or 1))
+            _min_blks_coop = max(1, (int(num_ctas) + _sm_cnt - 1) // _sm_cnt)
+            _min_blks = min(16, max(_min_blks_reg, _min_blks_coop))
+        else:
+            _min_blks = _min_blks_reg
         _lb_str = f"{block_threads}, {_min_blks}"
     lines.append(f'extern "C" __global__ void __launch_bounds__({_lb_str})')
     lines.append(f"{kernel_name}(")
@@ -4147,6 +4278,28 @@ def emit_mega_cuda(
             call_args = _emit_tile_call_args(
                 n, km, bmap, None, "__tx", "__ty", "__tz", "__bean_fb_smem", param_var=pv
             )
+            # Audit Finding 3: Enforce identical on-device pairwise disjointness & overflow validation
+            # on the fallback path before executing ANY param-table tile!
+            lines.append("  __shared__ int __bean_pt_valid;")
+            lines.append("  if (threadIdx.x == 0) __bean_pt_valid = 1;")
+            lines.append("  __syncthreads();")
+            lines.append("  {")
+            lines.append("    int __pt_ok = 0;")
+            seen_fb_pt: Set[Tuple[str, str, str, int]] = set()
+            for tb in pt_for_n.table_buffers:
+                eb = bmap[tb].elem_bytes
+                ck = (tb, pt_for_n.lengths_buffer, str(pt_for_n.num_params_dim), eb)
+                if ck in seen_fb_pt:
+                    continue
+                seen_fb_pt.add(ck)
+                lines.append(
+                    f"    if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device("
+                    f"reinterpret_cast<const void* const*>({tb}), {pt_for_n.lengths_buffer}, {pt_for_n.num_params_dim}, {eb});"
+                )
+            lines.append("    if (__pt_ok != 0) atomicExch(&__bean_pt_valid, 0);")
+            lines.append("  }")
+            lines.append("  __syncthreads();")
+            lines.append("  if (__bean_pt_valid == 0) return;")
             lines.append(f"  for (int {pv} = 0; {pv} < {pt_for_n.num_params_dim}; ++{pv}) {{")
             lines.append(f"    const int {pt_for_n.length_dim_name} = {pt_for_n.lengths_buffer}[{pv}];")
             lines.append(f"    if ({pt_for_n.length_dim_name} <= 0) continue;")
