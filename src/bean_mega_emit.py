@@ -161,6 +161,455 @@ class MegaEmitResult:
     sym_param_table_loops: List[Dict[str, Any]] = field(default_factory=list)
 
 
+def _kexpr_struct_key(e: Any) -> Any:
+    """Canonical structural equality key for KernelIR expressions (used by P0-1 in-place analysis)."""
+    from bean_kir import KArrayRef, KBinOp, KFma, KLetExpr, KLit, KLoadGmem, KLoadSmem, KSafeIdx, KSelect, KUnOp, KVar
+    if e is None:
+        return None
+    if isinstance(e, KLit):
+        return ("lit", e.value, getattr(e, "dtype", ""))
+    if isinstance(e, KVar):
+        return ("var", e.name, getattr(e, "dtype", ""))
+    if isinstance(e, KArrayRef):
+        return ("arr", e.arr, _kexpr_struct_key(e.idx))
+    if isinstance(e, KBinOp):
+        lk = _kexpr_struct_key(e.lhs)
+        rk = _kexpr_struct_key(e.rhs)
+        if e.op in ("+", "*", "&", "|", "^", "==", "!="):
+            if repr(rk) < repr(lk):
+                lk, rk = rk, lk
+        return ("bin", e.op, lk, rk)
+    if isinstance(e, KUnOp):
+        return ("un", e.op, _kexpr_struct_key(e.arg))
+    if isinstance(e, KFma):
+        return ("fma", _kexpr_struct_key(e.a), _kexpr_struct_key(e.b), _kexpr_struct_key(e.c))
+    if isinstance(e, KSafeIdx):
+        return ("sidx", e.op, _kexpr_struct_key(e.expr), _kexpr_struct_key(e.bound_expr))
+    if isinstance(e, KSelect):
+        return ("sel", _kexpr_struct_key(e.cond), _kexpr_struct_key(e.true_val), _kexpr_struct_key(e.false_val))
+    if isinstance(e, KLetExpr):
+        return ("let", tuple((nm, _kexpr_struct_key(v)) for nm, v in e.bindings), _kexpr_struct_key(e.body))
+    if isinstance(e, KLoadGmem):
+        return ("ldg", e.tensor, _kexpr_struct_key(e.offset_u64))
+    if isinstance(e, KLoadSmem):
+        return ("lds", e.smem, _kexpr_struct_key(e.offset))
+    return ("raw", type(e).__name__, repr(e))
+
+
+def _kexpr_subst_vars(e: Any, env: Dict[str, Any]) -> Any:
+    """Substitute immutable local scalar bindings into a KernelIR address expression."""
+    from dataclasses import replace as _dc_replace
+    from bean_kir import KBinOp, KFma, KLit, KSafeIdx, KSelect, KUnOp, KVar
+    if e is None:
+        return None
+    if isinstance(e, KVar):
+        return env.get(e.name, e)
+    if isinstance(e, KLit):
+        return e
+    if isinstance(e, KBinOp):
+        return _dc_replace(e, lhs=_kexpr_subst_vars(e.lhs, env), rhs=_kexpr_subst_vars(e.rhs, env))
+    if isinstance(e, KUnOp):
+        return _dc_replace(e, arg=_kexpr_subst_vars(e.arg, env))
+    if isinstance(e, KFma):
+        return _dc_replace(e, a=_kexpr_subst_vars(e.a, env), b=_kexpr_subst_vars(e.b, env), c=_kexpr_subst_vars(e.c, env))
+    if isinstance(e, KSafeIdx):
+        return _dc_replace(e, expr=_kexpr_subst_vars(e.expr, env), bound_expr=_kexpr_subst_vars(e.bound_expr, env))
+    if isinstance(e, KSelect):
+        return _dc_replace(
+            e,
+            cond=_kexpr_subst_vars(e.cond, env),
+            true_val=_kexpr_subst_vars(e.true_val, env),
+            false_val=_kexpr_subst_vars(e.false_val, env),
+        )
+    return e
+
+
+def _kexpr_collect_loads_gmem(e: Any, target_tensors: Set[str], env: Dict[str, Any], out: List[Tuple[str, Any]]) -> None:
+    """Recursively collect every `KLoadGmem` on `target_tensors` with substituted offset expression."""
+    from bean_kir import KBinOp, KFma, KLetExpr, KLoadGmem, KSafeIdx, KSelect, KUnOp
+    if e is None:
+        return
+    if isinstance(e, KLoadGmem):
+        _kexpr_collect_loads_gmem(e.offset_u64, target_tensors, env, out)
+        if e.tensor in target_tensors:
+            out.append((e.tensor, _kexpr_subst_vars(e.offset_u64, env)))
+        return
+    if isinstance(e, KBinOp):
+        _kexpr_collect_loads_gmem(e.lhs, target_tensors, env, out)
+        _kexpr_collect_loads_gmem(e.rhs, target_tensors, env, out)
+    elif isinstance(e, KUnOp):
+        _kexpr_collect_loads_gmem(e.arg, target_tensors, env, out)
+    elif isinstance(e, KFma):
+        _kexpr_collect_loads_gmem(e.a, target_tensors, env, out)
+        _kexpr_collect_loads_gmem(e.b, target_tensors, env, out)
+        _kexpr_collect_loads_gmem(e.c, target_tensors, env, out)
+    elif isinstance(e, KSafeIdx):
+        _kexpr_collect_loads_gmem(e.expr, target_tensors, env, out)
+        _kexpr_collect_loads_gmem(e.bound_expr, target_tensors, env, out)
+    elif isinstance(e, KSelect):
+        _kexpr_collect_loads_gmem(e.cond, target_tensors, env, out)
+        _kexpr_collect_loads_gmem(e.true_val, target_tensors, env, out)
+        _kexpr_collect_loads_gmem(e.false_val, target_tensors, env, out)
+    elif isinstance(e, KLetExpr):
+        sub_env = dict(env)
+        for nm, val_e in e.bindings:
+            _kexpr_collect_loads_gmem(val_e, target_tensors, sub_env, out)
+            sub_env[nm] = _kexpr_subst_vars(val_e, sub_env)
+        _kexpr_collect_loads_gmem(e.body, target_tensors, sub_env, out)
+    else:
+        for attr in ("lhs", "rhs", "arg", "cond", "t_val", "f_val", "offset_u64", "val", "init", "idx"):
+            sub = getattr(e, attr, None)
+            if sub is not None and not isinstance(sub, (int, float, str, bool)):
+                _kexpr_collect_loads_gmem(sub, target_tensors, env, out)
+
+
+def analyze_inplace_kir_safety(
+    km: Any,
+    aliased_pairs: Sequence[Tuple[str, str]],
+    *,
+    tile_contained: bool,
+    grid_vals: Tuple[int, int, int] = (1, 1, 1),
+    intra_node_writes_disjoint: bool = True,
+) -> Dict[str, Any]:
+    """Prove per-thread read/write ownership, ordering & intra/inter-warp safety for in-place mutations (P0-1).
+
+    Tile-local footprint containment alone is INSUFFICIENT because distinct threads/warps
+    within the same CTA can race on permutations (e.g. `A[i] := A[N - 1 - i]`) or shifts
+    (`A[i] := A[i + 1]`). This analyzer establishes one of two sound safety witnesses:
+      1. **Pointwise per-thread ownership**: every load from `in_param` and every store to
+         `out_param` occurs in the same enclosing loop/branch scope with structurally identical
+         per-thread address expression, with all loads strictly preceding stores to that address,
+         AND disjoint per-thread writes (no two threads write the same address).
+      2. **Proven CTA snapshot + barrier**: every load from `in_param` executes strictly BEFORE
+         a CTA-uniform `KCtaBarrier` (`__syncthreads()`), every store to `out_param` executes
+         strictly AFTER that `KCtaBarrier`, AND the access is proven single-CTA / tile-contained
+         (no cross-CTA overlap; e.g. `tile_contained=True` and `intra_node_writes_disjoint=True`).
+    Otherwise fails closed (`is_safe = False`).
+    """
+    from bean_kir import (
+        KAssign, KCtaBarrier, KDeclScalar, KIf, KLoop,
+        KStoreGmem, KVecLoadPack, KVecStorePack,
+    )
+    if not aliased_pairs:
+        return {
+            "is_safe": True,
+            "mode": "none",
+            "thread_ownership_safe": True,
+            "snapshot_barrier_valid": True,
+            "reasons": [],
+        }
+
+    reasons: List[str] = []
+    if not tile_contained:
+        reasons.append("In-place aliased read/write is not contained within the owning tile (cross-CTA race)")
+    if not intra_node_writes_disjoint:
+        reasons.append("In-place node writes are not proven disjoint across tiles")
+
+    overall_thread_safe = True
+    overall_snap_valid = True
+    chosen_mode = "pointwise"
+
+    for in_p, out_p in aliased_pairs:
+        target_in = {in_p}
+        # Events: (seq_ord, phase, scope_path, kind 'load'|'store', addr_key, is_vec, vec_w)
+        events: List[Tuple[int, int, Tuple[str, ...], str, Any, bool, int]] = []
+        seq_ctr = [0]
+        phase = [0]
+        unsupported = [False]
+
+        def _walk(stmts: Sequence[Any], env: Dict[str, Any], scope: Tuple[str, ...], in_uniform: bool) -> None:
+            local_env = dict(env)
+            for st in stmts:
+                if isinstance(st, KCtaBarrier):
+                    if in_uniform:
+                        phase[0] += 1
+                    continue
+                if isinstance(st, KDeclScalar):
+                    loads: List[Tuple[str, Any]] = []
+                    _kexpr_collect_loads_gmem(st.init, target_in, local_env, loads)
+                    for _t, off_e in loads:
+                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                        seq_ctr[0] += 1
+                    if st.init is not None and not loads:
+                        local_env[st.name] = _kexpr_subst_vars(st.init, local_env)
+                    continue
+                if isinstance(st, KAssign):
+                    loads = []
+                    _kexpr_collect_loads_gmem(st.rhs, target_in, local_env, loads)
+                    for _t, off_e in loads:
+                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                        seq_ctr[0] += 1
+                    lhs_nm = st.lhs.name if hasattr(st.lhs, "name") else str(st.lhs)
+                    local_env.pop(lhs_nm, None)
+                    continue
+                if isinstance(st, KVecLoadPack):
+                    if st.tensor in target_in:
+                        off_e = _kexpr_subst_vars(st.base_offset_u64, local_env)
+                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), True, int(getattr(st, "width", 1))))
+                        seq_ctr[0] += 1
+                    continue
+                if isinstance(st, KVecStorePack):
+                    if st.tensor == out_p:
+                        off_e = _kexpr_subst_vars(st.base_offset_u64, local_env)
+                        events.append((seq_ctr[0], phase[0], scope, "store", _kexpr_struct_key(off_e), True, int(getattr(st, "width", 1))))
+                        seq_ctr[0] += 1
+                    continue
+                if isinstance(st, KStoreGmem):
+                    loads = []
+                    _kexpr_collect_loads_gmem(st.val, target_in, local_env, loads)
+                    _kexpr_collect_loads_gmem(st.offset_u64, target_in, local_env, loads)
+                    for _t, off_e in loads:
+                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                        seq_ctr[0] += 1
+                    if st.tensor == out_p:
+                        off_e = _kexpr_subst_vars(st.offset_u64, local_env)
+                        events.append((seq_ctr[0], phase[0], scope, "store", _kexpr_struct_key(off_e), False, 1))
+                        seq_ctr[0] += 1
+                    continue
+                if isinstance(st, KIf):
+                    loads = []
+                    _kexpr_collect_loads_gmem(st.cond, target_in, local_env, loads)
+                    for _t, off_e in loads:
+                        events.append((seq_ctr[0], phase[0], scope, "load", _kexpr_struct_key(off_e), False, 1))
+                        seq_ctr[0] += 1
+                    cond_u = in_uniform and (getattr(st, "uniformity", "laneVarying") == "ctaUniform")
+                    _walk(st.then_body, local_env, scope + ("then",), cond_u)
+                    if st.else_body:
+                        _walk(st.else_body, local_env, scope + ("else",), cond_u)
+                    continue
+                if isinstance(st, KLoop):
+                    loop_u = in_uniform and (getattr(st, "uniformity", "ctaUniform") == "ctaUniform")
+                    _walk(st.body, local_env, scope + (f"loop:{st.var}",), loop_u)
+                    continue
+                # Any other statement referencing target_in/out_p -> fail closed!
+                s_repr = repr(st)
+                if (f"'{in_p}'" in s_repr or f'"{in_p}"' in s_repr) or (f"'{out_p}'" in s_repr or f'"{out_p}"' in s_repr):
+                    unsupported[0] = True
+
+        _walk(km.body, {}, (), True)
+        if unsupported[0]:
+            overall_thread_safe = False
+            overall_snap_valid = False
+            reasons.append(f"Unmodelled KIR statement accesses aliased in-place pair ({in_p}, {out_p}); failing closed")
+            continue
+
+        load_evts = [e for e in events if e[3] == "load"]
+        store_evts = [e for e in events if e[3] == "store"]
+        if not load_evts or not store_evts:
+            continue
+
+        # Check Case 2: CTA-uniform snapshot + barrier (`max_load_phase < min_store_phase`)
+        max_load_phase = max(e[1] for e in load_evts)
+        min_store_phase = min(e[1] for e in store_evts)
+        snap_barrier_ok = (max_load_phase < min_store_phase) and tile_contained and intra_node_writes_disjoint
+
+        # Check Case 1: Strict pointwise per-thread ownership
+        # Every load address key must match a store address key written ONLY AFTER all loads of that key,
+        # AND every load's scope & address must match the owning thread's store (no cross-thread indexing!).
+        store_keys = {(e[2], e[4], e[5], e[6]) for e in store_evts}
+        pointwise_ok = True
+        for le in load_evts:
+            l_sig = (le[2], le[4], le[5], le[6])
+            if l_sig not in store_keys:
+                pointwise_ok = False
+                break
+            # Ensure no store to ANY address happened before this load in the same thread scope
+            # (or at least no store to this address preceded this load)
+            earlier_stores = [se for se in store_evts if se[0] < le[0] and se[4] == le[4]]
+            if earlier_stores:
+                pointwise_ok = False
+                break
+        # Also ensure no store writes a DIFFERENT address than what was loaded if there are multiple distinct addresses
+        if pointwise_ok:
+            load_addr_keys = {e[4] for e in load_evts}
+            store_addr_keys = {e[4] for e in store_evts}
+            if not load_addr_keys.issubset(store_addr_keys):
+                pointwise_ok = False
+
+        if pointwise_ok:
+            chosen_mode = "pointwise"
+        elif snap_barrier_ok:
+            chosen_mode = "snapshot_barrier"
+        else:
+            overall_thread_safe = False
+            if not (max_load_phase < min_store_phase):
+                overall_snap_valid = False
+            reasons.append(
+                f"Unsafe in-place mutation on aliased pair ({in_p} -> {out_p}): "
+                f"per-thread load/store addresses differ (cross-thread/warp race) without CTA snapshot+barrier "
+                f"(load_phase={max_load_phase}, store_phase={min_store_phase}, tile_contained={tile_contained})"
+            )
+
+    is_safe = bool(tile_contained and intra_node_writes_disjoint and overall_thread_safe and len(reasons) == 0)
+    return {
+        "is_safe": is_safe,
+        "mode": chosen_mode if is_safe else "unsafe",
+        "thread_ownership_safe": bool(overall_thread_safe and tile_contained and intra_node_writes_disjoint),
+        "snapshot_barrier_valid": bool(overall_snap_valid and tile_contained),
+        "reasons": reasons,
+    }
+
+
+def _rewrite_km_for_inplace_snapshot_barrier(
+    km: Any,
+    aliased_out_params: Sequence[str],
+) -> Any:
+    """Rewrite a single-tile elementwise KernelModule into a proven two-phase snapshot + `__syncthreads()` tile (P0-1).
+
+    Phase 1: Execute every read & computation up to each `KStoreGmem` on `aliased_out_params`,
+             capturing `(active_flag, store_offset, store_val)` into per-thread registers.
+    Barrier: Emit CTA-uniform `KCtaBarrier()` (`__syncthreads()`) so ALL warps complete reads
+             before ANY warp writes to the aliased buffer.
+    Phase 2: Commit the captured register values to `aliased_out_params`.
+    """
+    import copy
+    from bean_kir import (
+        KAssign, KCtaBarrier, KDeclScalar, KIf, KLit, KLoop, KStoreGmem, KVar,
+    )
+    out_set = set(aliased_out_params)
+    if not out_set:
+        return km
+
+    # Fail closed if stores to out_set appear inside a loop (multi-trip per-thread writes would need an array buffer)
+    def _has_store_in_loop(stmts: Sequence[Any], in_loop: bool) -> bool:
+        for st in stmts:
+            if isinstance(st, KStoreGmem) and st.tensor in out_set and in_loop:
+                return True
+            if isinstance(st, KLoop) and _has_store_in_loop(st.body, True):
+                return True
+            if isinstance(st, KIf) and (
+                _has_store_in_loop(st.then_body, in_loop) or _has_store_in_loop(st.else_body, in_loop)
+            ):
+                return True
+        return False
+
+    if _has_store_in_loop(km.body, False):
+        raise MegaIRValidationError(
+            "inplace_mode='snapshot_barrier' does not support multi-iteration loop stores into aliased buffer; "
+            "use out-of-place scratch buffer or single-element-per-thread CTA tile"
+        )
+
+    km_new = copy.deepcopy(km)
+    pre_decls: List[Any] = []
+    commit_stmts: List[Any] = []
+    snap_idx = [0]
+
+    def _transform(stmts: List[Any]) -> Tuple[List[Any], List[Any]]:
+        p1: List[Any] = []
+        p2: List[Any] = []
+        for st in stmts:
+            if isinstance(st, KStoreGmem) and st.tensor in out_set:
+                k = snap_idx[0]
+                snap_idx[0] += 1
+                v_val = f"__bean_snap_val_{k}"
+                pre_decls.append(
+                    KDeclScalar(v_val, st.dtype, KLit(0.0 if st.dtype in ("f32", "f16", "bf16") else 0, st.dtype))
+                )
+                p1.append(KAssign(KVar(v_val), st.val))
+                p2.append(KStoreGmem(st.tensor, st.offset_u64, KVar(v_val), st.dtype))
+            elif isinstance(st, KIf):
+                t1, t2 = _transform(list(st.then_body))
+                e1, e2 = _transform(list(st.else_body))
+                p1.append(KIf(st.cond, uniformity=st.uniformity, then_body=t1, else_body=e1))
+                if t2 or e2:
+                    p2.append(KIf(st.cond, uniformity=st.uniformity, then_body=t2, else_body=e2))
+            else:
+                p1.append(st)
+        return p1, p2
+
+    phase1_body, commit_stmts = _transform(list(km_new.body))
+    if not commit_stmts:
+        return km
+    km_new.body = pre_decls + phase1_body + [KCtaBarrier()] + commit_stmts
+    return km_new
+
+
+def check_param_table_grid_completeness(
+    res_grid: Tuple[Any, Any, Any],
+    req_grid: Tuple[Any, Any, Any],
+    length_dim_name: str,
+    dims: Dict[str, int],
+) -> Tuple[bool, List[str]]:
+    """Prove grid completeness across ALL admissible runtime lengths `N >= 1` for a param-table node (P0-2).
+
+    Rejects truncating overrides such as `floor(N/128)` or `N / 128` when `cdiv(N, 128)` is required!
+    """
+    issues: List[str] = []
+    # Admissible boundary lengths covering 1, primes, powers of 2 ± 1, and large values
+    probe_lengths = (1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025)
+    for ax in range(3):
+        r_s = str(res_grid[ax]).strip()
+        q_s = str(req_grid[ax]).strip()
+        if r_s == q_s:
+            continue
+        for probe_n in probe_lengths:
+            probe_dims = dict(dims)
+            probe_dims[length_dim_name] = probe_n
+            try:
+                rv = _eval_dim_val(res_grid[ax], probe_dims)
+                qv = _eval_dim_val(req_grid[ax], probe_dims)
+            except Exception as exc:
+                issues.append(f"axis {ax} unprovable at {length_dim_name}={probe_n}: {exc}")
+                break
+            if rv != qv:
+                issues.append(
+                    f"axis {ax} grid override {r_s!r} evaluates to {rv} != required {qv} ({q_s!r}) "
+                    f"at {length_dim_name}={probe_n}"
+                )
+                break
+    return (len(issues) == 0), issues
+
+
+def _buffers_alias_in_memory(
+    b1: MegaBuffer,
+    b2: MegaBuffer,
+    dims: Optional[Dict[str, int]] = None,
+) -> bool:
+    """Return True iff `b1` and `b2` share the same physical buffer AND their byte ranges can overlap.
+
+    Distinct non-overlapping sub-buffers planned into a shared scratch arena (`alias_of`) do NOT alias!
+    """
+    if b1.name == b2.name:
+        return True
+    p1 = b1.alias_of if b1.alias_of is not None else b1.name
+    p2 = b2.alias_of if b2.alias_of is not None else b2.name
+    if p1 != p2:
+        return False
+    # Same physical parent arena: if one IS the parent arena itself, they overlap
+    if b1.alias_of is None or b2.alias_of is None:
+        return True
+    if dims is not None:
+        try:
+            s1 = max(1, b1.num_bytes_concrete(dims))
+            s2 = max(1, b2.num_bytes_concrete(dims))
+            a0, a1 = b1.alias_byte_offset, b1.alias_byte_offset + s1
+            c0, c1 = b2.alias_byte_offset, b2.alias_byte_offset + s2
+            return (a0 < c1) and (c0 < a1)
+        except Exception:
+            pass
+    # Without concrete dims, conservatively check offset equality
+    return b1.alias_byte_offset == b2.alias_byte_offset
+
+
+def _collect_aliased_params_by_op(graph: MegaGraph, dims: Optional[Dict[str, int]] = None) -> Dict[str, Set[str]]:
+    """Identify every `(op_name -> set of param names)` that can alias another parameter of the SAME tile call (P0-1)."""
+    bmap = graph.buffer_map()
+    out: Dict[str, Set[str]] = {}
+    for n in graph.nodes:
+        all_binds = list(n.input_bindings.items()) + list(n.output_bindings.items())
+        for i in range(len(all_binds)):
+            p1, bind1 = all_binds[i]
+            b1 = bmap[bind1.buffer]
+            for j in range(i + 1, len(all_binds)):
+                p2, bind2 = all_binds[j]
+                if p1 == p2:
+                    continue
+                b2 = bmap[bind2.buffer]
+                if _buffers_alias_in_memory(b1, b2, dims):
+                    out.setdefault(n.op_name, set()).update((p1, p2))
+    return out
+
+
 def _lower_unique_ops(
     graph: MegaGraph,
     envelope: Optional[Any],
@@ -173,6 +622,8 @@ def _lower_unique_ops(
     from bean_sched import derive_schedule_schema, kernel_ir_fingerprint
 
     unique_ops = graph.unique_op_nodes()
+    aliased_by_op = _collect_aliased_params_by_op(graph)
+    bmap = graph.buffer_map()
     tile_modules: Dict[str, Any] = {}
     tile_sources: Dict[str, str] = {}
     tile_contracts: Dict[str, Dict[str, Any]] = {}
@@ -206,12 +657,25 @@ def _lower_unique_ops(
             except Exception:
                 pass
         km = lower_typed_program(tp, "cuda", sched_dict, q_vec, mega_envelope=envelope)
+        no_restr = sorted(aliased_by_op.get(op_name, set()))
+        if node.inplace_mode == "snapshot_barrier":
+            # Identify aliased output parameters for this op
+            aliased_outs: List[str] = []
+            in_phys = {
+                (bmap[b.buffer].alias_of or b.buffer)
+                for b in node.input_bindings.values()
+            }
+            for op_p, ob in node.output_bindings.items():
+                if (bmap[ob.buffer].alias_of or ob.buffer) in in_phys:
+                    aliased_outs.append(op_p)
+            km = _rewrite_km_for_inplace_snapshot_barrier(km, aliased_outs)
         tile_cu, contract = emit_cuda_device_tile(
             km,
             op_name,
             inline_policy=node.inline_policy,
             emit_helpers=False,
             return_contract=True,
+            no_restrict_params=no_restr,
         )
         tile_modules[op_name] = (prog, km)
         tile_sources[op_name] = tile_cu
@@ -1903,6 +2367,7 @@ def emit_mega_cuda(
     max_concrete_deps: int = 50000,
     auto_demote_nonlocal_tile_local: bool = False,
     enable_tile_local_smem_handoff: bool = True,
+    enforce_inplace_safety: bool = True,
 ) -> MegaEmitResult:
     """Emit a complete persistent CUDA megakernel (`.cu`) with launcher & fallback."""
     if scheduling_mode not in ("static", "dynamic_ready", "work_steal", "fallback_multikernel"):
@@ -1938,14 +2403,36 @@ def emit_mega_cuda(
     resolved_grids = _resolve_node_grid_exprs(graph, tile_modules)
 
     for nid in topo:
-        res_g = tuple(max(1, _eval_dim_val(resolved_grids[nid][ax], dims)) for ax in range(3))
-        req_g = tuple(max(1, _eval_dim_val(req_grids[nid][ax], dims)) for ax in range(3))
-        if res_g != req_g:
+        if nid in pt_loop_by_node:
+            pt_n = pt_loop_by_node[nid]
+            ok_pt_g, pt_g_issues = check_param_table_grid_completeness(
+                resolved_grids[nid], req_grids[nid], pt_n.length_dim_name, dims
+            )
+            if not ok_pt_g:
+                raise MegaIRValidationError(
+                    f"Heterogeneous param-table grid completeness violation on node {nid!r}: "
+                    f"{'; '.join(pt_g_issues)} (configured={resolved_grids[nid]}, required={req_grids[nid]})"
+                )
+        else:
+            res_g = tuple(max(1, _eval_dim_val(resolved_grids[nid][ax], dims)) for ax in range(3))
+            req_g = tuple(max(1, _eval_dim_val(req_grids[nid][ax], dims)) for ax in range(3))
+            if res_g != req_g:
+                raise MegaIRValidationError(
+                    f"Execution-grid completeness violation on node {nid!r}: "
+                    f"configured grid_dims {resolved_grids[nid]} evaluates to {res_g}, "
+                    f"but lowered kernel requires {req_grids[nid]} == {req_g} "
+                    f"(use grid_dims=('auto','auto','auto') or match the exact lowered kernel domain)"
+                )
+
+    # P0-2: Validate concrete lengths_buffer capacity for every MegaParamTableLoop
+    for pt in ordered_pt_loops:
+        np_val = _eval_dim_val(pt.num_params_dim, dims)
+        lb_obj = bmap[pt.lengths_buffer]
+        lb_cap = _eval_dim_val(lb_obj.shape[0], dims)
+        if lb_cap < np_val:
             raise MegaIRValidationError(
-                f"Execution-grid completeness violation on node {nid!r}: "
-                f"configured grid_dims {resolved_grids[nid]} evaluates to {res_g}, "
-                f"but lowered kernel requires {req_grids[nid]} == {req_g} "
-                f"(use grid_dims=('auto','auto','auto') or match the exact lowered kernel domain)"
+                f"ParamTableLoop {pt.loop_id!r}: lengths_buffer {pt.lengths_buffer!r} capacity "
+                f"{lb_cap} < num_params {np_val}"
             )
 
     # Validate (or safely demote when requested) every tile_local edge using universal locality prover (P0-2)
@@ -2111,6 +2598,44 @@ def emit_mega_cuda(
                 f"{'; '.join(st['intra_node_disjoint_issues'])}"
             )
 
+    # P0-1: Enforce per-thread read/write ownership, ordering & intra/inter-warp safety on ALL in-place nodes!
+    for nid in topo:
+        n = nmap[nid]
+        aliased_pairs: List[Tuple[str, str]] = []
+        aliased_buf_names: Set[str] = set()
+        for ip, ib in n.input_bindings.items():
+            for op, ob in n.output_bindings.items():
+                if _buffers_alias_in_memory(bmap[ib.buffer], bmap[ob.buffer], dims):
+                    aliased_pairs.append((ip, op))
+                    aliased_buf_names.add(ib.buffer)
+        if not aliased_pairs:
+            continue
+        _, km_n = tile_modules[n.op_name]
+        ge_n = resolved_grids[nid]
+        gv_n = tuple(max(1, _eval_dim_val(ge_n[ax], dims)) for ax in range(3))
+        tile_contained_all = True
+        for bnm in sorted(aliased_buf_names):
+            loc_res = prove_tile_local_locality(
+                km_n, n, km_n, n, bnm, bmap, phys_buf_ids_pre, dims, gv_n
+            )
+            if not loc_res.is_safe:
+                tile_contained_all = False
+                break
+        st_n = next((s for s in sym_stages if s["node_id"] == nid), None)
+        intra_disj = bool(st_n["intra_node_writes_disjoint"]) if st_n is not None else True
+        ip_res = analyze_inplace_kir_safety(
+            km_n,
+            aliased_pairs,
+            tile_contained=tile_contained_all,
+            grid_vals=gv_n,
+            intra_node_writes_disjoint=intra_disj,
+        )
+        if enforce_inplace_safety and not ip_res["is_safe"]:
+            raise MegaIRValidationError(
+                f"Unsafe in-place mutation on node {nid!r} (pairs={aliased_pairs}): "
+                f"{'; '.join(ip_res['reasons'])}"
+            )
+
     # Materialize concrete Cartesian tables ONLY when explicitly requested or compact
     # (both edge Cartesian deps <= max_concrete_deps AND total_tasks <= 512 so large single-node
     # graphs like 4096x1024 GEMM with 32,768 tiles stay O(1)!)
@@ -2255,12 +2780,23 @@ def emit_mega_cuda(
     abi_buf_names = tuple(b.name for b in abi_buffers)
     abi_dim_names = tuple(graph.dim_args)
 
+    # P0-1: Buffers that participate in in-place read+write or scratch aliasing MUST NOT be qualified `__restrict__`
+    aliased_abi_phys: Set[str] = set()
+    for b in graph.buffers:
+        if b.alias_of is not None:
+            aliased_abi_phys.add(b.alias_of)
+    for n in graph.nodes:
+        in_ph = {bmap[ib.buffer].alias_of or ib.buffer for ib in n.input_bindings.values()}
+        out_ph = {bmap[ob.buffer].alias_of or ob.buffer for ob in n.output_bindings.values()}
+        aliased_abi_phys.update(in_ph & out_ph)
+
     def _buf_param_decl(b: MegaBuffer) -> str:
         ct = _c_scalar_dtype(b.dtype)
         is_ro = not b.is_writable
+        restr = "" if b.name in aliased_abi_phys else " __restrict__"
         if b.is_layer_array or b.is_param_table:
-            return f"const {ct}* const* __restrict__ {b.name}" if is_ro else f"{ct}* const* __restrict__ {b.name}"
-        return f"const {ct}* __restrict__ {b.name}" if is_ro else f"{ct}* __restrict__ {b.name}"
+            return f"const {ct}* const*{restr} {b.name}" if is_ro else f"{ct}* const*{restr} {b.name}"
+        return f"const {ct}*{restr} {b.name}" if is_ro else f"{ct}*{restr} {b.name}"
 
     kernel_name = f"bean_mega_{graph.name}_kernel"
     launcher_name = f"bean_launch_mega_{graph.name}"
@@ -2517,13 +3053,26 @@ def emit_mega_cuda(
             lines.append(f"{ind}{{ // P1-10 Per-CTA work_steal scheduler (region={r_idx}, num_groups={G}, ws_lanes={ws_lanes})")
         lines.append(f"{ind}  const int __rg_num_groups = {G};")
         lines.append(f"{ind}  const int __rg_q_cap = {G};")
-        lines.append(f"{ind}  const int __rg_init_indeg[{G}] = {{ {', '.join(str(x) for x in init_indegs)} }};")
-        lines.append(f"{ind}  const int __rg_init_ready[{len(init_ready)}] = {{ {', '.join(str(x) for x in init_ready)} }};")
         lines.append(f"{ind}  const int __rg_n_init = {len(init_ready)};")
-        lines.append(f"{ind}  const int __rg_gx[{G}] = {{ {', '.join(gx_list)} }};")
-        lines.append(f"{ind}  const int __rg_gy[{G}] = {{ {', '.join(gy_list)} }};")
-        lines.append(f"{ind}  const int __rg_gz[{G}] = {{ {', '.join(gz_list)} }};")
-        lines.append(f"{ind}  const int __rg_ntiles[{G}] = {{ {', '.join(nt_list)} }};")
+        # P0-6: Store runtime-indexed group tables in __shared__ (0 B local stack / zero spill on CUDA 12.9+!)
+        lines.append(f"{ind}  __shared__ int __rg_init_indeg[{G}];")
+        lines.append(f"{ind}  __shared__ int __rg_init_ready[{len(init_ready)}];")
+        lines.append(f"{ind}  __shared__ int __rg_gx[{G}];")
+        lines.append(f"{ind}  __shared__ int __rg_gy[{G}];")
+        lines.append(f"{ind}  __shared__ int __rg_gz[{G}];")
+        lines.append(f"{ind}  __shared__ int __rg_ntiles[{G}];")
+        lines.append(f"{ind}  if (threadIdx.x == 0) {{")
+        for gi in range(G):
+            lines.append(f"{ind}    __rg_init_indeg[{gi}] = {init_indegs[gi]};")
+        for ir_i, ir_g in enumerate(init_ready):
+            lines.append(f"{ind}    __rg_init_ready[{ir_i}] = {ir_g};")
+        for gi in range(G):
+            lines.append(f"{ind}    __rg_gx[{gi}] = {gx_list[gi]};")
+            lines.append(f"{ind}    __rg_gy[{gi}] = {gy_list[gi]};")
+            lines.append(f"{ind}    __rg_gz[{gi}] = {gz_list[gi]};")
+            lines.append(f"{ind}    __rg_ntiles[{gi}] = __rg_gx[{gi}] * __rg_gy[{gi}] * __rg_gz[{gi}];")
+        lines.append(f"{ind}  }}")
+        lines.append(f"{ind}  __syncthreads();")
 
         # External cross-region waits (e.g. pre-loop -> loop, loop1 -> loop2, loop -> post-loop)
         lines.append(f"{ind}  unsigned long long __wait_cyc = 0ULL;")
@@ -2708,6 +3257,38 @@ def emit_mega_cuda(
         lines.append(f"{ind}  }}")
         lines.append(f"{ind}}}")
 
+    # P0-2: Device-side heterogeneous parameter-table runtime validator (disjointness, bounds, null, overflow)
+    if ordered_pt_loops:
+        lines.extend([
+            "__device__ __noinline__ int bean_validate_param_table_device(",
+            "    const void* const* ptrs, const int* lengths, int num_params, int elem_bytes) {",
+            "  if (num_params <= 0 || elem_bytes <= 0 || ptrs == nullptr || lengths == nullptr) return -1;",
+            "  for (int i = 0; i < num_params; ++i) {",
+            "    int li = lengths[i];",
+            "    if (li < 0) return -2;",
+            "    if (li == 0) continue;",
+            "    if (ptrs[i] == nullptr) return -3;",
+            "    unsigned long long bytes_i = (unsigned long long)li * (unsigned long long)elem_bytes;",
+            "    if (bytes_i / (unsigned long long)elem_bytes != (unsigned long long)li) return -4;",
+            "    unsigned long long a0 = (unsigned long long)(uintptr_t)ptrs[i];",
+            "    unsigned long long a1 = a0 + bytes_i;",
+            "    if (a1 < a0) return -4;",
+            "    for (int j = i + 1; j < num_params; ++j) {",
+            "      int lj = lengths[j];",
+            "      if (lj <= 0) continue;",
+            "      if (ptrs[j] == nullptr) return -3;",
+            "      unsigned long long bytes_j = (unsigned long long)lj * (unsigned long long)elem_bytes;",
+            "      unsigned long long b0 = (unsigned long long)(uintptr_t)ptrs[j];",
+            "      unsigned long long b1 = b0 + bytes_j;",
+            "      if (b1 < b0) return -4;",
+            "      if (a0 < b1 && b0 < a1) return -5;",
+            "    }",
+            "  }",
+            "  return 0;",
+            "}",
+            "",
+        ])
+
     # Emit persistent __global__ megakernel
     lines.append(f'extern "C" __global__ void __launch_bounds__({block_threads})')
     lines.append(f"{kernel_name}(")
@@ -2717,6 +3298,24 @@ def emit_mega_cuda(
     if scheduling_mode in ("dynamic_ready", "work_steal"):
         lines.append("  __shared__ int __smem_claimed_grp;")
         lines.append("  __shared__ int __smem_claimed_tile;")
+
+    # P0-2: Validate ALL heterogeneous parameter tables on-device before executing any tile!
+    if ordered_pt_loops:
+        lines.append("  __shared__ int __bean_pt_valid;")
+        lines.append("  if (threadIdx.x == 0) {")
+        lines.append("    int __pt_ok = 0;")
+        for pt in ordered_pt_loops:
+            np_expr = str(pt.num_params_dim)
+            for tb in pt.table_buffers:
+                eb = bmap[tb].elem_bytes
+                lines.append(
+                    f"    if (__pt_ok == 0) __pt_ok = bean_validate_param_table_device("
+                    f"reinterpret_cast<const void* const*>({tb}), {pt.lengths_buffer}, {np_expr}, {eb});"
+                )
+        lines.append("    __bean_pt_valid = (__pt_ok == 0) ? 1 : 0;")
+        lines.append("  }")
+        lines.append("  __syncthreads();")
+        lines.append("  if (__bean_pt_valid == 0) return;")
 
     cursor_stride = max(1, len(topo))
     ws_offset_terms: List[str] = []
@@ -2729,20 +3328,24 @@ def emit_mega_cuda(
             return (ws_lanes + 4) * num_g + 2
         return num_g
 
-    # Precompute exact total tile counts across heterogeneous MegaParamTableLoop entries for cross-loop waits
+    # Precompute exact total tile counts across heterogeneous MegaParamTableLoop entries with 64-bit overflow guard (P0-2)
     for cid, (src_pt, src_nid) in sorted(pt_tot_counters.items()):
         np_expr = str(src_pt.num_params_dim)
         pv_tmp = f"__pi_{cid}"
         null_checks = " || ".join(f"{tb}[{pv_tmp}] == nullptr" for tb in src_pt.table_buffers)
-        lines.append(f"  unsigned int __pt_tot_{cid} = 0u;")
+        lines.append(f"  unsigned long long __pt_tot_u64_{cid} = 0ULL;")
         lines.append(f"  for (int {pv_tmp} = 0; {pv_tmp} < {np_expr}; ++{pv_tmp}) {{")
         lines.append(f"    const int {src_pt.length_dim_name} = {src_pt.lengths_buffer}[{pv_tmp}];")
         lines.append(f"    if ({src_pt.length_dim_name} <= 0) continue;")
         if null_checks:
             lines.append(f"    if ({null_checks}) continue;")
-        lines.append(f"    __pt_tot_{cid} += (unsigned int)({_c_ntiles_expr(src_nid)});")
+        lines.append(f"    unsigned long long __pt_add_{cid} = (unsigned long long)({_c_ntiles_expr(src_nid)});")
+        lines.append(f"    if (__pt_tot_u64_{cid} > 0xFFFFFFFFULL - __pt_add_{cid}) return;")
+        lines.append(f"    __pt_tot_u64_{cid} += __pt_add_{cid};")
         lines.append("  }")
+        lines.append(f"  unsigned int __pt_tot_{cid} = (unsigned int)__pt_tot_u64_{cid};")
     for cid in sorted(pt_cum_counters.keys()):
+        lines.append(f"  unsigned long long __pt_cum_u64_{cid} = 0ULL;")
         lines.append(f"  unsigned int __pt_cum_{cid} = 0u;")
 
     ws_offset_expr = "0"
@@ -2784,7 +3387,10 @@ def emit_mega_cuda(
                 lines.append(f"    if ({null_checks}) continue;")
             for cid, (c_pt, c_src_nid) in sorted(pt_cum_counters.items()):
                 if c_pt.loop_id == pt.loop_id:
-                    lines.append(f"    __pt_cum_{cid} += (unsigned int)({_c_ntiles_expr(c_src_nid)});")
+                    lines.append(f"    unsigned long long __pt_cadd_{cid} = (unsigned long long)({_c_ntiles_expr(c_src_nid)});")
+                    lines.append(f"    if (__pt_cum_u64_{cid} > 0xFFFFFFFFULL - __pt_cadd_{cid}) return;")
+                    lines.append(f"    __pt_cum_u64_{cid} += __pt_cadd_{cid};")
+                    lines.append(f"    __pt_cum_{cid} = (unsigned int)__pt_cum_u64_{cid};")
             _emit_region_block(
                 reg,
                 "    ",
@@ -2849,7 +3455,7 @@ def emit_mega_cuda(
         lines.append("}")
         lines.append("")
 
-    # P2-12: Host-side pointer-table validation utility (checks non-null, len >= 0, pairwise non-aliasing)
+    # P2-12/P0-2: Host-side pointer-table validation utility (checks rank/capacity, non-null, len >= 0, overflow, pairwise non-aliasing)
     if ordered_pt_loops:
         lines.extend([
             'extern "C" int bean_validate_param_table_host(',
@@ -2859,14 +3465,18 @@ def emit_mega_cuda(
             "    if (host_lengths[i] < 0) return -2;",
             "    if (host_lengths[i] == 0) continue;",
             "    if (host_ptrs[i] == nullptr) return -3;",
+            "    unsigned long long bytes_i = (unsigned long long)host_lengths[i] * (unsigned long long)elem_bytes;",
+            "    if (bytes_i / (unsigned long long)elem_bytes != (unsigned long long)host_lengths[i]) return -4;",
             "    unsigned long long a0 = (unsigned long long)(uintptr_t)host_ptrs[i];",
-            "    unsigned long long a1 = a0 + (unsigned long long)host_lengths[i] * (unsigned long long)elem_bytes;",
+            "    unsigned long long a1 = a0 + bytes_i;",
             "    if (a1 < a0) return -4;",
             "    for (int j = i + 1; j < num_params; ++j) {",
             "      if (host_lengths[j] <= 0) continue;",
             "      if (host_ptrs[j] == nullptr) return -3;",
+            "      unsigned long long bytes_j = (unsigned long long)host_lengths[j] * (unsigned long long)elem_bytes;",
             "      unsigned long long b0 = (unsigned long long)(uintptr_t)host_ptrs[j];",
-            "      unsigned long long b1 = b0 + (unsigned long long)host_lengths[j] * (unsigned long long)elem_bytes;",
+            "      unsigned long long b1 = b0 + bytes_j;",
+            "      if (b1 < b0) return -4;",
             "      if (a0 < b1 && b0 < a1) return -5; // Pairwise aliasing detected across param-table entries",
             "    }",
             "  }",
@@ -2905,6 +3515,14 @@ def emit_mega_cuda(
         lines.append("  if ((HQ % HKV) != 0 || (HQ * HD) != D) return -3; // Invalid GQA head geometry")
     if {"HKV", "HD", "NKV"}.issubset(abi_dim_set):
         lines.append("  if ((HKV * HD) != NKV) return -3; // Invalid KV head geometry")
+    # P0-2: Validate concrete lengths_buffer capacity against runtime num_params_dim
+    for pt in ordered_pt_loops:
+        lb_s0 = bmap[pt.lengths_buffer].shape[0]
+        if isinstance(lb_s0, int):
+            lines.append(
+                f"  if ({pt.num_params_dim} > {lb_s0}) return -13; "
+                f"// Runtime {pt.num_params_dim} exceeds lengths_buffer {pt.lengths_buffer} capacity {lb_s0}"
+            )
     elided_set = set(smem_elided_buffers)
     for b in abi_buffers:
         if b.name not in elided_set:

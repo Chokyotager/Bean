@@ -886,6 +886,135 @@ def _interval_lists_overlap(
 
 
 # ============================================================================
+# Strided-Loop Exact Reachability & Relational Upper-Bound Helpers (P0-5)
+# ============================================================================
+
+UbEnv = Dict[str, Dict[str, int]]
+SumEnv = Dict[str, Tuple[str, str]]
+
+
+def _strided_loop_last_reachable(
+    s_lo: int,
+    s_hi: int,
+    e_hi: int,
+    st_lo: int,
+    st_hi: int,
+) -> Optional[int]:
+    """Exact sound maximum reachable value of `v` in `for (v = start; v < end; v += step)`
+    where `start ∈ [s_lo, s_hi]`, `end <= e_hi`, and `step ∈ [st_lo, st_hi]` with `st_lo > 0`.
+
+    Returns `None` when `s_lo >= e_hi` (empty loop domain; 0 iterations) or `st_lo <= 0`.
+    For constant `start = lo` and `step = s > 0` with `lo < hi`, returns
+    `lo + ((hi - 1 - lo) // s) * s`.
+    """
+    if s_lo >= e_hi or st_lo <= 0:
+        return None
+    m = e_hi - 1
+    b = min(s_hi, m)
+    if st_lo == st_hi:
+        s = st_lo
+        u_lo = m - b
+        u_hi = m - s_lo
+        if u_lo // s < u_hi // s:
+            return m
+        return m - (u_lo % s)
+    if s_lo == s_hi and (st_hi - st_lo) <= 64:
+        return max(s_lo + ((m - s_lo) // s) * s for s in range(st_lo, st_hi + 1))
+    if s_lo == s_hi and (m - b) < st_lo:
+        return s_lo
+    return m
+
+
+def _unwrap_var_name(e: Optional[KExpr]) -> Optional[str]:
+    """Extract canonical scalar variable name through transparent integer casts."""
+    while isinstance(e, KUnOp) and e.op in ("u64", "i32"):
+        e = e.arg
+    if isinstance(e, KVar):
+        return e.name[5:].strip("() ") if e.name.startswith("(u64)") else e.name
+    return None
+
+
+def _ub_copy(ub: UbEnv) -> UbEnv:
+    return {k: dict(v) for k, v in ub.items()}
+
+
+def _ub_invalidate(ub: UbEnv, var: str) -> UbEnv:
+    out: UbEnv = {}
+    for k, m in ub.items():
+        if k == var:
+            continue
+        if var in m:
+            nm = {vk: bv for vk, bv in m.items() if vk != var}
+            if nm:
+                out[k] = nm
+        elif m:
+            out[k] = dict(m)
+    return out
+
+
+def _ub_add(ub: UbEnv, x: str, y: str, bound: int) -> None:
+    """Record proven relational upper bound `x + y <= bound` symmetrically."""
+    if x == y:
+        return
+    mx = ub.setdefault(x, {})
+    if y not in mx or bound < mx[y]:
+        mx[y] = bound
+    my = ub.setdefault(y, {})
+    if x not in my or bound < my[x]:
+        my[x] = bound
+
+
+def _ub_set_from_rel(ub: UbEnv, var: str, rel: Dict[str, int]) -> UbEnv:
+    out = _ub_invalidate(ub, var)
+    for other, bound in rel.items():
+        if other != var:
+            _ub_add(out, var, other, bound)
+    return out
+
+
+def _sum_invalidate(sum_env: SumEnv, var: str) -> SumEnv:
+    return {
+        k: pair
+        for k, pair in sum_env.items()
+        if k != var and pair[0] != var and pair[1] != var
+    }
+
+
+def _tighten_val_and_sym_hi(
+    val: _AbsVal,
+    sym: _SymTileAff,
+    upper_incl: int,
+) -> Tuple[_AbsVal, _SymTileAff]:
+    """Tighten `_AbsVal` and `_SymTileAff` with a proven inclusive upper bound `<= upper_incl`."""
+    out_v = val
+    if val.kind == "interval":
+        if val.lo <= upper_incl and upper_incl < val.hi:
+            out_v = _AbsVal.interval(val.lo, upper_incl)
+    elif val.kind == "periodic" and val.p_scale == 1 and val.p_bias == 0 and val.step > 0:
+        new_end = min(val.end, upper_incl + 1)
+        if new_end < val.end:
+            out_v = _AbsVal.periodic(val.lanes, val.step, new_end, scale=1, bias=0)
+    out_s = sym
+    if sym.exact:
+        new_ub = upper_incl + 1 if sym.upper_bound is None else min(sym.upper_bound, upper_incl + 1)
+        if sym.c_tx == 0 and sym.c_ty == 0 and sym.c_tz == 0 and not sym.period_elems:
+            new_hi = min(sym.local_hi, upper_incl)
+            if sym.local_lo <= new_hi:
+                out_s = _SymTileAff(
+                    0, 0, 0, sym.local_lo, new_hi, 0, new_ub, True,
+                    sym.mul_factor, sym.radix_pair,
+                )
+        elif new_ub != sym.upper_bound:
+            out_s = _SymTileAff(
+                sym.c_tx, sym.c_ty, sym.c_tz,
+                sym.local_lo, sym.local_hi,
+                sym.period_elems, new_ub, True,
+                sym.mul_factor, sym.radix_pair,
+            )
+    return out_v, out_s
+
+
+# ============================================================================
 # Executable KIR Footprint Analyzer (Concrete Tile & Symbolic Stage Modes)
 # ============================================================================
 
@@ -1082,7 +1211,11 @@ class _KIRFootprintAnalyzer:
             # Span of one period's CTA block across all active lanes:
             # e.g., lanes `s_min..s_max` each touching `span_b` bytes (or `p_scale * elem_bytes`).
             span_cta_b = (full_off.p_scale * (s_max - s_min)) * elem_bytes + span_b
-            max_end_b = min(phys_base + buf_sz, phys_base + (full_off.p_scale * full_off.end + full_off.p_bias) * elem_bytes)
+            max_end_b = min(
+                phys_base + buf_sz,
+                phys_base + (full_off.p_scale * full_off.end + full_off.p_bias) * elem_bytes,
+                b1,
+            )
             # If number of periods is small (<= 64), also materialize exact coalesced intervals for concrete tasks
             n_periods = max(0, (max_end_b - base_b + period_b - 1) // period_b) if period_b > 0 else 0
             if 1 <= n_periods <= 64 and span_cta_b <= period_b:
@@ -1193,41 +1326,49 @@ class _KIRFootprintAnalyzer:
         e: Optional[KExpr],
         env: Dict[str, _AbsVal],
         sym_env: Dict[str, _SymTileAff],
+        ub_env: UbEnv,
+        sum_env: SumEnv,
         quot_env: Dict[str, Tuple[str, int]],
         ptr_env: Dict[str, Tuple[str, _AbsVal, _SymTileAff]],
         active: Tuple[bool, ...],
         indirect_vars: Set[str],
         uniform_path: UniformPath,
-    ) -> Tuple[_AbsVal, _SymTileAff, bool]:
-        """Evaluate `KExpr` to `(_AbsVal, _SymTileAff, is_indirect)` while recording all `KLoadGmem`."""
+    ) -> Tuple[_AbsVal, _SymTileAff, Dict[str, int], bool]:
+        """Evaluate `KExpr` to `(_AbsVal, _SymTileAff, rel_ub, is_indirect)` while recording all `KLoadGmem`.
+
+        `rel_ub` maps variable names `v` to integer bounds `B` such that `expr + v <= B` holds
+        soundly on all concrete executions reaching this expression.
+        """
         if e is None:
-            return _TOP, _SymTileAff.unknown(), False
+            return _TOP, _SymTileAff.unknown(), {}, False
         if isinstance(e, KLit):
             if isinstance(e.value, bool):
                 v = 1 if e.value else 0
-                return _AbsVal.const(v), _SymTileAff.const(v), False
+                return _AbsVal.const(v), _SymTileAff.const(v), {}, False
             if isinstance(e.value, int):
-                return _AbsVal.const(e.value), _SymTileAff.const(e.value), False
+                return _AbsVal.const(e.value), _SymTileAff.const(e.value), {}, False
             if isinstance(e.value, float) and e.value.is_integer():
                 iv = int(e.value)
-                return _AbsVal.const(iv), _SymTileAff.const(iv), False
-            return _TOP, _SymTileAff.unknown(), False
+                return _AbsVal.const(iv), _SymTileAff.const(iv), {}, False
+            return _TOP, _SymTileAff.unknown(), {}, False
         if isinstance(e, KVar):
             nm = e.name[5:].strip("() ") if e.name.startswith("(u64)") else e.name
-            return env.get(nm, _TOP), sym_env.get(nm, _SymTileAff.unknown()), (nm in indirect_vars)
+            return env.get(nm, _TOP), sym_env.get(nm, _SymTileAff.unknown()), dict(ub_env.get(nm, {})), (nm in indirect_vars)
         if isinstance(e, KArrayRef):
             for ix in e.indices:
-                self._eval_expr(ix, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            return _TOP, _SymTileAff.unknown(), False
+                self._eval_expr(ix, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            return _TOP, _SymTileAff.unknown(), {}, False
         if isinstance(e, KUnOp):
-            av, asy, ind = self._eval_expr(e.arg, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            if e.op in ("u64", "i32", "f32"):
-                return av, asy, ind
+            av, asy, arel, ind = self._eval_expr(e.arg, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            if e.op in ("u64", "i32"):
+                return av, asy, arel, ind
+            if e.op == "f32":
+                return av, asy, {}, ind
             if e.op == "-":
-                return _abs_binop("-", _AbsVal.const(0), av, active), _sym_mul_const(asy, -1), ind
+                return _abs_binop("-", _AbsVal.const(0), av, active), _sym_mul_const(asy, -1), {}, ind
             if e.op == "!":
-                return _abs_binop("==", av, _AbsVal.const(0), active), _SymTileAff.unknown(), ind
-            return _TOP, _SymTileAff.unknown(), ind
+                return _abs_binop("==", av, _AbsVal.const(0), active), _SymTileAff.unknown(), {}, ind
+            return _TOP, _SymTileAff.unknown(), {}, ind
         if isinstance(e, KBinOp):
             # P0 Addendum A: Detect correlated modular remainder `x - (x / c) * c` -> `x % c`!
             if e.op == "-" and isinstance(e.lhs, KVar) and isinstance(e.rhs, KBinOp) and e.rhs.op == "*":
@@ -1261,17 +1402,68 @@ class _KIRFootprintAnalyzer:
                         rem_sym = _SymTileAff(local_lo=0, local_hi=min(x_iv[1], c_val - 1))
                     else:
                         rem_sym = _SymTileAff.unknown()
-                    return rem_v, rem_sym, (x_nm in indirect_vars)
+                    return rem_v, rem_sym, {}, (x_nm in indirect_vars)
 
-            lv, lsy, li = self._eval_expr(e.lhs, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            rv, rsy, ri = self._eval_expr(e.rhs, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            lv, lsy, lrel, li = self._eval_expr(e.lhs, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            rv, rsy, rrel, ri = self._eval_expr(e.rhs, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
             out_v = _abs_binop(e.op, lv, rv, active)
             # Symbolic affine propagation
             out_sy = _SymTileAff.unknown()
+            out_rel: Dict[str, int] = {}
+            ivl = _val_to_interval(lv, active)
+            ivr = _val_to_interval(rv, active)
             if e.op == "+":
                 out_sy = _sym_add(lsy, rsy, self.grid_dims)
+                # P0-5 relational upper-bound tightening: if `lhs == v` and `rhs + v <= B` (or symmetric),
+                # then `lhs + rhs <= B`!
+                lv_nm = _unwrap_var_name(e.lhs)
+                rv_nm = _unwrap_var_name(e.rhs)
+                tight_hi: Optional[int] = None
+                if lv_nm is not None and lv_nm in rrel:
+                    tight_hi = rrel[lv_nm]
+                if rv_nm is not None and rv_nm in lrel:
+                    b_cand = lrel[rv_nm]
+                    tight_hi = b_cand if tight_hi is None else min(tight_hi, b_cand)
+                if tight_hi is not None:
+                    out_v, out_sy = _tighten_val_and_sym_hi(out_v, out_sy, tight_hi)
+                # Propagate `rel_ub` through `+`: `(lhs + u <= B) => (lhs + rhs) + u <= B + rhs_hi`
+                if ivr is not None and ivr[0] <= ivr[1]:
+                    for u, bnd in lrel.items():
+                        nb = bnd + ivr[1]
+                        if u not in out_rel or nb < out_rel[u]:
+                            out_rel[u] = nb
+                if ivl is not None and ivl[0] <= ivl[1]:
+                    for u, bnd in rrel.items():
+                        nb = bnd + ivl[1]
+                        if u not in out_rel or nb < out_rel[u]:
+                            out_rel[u] = nb
             elif e.op == "-":
                 out_sy = _sym_sub(lsy, rsy)
+                # `(lhs - v) + v == lhs <= lhs_hi`
+                rv_nm = _unwrap_var_name(e.rhs)
+                if rv_nm is not None and ivl is not None and ivl[0] <= ivl[1]:
+                    out_rel[rv_nm] = ivl[1]
+                # `(lhs + u <= B) => (lhs - rhs) + u <= B - rhs_lo`
+                if ivr is not None and ivr[0] <= ivr[1]:
+                    for u, bnd in lrel.items():
+                        nb = bnd - ivr[0]
+                        if u not in out_rel or nb < out_rel[u]:
+                            out_rel[u] = nb
+            elif e.op == "min":
+                # `min(a, b) <= a` AND `min(a, b) <= b`, so ALL upper-bound relations from either side hold!
+                out_rel = dict(lrel)
+                for u, bnd in rrel.items():
+                    if u not in out_rel or bnd < out_rel[u]:
+                        out_rel[u] = bnd
+                iv_o = _val_to_interval(out_v, active)
+                l_tile_indep = (
+                    lsy.exact and lsy.c_tx == 0 and lsy.c_ty == 0 and lsy.c_tz == 0 and not lsy.period_elems
+                )
+                r_tile_indep = (
+                    rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0 and not rsy.period_elems
+                )
+                if l_tile_indep and r_tile_indep and iv_o is not None and iv_o[0] <= iv_o[1]:
+                    out_sy = _SymTileAff(local_lo=iv_o[0], local_hi=iv_o[1])
             elif e.op == "*":
                 if rsy.exact and rsy.c_tx == 0 and rsy.c_ty == 0 and rsy.c_tz == 0 and rsy.local_lo == rsy.local_hi and not rsy.period_elems:
                     out_sy = _sym_mul_const(lsy, rsy.local_lo)
@@ -1307,27 +1499,61 @@ class _KIRFootprintAnalyzer:
                     and iv_o is not None and iv_o[0] <= iv_o[1]
                 ):
                     out_sy = _SymTileAff(local_lo=iv_o[0], local_hi=iv_o[1])
-            return out_v, out_sy, (li or ri)
+            return out_v, out_sy, out_rel, (li or ri)
         if isinstance(e, KFma):
-            self._eval_expr(e.a, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            self._eval_expr(e.b, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            self._eval_expr(e.c, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            return _TOP, _SymTileAff.unknown(), False
+            self._eval_expr(e.a, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            self._eval_expr(e.b, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            self._eval_expr(e.c, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            return _TOP, _SymTileAff.unknown(), {}, False
         if isinstance(e, KSelect):
-            cv, _csy, ci = self._eval_expr(e.cond, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            cv, _csy, _crel, ci = self._eval_expr(e.cond, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
             t_act, f_act = self._split_active(cv, active)
-            t_env, t_sym, t_act = self._refine_state_by_cond(e.cond, env, sym_env, t_act, True)
-            f_env, f_sym, f_act = self._refine_state_by_cond(e.cond, env, sym_env, f_act, False)
-            tv, tsy, ti = (
-                self._eval_expr(e.true_val, t_env, t_sym, quot_env, ptr_env, t_act, indirect_vars, uniform_path)
-                if any(t_act)
-                else (_AbsVal.const(0), _SymTileAff.const(0), False)
+            t_env, t_sym, t_ub, t_act = self._refine_state_by_cond(e.cond, env, sym_env, ub_env, sum_env, t_act, True)
+            f_env, f_sym, f_ub, f_act = self._refine_state_by_cond(e.cond, env, sym_env, ub_env, sum_env, f_act, False)
+            t_live = any(t_act)
+            f_live = any(f_act)
+            tv, tsy, t_rel, ti = (
+                self._eval_expr(e.true_val, t_env, t_sym, t_ub, sum_env, quot_env, ptr_env, t_act, indirect_vars, uniform_path)
+                if t_live
+                else (_AbsVal.const(0), _SymTileAff.const(0), {}, False)
             )
-            fv, fsy, fi = (
-                self._eval_expr(e.false_val, f_env, f_sym, quot_env, ptr_env, f_act, indirect_vars, uniform_path)
-                if any(f_act)
-                else (_AbsVal.const(0), _SymTileAff.const(0), False)
+            fv, fsy, f_rel, fi = (
+                self._eval_expr(e.false_val, f_env, f_sym, f_ub, sum_env, quot_env, ptr_env, f_act, indirect_vars, uniform_path)
+                if f_live
+                else (_AbsVal.const(0), _SymTileAff.const(0), {}, False)
             )
+            # Tighten `B - x` upper bound on the branch where `x + C >= B` (e.g. `select(c0 + C < B, C, B - c0)`)
+            if t_live:
+                tv, tsy = self._tighten_select_branch_diff(e.cond, True, e.true_val, tv, tsy, t_env, t_act)
+            if f_live:
+                fv, fsy = self._tighten_select_branch_diff(e.cond, False, e.false_val, fv, fsy, f_env, f_act)
+
+            # Compute sound relational upper-bound join across live branches
+            sel_rel: Dict[str, int] = {}
+            if t_live and not f_live:
+                sel_rel = dict(t_rel)
+            elif f_live and not t_live:
+                sel_rel = dict(f_rel)
+            elif t_live and f_live:
+                iv_tv = _val_to_interval(tv, t_act)
+                iv_fv = _val_to_interval(fv, f_act)
+                cand_vars = set(t_rel.keys()) | set(f_rel.keys())
+                for v in cand_vars:
+                    bt: Optional[int] = t_rel.get(v)
+                    if iv_tv is not None and iv_tv[0] <= iv_tv[1] and v in t_env:
+                        iv_vt = _val_to_interval(t_env[v], t_act)
+                        if iv_vt is not None and iv_vt[0] <= iv_vt[1]:
+                            bt_iv = iv_tv[1] + iv_vt[1]
+                            bt = bt_iv if bt is None else min(bt, bt_iv)
+                    bf: Optional[int] = f_rel.get(v)
+                    if iv_fv is not None and iv_fv[0] <= iv_fv[1] and v in f_env:
+                        iv_vf = _val_to_interval(f_env[v], f_act)
+                        if iv_vf is not None and iv_vf[0] <= iv_vf[1]:
+                            bf_iv = iv_fv[1] + iv_vf[1]
+                            bf = bf_iv if bf is None else min(bf, bf_iv)
+                    if bt is not None and bf is not None:
+                        sel_rel[v] = max(bt, bf)
+
             if cv.kind == "lanes":
                 if (tv.kind in ("lanes", "interval")) and (fv.kind in ("lanes", "interval")):
                     if (tv.kind == "lanes" or tv.lo == tv.hi) and (fv.kind == "lanes" or fv.lo == fv.hi):
@@ -1341,20 +1567,26 @@ class _KIRFootprintAnalyzer:
                                 out_l.append(tv.lanes[i] if tv.kind == "lanes" else tv.lo)
                             else:
                                 out_l.append(fv.lanes[i] if fv.kind == "lanes" else fv.lo)
-                        return _AbsVal.from_lanes(out_l), _SymTileAff.unknown(), (ci or ti or fi)
+                        return _AbsVal.from_lanes(out_l), _SymTileAff.unknown(), sel_rel, (ci or ti or fi)
             ivc = _val_to_interval(cv, active)
             c_tile_indep = (
                 _csy.exact and _csy.c_tx == 0 and _csy.c_ty == 0 and _csy.c_tz == 0 and not _csy.period_elems
             )
+            if t_live and not f_live:
+                return tv, (tsy if c_tile_indep else _SymTileAff.unknown()), sel_rel, (ci or ti)
+            if f_live and not t_live:
+                return fv, (fsy if c_tile_indep else _SymTileAff.unknown()), sel_rel, (ci or fi)
+            if not t_live and not f_live:
+                return _AbsVal.const(0), _SymTileAff.const(0), {}, ci
             if ivc is not None and ivc[0] <= ivc[1]:
                 if ivc[0] > 0:
-                    return tv, (tsy if c_tile_indep else _SymTileAff.unknown()), (ci or ti)
+                    return tv, (tsy if c_tile_indep else _SymTileAff.unknown()), sel_rel, (ci or ti)
                 if ivc[1] == 0:
-                    return fv, (fsy if c_tile_indep else _SymTileAff.unknown()), (ci or fi)
-            return _join_abs(tv, fv, active), _SymTileAff.unknown(), (ci or ti or fi)
+                    return fv, (fsy if c_tile_indep else _SymTileAff.unknown()), sel_rel, (ci or fi)
+            return _join_abs(tv, fv, active), _SymTileAff.unknown(), sel_rel, (ci or ti or fi)
         if isinstance(e, KSafeIdx):
-            av, _asy, ai = self._eval_expr(e.expr, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            bv, _bsy, bi = self._eval_expr(e.bound_expr, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            av, _asy, _arel, ai = self._eval_expr(e.expr, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            bv, _bsy, _brel, bi = self._eval_expr(e.bound_expr, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
             sv = _abs_safe_idx(e.op, av, bv, active)
             iv_s = _val_to_interval(sv, active)
             ab_tile_indep = (
@@ -1362,10 +1594,10 @@ class _KIRFootprintAnalyzer:
                 and _bsy.exact and _bsy.c_tx == 0 and _bsy.c_ty == 0 and _bsy.c_tz == 0 and not _bsy.period_elems
             )
             ssy = _SymTileAff.const(iv_s[0]) if (ab_tile_indep and iv_s is not None and iv_s[0] == iv_s[1]) else _SymTileAff.unknown()
-            return sv, ssy, (ai or bi)
+            return sv, ssy, {}, (ai or bi)
         if isinstance(e, KLoadGmem):
-            off_v, off_sy, off_ind = self._eval_expr(
-                e.offset_u64, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path
+            off_v, off_sy, _orel, off_ind = self._eval_expr(
+                e.offset_u64, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path
             )
             self._record_access(
                 e.tensor,
@@ -1379,31 +1611,39 @@ class _KIRFootprintAnalyzer:
                 span_elems=max(1, int(e.vec_width)),
                 indirect=off_ind,
             )
-            return _TOP, _SymTileAff.unknown(), True
+            return _TOP, _SymTileAff.unknown(), {}, True
         if isinstance(e, KLoadSmem):
             if e.slot_expr is not None:
-                self._eval_expr(e.slot_expr, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            self._eval_expr(e.idx_expr, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            return _TOP, _SymTileAff.unknown(), False
+                self._eval_expr(e.slot_expr, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            self._eval_expr(e.idx_expr, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            return _TOP, _SymTileAff.unknown(), {}, False
         if isinstance(e, KLetExpr):
             sub_env = dict(env)
             sub_sym = dict(sym_env)
+            sub_ub = _ub_copy(ub_env)
+            sub_sum = dict(sum_env)
             sub_q = dict(quot_env)
             sub_ind = set(indirect_vars)
             for nm, _dt, rhs in e.bindings:
-                rv, rsy, ri = self._eval_expr(rhs, sub_env, sub_sym, sub_q, ptr_env, active, sub_ind, uniform_path)
+                rv, rsy, rrel, ri = self._eval_expr(rhs, sub_env, sub_sym, sub_ub, sub_sum, sub_q, ptr_env, active, sub_ind, uniform_path)
                 sub_env[nm] = rv
                 sub_sym[nm] = rsy
+                sub_ub = _ub_set_from_rel(sub_ub, nm, rrel)
+                sub_sum = _sum_invalidate(sub_sum, nm)
+                if isinstance(rhs, KBinOp) and rhs.op == "+":
+                    an, bn = _unwrap_var_name(rhs.lhs), _unwrap_var_name(rhs.rhs)
+                    if an is not None and bn is not None and an != nm and bn != nm:
+                        sub_sum[nm] = (an, bn)
                 if ri:
                     sub_ind.add(nm)
-            return self._eval_expr(e.result, sub_env, sub_sym, sub_q, ptr_env, active, sub_ind, uniform_path)
+            return self._eval_expr(e.result, sub_env, sub_sym, sub_ub, sub_sum, sub_q, ptr_env, active, sub_ind, uniform_path)
         if isinstance(e, KRand):
-            self._eval_expr(e.seed, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            self._eval_expr(e.stream, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            self._eval_expr(e.step, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            self._eval_expr(e.seed, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            self._eval_expr(e.stream, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            self._eval_expr(e.step, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
             if e.bound_expr is not None:
-                self._eval_expr(e.bound_expr, env, sym_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
-            return _TOP, _SymTileAff.unknown(), False
+                self._eval_expr(e.bound_expr, env, sym_env, ub_env, sum_env, quot_env, ptr_env, active, indirect_vars, uniform_path)
+            return _TOP, _SymTileAff.unknown(), {}, False
         if isinstance(e, (KPopOp, KOracleCall)):
             tname = getattr(e, "tensor", "")
             if tname:
@@ -1411,8 +1651,180 @@ class _KIRFootprintAnalyzer:
                     tname, _TOP, _SymTileAff.unknown(),
                     is_write=False, is_atomic=False, active=active, ptr_env=ptr_env, uniform_path=uniform_path,
                 )
-            return _TOP, _SymTileAff.unknown(), True
-        return _TOP, _SymTileAff.unknown(), False
+            return _TOP, _SymTileAff.unknown(), {}, True
+        return _TOP, _SymTileAff.unknown(), {}, False
+
+    def _quick_expr_interval(
+        self,
+        e: Optional[KExpr],
+        env: Dict[str, _AbsVal],
+        active: Tuple[bool, ...],
+    ) -> Optional[Tuple[int, int]]:
+        """Side-effect-free interval evaluation of simple index expressions (for condition refinement)."""
+        if e is None:
+            return None
+        if isinstance(e, KLit):
+            if isinstance(e.value, bool):
+                v = 1 if e.value else 0
+                return (v, v)
+            if isinstance(e.value, int):
+                return (e.value, e.value)
+            return None
+        if isinstance(e, KVar):
+            nm = e.name[5:].strip("() ") if e.name.startswith("(u64)") else e.name
+            v = env.get(nm)
+            return None if v is None else _val_to_interval(v, active)
+        if isinstance(e, KUnOp):
+            if e.op in ("u64", "i32"):
+                return self._quick_expr_interval(e.arg, env, active)
+            if e.op == "-":
+                iv = self._quick_expr_interval(e.arg, env, active)
+                return None if (iv is None or iv[0] > iv[1]) else (-iv[1], -iv[0])
+            return None
+        if isinstance(e, KBinOp) and e.op in ("+", "-", "*", "min", "max"):
+            il = self._quick_expr_interval(e.lhs, env, active)
+            ir = self._quick_expr_interval(e.rhs, env, active)
+            if il is None or ir is None or il[0] > il[1] or ir[0] > ir[1]:
+                return None
+            out = _abs_binop(e.op, _AbsVal.interval(*il), _AbsVal.interval(*ir), active)
+            return _val_to_interval(out, active)
+        return None
+
+    def _tighten_select_branch_diff(
+        self,
+        cond: KExpr,
+        truth: bool,
+        branch_expr: KExpr,
+        bval: _AbsVal,
+        bsym: _SymTileAff,
+        benv: Dict[str, _AbsVal],
+        bact: Tuple[bool, ...],
+    ) -> Tuple[_AbsVal, _SymTileAff]:
+        """When a branch evaluates `B - x` under `x + C >= B` (or `x + C > B` or `B - x < C`),
+        tighten `B - x` upper bound to `C` (or `C - 1`)."""
+        if not (isinstance(branch_expr, KBinOp) and branch_expr.op == "-"):
+            return bval, bsym
+        if not isinstance(cond, KBinOp):
+            return bval, bsym
+        op = cond.op
+        if not truth:
+            neg_map = {"<": ">=", "<=": ">", ">": "<=", ">=": "<"}
+            if op not in neg_map:
+                return bval, bsym
+            op = neg_map[op]
+        # Normalize to `lhs >= rhs` or `lhs > rhs`
+        lhs, rhs = cond.lhs, cond.rhs
+        if op in ("<", "<="):
+            lhs, rhs = rhs, lhs
+            op = ">" if op == "<" else ">="
+        if op not in (">=", ">"):
+            return bval, bsym
+        strict = (op == ">")
+        # Pattern 1: `a + b >= B` (or `>`), and branch_expr is `B - a` (or `B - b`)
+        if isinstance(lhs, KBinOp) and lhs.op == "+" and rhs == branch_expr.lhs:
+            other: Optional[KExpr] = None
+            if lhs.lhs == branch_expr.rhs:
+                other = lhs.rhs
+            elif lhs.rhs == branch_expr.rhs:
+                other = lhs.lhs
+            if other is not None:
+                oiv = self._quick_expr_interval(other, benv, bact)
+                if oiv is not None and oiv[0] <= oiv[1]:
+                    ub = oiv[1] - (1 if strict else 0)
+                    return _tighten_val_and_sym_hi(bval, bsym, ub)
+        # Pattern 2: `C >= B - x` (or `>`), and branch_expr is `B - x`
+        if rhs == branch_expr:
+            civ = self._quick_expr_interval(lhs, benv, bact)
+            if civ is not None and civ[0] <= civ[1]:
+                ub = civ[1] - (1 if strict else 0)
+                return _tighten_val_and_sym_hi(bval, bsym, ub)
+        return bval, bsym
+
+    def _refine_var_bound(
+        self,
+        out_env: Dict[str, _AbsVal],
+        out_sym: Dict[str, _SymTileAff],
+        out_act: List[bool],
+        vname: str,
+        kind: str,  # "<=" | ">="
+        bound_val: int,
+    ) -> bool:
+        """Apply `vname <= bound_val` or `vname >= bound_val` to `(out_env, out_sym, out_act)`.
+        Returns `False` iff the state becomes provably unreachable (empty)."""
+        cur = out_env.get(vname)
+        if cur is None:
+            return True
+        if cur.kind == "interval":
+            if kind == "<=":
+                hi = min(cur.hi, bound_val)
+                if cur.lo <= hi:
+                    out_env[vname] = _AbsVal.interval(cur.lo, hi)
+                else:
+                    return False
+            else:
+                lo = max(cur.lo, bound_val)
+                if lo <= cur.hi:
+                    out_env[vname] = _AbsVal.interval(lo, cur.hi)
+                else:
+                    return False
+        elif cur.kind == "lanes":
+            for i in range(self.num_lanes):
+                if not out_act[i]:
+                    continue
+                lv = cur.lanes[i]
+                if lv is None:
+                    continue
+                if (kind == "<=" and lv > bound_val) or (kind == ">=" and lv < bound_val):
+                    out_act[i] = False
+            if not any(out_act):
+                return False
+        elif cur.kind == "periodic":
+            iv = _val_to_interval(cur, tuple(out_act))
+            if iv is not None and iv[0] <= iv[1]:
+                if (kind == "<=" and iv[0] > bound_val) or (kind == ">=" and iv[1] < bound_val):
+                    return False
+            if kind == "<=" and cur.p_scale == 1 and cur.p_bias == 0 and cur.step > 0:
+                new_end = min(cur.end, bound_val + 1)
+                if new_end < cur.end:
+                    cand = _AbsVal.periodic(cur.lanes, cur.step, new_end, scale=1, bias=0)
+                    civ = _val_to_interval(cand, tuple(out_act))
+                    if civ is not None and civ[0] > civ[1]:
+                        return False
+                    out_env[vname] = cand
+        if kind == "<=":
+            cur_s = out_sym.get(vname)
+            if cur_s is not None and cur_s.exact:
+                new_ub = bound_val + 1
+                eff_ub = new_ub if cur_s.upper_bound is None else min(cur_s.upper_bound, new_ub)
+                new_hi = (
+                    min(cur_s.local_hi, bound_val)
+                    if (cur_s.c_tx == 0 and cur_s.c_ty == 0 and cur_s.c_tz == 0 and not cur_s.period_elems and cur_s.local_lo <= bound_val)
+                    else cur_s.local_hi
+                )
+                out_sym[vname] = _SymTileAff(
+                    cur_s.c_tx, cur_s.c_ty, cur_s.c_tz,
+                    cur_s.local_lo, new_hi,
+                    cur_s.period_elems, eff_ub, True,
+                    cur_s.mul_factor, cur_s.radix_pair,
+                )
+        return True
+
+    def _propagate_sum_ub(
+        self,
+        out_env: Dict[str, _AbsVal],
+        out_sym: Dict[str, _SymTileAff],
+        out_act: List[bool],
+        sum_env: SumEnv,
+        a: str,
+        b: str,
+        bound_incl: int,
+    ) -> bool:
+        """Whenever `a + b <= bound_incl` is learned, tighten any `z` recorded as `z == a + b`."""
+        for z, (sa, sb) in sum_env.items():
+            if (sa == a and sb == b) or (sa == b and sb == a):
+                if not self._refine_var_bound(out_env, out_sym, out_act, z, "<=", bound_incl):
+                    return False
+        return True
 
     def _split_active(
         self, cond_val: _AbsVal, active: Tuple[bool, ...]
@@ -1453,108 +1865,140 @@ class _KIRFootprintAnalyzer:
         cond: KExpr,
         env: Dict[str, _AbsVal],
         sym_env: Dict[str, _SymTileAff],
+        ub_env: UbEnv,
+        sum_env: SumEnv,
         active: Tuple[bool, ...],
         truth: bool,
-    ) -> Tuple[Dict[str, _AbsVal], Dict[str, _SymTileAff], Tuple[bool, ...]]:
-        """Path-sensitive refinement of `(env, sym_env, active)` under `cond == truth`.
-        Handles interval narrowing, per-lane filtering, dead-branch detection, and
-        symbolic `upper_bound` attachment (essential for mixed-radix 2D/3D/4D proofs!)."""
+    ) -> Tuple[Dict[str, _AbsVal], Dict[str, _SymTileAff], UbEnv, Tuple[bool, ...]]:
+        """Path-sensitive refinement of `(env, sym_env, ub_env, active)` under `cond == truth`.
+        Handles interval narrowing, per-lane filtering, dead-branch detection, relational
+        upper-bound propagation (`a + b <= B`, `j < c_len`, `a + C < B`, `B - a < C`),
+        and symbolic `upper_bound` attachment."""
         out_env = dict(env)
         out_sym = dict(sym_env)
+        out_ub = _ub_copy(ub_env)
         out_act = list(active)
+        dead = (False,) * self.num_lanes
         if not any(out_act):
-            return out_env, out_sym, tuple(out_act)
+            return out_env, out_sym, out_ub, tuple(out_act)
+        if isinstance(cond, KUnOp) and cond.op == "!":
+            return self._refine_state_by_cond(cond.arg, out_env, out_sym, out_ub, sum_env, tuple(out_act), not truth)
         if isinstance(cond, KBinOp):
             if truth and cond.op == "&&":
-                out_env, out_sym, act1 = self._refine_state_by_cond(cond.lhs, out_env, out_sym, tuple(out_act), True)
-                return self._refine_state_by_cond(cond.rhs, out_env, out_sym, act1, True)
+                out_env, out_sym, out_ub, act1 = self._refine_state_by_cond(cond.lhs, out_env, out_sym, out_ub, sum_env, tuple(out_act), True)
+                return self._refine_state_by_cond(cond.rhs, out_env, out_sym, out_ub, sum_env, act1, True)
             if (not truth) and cond.op == "||":
-                out_env, out_sym, act1 = self._refine_state_by_cond(cond.lhs, out_env, out_sym, tuple(out_act), False)
-                return self._refine_state_by_cond(cond.rhs, out_env, out_sym, act1, False)
-            if isinstance(cond.lhs, KVar) and cond.lhs.name in out_env:
-                vname = cond.lhs.name
-                cur = out_env[vname]
-                rv = out_env.get(cond.rhs.name, _TOP) if isinstance(cond.rhs, KVar) else (
-                    _AbsVal.const(int(cond.rhs.value)) if isinstance(cond.rhs, KLit) and isinstance(cond.rhs.value, int) else _TOP
-                )
-                ivr = _val_to_interval(rv, tuple(out_act))
-                if ivr is not None and ivr[0] <= ivr[1]:
-                    if cur.kind == "interval":
-                        if (truth and cond.op == "<") or ((not truth) and cond.op == ">="):
-                            hi = min(cur.hi, ivr[1] - 1)
-                            if cur.lo <= hi:
-                                out_env[vname] = _AbsVal.interval(cur.lo, hi)
-                            else:
-                                return out_env, out_sym, (False,) * self.num_lanes
-                        elif (truth and cond.op == "<=") or ((not truth) and cond.op == ">"):
-                            hi = min(cur.hi, ivr[1])
-                            if cur.lo <= hi:
-                                out_env[vname] = _AbsVal.interval(cur.lo, hi)
-                            else:
-                                return out_env, out_sym, (False,) * self.num_lanes
-                        elif (truth and cond.op == ">=") or ((not truth) and cond.op == "<"):
-                            lo = max(cur.lo, ivr[0])
-                            if lo <= cur.hi:
-                                out_env[vname] = _AbsVal.interval(lo, cur.hi)
-                            else:
-                                return out_env, out_sym, (False,) * self.num_lanes
-                        elif (truth and cond.op == ">") or ((not truth) and cond.op == "<="):
-                            lo = max(cur.lo, ivr[0] + 1)
-                            if lo <= cur.hi:
-                                out_env[vname] = _AbsVal.interval(lo, cur.hi)
-                            else:
-                                return out_env, out_sym, (False,) * self.num_lanes
-                    elif cur.kind == "lanes":
-                        for i in range(self.num_lanes):
-                            if not out_act[i]:
-                                continue
-                            lv = cur.lanes[i]
-                            if lv is None:
-                                continue
-                            if (truth and cond.op == "<") or ((not truth) and cond.op == ">="):
-                                if lv >= ivr[1]:
-                                    out_act[i] = False
-                            elif (truth and cond.op == "<=") or ((not truth) and cond.op == ">"):
-                                if lv > ivr[1]:
-                                    out_act[i] = False
-                            elif (truth and cond.op == ">=") or ((not truth) and cond.op == "<"):
-                                if lv < ivr[0]:
-                                    out_act[i] = False
-                            elif (truth and cond.op == ">") or ((not truth) and cond.op == "<="):
-                                if lv <= ivr[0]:
-                                    out_act[i] = False
-                    # Attach strict upper_bound to `sym_env[vname]` when `v < B` or `v <= B`
-                    cur_s = out_sym.get(vname)
-                    if cur_s is not None and cur_s.exact:
-                        new_ub: Optional[int] = None
-                        if (truth and cond.op == "<") or ((not truth) and cond.op == ">="):
-                            new_ub = ivr[1]
-                        elif (truth and cond.op == "<=") or ((not truth) and cond.op == ">"):
-                            new_ub = ivr[1] + 1
-                        if new_ub is not None:
-                            eff_ub = new_ub if cur_s.upper_bound is None else min(cur_s.upper_bound, new_ub)
-                            out_sym[vname] = _SymTileAff(
-                                cur_s.c_tx, cur_s.c_ty, cur_s.c_tz,
-                                cur_s.local_lo, cur_s.local_hi,
-                                cur_s.period_elems, eff_ub, True,
-                                cur_s.mul_factor, cur_s.radix_pair,
-                            )
-        return out_env, out_sym, tuple(out_act)
+                out_env, out_sym, out_ub, act1 = self._refine_state_by_cond(cond.lhs, out_env, out_sym, out_ub, sum_env, tuple(out_act), False)
+                return self._refine_state_by_cond(cond.rhs, out_env, out_sym, out_ub, sum_env, act1, False)
+
+            # Normalize effective comparison operator under `truth`
+            eff_op = cond.op
+            if not truth:
+                neg_map = {"<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "=="}
+                eff_op = neg_map.get(eff_op, "")
+            if eff_op not in ("<", "<=", ">", ">=", "=="):
+                return out_env, out_sym, out_ub, tuple(out_act)
+
+            # Handle `lhs <= rhs` and `lhs < rhs` (plus symmetric orientation `rhs >= lhs` / `rhs > lhs`)
+            orientations: List[Tuple[KExpr, str, KExpr]] = []
+            if eff_op in ("<", "<="):
+                orientations.append((cond.lhs, eff_op, cond.rhs))
+            elif eff_op in (">", ">="):
+                orientations.append((cond.rhs, "<" if eff_op == ">" else "<=", cond.lhs))
+            elif eff_op == "==":
+                orientations.append((cond.lhs, "<=", cond.rhs))
+                orientations.append((cond.rhs, "<=", cond.lhs))
+
+            for lo_e, cop, hi_e in orientations:
+                # Meaning: `lo_e < hi_e` (strict) or `lo_e <= hi_e`
+                strict = (cop == "<")
+                delta = 1 if strict else 0
+                act_t = tuple(out_act)
+                lo_iv = self._quick_expr_interval(lo_e, out_env, act_t)
+                hi_iv = self._quick_expr_interval(hi_e, out_env, act_t)
+
+                # 1. Direct variable on LHS: `v <= hi_e` / `v < hi_e`
+                lo_v = _unwrap_var_name(lo_e)
+                hi_v = _unwrap_var_name(hi_e)
+                if lo_v is not None and lo_v in out_env:
+                    if hi_iv is not None and hi_iv[0] <= hi_iv[1]:
+                        if not self._refine_var_bound(out_env, out_sym, out_act, lo_v, "<=", hi_iv[1] - delta):
+                            return out_env, out_sym, out_ub, dead
+                    # Relational propagation: `lo_v < hi_v` where `hi_v + u <= B` => `lo_v + u <= B - delta`!
+                    if hi_v is not None and hi_v in out_ub:
+                        for u, bnd in list(out_ub[hi_v].items()):
+                            if u != lo_v:
+                                _ub_add(out_ub, lo_v, u, bnd - delta)
+                                if not self._propagate_sum_ub(out_env, out_sym, out_act, sum_env, lo_v, u, bnd - delta):
+                                    return out_env, out_sym, out_ub, dead
+
+                # 2. Direct variable on RHS: `lo_e <= v` / `lo_e < v`  (i.e. `v >= lo_e + delta`)
+                if hi_v is not None and hi_v in out_env:
+                    if lo_iv is not None and lo_iv[0] <= lo_iv[1]:
+                        req_lo = lo_iv[0] + delta
+                        if not self._refine_var_bound(out_env, out_sym, out_act, hi_v, ">=", req_lo):
+                            return out_env, out_sym, out_ub, dead
+                        # If `hi_v + u <= B` and `hi_v >= req_lo`, then `u <= B - req_lo`!
+                        if hi_v in out_ub:
+                            for u, bnd in list(out_ub[hi_v].items()):
+                                if u in out_env:
+                                    if not self._refine_var_bound(out_env, out_sym, out_act, u, "<=", bnd - req_lo):
+                                        return out_env, out_sym, out_ub, dead
+
+                # 3. Affine sum on LHS: `a + b < hi_e` / `a + b <= hi_e`
+                if isinstance(lo_e, KBinOp) and lo_e.op == "+" and hi_iv is not None and hi_iv[0] <= hi_iv[1]:
+                    rhs_ub = hi_iv[1] - delta
+                    va = _unwrap_var_name(lo_e.lhs)
+                    vb = _unwrap_var_name(lo_e.rhs)
+                    if va is not None and vb is not None and va != vb:
+                        _ub_add(out_ub, va, vb, rhs_ub)
+                        if not self._propagate_sum_ub(out_env, out_sym, out_act, sum_env, va, vb, rhs_ub):
+                            return out_env, out_sym, out_ub, dead
+                    a_iv = self._quick_expr_interval(lo_e.lhs, out_env, tuple(out_act))
+                    b_iv = self._quick_expr_interval(lo_e.rhs, out_env, tuple(out_act))
+                    if va is not None and va in out_env and b_iv is not None and b_iv[0] <= b_iv[1]:
+                        if not self._refine_var_bound(out_env, out_sym, out_act, va, "<=", rhs_ub - b_iv[0]):
+                            return out_env, out_sym, out_ub, dead
+                    if vb is not None and vb in out_env and a_iv is not None and a_iv[0] <= a_iv[1]:
+                        if not self._refine_var_bound(out_env, out_sym, out_act, vb, "<=", rhs_ub - a_iv[0]):
+                            return out_env, out_sym, out_ub, dead
+
+                # 4. Affine difference on LHS: `B_e - vx < hi_e` / `B_e - vx <= hi_e`  => `vx >= B_lo - hi_hi + delta`
+                if isinstance(lo_e, KBinOp) and lo_e.op == "-" and hi_iv is not None and hi_iv[0] <= hi_iv[1]:
+                    vx = _unwrap_var_name(lo_e.rhs)
+                    b_iv = self._quick_expr_interval(lo_e.lhs, out_env, tuple(out_act))
+                    if vx is not None and vx in out_env and b_iv is not None and b_iv[0] <= b_iv[1]:
+                        if not self._refine_var_bound(out_env, out_sym, out_act, vx, ">=", b_iv[0] - hi_iv[1] + delta):
+                            return out_env, out_sym, out_ub, dead
+
+                # 5. Affine difference on RHS: `lo_e < B_e - vx` / `lo_e <= B_e - vx` => `vx <= B_hi - lo_lo - delta`
+                if isinstance(hi_e, KBinOp) and hi_e.op == "-" and lo_iv is not None and lo_iv[0] <= lo_iv[1]:
+                    vx = _unwrap_var_name(hi_e.rhs)
+                    b_iv = self._quick_expr_interval(hi_e.lhs, out_env, tuple(out_act))
+                    if vx is not None and vx in out_env and b_iv is not None and b_iv[0] <= b_iv[1]:
+                        if not self._refine_var_bound(out_env, out_sym, out_act, vx, "<=", b_iv[1] - lo_iv[0] - delta):
+                            return out_env, out_sym, out_ub, dead
+
+        return out_env, out_sym, out_ub, tuple(out_act)
 
     def _walk_stmts(
         self,
         stmts: Sequence[KStmt],
         env: Dict[str, _AbsVal],
         sym_env: Dict[str, _SymTileAff],
+        ub_env: UbEnv,
+        sum_env: SumEnv,
         quot_env: Dict[str, Tuple[str, int]],
         ptr_env: Dict[str, Tuple[str, _AbsVal, _SymTileAff]],
         active: Tuple[bool, ...],
         indirect_vars: Set[str],
         varying_vars: Set[str],
         uniform_path: UniformPath,
-    ) -> Tuple[Dict[str, _AbsVal], Dict[str, _SymTileAff], Tuple[bool, ...]]:
+    ) -> Tuple[Dict[str, _AbsVal], Dict[str, _SymTileAff], UbEnv, Tuple[bool, ...]]:
         cur_env = dict(env)
         cur_sym = dict(sym_env)
+        cur_ub = _ub_copy(ub_env)
+        cur_sum = dict(sum_env)
         cur_q = dict(quot_env)
         cur_ptr = dict(ptr_env)
         cur_act = active
@@ -1566,11 +2010,19 @@ class _KIRFootprintAnalyzer:
                 break
             if isinstance(st, KDeclScalar):
                 if st.init is not None:
-                    v, sy, ind = self._eval_expr(st.init, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                    v, sy, rel, ind = self._eval_expr(st.init, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                     cur_env[st.name] = v
                     cur_sym[st.name] = sy
+                    cur_ub = _ub_set_from_rel(cur_ub, st.name, rel)
+                    cur_sum = _sum_invalidate(cur_sum, st.name)
+                    if isinstance(st.init, KBinOp) and st.init.op == "+":
+                        an, bn = _unwrap_var_name(st.init.lhs), _unwrap_var_name(st.init.rhs)
+                        if an is not None and bn is not None and an != st.name and bn != st.name:
+                            cur_sum[st.name] = (an, bn)
                     if ind:
                         cur_ind.add(st.name)
+                    else:
+                        cur_ind.discard(st.name)
                     if self._expr_is_varying(st.init, cur_var):
                         cur_var.add(st.name)
                     else:
@@ -1590,9 +2042,11 @@ class _KIRFootprintAnalyzer:
                 else:
                     cur_env[st.name] = _TOP
                     cur_sym[st.name] = _SymTileAff.unknown()
+                    cur_ub = _ub_invalidate(cur_ub, st.name)
+                    cur_sum = _sum_invalidate(cur_sum, st.name)
                     cur_q.pop(st.name, None)
             elif isinstance(st, KDeclPtr):
-                off_v, off_sy, _ = self._eval_expr(st.offset_u64, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                off_v, off_sy, _, _ = self._eval_expr(st.offset_u64, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                 base_t = st.base_tensor
                 if base_t in cur_ptr:
                     orig_t, orig_off, orig_sy = cur_ptr[base_t]
@@ -1601,12 +2055,18 @@ class _KIRFootprintAnalyzer:
                     cur_ptr[st.name] = (base_t, off_v, off_sy)
             elif isinstance(st, KDeclArray):
                 if st.init_val is not None:
-                    self._eval_expr(st.init_val, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                    self._eval_expr(st.init_val, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
             elif isinstance(st, KAssign):
-                rv, rsy, ri = self._eval_expr(st.rhs, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                rv, rsy, rrel, ri = self._eval_expr(st.rhs, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                 if isinstance(st.lhs, KVar):
                     cur_env[st.lhs.name] = rv
                     cur_sym[st.lhs.name] = rsy
+                    cur_ub = _ub_set_from_rel(cur_ub, st.lhs.name, rrel)
+                    cur_sum = _sum_invalidate(cur_sum, st.lhs.name)
+                    if isinstance(st.rhs, KBinOp) and st.rhs.op == "+":
+                        an, bn = _unwrap_var_name(st.rhs.lhs), _unwrap_var_name(st.rhs.rhs)
+                        if an is not None and bn is not None and an != st.lhs.name and bn != st.lhs.name:
+                            cur_sum[st.lhs.name] = (an, bn)
                     cur_q.pop(st.lhs.name, None)
                     if ri:
                         cur_ind.add(st.lhs.name)
@@ -1616,13 +2076,13 @@ class _KIRFootprintAnalyzer:
                         cur_var.add(st.lhs.name)
                 elif isinstance(st.lhs, KArrayRef):
                     for ix in st.lhs.indices:
-                        self._eval_expr(ix, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                        self._eval_expr(ix, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
             elif isinstance(st, KEarlyReturn):
-                cv, _, _ = self._eval_expr(st.cond, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                cv, _, _, _ = self._eval_expr(st.cond, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                 _, stay_act = self._split_active(cv, cur_act)
-                cur_env, cur_sym, cur_act = self._refine_state_by_cond(st.cond, cur_env, cur_sym, stay_act, False)
+                cur_env, cur_sym, cur_ub, cur_act = self._refine_state_by_cond(st.cond, cur_env, cur_sym, cur_ub, cur_sum, stay_act, False)
             elif isinstance(st, KIf):
-                cv, _, _ = self._eval_expr(st.cond, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                cv, _, _, _ = self._eval_expr(st.cond, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                 t_act, e_act = self._split_active(cv, cur_act)
                 is_grid_uniform = (not self._expr_is_varying(st.cond, cur_var))
                 if is_grid_uniform:
@@ -1633,41 +2093,114 @@ class _KIRFootprintAnalyzer:
                 else:
                     t_path = uniform_path
                     e_path = uniform_path
-                env_after = dict(cur_env)
-                sym_after = dict(cur_sym)
+
+                t_out: Optional[Dict[str, _AbsVal]] = None
+                t_sout: Optional[Dict[str, _SymTileAff]] = None
+                t_ub_out: Optional[UbEnv] = None
+                t_act_final: Tuple[bool, ...] = (False,) * self.num_lanes
                 if any(t_act):
-                    t_env, t_sym, t_act_r = self._refine_state_by_cond(st.cond, cur_env, cur_sym, t_act, True)
+                    t_env, t_sym, t_ub, t_act_r = self._refine_state_by_cond(st.cond, cur_env, cur_sym, cur_ub, cur_sum, t_act, True)
                     if any(t_act_r):
-                        t_out, t_sout, _ = self._walk_stmts(
-                            st.then_body, t_env, t_sym, cur_q, cur_ptr, t_act_r, cur_ind, cur_var, t_path
+                        t_out, t_sout, t_ub_out, t_act_final = self._walk_stmts(
+                            st.then_body, t_env, t_sym, t_ub, cur_sum, cur_q, cur_ptr, t_act_r, cur_ind, cur_var, t_path
                         )
-                        for k, v in t_out.items():
-                            env_after[k] = _join_abs(env_after.get(k, v), v, cur_act) if any(e_act) else v
-                        if not any(e_act):
-                            sym_after = t_sout
-                if any(e_act) and st.else_body:
-                    e_env, e_sym, e_act_r = self._refine_state_by_cond(st.cond, cur_env, cur_sym, e_act, False)
+
+                e_out: Optional[Dict[str, _AbsVal]] = None
+                e_sout: Optional[Dict[str, _SymTileAff]] = None
+                e_ub_out: Optional[UbEnv] = None
+                e_act_final: Tuple[bool, ...] = (False,) * self.num_lanes
+                if any(e_act):
+                    e_env, e_sym, e_ub, e_act_r = self._refine_state_by_cond(st.cond, cur_env, cur_sym, cur_ub, cur_sum, e_act, False)
                     if any(e_act_r):
-                        e_out, e_sout, _ = self._walk_stmts(
-                            st.else_body, e_env, e_sym, cur_q, cur_ptr, e_act_r, cur_ind, cur_var, e_path
-                        )
-                        for k, v in e_out.items():
-                            env_after[k] = _join_abs(env_after.get(k, v), v, cur_act) if any(t_act) else v
-                        if not any(t_act):
-                            sym_after = e_sout
-                cur_env = env_after
-                cur_sym = sym_after
+                        if st.else_body:
+                            e_out, e_sout, e_ub_out, e_act_final = self._walk_stmts(
+                                st.else_body, e_env, e_sym, e_ub, cur_sum, cur_q, cur_ptr, e_act_r, cur_ind, cur_var, e_path
+                            )
+                        else:
+                            e_out, e_sout, e_ub_out, e_act_final = e_env, e_sym, e_ub, e_act_r
+
+                if t_out is not None and e_out is None:
+                    cur_env = t_out
+                    cur_sym = t_sout if t_sout is not None else cur_sym
+                    cur_ub = t_ub_out if t_ub_out is not None else {}
+                    cur_act = t_act_final
+                elif e_out is not None and t_out is None:
+                    cur_env = e_out
+                    cur_sym = e_sout if e_sout is not None else cur_sym
+                    cur_ub = e_ub_out if e_ub_out is not None else {}
+                    cur_act = e_act_final
+                elif t_out is not None and e_out is not None:
+                    env_after = dict(cur_env)
+                    sym_after = dict(cur_sym)
+                    for k in set(t_out.keys()) | set(e_out.keys()):
+                        if k in t_out and k in e_out:
+                            env_after[k] = _join_abs(t_out[k], e_out[k], cur_act)
+                        elif k in t_out:
+                            env_after[k] = _join_abs(env_after.get(k, t_out[k]), t_out[k], cur_act)
+                        else:
+                            env_after[k] = _join_abs(env_after.get(k, e_out[k]), e_out[k], cur_act)
+                        if t_sout is not None and e_sout is not None and t_sout.get(k) == e_sout.get(k) and k in t_sout:
+                            sym_after[k] = t_sout[k]
+                        elif k in cur_env and t_out.get(k) == cur_env.get(k) and e_out.get(k) == cur_env.get(k):
+                            sym_after[k] = cur_sym.get(k, _SymTileAff.unknown())
+                        else:
+                            sym_after[k] = _SymTileAff.unknown()
+                    # Join relational upper bounds soundly across both live branches
+                    ub_after: UbEnv = {}
+                    t_u = t_ub_out or {}
+                    e_u = e_ub_out or {}
+                    cand_pairs: Set[Tuple[str, str]] = set()
+                    for k, mp in t_u.items():
+                        for v in mp:
+                            if k < v:
+                                cand_pairs.add((k, v))
+                    for k, mp in e_u.items():
+                        for v in mp:
+                            if k < v:
+                                cand_pairs.add((k, v))
+                    for a, b in cand_pairs:
+                        bt: Optional[int] = t_u.get(a, {}).get(b)
+                        if a in t_out and b in t_out:
+                            iva = _val_to_interval(t_out[a], t_act_final)
+                            ivb = _val_to_interval(t_out[b], t_act_final)
+                            if iva is not None and ivb is not None and iva[0] <= iva[1] and ivb[0] <= ivb[1]:
+                                b_iv = iva[1] + ivb[1]
+                                bt = b_iv if bt is None else min(bt, b_iv)
+                        be: Optional[int] = e_u.get(a, {}).get(b)
+                        if a in e_out and b in e_out:
+                            iva = _val_to_interval(e_out[a], e_act_final)
+                            ivb = _val_to_interval(e_out[b], e_act_final)
+                            if iva is not None and ivb is not None and iva[0] <= iva[1] and ivb[0] <= ivb[1]:
+                                b_iv = iva[1] + ivb[1]
+                                be = b_iv if be is None else min(be, b_iv)
+                        if bt is not None and be is not None:
+                            _ub_add(ub_after, a, b, max(bt, be))
+                    cur_env = env_after
+                    cur_sym = sym_after
+                    cur_ub = ub_after
+                    cur_act = tuple(ta or ea for ta, ea in zip(t_act_final, e_act_final))
+                else:
+                    cur_act = (False,) * self.num_lanes
             elif isinstance(st, KLoop):
-                sv, ssy, _ = self._eval_expr(st.start, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
-                ev, _esy, _ = self._eval_expr(st.end, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
-                stv, _stsy, _ = self._eval_expr(st.step, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                sv, ssy, _srel, _ = self._eval_expr(st.start, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                ev, _esy, erel, _ = self._eval_expr(st.end, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                stv, _stsy, _strel, _ = self._eval_expr(st.step, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                 s_iv = _val_to_interval(sv, cur_act)
                 e_iv = _val_to_interval(ev, cur_act)
                 st_iv = _val_to_interval(stv, cur_act)
 
-                if s_iv is not None and e_iv is not None and s_iv[0] <= s_iv[1] and e_iv[0] <= e_iv[1]:
-                    if s_iv[0] >= e_iv[1]:
-                        continue  # Provably 0 iterations
+                # P0-5: Empty domain detection (0 iterations -> do NOT walk unreachable body!)
+                if (
+                    (s_iv is not None and s_iv[0] > s_iv[1])
+                    or (e_iv is not None and e_iv[0] > e_iv[1])
+                    or (st_iv is not None and st_iv[0] > st_iv[1])
+                ):
+                    continue
+
+                enter_act = cur_act
+                if s_iv is not None and e_iv is not None:
+                    if st_iv is not None and st_iv[0] > 0 and s_iv[0] >= e_iv[1]:
+                        continue  # Provably 0 iterations (`lo >= hi` with positive step)
 
                     # 1. Exact uniform small-trip unroll (<= 16 trips, e.g. `for (_tm = 0; _tm < 4; ++_tm)`)
                     if (
@@ -1682,14 +2215,20 @@ class _KIRFootprintAnalyzer:
                         if 1 <= trips <= 16:
                             iter_env = dict(cur_env)
                             iter_sym = dict(cur_sym)
+                            iter_ub = _ub_invalidate(cur_ub, st.var)
+                            iter_sum = _sum_invalidate(cur_sum, st.var)
                             for k_val in range(s_iv[0], e_iv[0], st_iv[0]):
                                 iter_env[st.var] = _AbsVal.const(k_val)
                                 iter_sym[st.var] = _SymTileAff.const(k_val)
-                                iter_env, iter_sym, _ = self._walk_stmts(
-                                    st.body, iter_env, iter_sym, cur_q, cur_ptr, cur_act, cur_ind, cur_var | {st.var}, uniform_path
+                                iter_ub = _ub_invalidate(iter_ub, st.var)
+                                iter_env, iter_sym, iter_ub, _ = self._walk_stmts(
+                                    st.body, iter_env, iter_sym, iter_ub, iter_sum, cur_q, cur_ptr, cur_act, cur_ind, cur_var | {st.var}, uniform_path
                                 )
                             for k, v in iter_env.items():
                                 if k != st.var:
+                                    if k in cur_env and cur_env[k] != v:
+                                        cur_ub = _ub_invalidate(cur_ub, k)
+                                        cur_sum = _sum_invalidate(cur_sum, k)
                                     cur_env[k] = _join_abs(cur_env.get(k, v), v, cur_act)
                             continue
 
@@ -1707,6 +2246,8 @@ class _KIRFootprintAnalyzer:
                         if 1 <= max_trips <= 16:
                             iter_env = dict(cur_env)
                             iter_sym = dict(cur_sym)
+                            iter_ub = _ub_invalidate(cur_ub, st.var)
+                            iter_sum = _sum_invalidate(cur_sum, st.var)
                             for it in range(max_trips):
                                 lane_vals = tuple(
                                     None if lv is None else lv + it * step_c for lv in sv.lanes
@@ -1718,6 +2259,7 @@ class _KIRFootprintAnalyzer:
                                 if not any(it_act):
                                     break
                                 iter_env[st.var] = _AbsVal.from_lanes(lane_vals)
+                                iter_ub = _ub_invalidate(iter_ub, st.var)
                                 if ssy.exact:
                                     shifted = _sym_add(ssy, _SymTileAff.const(it * step_c), self.grid_dims)
                                     sh_lo, sh_hi = shifted.local_lo, shifted.local_hi
@@ -1734,11 +2276,14 @@ class _KIRFootprintAnalyzer:
                                     )
                                 else:
                                     iter_sym[st.var] = _SymTileAff.unknown()
-                                iter_env, iter_sym, _ = self._walk_stmts(
-                                    st.body, iter_env, iter_sym, cur_q, cur_ptr, it_act, cur_ind, cur_var | {st.var}, uniform_path
+                                iter_env, iter_sym, iter_ub, _ = self._walk_stmts(
+                                    st.body, iter_env, iter_sym, iter_ub, iter_sum, cur_q, cur_ptr, it_act, cur_ind, cur_var | {st.var}, uniform_path
                                 )
                             for k, v in iter_env.items():
                                 if k != st.var:
+                                    if k in cur_env and cur_env[k] != v:
+                                        cur_ub = _ub_invalidate(cur_ub, k)
+                                        cur_sum = _sum_invalidate(cur_sum, k)
                                     cur_env[k] = _join_abs(cur_env.get(k, v), v, cur_act)
                             continue
 
@@ -1766,6 +2311,11 @@ class _KIRFootprintAnalyzer:
                         )
                         body_env = dict(cur_env)
                         body_sym = dict(cur_sym)
+                        body_ub = _ub_invalidate(cur_ub, st.var)
+                        body_sum = _sum_invalidate(cur_sum, st.var)
+                        for u, bnd in erel.items():
+                            if u != st.var:
+                                _ub_add(body_ub, st.var, u, bnd - 1)
                         body_env[st.var] = loop_var_val
                         body_sym[st.var] = loop_var_sym
                         # Filter active lanes to those that enter iteration 0 (`s_l < end_c`)
@@ -1775,18 +2325,45 @@ class _KIRFootprintAnalyzer:
                         )
                         if any(enter_act):
                             self._walk_stmts(
-                                st.body, body_env, body_sym, cur_q, cur_ptr, enter_act, cur_ind, cur_var | {st.var}, uniform_path
+                                st.body, body_env, body_sym, body_ub, body_sum, cur_q, cur_ptr, enter_act, cur_ind, cur_var | {st.var}, uniform_path
                             )
                         continue
 
+                    # 4. P0-5: Positive-strided loop with exact last reachable induction value!
                     if st_iv is not None and st_iv[0] > 0:
-                        loop_var_val = _AbsVal.interval(s_iv[0], e_iv[1] - 1)
+                        lo_reach = s_iv[0]
+                        hi_reach: Optional[int] = None
+                        if sv.kind == "lanes" and st_iv[0] == st_iv[1]:
+                            step_c = st_iv[0]
+                            ent_mask: List[bool] = []
+                            l_lo: Optional[int] = None
+                            l_hi: Optional[int] = None
+                            for is_a, lv in zip(cur_act, sv.lanes):
+                                if is_a and lv is not None and lv < e_iv[1]:
+                                    ent_mask.append(True)
+                                    last_l = lv + ((e_iv[1] - 1 - lv) // step_c) * step_c
+                                    l_lo = lv if l_lo is None else min(l_lo, lv)
+                                    l_hi = last_l if l_hi is None else max(l_hi, last_l)
+                                else:
+                                    ent_mask.append(False)
+                            enter_act = tuple(ent_mask)
+                            if not any(enter_act) or l_lo is None or l_hi is None:
+                                continue  # Empty entering domain (0 iterations)
+                            lo_reach, hi_reach = l_lo, l_hi
+                        else:
+                            hi_reach = _strided_loop_last_reachable(
+                                s_iv[0], s_iv[1], e_iv[1], st_iv[0], st_iv[1]
+                            )
+                            if hi_reach is None:
+                                continue  # Provably 0 iterations
+
+                        loop_var_val = _AbsVal.interval(lo_reach, hi_reach)
                         loop_var_sym = (
                             _SymTileAff(
                                 ssy.c_tx, ssy.c_ty, ssy.c_tz,
-                                s_iv[0], e_iv[1] - 1,
+                                lo_reach, hi_reach,
                                 period_elems=st_iv[0] if (st_iv[0] == st_iv[1] and (ssy.c_tx != 0 or ssy.c_ty != 0 or ssy.c_tz != 0)) else 0,
-                                upper_bound=e_iv[1] if e_iv[0] == e_iv[1] else None,
+                                upper_bound=hi_reach + 1,
                                 exact=ssy.exact and (ssy.c_tx == 0 and ssy.c_ty == 0 and ssy.c_tz == 0),
                             )
                             if ssy.exact
@@ -1801,25 +2378,39 @@ class _KIRFootprintAnalyzer:
 
                 body_env = dict(cur_env)
                 body_sym = dict(cur_sym)
+                body_ub = _ub_invalidate(cur_ub, st.var)
+                body_sum = _sum_invalidate(cur_sum, st.var)
+                # P0-5: Inside `for (j = ...; j < end; j += step)`, `j <= end - 1`,
+                # so for every `(u, B)` with `end + u <= B`, we have `j + u <= B - 1`!
+                if st_iv is not None and st_iv[0] > 0:
+                    for u, bnd in erel.items():
+                        if u != st.var:
+                            _ub_add(body_ub, st.var, u, bnd - 1)
                 body_env[st.var] = loop_var_val
                 body_sym[st.var] = loop_var_sym
-                out1, _, _ = self._walk_stmts(
-                    st.body, body_env, body_sym, cur_q, cur_ptr, cur_act, cur_ind, cur_var | {st.var}, uniform_path
+                out1, _, _, _ = self._walk_stmts(
+                    st.body, body_env, body_sym, body_ub, body_sum, cur_q, cur_ptr, enter_act, cur_ind, cur_var | {st.var}, uniform_path
                 )
                 changed = False
                 for k, v in out1.items():
                     if k != st.var and k in cur_env and v != cur_env[k]:
                         body_env[k] = _TOP
                         body_sym[k] = _SymTileAff.unknown()
+                        body_ub = _ub_invalidate(body_ub, k)
+                        body_sum = _sum_invalidate(body_sum, k)
+                        cur_env[k] = _TOP
+                        cur_sym[k] = _SymTileAff.unknown()
+                        cur_ub = _ub_invalidate(cur_ub, k)
+                        cur_sum = _sum_invalidate(cur_sum, k)
                         changed = True
                 if changed:
                     self._walk_stmts(
-                        st.body, body_env, body_sym, cur_q, cur_ptr, cur_act, cur_ind, cur_var | {st.var}, uniform_path
+                        st.body, body_env, body_sym, body_ub, body_sum, cur_q, cur_ptr, enter_act, cur_ind, cur_var | {st.var}, uniform_path
                     )
             elif isinstance(st, KStoreGmem):
-                self._eval_expr(st.val, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
-                off_v, off_sy, off_ind = self._eval_expr(
-                    st.offset_u64, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
+                self._eval_expr(st.val, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                off_v, off_sy, _, off_ind = self._eval_expr(
+                    st.offset_u64, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
                 )
                 self._record_access(
                     st.tensor,
@@ -1834,11 +2425,11 @@ class _KIRFootprintAnalyzer:
                     indirect=off_ind,
                 )
             elif isinstance(st, KVecLoadPack):
-                base_v, base_sy, bi = self._eval_expr(
-                    st.base_offset_u64, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
+                base_v, base_sy, _, bi = self._eval_expr(
+                    st.base_offset_u64, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
                 )
-                vi_v, vi_sy, vii = self._eval_expr(
-                    st.vec_idx, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
+                vi_v, vi_sy, _, vii = self._eval_expr(
+                    st.vec_idx, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
                 )
                 elem_off = _abs_binop("+", base_v, _abs_binop("*", vi_v, _AbsVal.const(st.vec_width), cur_act), cur_act)
                 elem_sy = _sym_add(base_sy, _sym_mul_const(vi_sy, st.vec_width))
@@ -1857,15 +2448,17 @@ class _KIRFootprintAnalyzer:
                 for dv in st.dst_vars:
                     cur_env[dv] = _TOP
                     cur_sym[dv] = _SymTileAff.unknown()
+                    cur_ub = _ub_invalidate(cur_ub, dv)
+                    cur_sum = _sum_invalidate(cur_sum, dv)
                     cur_ind.add(dv)
             elif isinstance(st, KVecStorePack):
                 for val_e in st.vals:
-                    self._eval_expr(val_e, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
-                base_v, base_sy, bi = self._eval_expr(
-                    st.base_offset_u64, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
+                    self._eval_expr(val_e, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                base_v, base_sy, _, bi = self._eval_expr(
+                    st.base_offset_u64, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
                 )
-                vi_v, vi_sy, vii = self._eval_expr(
-                    st.vec_idx, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
+                vi_v, vi_sy, _, vii = self._eval_expr(
+                    st.vec_idx, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path
                 )
                 elem_off = _abs_binop("+", base_v, _abs_binop("*", vi_v, _AbsVal.const(st.vec_width), cur_act), cur_act)
                 elem_sy = _sym_add(base_sy, _sym_mul_const(vi_sy, st.vec_width))
@@ -1882,39 +2475,41 @@ class _KIRFootprintAnalyzer:
                     indirect=(bi or vii),
                 )
             elif isinstance(st, KAsyncCopyG2S):
-                rv, _, _ = self._eval_expr(st.row_valid, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                rv, _, _, _ = self._eval_expr(st.row_valid, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                 copy_act, _ = self._split_active(rv, cur_act)
                 if any(copy_act):
-                    off_v, off_sy, off_ind = self._eval_expr(
-                        st.gmem_offset_u64, cur_env, cur_sym, cur_q, cur_ptr, copy_act, cur_ind, uniform_path
-                    )
-                    eb = max(1, int(dtype_nbytes(st.dtype)))
-                    span = max(1, 16 // eb)
-                    self._record_access(
-                        st.gmem_tensor,
-                        off_v,
-                        off_sy,
-                        is_write=False,
-                        is_atomic=False,
-                        active=copy_act,
-                        ptr_env=cur_ptr,
-                        uniform_path=uniform_path,
-                        span_elems=span,
-                        indirect=off_ind,
-                    )
+                    c_env, c_sym, c_ub, copy_act = self._refine_state_by_cond(st.row_valid, cur_env, cur_sym, cur_ub, cur_sum, copy_act, True)
+                    if any(copy_act):
+                        off_v, off_sy, _, off_ind = self._eval_expr(
+                            st.gmem_offset_u64, c_env, c_sym, c_ub, cur_sum, cur_q, cur_ptr, copy_act, cur_ind, uniform_path
+                        )
+                        eb = max(1, int(dtype_nbytes(st.dtype)))
+                        span = max(1, 16 // eb)
+                        self._record_access(
+                            st.gmem_tensor,
+                            off_v,
+                            off_sy,
+                            is_write=False,
+                            is_atomic=False,
+                            active=copy_act,
+                            ptr_env=cur_ptr,
+                            uniform_path=uniform_path,
+                            span_elems=span,
+                            indirect=off_ind,
+                        )
             elif isinstance(st, KStoreSmem):
-                self._eval_expr(st.val, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
-                self._eval_expr(st.idx_expr, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                self._eval_expr(st.val, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                self._eval_expr(st.idx_expr, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                 if st.slot_expr is not None:
-                    self._eval_expr(st.slot_expr, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                    self._eval_expr(st.slot_expr, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
             elif isinstance(st, (KMonoidInit, KMonoidCombine, KWarpReduce, KBlockReduce)):
                 for attr in ("state_vars", "dst_vars", "src_vars"):
                     for ex in getattr(st, attr, ()):
-                        self._eval_expr(ex, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                        self._eval_expr(ex, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
             elif isinstance(st, KAvx2DotAccum):
-                lo_v, lo_sy, li = self._eval_expr(st.lhs_offset_u64, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
-                ro_v, ro_sy, ri = self._eval_expr(st.rhs_offset_u64, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
-                kl_v, _, _ = self._eval_expr(st.k_len, cur_env, cur_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                lo_v, lo_sy, _, li = self._eval_expr(st.lhs_offset_u64, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                ro_v, ro_sy, _, ri = self._eval_expr(st.rhs_offset_u64, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                kl_v, _, _, _ = self._eval_expr(st.k_len, cur_env, cur_sym, cur_ub, cur_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                 kl_iv = _val_to_interval(kl_v, cur_act)
                 span = kl_iv[1] if (kl_iv is not None and kl_iv[1] > 0) else 1
                 if kl_iv is None:
@@ -1926,18 +2521,24 @@ class _KIRFootprintAnalyzer:
                 b_iv = _val_to_interval(cur_env.get(st.bound_dim, _TOP), cur_act)
                 scan_env = dict(cur_env)
                 scan_sym = dict(cur_sym)
+                scan_ub = _ub_invalidate(cur_ub, st.scan_var)
+                scan_sum = _sum_invalidate(cur_sum, st.scan_var)
                 scan_env[st.scan_var] = _AbsVal.interval(0, b_iv[1] - 1) if (b_iv is not None and b_iv[1] > 0) else _TOP
                 scan_sym[st.scan_var] = _SymTileAff.unknown()
-                self._walk_stmts(st.body_stmts, scan_env, scan_sym, cur_q, cur_ptr, cur_act, cur_ind, cur_var | {st.scan_var}, uniform_path)
+                self._walk_stmts(st.body_stmts, scan_env, scan_sym, scan_ub, scan_sum, cur_q, cur_ptr, cur_act, cur_ind, cur_var | {st.scan_var}, uniform_path)
                 for ie in st.input_exprs:
-                    self._eval_expr(ie, scan_env, scan_sym, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
+                    self._eval_expr(ie, scan_env, scan_sym, scan_ub, scan_sum, cur_q, cur_ptr, cur_act, cur_ind, uniform_path)
                 if st.epilogue_stmts:
                     ep_env = dict(cur_env)
                     ep_sym = dict(cur_sym)
+                    ep_ub = _ub_copy(cur_ub)
+                    ep_sum = dict(cur_sum)
                     if st.epilogue_var:
                         ep_env[st.epilogue_var] = scan_env[st.scan_var]
                         ep_sym[st.epilogue_var] = _SymTileAff.unknown()
-                    self._walk_stmts(st.epilogue_stmts, ep_env, ep_sym, cur_q, cur_ptr, cur_act, cur_ind, cur_var, uniform_path)
+                        ep_ub = _ub_invalidate(ep_ub, st.epilogue_var)
+                        ep_sum = _sum_invalidate(ep_sum, st.epilogue_var)
+                    self._walk_stmts(st.epilogue_stmts, ep_env, ep_sym, ep_ub, ep_sum, cur_q, cur_ptr, cur_act, cur_ind, cur_var, uniform_path)
             elif isinstance(st, (KDeclSmem, KCtaBarrier, KAsyncCommit, KAsyncWait, KTcMmaTile, KTcMmaGrid)):
                 pass
             else:
@@ -1948,12 +2549,12 @@ class _KIRFootprintAnalyzer:
                             is_write=bool(p.is_output or p.is_state), is_atomic=False,
                             active=cur_act, ptr_env=cur_ptr, uniform_path=uniform_path,
                         )
-        return cur_env, cur_sym, cur_act
+        return cur_env, cur_sym, cur_ub, cur_act
 
     def run(self) -> List[DerivedMemoryFootprint]:
         all_active = (True,) * self.num_lanes
         self._walk_stmts(
-            self.km.body, self.init_env, self.init_sym, {}, {}, all_active, set(), self.init_varying, ()
+            self.km.body, self.init_env, self.init_sym, {}, {}, {}, {}, all_active, set(), self.init_varying, ()
         )
         out: List[DerivedMemoryFootprint] = []
         for (pname, is_write, is_atomic), rec in sorted(self._accum.items()):
@@ -2688,4 +3289,499 @@ def prove_tile_local_locality(
     return FootprintProofResult(
         "inconclusive",
         (f"tile_local {prod_node.node_id}->{cons_node.node_id} ({buffer_name}): could not universally prove locality across {total} tiles",),
+    )
+
+
+# ============================================================================
+# Differential Concrete-vs-Abstract KIR Footprint Validator (P0-5)
+# ============================================================================
+
+@dataclass(frozen=True)
+class ConcreteFootprintValidationResult:
+    """Result of comparing concrete KIR memory execution against derived abstract footprints."""
+
+    sound: bool
+    concrete_oob_detected: bool
+    abstract_oob_detected: bool
+    missed_accesses: Tuple[str, ...] = ()
+    concrete_oob_accesses: Tuple[str, ...] = ()
+    abstract_oob_params: Tuple[str, ...] = ()
+    tiles_checked: int = 0
+    concrete_access_count: int = 0
+
+
+class _KIRConcreteAddressExecutor:
+    """Concrete per-thread KIR integer/address executor over a single CTA tile.
+
+    Executes all integer index expressions and control-flow exactly for every thread
+    `tid ∈ [0, threads_per_cta)` on concrete tile `(tx, ty, tz)`. When a branch condition
+    depends on runtime data/SMEM (unknown `None`), explores both branches soundly so
+    every concretely reachable memory access is observed.
+    """
+
+    def __init__(
+        self,
+        km: KernelModule,
+        node: MegaNode,
+        bmap: Dict[str, MegaBuffer],
+        phys_buf_ids: Dict[str, int],
+        dims: Dict[str, int],
+        tile_coords: Tuple[int, int, int],
+        grid_dims: Tuple[int, int, int],
+        *,
+        max_loop_iters: int = 100_000,
+    ) -> None:
+        self.km = km
+        self.node = node
+        self.bmap = bmap
+        self.phys_buf_ids = phys_buf_ids
+        self.dims = dims
+        self.tile_coords = (int(tile_coords[0]), int(tile_coords[1]), int(tile_coords[2]))
+        self.grid_dims = (
+            max(1, int(grid_dims[0])),
+            max(1, int(grid_dims[1])),
+            max(1, int(grid_dims[2])),
+        )
+        self.num_lanes = max(1, min(1024, int(km.launch.threads_per_cta or 128)))
+        self.max_loop_iters = max(1, int(max_loop_iters))
+
+        self.param_buf_info: Dict[str, Tuple[str, str, int, int, int, int]] = {}
+        for p in km.params:
+            if not p.shape:
+                continue
+            bind = node.output_bindings.get(p.name) if (p.is_output or p.is_state) else node.input_bindings.get(p.name)
+            if bind is None:
+                bind = node.input_bindings.get(p.name) or node.output_bindings.get(p.name)
+            if bind is None or bind.buffer not in bmap:
+                continue
+            buf = bmap[bind.buffer]
+            phys_name = buf.alias_of if buf.alias_of is not None else buf.name
+            phys_id = phys_buf_ids.get(phys_name, 0)
+            base = int(buf.alias_byte_offset) if buf.alias_of is not None else 0
+            if bind.byte_offset_expr and bind.byte_offset_expr != "0":
+                extra = _eval_dim_expr(bind.byte_offset_expr, dims)
+                if extra is not None:
+                    base += extra
+            sz = max(1, int(buf.num_bytes_concrete(dims)))
+            eb = max(1, int(dtype_nbytes(p.dtype)))
+            self.param_buf_info[p.name] = (buf.name, phys_name, phys_id, base, sz, eb)
+
+        self.base_env: Dict[str, Optional[int]] = {
+            "blockIdx.x": self.tile_coords[0],
+            "blockIdx.y": self.tile_coords[1],
+            "blockIdx.z": self.tile_coords[2],
+            "gridDim.x": self.grid_dims[0],
+            "gridDim.y": self.grid_dims[1],
+            "gridDim.z": self.grid_dims[2],
+            "blockDim.x": self.num_lanes,
+            "blockDim.y": 1,
+            "blockDim.z": 1,
+            "threadIdx.y": 0,
+            "threadIdx.z": 0,
+        }
+        for d in km.dim_args:
+            bound = node.dim_bindings.get(d, d)
+            self.base_env[d] = _eval_dim_expr(bound, dims)
+        for p in km.params:
+            if not p.shape:
+                sv = node.scalar_bindings.get(p.name)
+                self.base_env[p.name] = _eval_dim_expr(sv, dims) if sv is not None else None
+
+        # (param_name, is_write, is_atomic) -> list of (b0, b1)
+        self.accesses: Dict[Tuple[str, bool, bool], List[Tuple[int, int]]] = {}
+        # (param_name, is_write, is_atomic) -> list of OOB descriptions
+        self.oob_accesses: Dict[Tuple[str, bool, bool], List[str]] = {}
+        self.total_accesses = 0
+
+    def _record(
+        self,
+        tensor: str,
+        off: Optional[int],
+        *,
+        is_write: bool,
+        is_atomic: bool,
+        ptr_env: Dict[str, Tuple[str, Optional[int]]],
+        span_elems: int = 1,
+        tid: int = 0,
+    ) -> None:
+        base_tensor = tensor
+        full_off = off
+        if tensor in ptr_env:
+            base_tensor, ptr_off = ptr_env[tensor]
+            full_off = None if (ptr_off is None or off is None) else (ptr_off + off)
+        info = self.param_buf_info.get(base_tensor)
+        if info is None:
+            return
+        _, _, _, phys_base, buf_sz, elem_bytes = info
+        key = (base_tensor, is_write, is_atomic)
+        self.total_accesses += 1
+        if full_off is None:
+            return
+        span_b = max(1, span_elems) * elem_bytes
+        b0 = phys_base + full_off * elem_bytes
+        b1 = b0 + span_b
+        if full_off < 0 or b1 > phys_base + buf_sz:
+            self.oob_accesses.setdefault(key, []).append(
+                f"tile={self.tile_coords} tid={tid} param={base_tensor} write={is_write} "
+                f"elem_off={full_off} bytes=[{b0},{b1}) outside [{phys_base},{phys_base + buf_sz})"
+            )
+        else:
+            self.accesses.setdefault(key, []).append((b0, b1))
+
+    def _eval_expr(
+        self,
+        e: Optional[KExpr],
+        env: Dict[str, Optional[int]],
+        ptr_env: Dict[str, Tuple[str, Optional[int]]],
+        tid: int,
+    ) -> Optional[int]:
+        if e is None:
+            return None
+        if isinstance(e, KLit):
+            if isinstance(e.value, bool):
+                return 1 if e.value else 0
+            if isinstance(e.value, int):
+                return int(e.value)
+            if isinstance(e.value, float) and e.value.is_integer():
+                return int(e.value)
+            return None
+        if isinstance(e, KVar):
+            nm = e.name[5:].strip("() ") if e.name.startswith("(u64)") else e.name
+            return env.get(nm, None)
+        if isinstance(e, KArrayRef):
+            for ix in e.indices:
+                self._eval_expr(ix, env, ptr_env, tid)
+            return None
+        if isinstance(e, KUnOp):
+            v = self._eval_expr(e.arg, env, ptr_env, tid)
+            if e.op in ("u64", "i32", "f32"):
+                return v
+            if v is None:
+                return None
+            if e.op == "-":
+                return -v
+            if e.op == "!":
+                return 1 if v == 0 else 0
+            return None
+        if isinstance(e, KBinOp):
+            lv = self._eval_expr(e.lhs, env, ptr_env, tid)
+            if e.op == "&&" and lv == 0:
+                return 0
+            if e.op == "||" and lv is not None and lv != 0:
+                return 1
+            rv = self._eval_expr(e.rhs, env, ptr_env, tid)
+            if lv is None or rv is None:
+                return None
+            return _eval_scalar_int_binop(e.op, lv, rv)
+        if isinstance(e, KFma):
+            self._eval_expr(e.a, env, ptr_env, tid)
+            self._eval_expr(e.b, env, ptr_env, tid)
+            self._eval_expr(e.c, env, ptr_env, tid)
+            return None
+        if isinstance(e, KSelect):
+            cv = self._eval_expr(e.cond, env, ptr_env, tid)
+            if cv is not None:
+                return (
+                    self._eval_expr(e.true_val, env, ptr_env, tid)
+                    if cv != 0
+                    else self._eval_expr(e.false_val, env, ptr_env, tid)
+                )
+            self._eval_expr(e.true_val, env, ptr_env, tid)
+            self._eval_expr(e.false_val, env, ptr_env, tid)
+            return None
+        if isinstance(e, KSafeIdx):
+            av = self._eval_expr(e.expr, env, ptr_env, tid)
+            bv = self._eval_expr(e.bound_expr, env, ptr_env, tid)
+            if av is None or bv is None or bv <= 0:
+                return None
+            if e.op == "clamp_idx":
+                return 0 if av < 0 else (bv - 1 if av >= bv else av)
+            return av % bv
+        if isinstance(e, KLoadGmem):
+            off = self._eval_expr(e.offset_u64, env, ptr_env, tid)
+            self._record(
+                e.tensor, off, is_write=False, is_atomic=False, ptr_env=ptr_env,
+                span_elems=max(1, int(e.vec_width)), tid=tid,
+            )
+            return None
+        if isinstance(e, KLoadSmem):
+            if e.slot_expr is not None:
+                self._eval_expr(e.slot_expr, env, ptr_env, tid)
+            self._eval_expr(e.idx_expr, env, ptr_env, tid)
+            return None
+        if isinstance(e, KLetExpr):
+            sub_env = dict(env)
+            for nm, _dt, rhs in e.bindings:
+                sub_env[nm] = self._eval_expr(rhs, sub_env, ptr_env, tid)
+            return self._eval_expr(e.result, sub_env, ptr_env, tid)
+        if isinstance(e, KRand):
+            self._eval_expr(e.seed, env, ptr_env, tid)
+            self._eval_expr(e.stream, env, ptr_env, tid)
+            self._eval_expr(e.step, env, ptr_env, tid)
+            if e.bound_expr is not None:
+                self._eval_expr(e.bound_expr, env, ptr_env, tid)
+            return None
+        return None
+
+    def _walk_stmts(
+        self,
+        stmts: Sequence[KStmt],
+        env: Dict[str, Optional[int]],
+        ptr_env: Dict[str, Tuple[str, Optional[int]]],
+        tid: int,
+    ) -> Tuple[Dict[str, Optional[int]], bool]:
+        cur_env = dict(env)
+        cur_ptr = dict(ptr_env)
+        for st in stmts:
+            if isinstance(st, KDeclScalar):
+                cur_env[st.name] = self._eval_expr(st.init, cur_env, cur_ptr, tid) if st.init is not None else None
+            elif isinstance(st, KDeclPtr):
+                off = self._eval_expr(st.offset_u64, cur_env, cur_ptr, tid)
+                if st.base_tensor in cur_ptr:
+                    bt, bo = cur_ptr[st.base_tensor]
+                    cur_ptr[st.name] = (bt, None if (bo is None or off is None) else (bo + off))
+                else:
+                    cur_ptr[st.name] = (st.base_tensor, off)
+            elif isinstance(st, KDeclArray):
+                if st.init_val is not None:
+                    self._eval_expr(st.init_val, cur_env, cur_ptr, tid)
+            elif isinstance(st, KAssign):
+                rv = self._eval_expr(st.rhs, cur_env, cur_ptr, tid)
+                if isinstance(st.lhs, KVar):
+                    cur_env[st.lhs.name] = rv
+                elif isinstance(st.lhs, KArrayRef):
+                    for ix in st.lhs.indices:
+                        self._eval_expr(ix, cur_env, cur_ptr, tid)
+            elif isinstance(st, KEarlyReturn):
+                cv = self._eval_expr(st.cond, cur_env, cur_ptr, tid)
+                if cv is not None and cv != 0:
+                    return cur_env, True
+            elif isinstance(st, KIf):
+                cv = self._eval_expr(st.cond, cur_env, cur_ptr, tid)
+                if cv is not None:
+                    if cv != 0:
+                        cur_env, ret = self._walk_stmts(st.then_body, cur_env, cur_ptr, tid)
+                        if ret:
+                            return cur_env, True
+                    elif st.else_body:
+                        cur_env, ret = self._walk_stmts(st.else_body, cur_env, cur_ptr, tid)
+                        if ret:
+                            return cur_env, True
+                else:
+                    t_env, t_ret = self._walk_stmts(st.then_body, dict(cur_env), dict(cur_ptr), tid)
+                    if st.else_body:
+                        e_env, e_ret = self._walk_stmts(st.else_body, dict(cur_env), dict(cur_ptr), tid)
+                    else:
+                        e_env, e_ret = dict(cur_env), False
+                    if t_ret and e_ret:
+                        return cur_env, True
+                    if t_ret and not e_ret:
+                        cur_env = e_env
+                    elif e_ret and not t_ret:
+                        cur_env = t_env
+                    else:
+                        merged: Dict[str, Optional[int]] = {}
+                        for k in set(t_env.keys()) | set(e_env.keys()):
+                            merged[k] = t_env.get(k) if t_env.get(k) == e_env.get(k) else None
+                        cur_env = merged
+            elif isinstance(st, KLoop):
+                sv = self._eval_expr(st.start, cur_env, cur_ptr, tid)
+                ev = self._eval_expr(st.end, cur_env, cur_ptr, tid)
+                stv = self._eval_expr(st.step, cur_env, cur_ptr, tid)
+                if sv is None or ev is None or stv is None or stv == 0:
+                    continue
+                v = sv
+                iters = 0
+                while (v < ev if stv > 0 else v > ev) and iters < self.max_loop_iters:
+                    iter_env = dict(cur_env)
+                    iter_env[st.var] = v
+                    out_env, ret = self._walk_stmts(st.body, iter_env, cur_ptr, tid)
+                    for k, val in out_env.items():
+                        if k != st.var and k in cur_env:
+                            cur_env[k] = val
+                    if ret:
+                        return cur_env, True
+                    v += stv
+                    iters += 1
+            elif isinstance(st, KStoreGmem):
+                self._eval_expr(st.val, cur_env, cur_ptr, tid)
+                off = self._eval_expr(st.offset_u64, cur_env, cur_ptr, tid)
+                self._record(
+                    st.tensor, off, is_write=True, is_atomic=bool(st.is_atomic), ptr_env=cur_ptr,
+                    span_elems=max(1, int(st.vec_width)), tid=tid,
+                )
+            elif isinstance(st, KVecLoadPack):
+                bo = self._eval_expr(st.base_offset_u64, cur_env, cur_ptr, tid)
+                vi = self._eval_expr(st.vec_idx, cur_env, cur_ptr, tid)
+                off = None if (bo is None or vi is None) else (bo + vi * int(st.vec_width))
+                self._record(
+                    st.tensor, off, is_write=False, is_atomic=False, ptr_env=cur_ptr,
+                    span_elems=max(1, int(st.vec_width)), tid=tid,
+                )
+                for dv in st.dst_vars:
+                    cur_env[dv] = None
+            elif isinstance(st, KVecStorePack):
+                for val_e in st.vals:
+                    self._eval_expr(val_e, cur_env, cur_ptr, tid)
+                bo = self._eval_expr(st.base_offset_u64, cur_env, cur_ptr, tid)
+                vi = self._eval_expr(st.vec_idx, cur_env, cur_ptr, tid)
+                off = None if (bo is None or vi is None) else (bo + vi * int(st.vec_width))
+                self._record(
+                    st.tensor, off, is_write=True, is_atomic=False, ptr_env=cur_ptr,
+                    span_elems=max(1, int(st.vec_width)), tid=tid,
+                )
+            elif isinstance(st, KAsyncCopyG2S):
+                rv = self._eval_expr(st.row_valid, cur_env, cur_ptr, tid)
+                if rv is None or rv != 0:
+                    off = self._eval_expr(st.gmem_offset_u64, cur_env, cur_ptr, tid)
+                    eb = max(1, int(dtype_nbytes(st.dtype)))
+                    span = max(1, 16 // eb)
+                    self._record(
+                        st.gmem_tensor, off, is_write=False, is_atomic=False, ptr_env=cur_ptr,
+                        span_elems=span, tid=tid,
+                    )
+            elif isinstance(st, KStoreSmem):
+                self._eval_expr(st.val, cur_env, cur_ptr, tid)
+                self._eval_expr(st.idx_expr, cur_env, cur_ptr, tid)
+                if st.slot_expr is not None:
+                    self._eval_expr(st.slot_expr, cur_env, cur_ptr, tid)
+            elif isinstance(st, (KMonoidInit, KMonoidCombine, KWarpReduce, KBlockReduce)):
+                for attr in ("state_vars", "dst_vars", "src_vars"):
+                    for ex in getattr(st, attr, ()):
+                        self._eval_expr(ex, cur_env, cur_ptr, tid)
+            elif isinstance(st, KAvx2DotAccum):
+                lo = self._eval_expr(st.lhs_offset_u64, cur_env, cur_ptr, tid)
+                ro = self._eval_expr(st.rhs_offset_u64, cur_env, cur_ptr, tid)
+                kl = self._eval_expr(st.k_len, cur_env, cur_ptr, tid)
+                span = max(1, kl) if (kl is not None and kl > 0) else 1
+                self._record(st.lhs_tensor, lo, is_write=False, is_atomic=False, ptr_env=cur_ptr, span_elems=span, tid=tid)
+                self._record(st.rhs_tensor, ro, is_write=False, is_atomic=False, ptr_env=cur_ptr, span_elems=span, tid=tid)
+            elif isinstance(st, KTileScan):
+                bd = cur_env.get(st.bound_dim)
+                if bd is not None and bd > 0:
+                    for sv in range(bd):
+                        s_env = dict(cur_env)
+                        s_env[st.scan_var] = sv
+                        self._walk_stmts(st.body_stmts, s_env, cur_ptr, tid)
+                        for ie in st.input_exprs:
+                            self._eval_expr(ie, s_env, cur_ptr, tid)
+                        if st.epilogue_stmts:
+                            ep_env = dict(cur_env)
+                            if st.epilogue_var:
+                                ep_env[st.epilogue_var] = sv
+                            self._walk_stmts(st.epilogue_stmts, ep_env, cur_ptr, tid)
+            elif isinstance(st, (KDeclSmem, KCtaBarrier, KAsyncCommit, KAsyncWait, KTcMmaTile, KTcMmaGrid)):
+                pass
+        return cur_env, False
+
+    def run(self) -> Tuple[Dict[Tuple[str, bool, bool], Tuple[Tuple[int, int], ...]], Dict[Tuple[str, bool, bool], List[str]], int]:
+        for tid in range(self.num_lanes):
+            env = dict(self.base_env)
+            env["threadIdx.x"] = tid
+            self._walk_stmts(self.km.body, env, {}, tid)
+        coalesced = {k: _coalesce_intervals(ivs, max_segments=4096) for k, ivs in self.accesses.items()}
+        return coalesced, self.oob_accesses, self.total_accesses
+
+
+def verify_footprints_against_concrete_execution(
+    km: KernelModule,
+    node: MegaNode,
+    bmap: Dict[str, MegaBuffer],
+    phys_buf_ids: Dict[str, int],
+    dims: Dict[str, int],
+    grid_dims: Tuple[int, int, int],
+    *,
+    tile_coords_list: Optional[Sequence[Tuple[int, int, int]]] = None,
+    check_stage_footprint: bool = True,
+    max_loop_iters: int = 100_000,
+) -> ConcreteFootprintValidationResult:
+    """Differential concrete-vs-abstract soundness validator for KIR memory footprints.
+
+    Executes KIR memory address expressions concretely across all threads of each checked tile
+    and verifies:
+      1. Soundness (coverage): EVERY concretely accessed in-bounds byte `[b0, b1)` falls inside
+         the derived per-tile abstract footprint (and stage-wide footprint when enabled).
+      2. Soundness (OOB preservation): EVERY concretely out-of-bounds access causes the derived
+         abstract footprint for that `(param_name, is_write, is_atomic)` to set
+         `out_of_bounds_detected=True` (never suppressing a genuine OOB!).
+    """
+    gx, gy, gz = max(1, int(grid_dims[0])), max(1, int(grid_dims[1])), max(1, int(grid_dims[2]))
+    if tile_coords_list is None:
+        coords = [
+            (tx, ty, tz)
+            for tz in range(gz)
+            for ty in range(gy)
+            for tx in range(gx)
+        ]
+    else:
+        coords = [(int(c[0]), int(c[1]), int(c[2])) for c in tile_coords_list]
+
+    stage_by_key: Dict[Tuple[str, bool, bool], DerivedMemoryFootprint] = {}
+    abs_oob_params: Set[str] = set()
+    if check_stage_footprint:
+        for fp in derive_stage_memory_footprints(km, node, bmap, phys_buf_ids, dims, (gx, gy, gz)):
+            stage_by_key[(fp.param_name, fp.is_write, fp.is_atomic)] = fp
+            if fp.out_of_bounds_detected:
+                abs_oob_params.add(fp.param_name)
+
+    missed: List[str] = []
+    conc_oobs: List[str] = []
+    total_conc = 0
+
+    for c in coords:
+        tile_fps = derive_tile_memory_footprints(km, node, bmap, phys_buf_ids, dims, c, (gx, gy, gz))
+        tile_by_key: Dict[Tuple[str, bool, bool], DerivedMemoryFootprint] = {}
+        for fp in tile_fps:
+            tile_by_key[(fp.param_name, fp.is_write, fp.is_atomic)] = fp
+            if fp.out_of_bounds_detected:
+                abs_oob_params.add(fp.param_name)
+
+        ex = _KIRConcreteAddressExecutor(
+            km, node, bmap, phys_buf_ids, dims, c, (gx, gy, gz), max_loop_iters=max_loop_iters
+        )
+        conc_ivs_map, conc_oob_map, n_acc = ex.run()
+        total_conc += n_acc
+
+        for key, c_ivs in conc_ivs_map.items():
+            if not c_ivs:
+                continue
+            tfp = tile_by_key.get(key)
+            if tfp is None:
+                missed.append(f"tile={c} key={key}: abstract tile footprint missing concrete accesses {c_ivs[:4]}")
+            elif not _intervals_contained(c_ivs, tfp.intervals()):
+                missed.append(
+                    f"tile={c} key={key}: concrete bytes {c_ivs[:4]} not contained in abstract tile intervals {tfp.intervals()[:4]}"
+                )
+            if check_stage_footprint:
+                sfp = stage_by_key.get(key)
+                if sfp is None:
+                    missed.append(f"tile={c} key={key}: abstract stage footprint missing concrete accesses {c_ivs[:4]}")
+                elif not _intervals_contained(c_ivs, sfp.intervals()):
+                    missed.append(
+                        f"tile={c} key={key}: concrete bytes {c_ivs[:4]} not contained in abstract stage intervals {sfp.intervals()[:4]}"
+                    )
+
+        for key, oob_msgs in conc_oob_map.items():
+            conc_oobs.extend(oob_msgs)
+            tfp = tile_by_key.get(key)
+            if tfp is None or not tfp.out_of_bounds_detected:
+                missed.append(
+                    f"tile={c} key={key}: genuine concrete OOB NOT flagged in abstract tile footprint ({oob_msgs[0]})"
+                )
+            if check_stage_footprint:
+                sfp = stage_by_key.get(key)
+                if sfp is None or not sfp.out_of_bounds_detected:
+                    missed.append(
+                        f"tile={c} key={key}: genuine concrete OOB NOT flagged in abstract stage footprint ({oob_msgs[0]})"
+                    )
+
+    return ConcreteFootprintValidationResult(
+        sound=(len(missed) == 0),
+        concrete_oob_detected=(len(conc_oobs) > 0),
+        abstract_oob_detected=(len(abs_oob_params) > 0),
+        missed_accesses=tuple(missed),
+        concrete_oob_accesses=tuple(conc_oobs),
+        abstract_oob_params=tuple(sorted(abs_oob_params)),
+        tiles_checked=len(coords),
+        concrete_access_count=total_conc,
     )

@@ -45,16 +45,20 @@ inductive SchedMode where
 
 /-- Uniform CTA & resource envelope enforced across the linked megakernel. -/
 structure MegaEnvelopeSpec where
-  blockThreads     : Nat
-  maxRegs          : Nat
-  maxSmemBytes     : Nat
-  numCtas          : Nat
-  maxResidentCtas  : Nat
-  zeroSpill        : Bool
-  actualRegs       : Nat
-  actualSpillBytes : Nat
-  actualSmemBytes  : Nat
-  ptxasInspected   : Bool := true
+  blockThreads            : Nat
+  maxRegs                 : Nat
+  maxSmemBytes            : Nat
+  numCtas                 : Nat
+  maxResidentCtas         : Nat
+  zeroSpill               : Bool
+  actualRegs              : Nat
+  actualSpillBytes        : Nat
+  actualSmemBytes         : Nat
+  ptxasInspected          : Bool := true
+  -- P0-6: Full-CU device-function inspection, exact entry-symbol match, and zero helper device spills
+  allDeviceFuncsInspected : Bool := true
+  exactEntryMatched       : Bool := true
+  totalDeviceSpillBytes   : Nat  := 0
   deriving Repr, DecidableEq, BEq
 
 /-- Independently certified per-tile contract bound to `strict_v1`. -/
@@ -195,6 +199,9 @@ def checkTileCert (env : MegaEnvelopeSpec) (tc : TileCertRecord) : Bool :=
 /-- Check linked megakernel resource envelope compliance. -/
 def checkEnvelope (env : MegaEnvelopeSpec) (mode : SchedMode) (hasCrossCtaDep : Bool) : Bool :=
   env.ptxasInspected &&
+  env.allDeviceFuncsInspected &&
+  env.exactEntryMatched &&
+  (env.totalDeviceSpillBytes == 0) &&
   (env.blockThreads > 0) &&
   (env.blockThreads <= 1024) &&
   (env.numCtas > 0) &&
@@ -527,10 +534,15 @@ theorem memory_race_free_sound (cert : MegaCert)
     | inr hAB => exact Or.inl hAB
   | inr hBA => exact Or.inr hBA
 
-/-- Envelope compliance theorem: actual post-compile registers, spills, SMEM, and cooperative
-    residency (when static + cross-CTA deps) satisfy all hardware contract constraints. -/
+/-- Envelope compliance theorem: actual post-compile registers, spills, SMEM, full CU device-function
+    inspection, exact entry matching, zero helper-device spills, and cooperative residency
+    (when static + cross-CTA deps) satisfy all hardware contract constraints. -/
 theorem envelope_sound (cert : MegaCert)
     (hEnv : checkEnvelope cert.envelope cert.schedulingMode (cert.deps.any (fun e => !e.isTileLocal)) = true) :
+    cert.envelope.ptxasInspected = true ∧
+    cert.envelope.allDeviceFuncsInspected = true ∧
+    cert.envelope.exactEntryMatched = true ∧
+    cert.envelope.totalDeviceSpillBytes = 0 ∧
     cert.envelope.actualSmemBytes ≤ cert.envelope.maxSmemBytes ∧
     cert.envelope.actualRegs ≤ cert.envelope.maxRegs ∧
     (cert.envelope.zeroSpill = true → cert.envelope.actualSpillBytes = 0) ∧
@@ -539,8 +551,8 @@ theorem envelope_sound (cert : MegaCert)
       cert.envelope.numCtas ≤ cert.envelope.maxResidentCtas) := by
   unfold checkEnvelope at hEnv
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Bool.or_eq_true, Bool.not_eq_true'] at hEnv
-  rcases hEnv with ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hSmem⟩, hRegs⟩, hSpill⟩, hRes⟩
-  refine ⟨hSmem, hRegs, ?_, ?_⟩
+  rcases hEnv with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hPtx, hAllDev⟩, hEntry⟩, hDevSpill⟩, _⟩, _⟩, _⟩, hSmem⟩, hRegs⟩, hSpill⟩, hRes⟩
+  refine ⟨hPtx, hAllDev, hEntry, hDevSpill, hSmem, hRegs, ?_, ?_⟩
   · intro hZ
     cases hSpill with
     | inl hF => rw [hZ] at hF; cases hF
@@ -562,7 +574,7 @@ theorem envelope_sound (cert : MegaCert)
       2. Exact task coverage across all workers and layers;
       3. Deadlock-free forward progress (zero cycles in combined dependency + static worker order);
       4. Memory data-race freedom & scratch-arena lifetime separation;
-      5. Post-compilation resource envelope & cooperative residency compliance;
+      5. Post-compilation resource envelope, full CU inspection & cooperative residency compliance;
       6. Non-empty graph & emitted artefact SHA-256 bindings and monotonic counter epochs. -/
 theorem validateMegaEndToEnd_sound (cert : MegaCert)
     (hValid : validateMegaEndToEnd cert = true) :
@@ -580,7 +592,11 @@ theorem validateMegaEndToEnd_sound (cert : MegaCert)
     (∀ a ∈ cert.accesses, ∀ b ∈ cert.accesses,
       accessesConflict a b = true →
       isHBOrdered cert a.taskId b.taskId = true ∨ isHBOrdered cert b.taskId a.taskId = true) ∧
-    (cert.envelope.actualSmemBytes ≤ cert.envelope.maxSmemBytes ∧
+    (cert.envelope.ptxasInspected = true ∧
+      cert.envelope.allDeviceFuncsInspected = true ∧
+      cert.envelope.exactEntryMatched = true ∧
+      cert.envelope.totalDeviceSpillBytes = 0 ∧
+      cert.envelope.actualSmemBytes ≤ cert.envelope.maxSmemBytes ∧
       cert.envelope.actualRegs ≤ cert.envelope.maxRegs ∧
       (cert.envelope.zeroSpill = true → cert.envelope.actualSpillBytes = 0) ∧
       (cert.schedulingMode = .static →
@@ -778,24 +794,29 @@ structure SymFootprint where
 
 /-- Executable CUDA stage parsed directly from the actual emitted persistent `__global__` body. -/
 structure ParsedEmittedStage where
-  execOrder                : Nat
-  nodeId                   : String
-  opName                   : String
-  inLayerLoop              : Bool
-  tileLoopCoversAllTiles   : Bool
-  coordsMatchTileLin       : Bool
-  callArgsMatchGraph       : Bool
-  noSpuriousControlGuards  : Bool
-  fallbackKernelValid      : Bool
-  emittedWaits             : List (Nat × SymWaitMultKind) -- exact AST-verified `(counterId, waitMultKind)`!
-  emittedSignals           : List Nat                      -- `counterId` signaled unguarded after tile call!
+  execOrder                       : Nat
+  nodeId                          : String
+  opName                          : String
+  inLayerLoop                     : Bool
+  tileLoopCoversAllTiles          : Bool
+  coordsMatchTileLin              : Bool
+  callArgsMatchGraph              : Bool
+  noSpuriousControlGuards         : Bool
+  fallbackKernelValid             : Bool
+  emittedWaits                    : List (Nat × SymWaitMultKind) -- exact AST-verified `(counterId, waitMultKind)`!
+  emittedSignals                  : List Nat                      -- `counterId` signaled unguarded after tile call!
   -- P1-9: Parsed CTA-local SMEM handoff verification fields
-  emittedSmemHandoffOffs   : List Nat := []
-  emittedPostTileBarrier   : Bool := true
+  emittedSmemHandoffOffs          : List Nat := []
+  emittedPostTileBarrier          : Bool := true
   -- P1-10: Parsed DAG-wide ready-queue / work-steal stage fields
-  emittedReadyQueuePublish : List Nat := []
-  emittedReleaseFence      : Bool := true
-  fusionGroupId            : Nat := 0
+  emittedReadyQueuePublish        : List Nat := []
+  emittedReleaseFence             : Bool := true
+  fusionGroupId                   : Nat := 0
+  -- P0-3: Emitted early-exit freedom, launch geometry, tile-claim completeness & scheduler transition checks
+  emittedNoEarlyExit              : Bool := true
+  emittedLaunchGeomValid          : Bool := true
+  emittedTileClaimComplete        : Bool := true
+  emittedSchedulerTransitionValid : Bool := true
   deriving Repr, DecidableEq, BEq
 
 /-- P1-10: Single fusion group entry in the DAG-wide ready-queue / work-steal scheduler. -/
@@ -840,28 +861,38 @@ structure SymLayerLoopSpec where
 
 /-- P2-12: Explicit mutable-buffer & version-transition contract (read-before-write / RAW / WAW). -/
 structure SymMutableBufferSpec where
-  physBufId           : Nat
-  isWeightOrInput     : Bool
-  explicitMutable     : Bool
-  emittedNonConstAbi  : Bool
-  writers             : List (Nat × Nat)   -- (nodeIdx, writtenVersion)
-  readers             : List (Nat × Nat)   -- (nodeIdx, readVersion)
-  inPlaceSameTileSafe : Bool               -- true iff any same-node (read v, write v+1) has identical tile footprints
+  physBufId                   : Nat
+  isWeightOrInput             : Bool
+  explicitMutable             : Bool
+  emittedNonConstAbi          : Bool
+  writers                     : List (Nat × Nat)   -- (nodeIdx, writtenVersion)
+  readers                     : List (Nat × Nat)   -- (nodeIdx, readVersion)
+  inPlaceSameTileSafe         : Bool               -- true iff any same-node (read v, write v+1) has identical tile footprints
+  -- P0-1: In-place thread-ownership, restrict-aliasing & snapshot-barrier safety
+  inPlaceThreadOwnershipSafe  : Bool := true
+  inPlaceNoAliasedRestrict    : Bool := true
+  inPlaceSnapshotBarrierValid : Bool := true
   deriving Repr, DecidableEq, BEq
 
 /-- P2-12: Bounded heterogeneous parameter-table loop (`for (int p_idx = 0; p_idx < NUM_PARAMS; ++p_idx)`). -/
 structure SymParamTableLoopSpec where
-  loopIdx                   : Nat
-  numParams                 : Nat
-  bodyNodeIndices           : List Nat
-  tablePhysBufIds           : List Nat
-  lengthsPhysBufId          : Nat
-  entriesPairwiseDisjoint   : Bool
-  emittedLoopPresent        : Bool
-  emittedLengthBoundGuard   : Bool
-  emittedNullEntryGuard     : Bool
-  emittedTableIndexingValid : Bool
-  emittedHostValidation     : Bool
+  loopIdx                       : Nat
+  numParams                     : Nat
+  bodyNodeIndices               : List Nat
+  tablePhysBufIds               : List Nat
+  lengthsPhysBufId              : Nat
+  entriesPairwiseDisjoint       : Bool
+  emittedLoopPresent            : Bool
+  emittedLengthBoundGuard       : Bool
+  emittedNullEntryGuard         : Bool
+  emittedTableIndexingValid     : Bool
+  emittedHostValidation         : Bool
+  -- P0-2: Parameter-table grid ceil-division, lengths capacity, runtime disjointness, overflow & no-skip guards
+  emittedGridCeilComplete       : Bool := true
+  emittedLengthsCapacityChecked : Bool := true
+  emittedRuntimeDisjointChecked : Bool := true
+  emittedOverflowGuarded        : Bool := true
+  emittedNoParamSkipContinue    : Bool := true
   deriving Repr, DecidableEq, BEq
 
 /-- Complete compact O(|V| + |E|) symbolic megakernel certificate binding BOTH the graph
@@ -946,7 +977,11 @@ def checkSymStagesAndParsedCuda (cert : SymbolicMegaCert) : Bool :=
        ps.coordsMatchTileLin &&
        ps.callArgsMatchGraph &&
        ps.noSpuriousControlGuards &&
-       ps.fallbackKernelValid
+       ps.fallbackKernelValid &&
+       ps.emittedNoEarlyExit &&
+       ps.emittedLaunchGeomValid &&
+       ps.emittedTileClaimComplete &&
+       ps.emittedSchedulerTransitionValid
      | none => false)) &&
   -- No duplicate nodeIds in parsedStages
   cert.parsedStages.all (fun p1 =>
@@ -1132,16 +1167,45 @@ def checkSymSmemHandoff (cert : SymbolicMegaCert) : Bool :=
         else
           true))
 
+/-- Computable boolean duplicate-freeness checker (`listNodup xs = true ↔ xs.Nodup`). -/
+def listNodup {α : Type} [BEq α] : List α → Bool
+  | []      => true
+  | x :: xs => !(xs.contains x) && listNodup xs
+
+theorem listNodup_iff_nodup {α : Type} [BEq α] [LawfulBEq α] (xs : List α) :
+    listNodup xs = true ↔ xs.Nodup := by
+  induction xs with
+  | nil =>
+    simp [listNodup]
+  | cons x xs ih =>
+    simp only [listNodup, Bool.and_eq_true, Bool.not_eq_true', List.nodup_cons, ih]
+    constructor
+    · rintro ⟨hNotCont, hNodup⟩
+      refine ⟨?_, hNodup⟩
+      intro hMem
+      have hC : xs.contains x = true := List.contains_iff_mem.mpr hMem
+      rw [hC] at hNotCont
+      cases hNotCont
+    · rintro ⟨hNotMem, hNodup⟩
+      refine ⟨?_, hNodup⟩
+      cases hC : xs.contains x with
+      | false => rfl
+      | true => exact absurd (List.contains_iff_mem.mp hC) hNotMem
+
 def lookupRQGroup (groups : List SymReadyQueueGroup) (gid : Nat) : Option SymReadyQueueGroup :=
   groups.find? (fun g => g.groupId == gid)
 
-/-- P1-10: Validate unified DAG-wide ready-queue (`dynamicReady`) and distinct per-CTA
+/-- P1-10 & P0-4: Validate unified DAG-wide ready-queue (`dynamicReady`) and distinct per-CTA
     local-deque + victim-stealing (`workSteal`) scheduler invariants:
     1. Bounded queue capacity (`numGroups <= queueCap`).
-    2. Acyclic fusion-group DAG via strict rank witness (`rank[p] < rank[g]`).
-    3. Exact in-degree publication (`emittedInDegree == predGroups.length`, every predecessor
-       declares `g` in `succGroups`, release fence + unique atomic claim on every group).
-    4. Distinct `workSteal` structure (`isWorkSteal`, `wsLanes >= 1`, `hasDistinctWorkStealLoop`). -/
+    2. Duplicate-free group IDs (`0..numGroups-1` exact bijection) and duplicate-free,
+       self-loop-free adjacency lists (`predGroups`, `succGroups`).
+    3. Acyclic fusion-group DAG via strict rank witness (`rank[p] < rank[g]`).
+    4. Exact reciprocal edge multiplicity (`p ∈ g.predGroups ↔ g.groupId ∈ gp.succGroups`)
+       and exact in-degree / successor count publication (`initInDegree == predGroups.length`,
+       `emittedInDegree == predGroups.length`, `emittedSuccCount == succGroups.length`,
+       release fence + unique atomic claim on every group).
+    5. Distinct `workSteal` structure (`isWorkSteal`, `wsLanes >= 1`, `hasDistinctWorkStealLoop`). -/
 def checkSymReadyQueue (cert : SymbolicMegaCert) : Bool :=
   match cert.readyQueueSpec with
   | none =>
@@ -1159,24 +1223,33 @@ def checkSymReadyQueue (cert : SymbolicMegaCert) : Bool :=
        !rqs.isWorkSteal
      else
        true) &&
+    -- Duplicate-free group IDs
+    listNodup (rqs.groups.map (·.groupId)) &&
     -- Every group ID 0..numGroups-1 is present
     (List.range rqs.numGroups).all (fun i => rqs.groups.any (fun g => g.groupId == i)) &&
-    -- Group-level DAG publication, release fence, unique tile claim & strict rank witness
+    -- Group-level DAG publication, duplicate-free & self-loop-free adjacency, release fence,
+    -- unique tile claim & strict rank witness
     rqs.groups.all (fun g =>
       (g.groupId < rqs.numGroups) &&
+      listNodup g.predGroups &&
+      listNodup g.succGroups &&
+      !(g.predGroups.contains g.groupId) &&
+      !(g.succGroups.contains g.groupId) &&
       (g.initInDegree == g.predGroups.length) &&
       (g.emittedInDegree == g.predGroups.length) &&
       (g.emittedSuccCount == g.succGroups.length) &&
       g.emittedHasFence &&
       g.emittedUniqueClaim &&
-      -- Every predecessor `p` exists in `rqs.groups`, publishes `g` in `p.succGroups`, and has rank[p] < rank[g]
+      -- Every predecessor `p` exists in `rqs.groups`, is != g.groupId, publishes `g` in `p.succGroups`, and has rank[p] < rank[g]
       g.predGroups.all (fun p =>
+        (p != g.groupId) &&
         match lookupRQGroup rqs.groups p, rankOf rqs.groupRanks p, rankOf rqs.groupRanks g.groupId with
         | some gp, some rp, some rg =>
           gp.succGroups.contains g.groupId && (rp < rg)
         | _, _, _ => false) &&
-      -- Every successor `s` exists in `rqs.groups`, lists `g` in `s.predGroups`, and has rank[g] < rank[s]
+      -- Every successor `s` exists in `rqs.groups`, is != g.groupId, lists `g` in `s.predGroups`, and has rank[g] < rank[s]
       g.succGroups.all (fun s =>
+        (s != g.groupId) &&
         match lookupRQGroup rqs.groups s, rankOf rqs.groupRanks g.groupId, rankOf rqs.groupRanks s with
         | some gs, some rg, some rs =>
           gs.predGroups.contains g.groupId && (rg < rs)
@@ -1184,8 +1257,9 @@ def checkSymReadyQueue (cert : SymbolicMegaCert) : Bool :=
     -- At least one initially ready group (`initInDegree == 0`) guarantees immediate non-empty start
     rqs.groups.any (fun g => g.initInDegree == 0)
 
-/-- P2-12: Validate explicit buffer mutability, non-const ABI correspondence, and
-    strict version-transition happens-before ordering (RAW, WAR, WAW, and same-node in-place safety). -/
+/-- P2-12 & P0-1: Validate explicit buffer mutability, non-const ABI correspondence, and
+    strict version-transition happens-before ordering (RAW, WAR, WAW, and same-node in-place
+    thread-ownership / restrict-aliasing / snapshot-barrier safety). -/
 def checkSymMutableBuffers (cert : SymbolicMegaCert) : Bool :=
   cert.mutableBuffers.all (fun mb =>
     if mb.writers.isEmpty then
@@ -1196,7 +1270,11 @@ def checkSymMutableBuffers (cert : SymbolicMegaCert) : Bool :=
       mb.writers.all (fun w =>
         mb.readers.all (fun r =>
           if w.1 == r.1 then
-            (r.2 < w.2) && mb.inPlaceSameTileSafe
+            (r.2 < w.2) &&
+            mb.inPlaceSameTileSafe &&
+            mb.inPlaceThreadOwnershipSafe &&
+            mb.inPlaceNoAliasedRestrict &&
+            mb.inPlaceSnapshotBarrierValid
           else if r.2 < w.2 then
             isSymHBOrdered cert r.1 w.1
           else
@@ -1211,9 +1289,10 @@ def checkSymMutableBuffers (cert : SymbolicMegaCert) : Bool :=
           else
             true)))
 
-/-- P2-12: Validate bounded heterogeneous parameter-table loops (`for p_idx in 0..NUM_PARAMS`),
-    verifying positive loop bound, non-aliasing table entries, emitted length/null/indexing/host guards,
-    disjointness from `layerLoops`, and immutability of `lengthsPhysBufId` during loop execution. -/
+/-- P2-12 & P0-2: Validate bounded heterogeneous parameter-table loops (`for p_idx in 0..NUM_PARAMS`),
+    verifying positive loop bound, non-aliasing table entries, emitted length/null/indexing/host/
+    grid-ceil/capacity/runtime-disjoint/overflow/no-skip guards, disjointness from `layerLoops`,
+    and immutability of `lengthsPhysBufId` during loop execution. -/
 def checkSymParamTableLoops (cert : SymbolicMegaCert) : Bool :=
   cert.paramTableLoops.all (fun pt =>
     (pt.numParams > 0) &&
@@ -1225,6 +1304,11 @@ def checkSymParamTableLoops (cert : SymbolicMegaCert) : Bool :=
     pt.emittedNullEntryGuard &&
     pt.emittedTableIndexingValid &&
     pt.emittedHostValidation &&
+    pt.emittedGridCeilComplete &&
+    pt.emittedLengthsCapacityChecked &&
+    pt.emittedRuntimeDisjointChecked &&
+    pt.emittedOverflowGuarded &&
+    pt.emittedNoParamSkipContinue &&
     pt.bodyNodeIndices.all (fun nIdx =>
       (lookupSymStage cert.stages nIdx).isSome &&
       cert.layerLoops.all (fun lp => !lp.bodyNodeIndices.contains nIdx)) &&
@@ -1358,7 +1442,11 @@ theorem sym_stages_grid_and_guards_sound (cert : SymbolicMegaCert)
         ps.coordsMatchTileLin = true ∧
         ps.callArgsMatchGraph = true ∧
         ps.noSpuriousControlGuards = true ∧
-        ps.fallbackKernelValid = true := by
+        ps.fallbackKernelValid = true ∧
+        ps.emittedNoEarlyExit = true ∧
+        ps.emittedLaunchGeomValid = true ∧
+        ps.emittedTileClaimComplete = true ∧
+        ps.emittedSchedulerTransitionValid = true := by
   unfold checkSymStagesAndParsedCuda at hSt
   have h1 := Bool.and_eq_true_iff.mp hSt
   have h2 := Bool.and_eq_true_iff.mp h1.1
@@ -1373,8 +1461,8 @@ theorem sym_stages_grid_and_guards_sound (cert : SymbolicMegaCert)
   | some ps =>
     rw [hLk] at hPS
     simp only [Bool.and_eq_true, beq_iff_eq] at hPS
-    rcases hPS with ⟨⟨⟨⟨⟨⟨_, _⟩, hCov⟩, hCoord⟩, hArgs⟩, hGuard⟩, hFb⟩
-    exact ⟨ps, rfl, hCov, hCoord, hArgs, hGuard, hFb⟩
+    rcases hPS with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hCov⟩, hCoord⟩, hArgs⟩, hGuard⟩, hFb⟩, hNoEarly⟩, hGeom⟩, hClaim⟩, hSched⟩
+    exact ⟨ps, rfl, hCov, hCoord, hArgs, hGuard, hFb, hNoEarly, hGeom, hClaim, hSched⟩
 
 /-- Executable Synchronization Placement & Universal `tile_local` Locality Theorem (P0-2, P0-3, P0-4, P1-10). -/
 theorem sym_all_edges_sync_and_locality_sound (cert : SymbolicMegaCert)
@@ -1588,19 +1676,56 @@ private theorem lookupRQGroup_mem {groups : List SymReadyQueueGroup} {gid : Nat}
   have hPred := List.find?_some h
   exact ⟨hMem, beq_iff_eq.mp hPred⟩
 
+private theorem rq_group_unique_of_nodup {groups : List SymReadyQueueGroup}
+    (hNodup : (groups.map (·.groupId)).Nodup)
+    {g1 g2 : SymReadyQueueGroup} (h1 : g1 ∈ groups) (h2 : g2 ∈ groups)
+    (hEq : g1.groupId = g2.groupId) : g1 = g2 := by
+  induction groups with
+  | nil => cases h1
+  | cons hd tl ih =>
+    simp only [List.map_cons, List.nodup_cons, List.mem_map] at hNodup
+    rcases hNodup with ⟨hNotIn, hTlNodup⟩
+    rcases List.mem_cons.mp h1 with rfl | h1Tl
+    · rcases List.mem_cons.mp h2 with rfl | h2Tl
+      · rfl
+      · exact absurd ⟨g2, h2Tl, hEq.symm⟩ hNotIn
+    · rcases List.mem_cons.mp h2 with rfl | h2Tl
+      · exact absurd ⟨g1, h1Tl, hEq⟩ hNotIn
+      · exact ih hTlNodup h1Tl h2Tl
+
+private theorem lookupRQGroup_of_mem_nodup {groups : List SymReadyQueueGroup}
+    (hNodup : (groups.map (·.groupId)).Nodup)
+    {g : SymReadyQueueGroup} (hMem : g ∈ groups) :
+    lookupRQGroup groups g.groupId = some g := by
+  cases hLk : lookupRQGroup groups g.groupId with
+  | none =>
+    unfold lookupRQGroup at hLk
+    have hNeg := List.find?_eq_none.mp hLk g hMem
+    exact absurd (beq_self_eq_true g.groupId) hNeg
+  | some g' =>
+    have ⟨hMem', hId'⟩ := lookupRQGroup_mem hLk
+    have hEq := rq_group_unique_of_nodup hNodup hMem' hMem hId'
+    rw [hEq]
+
 private theorem rq_group_preds_rank_lt (rqs : SymReadyQueueSpec)
     (hGroups : rqs.groups.all (fun g =>
       (g.groupId < rqs.numGroups) &&
+      listNodup g.predGroups &&
+      listNodup g.succGroups &&
+      !(g.predGroups.contains g.groupId) &&
+      !(g.succGroups.contains g.groupId) &&
       (g.initInDegree == g.predGroups.length) &&
       (g.emittedInDegree == g.predGroups.length) &&
       (g.emittedSuccCount == g.succGroups.length) &&
       g.emittedHasFence &&
       g.emittedUniqueClaim &&
       g.predGroups.all (fun p =>
+        (p != g.groupId) &&
         match lookupRQGroup rqs.groups p, rankOf rqs.groupRanks p, rankOf rqs.groupRanks g.groupId with
         | some gp, some rp, some rg => gp.succGroups.contains g.groupId && (rp < rg)
         | _, _, _ => false) &&
       g.succGroups.all (fun s =>
+        (s != g.groupId) &&
         match lookupRQGroup rqs.groups s, rankOf rqs.groupRanks g.groupId, rankOf rqs.groupRanks s with
         | some gs, some rg, some rs => gs.predGroups.contains g.groupId && (rg < rs)
         | _, _, _ => false)) = true) :
@@ -1610,7 +1735,7 @@ private theorem rq_group_preds_rank_lt (rqs : SymReadyQueueSpec)
   intro g hg p hp
   have hG := List.all_eq_true.mp hGroups g hg
   simp only [Bool.and_eq_true] at hG
-  have hPredAll := List.all_eq_true.mp hG.1.2 p hp
+  have hPredAll := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp hG.1.2 p hp)).2
   cases hLk : lookupRQGroup rqs.groups p with
   | none => rw [hLk] at hPredAll; cases hPredAll
   | some gp =>
@@ -1654,14 +1779,489 @@ private theorem rq_reachable_by_rank (rqs : SymReadyQueueSpec)
     rw [← hgpId]
     exact ih gp hgpMem hgpLe
 
-/-- P1-10: Machine-Checked Ready-Queue & Work-Steal Deadlock-Freedom and Completeness Theorem.
+-- ============================================================================
+-- P0-4: Executable Operational Ready-Queue / Work-Steal Scheduler Semantics
+--       & Machine-Checked Exact-Counter / Progress / Finite-Completion Proofs
+-- ============================================================================
+
+/-- Operational execution state of the ready-queue / work-steal DAG scheduler. -/
+structure RQExecState where
+  executed : List Nat
+  remInDeg : Nat → Nat
+
+/-- Initial operational state: no groups executed yet, each group's remaining in-degree
+    initialized to its declared `initInDegree`. -/
+def rqInitState (rqs : SymReadyQueueSpec) : RQExecState := {
+  executed := [],
+  remInDeg := fun gid =>
+    match lookupRQGroup rqs.groups gid with
+    | some g => g.initInDegree
+    | none   => 0
+}
+
+/-- A fusion group `g` is ready to execute in state `st` iff it is valid (`g < numGroups`),
+    not yet executed, and its remaining in-degree counter has reached `0`. -/
+def rqReady (rqs : SymReadyQueueSpec) (st : RQExecState) (g : Nat) : Prop :=
+  g < rqs.numGroups ∧ g ∉ st.executed ∧ st.remInDeg g = 0
+
+/-- Operational transition when a CTA completes fusion group `u`:
+    records `u` in `executed` and atomically decrements `remInDeg v` by 1 for each
+    successor `v ∈ gu.succGroups`. -/
+def rqExecGroup (rqs : SymReadyQueueSpec) (st : RQExecState) (u : Nat) : RQExecState := {
+  executed := u :: st.executed,
+  remInDeg := fun v =>
+    match lookupRQGroup rqs.groups u with
+    | some gu => if gu.succGroups.contains v then st.remInDeg v - 1 else st.remInDeg v
+    | none    => st.remInDeg v
+}
+
+/-- Single operational scheduler step executing a ready fusion group `u`. -/
+inductive RQStep (rqs : SymReadyQueueSpec) : RQExecState → Nat → RQExecState → Prop where
+  | exec {st : RQExecState} {u : Nat} :
+      rqReady rqs st u →
+      RQStep rqs st u (rqExecGroup rqs st u)
+
+/-- Multi-step operational execution trace of the scheduler. -/
+inductive RQTrace (rqs : SymReadyQueueSpec) : RQExecState → List Nat → RQExecState → Prop where
+  | nil  (st : RQExecState) : RQTrace rqs st [] st
+  | cons {st st' st'' : RQExecState} {u : Nat} {us : List Nat} :
+      RQStep rqs st u st' →
+      RQTrace rqs st' us st'' →
+      RQTrace rqs st (u :: us) st''
+
+/-- P0-4: Valid `checkSymReadyQueue` guarantees duplicate-free group IDs, duplicate-free and
+    self-loop-free predecessor/successor lists, and exact reciprocal edge multiplicity
+    (`p ∈ g.predGroups ↔ g.groupId ∈ gp.succGroups`). -/
+theorem sym_ready_queue_nodup_and_reciprocal (cert : SymbolicMegaCert)
+    (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true) :
+    (rqs.groups.map (·.groupId)).Nodup ∧
+    (∀ g ∈ rqs.groups,
+      g.predGroups.Nodup ∧ g.succGroups.Nodup ∧
+      g.groupId ∉ g.predGroups ∧ g.groupId ∉ g.succGroups) ∧
+    (∀ g ∈ rqs.groups, ∀ gp ∈ rqs.groups, ∀ p,
+      gp.groupId = p → (p ∈ g.predGroups ↔ g.groupId ∈ gp.succGroups)) := by
+  unfold checkSymReadyQueue at hRQ
+  rw [hSpec] at hRQ
+  dsimp only at hRQ
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hRQ
+  rcases hRQ with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hIdNodupB⟩, _⟩, hGroups⟩, _⟩
+  have hIdNodup : (rqs.groups.map (·.groupId)).Nodup := (listNodup_iff_nodup _).mp hIdNodupB
+  refine ⟨hIdNodup, ?_, ?_⟩
+  · intro g hg
+    have hG := List.all_eq_true.mp hGroups g hg
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at hG
+    rcases hG with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hPNd⟩, hSNd⟩, hNoSelfP⟩, hNoSelfS⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    refine ⟨(listNodup_iff_nodup _).mp hPNd, (listNodup_iff_nodup _).mp hSNd, ?_, ?_⟩
+    · intro hMem
+      have hC := List.contains_iff_mem.mpr hMem
+      rw [hC] at hNoSelfP; cases hNoSelfP
+    · intro hMem
+      have hC := List.contains_iff_mem.mpr hMem
+      rw [hC] at hNoSelfS; cases hNoSelfS
+  · intro g hg gp hgp p hpId
+    have hG := List.all_eq_true.mp hGroups g hg
+    have hGP := List.all_eq_true.mp hGroups gp hgp
+    simp only [Bool.and_eq_true] at hG hGP
+    constructor
+    · intro hpMem
+      have hPred := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp hG.1.2 p hpMem)).2
+      have hLk : lookupRQGroup rqs.groups p = some gp := by
+        rw [← hpId]
+        exact lookupRQGroup_of_mem_nodup hIdNodup hgp
+      rw [hLk] at hPred
+      cases hRp : rankOf rqs.groupRanks p with
+      | none => rw [hRp] at hPred; cases hPred
+      | some rp =>
+        cases hRg : rankOf rqs.groupRanks g.groupId with
+        | none => rw [hRp, hRg] at hPred; cases hPred
+        | some rg =>
+          rw [hRp, hRg] at hPred
+          exact List.contains_iff_mem.mp (Bool.and_eq_true_iff.mp hPred).1
+    · intro hgMem
+      have hSucc := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp hGP.2 g.groupId hgMem)).2
+      have hLk : lookupRQGroup rqs.groups g.groupId = some g :=
+        lookupRQGroup_of_mem_nodup hIdNodup hg
+      rw [hLk] at hSucc
+      cases hRp : rankOf rqs.groupRanks gp.groupId with
+      | none => rw [hRp] at hSucc; cases hSucc
+      | some rp =>
+        cases hRg : rankOf rqs.groupRanks g.groupId with
+        | none => rw [hRp, hRg] at hSucc; cases hSucc
+        | some rg =>
+          rw [hRp, hRg] at hSucc
+          have hIn := List.contains_iff_mem.mp (Bool.and_eq_true_iff.mp hSucc).1
+          rw [hpId] at hIn
+          exact hIn
+
+private theorem filter_cons_not_mem_eq (xs executed : List Nat) (u : Nat)
+    (hNotIn : u ∉ xs) :
+    xs.filter (fun p => !(u :: executed).contains p) =
+    xs.filter (fun p => !executed.contains p) := by
+  induction xs with
+  | nil => rfl
+  | cons x tl ih =>
+    have hNe : x ≠ u := fun h => hNotIn (h ▸ List.mem_cons_self)
+    have hNotInTl : u ∉ tl := fun h => hNotIn (List.mem_cons_of_mem x h)
+    have hPred : (!(u :: executed).contains x) = (!executed.contains x) := by
+      simp [hNe]
+    simp only [List.filter_cons, hPred, ih hNotInTl]
+
+private theorem filter_cons_mem_length (xs executed : List Nat) (u : Nat)
+    (hNodup : xs.Nodup) (hIn : u ∈ xs) (hNotExec : u ∉ executed) :
+    (xs.filter (fun p => !(u :: executed).contains p)).length + 1 =
+    (xs.filter (fun p => !executed.contains p)).length := by
+  induction xs with
+  | nil => cases hIn
+  | cons x tl ih =>
+    rcases List.nodup_cons.mp hNodup with ⟨hNotInTl, hTlNodup⟩
+    rcases List.mem_cons.mp hIn with rfl | hInTl
+    · have hNotExecB : executed.contains u = false := by
+        cases hC : executed.contains u with
+        | false => rfl
+        | true => exact absurd (List.contains_iff_mem.mp hC) hNotExec
+      have hInConsB : (u :: executed).contains u = true := by
+        simp
+      rw [List.filter_cons, List.filter_cons, hInConsB, hNotExecB]
+      simp only [Bool.not_true, Bool.not_false, ↓reduceIte, Bool.false_eq_true, List.length_cons]
+      rw [filter_cons_not_mem_eq tl executed u hNotInTl]
+    · have hNe : x ≠ u := fun h => hNotInTl (h ▸ hInTl)
+      have hPred : (!(u :: executed).contains x) = (!executed.contains x) := by
+        simp [hNe]
+      rw [List.filter_cons, List.filter_cons, hPred]
+      have hSub := ih hTlNodup hInTl
+      cases hB : !executed.contains x with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        exact hSub
+      | true =>
+        simp only [↓reduceIte, List.length_cons]
+        omega
+
+private theorem range_filter_unexecuted_length (n : Nat) (xs : List Nat)
+    (hNodup : xs.Nodup) (hBound : ∀ x ∈ xs, x < n) :
+    ((List.range n).filter (fun g => !xs.contains g)).length + xs.length = n := by
+  induction xs with
+  | nil =>
+    have hAll : (List.range n).filter (fun _ => true) = List.range n := by
+      induction (List.range n) with
+      | nil => rfl
+      | cons a l ih => simp [ih]
+    simp only [List.contains_nil, Bool.not_false, List.length_nil, Nat.add_zero, hAll, List.length_range]
+  | cons x tl ih =>
+    rcases List.nodup_cons.mp hNodup with ⟨hNotInTl, hTlNodup⟩
+    have hxLt : x < n := hBound x List.mem_cons_self
+    have hTlBound : ∀ y ∈ tl, y < n := fun y hy => hBound y (List.mem_cons_of_mem x hy)
+    have hDec := filter_cons_mem_length (List.range n) tl x List.nodup_range (List.mem_range.mpr hxLt) hNotInTl
+    have hIh := ih hTlNodup hTlBound
+    simp only [List.length_cons]
+    omega
+
+/-- Operational state invariant preserved by every `RQStep` and `RQTrace`. -/
+private def RQStateInv (rqs : SymReadyQueueSpec) (st : RQExecState) : Prop :=
+  st.executed.Nodup ∧
+  (∀ x ∈ st.executed, x < rqs.numGroups) ∧
+  (∀ gv ∈ rqs.groups,
+    st.remInDeg gv.groupId = (gv.predGroups.filter (fun p => !st.executed.contains p)).length)
+
+private theorem rq_group_exists_of_lt (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true)
+    {gid : Nat} (hLt : gid < rqs.numGroups) :
+    ∃ g ∈ rqs.groups, g.groupId = gid := by
+  unfold checkSymReadyQueue at hRQ
+  rw [hSpec] at hRQ
+  dsimp only at hRQ
+  simp only [Bool.and_eq_true] at hRQ
+  have hRange := List.all_eq_true.mp hRQ.1.1.2 gid (List.mem_range.mpr hLt)
+  rcases List.any_eq_true.mp hRange with ⟨g, hgMem, hgId⟩
+  exact ⟨g, hgMem, beq_iff_eq.mp hgId⟩
+
+private theorem rq_init_inv (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true) :
+    RQStateInv rqs (rqInitState rqs) := by
+  have hRecip := sym_ready_queue_nodup_and_reciprocal cert rqs hSpec hRQ
+  have hIdNodup := hRecip.1
+  unfold checkSymReadyQueue at hRQ
+  rw [hSpec] at hRQ
+  dsimp only at hRQ
+  simp only [Bool.and_eq_true] at hRQ
+  have hGroups := List.all_eq_true.mp hRQ.1.2
+  refine ⟨List.nodup_nil, ?_, ?_⟩
+  · intro x hx; cases hx
+  · intro gv hgv
+    have hG := hGroups gv hgv
+    simp only [Bool.and_eq_true, beq_iff_eq] at hG
+    have hInitEq : gv.initInDegree = gv.predGroups.length := hG.1.1.1.1.1.1.2
+    have hLk : lookupRQGroup rqs.groups gv.groupId = some gv :=
+      lookupRQGroup_of_mem_nodup hIdNodup hgv
+    have hFiltTrue : gv.predGroups.filter (fun _ => true) = gv.predGroups := by
+      induction gv.predGroups with
+      | nil => rfl
+      | cons a l ih => simp [ih]
+    simp only [rqInitState, hLk, List.contains_nil, Bool.not_false, hFiltTrue, hInitEq]
+
+private theorem rq_step_preserves_inv (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true)
+    {st st' : RQExecState} {u : Nat}
+    (hInv : RQStateInv rqs st)
+    (hStep : RQStep rqs st u st') :
+    RQStateInv rqs st' := by
+  rcases hStep with ⟨hReady⟩
+  rcases hReady with ⟨huLt, huNotExec, _⟩
+  rcases hInv with ⟨hExecNodup, hExecBound, hInDeg⟩
+  have ⟨hIdNodup, hAdjNodup, hRecip⟩ := sym_ready_queue_nodup_and_reciprocal cert rqs hSpec hRQ
+  rcases rq_group_exists_of_lt cert rqs hSpec hRQ huLt with ⟨gu, hguMem, hguId⟩
+  have hLkU : lookupRQGroup rqs.groups u = some gu := by
+    rw [← hguId]
+    exact lookupRQGroup_of_mem_nodup hIdNodup hguMem
+  refine ⟨List.nodup_cons.mpr ⟨huNotExec, hExecNodup⟩, ?_, ?_⟩
+  · intro x hx
+    rcases List.mem_cons.mp hx with rfl | hxTl
+    · exact huLt
+    · exact hExecBound x hxTl
+  · intro gv hgv
+    simp only [rqExecGroup, hLkU]
+    have hVInDeg := hInDeg gv hgv
+    cases hSucc : gu.succGroups.contains gv.groupId with
+    | true =>
+      simp only [↓reduceIte, hVInDeg]
+      have hgInSucc : gv.groupId ∈ gu.succGroups := List.contains_iff_mem.mp hSucc
+      have huInPred : u ∈ gv.predGroups := (hRecip gv hgv gu hguMem u hguId).mpr hgInSucc
+      have hPNodup : gv.predGroups.Nodup := (hAdjNodup gv hgv).1
+      have hDec := filter_cons_mem_length gv.predGroups st.executed u hPNodup huInPred huNotExec
+      omega
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, hVInDeg]
+      have hgNotSucc : gv.groupId ∉ gu.succGroups := fun h => by
+        have hC := List.contains_iff_mem.mpr h
+        rw [hC] at hSucc; cases hSucc
+      have huNotPred : u ∉ gv.predGroups := fun h =>
+        hgNotSucc ((hRecip gv hgv gu hguMem u hguId).mp h)
+      rw [filter_cons_not_mem_eq gv.predGroups st.executed u huNotPred]
+
+private theorem rq_trace_preserves_inv (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true)
+    {st st' : RQExecState} {trace : List Nat}
+    (hInv : RQStateInv rqs st)
+    (hTrace : RQTrace rqs st trace st') :
+    RQStateInv rqs st' := by
+  induction hTrace with
+  | nil _ => exact hInv
+  | cons hStep _ ih => exact ih (rq_step_preserves_inv cert rqs hSpec hRQ hInv hStep)
+
+/-- P0-4: Exact In-Degree Counter Transition Invariant Theorem.
+    Along ANY valid operational execution trace from `rqInitState rqs`, for every group `gv`
+    (in particular every unexecuted group), `st.remInDeg gv.groupId` equals the exact number
+    of predecessors in `gv.predGroups` that have not yet completed execution! -/
+theorem rq_invariant_exact_indegree (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true)
+    {trace : List Nat} {st : RQExecState}
+    (hTrace : RQTrace rqs (rqInitState rqs) trace st) :
+    ∀ gv ∈ rqs.groups,
+      st.remInDeg gv.groupId = (gv.predGroups.filter (fun p => !st.executed.contains p)).length :=
+  (rq_trace_preserves_inv cert rqs hSpec hRQ (rq_init_inv cert rqs hSpec hRQ) hTrace).2.2
+
+/-- P0-4: Unique Execution Theorem.
+    No fusion group ever executes more than once along any valid operational trace. -/
+theorem rq_unique_execution (rqs : SymReadyQueueSpec)
+    {trace : List Nat} {st : RQExecState}
+    (hTrace : RQTrace rqs (rqInitState rqs) trace st) :
+    st.executed.Nodup := by
+  have hGen : ∀ {s s' : RQExecState} {tr : List Nat},
+      s.executed.Nodup → RQTrace rqs s tr s' → s'.executed.Nodup := by
+    intro s s' tr hNd hTr
+    induction hTr with
+    | nil _ => exact hNd
+    | cons hStep _ ih =>
+      rcases hStep with ⟨hReady⟩
+      exact ih (List.nodup_cons.mpr ⟨hReady.2.1, hNd⟩)
+  exact hGen List.nodup_nil hTrace
+
+/-- P0-4: Dependency-Ordering Theorem.
+    Whenever an operational step executes group `u`, EVERY predecessor `p ∈ gu.predGroups`
+    is guaranteed to have already completed (`p ∈ st.executed`). -/
+theorem rq_dependency_ordering (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true)
+    {trace : List Nat} {st st' : RQExecState} {u : Nat}
+    (hReach : RQTrace rqs (rqInitState rqs) trace st)
+    (hStep : RQStep rqs st u st') :
+    ∀ gu ∈ rqs.groups, gu.groupId = u → ∀ p ∈ gu.predGroups, p ∈ st.executed := by
+  rcases hStep with ⟨hReady⟩
+  have hInDeg := rq_invariant_exact_indegree cert rqs hSpec hRQ hReach
+  intro gu hgu hguId p hp
+  have hZero : (gu.predGroups.filter (fun q => !st.executed.contains q)).length = 0 := by
+    have hEq := hInDeg gu hgu
+    rw [hguId, hReady.2.2] at hEq
+    exact hEq.symm
+  have hNil : gu.predGroups.filter (fun q => !st.executed.contains q) = [] :=
+    List.eq_nil_of_length_eq_zero hZero
+  cases hC : st.executed.contains p with
+  | true => exact List.contains_iff_mem.mp hC
+  | false =>
+    have hInF : p ∈ gu.predGroups.filter (fun q => !st.executed.contains q) :=
+      List.mem_filter.mpr ⟨hp, by rw [hC]; rfl⟩
+    rw [hNil] at hInF
+    cases hInF
+
+private theorem rq_progress_by_rank (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true)
+    (st : RQExecState) (hInv : RQStateInv rqs st) :
+    ∀ k : Nat, ∀ g : Nat,
+      g < rqs.numGroups → g ∉ st.executed → totalRank rqs.groupRanks g ≤ k →
+      ∃ u, rqReady rqs st u := by
+  have hRQ' := hRQ
+  unfold checkSymReadyQueue at hRQ'
+  rw [hSpec] at hRQ'
+  dsimp only at hRQ'
+  simp only [Bool.and_eq_true] at hRQ'
+  have hGroups := hRQ'.1.2
+  have hPredRank := rq_group_preds_rank_lt rqs hGroups
+  intro k
+  induction k with
+  | zero =>
+    intro g hgLt hgNotExec hgRank
+    rcases rq_group_exists_of_lt cert rqs hSpec hRQ hgLt with ⟨gg, hggMem, hggId⟩
+    have hInDeg := hInv.2.2 gg hggMem
+    rw [hggId] at hInDeg
+    cases hFilt : gg.predGroups.filter (fun p => !st.executed.contains p) with
+    | nil =>
+      rw [hFilt] at hInDeg
+      exact ⟨g, hgLt, hgNotExec, hInDeg⟩
+    | cons p _ =>
+      have hpIn := List.mem_filter.mp (hFilt ▸ List.mem_cons_self)
+      have hRankLt := (hPredRank gg hggMem p hpIn.1).2
+      rw [hggId] at hRankLt
+      omega
+  | succ k ih =>
+    intro g hgLt hgNotExec hgRank
+    rcases rq_group_exists_of_lt cert rqs hSpec hRQ hgLt with ⟨gg, hggMem, hggId⟩
+    have hInDeg := hInv.2.2 gg hggMem
+    rw [hggId] at hInDeg
+    cases hFilt : gg.predGroups.filter (fun p => !st.executed.contains p) with
+    | nil =>
+      rw [hFilt] at hInDeg
+      exact ⟨g, hgLt, hgNotExec, hInDeg⟩
+    | cons p _ =>
+      have hpIn := List.mem_filter.mp (hFilt ▸ List.mem_cons_self)
+      rcases hPredRank gg hggMem p hpIn.1 with ⟨⟨gp, hgpMem, hgpId, _⟩, hRankLt⟩
+      have hpLt : p < rqs.numGroups := by
+        have hG := List.all_eq_true.mp hGroups gp hgpMem
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hG
+        rw [← hgpId]
+        exact hG.1.1.1.1.1.1.1.1.1.1.1
+      have hpNotExec : p ∉ st.executed := by
+        intro hMem
+        have hC := List.contains_iff_mem.mpr hMem
+        have hNot := hpIn.2
+        rw [hC] at hNot
+        cases hNot
+      rw [hggId] at hRankLt
+      exact ih p hpLt hpNotExec (by omega)
+
+/-- P0-4: Operational Progress (Deadlock-Freedom) Theorem.
+    In ANY reachable state where at least one group `g0 < rqs.numGroups` has not yet
+    executed, there EXISTS a ready group `u` (`rqReady rqs st u`), proved by descending
+    along strict topological ranks to a minimum-rank unexecuted group. -/
+theorem rq_operational_progress (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true)
+    {trace : List Nat} {st : RQExecState}
+    (hReach : RQTrace rqs (rqInitState rqs) trace st)
+    (hRem : ∃ g0, g0 < rqs.numGroups ∧ g0 ∉ st.executed) :
+    ∃ u, rqReady rqs st u := by
+  have hInv := rq_trace_preserves_inv cert rqs hSpec hRQ (rq_init_inv cert rqs hSpec hRQ) hReach
+  rcases hRem with ⟨g0, hg0Lt, hg0NotExec⟩
+  exact rq_progress_by_rank cert rqs hSpec hRQ st hInv
+    (totalRank rqs.groupRanks g0) g0 hg0Lt hg0NotExec (Nat.le_refl _)
+
+private theorem rq_finite_completion_from (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true) :
+    ∀ k : Nat, ∀ st : RQExecState,
+      RQStateInv rqs st →
+      st.executed.length + k = rqs.numGroups →
+      ∃ (trace : List Nat) (st_f : RQExecState),
+        trace.length = k ∧
+        RQTrace rqs st trace st_f ∧
+        (∀ g, g < rqs.numGroups → g ∈ st_f.executed) ∧
+        st_f.executed.Nodup := by
+  intro k
+  induction k with
+  | zero =>
+    intro st hInv hSum
+    have hLenEq : st.executed.length = rqs.numGroups := by omega
+    have hRemLen := range_filter_unexecuted_length rqs.numGroups st.executed hInv.1 hInv.2.1
+    have hFiltZero : ((List.range rqs.numGroups).filter (fun g => !st.executed.contains g)).length = 0 := by
+      omega
+    have hFiltNil : (List.range rqs.numGroups).filter (fun g => !st.executed.contains g) = [] :=
+      List.eq_nil_of_length_eq_zero hFiltZero
+    refine ⟨[], st, rfl, RQTrace.nil st, ?_, hInv.1⟩
+    intro g hgLt
+    cases hC : st.executed.contains g with
+    | true => exact List.contains_iff_mem.mp hC
+    | false =>
+      have hInF : g ∈ (List.range rqs.numGroups).filter (fun x => !st.executed.contains x) :=
+        List.mem_filter.mpr ⟨List.mem_range.mpr hgLt, by rw [hC]; rfl⟩
+      rw [hFiltNil] at hInF
+      cases hInF
+  | succ k ih =>
+    intro st hInv hSum
+    have hRemLen := range_filter_unexecuted_length rqs.numGroups st.executed hInv.1 hInv.2.1
+    have hFiltPos : ((List.range rqs.numGroups).filter (fun g => !st.executed.contains g)).length > 0 := by
+      omega
+    cases hFilt : (List.range rqs.numGroups).filter (fun g => !st.executed.contains g) with
+    | nil => rw [hFilt] at hFiltPos; cases hFiltPos
+    | cons g0 _ =>
+      have hg0Pair := List.mem_filter.mp (hFilt ▸ List.mem_cons_self)
+      have hg0Lt : g0 < rqs.numGroups := List.mem_range.mp hg0Pair.1
+      have hg0NotExec : g0 ∉ st.executed := by
+        intro hMem
+        have hC := List.contains_iff_mem.mpr hMem
+        have hN := hg0Pair.2
+        rw [hC] at hN; cases hN
+      rcases rq_progress_by_rank cert rqs hSpec hRQ st hInv
+          (totalRank rqs.groupRanks g0) g0 hg0Lt hg0NotExec (Nat.le_refl _) with ⟨u, hReady⟩
+      let st' := rqExecGroup rqs st u
+      have hStep : RQStep rqs st u st' := RQStep.exec hReady
+      have hInv' := rq_step_preserves_inv cert rqs hSpec hRQ hInv hStep
+      have hSum' : st'.executed.length + k = rqs.numGroups := by
+        simp only [st', rqExecGroup, List.length_cons]
+        omega
+      rcases ih st' hInv' hSum' with ⟨trace', st_f, hTrLen, hTr, hCov, hNd⟩
+      exact ⟨u :: trace', st_f, by simp [hTrLen], RQTrace.cons hStep hTr, hCov, hNd⟩
+
+/-- P0-4: Operational Finite Completion Theorem.
+    Starting from `rqInitState rqs`, there EXISTS a valid finite execution trace of exact
+    length `rqs.numGroups` reaching a final state `st_f` in which EVERY fusion group
+    `g < rqs.numGroups` has executed exactly once (`g ∈ st_f.executed` and `st_f.executed.Nodup`). -/
+theorem rq_finite_completion (cert : SymbolicMegaCert) (rqs : SymReadyQueueSpec)
+    (hSpec : cert.readyQueueSpec = some rqs)
+    (hRQ : checkSymReadyQueue cert = true) :
+    ∃ (trace : List Nat) (st_f : RQExecState),
+      trace.length = rqs.numGroups ∧
+      RQTrace rqs (rqInitState rqs) trace st_f ∧
+      (∀ g, g < rqs.numGroups → g ∈ st_f.executed) ∧
+      st_f.executed.Nodup :=
+  rq_finite_completion_from cert rqs hSpec hRQ rqs.numGroups (rqInitState rqs)
+    (rq_init_inv cert rqs hSpec hRQ) (by simp [rqInitState])
+
+/-- P1-10 & P0-4: Machine-Checked Ready-Queue & Work-Steal Deadlock-Freedom and Completeness Theorem.
     Whenever `checkSymReadyQueue cert = true` with `cert.readyQueueSpec = some rqs`:
       1. Bounded queue capacity (`rqs.numGroups ≤ rqs.queueCap`);
       2. Deadlock freedom (`∀ u, ¬ RQDepPath rqs u u` — no cyclic wait between fusion groups);
-      3. Completeness (`∀ g ∈ rqs.groups, RQReachableReady rqs g.groupId` — every group reaches ready
-         in finite steps via well-founded induction on `groupRanks`, even with `num_ctas = 1`!);
-      4. No consumer before producer + unique atomic tile claim + release fence on every group;
-      5. Distinct `work_steal` local-deque + victim-steal loop structure when `schedulingMode = .workSteal`. -/
+      3. Declarative completeness (`∀ g ∈ rqs.groups, RQReachableReady rqs g.groupId`);
+      4. Duplicate-free adjacency, exact in-degree/succ-count publication, release fence & unique tile claim;
+      5. Distinct `work_steal` local-deque + victim-steal loop structure when `schedulingMode = .workSteal`;
+      6. Operational finite completion: a valid finite `RQTrace` of exact length `rqs.numGroups`
+         completes every group `g < rqs.numGroups` with `st_f.executed.Nodup`. -/
 theorem sym_ready_queue_deadlock_free_and_complete (cert : SymbolicMegaCert)
     (rqs : SymReadyQueueSpec)
     (hSpec : cert.readyQueueSpec = some rqs)
@@ -1674,14 +2274,23 @@ theorem sym_ready_queue_deadlock_free_and_complete (cert : SymbolicMegaCert)
       g.emittedInDegree = g.predGroups.length ∧
       g.emittedSuccCount = g.succGroups.length ∧
       g.emittedHasFence = true ∧
-      g.emittedUniqueClaim = true) ∧
+      g.emittedUniqueClaim = true ∧
+      g.predGroups.Nodup ∧
+      g.succGroups.Nodup) ∧
     (cert.schedulingMode = .workSteal →
-      rqs.isWorkSteal = true ∧ rqs.wsLanes ≥ 1 ∧ rqs.hasDistinctWorkStealLoop = true) := by
+      rqs.isWorkSteal = true ∧ rqs.wsLanes ≥ 1 ∧ rqs.hasDistinctWorkStealLoop = true) ∧
+    (∃ (trace : List Nat) (st_f : RQExecState),
+      trace.length = rqs.numGroups ∧
+      RQTrace rqs (rqInitState rqs) trace st_f ∧
+      (∀ g, g < rqs.numGroups → g ∈ st_f.executed) ∧
+      st_f.executed.Nodup) := by
+  have hFin := rq_finite_completion cert rqs hSpec hRQ
+  have hAdj := (sym_ready_queue_nodup_and_reciprocal cert rqs hSpec hRQ).2.1
   unfold checkSymReadyQueue at hRQ
   rw [hSpec] at hRQ
   dsimp only at hRQ
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hRQ
-  rcases hRQ with ⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hCap⟩, _⟩, _⟩, hMode⟩, _⟩, hGroups⟩, _⟩
+  rcases hRQ with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, hCap⟩, _⟩, _⟩, hMode⟩, _⟩, _⟩, hGroups⟩, _⟩
   have hPredFull := rq_group_preds_rank_lt rqs hGroups
   have hEdgeLt : ∀ u v, RQDepEdge rqs u v → totalRank rqs.groupRanks u < totalRank rqs.groupRanks v := by
     intro u v ⟨gu, _, gv, hgvMem, _, hgvId, huPred, _⟩
@@ -1693,7 +2302,7 @@ theorem sym_ready_queue_deadlock_free_and_complete (cert : SymbolicMegaCert)
     induction hp with
     | single h => exact hEdgeLt _ _ h
     | step h _ ih => exact Nat.lt_trans (hEdgeLt _ _ h) ih
-  refine ⟨hCap, ?_, ?_, ?_, ?_⟩
+  refine ⟨hCap, ?_, ?_, ?_, ?_, hFin⟩
   · intro u hCyc
     exact Nat.lt_irrefl _ (hPathLt hCyc)
   · intro g hg
@@ -1707,8 +2316,9 @@ theorem sym_ready_queue_deadlock_free_and_complete (cert : SymbolicMegaCert)
   · intro g hg
     have hG := List.all_eq_true.mp hGroups g hg
     simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hG
-    rcases hG with ⟨⟨⟨⟨⟨⟨⟨_, hInit⟩, hEmIn⟩, hEmS⟩, hF⟩, hU⟩, _⟩, _⟩
-    exact ⟨hInit, hEmIn, hEmS, hF, hU⟩
+    rcases hG with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, hInit⟩, hEmIn⟩, hEmS⟩, hF⟩, hU⟩, _⟩, _⟩
+    have ⟨hPNd, hSNd, _, _⟩ := hAdj g hg
+    exact ⟨hInit, hEmIn, hEmS, hF, hU, hPNd, hSNd⟩
   · intro hWS
     rw [hWS] at hMode
     split at hMode
@@ -1741,11 +2351,12 @@ theorem sym_footprints_sound (cert : SymbolicMegaCert)
       | inr hAB => exact Or.inl hAB
     | inr hBA => exact Or.inr hBA
 
-/-- P2-12: Machine-Checked Mutable Buffer & Version-Transition Soundness Theorem.
+/-- P2-12 & P0-1: Machine-Checked Mutable Buffer & Version-Transition Soundness Theorem.
     Whenever `checkSymMutableBuffers cert = true`, for every buffer with at least one writer:
       1. Immutable weights/inputs are NEVER written (`isWeightOrInput = true → explicitMutable = true`);
       2. Emitted CUDA ABI uses a non-const pointer (`emittedNonConstAbi = true`);
-      3. Same-node in-place updates strictly increment version and preserve tile-local safety;
+      3. Same-node in-place updates strictly increment version and satisfy tile-local,
+         thread-ownership, no-aliased-restrict, and snapshot-barrier safety;
       4. Cross-node WAR (`rVer < wVer`), RAW (`wVer ≤ rVer`), and WAW (`v1 < v2`) pairs are strictly
          happens-before ordered in `cert`. -/
 theorem sym_mutable_buffers_sound (cert : SymbolicMegaCert)
@@ -1754,7 +2365,12 @@ theorem sym_mutable_buffers_sound (cert : SymbolicMegaCert)
       (mb.isWeightOrInput = true → mb.explicitMutable = true) ∧
       mb.emittedNonConstAbi = true ∧
       (∀ w ∈ mb.writers, ∀ r ∈ mb.readers,
-        (w.1 = r.1 → r.2 < w.2 ∧ mb.inPlaceSameTileSafe = true) ∧
+        (w.1 = r.1 →
+          r.2 < w.2 ∧
+          mb.inPlaceSameTileSafe = true ∧
+          mb.inPlaceThreadOwnershipSafe = true ∧
+          mb.inPlaceNoAliasedRestrict = true ∧
+          mb.inPlaceSnapshotBarrierValid = true) ∧
         (w.1 ≠ r.1 → r.2 < w.2 → isSymHBOrdered cert r.1 w.1 = true) ∧
         (w.1 ≠ r.1 → ¬ (r.2 < w.2) → isSymHBOrdered cert w.1 r.1 = true)) ∧
       (∀ w1 ∈ mb.writers, ∀ w2 ∈ mb.writers,
@@ -1783,7 +2399,8 @@ theorem sym_mutable_buffers_sound (cert : SymbolicMegaCert)
       have hBeq : (w.1 == r.1) = true := beq_iff_eq.mpr hEq
       rw [hBeq] at hR
       simp only [↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hR
-      exact hR
+      rcases hR with ⟨⟨⟨⟨hLt, hSame⟩, hOwn⟩, hNoAlias⟩, hSnap⟩
+      exact ⟨hLt, hSame, hOwn, hNoAlias, hSnap⟩
     · intro hNeq hLt
       have hBeq : (w.1 == r.1) = false := beq_false_of_ne hNeq
       rw [hBeq] at hR
@@ -1802,10 +2419,11 @@ theorem sym_mutable_buffers_sound (cert : SymbolicMegaCert)
     simp only [Bool.false_eq_true, ↓reduceIte, hLt] at hW2
     exact hW2
 
-/-- P2-12: Machine-Checked Bounded Heterogeneous Parameter-Table Loop Soundness Theorem.
+/-- P2-12 & P0-2: Machine-Checked Bounded Heterogeneous Parameter-Table Loop Soundness Theorem.
     Whenever `checkSymParamTableLoops cert = true`, every `pt ∈ cert.paramTableLoops` satisfies:
       1. Positive bounded parameter count (`pt.numParams > 0`), non-empty body & tables, pairwise disjoint entries;
-      2. Emitted CUDA loop, length-bound guard, null-entry guard, table indexing & host validation;
+      2. Emitted CUDA loop, length-bound, null-entry, table-indexing, host-validation, grid-ceil,
+         lengths-capacity, runtime-disjointness, overflow, and no-param-skip-continue guards;
       3. Every body stage exists in `cert.stages` and is disjoint from every `MegaLayerLoop`;
       4. The lengths array `pt.lengthsPhysBufId` is never mutated by any body stage. -/
 theorem sym_param_table_loops_sound (cert : SymbolicMegaCert)
@@ -1818,6 +2436,11 @@ theorem sym_param_table_loops_sound (cert : SymbolicMegaCert)
       pt.emittedNullEntryGuard = true ∧
       pt.emittedTableIndexingValid = true ∧
       pt.emittedHostValidation = true ∧
+      pt.emittedGridCeilComplete = true ∧
+      pt.emittedLengthsCapacityChecked = true ∧
+      pt.emittedRuntimeDisjointChecked = true ∧
+      pt.emittedOverflowGuarded = true ∧
+      pt.emittedNoParamSkipContinue = true ∧
       (∀ nIdx ∈ pt.bodyNodeIndices,
         (lookupSymStage cert.stages nIdx).isSome = true ∧
         ∀ lp ∈ cert.layerLoops, lp.bodyNodeIndices.contains nIdx = false) ∧
@@ -1830,8 +2453,8 @@ theorem sym_param_table_loops_sound (cert : SymbolicMegaCert)
   intro pt hpt
   have hP := hAll pt hpt
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hP
-  rcases hP with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hNum, _⟩, _⟩, hDisj⟩, hLp⟩, hLenG⟩, hNullG⟩, hIdx⟩, hHost⟩, hBody⟩, hLenRO⟩
-  refine ⟨hNum, hDisj, hLp, hLenG, hNullG, hIdx, hHost, ?_, ?_⟩
+  rcases hP with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hNum, _⟩, _⟩, hDisj⟩, hLp⟩, hLenG⟩, hNullG⟩, hIdx⟩, hHost⟩, hCeil⟩, hCap⟩, hRtDisj⟩, hOvf⟩, hNoSkip⟩, hBody⟩, hLenRO⟩
+  refine ⟨hNum, hDisj, hLp, hLenG, hNullG, hIdx, hHost, hCeil, hCap, hRtDisj, hOvf, hNoSkip, ?_, ?_⟩
   · intro nIdx hn
     have hB := Bool.and_eq_true_iff.mp (List.all_eq_true.mp hBody nIdx hn)
     refine ⟨hB.1, ?_⟩
@@ -1849,7 +2472,10 @@ theorem sym_param_table_loops_sound (cert : SymbolicMegaCert)
 theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
     (hValid : validateSymbolicMegaEndToEnd cert = true) :
     (isNonTrivialHash cert.graphFingerprint = true ∧ isNonTrivialHash cert.emittedSha256 = true) ∧
-    (cert.envelope.ptxasInspected = true) ∧
+    (cert.envelope.ptxasInspected = true ∧
+      cert.envelope.allDeviceFuncsInspected = true ∧
+      cert.envelope.exactEntryMatched = true ∧
+      cert.envelope.totalDeviceSpillBytes = 0) ∧
     (∀ tc ∈ cert.tileCerts,
       tc.strictV1Passed = true ∧
       tc.blockThreads = cert.envelope.blockThreads ∧
@@ -1868,7 +2494,11 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
         ps.coordsMatchTileLin = true ∧
         ps.callArgsMatchGraph = true ∧
         ps.noSpuriousControlGuards = true ∧
-        ps.fallbackKernelValid = true) ∧
+        ps.fallbackKernelValid = true ∧
+        ps.emittedNoEarlyExit = true ∧
+        ps.emittedLaunchGeomValid = true ∧
+        ps.emittedTileClaimComplete = true ∧
+        ps.emittedSchedulerTransitionValid = true) ∧
     (∀ u, ¬ SymWaitPath cert u u) ∧
     (∀ e ∈ cert.edges, e.isTileLocal = true → e.tileLocalLocalityProven = true) ∧
     (∀ e ∈ cert.edges, e.isTileLocal = false →
@@ -1901,10 +2531,21 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
     (∀ rqs, cert.readyQueueSpec = some rqs →
       rqs.numGroups ≤ rqs.queueCap ∧
       (∀ u, ¬ RQDepPath rqs u u) ∧
-      (∀ g ∈ rqs.groups, RQReachableReady rqs g.groupId)) ∧
+      (∀ g ∈ rqs.groups, RQReachableReady rqs g.groupId) ∧
+      (∃ (trace : List Nat) (st_f : RQExecState),
+        trace.length = rqs.numGroups ∧
+        RQTrace rqs (rqInitState rqs) trace st_f ∧
+        (∀ g, g < rqs.numGroups → g ∈ st_f.executed) ∧
+        st_f.executed.Nodup)) ∧
     (∀ mb ∈ cert.mutableBuffers, !mb.writers.isEmpty = true →
       (mb.isWeightOrInput = true → mb.explicitMutable = true) ∧
-      mb.emittedNonConstAbi = true) ∧
+      mb.emittedNonConstAbi = true ∧
+      (∀ w ∈ mb.writers, ∀ r ∈ mb.readers, w.1 = r.1 →
+        r.2 < w.2 ∧
+        mb.inPlaceSameTileSafe = true ∧
+        mb.inPlaceThreadOwnershipSafe = true ∧
+        mb.inPlaceNoAliasedRestrict = true ∧
+        mb.inPlaceSnapshotBarrierValid = true)) ∧
     (∀ pt ∈ cert.paramTableLoops,
       pt.numParams > 0 ∧
       pt.entriesPairwiseDisjoint = true ∧
@@ -1912,14 +2553,24 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
       pt.emittedLengthBoundGuard = true ∧
       pt.emittedNullEntryGuard = true ∧
       pt.emittedTableIndexingValid = true ∧
-      pt.emittedHostValidation = true) := by
+      pt.emittedHostValidation = true ∧
+      pt.emittedGridCeilComplete = true ∧
+      pt.emittedLengthsCapacityChecked = true ∧
+      pt.emittedRuntimeDisjointChecked = true ∧
+      pt.emittedOverflowGuarded = true ∧
+      pt.emittedNoParamSkipContinue = true) := by
   unfold validateSymbolicMegaEndToEnd at hValid
   simp only [Bool.and_eq_true] at hValid
   rcases hValid with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hGfp, hSha⟩, _⟩, hTiles⟩, hEnv⟩, hSt⟩, hSync⟩, _⟩, hRank⟩, hRF⟩, hSmem⟩, hRQ⟩, hMut⟩, hPT⟩
-  have hPtxas : cert.envelope.ptxasInspected = true := by
+  have hEnvChecks :
+      cert.envelope.ptxasInspected = true ∧
+      cert.envelope.allDeviceFuncsInspected = true ∧
+      cert.envelope.exactEntryMatched = true ∧
+      cert.envelope.totalDeviceSpillBytes = 0 := by
     unfold checkEnvelope at hEnv
-    simp only [Bool.and_eq_true] at hEnv
-    exact hEnv.1.1.1.1.1.1.1
+    simp only [Bool.and_eq_true, beq_iff_eq] at hEnv
+    rcases hEnv with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hPtx, hAllDev⟩, hEntry⟩, hDevSpill⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    exact ⟨hPtx, hAllDev, hEntry, hDevSpill⟩
   have hT := tile_certs_sound {
     graphFingerprint := cert.graphFingerprint, emittedSha256 := cert.emittedSha256,
     schedulingMode := cert.schedulingMode, envelope := cert.envelope,
@@ -1934,19 +2585,21 @@ theorem validateSymbolicMegaEndToEnd_sound (cert : SymbolicMegaCert)
   have hSm := sym_smem_handoff_sound cert hSmem
   have hMu := sym_mutable_buffers_sound cert hMut
   have hPt := sym_param_table_loops_sound cert hPT
-  refine ⟨⟨hGfp, hSha⟩, hPtxas, hT, hG, hD, hS.1, hS.2, hF.1, hF.2, sym_epoch_strict_mono, ?_, ?_, ?_, ?_⟩
+  refine ⟨⟨hGfp, hSha⟩, hEnvChecks, hT, hG, hD, hS.1, hS.2, hF.1, hF.2, sym_epoch_strict_mono, ?_, ?_, ?_, ?_⟩
   · intro e he hHo
     rcases hSm e he hHo with ⟨h1, h2, _, h4, h5, h6, h7, _, _, _⟩
     exact ⟨h1, h2, h4, h5, h6, h7⟩
   · intro rqs hSpec
-    rcases sym_ready_queue_deadlock_free_and_complete cert rqs hSpec hRQ with ⟨h1, h2, h3, _, _⟩
-    exact ⟨h1, h2, h3⟩
+    rcases sym_ready_queue_deadlock_free_and_complete cert rqs hSpec hRQ with ⟨h1, h2, h3, _, _, h6⟩
+    exact ⟨h1, h2, h3, h6⟩
   · intro mb hmb hne
-    rcases hMu mb hmb hne with ⟨h1, h2, _, _⟩
-    exact ⟨h1, h2⟩
+    rcases hMu mb hmb hne with ⟨h1, h2, hWR, _⟩
+    refine ⟨h1, h2, ?_⟩
+    intro w hw r hr hEq
+    exact (hWR w hw r hr).1 hEq
   · intro pt hpt
-    rcases hPt pt hpt with ⟨h1, h2, h3, h4, h5, h6, h7, _, _⟩
-    exact ⟨h1, h2, h3, h4, h5, h6, h7⟩
+    rcases hPt pt hpt with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, _, _⟩
+    exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12⟩
 
 -- Built-in P0-1..P0-4 Symbolic Smoke Checks (Proved via `rfl`)
 private def smokeSymGood : SymbolicMegaCert := {
@@ -2321,6 +2974,102 @@ theorem smoke_p2_12_aliased_param_table_rejected :
           entriesPairwiseDisjoint := false, emittedLoopPresent := true, emittedLengthBoundGuard := true,
           emittedNullEntryGuard := true, emittedTableIndexingValid := true, emittedHostValidation := true }
       ]
+    } = false := rfl
+
+-- ============================================================================
+-- 7. Built-in P0-1..P0-4 & P0-6 Adversarial Negative Smoke Checks (`rfl`)
+-- ============================================================================
+
+/-- P0-4 Adversarial smoke: duplicate predecessor certificate (`predGroups := [0, 0], initInDegree := 2`)
+    has an unsatisfiable in-degree counter (group 0 completes once) and MUST be rejected. -/
+theorem smoke_bad_duplicate_pred_rejected :
+    validateSymbolicMegaEndToEnd { smokeWorkStealGood with
+      readyQueueSpec := some {
+        queueCap := 2, numGroups := 2, isWorkSteal := true, wsLanes := 4,
+        hasDistinctWorkStealLoop := true, hasReadyQueueStructure := true, hasAcquireReleaseSync := true,
+        groups := [
+          { groupId := 0, regionIdx := 0, initInDegree := 0, predGroups := [], succGroups := [1, 1],
+            emittedInDegree := 0, emittedSuccCount := 2, emittedHasFence := true, emittedUniqueClaim := true },
+          { groupId := 1, regionIdx := 0, initInDegree := 2, predGroups := [0, 0], succGroups := [],
+            emittedInDegree := 2, emittedSuccCount := 0, emittedHasFence := true, emittedUniqueClaim := true }
+        ],
+        groupRanks := [0, 1]
+      }
+    } = false := rfl
+
+/-- P0-1 Adversarial smoke: same-node in-place read+write with aliased `__restrict__` pointers is rejected. -/
+theorem smoke_bad_inplace_aliasing_rejected :
+    validateSymbolicMegaEndToEnd { smokeMutableParamTableGood with
+      mutableBuffers := [
+        { physBufId := 0, isWeightOrInput := true, explicitMutable := true, emittedNonConstAbi := true,
+          writers := [(1, 1)], readers := [(0, 0), (1, 0)], inPlaceSameTileSafe := true,
+          inPlaceThreadOwnershipSafe := true, inPlaceNoAliasedRestrict := false,
+          inPlaceSnapshotBarrierValid := true }
+      ]
+    } = false := rfl
+
+/-- P0-2 Adversarial smoke: parameter-table loop with floor-division grid (incomplete ceil) is rejected. -/
+theorem smoke_bad_param_table_floor_grid_rejected :
+    validateSymbolicMegaEndToEnd { smokeMutableParamTableGood with
+      paramTableLoops := [
+        { loopIdx := 0, numParams := 16, bodyNodeIndices := [0], tablePhysBufIds := [0], lengthsPhysBufId := 3,
+          entriesPairwiseDisjoint := true, emittedLoopPresent := true, emittedLengthBoundGuard := true,
+          emittedNullEntryGuard := true, emittedTableIndexingValid := true, emittedHostValidation := true,
+          emittedGridCeilComplete := false }
+      ]
+    } = false := rfl
+
+/-- P0-2 Adversarial smoke: parameter-table loop skipping parameters via `continue` is rejected. -/
+theorem smoke_bad_param_skip_continue_rejected :
+    validateSymbolicMegaEndToEnd { smokeMutableParamTableGood with
+      paramTableLoops := [
+        { loopIdx := 0, numParams := 16, bodyNodeIndices := [0], tablePhysBufIds := [0], lengthsPhysBufId := 3,
+          entriesPairwiseDisjoint := true, emittedLoopPresent := true, emittedLengthBoundGuard := true,
+          emittedNullEntryGuard := true, emittedTableIndexingValid := true, emittedHostValidation := true,
+          emittedNoParamSkipContinue := false }
+      ]
+    } = false := rfl
+
+/-- P0-3 Adversarial smoke: half-block launch geometry (`emittedLaunchGeomValid := false`) is rejected. -/
+theorem smoke_bad_half_launch_block_rejected :
+    validateSymbolicMegaEndToEnd { smokeSymGood with
+      parsedStages := [
+        { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := true,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [], emittedSignals := [0], emittedLaunchGeomValid := false },
+        { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := true,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [(0, .layerPlusOne)], emittedSignals := [1] }
+      ]
+    } = false := rfl
+
+/-- P0-3 Adversarial smoke: emitted early-exit inside persistent kernel stage is rejected. -/
+theorem smoke_bad_early_exit_rejected :
+    validateSymbolicMegaEndToEnd { smokeSymGood with
+      parsedStages := [
+        { execOrder := 0, nodeId := "n0", opName := "rmsnorm_tile", inLayerLoop := true,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [], emittedSignals := [0], emittedNoEarlyExit := false },
+        { execOrder := 1, nodeId := "n1", opName := "proj_tile", inLayerLoop := true,
+          tileLoopCoversAllTiles := true, coordsMatchTileLin := true, callArgsMatchGraph := true,
+          noSpuriousControlGuards := true, fallbackKernelValid := true,
+          emittedWaits := [(0, .layerPlusOne)], emittedSignals := [1] }
+      ]
+    } = false := rfl
+
+/-- P0-6 Adversarial smoke: non-zero spill bytes in any helper `__device__` function is rejected. -/
+theorem smoke_bad_helper_device_spill_rejected :
+    validateSymbolicMegaEndToEnd { smokeSymGood with
+      envelope := { smokeEnvelope with totalDeviceSpillBytes := 16 }
+    } = false := rfl
+
+/-- P0-6 Adversarial smoke: PTXAS entry symbol not matching expected kernel entry is rejected. -/
+theorem smoke_bad_unmatched_entry_rejected :
+    validateSymbolicMegaEndToEnd { smokeSymGood with
+      envelope := { smokeEnvelope with exactEntryMatched := false }
     } = false := rfl
 
 end Bean.Verified.MegaSound

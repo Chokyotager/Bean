@@ -441,14 +441,16 @@ class TestV04Alpha2P2MutableAndParamTable(unittest.TestCase):
             ],
         )
         env = MegaEnvelope(block_threads=128, max_regs=128, max_smem_bytes=49152, zero_spill=True)
-        res_rev = emit_mega_cuda(g_rev, {"N": 512}, envelope=env, num_ctas=4)
+        with self.assertRaisesRegex(MegaIRValidationError, r"Unsafe in-place"):
+            emit_mega_cuda(g_rev, {"N": 512}, envelope=env, num_ctas=4)
+        res_rev = emit_mega_cuda(g_rev, {"N": 512}, envelope=env, num_ctas=4, enforce_inplace_safety=False)
         ver_rev = verify_mega_end_to_end_strict(
             g_rev, res_rev.cu_source, {"N": 512}, env,
             scheduling_mode="static", num_ctas=4,
             run_ptxas=False, verify_tiles_strict_v1=False, allow_partial=True,
         )
         self.assertFalse(ver_rev.passed, "Unsafe in-place reverse-copy must fail closed!")
-        self.assertTrue(any("self-containment" in e for e in ver_rev.errors), ver_rev.errors)
+        self.assertTrue(any("self-containment" in e or "ownership" in e for e in ver_rev.errors), ver_rev.errors)
 
     def test_p2_12_full_strict_verification_and_adversarial_mutations(self) -> None:
         if shutil.which("nvcc") is None:
@@ -481,8 +483,10 @@ class TestV04Alpha2P2MutableAndParamTable(unittest.TestCase):
             ),
             "wrong_table_index": base_cu.replace("adamw_f32_tile(P[p_idx]", "adamw_f32_tile(P[0]", 1),
             "drop_cross_loop_wait": base_cu.replace("__pt_tot_0", "0u", 1),
-            "constify_mutable_weight_abi": base_cu.replace(
-                "float* const* __restrict__ P", "const float* const* __restrict__ P", 1
+            "constify_mutable_weight_abi": (
+                base_cu.replace("float* const* P", "const float* const* P", 1)
+                if "float* const* P" in base_cu
+                else base_cu.replace("float* const* __restrict__ P", "const float* const* __restrict__ P", 1)
             ),
             "drop_host_null_check": base_cu.replace(
                 "if (param_lengths == nullptr) return -4;", "/* dropped */", 1

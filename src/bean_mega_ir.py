@@ -319,8 +319,15 @@ class MegaNode:
     inline_policy: str = "noinline"
     layer_scoped: bool = False
     device_id: int = 0
+    inplace_mode: str = "direct"  # 'direct' | 'snapshot_barrier' (proven CTA-barrier snapshot for single-CTA in-place)
 
     def __post_init__(self) -> None:
+        if self.inplace_mode not in ("direct", "snapshot_barrier"):
+            raise MegaIRValidationError(
+                f"Unsupported inplace_mode {self.inplace_mode!r}",
+                node_id=self.node_id,
+                field_name="inplace_mode",
+            )
         if not self.node_id:
             raise MegaIRValidationError("MegaNode.node_id must be non-empty", field_name="node_id")
         if not self.op_name:
@@ -366,7 +373,7 @@ class MegaNode:
         return hashlib.sha256(raw).hexdigest()[:16]
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d = {
             "node_id": self.node_id,
             "op_name": self.op_name,
             "bean_source": self.bean_source,
@@ -385,6 +392,9 @@ class MegaNode:
             "layer_scoped": self.layer_scoped,
             "device_id": self.device_id,
         }
+        if self.inplace_mode != "direct":
+            d["inplace_mode"] = self.inplace_mode
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MegaNode":
@@ -408,6 +418,7 @@ class MegaNode:
             inline_policy=str(d.get("inline_policy", "noinline")),
             layer_scoped=bool(d.get("layer_scoped", False)),
             device_id=int(d.get("device_id", 0)),
+            inplace_mode=str(d.get("inplace_mode", "direct")),
         )
 
 
@@ -838,6 +849,19 @@ class MegaGraph:
             if bmap[pt.lengths_buffer].is_param_table or bmap[pt.lengths_buffer].is_layer_array:
                 raise MegaIRValidationError(
                     f"ParamTableLoop {pt.loop_id!r}: lengths_buffer {pt.lengths_buffer!r} must be a 1D i32 buffer"
+                )
+            lb_shape = bmap[pt.lengths_buffer].shape
+            if len(lb_shape) != 1:
+                raise MegaIRValidationError(
+                    f"ParamTableLoop {pt.loop_id!r}: lengths_buffer {pt.lengths_buffer!r} must have rank 1, got shape {lb_shape}"
+                )
+            if isinstance(lb_shape[0], int) and isinstance(pt.num_params_dim, int) and lb_shape[0] < pt.num_params_dim:
+                raise MegaIRValidationError(
+                    f"ParamTableLoop {pt.loop_id!r}: lengths_buffer capacity {lb_shape[0]} < num_params {pt.num_params_dim}"
+                )
+            if isinstance(lb_shape[0], int) and lb_shape[0] <= 0:
+                raise MegaIRValidationError(
+                    f"ParamTableLoop {pt.loop_id!r}: lengths_buffer capacity must be positive, got {lb_shape[0]}"
                 )
             for nid in pt.body_node_ids:
                 if nid not in nmap:

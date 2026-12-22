@@ -65,10 +65,16 @@ class PtxasResourceReport:
     cmem_bytes: int = 0
     raw_ptxas_log: str = ""
     error: str = ""
+    # P0-6: Complete multi-function PTXAS resource accounting (entry + ALL reachable device functions)
+    stack_frame_bytes: int = 0
+    total_device_spill_bytes: int = 0
+    all_device_funcs_inspected: bool = False
+    exact_entry_matched: bool = False
+    function_reports: Tuple[Dict[str, Any], ...] = ()
 
     @property
     def total_spill_bytes(self) -> int:
-        return self.spill_stores_bytes + self.spill_loads_bytes
+        return self.spill_stores_bytes + self.spill_loads_bytes + self.stack_frame_bytes
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -78,11 +84,150 @@ class PtxasResourceReport:
             "registers": self.registers,
             "spill_stores_bytes": self.spill_stores_bytes,
             "spill_loads_bytes": self.spill_loads_bytes,
+            "stack_frame_bytes": self.stack_frame_bytes,
             "total_spill_bytes": self.total_spill_bytes,
+            "total_device_spill_bytes": self.total_device_spill_bytes,
             "smem_static_bytes": self.smem_static_bytes,
             "cmem_bytes": self.cmem_bytes,
+            "all_device_funcs_inspected": self.all_device_funcs_inspected,
+            "exact_entry_matched": self.exact_entry_matched,
+            "function_reports": list(self.function_reports),
             "error": self.error,
         }
+
+
+def parse_ptxas_verbose_log(log: str, kernel_name: str, *, arch: str = "sm_86") -> PtxasResourceReport:
+    """Strictly parse `ptxas --verbose` output across ALL entry & reachable device functions (P0-6).
+
+    - Requires an EXACT entry-function name match for `kernel_name` (never falls back to last block!).
+    - Parses BOTH `Compiling entry function` AND `Function properties for ...` / `Compiling device function`
+      blocks so spills or stack frames inside non-inlined `__device__` helper functions are ALWAYS counted!
+    - Fails closed (`compiled=False` / `all_device_funcs_inspected=False`) on incomplete resource lines
+      or missing entry match.
+    """
+    fn_reports: List[Dict[str, Any]] = []
+    # Primary compilation blocks: every `ptxas info : Compiling (entry|device) function '<name>'`
+    comp_re = re.compile(r"ptxas info\s*:\s*Compiling\s+(entry|device)\s+function\s+'([^']+)'")
+    prop_re = re.compile(
+        r"ptxas info\s*:\s*Function properties for\s+([^\s\n]+)\s*\n\s*"
+        r"(\d+)\s+bytes\s+stack\s+frame,\s*(\d+)\s+bytes\s+spill\s+stores,\s*(\d+)\s+bytes\s+spill\s+loads"
+    )
+    matches = list(comp_re.finditer(log))
+    exact_entry_report: Optional[Dict[str, Any]] = None
+    incomplete_reasons: List[str] = []
+
+    for idx, m in enumerate(matches):
+        seg_start = m.end()
+        seg_end = matches[idx + 1].start() if (idx + 1) < len(matches) else len(log)
+        seg = log[seg_start:seg_end]
+        kind = m.group(1)
+        raw_name = m.group(2)
+
+        m_reg = re.search(r"Used\s+(\d+)\s+registers", seg)
+        m_sm = re.search(r"(\d+)\s+bytes\s+smem", seg)
+        m_cm = re.search(r"(\d+)\s+bytes\s+cmem\[0\]", seg)
+
+        # Parse ALL `Function properties for <fn>` inside this compilation unit (the entry itself + ALL reachable device helpers!)
+        prop_matches = list(prop_re.finditer(seg))
+        entry_stk = 0
+        entry_sp_st = 0
+        entry_sp_ld = 0
+        helper_reports_in_seg: List[Dict[str, Any]] = []
+        if prop_matches:
+            for pm in prop_matches:
+                p_nm = pm.group(1)
+                p_stk, p_st, p_ld = int(pm.group(2)), int(pm.group(3)), int(pm.group(4))
+                if p_nm == raw_name or raw_name in p_nm:
+                    entry_stk = max(entry_stk, p_stk)
+                    entry_sp_st = max(entry_sp_st, p_st)
+                    entry_sp_ld = max(entry_sp_ld, p_ld)
+                else:
+                    helper_reports_in_seg.append({
+                        "kind": "device_prop",
+                        "name": p_nm,
+                        "parent_entry": raw_name,
+                        "registers": 0,
+                        "stack_frame_bytes": p_stk,
+                        "spill_stores_bytes": p_st,
+                        "spill_loads_bytes": p_ld,
+                        "smem_static_bytes": 0,
+                        "cmem_bytes": 0,
+                        "total_spill_bytes": p_stk + p_st + p_ld,
+                    })
+        else:
+            # Fallback regex if stack/spill appears without `Function properties for` header
+            m_stk = re.search(r"(\d+)\s+bytes\s+stack\s+frame", seg)
+            m_sp = re.search(r"(\d+)\s+bytes\s+spill\s+stores,\s*(\d+)\s+bytes\s+spill\s+loads", seg)
+            if m_stk:
+                entry_stk = int(m_stk.group(1))
+            if m_sp:
+                entry_sp_st = int(m_sp.group(1))
+                entry_sp_ld = int(m_sp.group(2))
+
+        if m_reg is None:
+            incomplete_reasons.append(f"Missing register count in ptxas output for {kind} function {raw_name!r}")
+
+        # Check for malformed `Function properties for` without valid stack/spill metrics
+        all_prop_hdrs = list(re.finditer(r"ptxas info\s*:\s*Function properties for\s+([^\s\n]+)", seg))
+        if len(all_prop_hdrs) > len(prop_matches):
+            incomplete_reasons.append(f"Incomplete Function properties metrics in ptxas output for {raw_name!r}")
+
+        rec = {
+            "kind": kind,
+            "name": raw_name,
+            "registers": int(m_reg.group(1)) if m_reg else 0,
+            "stack_frame_bytes": entry_stk,
+            "spill_stores_bytes": entry_sp_st,
+            "spill_loads_bytes": entry_sp_ld,
+            "smem_static_bytes": int(m_sm.group(1)) if m_sm else 0,
+            "cmem_bytes": int(m_cm.group(1)) if m_cm else 0,
+            "total_spill_bytes": entry_stk + entry_sp_st + entry_sp_ld,
+        }
+        fn_reports.append(rec)
+        fn_reports.extend(helper_reports_in_seg)
+
+        if kind == "entry" and raw_name == kernel_name:
+            exact_entry_report = rec
+
+    exact_matched = exact_entry_report is not None
+    if not exact_matched:
+        incomplete_reasons.append(f"PTXAS output did not contain exact entry function '{kernel_name}'")
+
+    entry_regs = exact_entry_report["registers"] if exact_entry_report else 0
+    entry_stk = exact_entry_report["stack_frame_bytes"] if exact_entry_report else 0
+    entry_sp_st = exact_entry_report["spill_stores_bytes"] if exact_entry_report else 0
+    entry_sp_ld = exact_entry_report["spill_loads_bytes"] if exact_entry_report else 0
+    entry_smem = exact_entry_report["smem_static_bytes"] if exact_entry_report else 0
+    entry_cmem = exact_entry_report["cmem_bytes"] if exact_entry_report else 0
+
+    # Aggregate spills across target entry + ALL device helpers compiled for it (or standalone device funcs)
+    total_dev_spills = (entry_stk + entry_sp_st + entry_sp_ld)
+    max_dev_regs = entry_regs
+    for fr in fn_reports:
+        if fr["kind"] == "device":
+            total_dev_spills += int(fr["total_spill_bytes"])
+            max_dev_regs = max(max_dev_regs, int(fr["registers"]))
+        elif fr["kind"] == "device_prop" and fr.get("parent_entry") in (kernel_name, None):
+            total_dev_spills += int(fr["total_spill_bytes"])
+
+    all_ok = exact_matched and len(incomplete_reasons) == 0 and len(fn_reports) > 0
+    return PtxasResourceReport(
+        compiled=all_ok,
+        arch=arch,
+        kernel_name=kernel_name,
+        registers=max_dev_regs,
+        spill_stores_bytes=entry_sp_st,
+        spill_loads_bytes=entry_sp_ld,
+        smem_static_bytes=entry_smem,
+        cmem_bytes=entry_cmem,
+        raw_ptxas_log=log,
+        error="; ".join(incomplete_reasons),
+        stack_frame_bytes=entry_stk,
+        total_device_spill_bytes=total_dev_spills,
+        all_device_funcs_inspected=all_ok,
+        exact_entry_matched=exact_matched,
+        function_reports=tuple(fn_reports),
+    )
 
 
 def inspect_cuda_ptxas_resources(
@@ -93,7 +238,7 @@ def inspect_cuda_ptxas_resources(
     maxrregcount: Optional[int] = None,
     timeout_s: float = 60.0,
 ) -> PtxasResourceReport:
-    """Compile `cu_src` with `nvcc --ptxas-options=-v -cubin` and parse exact PTXAS metrics."""
+    """Compile `cu_src` with `nvcc --ptxas-options=-v -cubin` and parse exact PTXAS metrics across ALL functions."""
     nvcc = shutil.which("nvcc")
     if nvcc is None:
         return PtxasResourceReport(
@@ -130,47 +275,7 @@ def inspect_cuda_ptxas_resources(
                 error=log.strip()[-800:],
             )
 
-        # Parse ptxas output for the entry function matching `kernel_name` (or max across entries)
-        blocks = re.split(r"ptxas info\s*:\s*Compiling entry function\s+", log)
-        chosen_block = ""
-        for blk in blocks[1:]:
-            if f"'{kernel_name}'" in blk or kernel_name in blk.splitlines()[0]:
-                chosen_block = blk
-                break
-        if not chosen_block and len(blocks) > 1:
-            chosen_block = blocks[-1]
-
-        regs = 0
-        spill_st = 0
-        spill_ld = 0
-        smem_st = 0
-        cmem = 0
-
-        m_reg = re.search(r"Used\s+(\d+)\s+registers", chosen_block)
-        if m_reg:
-            regs = int(m_reg.group(1))
-        m_sp = re.search(r"(\d+)\s+bytes\s+spill\s+stores,\s*(\d+)\s+bytes\s+spill\s+loads", chosen_block)
-        if m_sp:
-            spill_st = int(m_sp.group(1))
-            spill_ld = int(m_sp.group(2))
-        m_sm = re.search(r"(\d+)\s+bytes\s+smem", chosen_block)
-        if m_sm:
-            smem_st = int(m_sm.group(1))
-        m_cm = re.search(r"(\d+)\s+bytes\s+cmem\[0\]", chosen_block)
-        if m_cm:
-            cmem = int(m_cm.group(1))
-
-        return PtxasResourceReport(
-            compiled=True,
-            arch=arch,
-            kernel_name=kernel_name,
-            registers=regs,
-            spill_stores_bytes=spill_st,
-            spill_loads_bytes=spill_ld,
-            smem_static_bytes=smem_st,
-            cmem_bytes=cmem,
-            raw_ptxas_log=log,
-        )
+        return parse_ptxas_verbose_log(log, kernel_name, arch=arch)
 
 
 # ============================================================================
@@ -1351,6 +1456,12 @@ class ParsedMegaCudaResult:
     # P2-12 parsed artefacts
     parsed_non_const_abi: Dict[str, bool] = field(default_factory=dict)
     param_table_loops_parsed: List[Dict[str, Any]] = field(default_factory=list)
+    # P0-1/P0-2/P0-3 parsed artefacts
+    parsed_no_restrict_abi: Dict[str, bool] = field(default_factory=dict)
+    launch_geom_valid: bool = True
+    no_early_exit: bool = True
+    pt_runtime_disjoint_checked: bool = True
+    pt_overflow_guarded: bool = True
 
 
 def _check_acquire_release_u32_helpers(clean_src: str) -> bool:
@@ -1392,22 +1503,209 @@ def _check_work_steal_helpers(clean_src: str) -> bool:
 
 def _parse_int_array_init(src: str, var_name: str) -> Optional[List[int]]:
     m = re.search(rf"const\s+int\s+{re.escape(var_name)}\s*\[\s*\d+\s*\]\s*=\s*\{{([^}}]*)\}}\s*;", src)
-    if m is None:
+    if m is not None:
+        vals: List[int] = []
+        for tok in m.group(1).split(","):
+            t = tok.strip()
+            if not t or not t.lstrip("-").isdigit():
+                return None
+            vals.append(int(t))
+        return vals
+    # P0-6: Support `__shared__ int var[G];` + `var[i] = <int>;` initialization
+    ms = re.search(rf"__shared__\s+int\s+{re.escape(var_name)}\s*\[\s*(\d+)\s*\]\s*;", src)
+    if ms is None:
         return None
-    vals: List[int] = []
-    for tok in m.group(1).split(","):
-        t = tok.strip()
-        if not t or not t.lstrip("-").isdigit():
-            return None
-        vals.append(int(t))
-    return vals
+    n_sz = int(ms.group(1))
+    slots: Dict[int, int] = {}
+    for ma in re.finditer(rf"\b{re.escape(var_name)}\s*\[\s*(\d+)\s*\]\s*=\s*(-?\d+)\s*;", src):
+        idx = int(ma.group(1))
+        if idx in slots:
+            return None  # duplicate/conflicting init
+        slots[idx] = int(ma.group(2))
+    if len(slots) != n_sz or any(i not in slots for i in range(n_sz)):
+        return None
+    return [slots[i] for i in range(n_sz)]
 
 
 def _parse_expr_array_init(src: str, var_name: str) -> Optional[List[str]]:
     m = re.search(rf"const\s+int\s+{re.escape(var_name)}\s*\[\s*\d+\s*\]\s*=\s*\{{([^}}]*)\}}\s*;", src)
-    if m is None:
+    if m is not None:
+        return [_norm_ws(a) for a in _split_top_level_args(m.group(1))]
+    # P0-6: Support `__shared__ int var[G];` + `var[i] = <expr>;` initialization
+    ms = re.search(rf"__shared__\s+int\s+{re.escape(var_name)}\s*\[\s*(\d+)\s*\]\s*;", src)
+    if ms is None:
         return None
-    return [_norm_ws(a) for a in _split_top_level_args(m.group(1))]
+    n_sz = int(ms.group(1))
+    slots: Dict[int, str] = {}
+    for ma in re.finditer(rf"\b{re.escape(var_name)}\s*\[\s*(\d+)\s*\]\s*=\s*([^;]+);", src):
+        idx = int(ma.group(1))
+        if idx in slots:
+            return None
+        slots[idx] = _norm_ws(ma.group(2))
+    if len(slots) != n_sz or any(i not in slots for i in range(n_sz)):
+        return None
+    return [slots[i] for i in range(n_sz)]
+
+
+def _check_launch_geometry_in_launcher(
+    launcher_body: str,
+    kernel_name: str,
+    graph_name: str,
+    topo: Sequence[str],
+    expected_block_threads: int,
+    *,
+    resolved_grids: Dict[str, Tuple[Any, Any, Any]],
+    pt_node_ids: Set[str],
+) -> Tuple[bool, List[str]]:
+    """Verify exact `<<<grid, block, smem, stream>>>` launch geometry in host launcher (P0-3).
+
+    Rejects half-sized launch blocks (`block_threads / 2`, `dim3(64, 1, 1)` when 128 required),
+    mismatched `const int block_threads`, and truncated fallback grid launches.
+    """
+    issues: List[str] = []
+    if not launcher_body.strip():
+        return False, ["Missing host launcher function body"]
+    m_bt = re.search(r"const\s+int\s+block_threads\s*=\s*(\d+)\s*;", launcher_body)
+    if m_bt is None or int(m_bt.group(1)) != int(expected_block_threads):
+        issues.append(
+            f"Host launcher block_threads ({m_bt.group(1) if m_bt else None}) != expected {expected_block_threads}"
+        )
+    # Check persistent kernel launch `kernel_name<<<grid, block, smem, stream>>>`
+    m_kl = re.search(rf"\b{re.escape(kernel_name)}\s*<<<([^>]+)>>>", launcher_body)
+    if m_kl is None:
+        issues.append(f"Host launcher missing persistent launch for {kernel_name}")
+    else:
+        l_args = [_norm_ws(a) for a in _split_top_level_args(m_kl.group(1))]
+        if len(l_args) < 3:
+            issues.append(f"Malformed persistent launch config for {kernel_name}: {m_kl.group(1)!r}")
+        else:
+            if l_args[0] not in ("dim3(req_ctas, 1, 1)", "req_ctas"):
+                issues.append(f"Unexpected persistent grid launch expression: {l_args[0]!r}")
+            valid_blk = {
+                "dim3(block_threads, 1, 1)",
+                "block_threads",
+                f"dim3({expected_block_threads}, 1, 1)",
+                str(expected_block_threads),
+            }
+            if l_args[1] not in valid_blk:
+                issues.append(
+                    f"Persistent launch block geometry {l_args[1]!r} != expected block_threads={expected_block_threads}"
+                )
+            if l_args[2] != "smem_bytes":
+                issues.append(f"Persistent launch smem expression {l_args[2]!r} != 'smem_bytes'")
+
+    # Check every fallback kernel launch `bean_mega_fb_<graph>_<nid><<<grid, block, smem, stream>>>`
+    def _c_host_grid(v: Any) -> str:
+        return _norm_ws(str(v).strip().replace("cdiv(", "bean_mega_host_cdiv("))
+
+    valid_blk = {
+        "dim3(block_threads, 1, 1)",
+        "block_threads",
+        f"dim3({expected_block_threads}, 1, 1)",
+        str(expected_block_threads),
+    }
+    for nid in topo:
+        fb_nm = f"bean_mega_fb_{graph_name}_{nid}"
+        m_fb = re.search(rf"\b{re.escape(fb_nm)}\s*<<<([^>]+)>>>", launcher_body)
+        if m_fb is None:
+            issues.append(f"Host launcher missing fallback launch for {fb_nm}")
+            continue
+        fb_args = [_norm_ws(a) for a in _split_top_level_args(m_fb.group(1))]
+        if len(fb_args) < 3:
+            issues.append(f"Malformed fallback launch config for {fb_nm}")
+            continue
+        if fb_args[1] not in valid_blk:
+            issues.append(f"Fallback launch {fb_nm} block geometry {fb_args[1]!r} != block_threads={expected_block_threads}")
+        if nid not in pt_node_ids:
+            g = resolved_grids[nid]
+            exp_g3 = _norm_ws(f"dim3({_c_host_grid(g[0])}, {_c_host_grid(g[1])}, {_c_host_grid(g[2])})")
+            if fb_args[0] != exp_g3:
+                issues.append(f"Fallback launch {fb_nm} grid {fb_args[0]!r} != expected {exp_g3!r}")
+    return (len(issues) == 0), issues
+
+
+def _has_unauthorized_early_exit(
+    src: str,
+    *,
+    allowed_return_patterns: Sequence[str] = (),
+    allowed_continue_patterns: Sequence[str] = (),
+    allowed_break_patterns: Sequence[str] = (),
+) -> List[str]:
+    """Detect unauthorized `return`, `continue`, `break`, or `goto` inside executable CUDA blocks (P0-3)."""
+    issues: List[str] = []
+    if re.search(r"\bgoto\b", src):
+        issues.append("Unauthorized 'goto' control-flow statement detected")
+
+    # Line-by-line check on normalized statements (split by ';' and braces while keeping if-headers attached)
+    norm = re.sub(r"\s+", " ", src)
+    for kw, allowed in (
+        ("return", allowed_return_patterns),
+        ("continue", allowed_continue_patterns),
+        ("break", allowed_break_patterns),
+    ):
+        for m in re.finditer(rf"\b{kw}\b", norm):
+            # Capture enclosing statement prefix up to 120 chars back (starting after last ';' or '{' or '}')
+            win_start = max(0, m.start() - 140)
+            prefix = norm[win_start : m.end() + 20]
+            # Trim to last statement boundary before `if (` or statement start
+            last_sep = max(prefix.rfind(";", 0, m.start() - win_start), prefix.rfind("{", 0, m.start() - win_start), prefix.rfind("}", 0, m.start() - win_start))
+            stmt = prefix[last_sep + 1 :].strip()
+            if not any(re.search(pat, stmt) for pat in allowed):
+                issues.append(f"Unauthorized '{kw}' control-flow statement: {stmt[:90]!r}")
+    return issues
+
+
+def _check_device_param_table_validator(
+    clean_src: str,
+    kbody: str,
+    ordered_pt_loops: Sequence[MegaParamTableLoop],
+    bmap: Dict[str, Any],
+) -> Tuple[bool, bool, List[str]]:
+    """Verify actual emitted device-side runtime disjointness & overflow checks for MegaParamTableLoop (P0-2).
+
+    NEVER trusts `pt.require_disjoint_entries` as evidence — parses the actual emitted CUDA code!
+    Returns `(runtime_disjoint_ok, overflow_guarded_ok, issues)`.
+    """
+    issues: List[str] = []
+    if not ordered_pt_loops:
+        return True, True, []
+
+    dev_re = re.search(r"int\s+bean_validate_param_table_device\s*\([^)]*\)", clean_src)
+    dev_blk = _extract_brace_body(clean_src, dev_re.end()) if dev_re else None
+    disj_ok = False
+    ovf_ok = False
+    if dev_blk is None:
+        issues.append("Missing device-side bean_validate_param_table_device runtime validator")
+    else:
+        dn = _norm_ws(dev_blk)
+        has_len_chk = ("if (li < 0) return" in dn) and ("if (ptrs[i] == nullptr) return" in dn)
+        has_ovf_chk = ("if (a1 < a0) return" in dn) and ("bytes_i / (unsigned long long)elem_bytes" in dn)
+        has_pair_loop = ("for (int i = 0; i < num_params; ++i)" in dn) and ("for (int j = i + 1; j < num_params; ++j)" in dn)
+        has_overlap_chk = ("if (a0 < b1 && b0 < a1) return" in dn)
+        disj_ok = has_len_chk and has_pair_loop and has_overlap_chk
+        ovf_ok = has_ovf_chk
+        if not disj_ok:
+            issues.append("bean_validate_param_table_device missing pairwise pointer overlap or null/length checks")
+        if not ovf_ok:
+            issues.append("bean_validate_param_table_device missing 64-bit byte-span overflow checks")
+
+    # Verify kernel prologue invokes `bean_validate_param_table_device` on EVERY table buffer and aborts if invalid!
+    kn = _norm_ws(kbody)
+    if "if (__bean_pt_valid == 0) return;" not in kn:
+        disj_ok = False
+        issues.append("Persistent kernel missing prologue abort `if (__bean_pt_valid == 0) return;`")
+    for pt in ordered_pt_loops:
+        for tb in pt.table_buffers:
+            eb = bmap[tb].elem_bytes
+            expected_call = (
+                f"bean_validate_param_table_device(reinterpret_cast<const void* const*>({tb}), "
+                f"{pt.lengths_buffer}, {pt.num_params_dim}, {eb})"
+            )
+            if expected_call not in kn:
+                disj_ok = False
+                issues.append(f"Persistent kernel missing device disjointness call for table buffer {tb!r}")
+
+    return disj_ok, ovf_ok, issues
 
 
 def parse_emitted_mega_cuda(
@@ -1532,16 +1830,18 @@ def parse_emitted_mega_cuda(
         )
     kbody = kbody_braced[1:-1]
 
-    # P2-12: Parse actual kernel ABI parameter constness (`const T*` vs non-const `T*`)
+    # P2-12/P0-1: Parse actual kernel ABI parameter constness AND `__restrict__` presence
     parsed_non_const_abi: Dict[str, bool] = {}
+    parsed_no_restrict_abi: Dict[str, bool] = {}
     for pdecl in _split_top_level_args(kpar[0]):
         pd_s = _norm_ws(pdecl)
         m_pn = re.search(r"\b([A-Za-z_]\w*)\s*$", pd_s)
         if m_pn:
             pname_abi = m_pn.group(1)
             parsed_non_const_abi[pname_abi] = not pd_s.startswith("const ")
+            parsed_no_restrict_abi[pname_abi] = ("__restrict__" not in pd_s)
 
-    # Extract host launcher body once for P2-12 host-validation auditing
+    # Extract host launcher body once for P2-12 / P0-3 host-validation & launch-geometry auditing
     launcher_name = f"bean_launch_mega_{graph.name}"
     l_re = re.search(rf"\bint\s+{re.escape(launcher_name)}\s*\(", clean)
     launcher_body = ""
@@ -1551,6 +1851,47 @@ def parse_emitted_mega_cuda(
             l_blk = _extract_brace_body(clean, l_par[1] + 1)
             if l_blk is not None:
                 launcher_body = l_blk[1:-1]
+
+    # P0-3: Verify exact `<<<grid, block, smem, stream>>>` launch geometry in host launcher
+    launch_geom_ok, launch_geom_issues = _check_launch_geometry_in_launcher(
+        launcher_body,
+        kname,
+        graph.name,
+        topo,
+        int(expected_block_threads if expected_block_threads is not None else parsed_bt),
+        resolved_grids=resolved_grids,
+        pt_node_ids=set(pt_loop_by_node.keys()),
+    )
+    issues.extend(launch_geom_issues)
+
+    # P0-2: Independently verify actual emitted device-side parameter-table disjointness & overflow checks
+    pt_runtime_disj_ok, pt_overflow_ok, pt_dev_issues = _check_device_param_table_validator(
+        clean, kbody, ordered_pt_loops, bmap
+    )
+    issues.extend(pt_dev_issues)
+
+    # P0-3: Scan persistent kernel body for unauthorized early exits (`return`/`goto`)!
+    kbody_exit_issues = _has_unauthorized_early_exit(
+        kbody,
+        allowed_return_patterns=(
+            r"^if\s*\(\s*__bean_pt_valid\s*==\s*0\s*\)\s*return\s*;",
+            r"^if\s*\(\s*__pt_(?:tot|cum)_u64_\d+\s*>\s*0xFFFFFFFFULL\s*-\s*__pt_c?add_\d+\s*\)\s*return\s*;",
+        ),
+        allowed_continue_patterns=(
+            r"^if\s*\(\s*[A-Za-z_]\w*\s*<=\s*0\s*\)\s*continue\s*;",
+            r"^if\s*\([^;]*==\s*nullptr[^;]*\)\s*continue\s*;",
+            r"^if\s*\(\s*__pub\s*==\s*0u\s*\)\s*continue\s*;",
+            r"^if\s*\(\s*__g\s*<\s*0\s*\|\|\s*__g\s*>=\s*__rg_num_groups\s*\)\s*continue\s*;",
+            r"^if\s*\(\s*bean_mega_ld_acquire_u32\s*\(\s*&__bean_grp_cursor\[__g\]\s*\)\s*>=\s*\(\s*unsigned\s+int\s*\)\s*__rg_ntiles\[__g\]\s*\)\s*continue\s*;",
+            r"^if\s*\(\s*__claimed_grp\s*<\s*0\s*\)\s*continue\s*;",
+        ),
+        allowed_break_patterns=(
+            r"^(?:default\s*:\s*)?break\s*;",
+            r"^if\s*\(\s*__claimed_grp\s*==\s*-2\s*\)\s*break\s*;",
+        ),
+    )
+    no_early_exit_ok = (len(kbody_exit_issues) == 0)
+    issues.extend(kbody_exit_issues)
 
     def _c_grid(v: Any) -> str:
         return _norm_ws(str(v).strip().replace("cdiv(", "bean_mega_cdiv("))
@@ -1577,13 +1918,16 @@ def parse_emitted_mega_cuda(
                 if dst_pt is not None and src_pt.loop_id == dst_pt.loop_id:
                     if (
                         re.search(rf"unsigned\s+int\s+__pt_cum_{cid}\s*=\s*0u\s*;", kbody)
-                        and re.search(rf"__pt_cum_{cid}\s*\+=\s*\(\s*unsigned\s+int\s*\)", kbody)
+                        and (
+                            re.search(rf"__pt_cum_{cid}\s*\+=\s*\(\s*unsigned\s+int\s*\)", kbody)
+                            or re.search(rf"__pt_cum_u64_{cid}\s*\+=\s*__pt_cadd_{cid}", kbody)
+                        )
                     ):
                         cid_pt_var_valid[cid] = f"__pt_cum_{cid}"
                 else:
                     pv_t = f"__pi_{cid}"
                     tot_m = re.search(
-                        rf"unsigned\s+int\s+__pt_tot_{cid}\s*=\s*0u\s*;\s*"
+                        rf"unsigned\s+(?:long\s+long\s+__pt_tot_u64_{cid}\s*=\s*0ULL|int\s+__pt_tot_{cid}\s*=\s*0u)\s*;\s*"
                         rf"for\s*\(\s*int\s+{re.escape(pv_t)}\s*=\s*0\s*;\s*{re.escape(pv_t)}\s*<\s*{re.escape(str(src_pt.num_params_dim))}\s*;\s*\+\+\s*{re.escape(pv_t)}\s*\)",
                         kbody,
                     )
@@ -1595,7 +1939,13 @@ def parse_emitted_mega_cuda(
                             if (
                                 f"const int {len_d} = {src_pt.lengths_buffer}[{pv_t}];" in tb_in
                                 and f"if ({len_d} <= 0) continue;" in tb_in
-                                and f"__pt_tot_{cid} +=" in tb_in
+                                and (
+                                    (f"__pt_tot_{cid} +=" in tb_in)
+                                    or (
+                                        f"__pt_tot_u64_{cid} +=" in tb_in
+                                        and f"unsigned int __pt_tot_{cid} = (unsigned int)__pt_tot_u64_{cid};" in _norm_ws(kbody)
+                                    )
+                                )
                             ):
                                 cid_pt_var_valid[cid] = f"__pt_tot_{cid}"
 
@@ -1801,6 +2151,36 @@ def parse_emitted_mega_cuda(
                 if not null_guard_ok:
                     issues.append(f"ParamTableLoop {pt.loop_id!r} missing per-entry nullptr guard for table_buffers")
 
+                # P0-3: Reject any unauthorized parameter-skipping `continue` (e.g. `if (p_idx == 1) continue;`)!
+                pt_cont_ok = True
+                for cm_pt in re.finditer(r"if\s*\(([^;]+)\)\s*continue\s*;", pt_preamble):
+                    cond_s = _norm_ws(cm_pt.group(1))
+                    is_len_c = (cond_s == f"{len_d} <= 0")
+                    is_null_c = bool(pt.table_buffers) and all(
+                        any(
+                            re.fullmatch(rf"{re.escape(tb)}\[{re.escape(pv)}\]\s*==\s*nullptr", part.strip())
+                            for tb in pt.table_buffers
+                        )
+                        for part in cond_s.split("||")
+                        if part.strip()
+                    ) and any(f"{tb}[{pv}] == nullptr" in cond_s for tb in pt.table_buffers)
+                    if not (is_len_c or is_null_c):
+                        pt_cont_ok = False
+                        issues.append(f"ParamTableLoop {pt.loop_id!r} contains unauthorized parameter-skipping continue: if ({cond_s}) continue;")
+                # Also reject bare `continue;` or `break;` in preamble!
+                if re.search(r"(?:^|[;{}])\s*(?:continue|break)\s*;", pt_preamble):
+                    pt_cont_ok = False
+                    issues.append(f"ParamTableLoop {pt.loop_id!r} contains unconditional continue/break in loop preamble")
+
+                # P0-2: Check lengths_buffer capacity guard in host launcher when shape[0] is concrete int
+                lb_s0 = bmap[pt.lengths_buffer].shape[0]
+                len_cap_ok = (len(bmap[pt.lengths_buffer].shape) == 1) and (
+                    (not isinstance(lb_s0, int))
+                    or (f"if ({np_s} > {lb_s0}) return" in norm_lb_host)
+                )
+                if not len_cap_ok:
+                    issues.append(f"ParamTableLoop {pt.loop_id!r} missing lengths_buffer capacity check ({np_s} > {lb_s0})")
+
                 rec = {
                     "loop_idx": pt_idx,
                     "loop_id": pt.loop_id,
@@ -1809,6 +2189,10 @@ def parse_emitted_mega_cuda(
                     "emitted_null_entry_guard": null_guard_ok,
                     "emitted_table_indexing_valid": True,
                     "emitted_host_validation": host_val_ok,
+                    "emitted_lengths_capacity_checked": len_cap_ok,
+                    "emitted_runtime_disjoint_checked": pt_runtime_disj_ok,
+                    "emitted_overflow_guarded": pt_overflow_ok,
+                    "emitted_no_param_skip_continue": pt_cont_ok,
                 }
                 param_table_loops_parsed.append(rec)
                 pt_parsed_by_id[pt.loop_id] = rec
@@ -2057,6 +2441,10 @@ def parse_emitted_mega_cuda(
             "emitted_ready_queue_publish": list(rq_publish_gids),
             "emitted_release_fence": bool(rq_has_fence),
             "fusion_group_id": int(fusion_gid_parsed),
+            "emitted_no_early_exit": bool(no_early_exit_ok),
+            "emitted_launch_geom_valid": bool(launch_geom_ok),
+            "emitted_tile_claim_complete": bool(node_tile_loop_ok),
+            "emitted_scheduler_transition_valid": bool(rq_has_fence),
         })
         exec_order += 1
 
@@ -2095,6 +2483,13 @@ def parse_emitted_mega_cuda(
                     and "const int __ty = (__tlin / __gx) % __gy;" in norm_lb
                     and "const int __tz = __tlin / (__gx * __gy);" in norm_lb
                 )
+                # P0-3: Reject constant/overwritten tile coordinates or loop index inside dispatch loop!
+                stripped_coords = re.sub(
+                    r"(?:const\s+)?int\s+(?:__t[xyz]|__g[xyz]|__tlin)\s*=\s*[^;]+;", "", loop_body
+                )
+                if re.search(r"\b(?:__tlin|__tx|__ty|__tz|__gx|__gy|__gz|__ntiles)\s*(?:(?<![=!<>])=(?!=)|\+=|-=|\*=|/=|\+\+|--)", stripped_coords):
+                    coords_unpack_ok = False
+                    issues.append(f"Stage block {exec_order} mutates tile dispatch variable/coordinate inside loop body")
                 emitted_waits = _parse_waits(pre_loop, in_lp, lv, f"Stage block {exec_order}")
                 inner_blocks = _extract_top_level_brace_blocks(loop_body)
                 fg_id = global_fg_counter
@@ -2196,6 +2591,13 @@ def parse_emitted_mega_cuda(
                     and "const int __ty = (__tlin / __gx) % __gy;" in norm_lb
                     and "const int __tz = __tlin / (__gx * __gy);" in norm_lb
                 )
+                # P0-3: Reject constant/overwritten tile coordinates or loop index inside dispatch loop!
+                stripped_coords = re.sub(
+                    r"(?:const\s+)?int\s+(?:__t[xyz]|__g[xyz]|__tlin)\s*=\s*[^;]+;", "", loop_body
+                )
+                if re.search(r"\b(?:__tlin|__tx|__ty|__tz|__gx|__gy|__gz|__ntiles)\s*(?:(?<![=!<>])=(?!=)|\+=|-=|\*=|/=|\+\+|--)", stripped_coords):
+                    coords_unpack_ok = False
+                    issues.append(f"Stage block {exec_order} mutates tile dispatch variable/coordinate inside loop body")
                 if not has_uniform_exit or q_arr_name not in blk_inner or q_tail_name not in blk_inner:
                     rq_all_structure_ok = False
                     issues.append(f"Region {reg['region_idx']} missing valid {scheduling_mode} ready-queue loop structure")
@@ -2203,8 +2605,15 @@ def parse_emitted_mega_cuda(
                 if scheduling_mode == "dynamic_ready":
                     unique_claim_ok = (
                         "atomicAdd(&__bean_grp_cursor[__g], 1u)" in norm_lb
+                        and "if ((int)__t < __rg_ntiles[__g])" in norm_lb
+                        and "__cg = __g;" in norm_lb
+                        and "__ct = (int)__t;" in norm_lb
                         and "bean_mega_ld_acquire_u32(&__bean_ready_q[" in norm_lb
                     )
+                    # Reject constant/hardcoded tile or group claim mutations!
+                    if re.search(r"__smem_claimed_(?:grp|tile)\s*=\s*-?\d+\s*;", norm_lb):
+                        unique_claim_ok = False
+                        issues.append(f"Region {reg['region_idx']} dynamic_ready overwrites claimed grp/tile with constant")
                     if not unique_claim_ok:
                         issues.append(f"Region {reg['region_idx']} dynamic_ready missing atomic cursor / acquire ready_q claim")
                 else:
@@ -2219,10 +2628,33 @@ def parse_emitted_mega_cuda(
                         and "(__my_lane + __voff) % __ws_lanes" in norm_lb
                         and "bean_mega_ld_acquire_u32(&__bean_ws_ready_q[" in norm_lb
                     )
+                    if re.search(r"__smem_claimed_(?:grp|tile)\s*=\s*-?\d+\s*;", norm_lb):
+                        distinct_ws = False
+                        issues.append(f"Region {reg['region_idx']} work_steal overwrites claimed grp/tile with constant")
                     if not distinct_ws:
                         rq_all_ws_distinct_ok = False
                         issues.append(f"Region {reg['region_idx']} work_steal missing distinct local-deque pop + victim-steal loop")
                     unique_claim_ok = distinct_ws and has_ws_helpers
+                # Verify __rg_init_ready matches exact zero-indegree groups & __rg_ntiles matches gx*gy*gz!
+                init_ready_p = _parse_int_array_init(blk_inner, "__rg_init_ready")
+                expected_init_ready = [gi for gi in range(exp_G) if init_indegs_p[gi] == 0]
+                if init_ready_p != expected_init_ready:
+                    rq_all_structure_ok = False
+                    issues.append(
+                        f"Region {reg['region_idx']} __rg_init_ready={init_ready_p} != expected {expected_init_ready}"
+                    )
+                ntiles_arr_p = _parse_expr_array_init(blk_inner, "__rg_ntiles")
+                if ntiles_arr_p is None or len(ntiles_arr_p) != exp_G:
+                    rq_all_structure_ok = False
+                    issues.append(f"Region {reg['region_idx']} missing valid __rg_ntiles array")
+                else:
+                    for gi_nt in range(exp_G):
+                        if _norm_ws(ntiles_arr_p[gi_nt]) not in (
+                            f"__rg_gx[{gi_nt}] * __rg_gy[{gi_nt}] * __rg_gz[{gi_nt}]",
+                            f"(__rg_gx[{gi_nt}] * __rg_gy[{gi_nt}] * __rg_gz[{gi_nt}])",
+                        ):
+                            rq_all_structure_ok = False
+                            issues.append(f"Region {reg['region_idx']} __rg_ntiles[{gi_nt}] mutated: {ntiles_arr_p[gi_nt]!r}")
 
                 # Locate BOTH `switch (__claimed_grp)` blocks inside `loop_body`:
                 #   Switch #1: tile execution per fusion group
@@ -2370,6 +2802,11 @@ def parse_emitted_mega_cuda(
         parsed_ready_queue_spec=parsed_rq_spec,
         parsed_non_const_abi=parsed_non_const_abi,
         param_table_loops_parsed=param_table_loops_parsed,
+        parsed_no_restrict_abi=parsed_no_restrict_abi,
+        launch_geom_valid=launch_geom_ok,
+        no_early_exit=no_early_exit_ok,
+        pt_runtime_disjoint_checked=pt_runtime_disj_ok,
+        pt_overflow_guarded=pt_overflow_ok,
     )
 
 
@@ -2662,7 +3099,11 @@ def build_symbolic_mega_lean_cert(
             f"emittedPostTileBarrier := {_lean_bool(bool(ps.get('emitted_post_tile_barrier', True)))}, "
             f"emittedReadyQueuePublish := [{rq_pub_s}], "
             f"emittedReleaseFence := {_lean_bool(bool(ps.get('emitted_release_fence', True)))}, "
-            f"fusionGroupId := {int(ps.get('fusion_group_id', 0))}"
+            f"fusionGroupId := {int(ps.get('fusion_group_id', 0))}, "
+            f"emittedNoEarlyExit := {_lean_bool(bool(ps.get('emitted_no_early_exit', True)))}, "
+            f"emittedLaunchGeomValid := {_lean_bool(bool(ps.get('emitted_launch_geom_valid', True)))}, "
+            f"emittedTileClaimComplete := {_lean_bool(bool(ps.get('emitted_tile_claim_complete', True)))}, "
+            f"emittedSchedulerTransitionValid := {_lean_bool(bool(ps.get('emitted_scheduler_transition_valid', True)))}"
             " }"
         )
 
@@ -2677,7 +3118,10 @@ def build_symbolic_mega_lean_cert(
         f"actualRegs := {int(envelope.get('actual_regs', 0))}, "
         f"actualSpillBytes := {int(envelope.get('actual_spill_bytes', 0))}, "
         f"actualSmemBytes := {int(envelope.get('actual_smem_bytes', 0))}, "
-        f"ptxasInspected := {_lean_bool(bool(envelope.get('ptxas_inspected', True)))}"
+        f"ptxasInspected := {_lean_bool(bool(envelope.get('ptxas_inspected', True)))}, "
+        f"allDeviceFuncsInspected := {_lean_bool(bool(envelope.get('all_device_funcs_inspected', True)))}, "
+        f"exactEntryMatched := {_lean_bool(bool(envelope.get('exact_entry_matched', True)))}, "
+        f"totalDeviceSpillBytes := {int(envelope.get('total_device_spill_bytes', envelope.get('actual_spill_bytes', 0)))}"
         " }"
     )
 
@@ -2749,7 +3193,10 @@ def build_symbolic_mega_lean_cert(
             f"emittedNonConstAbi := {_lean_bool(bool(mb['emitted_non_const_abi']))}, "
             f"writers := [{ws}], "
             f"readers := [{rs}], "
-            f"inPlaceSameTileSafe := {_lean_bool(bool(mb.get('in_place_same_tile_safe', True)))}"
+            f"inPlaceSameTileSafe := {_lean_bool(bool(mb.get('in_place_same_tile_safe', True)))}, "
+            f"inPlaceThreadOwnershipSafe := {_lean_bool(bool(mb.get('in_place_thread_ownership_safe', True)))}, "
+            f"inPlaceNoAliasedRestrict := {_lean_bool(bool(mb.get('in_place_no_aliased_restrict', True)))}, "
+            f"inPlaceSnapshotBarrierValid := {_lean_bool(bool(mb.get('in_place_snapshot_barrier_valid', True)))}"
             " }"
         )
 
@@ -2763,12 +3210,17 @@ def build_symbolic_mega_lean_cert(
             f"bodyNodeIndices := [{bidxs}], "
             f"tablePhysBufIds := [{tids}], "
             f"lengthsPhysBufId := {int(pt['lengths_phys_buf_id'])}, "
-            f"entriesPairwiseDisjoint := {_lean_bool(bool(pt.get('entries_pairwise_disjoint', True)))}, "
+            f"entriesPairwiseDisjoint := {_lean_bool(bool(pt.get('entries_pairwise_disjoint', False)))}, "
             f"emittedLoopPresent := {_lean_bool(bool(pt.get('emitted_loop_present', False)))}, "
             f"emittedLengthBoundGuard := {_lean_bool(bool(pt.get('emitted_length_bound_guard', False)))}, "
             f"emittedNullEntryGuard := {_lean_bool(bool(pt.get('emitted_null_entry_guard', False)))}, "
             f"emittedTableIndexingValid := {_lean_bool(bool(pt.get('emitted_table_indexing_valid', False)))}, "
-            f"emittedHostValidation := {_lean_bool(bool(pt.get('emitted_host_validation', False)))}"
+            f"emittedHostValidation := {_lean_bool(bool(pt.get('emitted_host_validation', False)))}, "
+            f"emittedGridCeilComplete := {_lean_bool(bool(pt.get('emitted_grid_ceil_complete', True)))}, "
+            f"emittedLengthsCapacityChecked := {_lean_bool(bool(pt.get('emitted_lengths_capacity_checked', True)))}, "
+            f"emittedRuntimeDisjointChecked := {_lean_bool(bool(pt.get('emitted_runtime_disjoint_checked', True)))}, "
+            f"emittedOverflowGuarded := {_lean_bool(bool(pt.get('emitted_overflow_guarded', True)))}, "
+            f"emittedNoParamSkipContinue := {_lean_bool(bool(pt.get('emitted_no_param_skip_continue', True)))}"
             " }"
         )
 
@@ -3107,11 +3559,14 @@ def verify_mega_end_to_end_strict(
                 "strict end-to-end verification fails closed"
             )
 
-    # 3. Independently inspect post-compile PTXAS resources on ACTUAL `cu_src`
+    # 3. Independently inspect post-compile PTXAS resources on ACTUAL `cu_src` across ALL device functions (P0-6)
     kname = f"bean_mega_{graph.name}_kernel"
     ptx_dict: Optional[Dict[str, Any]] = None
     actual_regs = 0
     actual_spill = 0
+    total_dev_spill = 0
+    all_dev_funcs_ok = False
+    exact_entry_ok = False
     max_tile_smem_aligned = int(handoff_info["max_tile_smem_bytes"])
     required_smem = max(max_tile_smem_aligned, int(parsed.parsed_smem_bytes))
     actual_smem = required_smem
@@ -3119,16 +3574,24 @@ def verify_mega_end_to_end_strict(
     if run_ptxas:
         ptx = inspect_cuda_ptxas_resources(cu_src, kname, arch=arch, timeout_s=timeout_s)
         ptx_dict = ptx.to_dict()
+        all_dev_funcs_ok = bool(ptx.all_device_funcs_inspected)
+        exact_entry_ok = bool(ptx.exact_entry_matched)
         if not ptx.compiled:
-            errors.append(f"nvcc ptxas compilation failed on emitted CUDA: {ptx.error[:300]}")
+            errors.append(f"nvcc ptxas compilation/inspection failed on emitted CUDA: {ptx.error[:300]}")
             actual_regs = int(envelope.max_regs) + 1  # fail closed in Lean too!
             actual_spill = 1
+            total_dev_spill = max(1, int(ptx.total_device_spill_bytes))
             ptxas_inspected = False
         else:
             actual_regs = int(ptx.registers)
             actual_spill = int(ptx.total_spill_bytes)
+            total_dev_spill = int(ptx.total_device_spill_bytes)
             actual_smem = max(required_smem, int(ptx.smem_static_bytes))
             ptxas_inspected = True
+            if total_dev_spill > 0 and bool(getattr(envelope, "zero_spill", True)):
+                errors.append(
+                    f"PTXAS detected {total_dev_spill} B total spills/stack-frame across entry+device functions"
+                )
     else:
         if not allow_partial:
             errors.append(
@@ -3181,11 +3644,23 @@ def verify_mega_end_to_end_strict(
         "actual_spill_bytes": actual_spill,
         "actual_smem_bytes": actual_smem,
         "ptxas_inspected": ptxas_inspected,
+        "all_device_funcs_inspected": all_dev_funcs_ok if run_ptxas else True,
+        "exact_entry_matched": exact_entry_ok if run_ptxas else True,
+        "total_device_spill_bytes": total_dev_spill,
     }
 
     is_partial_mode = allow_partial and ((not verify_tiles_strict_v1) or (not ptxas_inspected))
 
-    # P2-12: Build independently audited `sym_mutable_buffers` & `sym_param_table_loops`
+    # P2-12 + P0-1 + P0-2: Build independently audited `sym_mutable_buffers` & `sym_param_table_loops`
+    from bean_mega_emit import (
+        _buffers_alias_in_memory,
+        _required_node_grid_exprs,
+        analyze_inplace_kir_safety,
+        check_param_table_grid_completeness,
+    )
+    req_grids_v = _required_node_grid_exprs(graph, tile_modules)
+    clean_cu_v = _strip_cpp_comments(cu_src)
+
     bmap_v = graph.buffer_map()
     phys_buf_ids_v: Dict[str, int] = {}
     for b in graph.buffers:
@@ -3193,6 +3668,22 @@ def verify_mega_end_to_end_strict(
         if pn not in phys_buf_ids_v:
             phys_buf_ids_v[pn] = len(phys_buf_ids_v)
     node_idx_by_id_v = {nid: i for i, nid in enumerate(topo)}
+
+    def _tile_aliased_params_no_restrict(op_nm: str, aliased_pnames: Set[str]) -> bool:
+        if not aliased_pnames:
+            return True
+        m_tf = re.search(rf"__device__\s+(?:__noinline__\s+|__forceinline__\s+)?void\s+{re.escape(op_nm)}_tile\s*\(", clean_cu_v)
+        if m_tf is None:
+            return False
+        par = _extract_balanced_parens(clean_cu_v, m_tf.end() - 1)
+        if par is None:
+            return False
+        for pdecl in _split_top_level_args(par[0]):
+            ps = _norm_ws(pdecl)
+            m_pn = re.search(r"\b([A-Za-z_]\w*)\s*$", ps)
+            if m_pn and m_pn.group(1) in aliased_pnames and "__restrict__" in ps:
+                return False
+        return True
 
     sym_mutable_buffers: List[Dict[str, Any]] = []
     for b in graph.buffers:
@@ -3215,6 +3706,9 @@ def verify_mega_end_to_end_strict(
             if w_vers and r_vers:
                 in_place_nodes.append(nid)
         in_place_safe = True
+        in_place_thread_safe = True
+        in_place_no_restrict = True
+        in_place_snap_valid = True
         for nid in in_place_nodes:
             n = nmap[nid]
             _, km_n = tile_modules[n.op_name]
@@ -3233,6 +3727,43 @@ def verify_mega_end_to_end_strict(
                     f"In-place mutable buffer {b.name!r} on node {nid!r} failed tile-local self-containment: "
                     f"{'; '.join(loc_res.reasons)}"
                 )
+            # P0-1: Per-thread read/write ownership, ordering & intra/inter-warp safety!
+            aliased_pairs = [
+                (ip, op)
+                for ip, ib in n.input_bindings.items()
+                for op, ob in n.output_bindings.items()
+                if _buffers_alias_in_memory(bmap_v[ib.buffer], bmap_v[ob.buffer], dims)
+                and (bmap_v[ib.buffer].alias_of or ib.buffer) == pname
+            ]
+            st_n = next((s for s in sym_stages if s["node_id"] == nid), None)
+            intra_disj = bool(st_n["intra_node_writes_disjoint"]) if st_n is not None else True
+            ip_res = analyze_inplace_kir_safety(
+                km_n,
+                aliased_pairs,
+                tile_contained=loc_res.is_safe,
+                grid_vals=gv_n,
+                intra_node_writes_disjoint=intra_disj,
+            )
+            if not ip_res["is_safe"]:
+                in_place_thread_safe = False
+                if not ip_res["snapshot_barrier_valid"]:
+                    in_place_snap_valid = False
+                errors.append(
+                    f"In-place mutable buffer {b.name!r} on node {nid!r} failed per-thread ownership/ordering: "
+                    f"{'; '.join(ip_res['reasons'])}"
+                )
+            # P0-1: Aliased pointers MUST NOT carry `__restrict__` in device tile OR megakernel ABI!
+            aliased_pnames = {p for pair in aliased_pairs for p in pair}
+            if not _tile_aliased_params_no_restrict(n.op_name, aliased_pnames):
+                in_place_no_restrict = False
+                errors.append(
+                    f"Aliased in-place parameters {sorted(aliased_pnames)} on {n.op_name}_tile illegally retain __restrict__"
+                )
+            if not parsed.parsed_no_restrict_abi.get(pname, True):
+                in_place_no_restrict = False
+                errors.append(
+                    f"Aliased in-place megakernel ABI parameter {pname!r} illegally retains __restrict__"
+                )
         non_const_ok = bool(parsed.parsed_non_const_abi.get(pname, False))
         if w_list and not non_const_ok:
             errors.append(f"Written mutable buffer {b.name!r} has const ABI parameter in emitted CUDA")
@@ -3244,6 +3775,9 @@ def verify_mega_end_to_end_strict(
             "writers": w_list,
             "readers": r_list,
             "in_place_same_tile_safe": in_place_safe,
+            "in_place_thread_ownership_safe": in_place_thread_safe,
+            "in_place_no_aliased_restrict": in_place_no_restrict,
+            "in_place_snapshot_barrier_valid": in_place_snap_valid,
         })
 
     pt_parsed_map = {str(p["loop_id"]): p for p in parsed.param_table_loops_parsed}
@@ -3251,18 +3785,36 @@ def verify_mega_end_to_end_strict(
     for pt_i, pt in enumerate(ordered_pt_loops):
         ordered_body_pt = [nid for nid in topo if nid in set(pt.body_node_ids)]
         pp = pt_parsed_map.get(pt.loop_id, {})
+        # P0-2: Prove grid completeness across ALL admissible runtime lengths for every body node!
+        pt_grid_ok = True
+        for bnid in ordered_body_pt:
+            ok_g, g_iss = check_param_table_grid_completeness(
+                resolved_grids[bnid], req_grids_v[bnid], pt.length_dim_name, dims
+            )
+            if not ok_g:
+                pt_grid_ok = False
+                errors.append(
+                    f"ParamTableLoop {pt.loop_id!r} node {bnid!r} failed grid completeness: {'; '.join(g_iss)}"
+                )
+        # P0-2: NEVER treat `pt.require_disjoint_entries` flag as evidence of runtime disjointness!
+        rt_disj_checked = bool(pp.get("emitted_runtime_disjoint_checked", False))
         sym_param_table_loops_v.append({
             "loop_idx": pt_i,
             "num_params": max(1, _eval_dim_val(pt.num_params_dim, dims)),
             "body_node_indices": [node_idx_by_id_v[nid] for nid in ordered_body_pt],
             "table_phys_buf_ids": [phys_buf_ids_v[bmap_v[tb].alias_of or tb] for tb in pt.table_buffers],
             "lengths_phys_buf_id": phys_buf_ids_v[bmap_v[pt.lengths_buffer].alias_of or pt.lengths_buffer],
-            "entries_pairwise_disjoint": bool(pt.require_disjoint_entries),
+            "entries_pairwise_disjoint": rt_disj_checked,
             "emitted_loop_present": bool(pp.get("emitted_loop_present", False)),
             "emitted_length_bound_guard": bool(pp.get("emitted_length_bound_guard", False)),
             "emitted_null_entry_guard": bool(pp.get("emitted_null_entry_guard", False)),
             "emitted_table_indexing_valid": bool(pp.get("emitted_table_indexing_valid", False)),
             "emitted_host_validation": bool(pp.get("emitted_host_validation", False)),
+            "emitted_grid_ceil_complete": pt_grid_ok,
+            "emitted_lengths_capacity_checked": bool(pp.get("emitted_lengths_capacity_checked", False)),
+            "emitted_runtime_disjoint_checked": rt_disj_checked,
+            "emitted_overflow_guarded": bool(pp.get("emitted_overflow_guarded", False)),
+            "emitted_no_param_skip_continue": bool(pp.get("emitted_no_param_skip_continue", False)),
         })
 
     # 5. Build and run Lean 4 `Bean.Verified.MegaSound` proof

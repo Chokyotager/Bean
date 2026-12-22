@@ -1702,15 +1702,17 @@ def _emit_gpu(
         ]
 
     # Build kernel signature strictly from km.params + km.dim_args
+    no_restrict_set: Set[str] = set(_device_tile_opts.get("no_restrict_params", ())) if is_tile and _device_tile_opts else set()
     sig_args: List[str] = []
     for p in km.params:
         ct = _c_dtype(p.dtype)
+        restr = "" if p.name in no_restrict_set else " __restrict__"
         if not p.shape:
             sig_args.append(f"{ct} {p.name}")
         elif p.is_output or p.is_state:
-            sig_args.append(f"{ct}* __restrict__ {p.name}")
+            sig_args.append(f"{ct}*{restr} {p.name}")
         else:
-            sig_args.append(f"const {ct}* __restrict__ {p.name}")
+            sig_args.append(f"const {ct}*{restr} {p.name}")
     for d in km.dim_args:
         sig_args.append(f"int {d}")
 
@@ -1843,7 +1845,8 @@ def _emit_gpu(
                 ct = _c_dtype(st.dtype)
                 q_s = "const " if st.is_const else ""
                 off = _emit_kexpr_u64(st.offset_u64, smem_offsets, True)
-                lines.append(f"{pad}{q_s}{ct}* __restrict__ {st.name} = {st.base_tensor} + {off};")
+                restr_p = "" if st.base_tensor in no_restrict_set else " __restrict__"
+                lines.append(f"{pad}{q_s}{ct}*{restr_p} {st.name} = {st.base_tensor} + {off};")
             elif isinstance(st, KDeclArray):
                 ct = _c_dtype(st.dtype)
                 dims_s = "".join(f"[{d}]" for d in st.dims)
@@ -3464,6 +3467,7 @@ def emit_cuda_device_tile(
     emit_helpers: bool = True,
     pass_grid_dims: bool = False,
     return_contract: bool = False,
+    no_restrict_params: Optional[Sequence[str]] = None,
 ) -> Union[str, Tuple[str, TileContract]]:
     """Emit a composable CUDA `__device__` tile function alongside standalone `__global__` emission.
 
@@ -3488,6 +3492,7 @@ def emit_cuda_device_tile(
         "inline_policy": inline_policy,
         "emit_helpers": emit_helpers,
         "pass_grid_dims": pass_grid_dims,
+        "no_restrict_params": tuple(sorted(set(no_restrict_params or ()))),
     }
     cu_src = _emit_gpu(km, tile_fn, "cuda", _device_tile_opts=opts)
     if return_contract:
@@ -3854,7 +3859,8 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                 ct = _c_dtype(st.dtype)
                 q_s = "const " if st.is_const else ""
                 off = _emit_kexpr_u64(st.offset_u64, smem_offsets, True)
-                lines.append(f"{pad}{q_s}{ct}* __restrict__ {st.name} = {st.base_tensor} + {off};")
+                restr_p = "" if st.base_tensor in no_restrict_set else " __restrict__"
+                lines.append(f"{pad}{q_s}{ct}*{restr_p} {st.name} = {st.base_tensor} + {off};")
             elif isinstance(st, KDeclArray):
                 ct = _c_dtype(st.dtype)
                 dims_s = "".join(f"[{d}]" for d in st.dims)
