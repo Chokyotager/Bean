@@ -4873,6 +4873,33 @@ def emit_mega_cuda(
         lines.append("  if ((HQ % HKV) != 0 || (HQ * HD) != D) return -3; // Invalid GQA head geometry")
     if {"HKV", "HD", "NKV"}.issubset(abi_dim_set):
         lines.append("  if ((HKV * HD) != NKV) return -3; // Invalid KV head geometry")
+    # P0-2: Enforce every node's declared `assume` clauses BEFORE launching persistent or fallback kernels!
+    seen_mega_assumes: Set[Tuple[str, str, int]] = set()
+    for nid in topo:
+        node_a = nmap[nid]
+        op_prog, _km_a = tile_modules[node_a.op_name]
+        if op_prog is None:
+            continue
+        for cl in getattr(op_prog, "assumptions", ()):
+            bound_val = node_a.dim_bindings.get(cl.dim, cl.dim)
+            if isinstance(bound_val, int):
+                ok_c = (bound_val % int(cl.value) == 0) if cl.op == "mod" else (bound_val >= int(cl.value))
+                if not ok_c:
+                    raise ValueError(
+                        f"Node {nid!r} static dim binding {cl.dim}={bound_val} violates assume {cl.format_clause()}"
+                    )
+                continue
+            gdim = str(bound_val)
+            if gdim not in abi_dim_set:
+                continue
+            akey = (gdim, cl.op, int(cl.value))
+            if akey in seen_mega_assumes:
+                continue
+            seen_mega_assumes.add(akey)
+            if cl.op == "mod":
+                lines.append(f"  if (({gdim} % {int(cl.value)}) != 0) return -22; // Assume violated on {nid}: {cl.format_clause()}")
+            elif cl.op == "ge":
+                lines.append(f"  if (({gdim}) < {int(cl.value)}) return -22; // Assume violated on {nid}: {cl.format_clause()}")
     # P0-2: Validate concrete lengths_buffer capacity against runtime num_params_dim
     for pt in ordered_pt_loops:
         lb_s0 = bmap[pt.lengths_buffer].shape[0]

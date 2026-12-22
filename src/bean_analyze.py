@@ -340,5 +340,8 @@ def kernel_ir_fingerprint(km: KernelModule) -> str:
     Two schedules `q1, q2` that lower to identical executable KernelIR have the EXACT
     same fingerprint — used for automatic inactive-knob pruning and genome canonicalization!
     """
-    payload = repr((km.target, km.launch, km.body))
+    if getattr(km, "packed_half_alu", False) or getattr(km, "assumptions", ()):
+        payload = repr((km.target, km.launch, km.body, bool(km.packed_half_alu), tuple(km.assumptions)))
+    else:
+        payload = repr((km.target, km.launch, km.body))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]

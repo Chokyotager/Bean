@@ -108,6 +108,7 @@ class KLoadGmem(KExpr):
     aligned_guard: Optional[str] = None
     bound_limit: Optional[str] = None
     use_i32_offset: bool = False
+    cache_hint: Optional[str] = None  # None | 'cg' | 'cs' (CUDA sm_80+ __ldcg / __ldcs L2 eviction hint)
 
 
 @dataclass(eq=True)
@@ -286,6 +287,7 @@ class KAsyncCopyG2S(KStmt):
     coop_elems: int = 0
     unpredicated: bool = False   # When True, emits unpredicated 16B cp.async.cg (caller guarantees full in-bounds & 16B alignment)
     use_i32_offset: bool = False
+    col_predicated: bool = False # When True, K % elems16 == 0 is guaranteed: emit 16B cp.async.cg with pred = (rv && cb < cbd)
 
 
 @dataclass(eq=True)
@@ -326,6 +328,7 @@ class KWarpReduce(KStmt):
     active_mask: int = 0xFFFFFFFF
     fast_math: bool = False
     warp_size: int = 32
+    subwarp_width: int = 0       # 0 = full warp_size; or {4, 8, 16, 32} for disjoint sub-warp butterfly reduction
 
 
 @dataclass(eq=True)
@@ -350,6 +353,7 @@ class KVecLoadPack(KStmt):
     dst_vars: List[str]
     aligned_guard: str
     dtype: str = "f32"
+    cache_hint: Optional[str] = None  # None | 'cg' | 'cs' (CUDA sm_80+ __ldcg / __ldcs L2 eviction hint)
 
 
 @dataclass(eq=True)
@@ -436,6 +440,8 @@ class KTcMmaGrid(KStmt):
     use_ldmatrix_x4_pingpong: bool = False  # 2-slot u32[2][4] ping-pong B buffer with ldmatrix.x4 / ldmatrix.x4.trans!
     reg_a_from_f32_acc: Optional[str] = None  # Optional in-place packed A inside f32 S_acc[0][tn][0/2] (frees 16 regs!)
     use_cdna_mfma: bool = False        # When True on ROCm, emit #if defined(__gfx90a__)||defined(__gfx942__) native __builtin_amdgcn_mfma_*!
+    # Shared-operand dual/multi-contract fusion: additional (acc_array, smem_b, swz_mask_b, trans_b, dtype_b) targets reusing __fA!
+    extra_acc_smem_b: Tuple[Tuple[str, str, int, bool, Optional[str]], ...] = ()
 
 
 @dataclass(eq=True)
@@ -494,3 +500,7 @@ class KernelModule:
     # Optional deterministic Split-K Phase-2 reduction+epilogue KernelModule & workspace size expression (P1-11)
     splitk_reduce_km: Optional["KernelModule"] = None
     splitk_workspace_elems_expr: Optional[str] = None
+    # Declared runtime dimension assumptions (dim, op, value) from `assume ...` header clauses (v0.5 P0-2)
+    assumptions: Tuple[Tuple[str, str, int], ...] = ()
+    # Opt-in packed bf16x2/f16x2 ALU intrinsics (__hadd2/__hsub2/__hmul2/__hfma2) on sm_80+ (v0.5 P0-3)
+    packed_half_alu: bool = False

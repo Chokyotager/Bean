@@ -17,11 +17,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
     ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
-    parse_bean_source,
+    parse_assume_clauses_source, parse_bean_source,
 )
 
 # Curated numeric constant pool for total byte decoding (index 0 is always 0.0!)
@@ -60,6 +60,7 @@ class GBeanFile:
     const_pool: Optional[List[float]] = None
     int_const_pool: Optional[List[int]] = None
     reg_banks: Optional[Tuple[int, int, int]] = None
+    assumptions: Tuple[AssumeClause, ...] = ()
 
     @property
     def program(self) -> BeanProgram:
@@ -71,11 +72,15 @@ class GBeanFile:
                 int_const_pool=self.int_const_pool,
                 states=self.states, oracles=self.oracles,
                 reg_banks=self.reg_banks,
+                assumptions=self.assumptions,
             )
-        return decode_total_genome(
+        prog = decode_total_genome(
             self.name, self.inputs, self.outputs, self.genes,
             states=self.states, oracles=self.oracles,
         )
+        if self.assumptions:
+            prog.assumptions = list(self.assumptions)
+        return prog
 
     @classmethod
     def from_program_v2(
@@ -102,6 +107,7 @@ class GBeanFile:
             const_pool=list(enc["const_pool"]),
             int_const_pool=list(enc["int_const_pool"]),
             reg_banks=enc.get("reg_banks"),
+            assumptions=tuple(prog.assumptions),
         )
 
     def optimize(self, config: Optional[object] = None):
@@ -550,11 +556,13 @@ def decode_total_genome(
 # `.gbean` File Parser & Formatter
 # ============================================================================
 
-def _parse_sig_line(sig_line: str) -> Tuple[str, List[Param], List[Param], List[Param], List[OracleDecl]]:
+def _parse_sig_line(
+    sig_line: str,
+) -> Tuple[str, List[Param], List[Param], List[Param], List[OracleDecl], List[AssumeClause]]:
     # Reuse BeanParser by wrapping `sig ...` as a stub `bean ... { }`!
     stub = "bean " + sig_line[len("sig"):].strip() + " { }"
     p = parse_bean_source(stub)
-    return p.name, p.inputs, p.outputs, p.states, p.oracles
+    return p.name, p.inputs, p.outputs, p.states, p.oracles, p.assumptions
 
 
 def _parse_banks_directive(rest: str) -> Tuple[int, int, int]:
@@ -579,6 +587,7 @@ def parse_gbean_source(
 ) -> GBeanFile:
     version = 1
     sig_line = ""
+    header_assumptions: List[AssumeClause] = []
     isa_dict_parts: List[str] = []
     const_pool: Optional[List[float]] = None
     int_const_pool: Optional[List[int]] = None
@@ -595,6 +604,9 @@ def parse_gbean_source(
                 raise BeanCompileError(f"Unsupported .gbean version {version}")
         elif line.startswith("sig "):
             sig_line = line
+        elif line == "assume" or line.startswith("assume "):
+            rest = line[len("assume"):].strip()
+            header_assumptions.extend(parse_assume_clauses_source(rest))
         elif line.startswith("isa_dict"):
             rest = line[len("isa_dict"):].strip()
             if rest:
@@ -623,15 +635,17 @@ def parse_gbean_source(
             raise BeanCompileError(f"Invalid .gbean directive: {line!r}")
     if not sig_line:
         raise BeanCompileError("Missing `sig name(...) -> (...)` header in .gbean file")
-    name, ins, outs, sts, ors = _parse_sig_line(sig_line)
+    name, ins, outs, sts, ors, sig_assumptions = _parse_sig_line(sig_line)
     idict = ISADictionary.from_header_str(" ".join(isa_dict_parts)) if isa_dict_parts else None
     if version == 1 and (idict is not None or const_pool is not None or int_const_pool is not None or reg_banks is not None):
         raise BeanCompileError("v2 directives (`isa_dict`/`banks`/`consts`/`iconsts`) require `version 2` header")
     effective_banks = reg_banks if reg_banks is not None else (default_v2_banks if version == 2 else None)
+    all_assumptions = tuple(sig_assumptions) + tuple(header_assumptions)
     return GBeanFile(
         name=name, inputs=ins, outputs=outs, genes=genes, schedules=schedules,
         states=sts, oracles=ors, version=version, isa_dict=idict,
         const_pool=const_pool, int_const_pool=int_const_pool, reg_banks=effective_banks,
+        assumptions=all_assumptions,
     )
 
 
@@ -660,6 +674,8 @@ def format_gbean_file(gf: GBeanFile) -> str:
     if gf.version == 2:
         lines.append("version 2")
     lines.append(f"sig {gf.name}({ins}){extra} -> ({outs})")
+    if gf.assumptions:
+        lines.append("assume " + ", ".join(c.format_clause() for c in gf.assumptions))
     if gf.version == 2:
         if gf.reg_banks is not None and tuple(gf.reg_banks) != CANONICAL_V2_BANKS:
             mf, mb, mo = gf.reg_banks
@@ -696,7 +712,10 @@ def _op_prec(op: str) -> int:
 
 _FUNC_BINOPS = {
     "max", "min", "floordiv", "mod", "pow",
-    "quant_i8", "straight_through",
+    "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "quant_f4e2m1",
+    "dequant", "dequant_mxfp4", "dequant_nvfp4",
+    "pack_i4x2", "pack_f4e2m1x2",
+    "straight_through",
     "bit_and", "bit_or", "bit_xor", "shl", "shr",
 }
 
@@ -866,7 +885,10 @@ def format_bean(prog: BeanProgram) -> str:
         extra += " state (" + ", ".join(_fmt_param(p, False) for p in prog.states) + ")"
     if prog.oracles:
         extra += " oracle (" + ", ".join(_fmt_oracle(o) for o in prog.oracles) + ")"
-    lines = [f"bean {prog.name}(", f"    {ins}", f"){extra} -> ({outs}) {{"]
+    assume_str = ""
+    if prog.assumptions:
+        assume_str = " assume " + ", ".join(c.format_clause() for c in prog.assumptions)
+    lines = [f"bean {prog.name}(", f"    {ins}", f"){extra} -> ({outs}){assume_str} {{"]
     for st in prog.body:
         lines.append(_fmt_stmt_bean(st, 2))
     lines.append("}")

@@ -85,6 +85,7 @@ GPU_SUITES: List[str] = [
     "tests/test_v04_surgical_additions.py",
     "tests/test_v04_p4_validation_and_sanitizer.py",
     "tests/test_v04_audit_36dda71_regressions.py",
+    "tests/test_v05_p0_foundations.py",
 ]
 
 

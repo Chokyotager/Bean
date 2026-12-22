@@ -1225,6 +1225,20 @@ def _emit_abi_selector_body(ordered: Sequence[ParetoVariant], param_order: Seque
     return lines
 
 
+def _emit_bundle_assume_checks(prog: BeanProgram, dim_args: Sequence[str], indent: str = "  ") -> List[str]:
+    """Emit fail-closed C/C++ runtime `assume` checks returning `-22` BEFORE kernel launch."""
+    dim_set = set(dim_args)
+    out: List[str] = []
+    for cl in getattr(prog, "assumptions", ()):
+        if cl.dim not in dim_set:
+            continue
+        if cl.op == "mod":
+            out.append(f"{indent}if (({cl.dim} % {int(cl.value)}) != 0) return -22;")
+        elif cl.op == "ge":
+            out.append(f"{indent}if (({cl.dim}) < {int(cl.value)}) return -22;")
+    return out
+
+
 def _emit_buffer_size_checks(all_params: Sequence[Param]) -> List[str]:
     """Emit overflow-safe per-tensor byte-size checks returning `-4` BEFORE kernel launch
     if any tensor's `param_nbytes[k]` is smaller than `expected_numel_k * itemsize`."""
@@ -1429,6 +1443,7 @@ def export_cuh_bundle(
     disp_params = _c_void_sig_params(base_prog, dim_args) + [f"{stream_ty} stream = 0"]
     lines.append(f"static inline int bean_dispatch_{base_prog.name}(")
     lines.append("    " + ",\n    ".join(disp_params) + ") {")
+    lines.extend(_emit_bundle_assume_checks(base_prog, dim_args))
     lines.append(f"  int __vid = bean_select_variant_{base_prog.name}({', '.join(sel_call_args)});")
     lines.append("  if (__vid < 0) return __vid;")
     lines.append("  switch (__vid) {")
@@ -1466,6 +1481,7 @@ def export_cuh_bundle(
     lines.append(f"  if (!param_dtypes || !param_nbytes || !args || n_params != {len(all_params)}) return -2;")
     for d in dim_args:
         lines.append(f"  if ({d} < 0) return -2;")
+    lines.extend(_emit_bundle_assume_checks(base_prog, dim_args))
     # Extract scalar inputs from args[k]
     for k, p in enumerate(all_params):
         if not p.shape:
@@ -1621,6 +1637,7 @@ def export_so_bundle(
     for d in dim_args:
         lines.append(f"  int {d} = *reinterpret_cast<const int*>(args[{arg_idx}]);")
         arg_idx += 1
+    lines.extend(_emit_bundle_assume_checks(base_prog, dim_args))
     lines.append(f"  int __vid = bean_select_variant_{base_prog.name}({', '.join(sel_call)});")
     lines.append("  if (__vid < 0) return __vid;")
     lines.append(f"  return bean_dispatch_variant_{base_prog.name}(__vid, args);")
@@ -1642,6 +1659,7 @@ def export_so_bundle(
         lines.append(f"  if (args[{dim_base_idx + di}] == nullptr) return -2;")
         lines.append(f"  int {d} = *reinterpret_cast<const int*>(args[{dim_base_idx + di}]);")
         lines.append(f"  if ({d} < 0) return -2;")
+    lines.extend(_emit_bundle_assume_checks(base_prog, dim_args))
     abi_sel_call = ["param_dtypes", "n_params"] + [
         p.name for p in base_prog.inputs if not p.shape and p.dtype == "i32"
     ] + list(dim_args)
@@ -1858,6 +1876,13 @@ def run_{base_prog.name}({arg_names}, *, prefer_native: bool = True, output_dtyp
     """Execute `{base_prog.name}` using the verified multi-schedule bundle (zero-copy CPU ABI `.so` or PyTorch)."""
     arg_map = {{{", ".join(f"{p.name!r}: {p.name}" for p in base_prog.inputs)}}}
     dims, in_dtypes, dev = _infer_dims_and_dtypes(arg_map)
+    for _adim, _aop, _aval in {repr([(c.dim, c.op, int(c.value)) for c in getattr(base_prog, "assumptions", ())])}:
+        if _adim in dims:
+            _dv = int(dims[_adim])
+            if _aop == "mod" and (_dv % _aval) != 0:
+                raise ValueError(f"Runtime assumption violated: {{_adim}} % {{_aval}} == 0 (got {{_adim}}={{_dv}})")
+            if _aop == "ge" and _dv < _aval:
+                raise ValueError(f"Runtime assumption violated: {{_adim}} >= {{_aval}} (got {{_adim}}={{_dv}})")
     vm = select_variant({arg_names}, output_dtypes=output_dtypes)
     pdt = vm.get("param_dtypes") or {{}}
     atomic_outs = set(vm.get("atomic_outputs") or [])

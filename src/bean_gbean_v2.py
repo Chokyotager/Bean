@@ -36,7 +36,7 @@ import random
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OracleDecl,
     OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr,
     SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
@@ -58,7 +58,7 @@ DEFAULT_V2_I_CONSTS: Tuple[int, ...] = (
 
 FLOAT_DTYPES = ("f32", "f16", "bf16", "f8e4m3", "f8e5m2")
 CONTRACT_DTYPES_V2 = ("f32", "f16", "bf16", "f8e4m3", "f8e5m2", "i8")
-LOW_PREC_DTYPES_V2 = ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2")
+LOW_PREC_DTYPES_V2 = ("f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2")
 
 CMP_OPS: Tuple[str, ...] = ("<", "<=", ">", ">=", "==", "!=")
 POP_OPS: Tuple[str, ...] = ("argmin", "argmax", "reduce_min", "reduce_max", "reduce_mean", "reduce_sum", "rank_of")
@@ -223,6 +223,14 @@ _ISA_SPECS_LIST: Tuple[ISAOpSpec, ...] = (
     ISAOpSpec("quant_f8e4m3",     "low_prec_ext",   103, 0.5, optional_family="low_prec_ext"),
     ISAOpSpec("quant_f8e5m2",     "low_prec_ext",   104, 0.5, optional_family="low_prec_ext"),
     ISAOpSpec("pack_i4x2",        "low_prec_ext",   105, 0.5, optional_family="low_prec_ext"),
+    # Optional v0.5 FP4 (OCP MXFP4 / NVFP4 E2M1) builtins at tail global IDs (zero legacy ID drift!)
+    ISAOpSpec("unpack_f4_lo",     "low_prec_ext",   106, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("unpack_f4_hi",     "low_prec_ext",   107, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("pack_f4e2m1x2",    "low_prec_ext",   108, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("quant_f4e2m1",     "low_prec_ext",   109, 0.5, optional_family="low_prec_ext"),
+    ISAOpSpec("dequant_mxfp4",    "low_prec_ext",   110, 0.6, optional_family="low_prec_ext"),
+    ISAOpSpec("dequant_nvfp4",    "low_prec_ext",   111, 0.6, optional_family="low_prec_ext"),
+    ISAOpSpec("cast_f4e2m1",      "low_prec_ext",   112, 0.5, optional_family="low_prec_ext"),
 )
 
 UNIVERSAL_ISA_V2: Dict[str, ISAOpSpec] = {sp.name: sp for sp in _ISA_SPECS_LIST}
@@ -839,6 +847,7 @@ def decode_gbean_v2(
     states: Optional[List[Param]] = None,
     oracles: Optional[List[OracleDecl]] = None,
     reg_banks: Optional[Tuple[int, int, int]] = None,
+    assumptions: Optional[Sequence[AssumeClause]] = None,
 ) -> BeanProgram:
     """100% TOTAL deterministic decoder for `.gbean` v2 universal genomes.
 
@@ -1603,6 +1612,7 @@ def decode_gbean_v2(
             "sin_f": "sin", "cos_f": "cos", "floor_f": "floor", "ceil_f": "ceil",
             "round_f": "round", "trunc_f": "trunc",
             "cast_f16": "f16", "cast_bf16": "bf16", "cast_f8e4m3": "f8e4m3", "cast_f8e5m2": "f8e5m2",
+            "cast_f4e2m1": "f4e2m1",
             "stop_grad": "stop_grad",
         }
         if op in _UNARY_MAP:
@@ -1620,15 +1630,24 @@ def decode_gbean_v2(
             emit_let(UnaryOp("e8m0_scale", regs.get_i(a)), "f", dst); continue
         if op in ("unpack_i4_lo", "unpack_i4_hi"):
             emit_let(UnaryOp(op, regs.get_i(a)), "i", dst); continue
+        if op in ("unpack_f4_lo", "unpack_f4_hi"):
+            emit_let(UnaryOp(op, regs.get_i(a)), "f", dst); continue
         if op == "quant_i8":
             emit_let(BinOp("quant_i8", regs.get_f(a), regs.get_f(b)), "f", dst); continue
-        if op in ("quant_f8e4m3", "quant_f8e5m2"):
+        if op in ("quant_f8e4m3", "quant_f8e5m2", "quant_f4e2m1"):
             emit_let(BinOp(op, regs.get_f(a), regs.get_f(b)), "f", dst); continue
         if op == "dequant":
             lhs_dq = regs.get_i(a) if (subop % 2 == 1) else regs.get_f(a)
             emit_let(BinOp("dequant", lhs_dq, regs.get_f(b)), "f", dst); continue
+        if op == "dequant_mxfp4":
+            rhs_mx = regs.get_f(b) if (subop % 2 == 1) else regs.get_i(b)
+            emit_let(BinOp("dequant_mxfp4", regs.get_f(a), rhs_mx), "f", dst); continue
+        if op == "dequant_nvfp4":
+            emit_let(BinOp("dequant_nvfp4", regs.get_f(a), regs.get_f(b)), "f", dst); continue
         if op == "pack_i4x2":
             emit_let(BinOp("pack_i4x2", regs.get_f(a), regs.get_f(b)), "i", dst); continue
+        if op == "pack_f4e2m1x2":
+            emit_let(BinOp("pack_f4e2m1x2", regs.get_f(a), regs.get_f(b)), "i", dst); continue
         if op == "straight_through":
             emit_let(BinOp("straight_through", regs.get_f(a), regs.get_f(b)), "f", dst); continue
 
@@ -2043,6 +2062,7 @@ def decode_gbean_v2(
 
     return BeanProgram(
         name=name, inputs=inputs, outputs=outputs, body=root_stmts, states=sts, oracles=ors,
+        assumptions=list(assumptions or ()),
     )
 
 
@@ -2378,24 +2398,27 @@ def encode_bean_to_gbean_v2(
             return info is not None and info[0] in ("i", "idx")
         if isinstance(e, SafeIdxExpr):
             return True
-        if isinstance(e, UnaryOp) and e.op in ("i32", "bit_not"):
+        if isinstance(e, UnaryOp) and e.op in ("i32", "i8", "u8", "bit_not", "unpack_i4_lo", "unpack_i4_hi"):
             return True
-        if isinstance(e, BinOp) and e.op in ("floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr"):
+        if isinstance(e, BinOp) and e.op in (
+            "floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr",
+            "pack_i4x2", "pack_f4e2m1x2",
+        ):
             return True
         if isinstance(e, IndexExpr):
             p = read_map.get(e.tensor)
-            if p is not None and p.dtype == "i32":
+            if p is not None and p.dtype not in FLOAT_DTYPES:
                 return True
             info = cur_env.get(e.tensor)
             if info is not None and info[0] == "ivec":
                 return True
             if info is not None and info[0] == "view":
                 base_p = read_map.get(info[2][0])
-                if base_p is not None and base_p.dtype == "i32":
+                if base_p is not None and base_p.dtype not in FLOAT_DTYPES:
                     return True
         if isinstance(e, GatherExpr):
             p = read_map.get(e.tensor)
-            return p is not None and p.dtype == "i32"
+            return p is not None and p.dtype not in FLOAT_DTYPES
         if isinstance(e, PopOpExpr) and e.op in ("argmin", "argmax", "rank_of"):
             return True
         if isinstance(e, RandExpr) and e.op == "rand_idx":
@@ -2525,12 +2548,14 @@ def encode_bean_to_gbean_v2(
         "erf": "erf_f", "sin": "sin_f", "cos": "cos_f", "floor": "floor_f",
         "ceil": "ceil_f", "round": "round_f", "trunc": "trunc_f",
         "f16": "cast_f16", "bf16": "cast_bf16", "f8e4m3": "cast_f8e4m3", "f8e5m2": "cast_f8e5m2",
+        "f4e2m1": "cast_f4e2m1", "cast_f4e2m1": "cast_f4e2m1",
         "stop_grad": "stop_grad",
     }
     _BINOP_F_TO_V2 = {
         "+": "add_f", "-": "sub_f", "*": "mul_f", "/": "div_f",
         "max": "max_f", "min": "min_f", "pow": "pow_f",
         "quant_i8": "quant_i8", "quant_f8e4m3": "quant_f8e4m3", "quant_f8e5m2": "quant_f8e5m2",
+        "quant_f4e2m1": "quant_f4e2m1", "dequant_nvfp4": "dequant_nvfp4",
         "straight_through": "straight_through",
     }
     _BINOP_I_TO_V2 = {
@@ -2658,6 +2683,11 @@ def encode_bean_to_gbean_v2(
                 dst = alloc_i()
                 emit_word(e.op, 0, dst, sa_p, 0, 0)
                 return ("i", dst, None)
+            if e.op in ("unpack_f4_lo", "unpack_f4_hi"):
+                sa_p = encode_as_i(e.arg, cur_env, allow_float_trunc=True)
+                dst = alloc_f()
+                emit_word(e.op, 0, dst, sa_p, 0, 0)
+                return ("f", dst, None)
             if e.op == "lift_lse":
                 bk, sa, ex = encode_expr(e.arg, cur_env)
                 if bk in ("i", "idx"):
@@ -2951,11 +2981,28 @@ def encode_bean_to_gbean_v2(
                 else:
                     raise BeanCompileError(f"v2 encoder: dequant unsupported lhs bank {bk_dq!r}")
                 return ("f", dst, None)
+            if e.op == "dequant_mxfp4":
+                sl_mx = encode_as_f(e.lhs, cur_env)
+                bk_mx, sr_mx, ex_mx = encode_expr(e.rhs, cur_env)
+                dst = alloc_f()
+                if bk_mx in ("i", "idx"):
+                    emit_word("dequant_mxfp4", 0, dst, sl_mx, _to_i_slot(bk_mx, sr_mx, ex_mx), 0)
+                elif bk_mx == "f":
+                    emit_word("dequant_mxfp4", 1, dst, sl_mx, sr_mx, 0)
+                else:
+                    raise BeanCompileError(f"v2 encoder: dequant_mxfp4 unsupported rhs bank {bk_mx!r}")
+                return ("f", dst, None)
             if e.op == "pack_i4x2":
                 sl_p = encode_as_f(e.lhs, cur_env)
                 sr_p = encode_as_f(e.rhs, cur_env)
                 dst = alloc_i()
                 emit_word("pack_i4x2", 0, dst, sl_p, sr_p, 0)
+                return ("i", dst, None)
+            if e.op == "pack_f4e2m1x2":
+                sl_p = encode_as_f(e.lhs, cur_env)
+                sr_p = encode_as_f(e.rhs, cur_env)
+                dst = alloc_i()
+                emit_word("pack_f4e2m1x2", 0, dst, sl_p, sr_p, 0)
                 return ("i", dst, None)
             # Check vector ops / vector-scalar broadcasting (preserving BOTH operand orders!)
             bl, sl, exl = encode_expr(e.lhs, cur_env)
@@ -3480,6 +3527,7 @@ def encode_bean_to_gbean_v2(
         "genes": words,
         "schedules": dict(schedules or {}),
         "reg_banks": None if (max_f, max_b, max_opt) == CANONICAL_V2_BANKS else (max_f, max_b, max_opt),
+        "assumptions": tuple(prog.assumptions),
     }
 
 
@@ -3548,6 +3596,24 @@ _V2_OP_PORTS["scatter_state"] = (None, ((2, "f"),))
 _V2_OP_PORTS["enter_if"] = (None, ((3, "b"),))
 _V2_OP_PORTS["fold_yield"] = (None, ((3, "f"),))
 _V2_OP_PORTS["lift_lse"] = ("lse", ((3, "f"),))
+_V2_OP_PORTS["cast_f8e4m3"] = ("f", ((3, "f"),))
+_V2_OP_PORTS["cast_f8e5m2"] = ("f", ((3, "f"),))
+_V2_OP_PORTS["cast_f4e2m1"] = ("f", ((3, "f"),))
+_V2_OP_PORTS["cast_i8"] = ("i", ((3, "f"),))
+_V2_OP_PORTS["cast_u8"] = ("i", ((3, "f"),))
+_V2_OP_PORTS["e8m0_scale"] = ("f", ((3, "i"),))
+_V2_OP_PORTS["unpack_i4_lo"] = ("i", ((3, "i"),))
+_V2_OP_PORTS["unpack_i4_hi"] = ("i", ((3, "i"),))
+_V2_OP_PORTS["unpack_f4_lo"] = ("f", ((3, "i"),))
+_V2_OP_PORTS["unpack_f4_hi"] = ("f", ((3, "i"),))
+_V2_OP_PORTS["dequant"] = ("f", ((3, "f"), (4, "f")))
+_V2_OP_PORTS["quant_f8e4m3"] = ("f", ((3, "f"), (4, "f")))
+_V2_OP_PORTS["quant_f8e5m2"] = ("f", ((3, "f"), (4, "f")))
+_V2_OP_PORTS["quant_f4e2m1"] = ("f", ((3, "f"), (4, "f")))
+_V2_OP_PORTS["dequant_mxfp4"] = ("f", ((3, "f"), (4, "i")))
+_V2_OP_PORTS["dequant_nvfp4"] = ("f", ((3, "f"), (4, "f")))
+_V2_OP_PORTS["pack_i4x2"] = ("i", ((3, "f"), (4, "f")))
+_V2_OP_PORTS["pack_f4e2m1x2"] = ("i", ((3, "f"), (4, "f")))
 
 _BANK_SLOT_LIMITS: Dict[str, Tuple[int, int]] = {
     "f": (0, MAX_F_SLOTS),

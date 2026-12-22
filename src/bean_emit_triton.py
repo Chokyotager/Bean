@@ -28,15 +28,25 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from bean_ast import (
     AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr,
     GatherExpr, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, Param, ParStmt,
     SafeIdxExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
-from bean_lower import find_contracts_in_expr, find_contracts_in_stmt
 from bean_sched import KnobSpec, ScheduleSchema
+from bean_sched_ir import ScheduleIR
+from bean_tile_ir import (
+    TileProgramIR,
+    classify_tile_program,
+    find_contracts_in_expr,
+    find_contracts_in_stmt,
+    find_folds_in_stmts,
+    normalize_assumption_clause,
+    schedule_ir_to_tile_config,
+    unwrap_perfect_pars,
+)
 from bean_typecheck import FLOAT_DTYPES, MonoidInfo, TypedProgram, parse_monoid_info
 from bean_verify_strict import STRICT_VERIFIER_VERSION, StrictVerifyResult
 
@@ -100,82 +110,31 @@ def verify_triton_strict(*args: Any, **kwargs: Any) -> StrictVerifyResult:
 
 
 # ============================================================================
-# 2. Pure AST-Structure Classifier (Zero Kernel-Name Checks!)
+# 2. Pure AST-Structure Classifier (Delegated to shared `bean_tile_ir`)
 # ============================================================================
 
-@dataclass
-class _AstClassification:
-    kind: str  # 'attention' | 'gemm' | 'streaming_contract_fold' | 'row_block' | 'elementwise'
-    outer_pars: List[ParStmt]
-    body_stmts: List[Stmt]
-    folds: List[Tuple[LetStmt, TileFoldExpr, MonoidInfo]] = field(default_factory=list)
-    contracts: List[ContractExpr] = field(default_factory=list)
+# Backward-compatible aliases for callers/tests importing internal helpers
+_AstClassification = TileProgramIR
 
 
-def _unwrap_perfect_pars(stmts: List[Stmt]) -> Tuple[List[ParStmt], List[Stmt]]:
+def _unwrap_perfect_pars(stmts: Sequence[Stmt]) -> Tuple[List[ParStmt], List[Stmt]]:
     """Unwrap nested single-statement `par` loops into `(outer_pars, inner_body)`."""
-    pars: List[ParStmt] = []
-    cur = stmts
-    while len(cur) == 1 and isinstance(cur[0], ParStmt):
-        p = cur[0]
-        pars.append(p)
-        cur = p.body
-    return pars, cur
+    pars, body = unwrap_perfect_pars(stmts)
+    return list(pars), list(body)
 
 
 def _find_folds_in_stmts(stmts: Sequence[Stmt], tp: TypedProgram) -> List[Tuple[LetStmt, TileFoldExpr, MonoidInfo]]:
-    out: List[Tuple[LetStmt, TileFoldExpr, MonoidInfo]] = []
-    for st in stmts:
-        if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
-            minfo = tp.monoids.get(st.rhs.node_id) or parse_monoid_info(st.rhs.monoid)
-            out.append((st, st.rhs, minfo))
-    return out
+    return list(find_folds_in_stmts(stmts, tp))
 
 
-def _classify_program(tp: TypedProgram) -> _AstClassification:
-    """Classify a typed ML `BeanProgram` strictly from its AST structure."""
-    if tp.program.is_algorithmic:
-        raise BeanCompileError("Triton backend supports parallel ML BeanPrograms (not stateful algorithmic programs)")
-
-    outer_pars, body = _unwrap_perfect_pars(tp.program.body)
-    if not outer_pars:
-        raise BeanCompileError(f"Program {tp.program.name!r} must have at least one outer `par` loop for Triton lowering")
-
-    folds = _find_folds_in_stmts(body, tp)
-    contracts: List[ContractExpr] = []
-    for st in body:
-        contracts.extend(find_contracts_in_stmt(st))
-
-    if folds:
-        # Check if any fold is OnlineSoftmax(D) with a contract (FlashAttention pattern)
-        for _lst, fold, minfo in folds:
-            f_contracts = find_contracts_in_expr(fold)
-            if "OnlineSoftmax" in minfo.components and f_contracts:
-                return _AstClassification("attention", outer_pars, body, folds, f_contracts)
-        # Check if any fold contains a contract (Streaming Contract-Fold pattern, e.g. FLCE)
-        for _lst, fold, _minfo in folds:
-            f_contracts = find_contracts_in_expr(fold)
-            if f_contracts:
-                return _AstClassification("streaming_contract_fold", outer_pars, body, folds, f_contracts)
-        # Non-contract row reductions / normalisations
-        return _AstClassification("row_block", outer_pars, body, folds, [])
-
-    if contracts:
-        if len(outer_pars) < 2:
-            raise BeanCompileError("Contraction kernel without tile_fold requires at least 2 nested outer `par` loops")
-        return _AstClassification("gemm", outer_pars, body, [], contracts)
-
-    # Check if body contains sibling inner `par` loops -> handle via row_block
-    has_inner_par = any(isinstance(st, ParStmt) for st in body)
-    if has_inner_par:
-        return _AstClassification("row_block", outer_pars, body, [], [])
-
-    return _AstClassification("elementwise", outer_pars, body, [], [])
+def _classify_program(tp: TypedProgram) -> TileProgramIR:
+    """Classify a typed ML `BeanProgram` strictly from its AST structure via `bean_tile_ir`."""
+    return classify_tile_program(tp)
 
 
 def derive_triton_schedule_schema(tp: TypedProgram) -> ScheduleSchema:
     """Derive conditional Triton schedule knobs purely from `tp`'s AST structure."""
-    cls = _classify_program(tp)
+    cls = classify_tile_program(tp)
     knobs: List[KnobSpec] = []
     root_id = cls.outer_pars[0].node_id
 
@@ -632,6 +591,27 @@ def _emit_launcher_prolog(tp: TypedProgram, fn_name: str, atomic_outs: Set[str])
             if not sym.isdigit() and sym not in bound_dims:
                 lines.append(f"    {sym} = int(_{p.name}_c.shape[{ax}])")
                 bound_dims.add(sym)
+
+    # Runtime validation of `assume` clauses (DIM % CONST == 0 and DIM >= CONST)
+    valid_assume_vars = bound_dims | {p.name for p in prog.inputs if not p.shape}
+    for clause in tuple(getattr(prog, "assumptions", ()) or ()):
+        parsed = normalize_assumption_clause(clause)
+        if parsed is None:
+            continue
+        a_dim, a_kind, a_const = parsed
+        if a_dim not in valid_assume_vars:
+            continue
+        if a_kind == "divisible":
+            lines.append(f"    if ({a_dim}) % {a_const} != 0:")
+            lines.append(
+                f"        raise ValueError(f'Bean assume violated: expected {a_dim} % {a_const} == 0, got {a_dim}={{{a_dim}}}')"
+            )
+        elif a_kind == "ge":
+            lines.append(f"    if ({a_dim}) < {a_const}:")
+            lines.append(
+                f"        raise ValueError(f'Bean assume violated: expected {a_dim} >= {a_const}, got {a_dim}={{{a_dim}}}')"
+            )
+
     lines.append(f"    _dev = _{first_t}_c.device" if first_t else "    _dev = torch.device('cuda')")
 
     for p in prog.outputs:
@@ -1671,14 +1651,19 @@ def _emit_triton_streaming_contract_fold(
 def emit_triton(
     tp: TypedProgram,
     kernel_name: Optional[str] = None,
-    sched: Optional[TritonSchedule] = None,
+    sched: Optional[Union[TritonSchedule, ScheduleIR]] = None,
 ) -> str:
     """Emit standalone, clean, executable `@triton.jit` Python source + launcher `run_<name>(...)`."""
     kname = re.sub(r"[^A-Za-z0-9_]", "_", kernel_name or tp.program.name)
     if not kname or kname[0].isdigit():
         kname = f"k_{kname}"
-    eff_sched = sched if sched is not None else TritonSchedule()
-    cls = _classify_program(tp)
+    cls = classify_tile_program(tp)
+    if sched is None:
+        eff_sched = TritonSchedule()
+    elif isinstance(sched, ScheduleIR):
+        eff_sched = TritonSchedule.from_dict(schedule_ir_to_tile_config(sched, cls))
+    else:
+        eff_sched = sched
 
     if cls.kind == "elementwise":
         return _emit_triton_elementwise(tp, cls, kname, eff_sched)
@@ -1698,7 +1683,7 @@ _TRITON_CALLABLE_CACHE: Dict[str, Callable[..., Any]] = {}
 
 def compile_triton_callable(
     tp: TypedProgram,
-    sched: Optional[TritonSchedule] = None,
+    sched: Optional[Union[TritonSchedule, ScheduleIR]] = None,
     *,
     kernel_name: Optional[str] = None,
 ) -> Callable[..., Any]:

@@ -1164,6 +1164,7 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False, ptr_dtypes: Opti
         ag = _lean_opt(_lean_str(st.aligned_guard) if st.aligned_guard else None)
         unpred = bool(getattr(st, "unpredicated", False))
         use_i32 = bool(getattr(st, "use_i32_offset", False))
+        col_pred = bool(getattr(st, "col_predicated", False))
         return (
             f"(KStmt.asyncCopyG2S {_lean_str(st.buf_name)} {slot} "
             f"{_kexpr_to_lean(st.row_expr, prefer_512, ptr_dtypes)} {_kexpr_to_lean(st.vec_col_expr, prefer_512, ptr_dtypes)} "
@@ -1171,7 +1172,7 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False, ptr_dtypes: Opti
             f"{_kexpr_to_lean(st.row_valid, False, ptr_dtypes)} {_kexpr_to_lean(st.col_base_expr, prefer_512, ptr_dtypes)} "
             f"{_kexpr_to_lean(st.col_bound_expr, prefer_512, ptr_dtypes)} {_dtype_to_lean(st.dtype)} "
             f"{st.row_stride_elems} {st.swz_mask} {ag} {st.coop_threads} {st.coop_elems} "
-            f"{'true' if unpred else 'false'} {'true' if use_i32 else 'false'})"
+            f"{'true' if unpred else 'false'} {'true' if use_i32 else 'false'} {'true' if col_pred else 'false'})"
         )
     if isinstance(st, kir_mod.KAsyncCommit):
         return "KStmt.asyncCommit"
@@ -1214,9 +1215,10 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False, ptr_dtypes: Opti
         )
     if isinstance(st, kir_mod.KWarpReduce):
         sv = _lean_list([_kexpr_to_lean(v, prefer_512, ptr_dtypes) for v in st.state_vars])
+        sub_w = int(getattr(st, "subwarp_width", 0) or 0)
         return (
             f"(KStmt.warpReduce {_kmonoid_to_lean(st.monoid)} {sv} {st.active_mask} "
-            f"{'true' if st.fast_math else 'false'} {st.warp_size})"
+            f"{'true' if st.fast_math else 'false'} {st.warp_size} {sub_w})"
         )
     if isinstance(st, kir_mod.KBlockReduce):
         sv = _lean_list([_kexpr_to_lean(v, prefer_512, ptr_dtypes) for v in st.state_vars])
@@ -1249,6 +1251,13 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False, ptr_dtypes: Opti
         trans_b = bool(getattr(st, "trans_b", False))
         use_x4_pp = bool(getattr(st, "use_ldmatrix_x4_pingpong", False))
         reg_a_f32 = getattr(st, "reg_a_from_f32_acc", None) or ""
+        extra_b_items = []
+        for ex_acc, ex_sb, ex_swz, ex_tr, ex_dt in (getattr(st, "extra_acc_smem_b", ()) or ()):
+            ex_dt_l = _lean_opt(None if not ex_dt else _dtype_to_lean(ex_dt))
+            extra_b_items.append(
+                f"({_lean_str(ex_acc)}, {_lean_str(ex_sb)}, {int(ex_swz)}, {'true' if ex_tr else 'false'}, {ex_dt_l})"
+            )
+        extra_b_l = _lean_list(extra_b_items)
         return (
             f"(KStmt.tcMmaGrid {_lean_str(st.acc_array)} {_lean_str(st.smem_a)} {_lean_str(st.smem_b)} "
             f"{_dtype_to_lean(st.dtype)} {_dtype_to_lean(st.smem_dtype)} "
@@ -1258,7 +1267,7 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False, ptr_dtypes: Opti
             f"{'true' if st.use_ldmatrix else 'false'} {_lean_str(st.frag_reuse)} "
             f"{st.unroll_k} {st.warp_size} {st.warps_m} {st.warps_n} "
             f"{_lean_str(reg_a)} {'true' if trans_b else 'false'} {dt_b} "
-            f"{'true' if use_x4_pp else 'false'} {_lean_str(reg_a_f32)})"
+            f"{'true' if use_x4_pp else 'false'} {_lean_str(reg_a_f32)} {extra_b_l})"
         )
     raise ValueError(f"Unsupported KStmt in strict_v1: {type(st).__name__}")
 
@@ -1287,9 +1296,14 @@ def serialize_kprogram(km: kir_mod.KernelModule, hw_target: Optional[str] = None
     dims = _lean_list([_lean_str(d) for d in km.dim_args])
     ptr_dtypes: Dict[str, str] = {}
     body = _lean_list([_kstmt_to_lean(s, prefer_512, ptr_dtypes) for s in km.body])
+    assumes_list = _lean_list([
+        f"{{ dim := {_lean_str(d_a)}, op := {_lean_str(op_a)}, value := {int(v_a)} }}"
+        for d_a, op_a, v_a in getattr(km, "assumptions", ())
+    ])
     return (
         f"{{ name := {_lean_str(km.name)}, inputs := {ins}, states := {sts}, "
-        f"outputs := {outs}, dimArgs := {dims}, launch := {launch}, body := {body} }}"
+        f"outputs := {outs}, dimArgs := {dims}, launch := {launch}, body := {body}, "
+        f"assumptions := {assumes_list} }}"
     )
 
 
@@ -1737,6 +1751,14 @@ class _TargetExprParser:
                 return "(TargetExpr.litB false)"
             # Function call
             if self.peek() == ("OP", "("):
+                # Cache-eviction load hints (`bean_ldcg(&T[off])`, `bean_ldcs(&T[off])`, `__ldcg`/`__ldcs`)
+                # are value-equivalent global loads.
+                if ident in ("bean_ldcg", "bean_ldcs", "__ldcg", "__ldcs"):
+                    self.eat("OP", "(")
+                    self.eat("OP", "&")
+                    inner_ld = self._parse_ternary()
+                    self.eat("OP", ")")
+                    return inner_ld
                 self.eat("OP", "(")
                 args: List[str] = []
                 if self.peek() != ("OP", ")"):
@@ -2036,10 +2058,34 @@ def _parse_warp_reduce_spec(
             shfl_offs.append(sh[1])
             idx += 1
             continue
+        # Entropy: `float __om = ...; float __ol = ...; float __os = ...;` / `bean_entropy_combine(vm, vl, vs, __om, __ol, __os);`
+        m_en = re.match(r"^float\s+__om\s*=\s*([^;]+?);\s*float\s+__ol\s*=\s*([^;]+?);\s*float\s+__os\s*=\s*([^;]+?);$", ln)
+        if m_en and idx + 1 < len(clean):
+            m_cb = re.match(r"^bean_entropy_combine\s*\((.*)\)\s*;$", clean[idx + 1])
+            if m_cb:
+                sh_m = _parse_shfl_xor_call(m_en.group(1))
+                sh_l = _parse_shfl_xor_call(m_en.group(2))
+                sh_s = _parse_shfl_xor_call(m_en.group(3))
+                cargs = _split_top_level_args(m_cb.group(1))
+                if (
+                    sh_m and sh_l and sh_s and len(cargs) == 6
+                    and cargs[3].strip() == "__om" and cargs[4].strip() == "__ol" and cargs[5].strip() == "__os"
+                ):
+                    ops.append("TargetReduceOp.entropy")
+                    state_exprs.extend([
+                        parse_target_expr_to_lean(cargs[0]),
+                        parse_target_expr_to_lean(cargs[1]),
+                        parse_target_expr_to_lean(cargs[2]),
+                    ])
+                    shfl_args.extend([sh_m[0], sh_l[0], sh_s[0]])
+                    shfl_offs.extend([sh_m[1], sh_l[1], sh_s[1]])
+                    idx += 2
+                    continue
+            return None
         # OnlineLSE: `float __om = __shfl_xor*(...);` / `float __ol = __shfl_xor*(...);` / `bean_lse_combine[_fast](vm, vl, __om, __ol);`
-        m_om = re.match(r"^float\s+__om\s*=\s*(.+?)\s*;$", ln)
+        m_om = re.match(r"^float\s+__om\s*=\s*([^;]+?)\s*;$", ln)
         if m_om and idx + 2 < len(clean):
-            m_ol = re.match(r"^float\s+__ol\s*=\s*(.+?)\s*;$", clean[idx + 1])
+            m_ol = re.match(r"^float\s+__ol\s*=\s*([^;]+?)\s*;$", clean[idx + 1])
             m_cb = re.match(r"^(bean_lse_combine(?:_fast)?)\s*\((.*)\)\s*;$", clean[idx + 2])
             if m_ol and m_cb:
                 sh_m = _parse_shfl_xor_call(m_om.group(1))
@@ -2052,6 +2098,46 @@ def _parse_warp_reduce_spec(
                     shfl_args.extend([sh_m[0], sh_l[0]])
                     shfl_offs.extend([sh_m[1], sh_l[1]])
                     idx += 3
+                    continue
+            return None
+        # Welford: `float __oc = ...; float __om = ...; float __oq = ...;` / `bean_welford_combine(vc, vm, vq, __oc, __om, __oq);`
+        m_wf = re.match(r"^float\s+__oc\s*=\s*([^;]+?);\s*float\s+__om\s*=\s*([^;]+?);\s*float\s+__oq\s*=\s*([^;]+?);$", ln)
+        if m_wf and idx + 1 < len(clean):
+            m_cb = re.match(r"^bean_welford_combine\s*\((.*)\)\s*;$", clean[idx + 1])
+            if m_cb:
+                sh_c = _parse_shfl_xor_call(m_wf.group(1))
+                sh_m = _parse_shfl_xor_call(m_wf.group(2))
+                sh_q = _parse_shfl_xor_call(m_wf.group(3))
+                cargs = _split_top_level_args(m_cb.group(1))
+                if (
+                    sh_c and sh_m and sh_q and len(cargs) == 6
+                    and cargs[3].strip() == "__oc" and cargs[4].strip() == "__om" and cargs[5].strip() == "__oq"
+                ):
+                    ops.append("TargetReduceOp.welford")
+                    state_exprs.extend([
+                        parse_target_expr_to_lean(cargs[0]),
+                        parse_target_expr_to_lean(cargs[1]),
+                        parse_target_expr_to_lean(cargs[2]),
+                    ])
+                    shfl_args.extend([sh_c[0], sh_m[0], sh_q[0]])
+                    shfl_offs.extend([sh_c[1], sh_m[1], sh_q[1]])
+                    idx += 2
+                    continue
+            return None
+        # ArgMin / ArgMax: `float __ov = ...; int __oi = ...;` / `bean_arg{min,max}_combine(vv, vi, __ov, __oi);`
+        m_am = re.match(r"^float\s+__ov\s*=\s*([^;]+?);\s*int\s+__oi\s*=\s*([^;]+?);$", ln)
+        if m_am and idx + 1 < len(clean):
+            m_cb = re.match(r"^(bean_argmin_combine|bean_argmax_combine)\s*\((.*)\)\s*;$", clean[idx + 1])
+            if m_cb:
+                sh_v = _parse_shfl_xor_call(m_am.group(1))
+                sh_i = _parse_shfl_xor_call(m_am.group(2))
+                cargs = _split_top_level_args(m_cb.group(2))
+                if sh_v and sh_i and len(cargs) == 4 and cargs[2].strip() == "__ov" and cargs[3].strip() == "__oi":
+                    ops.append("TargetReduceOp.argMin" if m_cb.group(1) == "bean_argmin_combine" else "TargetReduceOp.argMax")
+                    state_exprs.extend([parse_target_expr_to_lean(cargs[0]), parse_target_expr_to_lean(cargs[1])])
+                    shfl_args.extend([sh_v[0], sh_i[0]])
+                    shfl_offs.extend([sh_v[1], sh_i[1]])
+                    idx += 2
                     continue
             return None
         # Any unrecognised or mutated line inside warp butterfly loop fails closed!
@@ -2593,31 +2679,56 @@ def _parse_async_copy_block(cuda_lines: Optional[List[str]], fb_lines: List[str]
     buf, dst_s, gt, goff_s, rv_s, cb_s, cbd_s, elems16 = fb
     al_guard: Optional[str] = None
     has_cp_async = False
+    col_predicated = False
+    cp_pred_l: Optional[str] = None
     if cuda_lines is not None:
         clean = [l.strip() for l in cuda_lines if l.strip() and not l.strip().startswith("#pragma")]
         if len(clean) < 7:
             return None
-        m_if = re.match(
+        m_if_std = re.match(
             r"^if\s*\(\s*(?:false|\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*&&\s*\(\((.+)\)\s*\+\s*(\d+)\s*<=\s*\((.+)\)\))\s*\)\s*\{$",
             clean[0],
         )
-        if not m_if:
-            return None
-        if m_if.group(1) is not None:
-            al_guard = m_if.group(1)
-            if int(m_if.group(3)) != elems16:
-                return None
-            if m_if.group(2).strip() != cb_s or m_if.group(4).strip() != cbd_s:
-                return None
-        m_cp = re.match(
-            r"^bean_cp_async_cg_16\(\s*&([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\]\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+)\s*,\s*\((.+)\)\s*\)\s*;$",
-            clean[1],
+        m_if_cp = re.match(
+            r"^if\s*\(\s*(?:false|\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\))\s*\)\s*\{$",
+            clean[0],
         )
-        if not m_cp:
-            return None
-        if m_cp.group(1) != buf or m_cp.group(2).strip() != dst_s or m_cp.group(3) != gt:
-            return None
-        if m_cp.group(4).strip() != goff_s or m_cp.group(5).strip() != rv_s:
+        if m_if_std:
+            if m_if_std.group(1) is not None:
+                al_guard = m_if_std.group(1)
+                if int(m_if_std.group(3)) != elems16:
+                    return None
+                if m_if_std.group(2).strip() != cb_s or m_if_std.group(4).strip() != cbd_s:
+                    return None
+            m_cp = re.match(
+                r"^bean_cp_async_cg_16\(\s*&([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\]\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+)\s*,\s*\((.+)\)\s*\)\s*;$",
+                clean[1],
+            )
+            if not m_cp:
+                return None
+            if m_cp.group(1) != buf or m_cp.group(2).strip() != dst_s or m_cp.group(3) != gt:
+                return None
+            if m_cp.group(4).strip() != goff_s or m_cp.group(5).strip() != rv_s:
+                return None
+        elif m_if_cp:
+            col_predicated = True
+            al_guard = m_if_cp.group(1)
+            m_call = re.match(r"^bean_cp_async_cg_16\((.+)\)\s*;$", clean[1])
+            if not m_call:
+                return None
+            cp_args = _split_top_level_args(m_call.group(1))
+            if len(cp_args) != 3:
+                return None
+            m_a0 = re.match(r"^&([A-Za-z_][A-Za-z0-9_]*)\s*\[(.+)\]$", cp_args[0].strip())
+            m_a1 = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+)$", cp_args[1].strip())
+            if not (m_a0 and m_a1):
+                return None
+            if m_a0.group(1) != buf or m_a0.group(2).strip() != dst_s or m_a1.group(1) != gt or m_a1.group(2).strip() != goff_s:
+                return None
+            cp_pred_l = parse_target_expr_to_lean(cp_args[2].strip(), in_offset=False)
+            if cp_pred_l == "TargetExpr.unknown":
+                return None
+        else:
             return None
         if not re.match(r"^\}\s*else\s*\{$", clean[2]) or clean[-1] != "}":
             return None
@@ -2635,12 +2746,15 @@ def _parse_async_copy_block(cuda_lines: Optional[List[str]], fb_lines: List[str]
     except ValueError:
         return None
     al_l = _lean_opt(None if al_guard is None else _lean_str(al_guard))
+    cp_pred_opt = _lean_opt(cp_pred_l)
     return (
         f"{{ bufName := {_lean_str(buf)}, dstBaseExpr := {dst_l}, "
         f"gmemTensor := {_lean_str(gt)}, gmemOffExpr := {goff_l}, "
         f"rowValidExpr := {rv_l}, colBaseExpr := {cb_l}, colBoundExpr := {cbd_l}, "
         f"elems16 := {elems16}, alignedGuard := {al_l}, "
-        f"hasCpAsync := {'true' if has_cp_async else 'false'}, fallbackOk := true }}"
+        f"hasCpAsync := {'true' if has_cp_async else 'false'}, fallbackOk := true, "
+        f"colPredicated := {'true' if col_predicated else 'false'}, "
+        f"cpAsyncPredExpr := {cp_pred_opt} }}"
     )
 
 
@@ -2823,238 +2937,301 @@ def _parse_tc_mma_grid_ptx(lines: List[str], arch_min: int = 800) -> Optional[Tu
         return m_a.group(1), outs, ins
 
     # Branch A: `ldmatrix.x4` / `ldmatrix.x4.trans` 2-slot ping-pong (`unsigned int __kv[2][4];`)
+    # Supports 1+ sequential B-targets reusing `__fA` (for shared-A dual/multi-contract fusion!).
     if not has_fb_arr:
-        if idx + 22 != n and idx + 24 != n:
-            return None
-        if clean[idx] != "unsigned int __kv[2][4];":
+        if idx >= n or clean[idx] != "unsigned int __kv[2][4];":
             return None
         idx += 1
-        # Prologue `{ int __rB = ...; int __k8B/__n8B = ...; bean_ldmatrix_x4[_trans](__kv[0], &sb[idx]); }`
-        if clean[idx] != "{" or clean[idx + 4] != "}":
-            return None
-        m_rb0 = re.match(r"^int\s+__rB\s*=\s*(.+)\s*;$", clean[idx + 1])
-        m_kb0 = re.match(r"^int\s+__(?:k8B|n8B)\s*=\s*(.+)\s*;$", clean[idx + 2])
-        m_lb0 = re.match(
-            r"^(bean_ldmatrix_x4(?:_trans)?)\(\s*(__kv\[0\])\s*,\s*&([A-Za-z_][A-Za-z0-9_]*)\[(.+)\]\s*\)\s*;$",
-            clean[idx + 3],
-        )
-        if not (m_rb0 and m_kb0 and m_lb0):
+        x4_targets: List[Dict[str, Any]] = []
+        while idx < n:
+            if idx + 15 > n:
+                return None
+            if clean[idx] != "{" or clean[idx + 4] != "}":
+                return None
+            m_rb0 = re.match(r"^int\s+__rB\s*=\s*(.+)\s*;$", clean[idx + 1])
+            m_kb0 = re.match(r"^int\s+__(?:k8B|n8B)\s*=\s*(.+)\s*;$", clean[idx + 2])
+            m_lb0 = re.match(
+                r"^(bean_ldmatrix_x4(?:_trans)?)\(\s*(__kv\[0\])\s*,\s*&([A-Za-z_][A-Za-z0-9_]*)\[(.+)\]\s*\)\s*;$",
+                clean[idx + 3],
+            )
+            if not (m_rb0 and m_kb0 and m_lb0):
+                return None
+            t_ldmB_fn, t_ldmB_dst, t_b_buf = m_lb0.group(1), m_lb0.group(2), m_lb0.group(3)
+            t_trans_b = (t_ldmB_fn == "bean_ldmatrix_x4_trans")
+            t_rB_l = parse_target_expr_to_lean(m_rb0.group(1))
+            t_k8B_l = parse_target_expr_to_lean(m_kb0.group(1))
+            t_b_idx_l = parse_target_expr_to_lean(m_lb0.group(4))
+            idx += 5
+
+            pp_loop = _parse_for_line(clean[idx], expect_brace=True)
+            if pp_loop is None:
+                return None
+            m_np = re.match(r"^\(TargetExpr\.litI (\d+)\)$", pp_loop[2])
+            if not m_np:
+                return None
+            t_wn_t = 2 * int(m_np.group(1))
+            if wn_t == 0:
+                wn_t = t_wn_t
+            elif wn_t != t_wn_t:
+                return None
+            idx += 1
+
+            m_ppif = re.match(r"^if\s*\((.+)\)\s*\{$", clean[idx])
+            if not m_ppif:
+                return None
+            pp_cond_l = parse_target_expr_to_lean(m_ppif.group(1))
+            idx += 1
+
+            if idx + 6 > n or clean[idx] != "{" or clean[idx + 4] != "}" or clean[idx + 5] != "}":
+                return None
+            m_rb1 = re.match(r"^int\s+__rB\s*=\s*(.+)\s*;$", clean[idx + 1])
+            m_kb1 = re.match(r"^int\s+__(?:k8B|n8B)\s*=\s*(.+)\s*;$", clean[idx + 2])
+            m_lb1 = re.match(
+                r"^(bean_ldmatrix_x4(?:_trans)?)\(\s*(__kv\[[^\]]+\])\s*,\s*&([A-Za-z_][A-Za-z0-9_]*)\[(.+)\]\s*\)\s*;$",
+                clean[idx + 3],
+            )
+            if not (m_rb1 and m_kb1 and m_lb1):
+                return None
+            if m_lb1.group(1) != t_ldmB_fn or m_lb1.group(3) != t_b_buf:
+                return None
+            pp_rb_l = parse_target_expr_to_lean(m_rb1.group(1))
+            pp_kb_l = parse_target_expr_to_lean(m_kb1.group(1))
+            pp_dst = m_lb1.group(2)
+            pp_idx_l = parse_target_expr_to_lean(m_lb1.group(4))
+            idx += 6
+
+            if idx >= n:
+                return None
+            m_cur = re.match(r"^int\s+__cur\s*=\s*(.+)\s*;$", clean[idx])
+            if not m_cur:
+                return None
+            pp_cur_l = parse_target_expr_to_lean(m_cur.group(1))
+            idx += 1
+
+            if idx < n and clean[idx].startswith("for "):
+                if idx + 9 > n:
+                    return None
+                pp_m_loop = _parse_for_line(clean[idx], expect_brace=True)
+                if pp_m_loop is None:
+                    return None
+                pp_m_loop_s = _lean_loop_hdr(pp_m_loop)
+                t1 = _parse_mma_triple(idx + 1)
+                t2 = _parse_mma_triple(idx + 4)
+                if t1 is None or t2 is None or clean[idx + 7] != "}" or clean[idx + 8] != "}":
+                    return None
+                ptx_asm, m_outs, m_ins = t1
+                ptx_asm2, m_outs2, m_ins2 = t2
+                m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[__tm\]\[2 \* __tp\]\[0\]$", m_outs[0])
+                idx += 9
+            else:
+                if idx + 7 > n:
+                    return None
+                pp_m_loop_s = zero_hdr
+                t1 = _parse_mma_triple(idx)
+                t2 = _parse_mma_triple(idx + 3)
+                if t1 is None or t2 is None or clean[idx + 6] != "}":
+                    return None
+                ptx_asm, m_outs, m_ins = t1
+                ptx_asm2, m_outs2, m_ins2 = t2
+                m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[0\]\[2 \* __tp\]\[0\]$", m_outs[0])
+                idx += 7
+            if not m_acc:
+                return None
+            if "TargetExpr.unknown" in (t_rB_l, t_k8B_l, t_b_idx_l, pp_cond_l, pp_rb_l, pp_kb_l, pp_idx_l, pp_cur_l):
+                return None
+            x4_targets.append({
+                "ldmB_fn": t_ldmB_fn, "ldmB_dst": t_ldmB_dst, "b_buf": t_b_buf, "trans_b": t_trans_b,
+                "rB_l": t_rB_l, "k8B_l": t_k8B_l, "b_idx_l": t_b_idx_l,
+                "pp_loop": _lean_loop_hdr(pp_loop), "pp_cond_l": pp_cond_l,
+                "pp_rb_l": pp_rb_l, "pp_kb_l": pp_kb_l, "pp_dst": pp_dst, "pp_idx_l": pp_idx_l,
+                "pp_cur_l": pp_cur_l, "pp_m_loop_s": pp_m_loop_s,
+                "ptx_asm": ptx_asm, "m_outs": m_outs, "m_ins": m_ins,
+                "ptx_asm2": ptx_asm2, "m_outs2": m_outs2, "m_ins2": m_ins2,
+                "acc_arr": m_acc.group(1),
+            })
+        if not x4_targets:
             return None
         use_ldm = True
-        ldmB_fn, ldmB_dst, b_buf = m_lb0.group(1), m_lb0.group(2), m_lb0.group(3)
-        trans_b = (ldmB_fn == "bean_ldmatrix_x4_trans")
-        rB_l = parse_target_expr_to_lean(m_rb0.group(1))
-        k8B_l = parse_target_expr_to_lean(m_kb0.group(1))
-        b_idx_l = parse_target_expr_to_lean(m_lb0.group(4))
-        idx += 5
-
-        # `for (int __tp = 0; __tp < n_pairs; ++__tp) {`
-        pp_loop = _parse_for_line(clean[idx], expect_brace=True)
-        if pp_loop is None:
-            return None
-        m_np = re.match(r"^\(TargetExpr\.litI (\d+)\)$", pp_loop[2])
-        if not m_np:
-            return None
-        wn_t = 2 * int(m_np.group(1))
-        idx += 1
-
-        # `if (<pp_cond>) {`
-        m_ppif = re.match(r"^if\s*\((.+)\)\s*\{$", clean[idx])
-        if not m_ppif:
-            return None
-        pp_cond_l = parse_target_expr_to_lean(m_ppif.group(1))
-        idx += 1
-
-        # Prefetch `{ int __rB = ...; int __k8B/__n8B = ...; bean_ldmatrix_x4[_trans](__kv[(__tp + 1) & 1], &sb[idx]); } }`
-        if clean[idx] != "{" or clean[idx + 4] != "}" or clean[idx + 5] != "}":
-            return None
-        m_rb1 = re.match(r"^int\s+__rB\s*=\s*(.+)\s*;$", clean[idx + 1])
-        m_kb1 = re.match(r"^int\s+__(?:k8B|n8B)\s*=\s*(.+)\s*;$", clean[idx + 2])
-        m_lb1 = re.match(
-            r"^(bean_ldmatrix_x4(?:_trans)?)\(\s*(__kv\[[^\]]+\])\s*,\s*&([A-Za-z_][A-Za-z0-9_]*)\[(.+)\]\s*\)\s*;$",
-            clean[idx + 3],
-        )
-        if not (m_rb1 and m_kb1 and m_lb1):
-            return None
-        if m_lb1.group(1) != ldmB_fn or m_lb1.group(3) != b_buf:
-            return None
-        pp_rb_l = parse_target_expr_to_lean(m_rb1.group(1))
-        pp_kb_l = parse_target_expr_to_lean(m_kb1.group(1))
-        pp_dst = m_lb1.group(2)
-        pp_idx_l = parse_target_expr_to_lean(m_lb1.group(4))
-        idx += 6
-
-        # `int __cur = __tp & 1;`
-        m_cur = re.match(r"^int\s+__cur\s*=\s*(.+)\s*;$", clean[idx])
-        if not m_cur:
-            return None
-        pp_cur_l = parse_target_expr_to_lean(m_cur.group(1))
-        idx += 1
-
-        # Either direct two consecutive 3-line `asm volatile` MMA calls (`wm_t == 1`)
-        # OR wrapped inside `for (int __tm = 0; __tm < wm_t; ++__tm) { ... }` (`wm_t > 1`).
-        if idx + 7 == n:
-            pp_m_loop_s = zero_hdr
-            t1 = _parse_mma_triple(idx)
-            t2 = _parse_mma_triple(idx + 3)
-            if t1 is None or t2 is None or clean[idx + 6] != "}":
-                return None
-            ptx_asm, m_outs, m_ins = t1
-            ptx_asm2, m_outs2, m_ins2 = t2
-            m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[0\]\[2 \* __tp\]\[0\]$", m_outs[0])
-        elif idx + 9 == n:
-            pp_m_loop = _parse_for_line(clean[idx], expect_brace=True)
-            if pp_m_loop is None:
-                return None
-            pp_m_loop_s = _lean_loop_hdr(pp_m_loop)
-            t1 = _parse_mma_triple(idx + 1)
-            t2 = _parse_mma_triple(idx + 4)
-            if t1 is None or t2 is None or clean[idx + 7] != "}" or clean[idx + 8] != "}":
-                return None
-            ptx_asm, m_outs, m_ins = t1
-            ptx_asm2, m_outs2, m_ins2 = t2
-            m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[__tm\]\[2 \* __tp\]\[0\]$", m_outs[0])
-        else:
-            return None
-        if not m_acc:
-            return None
-        acc_arr = m_acc.group(1)
-        if "TargetExpr.unknown" in (rB_l, k8B_l, b_idx_l, pp_cond_l, pp_rb_l, pp_kb_l, pp_idx_l, pp_cur_l):
-            return None
+        p0 = x4_targets[0]
+        extra_x4_l = [
+            (
+                f"{{ mmaInner := {et['pp_m_loop_s']}, "
+                f"rBExpr := {et['rB_l']}, k8BExpr := {et['k8B_l']}, "
+                f"ldmBFn := {_lean_str(et['ldmB_fn'])}, ldmBDst := {_lean_str(et['ldmB_dst'])}, "
+                f"bLoadBuf := {_lean_str(et['b_buf'])}, bLoadIdx := {et['b_idx_l']}, "
+                f"ptxAsm := {_lean_str(et['ptx_asm'])}, accArray := {_lean_str(et['acc_arr'])}, "
+                f"mmaOuts := {_lean_list([_lean_str(o) for o in et['m_outs']])}, "
+                f"mmaIns := {_lean_list([_lean_str(x) for x in et['m_ins']])}, "
+                f"transB := {'true' if et['trans_b'] else 'false'}, "
+                f"ppPrefetchRB := {et['pp_rb_l']}, ppPrefetchK8B := {et['pp_kb_l']}, "
+                f"ppPrefetchDst := {_lean_str(et['pp_dst'])}, ppPrefetchIdx := {et['pp_idx_l']}, "
+                f"ppLoop := {et['pp_loop']}, ppCond := {et['pp_cond_l']}, ppCurExpr := {et['pp_cur_l']}, "
+                f"ptxAsm2 := {_lean_str(et['ptx_asm2'])}, "
+                f"mmaOuts2 := {_lean_list([_lean_str(o) for o in et['m_outs2']])}, "
+                f"mmaIns2 := {_lean_list([_lean_str(x) for x in et['m_ins2']])} }}"
+            )
+            for et in x4_targets[1:]
+        ]
         return wm_t, wn_t, (
             f"{{ useLdmatrix := true, aRegs := {a_regs}, bRegs := {b_regs}, "
             f"aLoop := {a_loop_s}, bLoop := {zero_hdr}, "
-            f"mmaOuter := {zero_hdr}, mmaInner := {pp_m_loop_s}, "
+            f"mmaOuter := {zero_hdr}, mmaInner := {p0['pp_m_loop_s']}, "
             f"rAExpr := {rA_l}, k8AExpr := {k8A_l}, ldmAFn := {_lean_str(ldmA_fn)}, ldmADst := {_lean_str(ldmA_dst)}, "
             f"aLoadBuf := {_lean_str(a_buf)}, aLoadIdx := {a_idx_l}, "
-            f"rBExpr := {rB_l}, k8BExpr := {k8B_l}, ldmBFn := {_lean_str(ldmB_fn)}, ldmBDst := {_lean_str(ldmB_dst)}, "
-            f"bLoadBuf := {_lean_str(b_buf)}, bLoadIdx := {b_idx_l}, "
+            f"rBExpr := {p0['rB_l']}, k8BExpr := {p0['k8B_l']}, ldmBFn := {_lean_str(p0['ldmB_fn'])}, ldmBDst := {_lean_str(p0['ldmB_dst'])}, "
+            f"bLoadBuf := {_lean_str(p0['b_buf'])}, bLoadIdx := {p0['b_idx_l']}, "
             f"r0Expr := {r0_l}, r1Expr := {r1_l}, rbExpr := {rb_l}, "
             f"packAExprs := {_lean_list(packA_l)}, packBExprs := {_lean_list(packB_l)}, "
-            f"fragReuse := \"mn\", ptxAsm := {_lean_str(ptx_asm)}, accArray := {_lean_str(acc_arr)}, "
-            f"mmaOuts := {_lean_list([_lean_str(o) for o in m_outs])}, "
-            f"mmaIns := {_lean_list([_lean_str(x) for x in m_ins])}, "
+            f"fragReuse := \"mn\", ptxAsm := {_lean_str(p0['ptx_asm'])}, accArray := {_lean_str(p0['acc_arr'])}, "
+            f"mmaOuts := {_lean_list([_lean_str(o) for o in p0['m_outs']])}, "
+            f"mmaIns := {_lean_list([_lean_str(x) for x in p0['m_ins']])}, "
             f"regAArray := {_lean_str(reg_a_arr)}, regACopies := {_lean_list(reg_a_copies)}, "
-            f"transB := {'true' if trans_b else 'false'}, ptxArchMin := {arch_min}, "
+            f"transB := {'true' if p0['trans_b'] else 'false'}, ptxArchMin := {arch_min}, "
             f"regAFromF32Acc := {_lean_str(reg_a_f32_arr)}, useLdmatrixX4PingPong := true, "
-            f"ppPrefetchRB := {pp_rb_l}, ppPrefetchK8B := {pp_kb_l}, "
-            f"ppPrefetchDst := {_lean_str(pp_dst)}, ppPrefetchIdx := {pp_idx_l}, "
-            f"ppLoop := {_lean_loop_hdr(pp_loop)}, ppCond := {pp_cond_l}, ppCurExpr := {pp_cur_l}, "
-            f"ptxAsm2 := {_lean_str(ptx_asm2)}, "
-            f"mmaOuts2 := {_lean_list([_lean_str(o) for o in m_outs2])}, "
-            f"mmaIns2 := {_lean_list([_lean_str(x) for x in m_ins2])} }}"
+            f"ppPrefetchRB := {p0['pp_rb_l']}, ppPrefetchK8B := {p0['pp_kb_l']}, "
+            f"ppPrefetchDst := {_lean_str(p0['pp_dst'])}, ppPrefetchIdx := {p0['pp_idx_l']}, "
+            f"ppLoop := {p0['pp_loop']}, ppCond := {p0['pp_cond_l']}, ppCurExpr := {p0['pp_cur_l']}, "
+            f"ptxAsm2 := {_lean_str(p0['ptx_asm2'])}, "
+            f"mmaOuts2 := {_lean_list([_lean_str(o) for o in p0['m_outs2']])}, "
+            f"mmaIns2 := {_lean_list([_lean_str(x) for x in p0['m_ins2']])}, "
+            f"extraBTargets := {_lean_list(extra_x4_l)} }}"
         )
 
-    # Branch B: standard `for (int __tn = ...)` B fragment loading loop
-    if idx >= n:
+    # Branch B: standard `for (int __tn = ...)` B fragment loading loop + MMA loops (1+ B-targets!)
+    std_targets: List[Dict[str, Any]] = []
+    while idx < n:
+        b_loop = _parse_for_line(clean[idx], expect_brace=True)
+        if b_loop is None:
+            return None
+        idx += 1
+        t_ldmB_fn = t_ldmB_dst = t_b_buf = ""
+        t_trans_b = False
+        t_rB_l = t_k8B_l = t_b_idx_l = t_rb_l = zero_e
+        t_packB_l: List[str] = []
+        if idx + 3 < n and clean[idx].startswith("int __rB = "):
+            use_ldm = True
+            m_rb = re.match(r"^int\s+__rB\s*=\s*(.+)\s*;$", clean[idx])
+            m_kb = re.match(r"^int\s+__(?:k8B|k16B|n8B)\s*=\s*(.+)\s*;$", clean[idx + 1])
+            m_lb = re.match(
+                r"^(bean_ldmatrix_x(?:2_trans|2|1))\(\s*(__fB\[__tn\](?:\[0\])?)\s*,\s*&([A-Za-z_][A-Za-z0-9_]*)\[(.+)\]\s*\)\s*;$",
+                clean[idx + 2],
+            )
+            if not (m_rb and m_kb and m_lb and clean[idx + 3] == "}"):
+                return None
+            t_ldmB_fn, t_ldmB_dst, t_b_buf = m_lb.group(1), m_lb.group(2), m_lb.group(3)
+            t_trans_b = (t_ldmB_fn == "bean_ldmatrix_x2_trans")
+            t_rB_l = parse_target_expr_to_lean(m_rb.group(1))
+            t_k8B_l = parse_target_expr_to_lean(m_kb.group(1))
+            t_b_idx_l = parse_target_expr_to_lean(m_lb.group(4))
+            if "TargetExpr.unknown" in (t_rB_l, t_k8B_l, t_b_idx_l):
+                return None
+            idx += 4
+        elif idx + b_regs + 2 < n and clean[idx].startswith("int __cB = "):
+            m_cb = re.match(r"^int\s+__cB\s*=\s*(.+)\s*;$", clean[idx])
+            m_k0b = re.match(r"^int\s+__k0B\s*=\s*(.+)\s*;$", clean[idx + 1])
+            if not (m_cb and m_k0b):
+                return None
+            t_trans_b = True
+            t_rB_l = parse_target_expr_to_lean(m_cb.group(1))
+            t_k8B_l = parse_target_expr_to_lean(m_k0b.group(1))
+            if "TargetExpr.unknown" in (t_rB_l, t_k8B_l):
+                return None
+            idx += 2
+            for _ in range(b_regs):
+                m_pb = re.match(r"^(__fB\[__tn\]\[\d+\])\s*=\s*(.+)\s*;$", clean[idx])
+                if not m_pb:
+                    return None
+                pe_l = parse_target_expr_to_lean(m_pb.group(2))
+                if pe_l == "TargetExpr.unknown":
+                    return None
+                t_packB_l.append(f"({_lean_str(m_pb.group(1))}, {pe_l})")
+                idx += 1
+            if idx >= n or clean[idx] != "}":
+                return None
+            idx += 1
+        else:
+            if idx + b_regs + 1 >= n:
+                return None
+            m_rb = re.match(r"^int\s+__rb\s*=\s*(.+)\s*;$", clean[idx])
+            if not m_rb:
+                return None
+            t_rb_l = parse_target_expr_to_lean(m_rb.group(1))
+            if t_rb_l == "TargetExpr.unknown":
+                return None
+            idx += 1
+            for _ in range(b_regs):
+                m_pb = re.match(r"^(__fB\[__tn\]\[\d+\])\s*=\s*(.+)\s*;$", clean[idx])
+                if not m_pb:
+                    return None
+                pe_l = parse_target_expr_to_lean(m_pb.group(2))
+                if pe_l == "TargetExpr.unknown":
+                    return None
+                t_packB_l.append(f"({_lean_str(m_pb.group(1))}, {pe_l})")
+                idx += 1
+            if idx >= n or clean[idx] != "}":
+                return None
+            idx += 1
+
+        if idx + 5 > n:
+            return None
+        mma_outer = _parse_for_line(clean[idx], expect_brace=False)
+        mma_inner = _parse_for_line(clean[idx + 1], expect_brace=False)
+        if mma_outer is None or mma_inner is None:
+            return None
+        if mma_outer[0] == "__tm" and mma_inner[0] == "__tn":
+            frag_reuse = "mn"
+        elif mma_outer[0] == "__tn" and mma_inner[0] == "__tm":
+            frag_reuse = "nm"
+        else:
+            return None
+        triple = _parse_mma_triple(idx + 2)
+        if triple is None:
+            return None
+        ptx_asm, m_outs, m_ins = triple
+        m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[__tm\]\[__tn\]\[0\]$", m_outs[0])
+        if not m_acc:
+            return None
+        idx += 5
+        std_targets.append({
+            "b_loop": _lean_loop_hdr(b_loop), "mma_outer": _lean_loop_hdr(mma_outer), "mma_inner": _lean_loop_hdr(mma_inner),
+            "rB_l": t_rB_l, "k8B_l": t_k8B_l, "ldmB_fn": t_ldmB_fn, "ldmB_dst": t_ldmB_dst,
+            "b_buf": t_b_buf, "b_idx_l": t_b_idx_l, "rb_l": t_rb_l, "packB_l": t_packB_l,
+            "frag_reuse": frag_reuse, "ptx_asm": ptx_asm, "acc_arr": m_acc.group(1),
+            "m_outs": m_outs, "m_ins": m_ins, "trans_b": t_trans_b,
+        })
+    if not std_targets:
         return None
-    b_loop = _parse_for_line(clean[idx], expect_brace=True)
-    if b_loop is None:
-        return None
-    idx += 1
-    if idx + 3 < n and clean[idx].startswith("int __rB = "):
-        use_ldm = True
-        m_rb = re.match(r"^int\s+__rB\s*=\s*(.+)\s*;$", clean[idx])
-        m_kb = re.match(r"^int\s+__(?:k8B|k16B|n8B)\s*=\s*(.+)\s*;$", clean[idx + 1])
-        m_lb = re.match(
-            r"^(bean_ldmatrix_x(?:2_trans|2|1))\(\s*(__fB\[__tn\](?:\[0\])?)\s*,\s*&([A-Za-z_][A-Za-z0-9_]*)\[(.+)\]\s*\)\s*;$",
-            clean[idx + 2],
+    p0 = std_targets[0]
+    extra_std_l = [
+        (
+            f"{{ bLoop := {et['b_loop']}, mmaOuter := {et['mma_outer']}, mmaInner := {et['mma_inner']}, "
+            f"rBExpr := {et['rB_l']}, k8BExpr := {et['k8B_l']}, ldmBFn := {_lean_str(et['ldmB_fn'])}, ldmBDst := {_lean_str(et['ldmB_dst'])}, "
+            f"bLoadBuf := {_lean_str(et['b_buf'])}, bLoadIdx := {et['b_idx_l']}, rbExpr := {et['rb_l']}, "
+            f"packBExprs := {_lean_list(et['packB_l'])}, fragReuse := {_lean_str(et['frag_reuse'])}, "
+            f"ptxAsm := {_lean_str(et['ptx_asm'])}, accArray := {_lean_str(et['acc_arr'])}, "
+            f"mmaOuts := {_lean_list([_lean_str(o) for o in et['m_outs']])}, "
+            f"mmaIns := {_lean_list([_lean_str(x) for x in et['m_ins']])}, "
+            f"transB := {'true' if et['trans_b'] else 'false'} }}"
         )
-        if not (m_rb and m_kb and m_lb and clean[idx + 3] == "}"):
-            return None
-        ldmB_fn, ldmB_dst, b_buf = m_lb.group(1), m_lb.group(2), m_lb.group(3)
-        trans_b = (ldmB_fn == "bean_ldmatrix_x2_trans")
-        rB_l = parse_target_expr_to_lean(m_rb.group(1))
-        k8B_l = parse_target_expr_to_lean(m_kb.group(1))
-        b_idx_l = parse_target_expr_to_lean(m_lb.group(4))
-        if "TargetExpr.unknown" in (rB_l, k8B_l, b_idx_l):
-            return None
-        idx += 4
-    elif idx + b_regs + 2 < n and clean[idx].startswith("int __cB = "):
-        # 1-byte (FP8) transposed B-fragment 4-byte column pack from row-major sV[bk, bn]
-        m_cb = re.match(r"^int\s+__cB\s*=\s*(.+)\s*;$", clean[idx])
-        m_k0b = re.match(r"^int\s+__k0B\s*=\s*(.+)\s*;$", clean[idx + 1])
-        if not (m_cb and m_k0b):
-            return None
-        trans_b = True
-        rB_l = parse_target_expr_to_lean(m_cb.group(1))
-        k8B_l = parse_target_expr_to_lean(m_k0b.group(1))
-        if "TargetExpr.unknown" in (rB_l, k8B_l):
-            return None
-        idx += 2
-        for _ in range(b_regs):
-            m_pb = re.match(r"^(__fB\[__tn\]\[\d+\])\s*=\s*(.+)\s*;$", clean[idx])
-            if not m_pb:
-                return None
-            pe_l = parse_target_expr_to_lean(m_pb.group(2))
-            if pe_l == "TargetExpr.unknown":
-                return None
-            packB_l.append(f"({_lean_str(m_pb.group(1))}, {pe_l})")
-            idx += 1
-        if idx >= n or clean[idx] != "}":
-            return None
-        idx += 1
-    else:
-        if idx + b_regs + 1 >= n:
-            return None
-        m_rb = re.match(r"^int\s+__rb\s*=\s*(.+)\s*;$", clean[idx])
-        if not m_rb:
-            return None
-        rb_l = parse_target_expr_to_lean(m_rb.group(1))
-        if rb_l == "TargetExpr.unknown":
-            return None
-        idx += 1
-        for _ in range(b_regs):
-            m_pb = re.match(r"^(__fB\[__tn\]\[\d+\])\s*=\s*(.+)\s*;$", clean[idx])
-            if not m_pb:
-                return None
-            pe_l = parse_target_expr_to_lean(m_pb.group(2))
-            if pe_l == "TargetExpr.unknown":
-                return None
-            packB_l.append(f"({_lean_str(m_pb.group(1))}, {pe_l})")
-            idx += 1
-        if idx >= n or clean[idx] != "}":
-            return None
-        idx += 1
-
-    # Exactly 5 lines must remain: outer MMA `for`, inner MMA `for`, and 3-line `asm volatile`!
-    if idx + 5 != n:
-        return None
-    mma_outer = _parse_for_line(clean[idx], expect_brace=False)
-    mma_inner = _parse_for_line(clean[idx + 1], expect_brace=False)
-    if mma_outer is None or mma_inner is None:
-        return None
-    if mma_outer[0] == "__tm" and mma_inner[0] == "__tn":
-        frag_reuse = "mn"
-    elif mma_outer[0] == "__tn" and mma_inner[0] == "__tm":
-        frag_reuse = "nm"
-    else:
-        return None
-
-    triple = _parse_mma_triple(idx + 2)
-    if triple is None:
-        return None
-    ptx_asm, m_outs, m_ins = triple
-    m_acc = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[__tm\]\[__tn\]\[0\]$", m_outs[0])
-    if not m_acc:
-        return None
-    acc_arr = m_acc.group(1)
+        for et in std_targets[1:]
+    ]
     return wm_t, wn_t, (
         f"{{ useLdmatrix := {'true' if use_ldm else 'false'}, aRegs := {a_regs}, bRegs := {b_regs}, "
-        f"aLoop := {a_loop_s}, bLoop := {_lean_loop_hdr(b_loop)}, "
-        f"mmaOuter := {_lean_loop_hdr(mma_outer)}, mmaInner := {_lean_loop_hdr(mma_inner)}, "
+        f"aLoop := {a_loop_s}, bLoop := {p0['b_loop']}, "
+        f"mmaOuter := {p0['mma_outer']}, mmaInner := {p0['mma_inner']}, "
         f"rAExpr := {rA_l}, k8AExpr := {k8A_l}, ldmAFn := {_lean_str(ldmA_fn)}, ldmADst := {_lean_str(ldmA_dst)}, "
         f"aLoadBuf := {_lean_str(a_buf)}, aLoadIdx := {a_idx_l}, "
-        f"rBExpr := {rB_l}, k8BExpr := {k8B_l}, ldmBFn := {_lean_str(ldmB_fn)}, ldmBDst := {_lean_str(ldmB_dst)}, "
-        f"bLoadBuf := {_lean_str(b_buf)}, bLoadIdx := {b_idx_l}, "
-        f"r0Expr := {r0_l}, r1Expr := {r1_l}, rbExpr := {rb_l}, "
-        f"packAExprs := {_lean_list(packA_l)}, packBExprs := {_lean_list(packB_l)}, "
-        f"fragReuse := {_lean_str(frag_reuse)}, ptxAsm := {_lean_str(ptx_asm)}, accArray := {_lean_str(acc_arr)}, "
-        f"mmaOuts := {_lean_list([_lean_str(o) for o in m_outs])}, "
-        f"mmaIns := {_lean_list([_lean_str(x) for x in m_ins])}, "
+        f"rBExpr := {p0['rB_l']}, k8BExpr := {p0['k8B_l']}, ldmBFn := {_lean_str(p0['ldmB_fn'])}, ldmBDst := {_lean_str(p0['ldmB_dst'])}, "
+        f"bLoadBuf := {_lean_str(p0['b_buf'])}, bLoadIdx := {p0['b_idx_l']}, "
+        f"r0Expr := {r0_l}, r1Expr := {r1_l}, rbExpr := {p0['rb_l']}, "
+        f"packAExprs := {_lean_list(packA_l)}, packBExprs := {_lean_list(p0['packB_l'])}, "
+        f"fragReuse := {_lean_str(p0['frag_reuse'])}, ptxAsm := {_lean_str(p0['ptx_asm'])}, accArray := {_lean_str(p0['acc_arr'])}, "
+        f"mmaOuts := {_lean_list([_lean_str(o) for o in p0['m_outs']])}, "
+        f"mmaIns := {_lean_list([_lean_str(x) for x in p0['m_ins']])}, "
         f"regAArray := {_lean_str(reg_a_arr)}, regACopies := {_lean_list(reg_a_copies)}, "
-        f"transB := {'true' if trans_b else 'false'}, ptxArchMin := {arch_min}, "
-        f"regAFromF32Acc := {_lean_str(reg_a_f32_arr)}, ktShift := {kt_shift} }}"
+        f"transB := {'true' if p0['trans_b'] else 'false'}, ptxArchMin := {arch_min}, "
+        f"regAFromF32Acc := {_lean_str(reg_a_f32_arr)}, ktShift := {kt_shift}, "
+        f"extraBTargets := {_lean_list(extra_std_l)} }}"
     )
 
 
@@ -3171,73 +3348,95 @@ def _parse_tc_mma_grid_fma(lines: List[str]) -> Optional[Tuple[int, int, str]]:
             return None
         idx += 5
 
-    # Remaining exact 14 lines: B load loop (5) + nested FMA loops (8) + closing `}` (1)
-    if idx + 14 != n:
+    # Remaining exact 13*K + 1 lines: K copies of (B load loop (5) + nested FMA loops (8)) + closing `}` (1)
+    if (n - 1 - idx) <= 0 or (n - 1 - idx) % 13 != 0:
         return None
-    b_loop = _parse_for_line(clean[idx], expect_brace=True)
-    m_c01 = re.match(r"^int\s+__c0\s*=\s*(.+?)\s*,\s*__c1\s*=\s*(.+)\s*;$", clean[idx + 1])
-    m_vb0 = re.match(r"^__vb0\[__tn\]\s*=\s*(.+)\s*;$", clean[idx + 2])
-    m_vb1 = re.match(r"^__vb1\[__tn\]\s*=\s*(.+)\s*;$", clean[idx + 3])
-    if not (b_loop and m_c01 and m_vb0 and m_vb1 and clean[idx + 4] == "}"):
-        return None
-    idx += 5
-
-    fma_m_loop = _parse_for_line(clean[idx], expect_brace=True)
-    fma_n_loop = _parse_for_line(clean[idx + 1], expect_brace=True)
-    if not (fma_m_loop and fma_n_loop and clean[idx + 6] == "}" and clean[idx + 7] == "}"):
-        return None
-
-    c0_l = parse_target_expr_to_lean(m_c01.group(1))
-    c1_l = parse_target_expr_to_lean(m_c01.group(2))
-    vb0_l = parse_target_expr_to_lean(m_vb0.group(1))
-    vb1_l = parse_target_expr_to_lean(m_vb1.group(1))
-    if "TargetExpr.unknown" in (c0_l, c1_l, vb0_l, vb1_l):
-        return None
-
-    fmas_l: List[str] = []
-    acc_arr = ""
-    for fl in clean[idx + 2 : idx + 6]:
-        if is_int8:
-            m_f = re.match(
-                r"^([A-Za-z_][A-Za-z0-9_]*\[[^\]]+\]\[[^\]]+\]\[\d+\])\s*\+=\s*([^*\s]+)\s*\*\s*([^;\s]+)\s*;$",
-                fl,
-            )
-            if not m_f:
-                return None
-            dst_s, a_s, b_s, c_s = m_f.group(1), m_f.group(2), m_f.group(3), m_f.group(1)
-        else:
-            m_f = re.match(r"^([A-Za-z_][A-Za-z0-9_]*\[[^\]]+\]\[[^\]]+\]\[\d+\])\s*=\s*fmaf\((.+)\)\s*;$", fl)
-            if not m_f:
-                return None
-            dst_s = m_f.group(1)
-            fargs = _split_top_level_args(m_f.group(2))
-            if len(fargs) != 3:
-                return None
-            a_s, b_s, c_s = fargs[0], fargs[1], fargs[2]
-        m_an = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[", dst_s)
-        if not m_an:
+    fb_targets: List[Dict[str, Any]] = []
+    while idx < n - 1:
+        b_loop = _parse_for_line(clean[idx], expect_brace=True)
+        m_c01 = re.match(r"^int\s+__c0\s*=\s*(.+?)\s*,\s*__c1\s*=\s*(.+)\s*;$", clean[idx + 1])
+        m_vb0 = re.match(r"^__vb0\[__tn\]\s*=\s*(.+)\s*;$", clean[idx + 2])
+        m_vb1 = re.match(r"^__vb1\[__tn\]\s*=\s*(.+)\s*;$", clean[idx + 3])
+        if not (b_loop and m_c01 and m_vb0 and m_vb1 and clean[idx + 4] == "}"):
             return None
-        if not acc_arr:
-            acc_arr = m_an.group(1)
-        elif acc_arr != m_an.group(1):
+        idx += 5
+
+        fma_m_loop = _parse_for_line(clean[idx], expect_brace=True)
+        fma_n_loop = _parse_for_line(clean[idx + 1], expect_brace=True)
+        if not (fma_m_loop and fma_n_loop and clean[idx + 6] == "}" and clean[idx + 7] == "}"):
             return None
-        d_l = parse_target_expr_to_lean(dst_s)
-        a_l = parse_target_expr_to_lean(a_s)
-        b_l = parse_target_expr_to_lean(b_s)
-        c_l = parse_target_expr_to_lean(c_s)
-        if "TargetExpr.unknown" in (d_l, a_l, b_l, c_l):
+
+        c0_l = parse_target_expr_to_lean(m_c01.group(1))
+        c1_l = parse_target_expr_to_lean(m_c01.group(2))
+        vb0_l = parse_target_expr_to_lean(m_vb0.group(1))
+        vb1_l = parse_target_expr_to_lean(m_vb1.group(1))
+        if "TargetExpr.unknown" in (c0_l, c1_l, vb0_l, vb1_l):
             return None
-        fmas_l.append(f"({d_l}, {a_l}, {b_l}, {c_l})")
+
+        fmas_l: List[str] = []
+        acc_arr = ""
+        for fl in clean[idx + 2 : idx + 6]:
+            if is_int8:
+                m_f = re.match(
+                    r"^([A-Za-z_][A-Za-z0-9_]*\[[^\]]+\]\[[^\]]+\]\[\d+\])\s*\+=\s*([^*\s]+)\s*\*\s*([^;\s]+)\s*;$",
+                    fl,
+                )
+                if not m_f:
+                    return None
+                dst_s, a_s, b_s, c_s = m_f.group(1), m_f.group(2), m_f.group(3), m_f.group(1)
+            else:
+                m_f = re.match(r"^([A-Za-z_][A-Za-z0-9_]*\[[^\]]+\]\[[^\]]+\]\[\d+\])\s*=\s*fmaf\((.+)\)\s*;$", fl)
+                if not m_f:
+                    return None
+                dst_s = m_f.group(1)
+                fargs = _split_top_level_args(m_f.group(2))
+                if len(fargs) != 3:
+                    return None
+                a_s, b_s, c_s = fargs[0], fargs[1], fargs[2]
+            m_an = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\[", dst_s)
+            if not m_an:
+                return None
+            if not acc_arr:
+                acc_arr = m_an.group(1)
+            elif acc_arr != m_an.group(1):
+                return None
+            d_l = parse_target_expr_to_lean(dst_s)
+            a_l = parse_target_expr_to_lean(a_s)
+            b_l = parse_target_expr_to_lean(b_s)
+            c_l = parse_target_expr_to_lean(c_s)
+            if "TargetExpr.unknown" in (d_l, a_l, b_l, c_l):
+                return None
+            fmas_l.append(f"({d_l}, {a_l}, {b_l}, {c_l})")
+        idx += 8
+        fb_targets.append({
+            "b_loop": _lean_loop_hdr(b_loop), "c0_l": c0_l, "c1_l": c1_l,
+            "vb0_l": vb0_l, "vb1_l": vb1_l,
+            "fma_m_loop": _lean_loop_hdr(fma_m_loop), "fma_n_loop": _lean_loop_hdr(fma_n_loop),
+            "acc_arr": acc_arr, "fmas_l": fmas_l,
+        })
+    if not fb_targets:
+        return None
+    f0 = fb_targets[0]
+    extra_fb_l = [
+        (
+            f"{{ bLoop := {ef['b_loop']}, c0Expr := {ef['c0_l']}, c1Expr := {ef['c1_l']}, "
+            f"vb0Expr := {ef['vb0_l']}, vb1Expr := {ef['vb1_l']}, "
+            f"fmaMLoop := {ef['fma_m_loop']}, fmaNLoop := {ef['fma_n_loop']}, "
+            f"accArray := {_lean_str(ef['acc_arr'])}, fmas := {_lean_list(ef['fmas_l'])} }}"
+        )
+        for ef in fb_targets[1:]
+    ]
     return wm_t, wn_t, (
         f"{{ kkLoop := {_lean_loop_hdr(kk_loop)}, kCurExpr := {kcur_l}, "
         f"aLoop := {a_loop_s}, r0Expr := {r0_l}, r1Expr := {r1_l}, va0Expr := {va0_l}, va1Expr := {va1_l}, "
-        f"bLoop := {_lean_loop_hdr(b_loop)}, c0Expr := {c0_l}, c1Expr := {c1_l}, vb0Expr := {vb0_l}, vb1Expr := {vb1_l}, "
-        f"fmaMLoop := {_lean_loop_hdr(fma_m_loop)}, fmaNLoop := {_lean_loop_hdr(fma_n_loop)}, "
-        f"accArray := {_lean_str(acc_arr)}, fmas := {_lean_list(fmas_l)}, "
+        f"bLoop := {f0['b_loop']}, c0Expr := {f0['c0_l']}, c1Expr := {f0['c1_l']}, vb0Expr := {f0['vb0_l']}, vb1Expr := {f0['vb1_l']}, "
+        f"fmaMLoop := {f0['fma_m_loop']}, fmaNLoop := {f0['fma_n_loop']}, "
+        f"accArray := {_lean_str(f0['acc_arr'])}, fmas := {_lean_list(f0['fmas_l'])}, "
         f"regAArray := {_lean_str(reg_a_arr)}, regASrcLn := {reg_src_ln_l}, "
         f"regAShfl0 := {reg_shfl0_l}, regAShfl1 := {reg_shfl1_l}, "
         f"isInt8 := {'true' if is_int8 else 'false'}, regAFromF32Acc := {_lean_str(reg_a_f32_arr)}, "
-        f"regAKtShift := {reg_kt_shift}, regABsh := {reg_bsh_l} }}"
+        f"regAKtShift := {reg_kt_shift}, regABsh := {reg_bsh_l}, "
+        f"extraBTargets := {_lean_list(extra_fb_l)} }}"
     )
 
 
@@ -3504,9 +3703,9 @@ class _TargetStmtParser:
                 i += 1
                 continue
 
-            # 4. Vector load pack: `float4|float2|uint4|uint2|unsigned int __vl_... = reinterpret_cast<const ...*>(tn + base)[vidx];`
+            # 4. Vector load pack: `float4|float2|uint4|uint2|unsigned int __vl_... = [bean_ld{cg,cs}(&]reinterpret_cast<const ...*>(tn + base)[vidx][)];`
             m_vl = re.match(
-                r"^(float4|float2|uint4|uint2|unsigned int)\s+(__vl_[A-Za-z0-9_]+)\s*=\s*reinterpret_cast<const\s+(float4|float2|uint4|uint2|unsigned int)\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[(.+?)\]\s*;$",
+                r"^(float4|float2|uint4|uint2|unsigned int)\s+(__vl_[A-Za-z0-9_]+)\s*=\s*(?:(?:bean_ld(?:cg|cs)|__ld(?:cg|cs))\(\s*&)?reinterpret_cast<const\s+(float4|float2|uint4|uint2|unsigned int)\*>\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*(.+?)\)\s*\[(.+?)\](?:\s*\))?\s*;$",
                 ln,
             )
             if m_vl and m_vl.group(1) == m_vl.group(3):
@@ -5058,6 +5257,21 @@ def verify_ml_strict(
     fn_name = kernel_name or km.name
     fp_lean, fp_label = _fp_contract_to_lean(fp_contract, km)
     hw_lean, hw_label = _hw_contract_to_lean(hw_contract, km.launch.target, km.launch.warp_size)
+    if getattr(km, "packed_half_alu", False):
+        return StrictVerifyResult(
+            ok=False, mode="ml", fp_contract=fp_label, hw_contract=hw_label,
+            error="packed_half_alu=True uses native bf16x2/f16x2 rounding outside strict_v1 FP32 contract (disable packed_half_alu for strict_v1)",
+        )
+    exp_assumes = tuple(
+        (c.dim, c.op, int(c.value))
+        for c in getattr(prog, "assumptions", ())
+        if c.dim in set(km.dim_args)
+    )
+    if tuple(getattr(km, "assumptions", ())) != exp_assumes:
+        return StrictVerifyResult(
+            ok=False, mode="ml", fp_contract=fp_label, hw_contract=hw_label,
+            error=f"KIR assumptions {getattr(km, 'assumptions', ())} do not match declared program assumptions {exp_assumes}",
+        )
     hw_target_str = (
         "rocm_rdna" if hw_lean == "HWContract.rocmRDNA"
         else "rocm_cdna" if hw_lean == "HWContract.rocmCDNA"
@@ -5243,6 +5457,21 @@ def verify_ml_direct_exec_strict(
     fn_name = kernel_name or km.name
     fp_lean, fp_label = _fp_contract_to_lean(fp_contract, km)
     hw_lean, hw_label = _hw_contract_to_lean(hw_contract, km.launch.target, km.launch.warp_size)
+    if getattr(km, "packed_half_alu", False):
+        return StrictVerifyResult(
+            ok=False, mode="ml_exec", fp_contract=fp_label, hw_contract=hw_label,
+            error="packed_half_alu=True uses native bf16x2/f16x2 rounding outside strict_v1 FP32 contract",
+        )
+    exp_assumes_de = tuple(
+        (c.dim, c.op, int(c.value))
+        for c in getattr(prog, "assumptions", ())
+        if c.dim in set(km.dim_args)
+    )
+    if tuple(getattr(km, "assumptions", ())) != exp_assumes_de:
+        return StrictVerifyResult(
+            ok=False, mode="ml_exec", fp_contract=fp_label, hw_contract=hw_label,
+            error=f"KIR assumptions {getattr(km, 'assumptions', ())} do not match declared program assumptions {exp_assumes_de}",
+        )
     try:
         src_lean = serialize_src_ml_prog(prog)
         kir_lean = serialize_kprogram(km, hw_target=km.launch.target)

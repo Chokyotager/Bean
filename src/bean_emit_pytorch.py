@@ -50,6 +50,25 @@ def _shape_tuple_str(shape: Sequence[str]) -> str:
     return "(" + ", ".join(_dim_expr(d) for d in shape) + ")"
 
 
+def _emit_assume_check_lines(assumptions: Sequence[object]) -> List[str]:
+    out: List[str] = []
+    for clause in assumptions:
+        op = getattr(clause, "op", None)
+        dim = getattr(clause, "dim", "")
+        val = getattr(clause, "value", 0)
+        if op == "mod":
+            out.append(
+                f'    if ({dim} % {val}) != 0: '
+                f'raise ValueError(f"Bean assume violated: {dim} % {val} == 0 (got {dim}={{{dim}}})")'
+            )
+        elif op == "ge":
+            out.append(
+                f'    if {dim} < {val}: '
+                f'raise ValueError(f"Bean assume violated: {dim} >= {val} (got {dim}={{{dim}}})")'
+            )
+    return out
+
+
 def _expr_may_fault(e: Expr) -> bool:
     """Return True if `e` contains any division, modulo, domain-restricted unary op, or nested lazy guard."""
     if isinstance(e, BinOp):
@@ -2199,8 +2218,9 @@ class _ParallelPyTorchEmitter:
             f"def {self.fn_name}({', '.join(sig_args)}):",
             f'    """Bean kernel `{self.prog.name}({ins_doc}) -> ({outs_doc})`."""',
         ])
+        assume_lines = _emit_assume_check_lines(self.prog.assumptions)
         dev_line = f"    _dev = {first_tensor}.device" if first_tensor else "    _dev = torch.device('cpu')"
-        all_lines = header + dim_lines + [dev_line] + self.arange_decls + prealloc_lines + self.lines + [ret_line, ""]
+        all_lines = header + dim_lines + assume_lines + [dev_line] + self.arange_decls + prealloc_lines + self.lines + [ret_line, ""]
         return "\n".join(all_lines)
 
 
@@ -2375,6 +2395,7 @@ def _emit_algorithmic_pytorch(tp: TypedProgram, fn_name: str) -> str:
             if not d.isdigit() and d not in bound_dims:
                 lines.append(f"    {d} = int({p.name}.shape[{i}])")
                 bound_dims.add(d)
+    lines.extend(_emit_assume_check_lines(prog.assumptions))
     lines.append(f"    _dev = {first_tensor}.device" if first_tensor else "    _dev = torch.device('cpu')")
 
     for p in prog.states:

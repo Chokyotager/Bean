@@ -842,6 +842,21 @@ def _monoid_unpack(minfo: MonoidInfo, state: List[Any], dims: Dict[str, int]) ->
     return out
 
 
+def _check_runtime_assumptions(tp: TypedProgram, dims: Dict[str, int]) -> None:
+    """Enforce every `assume` contract on runtime symbolic dimensions before execution."""
+    clauses = tp.program.assumptions or getattr(tp, "assumptions", ())
+    for clause in clauses:
+        if clause.dim not in dims:
+            raise ValueError(
+                f"Runtime assume contract violated: {clause.format_clause()} (missing dimension {clause.dim!r})"
+            )
+        actual = int(dims[clause.dim])
+        if not clause.check_runtime(dims):
+            raise ValueError(
+                f"Runtime assume contract violated: {clause.format_clause()} (got {clause.dim}={actual})"
+            )
+
+
 def _interpret_core(
     tp: TypedProgram,
     inputs: Dict[str, Any],
@@ -851,6 +866,7 @@ def _interpret_core(
     budget: Optional[ResourceBudget] = None,
     counters: Optional[Dict[str, int]] = None,
 ) -> Tuple[Dict[str, List[float]], Dict[str, List[Any]]]:
+    _check_runtime_assumptions(tp, dims)
     prog = tp.program
     t_start = time.perf_counter()
     if budget is not None:
@@ -1513,7 +1529,11 @@ def interpret_bean_safe(
     oracles: Optional[Dict[str, Callable[[Tuple[float, ...]], float]]] = None,
     budget: Optional[ResourceBudget] = None,
 ) -> EvalOutcome:
-    """Total FP64 interpreter: NEVER raises arithmetic/budget exceptions on numerical or resource faults."""
+    """Total FP64 interpreter: NEVER raises arithmetic/budget exceptions on numerical or resource faults.
+
+    Raises `ValueError` immediately if any explicit runtime `assume` dimension contract is violated.
+    """
+    _check_runtime_assumptions(tp, dims)
     counters = {"steps": 0, "oracles": 0}
     try:
         outs, final_states = _interpret_core(tp, inputs, dims, states=states, oracles=oracles, budget=budget, counters=counters)

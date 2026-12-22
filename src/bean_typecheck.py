@@ -9,13 +9,34 @@ Enforces immutable mathematical and numerical contracts BEFORE lowering:
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
     ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
+
+
+class BeanTypeError(BeanCompileError):
+    """Raised on static type, shape, capability, or assume-contract violations."""
+
+
+def deduce_dim_divisibility(assumptions: Sequence[AssumeClause], dim_name: str, divisor: int) -> bool:
+    """Return True iff `assumptions` statically prove `dim_name % divisor == 0`."""
+    if divisor <= 0:
+        return False
+    if divisor == 1:
+        return True
+    return any(
+        c.dim == dim_name and c.op == "mod" and c.value >= 1 and (c.value % divisor) == 0
+        for c in assumptions
+    )
+
+
+def deduce_dim_lower_bound(assumptions: Sequence[AssumeClause], dim_name: str) -> int:
+    """Return the sharpest static lower bound `c` from `dim_name >= c` clauses, or 0."""
+    return max((c.value for c in assumptions if c.dim == dim_name and c.op == "ge"), default=0)
 
 @dataclass(frozen=True)
 class DTypeSpec:
@@ -262,6 +283,7 @@ class TypedProgram:
     monoids: Dict[str, MonoidInfo] = field(default_factory=dict)
     state_map: Dict[str, Param] = field(default_factory=dict)
     oracle_map: Dict[str, OracleDecl] = field(default_factory=dict)
+    assumptions: Tuple[AssumeClause, ...] = ()
 
 
 def typecheck_program(prog: BeanProgram) -> TypedProgram:
@@ -299,6 +321,20 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
     dims = prog.dim_symbols()
     dim_set = set(dims)
     scalar_i32_inputs = {p.name for p in prog.inputs if not p.shape and p.dtype == "i32"}
+
+    for clause in prog.assumptions:
+        if clause.dim not in dim_set:
+            raise BeanTypeError(
+                f"Assume clause references undeclared dimension {clause.dim!r} (declared dims: {dims})"
+            )
+        if clause.op not in ("mod", "ge"):
+            raise BeanTypeError(
+                f"Unsupported assume operator {clause.op!r} on dimension {clause.dim!r} (expected 'mod' or 'ge')"
+            )
+        if not isinstance(clause.value, int) or isinstance(clause.value, bool) or clause.value < 1:
+            raise BeanTypeError(
+                f"Assume clause constant on {clause.dim!r} must be an integer >= 1, got {clause.value!r}"
+            )
 
     for o in prog.oracles:
         if o.arg_dtype not in FLOAT_DTYPES or o.ret_dtype != "f32":
@@ -895,6 +931,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
         monoids=monoids,
         state_map=state_map,
         oracle_map=oracle_map,
+        assumptions=tuple(prog.assumptions),
     )
 
 

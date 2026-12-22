@@ -3,7 +3,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 import re
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 
 class BeanCompileError(Exception):
@@ -29,6 +29,36 @@ class OracleDecl:
     arg_dtype: str              # f32
     arg_dim: str                # e.g. D
     ret_dtype: str = "f32"
+
+
+@dataclass(frozen=True)
+class AssumeClause:
+    """Optional runtime/compile-time dimension contract on a BeanProgram.
+
+    Supported clauses:
+      - `op == "mod"`: `DIM % CONST == 0` (CONST >= 1)
+      - `op == "ge"`:  `DIM >= CONST`     (CONST >= 1)
+    """
+    dim: str
+    op: str                     # "mod" | "ge"
+    value: int
+
+    def format_clause(self) -> str:
+        if self.op == "mod":
+            return f"{self.dim} % {self.value} == 0"
+        if self.op == "ge":
+            return f"{self.dim} >= {self.value}"
+        raise ValueError(f"Unsupported AssumeClause op {self.op!r}")
+
+    def check_runtime(self, dims: Dict[str, int]) -> bool:
+        if self.dim not in dims:
+            return False
+        actual = int(dims[self.dim])
+        if self.op == "mod":
+            return self.value >= 1 and (actual % self.value) == 0
+        if self.op == "ge":
+            return actual >= self.value
+        return False
 
 
 @dataclass(eq=True)
@@ -244,6 +274,7 @@ class BeanProgram:
     body: List[Stmt]
     states: List[Param] = field(default_factory=list)
     oracles: List[OracleDecl] = field(default_factory=list)
+    assumptions: List[AssumeClause] = field(default_factory=list)
 
     def all_params(self) -> List[Param]:
         return self.inputs + self.states + self.outputs
@@ -369,9 +400,61 @@ class BeanParser:
                 self._oracle_names = {o.name for o in oracles}
         self.eat("ARROW")
         outputs = self.parse_param_list(is_output=True, is_state=False)
+        assumptions: List[AssumeClause] = []
+        if self.peek().kind == "IDENT" and self.peek().text == "assume":
+            self.eat("assume")
+            assumptions = self.parse_assume_clauses()
         body = self.parse_block()
         self.eat("EOF")
-        return BeanProgram(name=name, inputs=inputs, outputs=outputs, body=body, states=states, oracles=oracles)
+        return BeanProgram(
+            name=name, inputs=inputs, outputs=outputs, body=body,
+            states=states, oracles=oracles, assumptions=assumptions,
+        )
+
+    def parse_assume_clauses(self) -> List[AssumeClause]:
+        clauses: List[AssumeClause] = []
+        if self.peek().kind != "IDENT":
+            tok = self.peek()
+            raise BeanCompileError(
+                f"Expected dimension identifier in assume clause, got {tok.text!r} ({tok.kind}) at offset {tok.pos}"
+            )
+        while True:
+            dim_tok = self.eat("IDENT")
+            op_tok = self.peek()
+            if op_tok.text == "%":
+                self.eat("%")
+                val_tok = self.eat("INT")
+                val = int(val_tok.text)
+                if val <= 0:
+                    raise BeanCompileError(
+                        f"assume modulo constant must be >= 1, got {val} at offset {val_tok.pos}"
+                    )
+                self.eat("EQEQ")
+                rhs_tok = self.eat("INT")
+                if int(rhs_tok.text) != 0:
+                    raise BeanCompileError(
+                        f"assume modulo clause must end with '== 0', got '== {rhs_tok.text}' at offset {rhs_tok.pos}"
+                    )
+                clauses.append(AssumeClause(dim=dim_tok.text, op="mod", value=val))
+            elif op_tok.kind == "GE":
+                self.eat("GE")
+                val_tok = self.eat("INT")
+                val = int(val_tok.text)
+                if val <= 0:
+                    raise BeanCompileError(
+                        f"assume lower bound must be >= 1, got {val} at offset {val_tok.pos}"
+                    )
+                clauses.append(AssumeClause(dim=dim_tok.text, op="ge", value=val))
+            else:
+                raise BeanCompileError(
+                    f"Expected '%' or '>=' in assume clause for {dim_tok.text!r}, "
+                    f"got {op_tok.text!r} ({op_tok.kind}) at offset {op_tok.pos}"
+                )
+            if self.peek().text == ",":
+                self.eat(",")
+                continue
+            break
+        return clauses
 
     def parse_oracle_list(self) -> List[OracleDecl]:
         self.eat("(")
@@ -749,6 +832,13 @@ class BeanParser:
                 return IndexExpr(name, idxs, transposed=trans)
             return VarRef(name)
         raise BeanCompileError(f"Unexpected token {t.text!r} ({t.kind}) at offset {t.pos}")
+
+
+def parse_assume_clauses_source(src: str) -> List[AssumeClause]:
+    p = BeanParser(tokenize(src))
+    clauses = p.parse_assume_clauses()
+    p.eat("EOF")
+    return clauses
 
 
 def parse_bean_source(src: str) -> BeanProgram:

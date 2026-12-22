@@ -674,18 +674,20 @@ structure TargetTcMmaSpec where
     XOR-swizzled destination index, GMEM tensor & offset, row/col bounds, alignment guard,
     `cp.async.cg.shared.global` (16B) call on CUDA, AND portable elementwise fallback loop! -/
 structure TargetAsyncCopySpec where
-  bufName       : String
-  dstBaseExpr   : TargetExpr
-  gmemTensor    : String
-  gmemOffExpr   : TargetExpr
-  rowValidExpr  : TargetExpr
-  colBaseExpr   : TargetExpr
-  colBoundExpr  : TargetExpr
-  elems16       : Nat
-  alignedGuard  : Option String
-  hasCpAsync    : Bool
-  fallbackOk    : Bool
-  unpredicated  : Bool := false
+  bufName         : String
+  dstBaseExpr     : TargetExpr
+  gmemTensor      : String
+  gmemOffExpr     : TargetExpr
+  rowValidExpr    : TargetExpr
+  colBaseExpr     : TargetExpr
+  colBoundExpr    : TargetExpr
+  elems16         : Nat
+  alignedGuard    : Option String
+  hasCpAsync      : Bool
+  fallbackOk      : Bool
+  unpredicated    : Bool := false
+  colPredicated   : Bool := false
+  cpAsyncPredExpr : Option TargetExpr := none
   deriving Repr
 
 /-- Structured inner loop header (`for (int <var> = <start>; <var> <cmp> <endE>; <var> += <step>)`). -/
@@ -695,6 +697,50 @@ structure TargetLoopHdr where
   cmp   : String
   endE  : TargetExpr
   step  : TargetExpr
+  deriving Repr
+
+/-- Per-B-target PTX fragment load & MMA spec (for fused shared-A dual/multi-contract `KTcMmaGrid`). -/
+structure TargetTcMmaGridPtxBSpec where
+  bLoop         : TargetLoopHdr := { var := "", start := .litI 0, cmp := "", endE := .litI 0, step := .litI 0 }
+  mmaOuter      : TargetLoopHdr := { var := "", start := .litI 0, cmp := "", endE := .litI 0, step := .litI 0 }
+  mmaInner      : TargetLoopHdr := { var := "", start := .litI 0, cmp := "", endE := .litI 0, step := .litI 0 }
+  rBExpr        : TargetExpr := .litI 0
+  k8BExpr       : TargetExpr := .litI 0
+  ldmBFn        : String := ""
+  ldmBDst       : String := ""
+  bLoadBuf      : String := ""
+  bLoadIdx      : TargetExpr := .litI 0
+  rbExpr        : TargetExpr := .litI 0
+  packBExprs    : List (String × TargetExpr) := []
+  fragReuse     : String := "mn"
+  ptxAsm        : String := ""
+  accArray      : String := ""
+  mmaOuts       : List String := []
+  mmaIns        : List String := []
+  transB        : Bool := false
+  ppPrefetchRB  : TargetExpr := .litI 0
+  ppPrefetchK8B : TargetExpr := .litI 0
+  ppPrefetchDst : String := ""
+  ppPrefetchIdx : TargetExpr := .litI 0
+  ppLoop        : TargetLoopHdr := { var := "", start := .litI 0, cmp := "", endE := .litI 0, step := .litI 0 }
+  ppCond        : TargetExpr := .litB false
+  ppCurExpr     : TargetExpr := .litI 0
+  ptxAsm2       : String := ""
+  mmaOuts2      : List String := []
+  mmaIns2       : List String := []
+  deriving Repr
+
+/-- Per-B-target portable fallback B-load & FMA/INT8 update spec (for fused shared-A `KTcMmaGrid`). -/
+structure TargetTcMmaGridFmaBSpec where
+  bLoop    : TargetLoopHdr
+  c0Expr   : TargetExpr
+  c1Expr   : TargetExpr
+  vb0Expr  : TargetExpr
+  vb1Expr  : TargetExpr
+  fmaMLoop : TargetLoopHdr
+  fmaNLoop : TargetLoopHdr
+  accArray : String
+  fmas     : List (TargetExpr × TargetExpr × TargetExpr × TargetExpr)
   deriving Repr
 
 /-- Exact parsed `KTcMmaGrid` CUDA `sm_80+` PTX branch (`ldmatrix` / pack + `mma.sync`).
@@ -747,6 +793,7 @@ structure TargetTcMmaGridPtxSpec where
   mmaOuts2              : List String := []
   mmaIns2               : List String := []
   ktShift               : Nat := 4
+  extraBTargets         : List TargetTcMmaGridPtxBSpec := []
   deriving Repr
 
 /-- Exact parsed `KTcMmaGrid` portable `<sm_80` / ROCm FMA fallback branch.
@@ -777,6 +824,7 @@ structure TargetTcMmaGridFmaSpec where
   regAFromF32Acc : String := ""
   regAKtShift    : Nat := 4
   regABsh        : TargetExpr := .litI 0
+  extraBTargets  : List TargetTcMmaGridFmaBSpec := []
   deriving Repr
 
 /-- Complete parsed `KTcMmaGrid` loop specification for independent Lean 4 validation. -/
@@ -912,7 +960,7 @@ def kStmtUsesCheckedIdiv : KStmt → Bool
   | .storeSmem _ sl idx val _ _ _ _ =>
     (match sl with | some s => kExprUsesCheckedIdiv s | none => false) ||
     kExprUsesCheckedIdiv idx || kExprUsesCheckedIdiv val
-  | .asyncCopyG2S _ sl r vc _ goff rv cb cbd _ _ _ _ _ _ _ _ =>
+  | .asyncCopyG2S _ sl r vc _ goff rv cb cbd _ _ _ _ _ _ _ _ _ =>
     (match sl with | some s => kExprUsesCheckedIdiv s | none => false) ||
     kExprUsesCheckedIdiv r || kExprUsesCheckedIdiv vc || kExprUsesCheckedIdiv goff ||
     kExprUsesCheckedIdiv rv || kExprUsesCheckedIdiv cb || kExprUsesCheckedIdiv cbd
@@ -1308,12 +1356,15 @@ def checkBroadcastListEq :
   | _, _ => false
 
 def checkWarpReduceSpec (isGpu : Bool) (ss : List (String × Nat))
-    (km : KMonoid) (vars : List KExpr) (fm : Bool) (ws : Nat)
+    (km : KMonoid) (vars : List KExpr) (fm : Bool) (ws : Nat) (subW : Nat := 0)
     (spec : TargetWarpReduceSpec) : Bool :=
   let expectedVars := vars.map (kExprToTargetExpr isGpu ss)
   let expectedOps := km.components.map (expectedReduceOp fm)
-  (ws > 0) && (ws % 2 == 0) &&
-  (spec.halfWarp == ws / 2) &&
+  let redW := if subW > 0 then subW else ws
+  let subWOk := subW == 0 || ((subW == 4 || subW == 8 || subW == 16 || subW == 32) && subW ≤ ws && ws % subW == 0)
+  subWOk &&
+  (redW > 0) && (redW % 2 == 0) &&
+  (spec.halfWarp == redW / 2) &&
   (spec.cmpOp == ">") &&
   (spec.shiftAmt == 1) &&
   !expectedOps.isEmpty &&
@@ -1496,7 +1547,7 @@ def checkBlockReduceSpec (isGpu : Bool) (ss : List (String × Nat))
       | none => false
       | some expMerge =>
         !expMerge.isEmpty &&
-        checkWarpReduceSpec isGpu ss km vars fm ws wSpec &&
+        checkWarpReduceSpec isGpu ss km vars fm ws 0 wSpec &&
         (lMask == ws - 1) &&
         checkSmemStoreListEq (expectedLeaderStores sm blk log2ws 0 expectedVars) lStores &&
         hb1 &&
@@ -1670,7 +1721,7 @@ def checkAsyncCopySpec (arch : TargetArch) (ss : List (String × Nat))
     (buf : String) (slotOpt : Option KExpr) (rowE vcE : KExpr)
     (gmemT : String) (gmemOff rvE cbE cbdE : KExpr)
     (dt : DType) (rowStride swzMask : Nat) (alGuard : Option String)
-    (unpredicated useI32Off : Bool)
+    (unpredicated useI32Off colPredicated : Bool)
     (tSpec : TargetAsyncCopySpec) : Bool :=
   let elems16 :=
     if dt == .f8e4m3 || dt == .f8e5m2 || dt == .i8 || dt == .u8 || dt == .i4x2 then 16
@@ -1680,12 +1731,16 @@ def checkAsyncCopySpec (arch : TargetArch) (ss : List (String × Nat))
   let expGmemOff :=
     if useI32Off then TargetExpr.cast "u32" (kExprToTargetExpr true ss gmemOff)
     else kExprToTargetExpr true ss gmemOff
+  let expRv := kExprToTargetExpr true ss rvE
+  let expCb := kExprToTargetExpr true ss cbE
+  let expCbd := kExprToTargetExpr true ss cbdE
   if unpredicated then
     let archAsyncOk := match arch with
       | .cuda => tSpec.hasCpAsync
       | .rocm => !tSpec.hasCpAsync
       | .cpu  => false
     tSpec.unpredicated &&
+    (!tSpec.colPredicated) &&
     (tSpec.bufName == buf) &&
     (tSpec.gmemTensor == gmemT) &&
     archAsyncOk &&
@@ -1694,8 +1749,17 @@ def checkAsyncCopySpec (arch : TargetArch) (ss : List (String × Nat))
     targetExprEq expGmemOff tSpec.gmemOffExpr
   else
     let archAsyncOk := match arch with
-      | .cuda => tSpec.hasCpAsync && (tSpec.alignedGuard == alGuard)
-      | .rocm => !tSpec.hasCpAsync && (tSpec.alignedGuard == none)
+      | .cuda =>
+        let predOk :=
+          if colPredicated then
+            tSpec.colPredicated &&
+            match tSpec.cpAsyncPredExpr with
+            | some pE => targetExprEq (.binop "&&" expRv (.binop "<" expCb expCbd)) pE
+            | none => false
+          else
+            (!tSpec.colPredicated)
+        tSpec.hasCpAsync && (tSpec.alignedGuard == alGuard) && predOk
+      | .rocm => !tSpec.hasCpAsync && (tSpec.alignedGuard == none) && (!tSpec.colPredicated)
       | .cpu  => false
     (!tSpec.unpredicated) &&
     (tSpec.bufName == buf) &&
@@ -1705,9 +1769,9 @@ def checkAsyncCopySpec (arch : TargetArch) (ss : List (String × Nat))
     tSpec.fallbackOk &&
     targetExprEq expDst tSpec.dstBaseExpr &&
     targetExprEq expGmemOff tSpec.gmemOffExpr &&
-    targetExprEq (kExprToTargetExpr true ss rvE) tSpec.rowValidExpr &&
-    targetExprEq (kExprToTargetExpr true ss cbE) tSpec.colBaseExpr &&
-    targetExprEq (kExprToTargetExpr true ss cbdE) tSpec.colBoundExpr
+    targetExprEq expRv tSpec.rowValidExpr &&
+    targetExprEq expCb tSpec.colBaseExpr &&
+    targetExprEq expCbd tSpec.colBoundExpr
 
 def checkTcGridFmaListEq :
     List (TargetExpr × TargetExpr × TargetExpr × TargetExpr) →
@@ -1795,6 +1859,7 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
     (wmE wnE : KExpr) (slA slB : Option KExpr) (mK swzA swzB : Nat)
     (useLdm : Bool) (fragR : String) (regA : String) (transB : Bool) (dtBOpt : Option DType)
     (useX4PP : Bool) (regAF32 : String)
+    (extraB : List (String × String × Nat × Bool × Option DType) := [])
     (tSpec : TargetTcMmaGridSpec) : Bool :=
   let moT := kExprToTargetExpr true ss wmE
   let noT := kExprToTargetExpr true ss wnE
@@ -1944,6 +2009,47 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
         let ppMLoopOk : Bool :=
           if wmT == 1 then ptx.mmaInner.var.isEmpty
           else checkTargetLoopHdr ptx.mmaInner "__tm" wmT
+        let checkExtraX4 (exSpec : String × String × Nat × Bool × Option DType) (eb : TargetTcMmaGridPtxBSpec) : Bool :=
+          let (eAcc, eSb, eSwzB, eTransB, _) := exSpec
+          let eLdmFn := if eTransB then "bean_ldmatrix_x4_trans" else "bean_ldmatrix_x4"
+          let mkERB (tpE : TargetExpr) : TargetExpr :=
+            if eTransB then .binop "+" (.var "__ks") (.binop "&" (.var "lane") (.litI 15))
+            else .binop "+" (.binop "+" (.binop "+" (.var "__no") (.binop "*" tpE (.litI 16))) (.binop "*" (.binop ">>" (.var "lane") (.litI 4)) (.litI 8))) (.binop "&" (.var "lane") (.litI 7))
+          let mkEK8B (tpE : TargetExpr) : TargetExpr :=
+            if eTransB then .binop "+" (.binop "+" (.binop ">>" (.var "__no") (.litI 3)) (.binop "*" tpE (.litI 2))) (.binop "&" (.binop ">>" (.var "lane") (.litI 4)) (.litI 1))
+            else .binop "+" (.binop ">>" (.var "__ks") (.litI 3)) (.binop "&" (.binop ">>" (.var "lane") (.litI 3)) (.litI 1))
+          let eIdx : TargetExpr :=
+            if eTransB then expectedTcGridLdmatrixTransIdx ss eSb slB "__rB" "__n8B" bn eSwzB
+            else expectedTcGridLdmatrixIdx ss eSb slB "__rB" "__k8B" bk eSwzB
+          let eOuts1 : List String := [
+            eAcc ++ "[" ++ mIdxStr ++ "][2 * __tp][0]", eAcc ++ "[" ++ mIdxStr ++ "][2 * __tp][1]",
+            eAcc ++ "[" ++ mIdxStr ++ "][2 * __tp][2]", eAcc ++ "[" ++ mIdxStr ++ "][2 * __tp][3]"
+          ]
+          let eOuts2 : List String := [
+            eAcc ++ "[" ++ mIdxStr ++ "][2 * __tp + 1][0]", eAcc ++ "[" ++ mIdxStr ++ "][2 * __tp + 1][1]",
+            eAcc ++ "[" ++ mIdxStr ++ "][2 * __tp + 1][2]", eAcc ++ "[" ++ mIdxStr ++ "][2 * __tp + 1][3]"
+          ]
+          let eMLoopOk : Bool := if wmT == 1 then eb.mmaInner.var.isEmpty else checkTargetLoopHdr eb.mmaInner "__tm" wmT
+          (eb.transB == eTransB) &&
+          targetExprEq (mkERB (.litI 0)) eb.rBExpr &&
+          targetExprEq (mkEK8B (.litI 0)) eb.k8BExpr &&
+          (eb.ldmBFn == eLdmFn) && (eb.ldmBDst == "__kv[0]") &&
+          (eb.bLoadBuf == eSb) &&
+          targetExprEq eIdx eb.bLoadIdx &&
+          checkTargetLoopHdr eb.ppLoop "__tp" nPairs &&
+          targetExprEq (.binop "<" (.binop "+" (.var "__tp") (.litI 1)) (.litI (Int.ofNat nPairs))) eb.ppCond &&
+          targetExprEq (mkERB (.binop "+" (.var "__tp") (.litI 1))) eb.ppPrefetchRB &&
+          targetExprEq (mkEK8B (.binop "+" (.var "__tp") (.litI 1))) eb.ppPrefetchK8B &&
+          (eb.ppPrefetchDst == "__kv[(__tp + 1) & 1]") &&
+          targetExprEq eIdx eb.ppPrefetchIdx &&
+          targetExprEq (.binop "&" (.var "__tp") (.litI 1)) eb.ppCurExpr &&
+          eMLoopOk &&
+          (eb.ptxAsm == expAsm) && (eb.ptxAsm2 == expAsm) &&
+          (eb.accArray == eAcc) &&
+          (eb.mmaOuts == eOuts1) && (eb.mmaIns == expIns1) &&
+          (eb.mmaOuts2 == eOuts2) && (eb.mmaIns2 == expIns2)
+        let extraX4Ok := (extraB.length == ptx.extraBTargets.length) &&
+          (extraB.zip ptx.extraBTargets).all (fun p => checkExtraX4 p.1 p.2)
         (ptx.ptxArchMin == expArchMin) &&
         ptx.useLdmatrix &&
         ptx.useLdmatrixX4PingPong &&
@@ -1969,7 +2075,8 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
         (ptx.mmaOuts == expOuts1) &&
         (ptx.mmaIns == expIns1) &&
         (ptx.mmaOuts2 == expOuts2) &&
-        (ptx.mmaIns2 == expIns2)
+        (ptx.mmaIns2 == expIns2) &&
+        extraX4Ok
       else
         let mmaLoopOk :=
           if fragR == "nm" then
@@ -2050,6 +2157,87 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
             checkTargetLoopHdr ptx.bLoop "__tn" wnT &&
             targetExprEq expRb ptx.rbExpr &&
             checkNamedExprListEq expPackB ptx.packBExprs
+        let checkExtraStd (exSpec : String × String × Nat × Bool × Option DType) (eb : TargetTcMmaGridPtxBSpec) : Bool :=
+          let (eAcc, eSb, eSwzB, eTransB, eDtBOpt) := exSpec
+          let eDtB := match eDtBOpt with | some d => d | none => dt
+          let ePtxDtB := match eDtB with | .bf16 => "bf16" | .f16 => "f16" | .i8 => "s8" | .f8e4m3 => "e4m3" | .f8e5m2 => "e5m2" | _ => "f16"
+          let eAsm :=
+            if dt == .i8 then
+              "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            else if dt == .f8e4m3 || dt == .f8e5m2 then
+              "mma.sync.aligned.m16n8k32.row.col.f32." ++ ptxDtA ++ "." ++ ePtxDtB ++ ".f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            else if mK == 16 then
+              "mma.sync.aligned.m16n8k16.row.col.f32." ++ ptxDtA ++ "." ++ ePtxDtB ++ ".f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            else
+              "mma.sync.aligned.m16n8k8.row.col.f32." ++ ptxDtA ++ "." ++ ePtxDtB ++ ".f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+          let eOuts : List String := [
+            eAcc ++ "[__tm][__tn][0]", eAcc ++ "[__tm][__tn][1]",
+            eAcc ++ "[__tm][__tn][2]", eAcc ++ "[__tm][__tn][3]"
+          ]
+          let eMmaLoopOk :=
+            if fragR == "nm" then
+              checkTargetLoopHdr eb.mmaOuter "__tn" wnT && checkTargetLoopHdr eb.mmaInner "__tm" wmT
+            else
+              checkTargetLoopHdr eb.mmaOuter "__tm" wmT && checkTargetLoopHdr eb.mmaInner "__tn" wnT
+          let eBFragOk :=
+            if eTransB && expUseLdm && !is1B then
+              let expRB : TargetExpr := .binop "+" (.var "__ks") (.binop "&" (.var "lane") (.litI 15))
+              let expN8B : TargetExpr := .binop "+" (.binop ">>" (.var "__no") (.litI 3)) (.var "__tn")
+              (eb.transB == true) &&
+              checkTargetLoopHdr eb.bLoop "__tn" wnT &&
+              targetExprEq expRB eb.rBExpr &&
+              targetExprEq expN8B eb.k8BExpr &&
+              (eb.ldmBFn == "bean_ldmatrix_x2_trans") && (eb.ldmBDst == "__fB[__tn]") &&
+              (eb.bLoadBuf == eSb) &&
+              targetExprEq (expectedTcGridLdmatrixTransIdx ss eSb slB "__rB" "__n8B" bn eSwzB) eb.bLoadIdx
+            else if expUseLdm && !eTransB then
+              let expRB : TargetExpr := .binop "+" (.binop "+" (.var "__no") (.binop "*" (.var "__tn") (.litI 8))) (.binop "&" (.var "lane") (.litI 7))
+              let sh := if is1B then 4 else 3
+              let expK8B : TargetExpr :=
+                if mK == 16 || mK == 32 then .binop "+" (.binop ">>" (.var "__ks") (.litI sh)) (.binop "&" (.binop ">>" (.var "lane") (.litI 3)) (.litI 1))
+                else .binop ">>" (.var "__ks") (.litI sh)
+              let expLdmBFn := if mK == 16 || mK == 32 then "bean_ldmatrix_x2" else "bean_ldmatrix_x1"
+              let expLdmBDst := if mK == 16 || mK == 32 then "__fB[__tn]" else "__fB[__tn][0]"
+              let k8BSwz :=
+                if eSwzB > 0 then .binop "^" (.var (if is1B then "__k16B" else "__k8B")) (.binop "&" (.var "__rB") (.litI (Int.ofNat eSwzB)))
+                else .var (if is1B then "__k16B" else "__k8B")
+              let rowOffB := TargetExpr.binop "*" (.var "__rB") (.litI (Int.ofNat bk))
+              let colOffB := TargetExpr.binop "<<" k8BSwz (.litI sh)
+              let expIdxB := match slB with
+                | some sl => .binop "+" (.binop "+" (.binop "*" (kExprToTargetExpr true ss sl) (.litI (Int.ofNat (lookupSmemStride ss eSb)))) rowOffB) colOffB
+                | none => .binop "+" rowOffB colOffB
+              checkTargetLoopHdr eb.bLoop "__tn" wnT &&
+              targetExprEq expRB eb.rBExpr &&
+              targetExprEq expK8B eb.k8BExpr &&
+              (eb.ldmBFn == expLdmBFn) && (eb.ldmBDst == expLdmBDst) &&
+              (eb.bLoadBuf == eSb) &&
+              targetExprEq expIdxB eb.bLoadIdx
+            else
+              let k2mt : TargetExpr := .binop "+" (.var "__ks") (.binop "*" (.litI 2) (.var "mt"))
+              let k2mt1 : TargetExpr := .binop "+" k2mt (.litI 1)
+              let k2mt8 : TargetExpr := .binop "+" k2mt (.litI 8)
+              let k2mt9 : TargetExpr := .binop "+" k2mt (.litI 9)
+              let mkPackB (k0 k1 : TargetExpr) : TargetExpr :=
+                .call packCallFn [
+                  expectedTcGridSmemReadF32 ss eSb sdt slB "__rb" k0 bk eSwzB,
+                  expectedTcGridSmemReadF32 ss eSb sdt slB "__rb" k1 bk eSwzB
+                ]
+              let expPackB : List (String × TargetExpr) :=
+                if mK == 16 then [
+                  ("__fB[__tn][0]", mkPackB k2mt k2mt1),
+                  ("__fB[__tn][1]", mkPackB k2mt8 k2mt9)
+                ] else [
+                  ("__fB[__tn][0]", mkPackB k2mt k2mt1)
+                ]
+              (!is1B) && (!eTransB) &&
+              checkTargetLoopHdr eb.bLoop "__tn" wnT &&
+              targetExprEq expRb eb.rbExpr &&
+              checkNamedExprListEq expPackB eb.packBExprs
+          eMmaLoopOk && eBFragOk && (eb.fragReuse == fragR) &&
+          (eb.ptxAsm == eAsm) && (eb.accArray == eAcc) &&
+          (eb.mmaOuts == eOuts) && (eb.mmaIns == expIns)
+        let extraStdOk := (extraB.length == ptx.extraBTargets.length) &&
+          (extraB.zip ptx.extraBTargets).all (fun p => checkExtraStd p.1 p.2)
         (ptx.ptxArchMin == expArchMin) &&
         (!ptx.useLdmatrixX4PingPong) &&
         (ptx.useLdmatrix == expPtxUseLdm) &&
@@ -2062,7 +2250,8 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
         (ptx.ptxAsm == expAsm) &&
         (ptx.accArray == accArr) &&
         (ptx.mmaOuts == expOuts) &&
-        (ptx.mmaIns == expIns)
+        (ptx.mmaIns == expIns) &&
+        extraStdOk
     | .rocm, none => true
     | _, _ => false
   let fb := tSpec.fmaBranch
@@ -2129,6 +2318,34 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
   let expVb1 :=
     if transB then expectedTcGridSmemReadF32 ss sb (if is1B then dtB else sdt) slB "__k_cur" (.var "__c1") bn swzB cShift cMask
     else expectedTcGridSmemReadF32 ss sb (if is1B then dtB else sdt) slB "__c1" (.var "__k_cur") bk swzB cShift cMask
+  let checkExtraFb (exSpec : String × String × Nat × Bool × Option DType) (efb : TargetTcMmaGridFmaBSpec) : Bool :=
+    let (eAcc, eSb, eSwzB, eTransB, eDtBOpt) := exSpec
+    let eSdtB := if is1B then (match eDtBOpt with | some d => d | none => dt) else sdt
+    let eVb0 :=
+      if eTransB then expectedTcGridSmemReadF32 ss eSb eSdtB slB "__k_cur" (.var "__c0") bn eSwzB cShift cMask
+      else expectedTcGridSmemReadF32 ss eSb eSdtB slB "__c0" (.var "__k_cur") bk eSwzB cShift cMask
+    let eVb1 :=
+      if eTransB then expectedTcGridSmemReadF32 ss eSb eSdtB slB "__k_cur" (.var "__c1") bn eSwzB cShift cMask
+      else expectedTcGridSmemReadF32 ss eSb eSdtB slB "__c1" (.var "__k_cur") bk eSwzB cShift cMask
+    let eAccRef (s : Nat) : TargetExpr :=
+      .index eAcc (.binop "," (.var "__tm") (.binop "," (.var "__tn") (.litI (Int.ofNat s))))
+    let eFmas : List (TargetExpr × TargetExpr × TargetExpr × TargetExpr) := [
+      (eAccRef 0, va0, vb0, eAccRef 0),
+      (eAccRef 1, va0, vb1, eAccRef 1),
+      (eAccRef 2, va1, vb0, eAccRef 2),
+      (eAccRef 3, va1, vb1, eAccRef 3)
+    ]
+    checkTargetLoopHdr efb.bLoop "__tn" wnT &&
+    targetExprEq expC0 efb.c0Expr &&
+    targetExprEq expC1 efb.c1Expr &&
+    targetExprEq eVb0 efb.vb0Expr &&
+    targetExprEq eVb1 efb.vb1Expr &&
+    checkTargetLoopHdr efb.fmaMLoop "__tm" wmT &&
+    checkTargetLoopHdr efb.fmaNLoop "__tn" wnT &&
+    (efb.accArray == eAcc) &&
+    checkTcGridFmaListEq eFmas efb.fmas
+  let extraFbOk := (extraB.length == fb.extraBTargets.length) &&
+    (extraB.zip fb.extraBTargets).all (fun p => checkExtraFb p.1 p.2)
   let fmaOk :=
     (fb.isInt8 == (dt == .i8)) &&
     checkTargetLoopHdr fb.kkLoop "__kk" mK &&
@@ -2142,7 +2359,8 @@ def checkTcMmaGridSpec (arch : TargetArch) (ss : List (String × Nat))
     checkTargetLoopHdr fb.fmaMLoop "__tm" wmT &&
     checkTargetLoopHdr fb.fmaNLoop "__tn" wnT &&
     (fb.accArray == accArr) &&
-    checkTcGridFmaListEq expFmas fb.fmas
+    checkTcGridFmaListEq expFmas fb.fmas &&
+    extraFbOk
   outerOk && ptxOk && fmaOk
 
 def checkTargetBodyList (arch : TargetArch) (isGpu : Bool) (ss dynOffs : List (String × Nat))
@@ -2227,8 +2445,8 @@ def checkTargetBodyList (arch : TargetArch) (isGpu : Bool) (ss dynOffs : List (S
     | .rocm, _ =>
       checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest ts
     | _, _ => false
-  | .asyncCopyG2S buf sl r vc gt goff rv cb cbd dt stride swz alG _ _ unpred useI32 :: ksRest, .asyncCopyG2S tSpec :: tsRest =>
-    checkAsyncCopySpec arch ss buf sl r vc gt goff rv cb cbd dt stride swz alG unpred useI32 tSpec &&
+  | .asyncCopyG2S buf sl r vc gt goff rv cb cbd dt stride swz alG _ _ unpred useI32 colPred :: ksRest, .asyncCopyG2S tSpec :: tsRest =>
+    checkAsyncCopySpec arch ss buf sl r vc gt goff rv cb cbd dt stride swz alG unpred useI32 colPred tSpec &&
     checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .storeSmem buf sl idx val swzOpt _ _ dt :: ksRest, .storeSmem tbuf tidx tval :: tsRest =>
     let expVal := match dt with
@@ -2306,8 +2524,8 @@ def checkTargetBodyList (arch : TargetArch) (isGpu : Bool) (ss dynOffs : List (S
     targetExprEq (kExprToTargetExpr isGpu ss acc) td &&
     targetExprEq expSrc ts &&
     checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
-  | .warpReduce km vars _ fm ws :: ksRest, .warpReduce tSpec :: tsRest =>
-    checkWarpReduceSpec isGpu ss km vars fm ws tSpec &&
+  | .warpReduce km vars _ fm ws subW :: ksRest, .warpReduce tSpec :: tsRest =>
+    checkWarpReduceSpec isGpu ss km vars fm ws subW tSpec &&
     checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | .blockReduce km vars sm blk mode fm ws :: ksRest, .blockReduce tblk tws tsm tSpec :: tsRest =>
     (tblk == blk) && (tws == ws) && (tsm == sm) &&
@@ -2316,8 +2534,8 @@ def checkTargetBodyList (arch : TargetArch) (isGpu : Bool) (ss dynOffs : List (S
   | .tcMmaTile accs sa sb dt bk wm wn _ :: ksRest, .tcMmaLoop tSpec :: tsRest =>
     checkTcMmaSpec arch ss accs sa sb dt bk wm wn tSpec &&
     checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
-  | .tcMmaGrid acc sa sb dt sdt _ bn bk wmT wnT wm wn slA slB _ _ mK swzA swzB uLdm fragR _ _ _ _ regA transB dtBOpt useX4PP regAF32 :: ksRest, .tcMmaGridLoop tSpec :: tsRest =>
-    checkTcMmaGridSpec arch ss acc sa sb dt sdt bn bk wmT wnT wm wn slA slB mK swzA swzB uLdm fragR regA transB dtBOpt useX4PP regAF32 tSpec &&
+  | .tcMmaGrid acc sa sb dt sdt _ bn bk wmT wnT wm wn slA slB _ _ mK swzA swzB uLdm fragR _ _ _ _ regA transB dtBOpt useX4PP regAF32 extraB :: ksRest, .tcMmaGridLoop tSpec :: tsRest =>
+    checkTcMmaGridSpec arch ss acc sa sb dt sdt bn bk wmT wnT wm wn slA slB mK swzA swzB uLdm fragR regA transB dtBOpt useX4PP regAF32 extraB tSpec &&
     checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv sub ksRest tsRest
   | _, _ => false
 
@@ -2328,6 +2546,21 @@ def checkTargetBodyDepth (arch : TargetArch) (isGpu : Bool) (ss dynOffs : List (
     checkTargetBodyList arch isGpu ss dynOffs isAlg usesCheckedIdiv
       (checkTargetBodyDepth arch isGpu ss dynOffs isAlg usesCheckedIdiv d) ks ts
 
+def matchAssumeGuardsPrefix : List KAssumeClause → List TargetStmt → Option (List TargetStmt)
+  | [], ts => some ts
+  | cl :: rest, .earlyReturn tc :: tsRest =>
+    let expCond : Option TargetExpr :=
+      if cl.op == "mod" then
+        some (.binop "!=" (.binop "%" (.var cl.dim) (.litI (Int.ofNat cl.value))) (.litI 0))
+      else if cl.op == "ge" then
+        some (.binop "<" (.var cl.dim) (.litI (Int.ofNat cl.value)))
+      else none
+    match expCond with
+    | some ec =>
+      if targetExprEq ec tc then matchAssumeGuardsPrefix rest tsRest else none
+    | none => none
+  | _ :: _, _ => none
+
 def checkTargetBodyMatch (kir : KProgram) (tgt : TargetModule) : Bool :=
   let arch := kir.launch.target
   let isGpu := match arch with | .cpu => false | _ => true
@@ -2335,7 +2568,10 @@ def checkTargetBodyMatch (kir : KProgram) (tgt : TargetModule) : Bool :=
   let dynOffs := collectDynSmemOffsets kir.body
   let isAlg := kirIsAlg kir
   let usesCheckedIdiv := kStmtsUsesCheckedIdiv kir.body
-  checkTargetBodyDepth arch isGpu ss dynOffs isAlg usesCheckedIdiv 32 kir.body tgt.body
+  match matchAssumeGuardsPrefix kir.assumptions tgt.body with
+  | none => false
+  | some bodyNoAssume =>
+    checkTargetBodyDepth arch isGpu ss dynOffs isAlg usesCheckedIdiv 32 kir.body bodyNoAssume
 
 /-- Every emitted target store MUST match an executable KIR store's tensor, atomicity,
     ordered LHS offset AST, AND ordered RHS value AST (including casts) — both directions! -/
@@ -3732,16 +3968,17 @@ private theorem checkTargetBodyDepth_exec_sound {V : Type} (M : ArithModel V)
           | _ => simp [checkTargetBodyDepth, checkTargetBodyList] at hChk
       | declPtr _ _ _ _ _ | storeGmemPtr _ _ _ _ _ _ _
       | declArray _ _ _ _ | declSmem _ _ _ _ _ _ _ | ctaBarrier | storeSmem _ _ _ _ _ _ _ _
-      | asyncCopyG2S _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ | asyncCommit | asyncWait _
+      | asyncCopyG2S _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ | asyncCommit | asyncWait _
       | vecLoadPack _ _ _ _ _ _ | vecStorePack _ _ _ _ _ _ _ | monoidInit _ _ | monoidCombine _ _ _ _
-      | avx2DotAccum _ _ _ _ _ _ _ _ _ | warpReduce _ _ _ _ _ | blockReduce _ _ _ _ _ _ _
-      | tcMmaTile _ _ _ _ _ _ _ _ | tcMmaGrid _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+      | avx2DotAccum _ _ _ _ _ _ _ _ _ | warpReduce _ _ _ _ _ _ | blockReduce _ _ _ _ _ _ _
+      | tcMmaTile _ _ _ _ _ _ _ _ | tcMmaGrid _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
         simp [isDirectExecKStmt] at hkDir
 
 def validateTargetDirectExec (kir : KProgram) (tgt : TargetModule) : Bool :=
   (match kir.launch.target with | .cpu => true | _ => false) &&
   !(kirIsAlg kir) &&
   !(kStmtsUsesCheckedIdiv kir.body) &&
+  kir.assumptions.isEmpty &&
   isDirectExecKStmts kir.body &&
   decide (tgt.abiParams = expectedTargetAbiParams kir) &&
   checkTargetBodyMatch kir tgt
@@ -3757,10 +3994,12 @@ theorem validateTargetDirectExec_sound (kir : KProgram) (tgt : TargetModule)
       evalTargetProg M tgt kst = evalMLKIR M kir kst := by
   unfold validateTargetDirectExec checkTargetBodyMatch at h
   simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
-  rcases h with ⟨⟨⟨⟨⟨hCpu, hNotAlg⟩, hNoIdiv⟩, hDir⟩, _⟩, hBody⟩
+  rcases h with ⟨⟨⟨⟨⟨⟨hCpu, hNotAlg⟩, hNoIdiv⟩, hNoAss⟩, hDir⟩, _⟩, hBody⟩
+  have hAssNil : kir.assumptions = [] := List.isEmpty_iff.mp hNoAss
   have hIsGpu : (match kir.launch.target with | .cpu => false | _ => true) = false := by
     cases hTgt : kir.launch.target <;> rw [hTgt] at hCpu <;> simp at hCpu ⊢
-  rw [hIsGpu, hNotAlg, hNoIdiv] at hBody
+  rw [hIsGpu, hNotAlg, hNoIdiv, hAssNil] at hBody
+  simp only [matchAssumeGuardsPrefix] at hBody
   intro V M kst
   unfold evalTargetProg evalMLKIR
   rw [checkTargetBodyDepth_exec_sound M kir.launch.target (collectSmemStrides kir.body) (collectDynSmemOffsets kir.body) 32 kir.body tgt.body kst hDir hBody]

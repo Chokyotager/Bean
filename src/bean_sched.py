@@ -816,6 +816,8 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                     knobs.append(KnobSpec(p1.node_id, "epilogue_mode", ["direct", "smem_vec", "reg_pack"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(c0_id, "split_k", [1, 2, 4, 8], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(c0_id, "split_k_mode", ["atomic", "workspace"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    if len(contracts) >= 2:
+                        knobs.append(KnobSpec(c0_id, "dual_contract_fuse", ["auto", "off"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                 # v0.4 High-bandwidth Decode GEMV / Skinny GEMM (M=1..16) + Split-K extension knobs (v0.2 compat at idx 0!)
                 if len(contracts) > 0:
                     c0_id = contracts[0].node_id
@@ -880,7 +882,7 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             knobs.append(KnobSpec(p0.node_id, "cta_order", ["row", "persistent", "rev_causal", "gqa_swizzle"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
             if has_low_p4:
                 for f in vec_folds:
-                    knobs.append(KnobSpec(f.node_id, "head_dim_tile", [64, 128, 32], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+                    knobs.append(KnobSpec(f.node_id, "head_dim_tile", [64, 128, 32, 16], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(f.node_id, "kv_buf_mode", ["pipe_3slab", "sync_2slab", "dbl_4slab"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                 knobs.append(KnobSpec(p0.node_id, "launch_min_ctas", [0, 1, 2, 3, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
         else:
@@ -1014,9 +1016,26 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             knobs.append(KnobSpec(p0.node_id, "elems_per_thread", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
             knobs.append(KnobSpec(p0.node_id, "grid_mode", ["exact", "grid_stride_sm", "grid_stride_2x", "grid_stride_4x"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
             knobs.append(KnobSpec(p0.node_id, "unroll", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-        elif len(outer_pars) == 1:
+            knobs.append(KnobSpec(p0.node_id, "load_cache_hint", ["default", "cg", "cs"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+            if has_2b_ew:
+                knobs.append(KnobSpec(p0.node_id, "packed_half_alu", [0, 1], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
+        else:
+            if len(outer_pars) == 1:
+                knobs.append(KnobSpec(
+                    p0.node_id, "rows_per_cta", [1, 4, 8, 16],
+                    default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0,
+                ))
+            has_scalar_fold_p1 = any(
+                isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) and tp.monoids[st.rhs.node_id].vec_dim is None
+                for st in inner_body
+            )
+            if has_scalar_fold_p1:
+                knobs.append(KnobSpec(
+                    p0.node_id, "subwarp_threads", [0, 32, 16, 8, 4],
+                    default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0,
+                ))
             knobs.append(KnobSpec(
-                p0.node_id, "rows_per_cta", [1, 4, 8, 16],
+                p0.node_id, "load_cache_hint", ["default", "cg", "cs"],
                 default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0,
             ))
     else:

@@ -1012,25 +1012,27 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
         return f"([&]() -> {ct} {{ {body_s} return ({res_s}); }}())"
     if isinstance(e, KLoadGmem):
         off = f"(unsigned int)({_emit_kexpr(e.offset_u64, smem_offsets, is_cuda)})" if getattr(e, "use_i32_offset", False) else _emit_kexpr_u64(e.offset_u64, smem_offsets, is_cuda)
+        hint = getattr(e, "cache_hint", None) if is_cuda else None
+        ref_e = f"bean_ld{hint}(&{e.tensor}[{off}])" if hint in ("cg", "cs") else f"{e.tensor}[{off}]"
         if e.dtype == "u16_raw":
-            return f"((unsigned int){e.tensor}[{off}])"
+            return f"((unsigned int){ref_e})"
         if e.dtype == "u16x2_raw":
             return f"(*reinterpret_cast<const unsigned int*>(&{e.tensor}[{off}]))"
         if e.dtype == "u8_raw":
-            return f"((unsigned int){e.tensor}[{off}])"
+            return f"((unsigned int){ref_e})"
         if e.dtype == "u8x4_raw":
             return f"(*reinterpret_cast<const unsigned int*>(&{e.tensor}[{off}]))"
         if e.dtype == "bf16":
-            return f"bean_bf16_to_f32({e.tensor}[{off}])"
+            return f"bean_bf16_to_f32({ref_e})"
         if e.dtype == "f16":
-            return f"bean_f16_to_f32({e.tensor}[{off}])"
+            return f"bean_f16_to_f32({ref_e})"
         if e.dtype == "f8e4m3":
-            return f"bean_f8e4m3_to_f32({e.tensor}[{off}])"
+            return f"bean_f8e4m3_to_f32({ref_e})"
         if e.dtype == "f8e5m2":
-            return f"bean_f8e5m2_to_f32({e.tensor}[{off}])"
+            return f"bean_f8e5m2_to_f32({ref_e})"
         if e.dtype in ("i8", "u8", "i4x2", "f4e2m1x2"):
-            return f"((int){e.tensor}[{off}])"
-        return f"{e.tensor}[{off}]"
+            return f"((int){ref_e})"
+        return ref_e
     if isinstance(e, KLoadSmem):
         idx = _emit_kexpr(e.idx_expr, smem_offsets, is_cuda)
         if e.swizzle is not None and e.swizzle.B > 0:
@@ -1625,6 +1627,56 @@ def _emit_gpu(
             "",
         ]
 
+    def _emit_assume_guard_c_lines(assumptions: Sequence[Tuple[str, str, int]], return_expr: str, indent: str = "  ") -> List[str]:
+        out_a: List[str] = []
+        for dim_a, op_a, val_a in assumptions:
+            if op_a == "mod":
+                out_a.append(f"{indent}if (({dim_a} % {int(val_a)}) != 0) {return_expr};")
+            elif op_a == "ge":
+                out_a.append(f"{indent}if (({dim_a}) < {int(val_a)}) {return_expr};")
+        return out_a
+
+    def _kexpr_has_cache_hint(e: Optional[KExpr]) -> bool:
+        if e is None:
+            return False
+        if isinstance(e, KLoadGmem):
+            return getattr(e, "cache_hint", None) in ("cg", "cs") or _kexpr_has_cache_hint(e.offset_u64)
+        if isinstance(e, KArrayRef):
+            return any(_kexpr_has_cache_hint(ix) for ix in e.indices)
+        if isinstance(e, KUnOp):
+            return _kexpr_has_cache_hint(e.arg)
+        if isinstance(e, KBinOp):
+            return _kexpr_has_cache_hint(e.lhs) or _kexpr_has_cache_hint(e.rhs)
+        if isinstance(e, KFma):
+            return _kexpr_has_cache_hint(e.a) or _kexpr_has_cache_hint(e.b) or _kexpr_has_cache_hint(e.c)
+        if isinstance(e, KSelect):
+            return _kexpr_has_cache_hint(e.cond) or _kexpr_has_cache_hint(e.true_val) or _kexpr_has_cache_hint(e.false_val)
+        if isinstance(e, KLetExpr):
+            return _kstmts_have_cache_hint(e.stmts) or _kexpr_has_cache_hint(e.result)
+        return False
+
+    def _kstmts_have_cache_hint(stmts: List[KStmt]) -> bool:
+        for st in stmts:
+            if isinstance(st, KVecLoadPack) and getattr(st, "cache_hint", None) in ("cg", "cs"):
+                return True
+            if isinstance(st, KDeclScalar) and _kexpr_has_cache_hint(st.init):
+                return True
+            if isinstance(st, KAssign) and (_kexpr_has_cache_hint(st.lhs) or _kexpr_has_cache_hint(st.rhs)):
+                return True
+            if isinstance(st, KStoreGmem) and (_kexpr_has_cache_hint(st.offset_u64) or _kexpr_has_cache_hint(st.val)):
+                return True
+            if isinstance(st, KStoreSmem) and _kexpr_has_cache_hint(st.val):
+                return True
+            if isinstance(st, KVecStorePack) and any(_kexpr_has_cache_hint(v) for v in st.vals):
+                return True
+            if isinstance(st, KMonoidCombine) and any(_kexpr_has_cache_hint(v) for v in st.src_vars):
+                return True
+            if isinstance(st, KLoop) and _kstmts_have_cache_hint(st.body):
+                return True
+            if isinstance(st, KIf) and (_kexpr_has_cache_hint(st.cond) or _kstmts_have_cache_hint(st.then_body) or _kstmts_have_cache_hint(st.else_body)):
+                return True
+        return False
+
     def _has_v03_async_or_grid(stmts: List[KStmt]) -> bool:
         for st in stmts:
             if isinstance(st, (KAsyncCopyG2S, KAsyncCommit, KAsyncWait, KTcMmaGrid)):
@@ -1637,6 +1689,135 @@ def _emit_gpu(
 
     if emit_helpers and _km_uses_low_prec(km):
         lines.extend(_low_prec_helpers(is_gpu=True, is_rocm=is_rocm))
+
+    if emit_helpers and _kstmts_have_cache_hint(km.body):
+        lines.extend([
+            "template <typename T>",
+            "__device__ __forceinline__ T bean_ldcg(const T* p) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            "  return __ldcg(p);",
+            "#else",
+            "  return *p;",
+            "#endif",
+            "}",
+            "template <typename T>",
+            "__device__ __forceinline__ T bean_ldcs(const T* p) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            "  return __ldcs(p);",
+            "#else",
+            "  return *p;",
+            "#endif",
+            "}",
+            "",
+        ])
+
+    use_packed_half = bool(getattr(km, "packed_half_alu", False)) and (not is_rocm)
+    if emit_helpers and use_packed_half:
+        lines.extend([
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__CUDACC_RTC__)",
+            "#include <cuda_bf16.h>",
+            "#include <cuda_fp16.h>",
+            "#endif",
+            "__device__ __forceinline__ unsigned int bean_hadd2_bf16(unsigned int a, unsigned int b) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__CUDACC_RTC__)",
+            "  __nv_bfloat162 va = *reinterpret_cast<const __nv_bfloat162*>(&a);",
+            "  __nv_bfloat162 vb = *reinterpret_cast<const __nv_bfloat162*>(&b);",
+            "  __nv_bfloat162 vr = __hadd2(va, vb);",
+            "  return *reinterpret_cast<const unsigned int*>(&vr);",
+            "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            '  unsigned int r; asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r;',
+            "#else",
+            "  return bean_pack_bf16x2(bean_bf16_to_f32((unsigned short)(a & 0xFFFFu)) + bean_bf16_to_f32((unsigned short)(b & 0xFFFFu)), bean_bf16_to_f32((unsigned short)(a >> 16)) + bean_bf16_to_f32((unsigned short)(b >> 16)));",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ unsigned int bean_hsub2_bf16(unsigned int a, unsigned int b) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__CUDACC_RTC__)",
+            "  __nv_bfloat162 va = *reinterpret_cast<const __nv_bfloat162*>(&a);",
+            "  __nv_bfloat162 vb = *reinterpret_cast<const __nv_bfloat162*>(&b);",
+            "  __nv_bfloat162 vr = __hsub2(va, vb);",
+            "  return *reinterpret_cast<const unsigned int*>(&vr);",
+            "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            '  unsigned int r; asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r;',
+            "#else",
+            "  return bean_pack_bf16x2(bean_bf16_to_f32((unsigned short)(a & 0xFFFFu)) - bean_bf16_to_f32((unsigned short)(b & 0xFFFFu)), bean_bf16_to_f32((unsigned short)(a >> 16)) - bean_bf16_to_f32((unsigned short)(b >> 16)));",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ unsigned int bean_hmul2_bf16(unsigned int a, unsigned int b) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__CUDACC_RTC__)",
+            "  __nv_bfloat162 va = *reinterpret_cast<const __nv_bfloat162*>(&a);",
+            "  __nv_bfloat162 vb = *reinterpret_cast<const __nv_bfloat162*>(&b);",
+            "  __nv_bfloat162 vr = __hmul2(va, vb);",
+            "  return *reinterpret_cast<const unsigned int*>(&vr);",
+            "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            '  unsigned int r; asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r;',
+            "#else",
+            "  return bean_pack_bf16x2(bean_bf16_to_f32((unsigned short)(a & 0xFFFFu)) * bean_bf16_to_f32((unsigned short)(b & 0xFFFFu)), bean_bf16_to_f32((unsigned short)(a >> 16)) * bean_bf16_to_f32((unsigned short)(b >> 16)));",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ unsigned int bean_hfma2_bf16(unsigned int a, unsigned int b, unsigned int c) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__CUDACC_RTC__)",
+            "  __nv_bfloat162 va = *reinterpret_cast<const __nv_bfloat162*>(&a);",
+            "  __nv_bfloat162 vb = *reinterpret_cast<const __nv_bfloat162*>(&b);",
+            "  __nv_bfloat162 vc = *reinterpret_cast<const __nv_bfloat162*>(&c);",
+            "  __nv_bfloat162 vr = __hfma2(va, vb, vc);",
+            "  return *reinterpret_cast<const unsigned int*>(&vr);",
+            "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            '  unsigned int r; asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r;',
+            "#else",
+            "  return bean_pack_bf16x2(fmaf(bean_bf16_to_f32((unsigned short)(a & 0xFFFFu)), bean_bf16_to_f32((unsigned short)(b & 0xFFFFu)), bean_bf16_to_f32((unsigned short)(c & 0xFFFFu))), fmaf(bean_bf16_to_f32((unsigned short)(a >> 16)), bean_bf16_to_f32((unsigned short)(b >> 16)), bean_bf16_to_f32((unsigned short)(c >> 16))));",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ unsigned int bean_hadd2_f16(unsigned int a, unsigned int b) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__CUDACC_RTC__)",
+            "  __half2 va = *reinterpret_cast<const __half2*>(&a);",
+            "  __half2 vb = *reinterpret_cast<const __half2*>(&b);",
+            "  __half2 vr = __hadd2(va, vb);",
+            "  return *reinterpret_cast<const unsigned int*>(&vr);",
+            "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            '  unsigned int r; asm("add.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r;',
+            "#else",
+            "  return bean_pack_f16x2(bean_f16_to_f32((unsigned short)(a & 0xFFFFu)) + bean_f16_to_f32((unsigned short)(b & 0xFFFFu)), bean_f16_to_f32((unsigned short)(a >> 16)) + bean_f16_to_f32((unsigned short)(b >> 16)));",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ unsigned int bean_hsub2_f16(unsigned int a, unsigned int b) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__CUDACC_RTC__)",
+            "  __half2 va = *reinterpret_cast<const __half2*>(&a);",
+            "  __half2 vb = *reinterpret_cast<const __half2*>(&b);",
+            "  __half2 vr = __hsub2(va, vb);",
+            "  return *reinterpret_cast<const unsigned int*>(&vr);",
+            "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            '  unsigned int r; asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r;',
+            "#else",
+            "  return bean_pack_f16x2(bean_f16_to_f32((unsigned short)(a & 0xFFFFu)) - bean_f16_to_f32((unsigned short)(b & 0xFFFFu)), bean_f16_to_f32((unsigned short)(a >> 16)) - bean_f16_to_f32((unsigned short)(b >> 16)));",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ unsigned int bean_hmul2_f16(unsigned int a, unsigned int b) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__CUDACC_RTC__)",
+            "  __half2 va = *reinterpret_cast<const __half2*>(&a);",
+            "  __half2 vb = *reinterpret_cast<const __half2*>(&b);",
+            "  __half2 vr = __hmul2(va, vb);",
+            "  return *reinterpret_cast<const unsigned int*>(&vr);",
+            "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            '  unsigned int r; asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r;',
+            "#else",
+            "  return bean_pack_f16x2(bean_f16_to_f32((unsigned short)(a & 0xFFFFu)) * bean_f16_to_f32((unsigned short)(b & 0xFFFFu)), bean_f16_to_f32((unsigned short)(a >> 16)) * bean_f16_to_f32((unsigned short)(b >> 16)));",
+            "#endif",
+            "}",
+            "__device__ __forceinline__ unsigned int bean_hfma2_f16(unsigned int a, unsigned int b, unsigned int c) {",
+            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__CUDACC_RTC__)",
+            "  __half2 va = *reinterpret_cast<const __half2*>(&a);",
+            "  __half2 vb = *reinterpret_cast<const __half2*>(&b);",
+            "  __half2 vc = *reinterpret_cast<const __half2*>(&c);",
+            "  __half2 vr = __hfma2(va, vb, vc);",
+            "  return *reinterpret_cast<const unsigned int*>(&vr);",
+            "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
+            '  unsigned int r; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); return r;',
+            "#else",
+            "  return bean_pack_f16x2(fmaf(bean_f16_to_f32((unsigned short)(a & 0xFFFFu)), bean_f16_to_f32((unsigned short)(b & 0xFFFFu)), bean_f16_to_f32((unsigned short)(c & 0xFFFFu))), fmaf(bean_f16_to_f32((unsigned short)(a >> 16)), bean_f16_to_f32((unsigned short)(b >> 16)), bean_f16_to_f32((unsigned short)(c >> 16))));",
+            "#endif",
+            "}",
+            "",
+        ])
 
     uses_v03_ptx = _has_v03_async_or_grid(km.body)
     if emit_helpers and uses_v03_ptx and not is_rocm:
@@ -1773,6 +1954,8 @@ def _emit_gpu(
     uses_checked_idiv = _kstmts_uses_checked_idiv(effective_body)
     if uses_checked_idiv:
         lines.append("  bool __bean_fault = false;")
+    if (not is_tile) and getattr(km, "assumptions", ()):
+        lines.extend(_emit_assume_guard_c_lines(km.assumptions, "return"))
 
     # Pre-scan SMEM declarations to compute dynamic offsets (preserving exact f32 legacy format!)
     def _smem_elem_bytes(dt: str) -> int:
@@ -1828,8 +2011,145 @@ def _emit_gpu(
             else:
                 lines.append("  extern __shared__ float __bean_dyn_smem[];")
 
+    def _try_emit_packed_half_block(stmts: List[KStmt], pad: str) -> Optional[List[str]]:
+        """When `packed_half_alu=True`, lower pure bf16/f16 vector-pair arithmetic blocks directly
+        to `__nv_bfloat162`/`__half2` (`bean_hadd2`/`bean_hsub2`/`bean_hmul2`/`bean_hfma2`)."""
+        if not use_packed_half or not stmts:
+            return None
+        vloads = [s for s in stmts if isinstance(s, KVecLoadPack)]
+        vstores = [s for s in stmts if isinstance(s, KVecStorePack)]
+        if not vloads or not vstores:
+            return None
+        if not all(isinstance(s, (KVecLoadPack, KDeclScalar, KVecStorePack)) for s in stmts):
+            return None
+        pdt = vstores[0].dtype
+        pvw = vstores[0].vec_width
+        if pdt not in ("bf16", "f16") or pvw not in (2, 4, 8):
+            return None
+        if any(vl.dtype != pdt or vl.vec_width != pvw for vl in vloads):
+            return None
+        if any(vs.dtype != pdt or vs.vec_width != pvw for vs in vstores):
+            return None
+
+        n_pairs = pvw // 2
+        pk2 = f"bean_pack_{pdt}x2"
+        out_l: List[str] = []
+        # Map scalar pair (var_lo, var_hi) -> C u32 packed expression
+        pair_map: Dict[Tuple[str, str], str] = {}
+        scalar_vars_packed: Set[str] = set()
+        for vl in vloads:
+            base = _emit_kexpr_u64(vl.base_offset_u64, smem_offsets, True)
+            vidx = _emit_kexpr(vl.vec_idx, smem_offsets, True)
+            tmp = f"__ph_{vl.dst_vars[0]}"
+            vhint = getattr(vl, "cache_hint", None)
+            vt_s = "uint4" if pvw == 8 else ("uint2" if pvw == 4 else "unsigned int")
+            raw = f"reinterpret_cast<const {vt_s}*>({vl.tensor} + {base})[{vidx}]"
+            rhs_ld = f"bean_ld{vhint}(&{raw})" if vhint in ("cg", "cs") else raw
+            out_l.append(f"{pad}{vt_s} {tmp} = {rhs_ld};")
+            words = (f"{tmp}.x", f"{tmp}.y", f"{tmp}.z", f"{tmp}.w") if pvw == 8 else ((f"{tmp}.x", f"{tmp}.y") if pvw == 4 else (tmp,))
+            for pi in range(n_pairs):
+                pair_map[(vl.dst_vars[2 * pi], vl.dst_vars[2 * pi + 1])] = words[pi]
+                scalar_vars_packed.add(vl.dst_vars[2 * pi])
+                scalar_vars_packed.add(vl.dst_vars[2 * pi + 1])
+
+        def _emit_pair_expr(e0: KExpr, e1: KExpr) -> Optional[str]:
+            if isinstance(e0, KVar) and isinstance(e1, KVar):
+                if (e0.name, e1.name) in pair_map:
+                    return pair_map[(e0.name, e1.name)]
+                if e0.name == e1.name and e0.name not in scalar_vars_packed:
+                    s_c = _emit_kexpr(e0, smem_offsets, True)
+                    return f"{pk2}((float)({s_c}), (float)({s_c}))"
+                return None
+            if isinstance(e0, KLit) and isinstance(e1, KLit):
+                return f"{pk2}((float)({_emit_kexpr(e0, smem_offsets, True)}), (float)({_emit_kexpr(e1, smem_offsets, True)}))"
+            if isinstance(e0, KFma) and isinstance(e1, KFma):
+                pa = _emit_pair_expr(e0.a, e1.a)
+                pb = _emit_pair_expr(e0.b, e1.b)
+                pc = _emit_pair_expr(e0.c, e1.c)
+                if pa and pb and pc:
+                    return f"bean_hfma2_{pdt}({pa}, {pb}, {pc})"
+                return None
+            if isinstance(e0, KBinOp) and isinstance(e1, KBinOp) and e0.op == e1.op:
+                if e0.op == "+":
+                    # Recognize FMA pattern (a * b) + c or c + (a * b)
+                    if isinstance(e0.lhs, KBinOp) and e0.lhs.op == "*" and isinstance(e1.lhs, KBinOp) and e1.lhs.op == "*":
+                        pa = _emit_pair_expr(e0.lhs.lhs, e1.lhs.lhs)
+                        pb = _emit_pair_expr(e0.lhs.rhs, e1.lhs.rhs)
+                        pc = _emit_pair_expr(e0.rhs, e1.rhs)
+                        if pa and pb and pc:
+                            return f"bean_hfma2_{pdt}({pa}, {pb}, {pc})"
+                    if isinstance(e0.rhs, KBinOp) and e0.rhs.op == "*" and isinstance(e1.rhs, KBinOp) and e1.rhs.op == "*":
+                        pa = _emit_pair_expr(e0.rhs.lhs, e1.rhs.lhs)
+                        pb = _emit_pair_expr(e0.rhs.rhs, e1.rhs.rhs)
+                        pc = _emit_pair_expr(e0.lhs, e1.lhs)
+                        if pa and pb and pc:
+                            return f"bean_hfma2_{pdt}({pa}, {pb}, {pc})"
+                    pl = _emit_pair_expr(e0.lhs, e1.lhs)
+                    pr = _emit_pair_expr(e0.rhs, e1.rhs)
+                    return f"bean_hadd2_{pdt}({pl}, {pr})" if (pl and pr) else None
+                if e0.op == "-":
+                    pl = _emit_pair_expr(e0.lhs, e1.lhs)
+                    pr = _emit_pair_expr(e0.rhs, e1.rhs)
+                    return f"bean_hsub2_{pdt}({pl}, {pr})" if (pl and pr) else None
+                if e0.op == "*":
+                    pl = _emit_pair_expr(e0.lhs, e1.lhs)
+                    pr = _emit_pair_expr(e0.rhs, e1.rhs)
+                    return f"bean_hmul2_{pdt}({pl}, {pr})" if (pl and pr) else None
+            return None
+
+        # Group paired KDeclScalar statements (`<base>_l{2p}`, `<base>_l{2p+1}`)
+        decls = [s for s in stmts if isinstance(s, KDeclScalar)]
+        decl_by_name: Dict[str, KDeclScalar] = {d.name: d for d in decls}
+        seen_decls: Set[str] = set()
+        for d in decls:
+            if d.name in seen_decls:
+                continue
+            m_ln = re.match(r"^(.+)_l(\d+)$", d.name)
+            if not m_ln or d.dtype != "f32" or d.init is None:
+                return None
+            base_nm = m_ln.group(1)
+            lane_i = int(m_ln.group(2))
+            if lane_i % 2 != 0:
+                return None
+            mate_nm = f"{base_nm}_l{lane_i + 1}"
+            mate = decl_by_name.get(mate_nm)
+            if mate is None or mate.dtype != "f32" or mate.init is None:
+                return None
+            pe = _emit_pair_expr(d.init, mate.init)
+            if pe is None:
+                return None
+            pvar = f"__ph_{base_nm}_p{lane_i // 2}"
+            out_l.append(f"{pad}unsigned int {pvar} = {pe};")
+            pair_map[(d.name, mate_nm)] = pvar
+            scalar_vars_packed.add(d.name)
+            scalar_vars_packed.add(mate_nm)
+            seen_decls.add(d.name)
+            seen_decls.add(mate_nm)
+
+        for vs in vstores:
+            base = f"(unsigned int)({_emit_kexpr(vs.base_offset_u64, smem_offsets, True)})" if getattr(vs, "use_i32_offset", False) else _emit_kexpr_u64(vs.base_offset_u64, smem_offsets, True)
+            vidx = _emit_kexpr(vs.vec_idx, smem_offsets, True)
+            p_words: List[str] = []
+            for pi in range(n_pairs):
+                pe = _emit_pair_expr(vs.vals[2 * pi], vs.vals[2 * pi + 1])
+                if pe is None:
+                    return None
+                p_words.append(pe)
+            if pvw == 8:
+                out_l.append(f"{pad}reinterpret_cast<uint4*>({vs.tensor} + {base})[{vidx}] = make_uint4({', '.join(p_words)});")
+            elif pvw == 4:
+                out_l.append(f"{pad}reinterpret_cast<uint2*>({vs.tensor} + {base})[{vidx}] = make_uint2({', '.join(p_words)});")
+            else:
+                out_l.append(f"{pad}reinterpret_cast<unsigned int*>({vs.tensor} + {base})[{vidx}] = {p_words[0]};")
+        return out_l
+
     def emit_stmts(stmts: List[KStmt], ind: int) -> None:
         pad = " " * ind
+        if use_packed_half:
+            ph_lines = _try_emit_packed_half_block(stmts, pad)
+            if ph_lines is not None:
+                lines.extend(ph_lines)
+                return
         for st in stmts:
             if isinstance(st, KDeclSmem):
                 off, _ = smem_offsets[st.name]
@@ -1958,6 +2278,29 @@ def _emit_gpu(
                     lines.append(f"{pad}*reinterpret_cast<uint4*>(&{st.buf_name}[{dst_base}]) = *reinterpret_cast<const uint4*>({st.gmem_tensor} + {off_e});")
                     if not is_rocm:
                         lines.append(f"{pad}#endif")
+                elif getattr(st, "col_predicated", False):
+                    al_cp = f"({st.aligned_guard})" if st.aligned_guard else "false"
+                    if not is_rocm:
+                        lines.append(f"{pad}#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)")
+                        lines.append(f"{pad}if ({al_cp}) {{")
+                        lines.append(f"{pad}  bean_cp_async_cg_16(&{st.buf_name}[{dst_base}], {st.gmem_tensor} + {off_e}, ({rv_e}) && (({cb_e}) < ({cbd_e})));")
+                        lines.append(f"{pad}}} else {{")
+                        lines.append(f"{pad}  bool __rv = ({rv_e});")
+                        lines.append(f"{pad}  #pragma unroll")
+                        lines.append(f"{pad}  for (int __e = 0; __e < {elems16}; ++__e) {{")
+                        lines.append(f"{pad}    {st.buf_name}[{dst_base} + __e] = (__rv && (({cb_e}) + __e < ({cbd_e}))) ? {st.gmem_tensor}[{off_e} + {e_off}] : {zero_lit};")
+                        lines.append(f"{pad}  }}")
+                        lines.append(f"{pad}}}")
+                        lines.append(f"{pad}#else")
+                    lines.append(f"{pad}{{")
+                    lines.append(f"{pad}  bool __rv = ({rv_e});")
+                    lines.append(f"{pad}  #pragma unroll")
+                    lines.append(f"{pad}  for (int __e = 0; __e < {elems16}; ++__e) {{")
+                    lines.append(f"{pad}    {st.buf_name}[{dst_base} + __e] = (__rv && (({cb_e}) + __e < ({cbd_e}))) ? {st.gmem_tensor}[{off_e} + {e_off}] : {zero_lit};")
+                    lines.append(f"{pad}  }}")
+                    lines.append(f"{pad}}}")
+                    if not is_rocm:
+                        lines.append(f"{pad}#endif")
                 else:
                     if not is_rocm:
                         lines.append(f"{pad}#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)")
@@ -2041,6 +2384,13 @@ def _emit_gpu(
                 swz_a, swz_b = st.swz_mask_a, st.swz_mask_b
                 acc = st.acc_array
 
+                extra_b_list = tuple(getattr(st, "extra_acc_smem_b", ()) or ())
+                all_b_targets = [(acc, sb, sb_base, swz_b, trans_b, dt_b)]
+                for ex_acc, ex_sb, ex_swz_b, ex_trans_b, ex_dt_b in extra_b_list:
+                    _, ex_stride_b = smem_offsets[ex_sb]
+                    ex_sb_base = f"({_emit_kexpr(st.slot_b, smem_offsets, True)}) * {ex_stride_b} + " if st.slot_b is not None else ""
+                    all_b_targets.append((ex_acc, ex_sb, ex_sb_base, ex_swz_b, bool(ex_trans_b), ex_dt_b or st.dtype))
+
                 if st.dtype in ("i8", "f8e4m3", "f8e5m2"):
                     # 1-byte Tensor Core MMA m16n8k32:
                     # - INT8: mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (sm_80+, exact int32 accum)
@@ -2048,14 +2398,13 @@ def _emit_gpu(
                     is_i8_mma = (st.dtype == "i8")
                     min_cc = 800 if is_i8_mma else 890
                     ptx_a = "s8" if is_i8_mma else ("e4m3" if st.dtype == "f8e4m3" else "e5m2")
-                    ptx_b = "s8" if is_i8_mma else ("e4m3" if dt_b == "f8e4m3" else "e5m2")
 
                     def _swz16_idx(r_sym: str, k_sym: str, swz_m: int, stride_e: int = bk) -> str:
                         if swz_m > 0:
                             return f"({r_sym}) * {stride_e} + (((({k_sym}) >> 4) ^ (({r_sym}) & {swz_m})) << 4) + (({k_sym}) & 15)"
                         return f"({r_sym}) * {stride_e} + ({k_sym})"
 
-                    use_cdna_fp8 = is_rocm and getattr(st, "use_cdna_mfma", False) and (not is_i8_mma) and (not use_reg_a) and (not trans_a) and (not trans_b) and (wn_t >= 2) and (wn_t % 2 == 0) and (st.warp_size == 64)
+                    use_cdna_fp8 = is_rocm and getattr(st, "use_cdna_mfma", False) and (not is_i8_mma) and (not use_reg_a) and (not trans_a) and (not trans_b) and (not extra_b_list) and (wn_t >= 2) and (wn_t % 2 == 0) and (st.warp_size == 64)
                     if st.unroll_k > 1:
                         lines.append(f"{pad}#pragma unroll {st.unroll_k}")
                     lines.append(f"{pad}for (int __ks = 0; __ks < {bk}; __ks += 32) {{")
@@ -2079,41 +2428,43 @@ def _emit_gpu(
                             k16a_swz = f"(__k16A ^ (__rA & {swz_a}))" if swz_a > 0 else "__k16A"
                             lines.append(f"{pad}    bean_ldmatrix_x4(__fA[__tm], &{sa}[{sa_base}__rA * {bk} + ({k16a_swz} << 4)]);")
                             lines.append(f"{pad}  }}")
-                        if trans_b:
-                            # Row-major sV[bk, bn] packed along K into B-fragments for m16n8k32.row.col!
-                            lines.append(f"{pad}  #pragma unroll")
-                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
-                            lines.append(f"{pad}    int __cB = __no + __tn * 8 + mg;")
-                            lines.append(f"{pad}    int __k0B = __ks + mt * 4;")
-                            lines.append(f"{pad}    __fB[__tn][0] = ((unsigned int){sb}[{sb_base}{_swz16_idx('__k0B', '__cB', swz_b, bn)}]) | (((unsigned int){sb}[{sb_base}{_swz16_idx('__k0B + 1', '__cB', swz_b, bn)}]) << 8) | (((unsigned int){sb}[{sb_base}{_swz16_idx('__k0B + 2', '__cB', swz_b, bn)}]) << 16) | (((unsigned int){sb}[{sb_base}{_swz16_idx('__k0B + 3', '__cB', swz_b, bn)}]) << 24);")
-                            lines.append(f"{pad}    __fB[__tn][1] = ((unsigned int){sb}[{sb_base}{_swz16_idx('__k0B + 16', '__cB', swz_b, bn)}]) | (((unsigned int){sb}[{sb_base}{_swz16_idx('__k0B + 17', '__cB', swz_b, bn)}]) << 8) | (((unsigned int){sb}[{sb_base}{_swz16_idx('__k0B + 18', '__cB', swz_b, bn)}]) << 16) | (((unsigned int){sb}[{sb_base}{_swz16_idx('__k0B + 19', '__cB', swz_b, bn)}]) << 24);")
-                            lines.append(f"{pad}  }}")
-                        else:
-                            lines.append(f"{pad}  #pragma unroll")
-                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
-                            lines.append(f"{pad}    int __rB = __no + __tn * 8 + (lane & 7);")
-                            lines.append(f"{pad}    int __k16B = (__ks >> 4) + ((lane >> 3) & 1);")
-                            k16b_swz = f"(__k16B ^ (__rB & {swz_b}))" if swz_b > 0 else "__k16B"
-                            lines.append(f"{pad}    bean_ldmatrix_x2(__fB[__tn], &{sb}[{sb_base}__rB * {bk} + ({k16b_swz} << 4)]);")
-                            lines.append(f"{pad}  }}")
-                        if st.frag_reuse == "nm":
-                            lines.append(f"{pad}  #pragma unroll")
-                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn)")
-                            lines.append(f"{pad}    #pragma unroll")
-                            lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm)")
-                        else:
-                            lines.append(f"{pad}  #pragma unroll")
-                            lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm)")
-                            lines.append(f"{pad}    #pragma unroll")
-                            lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn)")
-                        if is_i8_mma:
-                            lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
-                            lines.append(f'{pad}          : "+r"({acc}[__tm][__tn][0]), "+r"({acc}[__tm][__tn][1]), "+r"({acc}[__tm][__tn][2]), "+r"({acc}[__tm][__tn][3])')
-                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__fB[__tn][0]), "r"(__fB[__tn][1]));')
-                        else:
-                            lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.{ptx_a}.{ptx_b}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
-                            lines.append(f'{pad}          : "+f"({acc}[__tm][__tn][0]), "+f"({acc}[__tm][__tn][1]), "+f"({acc}[__tm][__tn][2]), "+f"({acc}[__tm][__tn][3])')
-                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__fB[__tn][0]), "r"(__fB[__tn][1]));')
+                        for t_acc, t_sb, t_sb_base, t_swz_b, t_trans_b, t_dt_b in all_b_targets:
+                            ptx_b = "s8" if is_i8_mma else ("e4m3" if t_dt_b == "f8e4m3" else "e5m2")
+                            if t_trans_b:
+                                # Row-major sV[bk, bn] packed along K into B-fragments for m16n8k32.row.col!
+                                lines.append(f"{pad}  #pragma unroll")
+                                lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                                lines.append(f"{pad}    int __cB = __no + __tn * 8 + mg;")
+                                lines.append(f"{pad}    int __k0B = __ks + mt * 4;")
+                                lines.append(f"{pad}    __fB[__tn][0] = ((unsigned int){t_sb}[{t_sb_base}{_swz16_idx('__k0B', '__cB', t_swz_b, bn)}]) | (((unsigned int){t_sb}[{t_sb_base}{_swz16_idx('__k0B + 1', '__cB', t_swz_b, bn)}]) << 8) | (((unsigned int){t_sb}[{t_sb_base}{_swz16_idx('__k0B + 2', '__cB', t_swz_b, bn)}]) << 16) | (((unsigned int){t_sb}[{t_sb_base}{_swz16_idx('__k0B + 3', '__cB', t_swz_b, bn)}]) << 24);")
+                                lines.append(f"{pad}    __fB[__tn][1] = ((unsigned int){t_sb}[{t_sb_base}{_swz16_idx('__k0B + 16', '__cB', t_swz_b, bn)}]) | (((unsigned int){t_sb}[{t_sb_base}{_swz16_idx('__k0B + 17', '__cB', t_swz_b, bn)}]) << 8) | (((unsigned int){t_sb}[{t_sb_base}{_swz16_idx('__k0B + 18', '__cB', t_swz_b, bn)}]) << 16) | (((unsigned int){t_sb}[{t_sb_base}{_swz16_idx('__k0B + 19', '__cB', t_swz_b, bn)}]) << 24);")
+                                lines.append(f"{pad}  }}")
+                            else:
+                                lines.append(f"{pad}  #pragma unroll")
+                                lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                                lines.append(f"{pad}    int __rB = __no + __tn * 8 + (lane & 7);")
+                                lines.append(f"{pad}    int __k16B = (__ks >> 4) + ((lane >> 3) & 1);")
+                                k16b_swz = f"(__k16B ^ (__rB & {t_swz_b}))" if t_swz_b > 0 else "__k16B"
+                                lines.append(f"{pad}    bean_ldmatrix_x2(__fB[__tn], &{t_sb}[{t_sb_base}__rB * {bk} + ({k16b_swz} << 4)]);")
+                                lines.append(f"{pad}  }}")
+                            if st.frag_reuse == "nm":
+                                lines.append(f"{pad}  #pragma unroll")
+                                lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn)")
+                                lines.append(f"{pad}    #pragma unroll")
+                                lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm)")
+                            else:
+                                lines.append(f"{pad}  #pragma unroll")
+                                lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm)")
+                                lines.append(f"{pad}    #pragma unroll")
+                                lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn)")
+                            if is_i8_mma:
+                                lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                                lines.append(f'{pad}          : "+r"({t_acc}[__tm][__tn][0]), "+r"({t_acc}[__tm][__tn][1]), "+r"({t_acc}[__tm][__tn][2]), "+r"({t_acc}[__tm][__tn][3])')
+                                lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__fB[__tn][0]), "r"(__fB[__tn][1]));')
+                            else:
+                                lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.{ptx_a}.{ptx_b}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                                lines.append(f'{pad}          : "+f"({t_acc}[__tm][__tn][0]), "+f"({t_acc}[__tm][__tn][1]), "+f"({t_acc}[__tm][__tn][2]), "+f"({t_acc}[__tm][__tn][3])')
+                                lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__fB[__tn][0]), "r"(__fB[__tn][1]));')
                         lines.append(f"{pad}#else")
                     elif use_cdna_fp8:
                         # Native AMD CDNA3 (gfx942) FP8 MFMA (PTX-free compiler builtin!)
@@ -2146,7 +2497,6 @@ def _emit_gpu(
                         lines.append(f"{pad}#else")
                     # Portable exact fallback (<sm_80 for INT8, <sm_89 for FP8, and ROCm)
                     cvt_a = "bean_f8e4m3_to_f32" if st.dtype == "f8e4m3" else ("bean_f8e5m2_to_f32" if st.dtype == "f8e5m2" else "(int)")
-                    cvt_b = "bean_f8e4m3_to_f32" if dt_b == "f8e4m3" else ("bean_f8e5m2_to_f32" if dt_b == "f8e5m2" else "(int)")
                     elem_t = "int" if is_i8_mma else "float"
                     lines.append(f"{pad}  #pragma unroll 1")
                     lines.append(f"{pad}  for (int __kk = 0; __kk < 32; ++__kk) {{")
@@ -2172,32 +2522,34 @@ def _emit_gpu(
                         lines.append(f"{pad}      __va0[__tm] = {cvt_a}({sa}[{sa_base}{_swz16_idx('__r0', '__k_cur', swz_a)}]);")
                         lines.append(f"{pad}      __va1[__tm] = {cvt_a}({sa}[{sa_base}{_swz16_idx('__r1', '__k_cur', swz_a)}]);")
                         lines.append(f"{pad}    }}")
-                    lines.append(f"{pad}    #pragma unroll")
-                    lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
-                    lines.append(f"{pad}      int __c0 = __no + __tn * 8 + 2 * mt, __c1 = __c0 + 1;")
-                    if trans_b:
-                        lines.append(f"{pad}      __vb0[__tn] = {cvt_b}({sb}[{sb_base}{_swz16_idx('__k_cur', '__c0', swz_b, bn)}]);")
-                        lines.append(f"{pad}      __vb1[__tn] = {cvt_b}({sb}[{sb_base}{_swz16_idx('__k_cur', '__c1', swz_b, bn)}]);")
-                    else:
-                        lines.append(f"{pad}      __vb0[__tn] = {cvt_b}({sb}[{sb_base}{_swz16_idx('__c0', '__k_cur', swz_b)}]);")
-                        lines.append(f"{pad}      __vb1[__tn] = {cvt_b}({sb}[{sb_base}{_swz16_idx('__c1', '__k_cur', swz_b)}]);")
-                    lines.append(f"{pad}    }}")
-                    lines.append(f"{pad}    #pragma unroll")
-                    lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
-                    lines.append(f"{pad}      #pragma unroll")
-                    lines.append(f"{pad}      for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
-                    if is_i8_mma:
-                        lines.append(f"{pad}        {acc}[__tm][__tn][0] += __va0[__tm] * __vb0[__tn];")
-                        lines.append(f"{pad}        {acc}[__tm][__tn][1] += __va0[__tm] * __vb1[__tn];")
-                        lines.append(f"{pad}        {acc}[__tm][__tn][2] += __va1[__tm] * __vb0[__tn];")
-                        lines.append(f"{pad}        {acc}[__tm][__tn][3] += __va1[__tm] * __vb1[__tn];")
-                    else:
-                        lines.append(f"{pad}        {acc}[__tm][__tn][0] = fmaf(__va0[__tm], __vb0[__tn], {acc}[__tm][__tn][0]);")
-                        lines.append(f"{pad}        {acc}[__tm][__tn][1] = fmaf(__va0[__tm], __vb1[__tn], {acc}[__tm][__tn][1]);")
-                        lines.append(f"{pad}        {acc}[__tm][__tn][2] = fmaf(__va1[__tm], __vb0[__tn], {acc}[__tm][__tn][2]);")
-                        lines.append(f"{pad}        {acc}[__tm][__tn][3] = fmaf(__va1[__tm], __vb1[__tn], {acc}[__tm][__tn][3]);")
-                    lines.append(f"{pad}      }}")
-                    lines.append(f"{pad}    }}")
+                    for t_acc, t_sb, t_sb_base, t_swz_b, t_trans_b, t_dt_b in all_b_targets:
+                        cvt_b = "bean_f8e4m3_to_f32" if t_dt_b == "f8e4m3" else ("bean_f8e5m2_to_f32" if t_dt_b == "f8e5m2" else "(int)")
+                        lines.append(f"{pad}    #pragma unroll")
+                        lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                        lines.append(f"{pad}      int __c0 = __no + __tn * 8 + 2 * mt, __c1 = __c0 + 1;")
+                        if t_trans_b:
+                            lines.append(f"{pad}      __vb0[__tn] = {cvt_b}({t_sb}[{t_sb_base}{_swz16_idx('__k_cur', '__c0', t_swz_b, bn)}]);")
+                            lines.append(f"{pad}      __vb1[__tn] = {cvt_b}({t_sb}[{t_sb_base}{_swz16_idx('__k_cur', '__c1', t_swz_b, bn)}]);")
+                        else:
+                            lines.append(f"{pad}      __vb0[__tn] = {cvt_b}({t_sb}[{t_sb_base}{_swz16_idx('__c0', '__k_cur', t_swz_b)}]);")
+                            lines.append(f"{pad}      __vb1[__tn] = {cvt_b}({t_sb}[{t_sb_base}{_swz16_idx('__c1', '__k_cur', t_swz_b)}]);")
+                        lines.append(f"{pad}    }}")
+                        lines.append(f"{pad}    #pragma unroll")
+                        lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
+                        lines.append(f"{pad}      #pragma unroll")
+                        lines.append(f"{pad}      for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                        if is_i8_mma:
+                            lines.append(f"{pad}        {t_acc}[__tm][__tn][0] += __va0[__tm] * __vb0[__tn];")
+                            lines.append(f"{pad}        {t_acc}[__tm][__tn][1] += __va0[__tm] * __vb1[__tn];")
+                            lines.append(f"{pad}        {t_acc}[__tm][__tn][2] += __va1[__tm] * __vb0[__tn];")
+                            lines.append(f"{pad}        {t_acc}[__tm][__tn][3] += __va1[__tm] * __vb1[__tn];")
+                        else:
+                            lines.append(f"{pad}        {t_acc}[__tm][__tn][0] = fmaf(__va0[__tm], __vb0[__tn], {t_acc}[__tm][__tn][0]);")
+                            lines.append(f"{pad}        {t_acc}[__tm][__tn][1] = fmaf(__va0[__tm], __vb1[__tn], {t_acc}[__tm][__tn][1]);")
+                            lines.append(f"{pad}        {t_acc}[__tm][__tn][2] = fmaf(__va1[__tm], __vb0[__tn], {t_acc}[__tm][__tn][2]);")
+                            lines.append(f"{pad}        {t_acc}[__tm][__tn][3] = fmaf(__va1[__tm], __vb1[__tn], {t_acc}[__tm][__tn][3]);")
+                        lines.append(f"{pad}      }}")
+                        lines.append(f"{pad}    }}")
                     lines.append(f"{pad}  }}")
                     if (not is_rocm) or use_cdna_fp8:
                         lines.append(f"{pad}#endif")
@@ -2226,6 +2578,7 @@ def _emit_gpu(
                     and (not use_reg_a)
                     and (not trans_a)
                     and (not trans_b)
+                    and (not extra_b_list)
                     and wn_t >= 2
                     and (wn_t % 2 == 0)
                     and st.warp_size == 64
@@ -2349,101 +2702,103 @@ def _emit_gpu(
                         n_pairs = wn_t // 2
                         lines.append(f"{pad}  unsigned int __kv[2][4];")
 
-                        def _emit_x4_load_lines(tp_s: str, slot_s: str, ind_s: str) -> None:
-                            if trans_b:
-                                lines.append(f"{ind_s}{{")
-                                lines.append(f"{ind_s}  int __rB = __ks + (lane & 15);")
-                                lines.append(f"{ind_s}  int __n8B = (__no >> 3) + ({tp_s}) * 2 + ((lane >> 4) & 1);")
-                                n8b_swz = f"(__n8B ^ (__rB & {swz_b}))" if swz_b > 0 else "__n8B"
-                                lines.append(f"{ind_s}  bean_ldmatrix_x4_trans(__kv[{slot_s}], &{sb}[{sb_base}__rB * {bn} + ({n8b_swz} << 3)]);")
-                                lines.append(f"{ind_s}}}")
-                            else:
-                                lines.append(f"{ind_s}{{")
-                                lines.append(f"{ind_s}  int __rB = __no + ({tp_s}) * 16 + ((lane >> 4) * 8) + (lane & 7);")
-                                lines.append(f"{ind_s}  int __k8B = (__ks >> 3) + ((lane >> 3) & 1);")
-                                k8b_swz = f"(__k8B ^ (__rB & {swz_b}))" if swz_b > 0 else "__k8B"
-                                lines.append(f"{ind_s}  bean_ldmatrix_x4(__kv[{slot_s}], &{sb}[{sb_base}__rB * {bk} + ({k8b_swz} << 3)]);")
-                                lines.append(f"{ind_s}}}")
+                        for t_acc, t_sb, t_sb_base, t_swz_b, t_trans_b, _ in all_b_targets:
+                            def _emit_x4_load_lines(tp_s: str, slot_s: str, ind_s: str, _sb=t_sb, _sbb=t_sb_base, _swz=t_swz_b, _tr=t_trans_b) -> None:
+                                if _tr:
+                                    lines.append(f"{ind_s}{{")
+                                    lines.append(f"{ind_s}  int __rB = __ks + (lane & 15);")
+                                    lines.append(f"{ind_s}  int __n8B = (__no >> 3) + ({tp_s}) * 2 + ((lane >> 4) & 1);")
+                                    n8b_swz = f"(__n8B ^ (__rB & {_swz}))" if _swz > 0 else "__n8B"
+                                    lines.append(f"{ind_s}  bean_ldmatrix_x4_trans(__kv[{slot_s}], &{_sb}[{_sbb}__rB * {bn} + ({n8b_swz} << 3)]);")
+                                    lines.append(f"{ind_s}}}")
+                                else:
+                                    lines.append(f"{ind_s}{{")
+                                    lines.append(f"{ind_s}  int __rB = __no + ({tp_s}) * 16 + ((lane >> 4) * 8) + (lane & 7);")
+                                    lines.append(f"{ind_s}  int __k8B = (__ks >> 3) + ((lane >> 3) & 1);")
+                                    k8b_swz = f"(__k8B ^ (__rB & {_swz}))" if _swz > 0 else "__k8B"
+                                    lines.append(f"{ind_s}  bean_ldmatrix_x4(__kv[{slot_s}], &{_sb}[{_sbb}__rB * {bk} + ({k8b_swz} << 3)]);")
+                                    lines.append(f"{ind_s}}}")
 
-                        _emit_x4_load_lines("0", "0", f"{pad}  ")
-                        lines.append(f"{pad}  #pragma unroll")
-                        lines.append(f"{pad}  for (int __tp = 0; __tp < {n_pairs}; ++__tp) {{")
-                        lines.append(f"{pad}    if (__tp + 1 < {n_pairs}) {{")
-                        _emit_x4_load_lines("__tp + 1", "(__tp + 1) & 1", f"{pad}      ")
-                        lines.append(f"{pad}    }}")
-                        lines.append(f"{pad}    int __cur = __tp & 1;")
-                        if wm_t == 1:
-                            lines.append(f'{pad}    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
-                            lines.append(f'{pad}        : "+f"({acc}[0][2 * __tp][0]), "+f"({acc}[0][2 * __tp][1]), "+f"({acc}[0][2 * __tp][2]), "+f"({acc}[0][2 * __tp][3])')
-                            lines.append(f'{pad}        : "r"(__fA[0][0]), "r"(__fA[0][1]), "r"(__fA[0][2]), "r"(__fA[0][3]), "r"(__kv[__cur][0]), "r"(__kv[__cur][1]));')
-                            lines.append(f'{pad}    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
-                            lines.append(f'{pad}        : "+f"({acc}[0][2 * __tp + 1][0]), "+f"({acc}[0][2 * __tp + 1][1]), "+f"({acc}[0][2 * __tp + 1][2]), "+f"({acc}[0][2 * __tp + 1][3])')
-                            lines.append(f'{pad}        : "r"(__fA[0][0]), "r"(__fA[0][1]), "r"(__fA[0][2]), "r"(__fA[0][3]), "r"(__kv[__cur][2]), "r"(__kv[__cur][3]));')
-                        else:
-                            lines.append(f"{pad}    #pragma unroll")
-                            lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
-                            lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
-                            lines.append(f'{pad}          : "+f"({acc}[__tm][2 * __tp][0]), "+f"({acc}[__tm][2 * __tp][1]), "+f"({acc}[__tm][2 * __tp][2]), "+f"({acc}[__tm][2 * __tp][3])')
-                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__kv[__cur][0]), "r"(__kv[__cur][1]));')
-                            lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
-                            lines.append(f'{pad}          : "+f"({acc}[__tm][2 * __tp + 1][0]), "+f"({acc}[__tm][2 * __tp + 1][1]), "+f"({acc}[__tm][2 * __tp + 1][2]), "+f"({acc}[__tm][2 * __tp + 1][3])')
-                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__kv[__cur][2]), "r"(__kv[__cur][3]));')
+                            _emit_x4_load_lines("0", "0", f"{pad}  ")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tp = 0; __tp < {n_pairs}; ++__tp) {{")
+                            lines.append(f"{pad}    if (__tp + 1 < {n_pairs}) {{")
+                            _emit_x4_load_lines("__tp + 1", "(__tp + 1) & 1", f"{pad}      ")
                             lines.append(f"{pad}    }}")
-                        lines.append(f"{pad}  }}")
+                            lines.append(f"{pad}    int __cur = __tp & 1;")
+                            if wm_t == 1:
+                                lines.append(f'{pad}    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                                lines.append(f'{pad}        : "+f"({t_acc}[0][2 * __tp][0]), "+f"({t_acc}[0][2 * __tp][1]), "+f"({t_acc}[0][2 * __tp][2]), "+f"({t_acc}[0][2 * __tp][3])')
+                                lines.append(f'{pad}        : "r"(__fA[0][0]), "r"(__fA[0][1]), "r"(__fA[0][2]), "r"(__fA[0][3]), "r"(__kv[__cur][0]), "r"(__kv[__cur][1]));')
+                                lines.append(f'{pad}    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                                lines.append(f'{pad}        : "+f"({t_acc}[0][2 * __tp + 1][0]), "+f"({t_acc}[0][2 * __tp + 1][1]), "+f"({t_acc}[0][2 * __tp + 1][2]), "+f"({t_acc}[0][2 * __tp + 1][3])')
+                                lines.append(f'{pad}        : "r"(__fA[0][0]), "r"(__fA[0][1]), "r"(__fA[0][2]), "r"(__fA[0][3]), "r"(__kv[__cur][2]), "r"(__kv[__cur][3]));')
+                            else:
+                                lines.append(f"{pad}    #pragma unroll")
+                                lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
+                                lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                                lines.append(f'{pad}          : "+f"({t_acc}[__tm][2 * __tp][0]), "+f"({t_acc}[__tm][2 * __tp][1]), "+f"({t_acc}[__tm][2 * __tp][2]), "+f"({t_acc}[__tm][2 * __tp][3])')
+                                lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__kv[__cur][0]), "r"(__kv[__cur][1]));')
+                                lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                                lines.append(f'{pad}          : "+f"({t_acc}[__tm][2 * __tp + 1][0]), "+f"({t_acc}[__tm][2 * __tp + 1][1]), "+f"({t_acc}[__tm][2 * __tp + 1][2]), "+f"({t_acc}[__tm][2 * __tp + 1][3])')
+                                lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__kv[__cur][2]), "r"(__kv[__cur][3]));')
+                                lines.append(f"{pad}    }}")
+                            lines.append(f"{pad}  }}")
                     else:
-                        if trans_b and st.smem_dtype in ("bf16", "f16") and st.use_ldmatrix:
-                            # Row-major sV[bk, bn] transposed directly into MMA B-fragments via ldmatrix.m8n8.x2.trans!
-                            lines.append(f"{pad}  #pragma unroll")
-                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
-                            lines.append(f"{pad}    int __rB = __ks + (lane & 15);")
-                            lines.append(f"{pad}    int __n8B = (__no >> 3) + __tn;")
-                            n8b_swz = f"(__n8B ^ (__rB & {swz_b}))" if swz_b > 0 else "__n8B"
-                            lines.append(f"{pad}    bean_ldmatrix_x2_trans(__fB[__tn], &{sb}[{sb_base}__rB * {bn} + ({n8b_swz} << 3)]);")
-                            lines.append(f"{pad}  }}")
-                        elif st.smem_dtype in ("bf16", "f16") and st.use_ldmatrix:
-                            lines.append(f"{pad}  #pragma unroll")
-                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
-                            lines.append(f"{pad}    int __rB = __no + __tn * 8 + (lane & 7);")
+                        for t_acc, t_sb, t_sb_base, t_swz_b, t_trans_b, _ in all_b_targets:
+                            if t_trans_b and st.smem_dtype in ("bf16", "f16") and st.use_ldmatrix:
+                                # Row-major sV[bk, bn] transposed directly into MMA B-fragments via ldmatrix.m8n8.x2.trans!
+                                lines.append(f"{pad}  #pragma unroll")
+                                lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                                lines.append(f"{pad}    int __rB = __ks + (lane & 15);")
+                                lines.append(f"{pad}    int __n8B = (__no >> 3) + __tn;")
+                                n8b_swz = f"(__n8B ^ (__rB & {t_swz_b}))" if t_swz_b > 0 else "__n8B"
+                                lines.append(f"{pad}    bean_ldmatrix_x2_trans(__fB[__tn], &{t_sb}[{t_sb_base}__rB * {bn} + ({n8b_swz} << 3)]);")
+                                lines.append(f"{pad}  }}")
+                            elif st.smem_dtype in ("bf16", "f16") and st.use_ldmatrix:
+                                lines.append(f"{pad}  #pragma unroll")
+                                lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                                lines.append(f"{pad}    int __rB = __no + __tn * 8 + (lane & 7);")
+                                if mk == 16:
+                                    lines.append(f"{pad}    int __k8B = (__ks >> 3) + ((lane >> 3) & 1);")
+                                    k8b_swz = f"(__k8B ^ (__rB & {t_swz_b}))" if t_swz_b > 0 else "__k8B"
+                                    lines.append(f"{pad}    bean_ldmatrix_x2(__fB[__tn], &{t_sb}[{t_sb_base}__rB * {bk} + ({k8b_swz} << 3)]);")
+                                else:
+                                    lines.append(f"{pad}    int __k8B = (__ks >> 3);")
+                                    k8b_swz = f"(__k8B ^ (__rB & {t_swz_b}))" if t_swz_b > 0 else "__k8B"
+                                    lines.append(f"{pad}    bean_ldmatrix_x1(__fB[__tn][0], &{t_sb}[{t_sb_base}__rB * {bk} + ({k8b_swz} << 3)]);")
+                                lines.append(f"{pad}  }}")
+                            else:
+                                lines.append(f"{pad}  #pragma unroll")
+                                lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                                lines.append(f"{pad}    int __rb = __no + __tn * 8 + mg;")
+                                if t_trans_b:
+                                    lines.append(f"{pad}    __fB[__tn][0] = {pack_fn}({_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__ks + 2 * mt', '__rb', t_swz_b, bn))}, {_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__ks + 2 * mt + 1', '__rb', t_swz_b, bn))});")
+                                    if mk == 16:
+                                        lines.append(f"{pad}    __fB[__tn][1] = {pack_fn}({_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__ks + 2 * mt + 8', '__rb', t_swz_b, bn))}, {_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__ks + 2 * mt + 9', '__rb', t_swz_b, bn))});")
+                                else:
+                                    lines.append(f"{pad}    __fB[__tn][0] = {pack_fn}({_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__rb', '__ks + 2 * mt', t_swz_b))}, {_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__rb', '__ks + 2 * mt + 1', t_swz_b))});")
+                                    if mk == 16:
+                                        lines.append(f"{pad}    __fB[__tn][1] = {pack_fn}({_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__rb', '__ks + 2 * mt + 8', t_swz_b))}, {_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__rb', '__ks + 2 * mt + 9', t_swz_b))});")
+                                lines.append(f"{pad}  }}")
+                            if st.frag_reuse == "nm":
+                                lines.append(f"{pad}  #pragma unroll")
+                                lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn)")
+                                lines.append(f"{pad}    #pragma unroll")
+                                lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm)")
+                            else:
+                                lines.append(f"{pad}  #pragma unroll")
+                                lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm)")
+                                lines.append(f"{pad}    #pragma unroll")
+                                lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn)")
                             if mk == 16:
-                                lines.append(f"{pad}    int __k8B = (__ks >> 3) + ((lane >> 3) & 1);")
-                                k8b_swz = f"(__k8B ^ (__rB & {swz_b}))" if swz_b > 0 else "__k8B"
-                                lines.append(f"{pad}    bean_ldmatrix_x2(__fB[__tn], &{sb}[{sb_base}__rB * {bk} + ({k8b_swz} << 3)]);")
+                                lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
+                                lines.append(f'{pad}          : "+f"({t_acc}[__tm][__tn][0]), "+f"({t_acc}[__tm][__tn][1]), "+f"({t_acc}[__tm][__tn][2]), "+f"({t_acc}[__tm][__tn][3])')
+                                lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__fB[__tn][0]), "r"(__fB[__tn][1]));')
                             else:
-                                lines.append(f"{pad}    int __k8B = (__ks >> 3);")
-                                k8b_swz = f"(__k8B ^ (__rB & {swz_b}))" if swz_b > 0 else "__k8B"
-                                lines.append(f"{pad}    bean_ldmatrix_x1(__fB[__tn][0], &{sb}[{sb_base}__rB * {bk} + ({k8b_swz} << 3)]);")
-                            lines.append(f"{pad}  }}")
-                        else:
-                            lines.append(f"{pad}  #pragma unroll")
-                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
-                            lines.append(f"{pad}    int __rb = __no + __tn * 8 + mg;")
-                            if trans_b:
-                                lines.append(f"{pad}    __fB[__tn][0] = {pack_fn}({_rd_f32(sb, sb_base, _swz_elem_idx('__ks + 2 * mt', '__rb', swz_b, bn))}, {_rd_f32(sb, sb_base, _swz_elem_idx('__ks + 2 * mt + 1', '__rb', swz_b, bn))});")
-                                if mk == 16:
-                                    lines.append(f"{pad}    __fB[__tn][1] = {pack_fn}({_rd_f32(sb, sb_base, _swz_elem_idx('__ks + 2 * mt + 8', '__rb', swz_b, bn))}, {_rd_f32(sb, sb_base, _swz_elem_idx('__ks + 2 * mt + 9', '__rb', swz_b, bn))});")
-                            else:
-                                lines.append(f"{pad}    __fB[__tn][0] = {pack_fn}({_rd_f32(sb, sb_base, _swz_elem_idx('__rb', '__ks + 2 * mt', swz_b))}, {_rd_f32(sb, sb_base, _swz_elem_idx('__rb', '__ks + 2 * mt + 1', swz_b))});")
-                                if mk == 16:
-                                    lines.append(f"{pad}    __fB[__tn][1] = {pack_fn}({_rd_f32(sb, sb_base, _swz_elem_idx('__rb', '__ks + 2 * mt + 8', swz_b))}, {_rd_f32(sb, sb_base, _swz_elem_idx('__rb', '__ks + 2 * mt + 9', swz_b))});")
-                            lines.append(f"{pad}  }}")
-                        if st.frag_reuse == "nm":
-                            lines.append(f"{pad}  #pragma unroll")
-                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn)")
-                            lines.append(f"{pad}    #pragma unroll")
-                            lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm)")
-                        else:
-                            lines.append(f"{pad}  #pragma unroll")
-                            lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm)")
-                            lines.append(f"{pad}    #pragma unroll")
-                            lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn)")
-                        if mk == 16:
-                            lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};"')
-                            lines.append(f'{pad}          : "+f"({acc}[__tm][__tn][0]), "+f"({acc}[__tm][__tn][1]), "+f"({acc}[__tm][__tn][2]), "+f"({acc}[__tm][__tn][3])')
-                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__fB[__tn][0]), "r"(__fB[__tn][1]));')
-                        else:
-                            lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5}}, {{%6}}, {{%0,%1,%2,%3}};"')
-                            lines.append(f'{pad}          : "+f"({acc}[__tm][__tn][0]), "+f"({acc}[__tm][__tn][1]), "+f"({acc}[__tm][__tn][2]), "+f"({acc}[__tm][__tn][3])')
-                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fB[__tn][0]));')
+                                lines.append(f'{pad}      asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5}}, {{%6}}, {{%0,%1,%2,%3}};"')
+                                lines.append(f'{pad}          : "+f"({t_acc}[__tm][__tn][0]), "+f"({t_acc}[__tm][__tn][1]), "+f"({t_acc}[__tm][__tn][2]), "+f"({t_acc}[__tm][__tn][3])')
+                                lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fB[__tn][0]));')
                     lines.append(f"{pad}#else")
                 # Portable `<sm_80` / ROCm FMA fallback over exact same SMEM swizzle & accumulator grid
                 lines.append(f"{pad}  #pragma unroll")
@@ -2477,26 +2832,27 @@ def _emit_gpu(
                         lines.append(f"{pad}      __va0[__tm] = {_rd_f32(sa, sa_base, _swz_elem_idx('__r0', '__k_cur', swz_a))};")
                         lines.append(f"{pad}      __va1[__tm] = {_rd_f32(sa, sa_base, _swz_elem_idx('__r1', '__k_cur', swz_a))};")
                     lines.append(f"{pad}    }}")
-                lines.append(f"{pad}    #pragma unroll")
-                lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
-                lines.append(f"{pad}      int __c0 = __no + __tn * 8 + 2 * mt, __c1 = __c0 + 1;")
-                if trans_b:
-                    lines.append(f"{pad}      __vb0[__tn] = {_rd_f32(sb, sb_base, _swz_elem_idx('__k_cur', '__c0', swz_b, bn))};")
-                    lines.append(f"{pad}      __vb1[__tn] = {_rd_f32(sb, sb_base, _swz_elem_idx('__k_cur', '__c1', swz_b, bn))};")
-                else:
-                    lines.append(f"{pad}      __vb0[__tn] = {_rd_f32(sb, sb_base, _swz_elem_idx('__c0', '__k_cur', swz_b))};")
-                    lines.append(f"{pad}      __vb1[__tn] = {_rd_f32(sb, sb_base, _swz_elem_idx('__c1', '__k_cur', swz_b))};")
-                lines.append(f"{pad}    }}")
-                lines.append(f"{pad}    #pragma unroll")
-                lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
-                lines.append(f"{pad}      #pragma unroll")
-                lines.append(f"{pad}      for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
-                lines.append(f"{pad}        {acc}[__tm][__tn][0] = fmaf(__va0[__tm], __vb0[__tn], {acc}[__tm][__tn][0]);")
-                lines.append(f"{pad}        {acc}[__tm][__tn][1] = fmaf(__va0[__tm], __vb1[__tn], {acc}[__tm][__tn][1]);")
-                lines.append(f"{pad}        {acc}[__tm][__tn][2] = fmaf(__va1[__tm], __vb0[__tn], {acc}[__tm][__tn][2]);")
-                lines.append(f"{pad}        {acc}[__tm][__tn][3] = fmaf(__va1[__tm], __vb1[__tn], {acc}[__tm][__tn][3]);")
-                lines.append(f"{pad}      }}")
-                lines.append(f"{pad}    }}")
+                for t_acc, t_sb, t_sb_base, t_swz_b, t_trans_b, _ in all_b_targets:
+                    lines.append(f"{pad}    #pragma unroll")
+                    lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                    lines.append(f"{pad}      int __c0 = __no + __tn * 8 + 2 * mt, __c1 = __c0 + 1;")
+                    if t_trans_b:
+                        lines.append(f"{pad}      __vb0[__tn] = {_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__k_cur', '__c0', t_swz_b, bn))};")
+                        lines.append(f"{pad}      __vb1[__tn] = {_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__k_cur', '__c1', t_swz_b, bn))};")
+                    else:
+                        lines.append(f"{pad}      __vb0[__tn] = {_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__c0', '__k_cur', t_swz_b))};")
+                        lines.append(f"{pad}      __vb1[__tn] = {_rd_f32(t_sb, t_sb_base, _swz_elem_idx('__c1', '__k_cur', t_swz_b))};")
+                    lines.append(f"{pad}    }}")
+                    lines.append(f"{pad}    #pragma unroll")
+                    lines.append(f"{pad}    for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
+                    lines.append(f"{pad}      #pragma unroll")
+                    lines.append(f"{pad}      for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                    lines.append(f"{pad}        {t_acc}[__tm][__tn][0] = fmaf(__va0[__tm], __vb0[__tn], {t_acc}[__tm][__tn][0]);")
+                    lines.append(f"{pad}        {t_acc}[__tm][__tn][1] = fmaf(__va0[__tm], __vb1[__tn], {t_acc}[__tm][__tn][1]);")
+                    lines.append(f"{pad}        {t_acc}[__tm][__tn][2] = fmaf(__va1[__tm], __vb0[__tn], {t_acc}[__tm][__tn][2]);")
+                    lines.append(f"{pad}        {t_acc}[__tm][__tn][3] = fmaf(__va1[__tm], __vb1[__tn], {t_acc}[__tm][__tn][3]);")
+                    lines.append(f"{pad}      }}")
+                    lines.append(f"{pad}    }}")
                 lines.append(f"{pad}  }}")
                 if (not is_rocm) or use_cdna_16:
                     lines.append(f"{pad}#endif")
@@ -2549,6 +2905,10 @@ def _emit_gpu(
                 base = _emit_kexpr_u64(st.base_offset_u64, smem_offsets, True)
                 vidx = _emit_kexpr(st.vec_idx, smem_offsets, True)
                 tmp = f"__vl_{st.dst_vars[0]}"
+                vhint = getattr(st, "cache_hint", None)
+                def _vload_rhs(vt_s: str) -> str:
+                    raw = f"reinterpret_cast<const {vt_s}*>({st.tensor} + {base})[{vidx}]"
+                    return f"bean_ld{vhint}(&{raw})" if vhint in ("cg", "cs") else raw
                 if st.dtype in ("f8e4m3", "f8e5m2", "i8", "u8"):
                     is_i = st.dtype in ("i8", "u8")
                     decl_t = "int" if is_i else "float"
@@ -2559,13 +2919,13 @@ def _emit_gpu(
                         "(int)((unsigned char)"
                     )
                     if st.vec_width == 16:
-                        lines.append(f"{pad}uint4 {tmp} = reinterpret_cast<const uint4*>({st.tensor} + {base})[{vidx}];")
+                        lines.append(f"{pad}uint4 {tmp} = {_vload_rhs('uint4')};")
                         words = (f"{tmp}.x", f"{tmp}.y", f"{tmp}.z", f"{tmp}.w")
                     elif st.vec_width == 8:
-                        lines.append(f"{pad}uint2 {tmp} = reinterpret_cast<const uint2*>({st.tensor} + {base})[{vidx}];")
+                        lines.append(f"{pad}uint2 {tmp} = {_vload_rhs('uint2')};")
                         words = (f"{tmp}.x", f"{tmp}.y")
                     else:
-                        lines.append(f"{pad}unsigned int {tmp} = reinterpret_cast<const unsigned int*>({st.tensor} + {base})[{vidx}];")
+                        lines.append(f"{pad}unsigned int {tmp} = {_vload_rhs('unsigned int')};")
                         words = (tmp,)
                     for wi, wexpr in enumerate(words):
                         for bi in range(4):
@@ -2575,24 +2935,24 @@ def _emit_gpu(
                 elif st.dtype in ("bf16", "f16"):
                     cvt = "bean_bf16_to_f32" if st.dtype == "bf16" else "bean_f16_to_f32"
                     if st.vec_width == 8:
-                        lines.append(f"{pad}uint4 {tmp} = reinterpret_cast<const uint4*>({st.tensor} + {base})[{vidx}];")
+                        lines.append(f"{pad}uint4 {tmp} = {_vload_rhs('uint4')};")
                         words = (f"{tmp}.x", f"{tmp}.y", f"{tmp}.z", f"{tmp}.w")
                         for wi, wexpr in enumerate(words):
                             lines.append(f"{pad}float {st.dst_vars[2 * wi]} = {cvt}((unsigned short)({wexpr} & 0xFFFFu));")
                             lines.append(f"{pad}float {st.dst_vars[2 * wi + 1]} = {cvt}((unsigned short)({wexpr} >> 16));")
                     elif st.vec_width == 4:
-                        lines.append(f"{pad}uint2 {tmp} = reinterpret_cast<const uint2*>({st.tensor} + {base})[{vidx}];")
+                        lines.append(f"{pad}uint2 {tmp} = {_vload_rhs('uint2')};")
                         words = (f"{tmp}.x", f"{tmp}.y")
                         for wi, wexpr in enumerate(words):
                             lines.append(f"{pad}float {st.dst_vars[2 * wi]} = {cvt}((unsigned short)({wexpr} & 0xFFFFu));")
                             lines.append(f"{pad}float {st.dst_vars[2 * wi + 1]} = {cvt}((unsigned short)({wexpr} >> 16));")
                     else:
-                        lines.append(f"{pad}unsigned int {tmp} = reinterpret_cast<const unsigned int*>({st.tensor} + {base})[{vidx}];")
+                        lines.append(f"{pad}unsigned int {tmp} = {_vload_rhs('unsigned int')};")
                         lines.append(f"{pad}float {st.dst_vars[0]} = {cvt}((unsigned short)({tmp} & 0xFFFFu));")
                         lines.append(f"{pad}float {st.dst_vars[1]} = {cvt}((unsigned short)({tmp} >> 16));")
                 else:
                     vt = "float4" if st.vec_width == 4 else "float2"
-                    lines.append(f"{pad}{vt} {tmp} = reinterpret_cast<const {vt}*>({st.tensor} + {base})[{vidx}];")
+                    lines.append(f"{pad}{vt} {tmp} = {_vload_rhs(vt)};")
                     comps = ("x", "y", "z", "w")[:st.vec_width]
                     for dv, cc in zip(st.dst_vars, comps):
                         lines.append(f"{pad}float {dv} = {tmp}.{cc};")
@@ -2657,8 +3017,10 @@ def _emit_gpu(
             elif isinstance(st, KMonoidCombine):
                 lines.extend(_emit_monoid_combine_lines(st, pad, smem_offsets, True))
             elif isinstance(st, KWarpReduce):
-                ws = st.warp_size
-                half_ws = ws >> 1
+                red_w = int(getattr(st, "subwarp_width", 0) or 0)
+                if red_w <= 0:
+                    red_w = st.warp_size
+                half_ws = red_w >> 1
                 lines.append(f"{pad}#pragma unroll")
                 lines.append(f"{pad}for (int __off = {half_ws}; __off > 0; __off >>= 1) {{")
                 pos = 0
@@ -2861,6 +3223,13 @@ def _emit_gpu(
                     lines[_li] = lines[_li].replace("__syncthreads();", '__syncthreads(); asm volatile("" ::: "memory");')
     lines.append("}")
     lines.append("")
+    if (not is_tile) and getattr(km, "assumptions", ()):
+        dim_sig_a = ", ".join(f"int {d}" for d in km.dim_args)
+        lines.append(f'extern "C" int bean_{kernel_name}_check_assumptions({dim_sig_a}) {{')
+        lines.extend(_emit_assume_guard_c_lines(km.assumptions, "return -22"))
+        lines.append("  return 0;")
+        lines.append("}")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -2924,6 +3293,10 @@ def _emit_cuda_splitk_workspace_pair(km: KernelModule, kernel_name: str) -> str:
         "}",
         "",
         f'extern "C" int bean_{kernel_name}_launch({", ".join(c_sig_args)}, cudaStream_t stream) {{',
+        *[
+            (f"  if (({d_a} % {int(v_a)}) != 0) return -22;" if op_a == "mod" else f"  if (({d_a}) < {int(v_a)}) return -22;")
+            for d_a, op_a, v_a in getattr(km, "assumptions", ())
+        ],
         f"  unsigned int __smem = {smem_p}u;",
         "  if (__smem > 49152u) {",
         f"    cudaError_t __e = cudaFuncSetAttribute({kernel_name}_partial, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)__smem);",
@@ -3919,6 +4292,11 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
     uses_checked_idiv = _kstmts_uses_checked_idiv(km.body)
     if uses_checked_idiv:
         lines.append("  bool __bean_fault = false;")
+    for d_a, op_a, v_a in getattr(km, "assumptions", ()):
+        if op_a == "mod":
+            lines.append(f"  if (({d_a} % {int(v_a)}) != 0) return;")
+        elif op_a == "ge":
+            lines.append(f"  if (({d_a}) < {int(v_a)}) return;")
     if is_alg:
         lines.append("  if (__budget->start_ns == 0) __budget->start_ns = bean_now_ns();")
 
@@ -4100,6 +4478,24 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
     lines.append(f"  {fn_name}(" + ", ".join(call_args) + ");")
     lines.append("}")
     lines.append("")
+    if getattr(km, "assumptions", ()):
+        lines.append(f'extern "C" int {fn_name}_checked(')
+        lines.append("    " + ",\n    ".join(sig_args) + ")")
+        lines.append("{")
+        for d_a, op_a, v_a in km.assumptions:
+            if op_a == "mod":
+                lines.append(f"  if (({d_a} % {int(v_a)}) != 0) return -22;")
+            elif op_a == "ge":
+                lines.append(f"  if (({d_a}) < {int(v_a)}) return -22;")
+        fwd_args = [p.name for p in km.params] + list(km.dim_args)
+        if is_alg:
+            for o in km.program.oracles:
+                fwd_args.extend([f"{o.name}_fn", f"{o.name}_ctx"])
+            fwd_args.append("__budget")
+        lines.append(f"  {fn_name}({', '.join(fwd_args)});")
+        lines.append("  return 0;")
+        lines.append("}")
+        lines.append("")
     return "\n".join(lines)
 
 
