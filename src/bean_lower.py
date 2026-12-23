@@ -2124,11 +2124,17 @@ def _unwrap_leaf_pars(p0: ParStmt) -> Optional[List[ParStmt]]:
                 chain.append(cur)
                 continue
         break
-    has_nested = any(
-        isinstance(st, ParStmt) or (isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr))
-        for st in cur.body
-    )
-    if has_nested:
+    def _has_nested_par_or_fold(stmts_chk: Sequence[Stmt]) -> bool:
+        for st in stmts_chk:
+            if isinstance(st, ParStmt) or (isinstance(st, LetStmt) and isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr))):
+                return True
+            if isinstance(st, IfStmt) and (_has_nested_par_or_fold(st.then_body) or _has_nested_par_or_fold(st.else_body)):
+                return True
+            if isinstance(st, WhileTileStmt) and _has_nested_par_or_fold(st.body):
+                return True
+        return False
+
+    if _has_nested_par_or_fold(cur.body):
         return None
     if lifted_lets:
         leaf_copy = ParStmt(node_id=cur.node_id, var=cur.var, bound=cur.bound, body=lifted_lets + list(cur.body))
@@ -4188,265 +4194,356 @@ def _lower_row_block(
                     body.append(build_rb_scalar_loop())
 
         else:
-            for st in inner_body:
-                if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
-                    _emit_fold_stmt(st, body)
+            p0_fast_default = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+            _gpu_ic_seq = [0]
 
-                elif isinstance(st, LetStmt):
-                    if _bind_nonscalar_let(st.targets[0], st.rhs, tp, ns):
+            def _next_gpu_ic_tag(prefix: str) -> str:
+                _gpu_ic_seq[0] += 1
+                return f"_{prefix}{_gpu_ic_seq[0]}"
+
+            def _lower_inline_contracts(
+                expr_in: Expr,
+                vmap_in: Dict[str, KExpr],
+                out_s: List[KStmt],
+                fast_m: bool = p0_fast_default,
+                tag: str = "",
+                ns_in: Optional[_NonScalarEnv] = None,
+            ) -> Dict[str, KExpr]:
+                cmap_out: Dict[str, KExpr] = {}
+                for c_e in find_contracts_in_expr(expr_in):
+                    if c_e.node_id in cmap_out:
                         continue
-                    p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
-                    rhs_res = _resolve_nonscalar_expr(st.rhs, tp, ns)
-                    dt = _infer_ml_scalar_dtype(rhs_res, tp)
-                    if can_subwarp and _expr_has_index(rhs_res):
-                        def_lit = KLit(0, "i32") if dt == "i32" else (KLit(False, "bool") if dt == "bool" else KLit(0.0, "f32"))
-                        body.append(KDeclScalar(st.targets[0], dt, def_lit))
-                        body.append(KIf(
-                            KVar("_row_valid"), uniformity="laneVarying",
-                            then_body=[KAssign(KVar(st.targets[0]), _lower_expr(rhs_res, tp, {}, {}, p0_fast))],
+                    ci_c = tp.contracts[c_e.node_id]
+                    d_nm = f"_dot_{c_e.node_id}{tag}"
+                    if ci_c.is_sp24 or ci_c.has_operand_view or ci_c.has_sub_k or ci_c.has_k_gather:
+                        out_s.extend(_emit_v052_scalar_contract_stmts(
+                            c_e, ci_c, tp, vmap_in, d_nm, fast_m, ns=ns_in, loop_suffix=tag,
                         ))
-                    else:
-                        body.append(KDeclScalar(st.targets[0], dt, _lower_expr(rhs_res, tp, {}, {}, p0_fast)))
+                        cmap_out[c_e.node_id] = KVar(d_nm)
+                        continue
+                    out_s.append(KDeclScalar(d_nm, "f32", KLit(0.0, "f32")))
+                    l_pref_e = [_resolve_nonscalar_expr(ix, tp, ns_in) for ix in ci_c.lhs_prefix_exprs] if ns_in is not None else ci_c.lhs_prefix_exprs
+                    r_pref_e = [_resolve_nonscalar_expr(ix, tp, ns_in) for ix in ci_c.rhs_prefix_exprs] if ns_in is not None else ci_c.rhs_prefix_exprs
+                    l_pref = _lower_prefix_kexprs(l_pref_e, tp, vmap_in, fast_m)
+                    r_pref = _lower_prefix_kexprs(r_pref_e, tp, vmap_in, fast_m)
+                    kk_v = f"_kk_{c_e.node_id}{tag}"
+                    l_off = _u64_offset_with_k(tp.input_map[ci_c.lhs_tensor].shape, l_pref, ci_c.lhs_k_axis_resolved, KVar(kk_v))
+                    r_off = _u64_offset_with_k(tp.input_map[ci_c.rhs_tensor].shape, r_pref, ci_c.rhs_k_axis_resolved, KVar(kk_v))
+                    out_s.append(KLoop(kk_v, KLit(0, "i32"), _k_dim_kexpr(ci_c.k_dim), KLit(1, "i32"), [
+                        KAssign(KVar(d_nm), KFma(
+                            KLoadGmem(ci_c.lhs_tensor, l_off, dtype=tp.input_map[ci_c.lhs_tensor].dtype),
+                            KLoadGmem(ci_c.rhs_tensor, r_off, dtype=tp.input_map[ci_c.rhs_tensor].dtype),
+                            KVar(d_nm),
+                        )),
+                    ], unroll=4, dot_k_chunk=1))
+                    cmap_out[c_e.node_id] = KVar(d_nm)
+                return cmap_out
 
-                elif isinstance(st, ParStmt):
-                    # Inner 1D parallel loop (e.g. pointwise epilogue over D / M / Dh)
-                    col_var = st.var
-                    col_bound = st.bound
-                    vec_w = int(sched.get(f"{st.node_id}.vec_width", 1))
-                    unroll = int(sched.get(f"{st.node_id}.unroll", 1))
-                    fast_math = sched.get(f"{st.node_id}.math_mode", "ieee") == "fast"
+            def _lower_outer_stmts_gpu(stmts_in: List[Stmt], out_s: List[KStmt], in_row_valid_guard: bool = False) -> None:
+                for st in stmts_in:
+                    if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+                        _emit_fold_stmt(st, out_s)
 
-                    def _lower_inline_contracts(expr_in: Expr, vmap_in: Dict[str, KExpr], out_s: List[KStmt], tag: str = "") -> Dict[str, KExpr]:
-                        cmap_out: Dict[str, KExpr] = {}
-                        for c_e in find_contracts_in_expr(expr_in):
-                            if c_e.node_id in cmap_out:
-                                continue
-                            ci_c = tp.contracts[c_e.node_id]
-                            d_nm = f"_dot_{c_e.node_id}{tag}"
-                            if ci_c.is_sp24 or ci_c.has_operand_view or ci_c.has_sub_k or ci_c.has_k_gather:
-                                out_s.extend(_emit_v052_scalar_contract_stmts(
-                                    c_e, ci_c, tp, vmap_in, d_nm, fast_math, loop_suffix=tag,
-                                ))
-                                cmap_out[c_e.node_id] = KVar(d_nm)
-                                continue
-                            out_s.append(KDeclScalar(d_nm, "f32", KLit(0.0, "f32")))
-                            l_pref = _lower_prefix_kexprs(ci_c.lhs_prefix_exprs, tp, vmap_in, fast_math)
-                            r_pref = _lower_prefix_kexprs(ci_c.rhs_prefix_exprs, tp, vmap_in, fast_math)
-                            l_off = _u64_offset_with_k(tp.input_map[ci_c.lhs_tensor].shape, l_pref, ci_c.lhs_k_axis_resolved, KVar("_kk"))
-                            r_off = _u64_offset_with_k(tp.input_map[ci_c.rhs_tensor].shape, r_pref, ci_c.rhs_k_axis_resolved, KVar("_kk"))
-                            out_s.append(KLoop("_kk", KLit(0, "i32"), _k_dim_kexpr(ci_c.k_dim), KLit(1, "i32"), [
-                                KAssign(KVar(d_nm), KFma(
-                                    KLoadGmem(ci_c.lhs_tensor, l_off, dtype=tp.input_map[ci_c.lhs_tensor].dtype),
-                                    KLoadGmem(ci_c.rhs_tensor, r_off, dtype=tp.input_map[ci_c.rhs_tensor].dtype),
-                                    KVar(d_nm),
-                                )),
-                            ], unroll=4, dot_k_chunk=1))
-                            cmap_out[c_e.node_id] = KVar(d_nm)
-                        return cmap_out
-
-                    def build_inner_iter(idx_expr: KExpr, vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
-                                         collect_store: Optional[Dict[Tuple[str, Tuple[str, ...]], List[KExpr]]] = None,
-                                         lane_tag: str = "") -> List[KStmt]:
-                        sub: List[KStmt] = []
-                        vmap: Dict[str, KExpr] = {col_var: idx_expr}
-                        in_ns = ns.copy()
-                        for ist in st.body:
-                            if isinstance(ist, LetStmt):
-                                if _bind_nonscalar_let(ist.targets[0], ist.rhs, tp, in_ns):
-                                    continue
-                                irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
-                                cmap_i = _lower_inline_contracts(irhs, vmap, sub, lane_tag)
-                                vname = f"{ist.targets[0]}{lane_tag}"
-                                dt = _infer_ml_scalar_dtype(irhs, tp)
-                                sub.append(KDeclScalar(vname, dt,
-                                                       _lower_expr(irhs, tp, vmap, cmap_i, fast_math, vec_subst)))
-                                if lane_tag:
-                                    vmap[ist.targets[0]] = KVar(vname)
-                            elif isinstance(ist, StoreStmt):
-                                irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
-                                cmap_i = _lower_inline_contracts(irhs, vmap, sub, lane_tag)
-                                op = tp.output_map[ist.target]
-                                val = (
-                                    _lower_int_expr(irhs, tp, vmap, cmap_i, fast_math, vec_subst)
-                                    if op.dtype == "i32" and (_is_int_expr(irhs, tp) or _exact_i32_lit(irhs) is not None)
-                                    else _lower_expr(irhs, tp, vmap, cmap_i, fast_math, vec_subst)
-                                )
-                                keys = tuple(_idx_key(ix) for ix in ist.indices)
-                                if collect_store is not None and not ist.is_atomic and (ist.target, keys) in collect_store:
-                                    collect_store[(ist.target, keys)].append(val)
-                                else:
-                                    kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, in_ns), tp, vmap, cmap_i, fast_math, vec_subst) for ix in ist.indices]
-                                    sub.append(KStoreGmem(
-                                        tensor=ist.target, offset_u64=_u64_offset(op.shape, kidxs),
-                                        val=val, dtype=op.dtype, is_atomic=ist.is_atomic,
-                                        ownership=OutputOwnership("row_1d_threads", blk, 1, 1, blk, ist.is_atomic),
-                                    ))
-                        return sub
-
-                    has_in_contracts = bool(find_contracts_in_stmt(st))
-                    has_in_wlut = _stmts_has_warp_lut(st.body) or any(isinstance(x, (WhileTileStmt, IfStmt)) for x in st.body)
-                    par_start_k = KVar("_sub_lane") if can_subwarp else KVar("tid")
-                    par_step_n = req_subwarp if can_subwarp else blk
-                    vec_info = (
-                        (
-                            _collect_stmts_contiguous_accesses_nd(st.body, outer_var_set, col_var, tp)
-                            if can_subwarp else _collect_stmts_contiguous_accesses(st.body, row_var, col_var, tp)
-                        )
-                        if ((is_1d_outer or can_subwarp) and vec_w in (2, 4, 8) and ns.is_empty() and not has_in_contracts and not has_in_wlut)
-                        else None
-                    )
-                    par_work: List[KStmt] = []
-                    if vec_info is not None and (vec_info[0] or vec_info[1]) and _can_vec_width(tp, vec_info[0] + vec_info[1], vec_w):
-                        in_acc, out_acc = vec_info
-                        guard_name = f"al_{st.node_id}_{vec_w}"
-                        vec_shift = vec_w.bit_length() - 1
-                        al_cond = (
-                            _build_vec_align_cond_nd(tp, in_acc + out_acc, col_bound, vec_w)
-                            if can_subwarp else _build_vec_align_cond(tp, in_acc + out_acc, KVar(f"(u64){row_var}"), col_bound, vec_w)
-                        )
-                        body.append(KDeclScalar(guard_name, "bool", al_cond))
-
-                        vec_body: List[KStmt] = []
-                        lane_maps = [{} for _ in range(vec_w)]
-                        for a_idx, (tname, keys) in enumerate(in_acc):
-                            base_off = (
-                                _tensor_row_base_u64_nd(tname, keys, tp)
-                                if can_subwarp else _tensor_row_base_u64(tname, keys, row_var, col_bound)
+                    elif isinstance(st, LetStmt):
+                        if _bind_nonscalar_let(st.targets[0], st.rhs, tp, ns):
+                            continue
+                        p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+                        rhs_res = _resolve_nonscalar_expr(st.rhs, tp, ns)
+                        dt = _infer_ml_scalar_dtype(rhs_res, tp)
+                        has_c_let = bool(find_contracts_in_expr(rhs_res))
+                        if can_subwarp and not in_row_valid_guard and (_expr_has_index(rhs_res) or has_c_let):
+                            def_lit = (
+                                KLit(0, "i32") if dt == "i32"
+                                else (KLit(0, "u32") if dt == "u32" else (KLit(False, "bool") if dt == "bool" else KLit(0.0, "f32")))
                             )
-                            dst_names = [f"vi_{st.node_id}_{a_idx}_{l}" for l in range(vec_w)]
-                            vec_body.append(KVecLoadPack(
-                                tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{st.node_id}"),
-                                vec_width=vec_w, dst_vars=dst_names, aligned_guard=guard_name,
-                                dtype=_tensor_dtype(tname, tp),
+                            out_s.append(KDeclScalar(st.targets[0], dt, def_lit))
+                            let_then: List[KStmt] = []
+                            cmap_o = _lower_inline_contracts(rhs_res, {}, let_then, p0_fast, tag=_next_gpu_ic_tag("o"), ns_in=ns)
+                            rhs_k = (
+                                _lower_int_expr(rhs_res, tp, {}, cmap_o, p0_fast)
+                                if dt in ("i32", "u32") and (_is_int_expr(rhs_res, tp) or _exact_i32_lit(rhs_res) is not None)
+                                else _lower_expr(rhs_res, tp, {}, cmap_o, p0_fast)
+                            )
+                            let_then.append(KAssign(KVar(st.targets[0]), rhs_k))
+                            out_s.append(KIf(
+                                KVar("_row_valid"), uniformity="laneVarying",
+                                then_body=let_then,
                             ))
+                        else:
+                            cmap_o = _lower_inline_contracts(rhs_res, {}, out_s, p0_fast, tag=_next_gpu_ic_tag("o"), ns_in=ns)
+                            rhs_k = (
+                                _lower_int_expr(rhs_res, tp, {}, cmap_o, p0_fast)
+                                if dt in ("i32", "u32") and (_is_int_expr(rhs_res, tp) or _exact_i32_lit(rhs_res) is not None)
+                                else _lower_expr(rhs_res, tp, {}, cmap_o, p0_fast)
+                            )
+                            out_s.append(KDeclScalar(st.targets[0], dt, rhs_k))
+
+                    elif isinstance(st, ParStmt):
+                        # Inner 1D parallel loop (e.g. pointwise epilogue over D / M / Dh)
+                        col_var = st.var
+                        col_bound = st.bound
+                        vec_w = int(sched.get(f"{st.node_id}.vec_width", 1))
+                        unroll = int(sched.get(f"{st.node_id}.unroll", 1))
+                        fast_math = sched.get(f"{st.node_id}.math_mode", "ieee") == "fast"
+
+                        def build_inner_iter(idx_expr: KExpr, vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
+                                             collect_store: Optional[Dict[Tuple[str, Tuple[str, ...]], List[KExpr]]] = None,
+                                             lane_tag: str = "") -> List[KStmt]:
+                            sub: List[KStmt] = []
+                            vmap: Dict[str, KExpr] = {col_var: idx_expr}
+                            in_ns = ns.copy()
+
+                            def _emit_inner_stmts(ist_list: List[Stmt], dst_s: List[KStmt], cur_vmap: Dict[str, KExpr]) -> None:
+                                for ist in ist_list:
+                                    if isinstance(ist, LetStmt):
+                                        if _bind_nonscalar_let(ist.targets[0], ist.rhs, tp, in_ns):
+                                            continue
+                                        irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
+                                        cmap_i = _lower_inline_contracts(irhs, cur_vmap, dst_s, fast_math, lane_tag + _next_gpu_ic_tag("il"), ns_in=in_ns)
+                                        vname = f"{ist.targets[0]}{lane_tag}"
+                                        dt = _infer_ml_scalar_dtype(irhs, tp)
+                                        dst_s.append(KDeclScalar(vname, dt,
+                                                               _lower_expr(irhs, tp, cur_vmap, cmap_i, fast_math, vec_subst)))
+                                        if lane_tag:
+                                            cur_vmap[ist.targets[0]] = KVar(vname)
+                                    elif isinstance(ist, StoreStmt):
+                                        irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
+                                        cmap_i = _lower_inline_contracts(irhs, cur_vmap, dst_s, fast_math, lane_tag + _next_gpu_ic_tag("is"), ns_in=in_ns)
+                                        op = tp.output_map[ist.target]
+                                        val = (
+                                            _lower_int_expr(irhs, tp, cur_vmap, cmap_i, fast_math, vec_subst)
+                                            if op.dtype in ("i32", "u32") and (_is_int_expr(irhs, tp) or _exact_i32_lit(irhs) is not None)
+                                            else _lower_expr(irhs, tp, cur_vmap, cmap_i, fast_math, vec_subst)
+                                        )
+                                        keys = tuple(_idx_key(ix) for ix in ist.indices)
+                                        if collect_store is not None and not ist.is_atomic and (ist.target, keys) in collect_store:
+                                            collect_store[(ist.target, keys)].append(val)
+                                        else:
+                                            kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, in_ns), tp, cur_vmap, cmap_i, fast_math, vec_subst) for ix in ist.indices]
+                                            dst_s.append(KStoreGmem(
+                                                tensor=ist.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                                val=val, dtype=op.dtype, is_atomic=ist.is_atomic,
+                                                ownership=OutputOwnership("row_1d_threads", blk, 1, 1, blk, ist.is_atomic),
+                                            ))
+                                    elif isinstance(ist, IfStmt):
+                                        icond_r = _resolve_nonscalar_expr(ist.cond, tp, in_ns)
+                                        cmap_ic = _lower_inline_contracts(icond_r, cur_vmap, dst_s, fast_math, lane_tag + _next_gpu_ic_tag("iif"), ns_in=in_ns)
+                                        icond_k = _lower_expr(icond_r, tp, cur_vmap, cmap_ic, fast_math, vec_subst)
+                                        t_sub: List[KStmt] = []
+                                        e_sub: List[KStmt] = []
+                                        _emit_inner_stmts(ist.then_body, t_sub, dict(cur_vmap))
+                                        _emit_inner_stmts(ist.else_body, e_sub, dict(cur_vmap))
+                                        dst_s.append(KIf(icond_k, uniformity="laneVarying", then_body=t_sub, else_body=e_sub))
+                                    elif isinstance(ist, ParStmt):
+                                        p_sub: List[KStmt] = []
+                                        p_vm = dict(cur_vmap)
+                                        p_vm[ist.var] = KVar(ist.var)
+                                        _emit_inner_stmts(ist.body, p_sub, p_vm)
+                                        dst_s.append(KLoop(
+                                            var=ist.var, start=KLit(0, "i32"), end=KVar(ist.bound), step=KLit(1, "i32"),
+                                            body=p_sub, unroll=1,
+                                        ))
+
+                            _emit_inner_stmts(st.body, sub, vmap)
+                            return sub
+
+                        has_in_contracts = bool(find_contracts_in_stmt(st))
+                        has_in_wlut = _stmts_has_warp_lut(st.body) or any(isinstance(x, (WhileTileStmt, IfStmt)) for x in st.body)
+                        par_start_k = KVar("_sub_lane") if can_subwarp else KVar("tid")
+                        par_step_n = req_subwarp if can_subwarp else blk
+                        vec_info = (
+                            (
+                                _collect_stmts_contiguous_accesses_nd(st.body, outer_var_set, col_var, tp)
+                                if can_subwarp else _collect_stmts_contiguous_accesses(st.body, row_var, col_var, tp)
+                            )
+                            if ((is_1d_outer or can_subwarp) and vec_w in (2, 4, 8) and ns.is_empty() and not has_in_contracts and not has_in_wlut)
+                            else None
+                        )
+                        par_work: List[KStmt] = []
+                        if vec_info is not None and (vec_info[0] or vec_info[1]) and _can_vec_width(tp, vec_info[0] + vec_info[1], vec_w):
+                            in_acc, out_acc = vec_info
+                            guard_name = f"al_{st.node_id}_{vec_w}"
+                            vec_shift = vec_w.bit_length() - 1
+                            al_cond = (
+                                _build_vec_align_cond_nd(tp, in_acc + out_acc, col_bound, vec_w)
+                                if can_subwarp else _build_vec_align_cond(tp, in_acc + out_acc, KVar(f"(u64){row_var}"), col_bound, vec_w)
+                            )
+                            out_s.append(KDeclScalar(guard_name, "bool", al_cond))
+
+                            vec_body: List[KStmt] = []
+                            lane_maps = [{} for _ in range(vec_w)]
+                            for a_idx, (tname, keys) in enumerate(in_acc):
+                                base_off = (
+                                    _tensor_row_base_u64_nd(tname, keys, tp)
+                                    if can_subwarp else _tensor_row_base_u64(tname, keys, row_var, col_bound)
+                                )
+                                dst_names = [f"vi_{st.node_id}_{a_idx}_{l}" for l in range(vec_w)]
+                                vec_body.append(KVecLoadPack(
+                                    tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{st.node_id}"),
+                                    vec_width=vec_w, dst_vars=dst_names, aligned_guard=guard_name,
+                                    dtype=_tensor_dtype(tname, tp),
+                                ))
+                                for l in range(vec_w):
+                                    lane_maps[l][(tname, keys)] = KVar(dst_names[l])
+
+                            out_collect: Dict[Tuple[str, Tuple[str, ...]], List[KExpr]] = {k: [] for k in out_acc}
                             for l in range(vec_w):
-                                lane_maps[l][(tname, keys)] = KVar(dst_names[l])
+                                idx_l = KBinOp("+", KBinOp("*", KVar(f"vidx_{st.node_id}"), KLit(vec_w, "i32")), KLit(l, "i32"))
+                                vec_body.extend(build_inner_iter(idx_l, lane_maps[l], out_collect, lane_tag=f"_l{l}"))
+                            for (tname, keys), vals in out_collect.items():
+                                base_off = (
+                                    _tensor_row_base_u64_nd(tname, keys, tp)
+                                    if can_subwarp else _tensor_row_base_u64(tname, keys, row_var, col_bound)
+                                )
+                                vec_body.append(KVecStorePack(
+                                    tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{st.node_id}"),
+                                    vec_width=vec_w, vals=vals, aligned_guard=guard_name,
+                                    ownership=OutputOwnership("row_1d_threads", par_step_n, vec_w, 1, par_step_n * vec_w, False),
+                                    dtype=_tensor_dtype(tname, tp),
+                                ))
 
-                        out_collect: Dict[Tuple[str, Tuple[str, ...]], List[KExpr]] = {k: [] for k in out_acc}
-                        for l in range(vec_w):
-                            idx_l = KBinOp("+", KBinOp("*", KVar(f"vidx_{st.node_id}"), KLit(vec_w, "i32")), KLit(l, "i32"))
-                            vec_body.extend(build_inner_iter(idx_l, lane_maps[l], out_collect, lane_tag=f"_l{l}"))
-                        for (tname, keys), vals in out_collect.items():
-                            base_off = (
-                                _tensor_row_base_u64_nd(tname, keys, tp)
-                                if can_subwarp else _tensor_row_base_u64(tname, keys, row_var, col_bound)
+                            vec_loop = KLoop(
+                                var=f"vidx_{st.node_id}", start=par_start_k,
+                                end=KBinOp(">>", KVar(col_bound), KLit(vec_shift, "i32")),
+                                step=KLit(par_step_n, "i32"), body=vec_body, unroll=unroll,
                             )
-                            vec_body.append(KVecStorePack(
-                                tensor=tname, base_offset_u64=base_off, vec_idx=KVar(f"vidx_{st.node_id}"),
-                                vec_width=vec_w, vals=vals, aligned_guard=guard_name,
-                                ownership=OutputOwnership("row_1d_threads", par_step_n, vec_w, 1, par_step_n * vec_w, False),
-                                dtype=_tensor_dtype(tname, tp),
+                            scalar_loop = KLoop(
+                                var=col_var, start=par_start_k, end=KVar(col_bound), step=KLit(par_step_n, "i32"),
+                                body=build_inner_iter(KVar(col_var)), unroll=unroll,
+                            )
+                            par_work.append(KIf(KVar(guard_name), uniformity="ctaUniform", then_body=[vec_loop], else_body=[scalar_loop]))
+                        else:
+                            par_work.append(KLoop(
+                                var=col_var, start=par_start_k, end=KVar(col_bound), step=KLit(par_step_n, "i32"),
+                                body=build_inner_iter(KVar(col_var)), unroll=unroll,
                             ))
+                        if can_subwarp and not in_row_valid_guard:
+                            out_s.append(KIf(KVar("_row_valid"), uniformity="laneVarying", then_body=par_work))
+                        else:
+                            out_s.extend(par_work)
 
-                        vec_loop = KLoop(
-                            var=f"vidx_{st.node_id}", start=par_start_k,
-                            end=KBinOp(">>", KVar(col_bound), KLit(vec_shift, "i32")),
-                            step=KLit(par_step_n, "i32"), body=vec_body, unroll=unroll,
+                    elif isinstance(st, StoreStmt):
+                        p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+                        op = tp.output_map[st.target]
+                        srhs = _resolve_nonscalar_expr(st.rhs, tp, ns)
+                        store_work: List[KStmt] = []
+                        cmap_s = _lower_inline_contracts(srhs, {}, store_work, p0_fast, tag=_next_gpu_ic_tag("s"), ns_in=ns)
+                        kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, cmap_s, p0_fast) for ix in st.indices]
+                        sval = (
+                            _lower_int_expr(srhs, tp, {}, cmap_s, p0_fast)
+                            if op.dtype in ("i32", "u32") and (_is_int_expr(srhs, tp) or _exact_i32_lit(srhs) is not None)
+                            else _lower_expr(srhs, tp, {}, cmap_s, p0_fast)
                         )
-                        scalar_loop = KLoop(
-                            var=col_var, start=par_start_k, end=KVar(col_bound), step=KLit(par_step_n, "i32"),
-                            body=build_inner_iter(KVar(col_var)), unroll=unroll,
+                        store_work.append(KStoreGmem(
+                            tensor=st.target, offset_u64=_u64_offset(op.shape, kidxs),
+                            val=sval,
+                            dtype=op.dtype, is_atomic=st.is_atomic,
+                            ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
+                        ))
+                        if can_subwarp:
+                            leader_c = (
+                                KBinOp("==", KVar("_sub_lane"), KLit(0, "i32"))
+                                if in_row_valid_guard
+                                else KBinOp("&&", KVar("_row_valid"), KBinOp("==", KVar("_sub_lane"), KLit(0, "i32")))
+                            )
+                            out_s.append(KIf(leader_c, uniformity="laneVarying", then_body=store_work))
+                        else:
+                            out_s.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=store_work))
+
+                    elif isinstance(st, IfStmt):
+                        p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+                        cond_res = _resolve_nonscalar_expr(st.cond, tp, ns)
+                        if_work: List[KStmt] = []
+                        cmap_c = _lower_inline_contracts(cond_res, {}, if_work, p0_fast, tag=_next_gpu_ic_tag("if"), ns_in=ns)
+                        cond_k = _lower_expr(cond_res, tp, {}, cmap_c, p0_fast)
+                        then_s: List[KStmt] = []
+                        else_s: List[KStmt] = []
+                        will_guard = bool(can_subwarp and not in_row_valid_guard)
+                        _lower_outer_stmts_gpu(st.then_body, then_s, in_row_valid_guard=(in_row_valid_guard or will_guard))
+                        _lower_outer_stmts_gpu(st.else_body, else_s, in_row_valid_guard=(in_row_valid_guard or will_guard))
+                        if_work.append(KIf(cond_k, uniformity="laneVarying", then_body=then_s, else_body=else_s))
+                        if will_guard:
+                            out_s.append(KIf(KVar("_row_valid"), uniformity="laneVarying", then_body=if_work))
+                        else:
+                            out_s.extend(if_work)
+
+                    elif isinstance(st, WhileTileStmt):
+                        p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+                        leader_cond = (
+                            (
+                                KBinOp("==", KVar("_sub_lane"), KLit(0, "i32"))
+                                if in_row_valid_guard
+                                else KBinOp("&&", KVar("_row_valid"), KBinOp("==", KVar("_sub_lane"), KLit(0, "i32")))
+                            )
+                            if can_subwarp
+                            else KBinOp("==", KVar("tid"), KLit(0, "i32"))
                         )
-                        par_work.append(KIf(KVar(guard_name), uniformity="ctaUniform", then_body=[vec_loop], else_body=[scalar_loop]))
-                    else:
-                        par_work.append(KLoop(
-                            var=col_var, start=par_start_k, end=KVar(col_bound), step=KLit(par_step_n, "i32"),
-                            body=build_inner_iter(KVar(col_var)), unroll=unroll,
-                        ))
-                    if can_subwarp:
-                        body.append(KIf(KVar("_row_valid"), uniformity="laneVarying", then_body=par_work))
-                    else:
-                        body.extend(par_work)
+                        def _lower_row_wt_stmts(wst_list: List[Stmt], vm: Dict[str, KExpr], ivs_w: Set[str]) -> List[KStmt]:
+                            wout: List[KStmt] = []
+                            wvm = dict(vm)
+                            wivs = set(ivs_w)
+                            for wst in wst_list:
+                                if isinstance(wst, LetStmt):
+                                    wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
+                                    cmap_w = _lower_inline_contracts(wrhs, wvm, wout, p0_fast, tag=_next_gpu_ic_tag("w"), ns_in=ns)
+                                    wdt = _infer_ml_scalar_dtype(wrhs, tp, int_vars=wivs)
+                                    kw = (
+                                        _lower_int_expr(wrhs, tp, wvm, cmap_w, p0_fast, int_vars=wivs)
+                                        if wdt in ("i32", "u32")
+                                        else _lower_expr(wrhs, tp, wvm, cmap_w, p0_fast, int_vars=wivs)
+                                    )
+                                    wout.append(KDeclScalar(wst.targets[0], wdt, kw))
+                                    if wdt in ("i32", "u32"):
+                                        wivs.add(wst.targets[0])
+                                elif isinstance(wst, StoreStmt):
+                                    op = tp.output_map[wst.target]
+                                    wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
+                                    wstore_b: List[KStmt] = []
+                                    cmap_w = _lower_inline_contracts(wrhs, wvm, wstore_b, p0_fast, tag=_next_gpu_ic_tag("ws"), ns_in=ns)
+                                    kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, wvm, cmap_w, p0_fast, int_vars=wivs) for ix in wst.indices]
+                                    wval = (
+                                        _lower_int_expr(wrhs, tp, wvm, cmap_w, p0_fast, int_vars=wivs)
+                                        if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp, wivs) or _exact_i32_lit(wrhs) is not None)
+                                        else _lower_expr(wrhs, tp, wvm, cmap_w, p0_fast, int_vars=wivs)
+                                    )
+                                    wstore_b.append(KStoreGmem(
+                                        tensor=wst.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                        val=wval, dtype=op.dtype, is_atomic=wst.is_atomic,
+                                        ownership=OutputOwnership("row_leader", 1, 1, 1, 1, wst.is_atomic),
+                                    ))
+                                    wout.append(KIf(leader_cond, uniformity="laneVarying", then_body=wstore_b))
+                                elif isinstance(wst, WhileTileStmt):
+                                    wout.extend(_lower_while_tile_kstmts(
+                                        wst, tp, wvm, wivs,
+                                        lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
+                                        lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
+                                        _lower_row_wt_stmts,
+                                    ))
+                                elif isinstance(wst, IfStmt):
+                                    wcond_r = _resolve_nonscalar_expr(wst.cond, tp, ns)
+                                    cmap_wc = _lower_inline_contracts(wcond_r, wvm, wout, p0_fast, tag=_next_gpu_ic_tag("wif"), ns_in=ns)
+                                    wcond = _lower_expr(wcond_r, tp, wvm, cmap_wc, p0_fast, int_vars=wivs)
+                                    wout.append(KIf(
+                                        wcond, uniformity="laneVarying",
+                                        then_body=_lower_row_wt_stmts(wst.then_body, wvm, wivs),
+                                        else_body=_lower_row_wt_stmts(wst.else_body, wvm, wivs),
+                                    ))
+                            return wout
+                        wt_stmts = _lower_while_tile_kstmts(
+                            st, tp, {}, _collect_prog_int_vars(tp),
+                            lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
+                            lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
+                            _lower_row_wt_stmts,
+                        )
+                        if st.carry_inits:
+                            if can_subwarp and not in_row_valid_guard:
+                                out_s.append(KIf(KVar("_row_valid"), uniformity="laneVarying", then_body=wt_stmts))
+                            else:
+                                out_s.extend(wt_stmts)
+                        else:
+                            out_s.append(KIf(leader_cond, uniformity="laneVarying", then_body=wt_stmts))
 
-                elif isinstance(st, StoreStmt):
-                    p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
-                    op = tp.output_map[st.target]
-                    kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, {}, p0_fast) for ix in st.indices]
-                    srhs = _resolve_nonscalar_expr(st.rhs, tp, ns)
-                    sval = (
-                        _lower_int_expr(srhs, tp, {}, {}, p0_fast)
-                        if op.dtype == "i32" and (_is_int_expr(srhs, tp) or _exact_i32_lit(srhs) is not None)
-                        else _lower_expr(srhs, tp, {}, {}, p0_fast)
-                    )
-                    store_stmt = KStoreGmem(
-                        tensor=st.target, offset_u64=_u64_offset(op.shape, kidxs),
-                        val=sval,
-                        dtype=op.dtype, is_atomic=st.is_atomic,
-                        ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
-                    )
-                    if can_subwarp:
-                        body.append(KIf(
-                            KBinOp("&&", KVar("_row_valid"), KBinOp("==", KVar("_sub_lane"), KLit(0, "i32"))),
-                            uniformity="laneVarying",
-                            then_body=[store_stmt],
-                        ))
-                    else:
-                        body.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=[store_stmt]))
-
-                elif isinstance(st, WhileTileStmt):
-                    p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
-                    leader_cond = (
-                        KBinOp("&&", KVar("_row_valid"), KBinOp("==", KVar("_sub_lane"), KLit(0, "i32")))
-                        if can_subwarp
-                        else KBinOp("==", KVar("tid"), KLit(0, "i32"))
-                    )
-                    def _lower_row_wt_stmts(wst_list: List[Stmt], vm: Dict[str, KExpr], ivs_w: Set[str]) -> List[KStmt]:
-                        wout: List[KStmt] = []
-                        wvm = dict(vm)
-                        wivs = set(ivs_w)
-                        for wst in wst_list:
-                            if isinstance(wst, LetStmt):
-                                wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
-                                wdt = _infer_ml_scalar_dtype(wrhs, tp, int_vars=wivs)
-                                kw = (
-                                    _lower_int_expr(wrhs, tp, wvm, {}, p0_fast, int_vars=wivs)
-                                    if wdt in ("i32", "u32")
-                                    else _lower_expr(wrhs, tp, wvm, {}, p0_fast, int_vars=wivs)
-                                )
-                                wout.append(KDeclScalar(wst.targets[0], wdt, kw))
-                                if wdt in ("i32", "u32"):
-                                    wivs.add(wst.targets[0])
-                            elif isinstance(wst, StoreStmt):
-                                op = tp.output_map[wst.target]
-                                kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, wvm, {}, p0_fast, int_vars=wivs) for ix in wst.indices]
-                                wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
-                                wval = (
-                                    _lower_int_expr(wrhs, tp, wvm, {}, p0_fast, int_vars=wivs)
-                                    if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp, wivs) or _exact_i32_lit(wrhs) is not None)
-                                    else _lower_expr(wrhs, tp, wvm, {}, p0_fast, int_vars=wivs)
-                                )
-                                gstore = KStoreGmem(
-                                    tensor=wst.target, offset_u64=_u64_offset(op.shape, kidxs),
-                                    val=wval, dtype=op.dtype, is_atomic=wst.is_atomic,
-                                    ownership=OutputOwnership("row_leader", 1, 1, 1, 1, wst.is_atomic),
-                                )
-                                wout.append(KIf(leader_cond, uniformity="laneVarying", then_body=[gstore]))
-                            elif isinstance(wst, WhileTileStmt):
-                                wout.extend(_lower_while_tile_kstmts(
-                                    wst, tp, wvm, wivs,
-                                    lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
-                                    lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
-                                    _lower_row_wt_stmts,
-                                ))
-                            elif isinstance(wst, IfStmt):
-                                wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, wvm, {}, p0_fast, int_vars=wivs)
-                                wout.append(KIf(
-                                    wcond, uniformity="laneVarying",
-                                    then_body=_lower_row_wt_stmts(wst.then_body, wvm, wivs),
-                                    else_body=_lower_row_wt_stmts(wst.else_body, wvm, wivs),
-                                ))
-                        return wout
-                    wt_stmts = _lower_while_tile_kstmts(
-                        st, tp, {}, _collect_prog_int_vars(tp),
-                        lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
-                        lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
-                        _lower_row_wt_stmts,
-                    )
-                    if st.carry_inits:
-                        # All lanes in row compute scalar carries in registers so post-loop stores/pars see them directly!
-                        body.extend(wt_stmts)
-                    else:
-                        body.append(KIf(leader_cond, uniformity="laneVarying", then_body=wt_stmts))
+            _lower_outer_stmts_gpu(inner_body, body)
 
         body = _sink_tid0_only_loads(body)
 
@@ -4489,6 +4586,203 @@ def _lower_row_block(
             )
         row_body: List[KStmt] = []
         local_arr_subst: Dict[Tuple[str, Tuple[str, ...]], KExpr] = {}
+        _cpu_ic_seq = [0]
+
+        def _next_cpu_ic_tag(prefix: str) -> str:
+            _cpu_ic_seq[0] += 1
+            return f"_{prefix}{_cpu_ic_seq[0]}"
+
+        def _lower_inline_contracts_cpu(
+            expr_in: Expr,
+            out_s: List[KStmt],
+            vmap_in: Optional[Dict[str, KExpr]] = None,
+            ns_in: Optional[_NonScalarEnv] = None,
+            tag: str = "",
+        ) -> Dict[str, KExpr]:
+            vm = vmap_in if vmap_in is not None else {}
+            cmap_out: Dict[str, KExpr] = {}
+            for c_e in find_contracts_in_expr(expr_in):
+                if c_e.node_id in cmap_out:
+                    continue
+                ci_c = tp.contracts[c_e.node_id]
+                d_nm = f"_dot_{c_e.node_id}{tag}"
+                if ci_c.is_sp24 or ci_c.has_operand_view or ci_c.has_sub_k or ci_c.has_k_gather:
+                    out_s.extend(_emit_v052_scalar_contract_stmts(
+                        c_e, ci_c, tp, vm, d_nm, False, ns=ns_in, loop_suffix=tag,
+                    ))
+                    cmap_out[c_e.node_id] = KVar(d_nm)
+                    continue
+                out_s.append(KDeclScalar(d_nm, "f32", KLit(0.0, "f32")))
+                l_pref_e = [_resolve_nonscalar_expr(ix, tp, ns_in) for ix in ci_c.lhs_prefix_exprs] if ns_in is not None else ci_c.lhs_prefix_exprs
+                r_pref_e = [_resolve_nonscalar_expr(ix, tp, ns_in) for ix in ci_c.rhs_prefix_exprs] if ns_in is not None else ci_c.rhs_prefix_exprs
+                l_pref = _lower_prefix_kexprs(l_pref_e, tp, vm, False)
+                r_pref = _lower_prefix_kexprs(r_pref_e, tp, vm, False)
+                out_s.extend(_build_strided_dot_cpu_stmts(
+                    acc_var=KVar(d_nm),
+                    ci=ci_c,
+                    tp=tp,
+                    lhs_pref_k=l_pref,
+                    rhs_pref_k=r_pref,
+                    k_start_expr=KLit(0, "i32"),
+                    k_len_expr=_k_dim_kexpr(ci_c.k_dim),
+                    simd_width=8,
+                    loop_var=f"_dk_{c_e.node_id}{tag}",
+                ))
+                cmap_out[c_e.node_id] = KVar(d_nm)
+            return cmap_out
+
+        def _lower_nonfold_outer_cpu(st: Stmt, out_s: List[KStmt]) -> None:
+            if isinstance(st, LetStmt):
+                if _bind_nonscalar_let(st.targets[0], st.rhs, tp, ns):
+                    return
+                rhs_res = _resolve_nonscalar_expr(st.rhs, tp, ns)
+                cmap_o = _lower_inline_contracts_cpu(rhs_res, out_s, ns_in=ns, tag=_next_cpu_ic_tag("o"))
+                dt_o = _infer_ml_scalar_dtype(rhs_res, tp)
+                rhs_k = (
+                    _lower_int_expr(rhs_res, tp, {}, cmap_o, False, local_arr_subst)
+                    if dt_o in ("i32", "u32") and (_is_int_expr(rhs_res, tp) or _exact_i32_lit(rhs_res) is not None)
+                    else _lower_expr(rhs_res, tp, {}, cmap_o, False, local_arr_subst)
+                )
+                out_s.append(KDeclScalar(st.targets[0], dt_o, rhs_k))
+            elif isinstance(st, ParStmt):
+                if _stmts_has_warp_lut(st.body) and not _has_nested_par_with_warp_lut(st.body):
+                    out_s.extend(_lower_cpu_warp_lut_par(
+                        st.var, st.bound, st.body, tp, ns=ns, local_arr_subst=local_arr_subst,
+                    ))
+                    return
+                inner: List[KStmt] = []
+                in_ns = ns.copy()
+
+                def _emit_inner_cpu(ist_list: List[Stmt], dst_s: List[KStmt]) -> None:
+                    for ist in ist_list:
+                        if isinstance(ist, LetStmt):
+                            if _bind_nonscalar_let(ist.targets[0], ist.rhs, tp, in_ns):
+                                continue
+                            irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
+                            cmap_i = _lower_inline_contracts_cpu(irhs, dst_s, ns_in=in_ns, tag=_next_cpu_ic_tag("i"))
+                            dst_s.append(KDeclScalar(ist.targets[0], _infer_ml_scalar_dtype(irhs, tp), _lower_expr(irhs, tp, {}, cmap_i, False, local_arr_subst)))
+                        elif isinstance(ist, StoreStmt):
+                            op = tp.output_map[ist.target]
+                            irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
+                            cmap_i = _lower_inline_contracts_cpu(irhs, dst_s, ns_in=in_ns, tag=_next_cpu_ic_tag("i"))
+                            kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, in_ns), tp, {}, cmap_i, False, local_arr_subst) for ix in ist.indices]
+                            ival = (
+                                _lower_int_expr(irhs, tp, {}, cmap_i, False, local_arr_subst)
+                                if op.dtype in ("i32", "u32") and (_is_int_expr(irhs, tp) or _exact_i32_lit(irhs) is not None)
+                                else _lower_expr(irhs, tp, {}, cmap_i, False, local_arr_subst)
+                            )
+                            dst_s.append(KStoreGmem(
+                                tensor=ist.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                val=ival,
+                                dtype=op.dtype, is_atomic=ist.is_atomic,
+                                ownership=OutputOwnership("row_1d_threads", 1, 1, 1, 1, ist.is_atomic),
+                            ))
+                        elif isinstance(ist, IfStmt):
+                            icond_r = _resolve_nonscalar_expr(ist.cond, tp, in_ns)
+                            cmap_ic = _lower_inline_contracts_cpu(icond_r, dst_s, ns_in=in_ns, tag=_next_cpu_ic_tag("iif"))
+                            icond_k = _lower_expr(icond_r, tp, {}, cmap_ic, False, local_arr_subst)
+                            t_sub: List[KStmt] = []
+                            e_sub: List[KStmt] = []
+                            _emit_inner_cpu(ist.then_body, t_sub)
+                            _emit_inner_cpu(ist.else_body, e_sub)
+                            dst_s.append(KIf(icond_k, uniformity="laneVarying", then_body=t_sub, else_body=e_sub))
+                        elif isinstance(ist, ParStmt):
+                            p_sub: List[KStmt] = []
+                            _emit_inner_cpu(ist.body, p_sub)
+                            dst_s.append(KLoop(
+                                var=ist.var, start=KLit(0, "i32"), end=KVar(ist.bound), step=KLit(1, "i32"),
+                                body=p_sub, unroll=1,
+                            ))
+
+                _emit_inner_cpu(st.body, inner)
+                out_s.append(KLoop(
+                    var=st.var, start=KLit(0, "i32"), end=KVar(st.bound), step=KLit(1, "i32"),
+                    body=inner, unroll=1,
+                ))
+            elif isinstance(st, StoreStmt):
+                op = tp.output_map[st.target]
+                srhs = _resolve_nonscalar_expr(st.rhs, tp, ns)
+                cmap_s = _lower_inline_contracts_cpu(srhs, out_s, ns_in=ns, tag=_next_cpu_ic_tag("s"))
+                kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, cmap_s, False, local_arr_subst) for ix in st.indices]
+                sval = (
+                    _lower_int_expr(srhs, tp, {}, cmap_s, False, local_arr_subst)
+                    if op.dtype in ("i32", "u32") and (_is_int_expr(srhs, tp) or _exact_i32_lit(srhs) is not None)
+                    else _lower_expr(srhs, tp, {}, cmap_s, False, local_arr_subst)
+                )
+                out_s.append(KStoreGmem(
+                    tensor=st.target, offset_u64=_u64_offset(op.shape, kidxs),
+                    val=sval,
+                    dtype=op.dtype, is_atomic=st.is_atomic,
+                    ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
+                ))
+            elif isinstance(st, IfStmt):
+                cond_res = _resolve_nonscalar_expr(st.cond, tp, ns)
+                cmap_c = _lower_inline_contracts_cpu(cond_res, out_s, ns_in=ns, tag=_next_cpu_ic_tag("if"))
+                cond_k = _lower_expr(cond_res, tp, {}, cmap_c, False, local_arr_subst)
+                then_s: List[KStmt] = []
+                else_s: List[KStmt] = []
+                for tst in st.then_body:
+                    _lower_nonfold_outer_cpu(tst, then_s)
+                for est in st.else_body:
+                    _lower_nonfold_outer_cpu(est, else_s)
+                out_s.append(KIf(cond_k, uniformity="laneVarying", then_body=then_s, else_body=else_s))
+            elif isinstance(st, WhileTileStmt):
+                def _lower_cpu_row_wt(wst_list: List[Stmt], vm: Dict[str, KExpr], ivs_w: Set[str]) -> List[KStmt]:
+                    wout: List[KStmt] = []
+                    wvm = dict(vm)
+                    wivs = set(ivs_w)
+                    for wst in wst_list:
+                        if isinstance(wst, LetStmt):
+                            wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
+                            cmap_w = _lower_inline_contracts_cpu(wrhs, wout, vmap_in=wvm, ns_in=ns, tag=_next_cpu_ic_tag("w"))
+                            wdt = _infer_ml_scalar_dtype(wrhs, tp, int_vars=wivs)
+                            kw = (
+                                _lower_int_expr(wrhs, tp, wvm, cmap_w, False, local_arr_subst, wivs)
+                                if wdt in ("i32", "u32")
+                                else _lower_expr(wrhs, tp, wvm, cmap_w, False, local_arr_subst, wivs)
+                            )
+                            wout.append(KDeclScalar(wst.targets[0], wdt, kw))
+                            if wdt in ("i32", "u32"):
+                                wivs.add(wst.targets[0])
+                        elif isinstance(wst, StoreStmt):
+                            op = tp.output_map[wst.target]
+                            wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
+                            cmap_w = _lower_inline_contracts_cpu(wrhs, wout, vmap_in=wvm, ns_in=ns, tag=_next_cpu_ic_tag("ws"))
+                            kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, wvm, cmap_w, False, local_arr_subst, wivs) for ix in wst.indices]
+                            wval = (
+                                _lower_int_expr(wrhs, tp, wvm, cmap_w, False, local_arr_subst, wivs)
+                                if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp, wivs) or _exact_i32_lit(wrhs) is not None)
+                                else _lower_expr(wrhs, tp, wvm, cmap_w, False, local_arr_subst, wivs)
+                            )
+                            wout.append(KStoreGmem(
+                                tensor=wst.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                val=wval, dtype=op.dtype, is_atomic=wst.is_atomic,
+                                ownership=OutputOwnership("row_leader", 1, 1, 1, 1, wst.is_atomic),
+                            ))
+                        elif isinstance(wst, WhileTileStmt):
+                            wout.extend(_lower_while_tile_kstmts(
+                                wst, tp, wvm, wivs,
+                                lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
+                                lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
+                                _lower_cpu_row_wt,
+                            ))
+                        elif isinstance(wst, IfStmt):
+                            wcond_r = _resolve_nonscalar_expr(wst.cond, tp, ns)
+                            cmap_wc = _lower_inline_contracts_cpu(wcond_r, wout, vmap_in=wvm, ns_in=ns, tag=_next_cpu_ic_tag("wif"))
+                            wcond = _lower_expr(wcond_r, tp, wvm, cmap_wc, False, local_arr_subst, wivs)
+                            wout.append(KIf(
+                                wcond, uniformity="laneVarying",
+                                then_body=_lower_cpu_row_wt(wst.then_body, wvm, wivs),
+                                else_body=_lower_cpu_row_wt(wst.else_body, wvm, wivs),
+                            ))
+                    return wout
+                out_s.extend(_lower_while_tile_kstmts(
+                    st, tp, {}, _collect_prog_int_vars(tp),
+                    lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
+                    lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
+                    _lower_cpu_row_wt,
+                ))
+
         for st in inner_body:
             if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
                 f = st.rhs
@@ -4620,142 +4914,8 @@ def _lower_row_block(
                             KAssign(idx_v, KLit(0, "i32")),
                         ]))
                     pos_n += c_ar
-            elif isinstance(st, LetStmt):
-                if _bind_nonscalar_let(st.targets[0], st.rhs, tp, ns):
-                    continue
-                rhs_res = _resolve_nonscalar_expr(st.rhs, tp, ns)
-                row_body.append(KDeclScalar(st.targets[0], _infer_ml_scalar_dtype(rhs_res, tp), _lower_expr(rhs_res, tp, {}, {}, False, local_arr_subst)))
-            elif isinstance(st, ParStmt):
-                if _stmts_has_warp_lut(st.body) and not _has_nested_par_with_warp_lut(st.body):
-                    row_body.extend(_lower_cpu_warp_lut_par(
-                        st.var, st.bound, st.body, tp, ns=ns, local_arr_subst=local_arr_subst,
-                    ))
-                    continue
-                inner: List[KStmt] = []
-                in_ns = ns.copy()
-                def _lower_inline_contracts_cpu(expr_in: Expr, out_s: List[KStmt]) -> Dict[str, KExpr]:
-                    cmap_out: Dict[str, KExpr] = {}
-                    for c_e in find_contracts_in_expr(expr_in):
-                        if c_e.node_id in cmap_out:
-                            continue
-                        ci_c = tp.contracts[c_e.node_id]
-                        d_nm = f"_dot_{c_e.node_id}"
-                        if ci_c.is_sp24 or ci_c.has_operand_view or ci_c.has_sub_k or ci_c.has_k_gather:
-                            out_s.extend(_emit_v052_scalar_contract_stmts(
-                                c_e, ci_c, tp, {}, d_nm, False, ns=in_ns,
-                            ))
-                            cmap_out[c_e.node_id] = KVar(d_nm)
-                            continue
-                        out_s.append(KDeclScalar(d_nm, "f32", KLit(0.0, "f32")))
-                        l_pref = _lower_prefix_kexprs(ci_c.lhs_prefix_exprs, tp, {}, False)
-                        r_pref = _lower_prefix_kexprs(ci_c.rhs_prefix_exprs, tp, {}, False)
-                        out_s.extend(_build_strided_dot_cpu_stmts(
-                            acc_var=KVar(d_nm),
-                            ci=ci_c,
-                            tp=tp,
-                            lhs_pref_k=l_pref,
-                            rhs_pref_k=r_pref,
-                            k_start_expr=KLit(0, "i32"),
-                            k_len_expr=_k_dim_kexpr(ci_c.k_dim),
-                            simd_width=8,
-                            loop_var=f"_dk_{c_e.node_id}",
-                        ))
-                        cmap_out[c_e.node_id] = KVar(d_nm)
-                    return cmap_out
-                for ist in st.body:
-                    if isinstance(ist, LetStmt):
-                        if _bind_nonscalar_let(ist.targets[0], ist.rhs, tp, in_ns):
-                            continue
-                        irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
-                        cmap_i = _lower_inline_contracts_cpu(irhs, inner)
-                        inner.append(KDeclScalar(ist.targets[0], _infer_ml_scalar_dtype(irhs, tp), _lower_expr(irhs, tp, {}, cmap_i, False, local_arr_subst)))
-                    elif isinstance(ist, StoreStmt):
-                        op = tp.output_map[ist.target]
-                        kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, in_ns), tp, {}, {}, False, local_arr_subst) for ix in ist.indices]
-                        irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
-                        cmap_i = _lower_inline_contracts_cpu(irhs, inner)
-                        ival = (
-                            _lower_int_expr(irhs, tp, {}, cmap_i, False, local_arr_subst)
-                            if op.dtype == "i32" and (_is_int_expr(irhs, tp) or _exact_i32_lit(irhs) is not None)
-                            else _lower_expr(irhs, tp, {}, cmap_i, False, local_arr_subst)
-                        )
-                        inner.append(KStoreGmem(
-                            tensor=ist.target, offset_u64=_u64_offset(op.shape, kidxs),
-                            val=ival,
-                            dtype=op.dtype, is_atomic=ist.is_atomic,
-                            ownership=OutputOwnership("row_1d_threads", 1, 1, 1, 1, ist.is_atomic),
-                        ))
-                row_body.append(KLoop(
-                    var=st.var, start=KLit(0, "i32"), end=KVar(st.bound), step=KLit(1, "i32"),
-                    body=inner, unroll=1,
-                ))
-            elif isinstance(st, StoreStmt):
-                op = tp.output_map[st.target]
-                kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, {}, False, local_arr_subst) for ix in st.indices]
-                srhs = _resolve_nonscalar_expr(st.rhs, tp, ns)
-                sval = (
-                    _lower_int_expr(srhs, tp, {}, {}, False, local_arr_subst)
-                    if op.dtype in ("i32", "u32") and (_is_int_expr(srhs, tp) or _exact_i32_lit(srhs) is not None)
-                    else _lower_expr(srhs, tp, {}, {}, False, local_arr_subst)
-                )
-                row_body.append(KStoreGmem(
-                    tensor=st.target, offset_u64=_u64_offset(op.shape, kidxs),
-                    val=sval,
-                    dtype=op.dtype, is_atomic=st.is_atomic,
-                    ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
-                ))
-            elif isinstance(st, WhileTileStmt):
-                def _lower_cpu_row_wt(wst_list: List[Stmt], vm: Dict[str, KExpr], ivs_w: Set[str]) -> List[KStmt]:
-                    wout: List[KStmt] = []
-                    wvm = dict(vm)
-                    wivs = set(ivs_w)
-                    for wst in wst_list:
-                        if isinstance(wst, LetStmt):
-                            wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
-                            wdt = _infer_ml_scalar_dtype(wrhs, tp, int_vars=wivs)
-                            kw = (
-                                _lower_int_expr(wrhs, tp, wvm, {}, False, local_arr_subst, wivs)
-                                if wdt in ("i32", "u32")
-                                else _lower_expr(wrhs, tp, wvm, {}, False, local_arr_subst, wivs)
-                            )
-                            wout.append(KDeclScalar(wst.targets[0], wdt, kw))
-                            if wdt in ("i32", "u32"):
-                                wivs.add(wst.targets[0])
-                        elif isinstance(wst, StoreStmt):
-                            op = tp.output_map[wst.target]
-                            kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, wvm, {}, False, local_arr_subst, wivs) for ix in wst.indices]
-                            wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
-                            wval = (
-                                _lower_int_expr(wrhs, tp, wvm, {}, False, local_arr_subst, wivs)
-                                if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp, wivs) or _exact_i32_lit(wrhs) is not None)
-                                else _lower_expr(wrhs, tp, wvm, {}, False, local_arr_subst, wivs)
-                            )
-                            wout.append(KStoreGmem(
-                                tensor=wst.target, offset_u64=_u64_offset(op.shape, kidxs),
-                                val=wval, dtype=op.dtype, is_atomic=wst.is_atomic,
-                                ownership=OutputOwnership("row_leader", 1, 1, 1, 1, wst.is_atomic),
-                            ))
-                        elif isinstance(wst, WhileTileStmt):
-                            wout.extend(_lower_while_tile_kstmts(
-                                wst, tp, wvm, wivs,
-                                lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
-                                lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
-                                _lower_cpu_row_wt,
-                            ))
-                        elif isinstance(wst, IfStmt):
-                            wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, wvm, {}, False, local_arr_subst, wivs)
-                            wout.append(KIf(
-                                wcond, uniformity="laneVarying",
-                                then_body=_lower_cpu_row_wt(wst.then_body, wvm, wivs),
-                                else_body=_lower_cpu_row_wt(wst.else_body, wvm, wivs),
-                            ))
-                    return wout
-                row_body.extend(_lower_while_tile_kstmts(
-                    st, tp, {}, _collect_prog_int_vars(tp),
-                    lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
-                    lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
-                    _lower_cpu_row_wt,
-                ))
+            else:
+                _lower_nonfold_outer_cpu(st, row_body)
 
         cur_loop_body = row_body
         for idx_op in range(len(outer_pars) - 1, -1, -1):

@@ -1426,6 +1426,121 @@ class TestBeanV052CompilerFeatures(unittest.TestCase):
         self.assertIn(":", format_bean(p_none))
         optimize_program(p_none)
 
+    def test_7h_pattern1_outer_inline_contracts_bare_1d_and_nested3_par(self) -> None:
+        """Pattern-1 _lower_row_block outer inline contractions: bare 1D row sp24+view,
+        3-level nested par with outer LetStmt contract, and outer IfStmt contract (incl. subwarp _row_valid guard)."""
+        rng = np.random.default_rng(208)
+        M_r, K_r = 19, 32
+        meta_r = _make_sp24_meta(M_r, K_r, rng)
+
+        # 1. Bare 1D row-contraction kernel combining contract_sp24 + clamped sub-K slice contract
+        bare_1d_src = """
+        bean bare_1d_row_sp24_view(
+            A_nz: bf16[M, KH], A_meta: u32[M, KM], B: bf16[M, K],
+            A: bf16[M, K], W: bf16[M, K]
+        ) -> (C: f32[M]) {
+          par m in 0..M {
+            C[m] := contract_sp24(A_nz[m, :], A_meta[m, :], B[m, :]^T)
+                  + contract(clamp(A[m, 0..K:2], -2.0, 2.0), W[m, 0..K:2]^T)
+          }
+        }
+        """
+        bare_inputs = {
+            "A_nz": rng.standard_normal((M_r, K_r // 2)),
+            "A_meta": meta_r,
+            "B": rng.standard_normal((M_r, K_r)),
+            "A": rng.standard_normal((M_r, K_r)) * 3.0,
+            "W": rng.standard_normal((M_r, K_r)),
+        }
+        bare_dims = {"M": M_r, "K": K_r, "KH": K_r // 2, "KM": K_r // 32}
+        _run_differential(self, "bare_1d_row_sp24_view", bare_1d_src, bare_inputs, bare_dims)
+
+        # 2. Evolved 3-level nested `par` kernel with outer `let v = contract(...)` + outer `if` contract + inner `par k`
+        nested3_src = """
+        bean nested3_par_outer_contract(
+            A: bf16[M, K], B: bf16[N, K], X: f32[M, N, K2], Gate: f32[M]
+        ) -> (Y: f32[M, N, K2]) {
+          par m in 0..M {
+            par n in 0..N {
+              let v = contract(clamp(A[m, 0..K:2], -1.5, 1.5), B[n, 0..K:2]^T)
+              if Gate[m] > 0.0 {
+                let w = contract(A[m, :], B[n, :]^T)
+                par k in 0..K2 {
+                  Y[m, n, k] := X[m, n, k] + v + 0.5 * w
+                }
+              } else {
+                par k in 0..K2 {
+                  Y[m, n, k] := X[m, n, k] - v
+                }
+              }
+            }
+          }
+        }
+        """
+        n3_inputs = {
+            "A": rng.standard_normal((7, 32)) * 2.5,
+            "B": rng.standard_normal((5, 32)),
+            "X": rng.standard_normal((7, 5, 11)).astype(np.float32),
+            "Gate": np.array([1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0], dtype=np.float32),
+        }
+        n3_dims = {"M": 7, "N": 5, "K": 32, "K2": 11}
+        _run_differential(self, "nested3_par_outer_contract", nested3_src, n3_inputs, n3_dims)
+
+        # Direct 3-level nested `par` without outer `if`: `par m { par n { let v = contract(...); par k { ... } } }`
+        nested3_direct_src = """
+        bean nested3_direct_outer_contract(
+            A: bf16[M, K], B: bf16[N, K], X: f32[M, N, K2]
+        ) -> (Y: f32[M, N, K2]) {
+          par m in 0..M {
+            par n in 0..N {
+              let v = contract(A[m, :], B[n, :]^T)
+              par k in 0..K2 {
+                Y[m, n, k] := X[m, n, k] + v
+              }
+            }
+          }
+        }
+        """
+        _run_differential(
+            self,
+            "nested3_direct_outer_contract",
+            nested3_direct_src,
+            {"A": n3_inputs["A"], "B": n3_inputs["B"], "X": n3_inputs["X"]},
+            n3_dims,
+        )
+
+        # 3. Subwarp (`can_subwarp=True`, M=19 not a multiple of rows_per_block=16) outer inline contracts guarded by `_row_valid`
+        subwarp_src = """
+        bean subwarp_outer_contract(
+            X: f32[M, D], A_nz: bf16[M, KH], A_meta: u32[M, KM], B: bf16[M, K]
+        ) -> (C: f32[M]) {
+          par m in 0..M {
+            let s = tile_fold d in 0..D using Sum { X[m, d] }
+            let d_sp = contract_sp24(A_nz[m, :], A_meta[m, :], B[m, :]^T)
+            C[m] := s + d_sp
+          }
+        }
+        """
+        sw_inputs = {
+            "X": rng.standard_normal((M_r, 8)).astype(np.float32),
+            "A_nz": bare_inputs["A_nz"],
+            "A_meta": meta_r,
+            "B": bare_inputs["B"],
+        }
+        sw_dims = {"M": M_r, "D": 8, "K": K_r, "KH": K_r // 2, "KM": K_r // 32}
+        _run_differential(
+            self,
+            "subwarp_outer_contract",
+            subwarp_src,
+            sw_inputs,
+            sw_dims,
+            sched_overrides={"p0.block_size": 64, "p0.subwarp_threads": 4},
+            check_cu=lambda kb, km, tp: (
+                self.assertIn("bool _row_valid", kb),
+                self.assertLess(kb.find("if (_row_valid)"), kb.find("_g_sp_")),
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
