@@ -17,7 +17,7 @@ from bean_ast import (
 )
 from bean_typecheck import TypedProgram
 from bean_lower import (
-    _unwrap_leaf_pars, find_contracts_in_expr, find_contracts_in_stmt,
+    _has_nested_par_in_ctrl, _unwrap_leaf_pars, find_contracts_in_expr, find_contracts_in_stmt,
     lower_typed_program, unwrap_outer_pars,
 )
 from bean_analyze import kernel_ir_fingerprint
@@ -752,7 +752,7 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
 
     # Pattern 3: Exact 2D nested par m { par n { ... } } OR N-D (>= 3) leaf par chain with contractions
     leaf_chain = _unwrap_leaf_pars(p0)
-    if leaf_chain is not None and len(leaf_chain) >= 2:
+    if leaf_chain is not None and len(leaf_chain) >= 2 and not _has_nested_par_in_ctrl(leaf_chain[-1].body):
         p_m, p1 = leaf_chain[-2], leaf_chain[-1]
         if len(leaf_chain) == 2 or find_contracts_in_stmt(p1):
             contracts = find_contracts_in_stmt(p1)

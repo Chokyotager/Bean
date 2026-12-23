@@ -343,6 +343,15 @@ def _is_stdlib_owner(obj: Any) -> bool:
     return mod.split(".", 1)[0] in _STDLIB_MODS
 
 
+def _merge_cyc(acc: Optional[Set[int]], sub: Optional[Set[int]]) -> Optional[Set[int]]:
+    if sub is None:
+        return acc
+    if acc is None:
+        return set(sub)
+    acc.update(sub)
+    return acc
+
+
 def _hash_value_recursive(
     v: Any,
     h: Any,
@@ -350,47 +359,49 @@ def _hash_value_recursive(
     memo: Dict[int, Tuple[Any, bytes]],
     depth: int = 0,
     attr_hints: Optional[Set[str]] = None,
-) -> bool:
+) -> Optional[Set[int]]:
     """Recursively hash live Python values (containers, callables, globals, classes, MRO attrs, objects).
 
-    Returns True if a cycle or depth-limit marker was encountered in this subtree (suppressing
-    memo caching for cycle/depth-dependent nodes while keeping exact DAG memoization for acyclic nodes).
+    Returns the set of still-active ancestor `id()`s (and `-1` on depth-limit truncation) reached as
+    back-edges inside this subtree, or `None` when the subtree is self-contained (all cycles closed
+    at or below this node, with no depth truncation). Self-contained subtrees are exact-memoized in
+    `memo` in O(V+E) time without weakening tamper detection.
     `memo` retains a reference to each cached object so Python cannot recycle `id(v)` mid-pass.
     """
     if depth > 40:
         h.update(b"<maxdepth>")
-        return True
+        return {-1}
     if v is None:
         h.update(b"None;")
-        return False
+        return None
     if isinstance(v, bool):
         h.update(b"bool:1;" if v else b"bool:0;")
-        return False
+        return None
     if isinstance(v, int):
         h.update(f"int:{v};".encode("utf-8"))
-        return False
+        return None
     if isinstance(v, float):
         h.update(b"flt:" + struct.pack("!d", v) + b";")
-        return False
+        return None
     if isinstance(v, str):
         h.update(b"str:" + v.encode("utf-8") + b";")
-        return False
+        return None
     if isinstance(v, (bytes, bytearray)):
         h.update(b"bytes:" + bytes(v) + b";")
-        return False
+        return None
     if isinstance(v, memoryview):
         h.update(b"memview:" + v.tobytes() + b";")
-        return False
+        return None
 
     oid = id(v)
     if oid in active:
         h.update(b"<cycle>;")
-        return True
+        return {oid}
 
     if isinstance(v, types.ModuleType):
         h.update(f"mod:{v.__name__}:{getattr(v, '__file__', '')};".encode("utf-8"))
         is_std = v.__name__.split(".", 1)[0] in _STDLIB_MODS
-        hit_cyc = False
+        cyc: Optional[Set[int]] = None
         if attr_hints:
             active.add(oid)
             try:
@@ -405,49 +416,52 @@ def _hash_value_recursive(
                             h.update(f"stdmattr:{an}={type(av).__qualname__}:{getattr(av, '__qualname__', '')};".encode("utf-8"))
                         else:
                             h.update(f"mattr:{an}=".encode("utf-8"))
-                            if _hash_value_recursive(av, h, active, memo, depth + 1, None):
-                                hit_cyc = True
+                            cyc = _merge_cyc(cyc, _hash_value_recursive(av, h, active, memo, depth + 1, None))
             finally:
                 active.discard(oid)
-        return hit_cyc
+            if cyc is not None:
+                cyc.discard(oid)
+                if not cyc:
+                    cyc = None
+        return cyc
 
     if oid in memo:
         h.update(b"memo:" + memo[oid][1] + b";")
-        return False
+        return None
 
     if isinstance(v, (types.BuiltinFunctionType, types.BuiltinMethodType)):
         h.update(f"builtin:{getattr(v, '__module__', '')}.{getattr(v, '__qualname__', repr(v))};".encode("utf-8"))
-        return False
+        return None
 
     if isinstance(v, (types.GetSetDescriptorType, types.MemberDescriptorType)):
         h.update(f"desc:{getattr(v, '__objclass__', '')}.{getattr(v, '__name__', repr(v))};".encode("utf-8"))
-        return False
+        return None
 
-    # Compute subtree digest into local hasher so acyclic subgraphs can be memoized in O(V+E)
+    # Compute subtree digest into local hasher so self-contained subgraphs can be memoized in O(V+E)
     sub_h = hashlib.sha256()
-    hit_cyc = False
+    cyc = None
     active.add(oid)
     try:
         if isinstance(v, functools.partial):
             sub_h.update(b"partial:")
-            hit_cyc |= _hash_value_recursive(v.func, sub_h, active, memo, depth + 1, None)
-            hit_cyc |= _hash_value_recursive(v.args, sub_h, active, memo, depth + 1, None)
-            hit_cyc |= _hash_value_recursive(v.keywords, sub_h, active, memo, depth + 1, None)
+            cyc = _merge_cyc(cyc, _hash_value_recursive(v.func, sub_h, active, memo, depth + 1, None))
+            cyc = _merge_cyc(cyc, _hash_value_recursive(v.args, sub_h, active, memo, depth + 1, None))
+            cyc = _merge_cyc(cyc, _hash_value_recursive(v.keywords, sub_h, active, memo, depth + 1, None))
 
         elif isinstance(v, (classmethod, staticmethod)):
             sub_h.update(f"{type(v).__name__}:".encode("utf-8"))
-            hit_cyc |= _hash_value_recursive(v.__func__, sub_h, active, memo, depth + 1, None)
+            cyc = _merge_cyc(cyc, _hash_value_recursive(v.__func__, sub_h, active, memo, depth + 1, None))
 
         elif isinstance(v, property):
             sub_h.update(b"property:")
-            hit_cyc |= _hash_value_recursive(v.fget, sub_h, active, memo, depth + 1, None)
-            hit_cyc |= _hash_value_recursive(v.fset, sub_h, active, memo, depth + 1, None)
-            hit_cyc |= _hash_value_recursive(v.fdel, sub_h, active, memo, depth + 1, None)
+            cyc = _merge_cyc(cyc, _hash_value_recursive(v.fget, sub_h, active, memo, depth + 1, None))
+            cyc = _merge_cyc(cyc, _hash_value_recursive(v.fset, sub_h, active, memo, depth + 1, None))
+            cyc = _merge_cyc(cyc, _hash_value_recursive(v.fdel, sub_h, active, memo, depth + 1, None))
 
         elif isinstance(v, types.MethodType):
             sub_h.update(b"method:")
-            hit_cyc |= _hash_value_recursive(v.__func__, sub_h, active, memo, depth + 1, None)
-            hit_cyc |= _hash_value_recursive(v.__self__, sub_h, active, memo, depth + 1, None)
+            cyc = _merge_cyc(cyc, _hash_value_recursive(v.__func__, sub_h, active, memo, depth + 1, None))
+            cyc = _merge_cyc(cyc, _hash_value_recursive(v.__self__, sub_h, active, memo, depth + 1, None))
 
         elif isinstance(v, types.FunctionType) or (callable(v) and hasattr(v, "__code__") and not isinstance(v, type)):
             if _is_stdlib_owner(v):
@@ -456,18 +470,18 @@ def _hash_value_recursive(
                 if isinstance(code, types.CodeType):
                     _hash_code_obj(code, sub_h)
             else:
-                hit_cyc |= _hash_callable_into(v, sub_h, active, memo, depth + 1)
+                cyc = _merge_cyc(cyc, _hash_callable_into(v, sub_h, active, memo, depth + 1))
 
         elif isinstance(v, (list, tuple)):
             sub_h.update(f"{type(v).__name__}[{len(v)}]:".encode("utf-8"))
             for item in v:
-                hit_cyc |= _hash_value_recursive(item, sub_h, active, memo, depth + 1, None)
+                cyc = _merge_cyc(cyc, _hash_value_recursive(item, sub_h, active, memo, depth + 1, None))
 
         elif isinstance(v, (set, frozenset)):
             sub_hashes: List[bytes] = []
             for item in v:
                 sh = hashlib.sha256()
-                hit_cyc |= _hash_value_recursive(item, sh, active, memo, depth + 1, None)
+                cyc = _merge_cyc(cyc, _hash_value_recursive(item, sh, active, memo, depth + 1, None))
                 sub_hashes.append(sh.digest())
             sub_hashes.sort()
             sub_h.update(f"{type(v).__name__}{{{len(v)}}}:".encode("utf-8"))
@@ -477,9 +491,9 @@ def _hash_value_recursive(
         elif isinstance(v, (dict, types.MappingProxyType)):
             sub_h.update(f"map{{{len(v)}}}:".encode("utf-8"))
             for k in sorted(v.keys(), key=lambda x: (type(x).__qualname__, repr(x))):
-                hit_cyc |= _hash_value_recursive(k, sub_h, active, memo, depth + 1, None)
+                cyc = _merge_cyc(cyc, _hash_value_recursive(k, sub_h, active, memo, depth + 1, None))
                 sub_h.update(b"=>")
-                hit_cyc |= _hash_value_recursive(v[k], sub_h, active, memo, depth + 1, None)
+                cyc = _merge_cyc(cyc, _hash_value_recursive(v[k], sub_h, active, memo, depth + 1, None))
 
         elif isinstance(v, type):
             sub_h.update(f"type:{v.__module__}.{v.__qualname__}:".encode("utf-8"))
@@ -494,7 +508,7 @@ def _hash_value_recursive(
                     if an in _CLASS_SKIP_ATTRS:
                         continue
                     sub_h.update(f"cattr:{an}=".encode("utf-8"))
-                    hit_cyc |= _hash_value_recursive(bdict[an], sub_h, active, memo, depth + 1, None)
+                    cyc = _merge_cyc(cyc, _hash_value_recursive(bdict[an], sub_h, active, memo, depth + 1, None))
 
         else:
             # Custom object instances: hash instance __dict__, inherited __slots__, AND class/MRO!
@@ -511,14 +525,14 @@ def _hash_value_recursive(
                             all_slots.append(sn)
             if not _is_stdlib_owner(type(v)) and (inst_dict is not None or all_slots):
                 sub_h.update(f"obj:{type(v).__module__}.{type(v).__qualname__}:".encode("utf-8"))
-                hit_cyc |= _hash_value_recursive(type(v), sub_h, active, memo, depth + 1, None)
+                cyc = _merge_cyc(cyc, _hash_value_recursive(type(v), sub_h, active, memo, depth + 1, None))
                 if inst_dict is not None:
                     sub_h.update(b"idict:")
-                    hit_cyc |= _hash_value_recursive(inst_dict, sub_h, active, memo, depth + 1, None)
+                    cyc = _merge_cyc(cyc, _hash_value_recursive(inst_dict, sub_h, active, memo, depth + 1, None))
                 for sn in sorted(all_slots):
                     if hasattr(v, sn):
                         sub_h.update(f"slot:{sn}=".encode("utf-8"))
-                        hit_cyc |= _hash_value_recursive(getattr(v, sn), sub_h, active, memo, depth + 1, None)
+                        cyc = _merge_cyc(cyc, _hash_value_recursive(getattr(v, sn), sub_h, active, memo, depth + 1, None))
             elif _is_stdlib_owner(type(v)):
                 sub_h.update(f"stdobj:{type(v).__module__}.{type(v).__qualname__}:{repr(v)};".encode("utf-8"))
             else:
@@ -526,11 +540,15 @@ def _hash_value_recursive(
     finally:
         active.discard(oid)
 
+    if cyc is not None:
+        cyc.discard(oid)
+        if not cyc:
+            cyc = None
     dig = sub_h.digest()
-    if not hit_cyc:
+    if cyc is None:
         memo[oid] = (v, dig)
     h.update(b"sub:" + dig + b";")
-    return hit_cyc
+    return cyc
 
 
 def _hash_callable_into(
@@ -539,9 +557,9 @@ def _hash_callable_into(
     active: Set[int],
     memo: Dict[int, Tuple[Any, bytes]],
     depth: int,
-) -> bool:
+) -> Optional[Set[int]]:
     """Hash a callable's bytecode, defaults, closures, AND all live referenced module globals."""
-    hit_cyc = False
+    cyc: Optional[Set[int]] = None
     h.update(b"fn:")
     code = getattr(fn, "__code__", None)
     names: Set[str] = set()
@@ -554,12 +572,12 @@ def _hash_callable_into(
     defaults = getattr(fn, "__defaults__", None)
     if defaults is not None:
         h.update(b"defaults:")
-        hit_cyc |= _hash_value_recursive(defaults, h, active, memo, depth + 1, None)
+        cyc = _merge_cyc(cyc, _hash_value_recursive(defaults, h, active, memo, depth + 1, None))
 
     kwdefaults = getattr(fn, "__kwdefaults__", None)
     if kwdefaults is not None:
         h.update(b"kwdefaults:")
-        hit_cyc |= _hash_value_recursive(kwdefaults, h, active, memo, depth + 1, None)
+        cyc = _merge_cyc(cyc, _hash_value_recursive(kwdefaults, h, active, memo, depth + 1, None))
 
     closure = getattr(fn, "__closure__", None)
     if closure is not None:
@@ -570,7 +588,7 @@ def _hash_callable_into(
             except ValueError:
                 h.update(b"<empty_cell>;")
             else:
-                hit_cyc |= _hash_value_recursive(cv, h, active, memo, depth + 1, None)
+                cyc = _merge_cyc(cyc, _hash_value_recursive(cv, h, active, memo, depth + 1, None))
 
     fn_globals = getattr(fn, "__globals__", None)
     if isinstance(fn_globals, dict) and names:
@@ -578,10 +596,10 @@ def _hash_callable_into(
         for nm in sorted(names):
             if nm in fn_globals:
                 h.update(f"g:{nm}=".encode("utf-8"))
-                hit_cyc |= _hash_value_recursive(fn_globals[nm], h, active, memo, depth + 1, attr_hints=names)
+                cyc = _merge_cyc(cyc, _hash_value_recursive(fn_globals[nm], h, active, memo, depth + 1, attr_hints=names))
             else:
                 h.update(f"g:{nm}=<absent>;".encode("utf-8"))
-    return hit_cyc
+    return cyc
 
 
 def _hash_callable_impl(fn: Callable[..., Any]) -> str:

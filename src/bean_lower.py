@@ -693,7 +693,7 @@ def _is_int_expr(e: Expr, tp: TypedProgram, int_vars: Optional[Set[str]] = None)
         fl = _exact_i32_lit(e.false_val) is not None
         return (ti and (fi or fl)) or (fi and tl)
     if isinstance(e, LetExpr):
-        li = set(int_vars)
+        li = set(int_vars) if int_vars is not None else set()
         for st in e.stmts:
             if len(st.targets) == 1 and _is_int_expr(st.rhs, tp, li):
                 li.add(st.targets[0])
@@ -2124,22 +2124,28 @@ def _unwrap_leaf_pars(p0: ParStmt) -> Optional[List[ParStmt]]:
                 chain.append(cur)
                 continue
         break
-    def _has_nested_par_or_fold(stmts_chk: Sequence[Stmt]) -> bool:
-        for st in stmts_chk:
-            if isinstance(st, ParStmt) or (isinstance(st, LetStmt) and isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr))):
-                return True
-            if isinstance(st, IfStmt) and (_has_nested_par_or_fold(st.then_body) or _has_nested_par_or_fold(st.else_body)):
-                return True
-            if isinstance(st, WhileTileStmt) and _has_nested_par_or_fold(st.body):
-                return True
-        return False
-
-    if _has_nested_par_or_fold(cur.body):
+    has_nested = any(
+        isinstance(st, ParStmt) or (isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr))
+        for st in cur.body
+    )
+    if has_nested:
         return None
     if lifted_lets:
         leaf_copy = ParStmt(node_id=cur.node_id, var=cur.var, bound=cur.bound, body=lifted_lets + list(cur.body))
         chain[-1] = leaf_copy
     return chain
+
+
+def _has_nested_par_in_ctrl(stmts_chk: Sequence[Stmt]) -> bool:
+    """Return True if any statement in `stmts_chk` is a `ParStmt` nested inside `IfStmt`/`WhileTileStmt`."""
+    for st in stmts_chk:
+        if isinstance(st, ParStmt):
+            return True
+        if isinstance(st, IfStmt) and (_has_nested_par_in_ctrl(st.then_body) or _has_nested_par_in_ctrl(st.else_body)):
+            return True
+        if isinstance(st, WhileTileStmt) and _has_nested_par_in_ctrl(st.body):
+            return True
+    return False
 
 
 def unwrap_outer_pars(p0: ParStmt) -> Tuple[List[ParStmt], List[Stmt]]:
@@ -3234,7 +3240,7 @@ def lower_typed_program(
 
     # Pattern 3: Exact 2D nested `par m { par n { ... } }` OR N-D (>= 3) leaf `par` chain with contractions
     leaf_chain = _unwrap_leaf_pars(p0)
-    if leaf_chain is not None and len(leaf_chain) >= 2:
+    if leaf_chain is not None and len(leaf_chain) >= 2 and not _has_nested_par_in_ctrl(leaf_chain[-1].body):
         if len(leaf_chain) == 2 or find_contracts_in_stmt(leaf_chain[-1]):
             km = _lower_par2d(tp, leaf_chain[-2], leaf_chain[-1], target, sched, q_vec, batch_pars=leaf_chain[:-2], init_ns=init_ns, hw_info=hw_info)
             if leading_kstmts:
@@ -4195,11 +4201,7 @@ def _lower_row_block(
 
         else:
             p0_fast_default = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
-            _gpu_ic_seq = [0]
-
-            def _next_gpu_ic_tag(prefix: str) -> str:
-                _gpu_ic_seq[0] += 1
-                return f"_{prefix}{_gpu_ic_seq[0]}"
+            _gpu_ic_seen: Dict[Tuple[str, str], int] = {}
 
             def _lower_inline_contracts(
                 expr_in: Expr,
@@ -4214,10 +4216,14 @@ def _lower_row_block(
                     if c_e.node_id in cmap_out:
                         continue
                     ci_c = tp.contracts[c_e.node_id]
-                    d_nm = f"_dot_{c_e.node_id}{tag}"
+                    base_key = (c_e.node_id, tag)
+                    occ = _gpu_ic_seen.get(base_key, 0)
+                    _gpu_ic_seen[base_key] = occ + 1
+                    eff_tag = tag if occ == 0 else f"{tag}_r{occ + 1}"
+                    d_nm = f"_dot_{c_e.node_id}{eff_tag}"
                     if ci_c.is_sp24 or ci_c.has_operand_view or ci_c.has_sub_k or ci_c.has_k_gather:
                         out_s.extend(_emit_v052_scalar_contract_stmts(
-                            c_e, ci_c, tp, vmap_in, d_nm, fast_m, ns=ns_in, loop_suffix=tag,
+                            c_e, ci_c, tp, vmap_in, d_nm, fast_m, ns=ns_in, loop_suffix=eff_tag,
                         ))
                         cmap_out[c_e.node_id] = KVar(d_nm)
                         continue
@@ -4226,7 +4232,7 @@ def _lower_row_block(
                     r_pref_e = [_resolve_nonscalar_expr(ix, tp, ns_in) for ix in ci_c.rhs_prefix_exprs] if ns_in is not None else ci_c.rhs_prefix_exprs
                     l_pref = _lower_prefix_kexprs(l_pref_e, tp, vmap_in, fast_m)
                     r_pref = _lower_prefix_kexprs(r_pref_e, tp, vmap_in, fast_m)
-                    kk_v = f"_kk_{c_e.node_id}{tag}"
+                    kk_v = "_kk" if eff_tag == tag else f"_kk_{c_e.node_id}{eff_tag}"
                     l_off = _u64_offset_with_k(tp.input_map[ci_c.lhs_tensor].shape, l_pref, ci_c.lhs_k_axis_resolved, KVar(kk_v))
                     r_off = _u64_offset_with_k(tp.input_map[ci_c.rhs_tensor].shape, r_pref, ci_c.rhs_k_axis_resolved, KVar(kk_v))
                     out_s.append(KLoop(kk_v, KLit(0, "i32"), _k_dim_kexpr(ci_c.k_dim), KLit(1, "i32"), [
@@ -4258,25 +4264,15 @@ def _lower_row_block(
                             )
                             out_s.append(KDeclScalar(st.targets[0], dt, def_lit))
                             let_then: List[KStmt] = []
-                            cmap_o = _lower_inline_contracts(rhs_res, {}, let_then, p0_fast, tag=_next_gpu_ic_tag("o"), ns_in=ns)
-                            rhs_k = (
-                                _lower_int_expr(rhs_res, tp, {}, cmap_o, p0_fast)
-                                if dt in ("i32", "u32") and (_is_int_expr(rhs_res, tp) or _exact_i32_lit(rhs_res) is not None)
-                                else _lower_expr(rhs_res, tp, {}, cmap_o, p0_fast)
-                            )
-                            let_then.append(KAssign(KVar(st.targets[0]), rhs_k))
+                            cmap_o = _lower_inline_contracts(rhs_res, {}, let_then, p0_fast, tag="", ns_in=ns)
+                            let_then.append(KAssign(KVar(st.targets[0]), _lower_expr(rhs_res, tp, {}, cmap_o, p0_fast)))
                             out_s.append(KIf(
                                 KVar("_row_valid"), uniformity="laneVarying",
                                 then_body=let_then,
                             ))
                         else:
-                            cmap_o = _lower_inline_contracts(rhs_res, {}, out_s, p0_fast, tag=_next_gpu_ic_tag("o"), ns_in=ns)
-                            rhs_k = (
-                                _lower_int_expr(rhs_res, tp, {}, cmap_o, p0_fast)
-                                if dt in ("i32", "u32") and (_is_int_expr(rhs_res, tp) or _exact_i32_lit(rhs_res) is not None)
-                                else _lower_expr(rhs_res, tp, {}, cmap_o, p0_fast)
-                            )
-                            out_s.append(KDeclScalar(st.targets[0], dt, rhs_k))
+                            cmap_o = _lower_inline_contracts(rhs_res, {}, out_s, p0_fast, tag="", ns_in=ns)
+                            out_s.append(KDeclScalar(st.targets[0], dt, _lower_expr(rhs_res, tp, {}, cmap_o, p0_fast)))
 
                     elif isinstance(st, ParStmt):
                         # Inner 1D parallel loop (e.g. pointwise epilogue over D / M / Dh)
@@ -4299,7 +4295,7 @@ def _lower_row_block(
                                         if _bind_nonscalar_let(ist.targets[0], ist.rhs, tp, in_ns):
                                             continue
                                         irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
-                                        cmap_i = _lower_inline_contracts(irhs, cur_vmap, dst_s, fast_math, lane_tag + _next_gpu_ic_tag("il"), ns_in=in_ns)
+                                        cmap_i = _lower_inline_contracts(irhs, cur_vmap, dst_s, fast_math, lane_tag, ns_in=in_ns)
                                         vname = f"{ist.targets[0]}{lane_tag}"
                                         dt = _infer_ml_scalar_dtype(irhs, tp)
                                         dst_s.append(KDeclScalar(vname, dt,
@@ -4308,7 +4304,7 @@ def _lower_row_block(
                                             cur_vmap[ist.targets[0]] = KVar(vname)
                                     elif isinstance(ist, StoreStmt):
                                         irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
-                                        cmap_i = _lower_inline_contracts(irhs, cur_vmap, dst_s, fast_math, lane_tag + _next_gpu_ic_tag("is"), ns_in=in_ns)
+                                        cmap_i = _lower_inline_contracts(irhs, cur_vmap, dst_s, fast_math, lane_tag, ns_in=in_ns)
                                         op = tp.output_map[ist.target]
                                         val = (
                                             _lower_int_expr(irhs, tp, cur_vmap, cmap_i, fast_math, vec_subst)
@@ -4327,7 +4323,7 @@ def _lower_row_block(
                                             ))
                                     elif isinstance(ist, IfStmt):
                                         icond_r = _resolve_nonscalar_expr(ist.cond, tp, in_ns)
-                                        cmap_ic = _lower_inline_contracts(icond_r, cur_vmap, dst_s, fast_math, lane_tag + _next_gpu_ic_tag("iif"), ns_in=in_ns)
+                                        cmap_ic = _lower_inline_contracts(icond_r, cur_vmap, dst_s, fast_math, lane_tag, ns_in=in_ns)
                                         icond_k = _lower_expr(icond_r, tp, cur_vmap, cmap_ic, fast_math, vec_subst)
                                         t_sub: List[KStmt] = []
                                         e_sub: List[KStmt] = []
@@ -4427,7 +4423,7 @@ def _lower_row_block(
                         op = tp.output_map[st.target]
                         srhs = _resolve_nonscalar_expr(st.rhs, tp, ns)
                         store_work: List[KStmt] = []
-                        cmap_s = _lower_inline_contracts(srhs, {}, store_work, p0_fast, tag=_next_gpu_ic_tag("s"), ns_in=ns)
+                        cmap_s = _lower_inline_contracts(srhs, {}, store_work, p0_fast, tag="", ns_in=ns)
                         kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, cmap_s, p0_fast) for ix in st.indices]
                         sval = (
                             _lower_int_expr(srhs, tp, {}, cmap_s, p0_fast)
@@ -4454,7 +4450,7 @@ def _lower_row_block(
                         p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
                         cond_res = _resolve_nonscalar_expr(st.cond, tp, ns)
                         if_work: List[KStmt] = []
-                        cmap_c = _lower_inline_contracts(cond_res, {}, if_work, p0_fast, tag=_next_gpu_ic_tag("if"), ns_in=ns)
+                        cmap_c = _lower_inline_contracts(cond_res, {}, if_work, p0_fast, tag="", ns_in=ns)
                         cond_k = _lower_expr(cond_res, tp, {}, cmap_c, p0_fast)
                         then_s: List[KStmt] = []
                         else_s: List[KStmt] = []
@@ -4485,7 +4481,7 @@ def _lower_row_block(
                             for wst in wst_list:
                                 if isinstance(wst, LetStmt):
                                     wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
-                                    cmap_w = _lower_inline_contracts(wrhs, wvm, wout, p0_fast, tag=_next_gpu_ic_tag("w"), ns_in=ns)
+                                    cmap_w = _lower_inline_contracts(wrhs, wvm, wout, p0_fast, tag="", ns_in=ns)
                                     wdt = _infer_ml_scalar_dtype(wrhs, tp, int_vars=wivs)
                                     kw = (
                                         _lower_int_expr(wrhs, tp, wvm, cmap_w, p0_fast, int_vars=wivs)
@@ -4499,7 +4495,7 @@ def _lower_row_block(
                                     op = tp.output_map[wst.target]
                                     wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
                                     wstore_b: List[KStmt] = []
-                                    cmap_w = _lower_inline_contracts(wrhs, wvm, wstore_b, p0_fast, tag=_next_gpu_ic_tag("ws"), ns_in=ns)
+                                    cmap_w = _lower_inline_contracts(wrhs, wvm, wstore_b, p0_fast, tag="", ns_in=ns)
                                     kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, wvm, cmap_w, p0_fast, int_vars=wivs) for ix in wst.indices]
                                     wval = (
                                         _lower_int_expr(wrhs, tp, wvm, cmap_w, p0_fast, int_vars=wivs)
@@ -4521,7 +4517,7 @@ def _lower_row_block(
                                     ))
                                 elif isinstance(wst, IfStmt):
                                     wcond_r = _resolve_nonscalar_expr(wst.cond, tp, ns)
-                                    cmap_wc = _lower_inline_contracts(wcond_r, wvm, wout, p0_fast, tag=_next_gpu_ic_tag("wif"), ns_in=ns)
+                                    cmap_wc = _lower_inline_contracts(wcond_r, wvm, wout, p0_fast, tag="", ns_in=ns)
                                     wcond = _lower_expr(wcond_r, tp, wvm, cmap_wc, p0_fast, int_vars=wivs)
                                     wout.append(KIf(
                                         wcond, uniformity="laneVarying",
@@ -4586,11 +4582,7 @@ def _lower_row_block(
             )
         row_body: List[KStmt] = []
         local_arr_subst: Dict[Tuple[str, Tuple[str, ...]], KExpr] = {}
-        _cpu_ic_seq = [0]
-
-        def _next_cpu_ic_tag(prefix: str) -> str:
-            _cpu_ic_seq[0] += 1
-            return f"_{prefix}{_cpu_ic_seq[0]}"
+        _cpu_ic_seen: Dict[Tuple[str, str], int] = {}
 
         def _lower_inline_contracts_cpu(
             expr_in: Expr,
@@ -4605,10 +4597,14 @@ def _lower_row_block(
                 if c_e.node_id in cmap_out:
                     continue
                 ci_c = tp.contracts[c_e.node_id]
-                d_nm = f"_dot_{c_e.node_id}{tag}"
+                base_key = (c_e.node_id, tag)
+                occ = _cpu_ic_seen.get(base_key, 0)
+                _cpu_ic_seen[base_key] = occ + 1
+                eff_tag = tag if occ == 0 else f"{tag}_r{occ + 1}"
+                d_nm = f"_dot_{c_e.node_id}{eff_tag}"
                 if ci_c.is_sp24 or ci_c.has_operand_view or ci_c.has_sub_k or ci_c.has_k_gather:
                     out_s.extend(_emit_v052_scalar_contract_stmts(
-                        c_e, ci_c, tp, vm, d_nm, False, ns=ns_in, loop_suffix=tag,
+                        c_e, ci_c, tp, vm, d_nm, False, ns=ns_in, loop_suffix=eff_tag,
                     ))
                     cmap_out[c_e.node_id] = KVar(d_nm)
                     continue
@@ -4626,7 +4622,7 @@ def _lower_row_block(
                     k_start_expr=KLit(0, "i32"),
                     k_len_expr=_k_dim_kexpr(ci_c.k_dim),
                     simd_width=8,
-                    loop_var=f"_dk_{c_e.node_id}{tag}",
+                    loop_var=f"_dk_{c_e.node_id}{eff_tag}",
                 ))
                 cmap_out[c_e.node_id] = KVar(d_nm)
             return cmap_out
@@ -4636,14 +4632,9 @@ def _lower_row_block(
                 if _bind_nonscalar_let(st.targets[0], st.rhs, tp, ns):
                     return
                 rhs_res = _resolve_nonscalar_expr(st.rhs, tp, ns)
-                cmap_o = _lower_inline_contracts_cpu(rhs_res, out_s, ns_in=ns, tag=_next_cpu_ic_tag("o"))
+                cmap_o = _lower_inline_contracts_cpu(rhs_res, out_s, ns_in=ns)
                 dt_o = _infer_ml_scalar_dtype(rhs_res, tp)
-                rhs_k = (
-                    _lower_int_expr(rhs_res, tp, {}, cmap_o, False, local_arr_subst)
-                    if dt_o in ("i32", "u32") and (_is_int_expr(rhs_res, tp) or _exact_i32_lit(rhs_res) is not None)
-                    else _lower_expr(rhs_res, tp, {}, cmap_o, False, local_arr_subst)
-                )
-                out_s.append(KDeclScalar(st.targets[0], dt_o, rhs_k))
+                out_s.append(KDeclScalar(st.targets[0], dt_o, _lower_expr(rhs_res, tp, {}, cmap_o, False, local_arr_subst)))
             elif isinstance(st, ParStmt):
                 if _stmts_has_warp_lut(st.body) and not _has_nested_par_with_warp_lut(st.body):
                     out_s.extend(_lower_cpu_warp_lut_par(
@@ -4659,12 +4650,12 @@ def _lower_row_block(
                             if _bind_nonscalar_let(ist.targets[0], ist.rhs, tp, in_ns):
                                 continue
                             irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
-                            cmap_i = _lower_inline_contracts_cpu(irhs, dst_s, ns_in=in_ns, tag=_next_cpu_ic_tag("i"))
+                            cmap_i = _lower_inline_contracts_cpu(irhs, dst_s, ns_in=in_ns)
                             dst_s.append(KDeclScalar(ist.targets[0], _infer_ml_scalar_dtype(irhs, tp), _lower_expr(irhs, tp, {}, cmap_i, False, local_arr_subst)))
                         elif isinstance(ist, StoreStmt):
                             op = tp.output_map[ist.target]
                             irhs = _resolve_nonscalar_expr(ist.rhs, tp, in_ns)
-                            cmap_i = _lower_inline_contracts_cpu(irhs, dst_s, ns_in=in_ns, tag=_next_cpu_ic_tag("i"))
+                            cmap_i = _lower_inline_contracts_cpu(irhs, dst_s, ns_in=in_ns)
                             kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, in_ns), tp, {}, cmap_i, False, local_arr_subst) for ix in ist.indices]
                             ival = (
                                 _lower_int_expr(irhs, tp, {}, cmap_i, False, local_arr_subst)
@@ -4679,7 +4670,7 @@ def _lower_row_block(
                             ))
                         elif isinstance(ist, IfStmt):
                             icond_r = _resolve_nonscalar_expr(ist.cond, tp, in_ns)
-                            cmap_ic = _lower_inline_contracts_cpu(icond_r, dst_s, ns_in=in_ns, tag=_next_cpu_ic_tag("iif"))
+                            cmap_ic = _lower_inline_contracts_cpu(icond_r, dst_s, ns_in=in_ns)
                             icond_k = _lower_expr(icond_r, tp, {}, cmap_ic, False, local_arr_subst)
                             t_sub: List[KStmt] = []
                             e_sub: List[KStmt] = []
@@ -4702,7 +4693,7 @@ def _lower_row_block(
             elif isinstance(st, StoreStmt):
                 op = tp.output_map[st.target]
                 srhs = _resolve_nonscalar_expr(st.rhs, tp, ns)
-                cmap_s = _lower_inline_contracts_cpu(srhs, out_s, ns_in=ns, tag=_next_cpu_ic_tag("s"))
+                cmap_s = _lower_inline_contracts_cpu(srhs, out_s, ns_in=ns)
                 kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, cmap_s, False, local_arr_subst) for ix in st.indices]
                 sval = (
                     _lower_int_expr(srhs, tp, {}, cmap_s, False, local_arr_subst)
@@ -4717,7 +4708,7 @@ def _lower_row_block(
                 ))
             elif isinstance(st, IfStmt):
                 cond_res = _resolve_nonscalar_expr(st.cond, tp, ns)
-                cmap_c = _lower_inline_contracts_cpu(cond_res, out_s, ns_in=ns, tag=_next_cpu_ic_tag("if"))
+                cmap_c = _lower_inline_contracts_cpu(cond_res, out_s, ns_in=ns)
                 cond_k = _lower_expr(cond_res, tp, {}, cmap_c, False, local_arr_subst)
                 then_s: List[KStmt] = []
                 else_s: List[KStmt] = []
@@ -4734,7 +4725,7 @@ def _lower_row_block(
                     for wst in wst_list:
                         if isinstance(wst, LetStmt):
                             wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
-                            cmap_w = _lower_inline_contracts_cpu(wrhs, wout, vmap_in=wvm, ns_in=ns, tag=_next_cpu_ic_tag("w"))
+                            cmap_w = _lower_inline_contracts_cpu(wrhs, wout, vmap_in=wvm, ns_in=ns)
                             wdt = _infer_ml_scalar_dtype(wrhs, tp, int_vars=wivs)
                             kw = (
                                 _lower_int_expr(wrhs, tp, wvm, cmap_w, False, local_arr_subst, wivs)
@@ -4747,7 +4738,7 @@ def _lower_row_block(
                         elif isinstance(wst, StoreStmt):
                             op = tp.output_map[wst.target]
                             wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
-                            cmap_w = _lower_inline_contracts_cpu(wrhs, wout, vmap_in=wvm, ns_in=ns, tag=_next_cpu_ic_tag("ws"))
+                            cmap_w = _lower_inline_contracts_cpu(wrhs, wout, vmap_in=wvm, ns_in=ns)
                             kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, wvm, cmap_w, False, local_arr_subst, wivs) for ix in wst.indices]
                             wval = (
                                 _lower_int_expr(wrhs, tp, wvm, cmap_w, False, local_arr_subst, wivs)
@@ -4768,7 +4759,7 @@ def _lower_row_block(
                             ))
                         elif isinstance(wst, IfStmt):
                             wcond_r = _resolve_nonscalar_expr(wst.cond, tp, ns)
-                            cmap_wc = _lower_inline_contracts_cpu(wcond_r, wout, vmap_in=wvm, ns_in=ns, tag=_next_cpu_ic_tag("wif"))
+                            cmap_wc = _lower_inline_contracts_cpu(wcond_r, wout, vmap_in=wvm, ns_in=ns)
                             wcond = _lower_expr(wcond_r, tp, wvm, cmap_wc, False, local_arr_subst, wivs)
                             wout.append(KIf(
                                 wcond, uniformity="laneVarying",
