@@ -1514,7 +1514,7 @@ def _interpret_core(
             k_dense = int(ci.k_dim) if ci.k_dim.isdigit() else dims[ci.k_dim]
             k_half = int(ci.sp24_k_half_dim) if (ci.sp24_k_half_dim and ci.sp24_k_half_dim.isdigit()) else dims[ci.sp24_k_half_dim]
             k_meta = int(ci.sp24_k_meta_dim) if (ci.sp24_k_meta_dim and ci.sp24_k_meta_dim.isdigit()) else dims[ci.sp24_k_meta_dim]
-            n_groups = min(k_dense // 4, k_half // 2)
+            n_groups = min(k_dense // 4, k_half // 2, k_meta * 8)
             anz_pref = [int(eval_expr(ix, env)) for ix in ci.lhs_prefix_exprs]
             am_pref = [int(eval_expr(ix, env)) for ix in ci.sp24_meta_prefix_exprs]
             b_pref = [int(eval_expr(ix, env)) for ix in ci.rhs_prefix_exprs]
@@ -1593,6 +1593,11 @@ def _interpret_core(
                     ]
                     sc_v = float(sc_arr[_flat_index(sc_p.shape, dims, sc_idxs)])
                     return inner_v * sc_v
+                if isinstance(sl_e, ClampExpr):
+                    xv = _eval_slice_at_k(sl_e.expr, k_pos)
+                    lov = float(eval_expr(sl_e.lo, env))
+                    hiv = float(eval_expr(sl_e.hi, env))
+                    return min(max(xv, lov), hiv)
                 if isinstance(sl_e, UnaryOp) and sl_e.op in ("f8e4m3", "f8e5m2", "i8", "bf16", "f16"):
                     return _apply_cast_view(_eval_slice_at_k(sl_e.arg, k_pos), sl_e.op)
                 if isinstance(sl_e, BinOp) and sl_e.op in ("+", "-", "*"):
@@ -1601,6 +1606,8 @@ def _interpret_core(
                             return x.is_slice
                         if isinstance(x, UnaryOp):
                             return _has_sl(x.arg)
+                        if isinstance(x, ClampExpr):
+                            return _has_sl(x.expr)
                         if isinstance(x, BinOp):
                             return _has_sl(x.lhs) or _has_sl(x.rhs)
                         if isinstance(x, BlockScaleExpr):
@@ -1617,16 +1624,24 @@ def _interpret_core(
                         p_p = read_params[base_tn]
                         p_arr = read_bufs[base_tn]
                         s_ax = sl_e.slice_axes[0]
+                        orig_k_ax = perm[s_ax]
+                        leaf_k_dim = int(p_p.shape[orig_k_ax]) if p_p.shape[orig_k_ax].isdigit() else dims[p_p.shape[orig_k_ax]]
                         k_ix = sl_e.indices[s_ax]
                         eff_k = k_pos
+                        hi_bound = leaf_k_dim
                         if isinstance(k_ix, SliceRange):
-                            lo_v = int(eval_expr(k_ix.start, env)) if k_ix.start is not None else 0
-                            st_v = int(eval_expr(k_ix.step, env)) if k_ix.step is not None else 1
+                            lo_v = max(0, int(eval_expr(k_ix.start, env))) if k_ix.start is not None else 0
+                            hi_bound = min(leaf_k_dim, int(eval_expr(k_ix.stop, env))) if k_ix.stop is not None else leaf_k_dim
+                            st_v = max(1, int(eval_expr(k_ix.step, env))) if k_ix.step is not None else 1
                             eff_k = lo_v + k_pos * st_v
                         elif isinstance(k_ix, SafeIdxExpr) and k_ix.op == "clamp_idx" and isinstance(k_ix.expr, IndexExpr):
                             kg_arr = read_bufs[k_ix.expr.tensor]
                             kg_bnd = int(k_ix.bound_dim) if k_ix.bound_dim.isdigit() else dims[k_ix.bound_dim]
+                            if k_pos < 0 or k_pos >= len(kg_arr) or kg_bnd <= 0:
+                                return 0.0
                             eff_k = max(0, min(kg_bnd - 1, int(kg_arr[k_pos])))
+                        if eff_k < 0 or eff_k >= hi_bound or eff_k >= leaf_k_dim:
+                            return 0.0
                         view_idxs = [eff_k if ax == s_ax else int(eval_expr(ix, env)) for ax, ix in enumerate(sl_e.indices)]
                         orig_idxs = [0] * len(perm)
                         for p_ax, v_i in enumerate(view_idxs):
@@ -1635,16 +1650,23 @@ def _interpret_core(
                     p_p = read_params[t_nm]
                     p_arr = read_bufs[t_nm]
                     s_ax = sl_e.slice_axes[0]
+                    leaf_k_dim = int(p_p.shape[s_ax]) if p_p.shape[s_ax].isdigit() else dims[p_p.shape[s_ax]]
                     k_ix = sl_e.indices[s_ax]
                     eff_k = k_pos
+                    hi_bound = leaf_k_dim
                     if isinstance(k_ix, SliceRange):
-                        lo_v = int(eval_expr(k_ix.start, env)) if k_ix.start is not None else 0
-                        st_v = int(eval_expr(k_ix.step, env)) if k_ix.step is not None else 1
+                        lo_v = max(0, int(eval_expr(k_ix.start, env))) if k_ix.start is not None else 0
+                        hi_bound = min(leaf_k_dim, int(eval_expr(k_ix.stop, env))) if k_ix.stop is not None else leaf_k_dim
+                        st_v = max(1, int(eval_expr(k_ix.step, env))) if k_ix.step is not None else 1
                         eff_k = lo_v + k_pos * st_v
                     elif isinstance(k_ix, SafeIdxExpr) and k_ix.op == "clamp_idx" and isinstance(k_ix.expr, IndexExpr):
                         kg_arr = read_bufs[k_ix.expr.tensor]
                         kg_bnd = int(k_ix.bound_dim) if k_ix.bound_dim.isdigit() else dims[k_ix.bound_dim]
+                        if k_pos < 0 or k_pos >= len(kg_arr) or kg_bnd <= 0:
+                            return 0.0
                         eff_k = max(0, min(kg_bnd - 1, int(kg_arr[k_pos])))
+                    if eff_k < 0 or eff_k >= hi_bound or eff_k >= leaf_k_dim:
+                        return 0.0
                     full_idxs = [eff_k if ax == s_ax else int(eval_expr(ix, env)) for ax, ix in enumerate(sl_e.indices)]
                     return float(p_arr[_flat_index(p_p.shape, dims, full_idxs)])
                 return float(eval_expr(sl_e, env))
@@ -1694,14 +1716,22 @@ def _interpret_core(
                 return _check_finite(acc, f"contract({ci.lhs_tensor}, {ci.rhs_tensor})")
 
             # General v0.5.2 path: SliceRange (`lo..hi:stride`), k_gather, operand views, and K-mask
-            sl_r = ci.lhs_slice_range or ci.rhs_slice_range
-            if sl_r is not None:
-                lo_v = max(0, int(eval_expr(sl_r.start, env))) if sl_r.start is not None else 0
-                hi_v = min(k_len, int(eval_expr(sl_r.stop, env))) if sl_r.stop is not None else k_len
-                step_v = max(1, int(eval_expr(sl_r.step, env))) if sl_r.step is not None else 1
-                n_steps = max(0, (hi_v - lo_v + step_v - 1) // step_v) if hi_v > lo_v else 0
-            else:
-                n_steps = k_len
+            # Intersect step counts across ALL leaf SliceRange slices in LHS & RHS so mismatched strides
+            # (`0..K:1` vs `0..K:2`), odd-K linear K-folds (`0..K:2 + 1..K:2`), and negative starts never read OOB.
+            all_sr = list(ci.all_slice_ranges)
+            if not all_sr:
+                if ci.lhs_slice_range is not None:
+                    all_sr.append((ci.lhs_slice_range, ci.k_dim))
+                if ci.rhs_slice_range is not None:
+                    all_sr.append((ci.rhs_slice_range, ci.k_dim))
+            n_steps = k_len
+            for sr_i, sr_kdim in all_sr:
+                dk_i = int(sr_kdim) if sr_kdim.isdigit() else dims[sr_kdim]
+                lo_v = max(0, int(eval_expr(sr_i.start, env))) if sr_i.start is not None else 0
+                hi_v = min(dk_i, int(eval_expr(sr_i.stop, env))) if sr_i.stop is not None else dk_i
+                step_v = max(1, int(eval_expr(sr_i.step, env))) if sr_i.step is not None else 1
+                st_i = max(0, (hi_v - lo_v + step_v - 1) // step_v) if hi_v > lo_v else 0
+                n_steps = min(n_steps, st_i)
             acc = 0.0
             for k_pos in range(n_steps):
                 if ci.k_mask_pred is not None and not _eval_k_mask_at_k(ci.k_mask_pred, k_pos):

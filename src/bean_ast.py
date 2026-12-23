@@ -1137,6 +1137,8 @@ def _mark_view_transposed(e: Expr) -> Expr:
         return IndexExpr(e.tensor, e.indices, transposed=True)
     if isinstance(e, BlockScaleExpr):
         return BlockScaleExpr(_mark_view_transposed(e.expr), e.scale, e.block_size)
+    if isinstance(e, ClampExpr):
+        return ClampExpr(_mark_view_transposed(e.expr), e.lo, e.hi)
     if isinstance(e, UnaryOp):
         return UnaryOp(e.op, _mark_view_transposed(e.arg))
     if isinstance(e, MaskExpr):

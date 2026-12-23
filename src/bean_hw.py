@@ -1080,7 +1080,7 @@ class ResourceEstimate:
 
 def estimate_kernel_resources(km: object, hw: Optional[GpuHardwareInfo] = None) -> ResourceEstimate:
     """Fast static resource & occupancy estimator on executable `KernelModule` (pre-NVRTC filter)."""
-    from bean_kir import KBinOp, KDeclArray, KDeclSmem, KFma, KIf, KLetExpr, KLoop, KSelect, KStoreSmem, KTcMmaGrid, KTcMmaTile, KUnOp
+    from bean_kir import KBinOp, KDeclArray, KDeclSmem, KFma, KIf, KLetExpr, KLoadGmem, KLoop, KSelect, KStoreSmem, KTcMmaGrid, KTcMmaTile, KUnOp
 
     target = getattr(km, "target", "cuda")
     launch = getattr(km, "launch")
@@ -1135,6 +1135,20 @@ def estimate_kernel_resources(km: object, hw: Optional[GpuHardwareInfo] = None) 
                 acc_regs += n
             elif isinstance(st, KStoreSmem):
                 ops_e, regs_e = _count_expr_ops(st.val)
+                # Count implicit narrowing/quantisation conversion in KStoreSmem (e.g. f32 -> i8 / f8e4m3 / f8e5m2 / bf16)
+                def _has_wider_load(ex: object, dst_dt: str) -> bool:
+                    if isinstance(ex, KLoadGmem):
+                        return ex.dtype != dst_dt
+                    if isinstance(ex, KSelect):
+                        return _has_wider_load(ex.true_val, dst_dt) or _has_wider_load(ex.false_val, dst_dt)
+                    if isinstance(ex, KUnOp):
+                        return _has_wider_load(ex.arg, dst_dt)
+                    if isinstance(ex, KBinOp):
+                        return _has_wider_load(ex.lhs, dst_dt) or _has_wider_load(ex.rhs, dst_dt)
+                    return False
+                if st.dtype in ("i8", "u8", "f8e4m3", "f8e5m2", "bf16", "f16") and _has_wider_load(st.val, st.dtype):
+                    ops_e += 2
+                    regs_e = max(regs_e, 1)
                 if ops_e > 0:
                     elems = max(1, int(st.coop_elems))
                     est_alu_ops += ops_e * elems

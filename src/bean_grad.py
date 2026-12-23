@@ -23,10 +23,11 @@ import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr,
-    Expr, ForStmt, GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr,
-    NumLit, Param, ParStmt, SafeIdxExpr, ScanFoldExpr, Stmt, StoreStmt,
-    TileFoldExpr, TupleExpr, UnaryOp, VarRef, parse_bean_source,
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, BitOpExpr, BlockScaleExpr, ClampExpr,
+    ContractExpr, ContractSp24Expr, Expr, ForStmt, GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt,
+    MaskExpr, NumLit, OracleCallExpr, OuterExpr, Param, ParStmt, PopOpExpr, RandExpr, SafeIdxExpr,
+    ScanFoldExpr, SliceRange, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    WhileTileStmt, parse_bean_source,
 )
 from bean_gbean import format_bean
 from bean_typecheck import (
@@ -3354,11 +3355,137 @@ def _build_recurrent_for_bwd(
 # Public Entry Point: `bean_grad`
 # ============================================================================
 
+def _guard_v052_grad_unsupported(tp: TypedProgram) -> None:
+    """Fail closed when differentiating v0.5.2 sparse/view/sub-K/k_gather constructs."""
+    for cid, ci in tp.contracts.items():
+        if ci.is_sp24:
+            raise BeanCompileError(
+                f"bean_grad: 2:4 structured-sparse contraction `contract_sp24` (node {cid!r}) "
+                f"is not supported for automatic differentiation (fail-closed)."
+            )
+        if ci.has_operand_view:
+            feats: List[str] = []
+            if ci.lhs_cast_dtype or ci.rhs_cast_dtype:
+                feats.append("cast_view")
+            if ci.lhs_block_scale or ci.rhs_block_scale:
+                feats.append("block_scale")
+            if ci.lhs_linear_view is not None or ci.rhs_linear_view is not None:
+                feats.append("linear_view")
+            raise BeanCompileError(
+                f"bean_grad: v0.5.2 contraction operand views ({', '.join(feats) or 'operand_view'}) "
+                f"on node {cid!r} are not supported for automatic differentiation (fail-closed)."
+            )
+        if ci.has_sub_k:
+            feats = []
+            if ci.lhs_slice_range is not None or ci.rhs_slice_range is not None:
+                feats.append("slice_range")
+            if ci.k_mask_pred is not None:
+                feats.append("k_mask")
+            raise BeanCompileError(
+                f"bean_grad: v0.5.2 sub-K contraction slices/masks ({', '.join(feats) or 'sub_k'}) "
+                f"on node {cid!r} are not supported for automatic differentiation (fail-closed)."
+            )
+        if ci.has_k_gather:
+            raise BeanCompileError(
+                f"bean_grad: v0.5.2 K-axis gather (`k_gather`) on node {cid!r} "
+                f"is not supported for automatic differentiation (fail-closed)."
+            )
+
+    def _scan_expr(e: Optional[Expr]) -> None:
+        if e is None:
+            return
+        if isinstance(e, (ContractSp24Expr, BlockScaleExpr, SliceRange)):
+            raise BeanCompileError(
+                f"bean_grad: v0.5.2 construct {type(e).__name__} in {tp.program.name!r} "
+                f"is not supported for automatic differentiation (fail-closed)."
+            )
+        if isinstance(e, IndexExpr):
+            for ix in e.indices:
+                _scan_expr(ix)
+        elif isinstance(e, GatherExpr):
+            for ix in e.indices:
+                _scan_expr(ix)
+        elif isinstance(e, UnaryOp):
+            _scan_expr(e.arg)
+        elif isinstance(e, BitOpExpr):
+            for a in e.args:
+                _scan_expr(a)
+        elif isinstance(e, BinOp):
+            _scan_expr(e.lhs)
+            _scan_expr(e.rhs)
+        elif isinstance(e, MaskExpr):
+            _scan_expr(e.cond)
+            _scan_expr(e.true_val)
+            _scan_expr(e.false_val)
+        elif isinstance(e, ClampExpr):
+            _scan_expr(e.expr)
+            _scan_expr(e.lo)
+            _scan_expr(e.hi)
+        elif isinstance(e, (ContractExpr, OuterExpr)):
+            _scan_expr(e.lhs)
+            _scan_expr(e.rhs)
+        elif isinstance(e, (SafeIdxExpr, SortExpr)):
+            _scan_expr(e.expr)
+        elif isinstance(e, RandExpr):
+            _scan_expr(e.seed)
+            _scan_expr(e.stream)
+            _scan_expr(e.step)
+        elif isinstance(e, PopOpExpr):
+            _scan_expr(e.arg)
+        elif isinstance(e, OracleCallExpr):
+            _scan_expr(e.arg)
+        elif isinstance(e, TupleExpr):
+            for el in e.elems:
+                _scan_expr(el)
+        elif isinstance(e, LetExpr):
+            for st in e.stmts:
+                _scan_expr(st.rhs)
+            _scan_expr(e.result)
+        elif isinstance(e, TileFoldExpr):
+            for st in e.body_stmts:
+                _scan_stmt(st)
+            _scan_expr(e.result)
+        elif isinstance(e, ScanFoldExpr):
+            _scan_expr(e.reset_cond)
+            for st in e.body_stmts:
+                _scan_stmt(st)
+            _scan_expr(e.result)
+
+    def _scan_stmt(st: Stmt) -> None:
+        if isinstance(st, LetStmt):
+            _scan_expr(st.rhs)
+        elif isinstance(st, StoreStmt):
+            for ix in st.indices:
+                _scan_expr(ix)
+            _scan_expr(st.rhs)
+        elif isinstance(st, (ParStmt, ForStmt)):
+            for s in st.body:
+                _scan_stmt(s)
+        elif isinstance(st, IfStmt):
+            _scan_expr(st.cond)
+            for s in st.then_body:
+                _scan_stmt(s)
+            for s in st.else_body:
+                _scan_stmt(s)
+        elif isinstance(st, WhileTileStmt):
+            _scan_expr(st.cond)
+            for _, ce in (st.carry_inits or ()):
+                _scan_expr(ce)
+            for s in st.body:
+                _scan_stmt(s)
+            for _, ue in (st.carry_updates or ()):
+                _scan_expr(ue)
+
+    for st in tp.program.body:
+        _scan_stmt(st)
+
+
 def bean_grad(prog: BeanProgram, config: Optional[GradConfig] = None) -> GradResult:
     """First-class source-to-source reverse-mode automatic differentiation on `BeanProgram`."""
     cfg = config if config is not None else GradConfig()
     cfg.validate()
     tp = typecheck_program(prog)
+    _guard_v052_grad_unsupported(tp)
 
     # 1. Resolve `wrt` inputs
     in_map = tp.input_map

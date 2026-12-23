@@ -19,10 +19,11 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
-    GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
-    OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
-    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, BlockScaleExpr, ClampExpr, ContractExpr,
+    ContractSp24Expr, Expr, ForStmt, GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr,
+    NumLit, OracleCallExpr, OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr,
+    RandExpr, SafeIdxExpr, ScanFoldExpr, SliceRange, SortExpr, Stmt, StoreStmt, TileFoldExpr,
+    TupleExpr, UnaryOp, VarRef,
 )
 from bean_gbean import GBeanFile, format_bean, format_gbean_file
 from bean_typecheck import TypedProgram, check_signature_match, typecheck_program
@@ -74,6 +75,28 @@ def expr_to_dict(e: Expr) -> Dict[str, Any]:
         return {"k": "LetExpr", "st": [stmt_to_dict(s) for s in e.stmts], "res": expr_to_dict(e.result)}
     if isinstance(e, ContractExpr):
         return {"k": "ContractExpr", "id": e.node_id, "l": expr_to_dict(e.lhs), "r": expr_to_dict(e.rhs)}
+    if isinstance(e, ContractSp24Expr):
+        return {
+            "k": "ContractSp24Expr",
+            "id": e.node_id,
+            "nz": expr_to_dict(e.a_nz),
+            "m": expr_to_dict(e.a_meta),
+            "b": expr_to_dict(e.b),
+        }
+    if isinstance(e, BlockScaleExpr):
+        return {
+            "k": "BlockScaleExpr",
+            "e": expr_to_dict(e.expr),
+            "s": expr_to_dict(e.scale),
+            "bs": int(e.block_size),
+        }
+    if isinstance(e, SliceRange):
+        return {
+            "k": "SliceRange",
+            "a": None if e.start is None else expr_to_dict(e.start),
+            "b": None if e.stop is None else expr_to_dict(e.stop),
+            "st": None if e.step is None else expr_to_dict(e.step),
+        }
     if isinstance(e, TupleExpr):
         return {"k": "TupleExpr", "el": [expr_to_dict(x) for x in e.elems]}
     if isinstance(e, TileFoldExpr):
@@ -133,6 +156,25 @@ def expr_from_dict(d: Dict[str, Any]) -> Expr:
         return LetExpr([stmt_from_dict(s) for s in d["st"]], expr_from_dict(d["res"]))
     if k == "ContractExpr":
         return ContractExpr(d["id"], expr_from_dict(d["l"]), expr_from_dict(d["r"]))
+    if k == "ContractSp24Expr":
+        return ContractSp24Expr(
+            d["id"],
+            expr_from_dict(d["nz"]),
+            expr_from_dict(d["m"]),
+            expr_from_dict(d["b"]),
+        )
+    if k == "BlockScaleExpr":
+        return BlockScaleExpr(
+            expr_from_dict(d["e"]),
+            expr_from_dict(d["s"]),
+            int(d["bs"]),
+        )
+    if k == "SliceRange":
+        return SliceRange(
+            start=None if d.get("a") is None else expr_from_dict(d["a"]),
+            stop=None if d.get("b") is None else expr_from_dict(d["b"]),
+            step=None if d.get("st") is None else expr_from_dict(d["st"]),
+        )
     if k == "TupleExpr":
         return TupleExpr([expr_from_dict(x) for x in d["el"]])
     if k == "TileFoldExpr":

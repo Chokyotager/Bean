@@ -492,7 +492,11 @@ def is_total_pure(e: Expr, preserve_faults: bool = True) -> bool:
     if isinstance(e, BlockScaleExpr):
         return is_total_pure(e.expr, preserve_faults) and is_total_pure(e.scale, preserve_faults)
     if isinstance(e, SliceRange):
-        return is_total_pure(e.start, preserve_faults) and is_total_pure(e.stop, preserve_faults) and (e.step is None or is_total_pure(e.step, preserve_faults))
+        return (
+            (e.start is None or is_total_pure(e.start, preserve_faults))
+            and (e.stop is None or is_total_pure(e.stop, preserve_faults))
+            and (e.step is None or is_total_pure(e.step, preserve_faults))
+        )
     if isinstance(e, TupleExpr):
         return all(is_total_pure(el, preserve_faults) for el in e.elems)
     if isinstance(e, TileFoldExpr):
@@ -574,8 +578,10 @@ def _collect_free_vars_expr(e: Expr, out: Set[str]) -> None:
         _collect_free_vars_expr(e.expr, out)
         _collect_free_vars_expr(e.scale, out)
     elif isinstance(e, SliceRange):
-        _collect_free_vars_expr(e.start, out)
-        _collect_free_vars_expr(e.stop, out)
+        if e.start is not None:
+            _collect_free_vars_expr(e.start, out)
+        if e.stop is not None:
+            _collect_free_vars_expr(e.stop, out)
         if e.step is not None:
             _collect_free_vars_expr(e.step, out)
     elif isinstance(e, TupleExpr):
@@ -746,7 +752,11 @@ def _rename_expr(e: Expr, env: Dict[str, str]) -> Expr:
     if isinstance(e, BlockScaleExpr):
         return BlockScaleExpr(_rename_expr(e.expr, env), _rename_expr(e.scale, env), e.block_size)
     if isinstance(e, SliceRange):
-        return SliceRange(_rename_expr(e.start, env), _rename_expr(e.stop, env), None if e.step is None else _rename_expr(e.step, env))
+        return SliceRange(
+            None if e.start is None else _rename_expr(e.start, env),
+            None if e.stop is None else _rename_expr(e.stop, env),
+            None if e.step is None else _rename_expr(e.step, env),
+        )
     if isinstance(e, TupleExpr):
         return TupleExpr([_rename_expr(el, env) for el in e.elems])
     if isinstance(e, TileFoldExpr):
@@ -944,8 +954,10 @@ def _expr_sort_key(e: Expr) -> str:
     if isinstance(e, BlockScaleExpr):
         return f"7B:block_scale({_expr_sort_key(e.expr)},{_expr_sort_key(e.scale)},{e.block_size})"
     if isinstance(e, SliceRange):
+        ak = "" if e.start is None else _expr_sort_key(e.start)
+        bk = "" if e.stop is None else _expr_sort_key(e.stop)
         sk = "" if e.step is None else _expr_sort_key(e.step)
-        return f"7R:slice({_expr_sort_key(e.start)},{_expr_sort_key(e.stop)},{sk})"
+        return f"7R:slice({ak},{bk},{sk})"
     if isinstance(e, TupleExpr):
         return f"8:({','.join(_expr_sort_key(x) for x in e.elems)})"
     if isinstance(e, RandExpr):
@@ -1080,8 +1092,8 @@ def _fold_and_simplify_expr(
 
     if isinstance(e, SliceRange):
         return SliceRange(
-            _fold_and_simplify_expr(e.start, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
-            _fold_and_simplify_expr(e.stop, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+            None if e.start is None else _fold_and_simplify_expr(e.start, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+            None if e.stop is None else _fold_and_simplify_expr(e.stop, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
             None if e.step is None else _fold_and_simplify_expr(e.step, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
         )
 
@@ -1985,7 +1997,11 @@ def _count_var_uses_expr(e: Expr, target: str) -> int:
     if isinstance(e, BlockScaleExpr):
         return _count_var_uses_expr(e.expr, target) + _count_var_uses_expr(e.scale, target)
     if isinstance(e, SliceRange):
-        return _count_var_uses_expr(e.start, target) + _count_var_uses_expr(e.stop, target) + (0 if e.step is None else _count_var_uses_expr(e.step, target))
+        return (
+            (0 if e.start is None else _count_var_uses_expr(e.start, target))
+            + (0 if e.stop is None else _count_var_uses_expr(e.stop, target))
+            + (0 if e.step is None else _count_var_uses_expr(e.step, target))
+        )
     if isinstance(e, TupleExpr):
         return sum(_count_var_uses_expr(el, target) for el in e.elems)
     if isinstance(e, RandExpr):
@@ -2055,7 +2071,11 @@ def _subst_var_expr(e: Expr, target: str, repl: Expr) -> Expr:
     if isinstance(e, BlockScaleExpr):
         return BlockScaleExpr(_subst_var_expr(e.expr, target, repl), _subst_var_expr(e.scale, target, repl), e.block_size)
     if isinstance(e, SliceRange):
-        return SliceRange(_subst_var_expr(e.start, target, repl), _subst_var_expr(e.stop, target, repl), None if e.step is None else _subst_var_expr(e.step, target, repl))
+        return SliceRange(
+            None if e.start is None else _subst_var_expr(e.start, target, repl),
+            None if e.stop is None else _subst_var_expr(e.stop, target, repl),
+            None if e.step is None else _subst_var_expr(e.step, target, repl),
+        )
     if isinstance(e, TupleExpr):
         return TupleExpr([_subst_var_expr(el, target, repl) for el in e.elems])
     if isinstance(e, RandExpr):
@@ -2250,7 +2270,11 @@ def alpha_canonicalize_program(prog: BeanProgram) -> BeanProgram:
         if isinstance(e, BlockScaleExpr):
             return BlockScaleExpr(canon_expr(e.expr, env), canon_expr(e.scale, env), e.block_size)
         if isinstance(e, SliceRange):
-            return SliceRange(canon_expr(e.start, env), canon_expr(e.stop, env), None if e.step is None else canon_expr(e.step, env))
+            return SliceRange(
+                None if e.start is None else canon_expr(e.start, env),
+                None if e.stop is None else canon_expr(e.stop, env),
+                None if e.step is None else canon_expr(e.step, env),
+            )
         if isinstance(e, TupleExpr):
             return TupleExpr([canon_expr(el, env) for el in e.elems])
         if isinstance(e, TileFoldExpr):
@@ -2393,7 +2417,12 @@ def _opt_expr_to_dict(e: Expr) -> Dict[str, Any]:
     if isinstance(e, BlockScaleExpr):
         return {"k": "BlockScaleExpr", "e": _opt_expr_to_dict(e.expr), "s": _opt_expr_to_dict(e.scale), "bs": e.block_size}
     if isinstance(e, SliceRange):
-        return {"k": "SliceRange", "a": _opt_expr_to_dict(e.start), "b": _opt_expr_to_dict(e.stop), "st": None if e.step is None else _opt_expr_to_dict(e.step)}
+        return {
+            "k": "SliceRange",
+            "a": None if e.start is None else _opt_expr_to_dict(e.start),
+            "b": None if e.stop is None else _opt_expr_to_dict(e.stop),
+            "st": None if e.step is None else _opt_expr_to_dict(e.step),
+        }
     if isinstance(e, TupleExpr):
         return {"k": "TupleExpr", "el": [_opt_expr_to_dict(x) for x in e.elems]}
     if isinstance(e, TileFoldExpr):

@@ -256,6 +256,7 @@ class ContractInfo:
     sp24_meta_k_axis: int = -1
     sp24_k_half_dim: Optional[str] = None
     sp24_k_meta_dim: Optional[str] = None
+    all_slice_ranges: Tuple[Tuple[SliceRange, str], ...] = ()
 
     @property
     def has_operand_view(self) -> bool:
@@ -269,6 +270,7 @@ class ContractInfo:
     def has_sub_k(self) -> bool:
         return bool(
             self.lhs_slice_range is not None or self.rhs_slice_range is not None
+            or len(self.all_slice_ranges) > 0
             or self.k_mask_pred is not None
         )
 
@@ -946,6 +948,8 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                     return x.is_slice
                 if isinstance(x, UnaryOp):
                     return _expr_contains_slice(x.arg)
+                if isinstance(x, ClampExpr):
+                    return _expr_contains_slice(x.expr)
                 if isinstance(x, BinOp):
                     return _expr_contains_slice(x.lhs) or _expr_contains_slice(x.rhs)
                 if isinstance(x, BlockScaleExpr):
@@ -993,8 +997,11 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                     cast_dt = cur.op
                     cur = cur.arg
 
-                # Unwrap linear K-fold / affine elementwise slice view (`BinOp` over slices/scalars)
-                if isinstance(cur, BinOp) and cur.op in ("+", "-", "*") and _expr_contains_slice(cur):
+                # Unwrap linear K-fold / affine / clamp elementwise slice view (`BinOp` or `ClampExpr` over slices/scalars)
+                if (
+                    (isinstance(cur, BinOp) and cur.op in ("+", "-", "*"))
+                    or isinstance(cur, ClampExpr)
+                ) and _expr_contains_slice(cur):
                     linear_view = cur
                     # Validate all leaf IndexExpr slices and non-slice scalar subexpressions inside `cur`
                     leaf_slices: List[Dict[str, Any]] = []
@@ -1003,6 +1010,12 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                             leaf_slices.append(_check_idx_slice_core(x, side))
                         elif isinstance(x, UnaryOp) and _expr_contains_slice(x):
                             _walk_lin(x.arg)
+                        elif isinstance(x, ClampExpr) and _expr_contains_slice(x):
+                            _walk_lin(x.expr)
+                            lo_t = check_expr(x.lo, env, allow_fold=False)
+                            hi_t = check_expr(x.hi, env, allow_fold=False)
+                            if not (_is_numeric_type(lo_t) and _is_numeric_type(hi_t)):
+                                raise BeanCompileError(f"clamp() bounds in operand view must be numeric, got ({lo_t}, {hi_t})")
                         elif isinstance(x, BinOp) and x.op in ("+", "-", "*") and _expr_contains_slice(x):
                             _walk_lin(x.lhs); _walk_lin(x.rhs)
                         else:
@@ -1013,6 +1026,9 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                     if not leaf_slices:
                         raise BeanCompileError(f"contract() {side} linear view must contain at least one tensor slice")
                     base = dict(leaf_slices[0])
+                    base["all_slice_ranges"] = tuple(
+                        (ls["slice_range"], ls["k_dim"]) for ls in leaf_slices if ls["slice_range"] is not None
+                    )
                     base["cast_dtype"] = cast_dt
                     base["block_scale"] = block_scale_info
                     base["linear_view"] = linear_view
@@ -1026,6 +1042,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 if not isinstance(cur, IndexExpr):
                     raise BeanCompileError("contract() arguments must be indexed tensor slices or explicit operand views")
                 base = _check_idx_slice_core(cur, side)
+                base["all_slice_ranges"] = ((base["slice_range"], base["k_dim"]),) if base["slice_range"] is not None else ()
                 base["cast_dtype"] = cast_dt
                 base["block_scale"] = block_scale_info
                 base["linear_view"] = linear_view
@@ -1078,6 +1095,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 rhs_linear_view=rhs_res["linear_view"],
                 k_mask_pred=(km_inf[0] if km_inf is not None else None),
                 k_mask_tensor=(km_inf[1] if km_inf is not None else None),
+                all_slice_ranges=tuple(lhs_res.get("all_slice_ranges", ())) + tuple(rhs_res.get("all_slice_ranges", ())),
                 k_mask_prefix_exprs=(km_inf[2] if km_inf is not None else []),
                 k_mask_k_axis=(km_inf[3] if km_inf is not None else -1),
                 k_mask_dim=(km_inf[4] if km_inf is not None else None),

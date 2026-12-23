@@ -1,11 +1,11 @@
-# Bean v0.5.0 Completion Matrix — Multi-Backend Portability, Sparse/Ragged/FP8 Lowering, Hybrid Megakernels & Exact `1.00x` Certified Optimality
+# Bean v0.5.2 Completion Matrix — Multi-Backend Portability, Sparse/Ragged/FP8 Lowering, Hybrid Megakernels & Exact `1.00x` Certified Optimality
 
 > **Status**: **`v0.5.2` release** — Milestones **P0–P4**, **`.cbean` Operator Capsule**, and **v0.5.2 Compiler & Sparse/Mixed-Dtype Tensor Core Extensions** complete, **131/131** audited Lean 4 theorems across 30 files (`0 sorry`, `0 native_decide`, `{propext, Classical.choice, Quot.sound}` only), **47/47** pure-stdlib Python modules (`dependencies = []`), and **59/59** unified test suites green.
 > **Baseline**: Preserves 100% backward compatibility with all `v0.1`–`v0.4.0` `.bean` and `.gbean` (v1 & v2) specifications, genome byte decodings, `v0.2` schedule vectors (`default_idx=0` / `v02_compat_idx=0`), standalone compilation, and public APIs.
 
 ---
 
-## 1. Itemised Bean v0.5.0 Completion Matrix (`P0`–`P4`)
+## 1. Itemised Bean v0.5 Completion Matrix (`P0`–`P4`, `.cbean` & `v0.5.2`)
 
 | Milestone | Capability | Implemented | Formally Verified (Lean 4) | Differentially Tested | Physically / CI Validated | Primary Modules & Tests |
 |---|---|:---:|:---:|:---:|:---:|---|
@@ -22,14 +22,14 @@
 | **P3-11** | In-process `ctypes` NVRTC JIT (`NvrtcCompiler`, `CudaDriverModule`, `~/.cache/bean/nvrtc/<sha256>`, transparent `nvcc` fallback), `autotune_schedule_fast`, and zero-Python-overhead C++17 `TORCH_LIBRARY` (`CUDA` + `Meta` + pure C ABI + C++ `WorkloadRule` dispatch + `--export-cpp-torch-ext`) | ✅ | — (JIT / ABI exporter) | ✅ (live NVRTC vs PyTorch + mocked CPU driver) | ✅ (RTX 3090 `libnvrtc 12.5`: 0.098 ms cache hit, 98 KiB opt-in SMEM launch; `g++`/`nvcc` clean) | [bean_nvrtc.py](../src/bean_nvrtc.py), [bean_autotune.py](../src/bean_autotune.py), [bean_bundle.py](../src/bean_bundle.py), [beanc.py](../src/beanc.py), [test_v05_p3_hybrid_mega_nvrtc.py](../tests/test_v05_p3_hybrid_mega_nvrtc.py) |
 | **P4-12a** | Lean 4 `CuTeLayout.lean` layout algebra (11 theorems: `idx2crd_in_bounds`, `crd2idx_lt_cosize`, `rowMajor_injective`, `colMajor2D_injective`, `rowMajor2D_injective`, `coalesceAdj_equiv`, `tiled2D_non_overlapping`, `checkLayoutSafe_sound`, `checkLayoutSafe2DInjective_sound`) + P1 `TargetValidator.lean` `smemBufs` uniform barrier taint clearing | ✅ | ✅ (11 new audited theorems) | ✅ | ✅ | [CuTeLayout.lean](../lean/Bean/Verified/CuTeLayout.lean), [TargetValidator.lean](../lean/Bean/Verified/TargetValidator.lean), [bean_verify_strict.py](../src/bean_verify_strict.py), [test_v05_p2_cute_pallas.py](../tests/test_v05_p2_cute_pallas.py) |
 | **P4-12b** | `CertifiedOpt v2` exact `1.00x` (`epsNum=1, epsDen=1`) `ScheduleIR` optimality + Certified Top-k Prune-and-Measure (`verifyTopKCert_sound` + `autotune_certified_topk` strict `model_optimality` vs `physical_measurement` separation) + `MegaOpt.lean` exact `1.00x` `MegaGraph` fusion-cut optimality (`megaLowerBound_sound`, `verifyMegaCert_sound`) + `MAX_CERT_NODES = 2048` cap (`timeout_gap_reported`) | ✅ | ✅ (9 new audited theorems; sub-second `by decide`) | ✅ (brute-force + adversarial Lean rejections) | ✅ | [CertifiedOpt.lean](../lean/Bean/Verified/CertifiedOpt.lean), [MegaOpt.lean](../lean/Bean/Verified/MegaOpt.lean), [bean_cert_opt.py](../src/bean_cert_opt.py), [bean_autotune.py](../src/bean_autotune.py), [bean_mega_plan.py](../src/bean_mega_plan.py), [test_v05_p4_certified_opt_and_release.py](../tests/test_v05_p4_certified_opt_and_release.py) |
-| **P4-13** | 58-suite 3-way manifest parity (`Makefile` == `.github/workflows/ci.yml` == `scripts/run_tests_parallel.py`), CPU JAX Pallas live differential CI job (`BEAN_REQUIRE_JAX=1`), and **114/114** Lean axiom audit (`scripts/ci_lean_axiom_audit.py`) | ✅ | ✅ (**114/114** theorems across 29 Lean files) | ✅ (58/58 suites) | ✅ (RTX 3090 + GTX 1070 Ti + CPU) | [Makefile](../Makefile), [ci.yml](../.github/workflows/ci.yml), [run_tests_parallel.py](../scripts/run_tests_parallel.py), [ci_lean_axiom_audit.py](../scripts/ci_lean_axiom_audit.py) |
-| **P4-14** | `bean-lang==0.5.1` packaging (`dependencies = []`, `47/47` `py-modules`, optional extras `cute`/`pallas`/`triton`/`torch`/`dev`/`all`, `beanc --version`, `python3 -m build` + `twine check --strict`, zero tracked binary/cert artifacts) | ✅ | ✅ | ✅ | ✅ (`build` + `twine check --strict` PASS) | [pyproject.toml](../pyproject.toml), [beanc.py](../src/beanc.py), [test_v05_p4_certified_opt_and_release.py](../tests/test_v05_p4_certified_opt_and_release.py) |
+| **P4-13** | 59-suite 3-way manifest parity (`Makefile` == `.github/workflows/ci.yml` == `scripts/run_tests_parallel.py`), CPU JAX Pallas live differential CI job (`BEAN_REQUIRE_JAX=1`), and **131/131** Lean axiom audit (`scripts/ci_lean_axiom_audit.py`) | ✅ | ✅ (**131/131** theorems across 30 Lean files) | ✅ (59/59 suites) | ✅ (RTX 3090 + GTX 1070 Ti + CPU) | [Makefile](../Makefile), [ci.yml](../.github/workflows/ci.yml), [run_tests_parallel.py](../scripts/run_tests_parallel.py), [ci_lean_axiom_audit.py](../scripts/ci_lean_axiom_audit.py) |
+| **P4-14** | `bean-lang==0.5.2` packaging (`dependencies = []`, `47/47` `py-modules`, optional extras `cute`/`pallas`/`triton`/`torch`/`dev`/`all`, `beanc --version`, `python3 -m build` + `twine check --strict`, zero tracked binary/cert artifacts) | ✅ | ✅ | ✅ | ✅ (`build` + `twine check --strict` PASS) | [pyproject.toml](../pyproject.toml), [beanc.py](../src/beanc.py), [test_v05_p4_certified_opt_and_release.py](../tests/test_v05_p4_certified_opt_and_release.py) |
 | **CBean** | `.cbean` Operator Capsule: fixed `io_sig` vs evolvable mixed-dtype `state_sig` + 256B persistent `mut_state`; multi-stage `fwd_dag` (in-tile SMEM reuse) & decoupled `bwd_dag` composing `.gbean v2` leaves + `cuBLASLt`/`cuSPARSELt` (pre-capture plan/workspace/2:4 compress) `MegaExternNode`s; universal `u32` machine atoms (`bfe`/`bfi`/`fshl`/`fshr`/`popc`/portable 32-lane active-mask `warp_lut`), indexed/carried fuel-bounded `while_tile`/`if_tile` with auto-extracted `TileControlNode`, `CuTeLayout` tuples, full physically legal `ScheduleIR` space; `beanc compile`/`decompile` `.cbean` CLI; domain-agnostic primitive host `prepare` (`zeros`/`ones`/`copy`/`custom`) + opaque `prepare_hook` outside Lean TCB | ✅ | ✅ (`CBean.lean` — 15 core theorems, `cbean_full_strict_v1` / `cbean_envelope_lean_v1`, `prepare_outside_tcb`) | ✅ (Interpreter/PyTorch/CPU/CUDA/Triton/CuTe/Pallas) | ✅ (RTX 3090 + `nvcc` + `cusparseLt.h`) | [bean_cbean.py](../src/bean_cbean.py), [CBean.lean](../lean/Bean/Verified/CBean.lean), [test_v05_cbean_capsule.py](../tests/test_v05_cbean_capsule.py) |
 | **v0.5.2** | `.gbean v2` `int_const_pool` + multi-scale log/additive `const_pool` evolution & optional `operand_views`/`sparse_24` ISA families; hoisted affine & CTA-ballot `IfStmt` tile skip + explicit `lo..hi:stride` / `mask(..., absent)` sub-K tile skip in `_lower_par2d`; mixed-dtype/mixed-K multi-contract (`i8` `IMMA.16832` + `bf16` `HMMA.16816`, `f8e4m3` `QMMA.16832` + `f16` `HMMA.16816`) with sequential dynamic SMEM reuse & `k_gather` (`sIdx_k`); AST-explicit global→SMEM operand view fusion (`f8e4m3`/`i8` casts, linear K-folds, `1×BK` `block_scale` MMA promotion, auto-disabled `cp.async`, ALU/reg resource accounting); explicit 2:4 structured-sparse `contract_sp24(A_nz, A_meta_u32, B)` (`mma.sp::ordered_metadata.sync.aligned.m16n8k32`/`m16n8k64` + portable CPU/`<sm_80` fallback) | ✅ | ✅ (`IntervalSkip.lean` +6 theorems, `Sparse24.lean` +11 theorems -> **131/131** total) | ✅ (`CPU == bean_interp == CUDA` + `@cuda` schedule invariance) | ✅ (RTX 3090 `sm_86`, GTX 1070 Ti `sm_61` fallback, `sm_89` cubin) | [bean_gbean_v2.py](../src/bean_gbean_v2.py), [bean_lower.py](../src/bean_lower.py), [bean_emit.py](../src/bean_emit.py), [Sparse24.lean](../lean/Bean/Verified/Sparse24.lean), [test_v052_compiler_features.py](../tests/test_v052_compiler_features.py) |
 
 ---
 
-## 2. Explicit Formal Trust-Boundary Tiers (Bean v0.5.0)
+## 2. Explicit Formal Trust-Boundary Tiers (Bean v0.5.2)
 
 Bean never conflates distinct assurance levels or static analytical cost models with physical hardware wall-clock runtime. Every verification certificate stamps its exact tier:
 
@@ -44,10 +44,10 @@ Bean never conflates distinct assurance levels or static analytical cost models 
 
 ---
 
-## 3. New & Extended CLI Surface (`beanc` v0.5.0)
+## 3. New & Extended CLI Surface (`beanc` v0.5.2)
 
 ```bash
-beanc --version                                                          # beanc 0.5.0
+beanc --version                                                          # beanc 0.5.2
 beanc compile spec.bean --targets cute,pallas                            # emit pure-stdlib CuTe DSL + JAX Pallas modules
 beanc compile spec.bean --targets cute,pallas --verify-strict --allow-structural-dsl-cert
 beanc decompile spec.gbean --to cute                                     # decompile to standalone CuTe DSL
@@ -65,7 +65,7 @@ beanc certify-opt --workload gemm --hw h100 --eps 1.00 --verify-lean     # exact
   - NVIDIA RTX 3090 (`sm_86`, 82 SMs) & NVIDIA GTX 1070 Ti (`sm_61`, 19 SMs)
   - CUDA `nvcc 12.5.82`, live in-process `libnvrtc.so` 12.5 + `libcuda.so` (`0.098 ms` disk-cache hit, `98 KiB` opt-in dynamic SMEM launch), PyTorch `2.9.1+cu128`, Triton `3.5.1`.
 - **Validated in GitHub Actions CI**:
-  - **99/99** Lean 4 audited theorems (`0 sorry`, `0 native_decide`, standard axioms only)
+  - **131/131** Lean 4 audited theorems (`0 sorry`, `0 native_decide`, standard axioms only)
   - CPU JAX Pallas live differential job (`pallas-jax-cpu-differential`, `jax[cpu]>=0.4.35`, `BEAN_REQUIRE_JAX=1`, 600+ live `pallas_call(..., interpret=True)` checks)
   - CUDA `sm_61`–`sm_90a` cross-compilation & PTXAS zero-spill gate.
 - **Statically / Cross-Compile Verified Only (No Local Runtime / Silicon Attached)**:

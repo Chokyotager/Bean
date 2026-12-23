@@ -60,7 +60,9 @@ from bean_interp import (
     f32_to_bf16_u16,
     f32_to_f16_u16,
     f32_to_f8e4m3_u8,
+    f32_to_f8e5m2_u8,
     f8e4m3_u8_to_f32,
+    f8e5m2_u8_to_f32,
     interpret_bean,
 )
 from bean_interval import analyze_par2d_if_tile_skip
@@ -92,9 +94,14 @@ def _detect_cuda_cc() -> Optional[int]:
         ).strip()
         if not out:
             return None
-        first = out.splitlines()[0].strip()
-        maj, minor = first.split(".")
-        return int(maj) * 10 + int(minor)
+        ccs: List[int] = []
+        for line in out.splitlines():
+            s = line.strip()
+            if "." in s:
+                maj, minor = s.split(".", 1)
+                ccs.append(int(maj) * 10 + int(minor))
+        # CUDA default device ordering (FASTEST_FIRST) puts highest-CC GPU at device 0 (e.g. RTX 3090 sm_86)
+        return max(ccs) if ccs else None
     except Exception:
         return None
 
@@ -127,6 +134,10 @@ def _quantize_input_arr(arr: np.ndarray, dtype: str) -> Tuple[np.ndarray, np.nda
     if dtype == "f8e4m3":
         u8 = np.array([f32_to_f8e4m3_u8(float(x)) for x in flat], dtype=np.uint8).reshape(arr.shape)
         f32 = np.array([f8e4m3_u8_to_f32(int(u)) for u in u8.reshape(-1)], dtype=np.float32).reshape(arr.shape)
+        return np.ascontiguousarray(u8), f32
+    if dtype == "f8e5m2":
+        u8 = np.array([f32_to_f8e5m2_u8(float(x)) for x in flat], dtype=np.uint8).reshape(arr.shape)
+        f32 = np.array([f8e5m2_u8_to_f32(int(u)) for u in u8.reshape(-1)], dtype=np.float32).reshape(arr.shape)
         return np.ascontiguousarray(u8), f32
     if dtype == "i8":
         a = np.ascontiguousarray(arr, dtype=np.int8)
@@ -317,7 +328,44 @@ def _run_differential(
                     k_args.append(f"d_{p.name}")
                 for d in tp.dims:
                     k_args.append(d)
-                wrap_cu = f'''
+                sk_red_km = getattr(km_cu, "splitk_reduce_km", None)
+                if sk_red_km is not None:
+                    ws_expr = km_cu.splitk_workspace_elems_expr
+                    part_name = f"{name}_partial"
+                    red_name = f"{name}_reduce"
+                    rgx, rgy, rgz = sk_red_km.launch.grid_expr
+                    rbx, rby, rbz = sk_red_km.launch.block_dims
+                    k_args_ws = (
+                        [f"d_{p.name}" for p in tp.program.inputs]
+                        + [f"d_{p.name}" for p in tp.program.outputs]
+                        + ["d___bean_sk_ws"]
+                        + list(tp.dims)
+                    )
+                    wrap_cu = f'''
+extern "C" int run_{name}_cuda({c_params}) {{
+  {" ".join(d_allocs)}
+  {" ".join(h2ds)}
+  float* d___bean_sk_ws = nullptr;
+  size_t ws_bytes = (size_t)({ws_expr}) * sizeof(float);
+  cudaMalloc(&d___bean_sk_ws, ws_bytes);
+  cudaMemset(d___bean_sk_ws, 0, ws_bytes);
+  dim3 grid((unsigned)({gx}), (unsigned)({gy}), (unsigned)({gz}));
+  dim3 block({bx}, {by}, {bz});
+  size_t smem = (size_t)({smem_b});
+  if (smem > 49152) cudaFuncSetAttribute({part_name}, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+  {part_name}<<<grid, block, smem>>>({", ".join(k_args_ws)});
+  dim3 rgrid((unsigned)({rgx}), (unsigned)({rgy}), (unsigned)({rgz}));
+  dim3 rblock({rbx}, {rby}, {rbz});
+  {red_name}<<<rgrid, rblock>>>({", ".join(k_args_ws)});
+  cudaError_t err = cudaDeviceSynchronize();
+  cudaFree(d___bean_sk_ws);
+  {" ".join(d2hs)}
+  {" ".join(frees)}
+  return (int)err;
+}}
+'''
+                else:
+                    wrap_cu = f'''
 extern "C" int run_{name}_cuda({c_params}) {{
   {" ".join(d_allocs)}
   {" ".join(h2ds)}
@@ -718,8 +766,10 @@ class TestBeanV052CompilerFeatures(unittest.TestCase):
 
         def _chk_blk(kb: str, km: Any, _tp: Any) -> None:
             self.assertIn("m16n8k32.row.col.s32.s8.s8.s32", kb)
-            self.assertNotIn("cp_async", kb)
-            self.assertNotIn("cp.async", kb)
+            # Operand A transits registers (`i8(X[m, :])`) so sA_c0 MUST NOT use cp.async,
+            # while plain operand B (`W[n, :]^T`) uses per-operand cp.async!
+            self.assertNotIn("cp_async_cg_16(&sA_c0", kb)
+            self.assertIn("sB_c0", kb)
             re = estimate_kernel_resources(km)
             self.assertGreater(re.est_alu_ops_per_tile, 0)
 
@@ -833,7 +883,7 @@ class TestBeanV052CompilerFeatures(unittest.TestCase):
             check_cu=lambda kb, km, tp: self.assertIn("mma.sp::ordered_metadata.sync.aligned.m16n8k32", kb),
         )
 
-        # i8 exact integer accumulation (0.0 error!)
+        # i8 exact integer accumulation (0.0 error!): bk >= 64 -> m16n8k64, bk == 32 -> m16n8k32
         i8_src = """
         bean sp24_i8_gemm(A_nz: i8[M, KH], A_meta: u32[M, KM], B: i8[N, K]) -> (Y: i32[M, N]) {
           par m in 0..M {
@@ -843,20 +893,33 @@ class TestBeanV052CompilerFeatures(unittest.TestCase):
           }
         }
         """
+        i8_in = {
+            "A_nz": rng.integers(-8, 9, size=(M_sp, K_sp // 2), dtype=np.int8),
+            "A_meta": meta_sp,
+            "B": rng.integers(-8, 9, size=(N_sp, K_sp), dtype=np.int8),
+        }
+        i8_dims = {"M": M_sp, "N": N_sp, "K": K_sp, "KH": K_sp // 2, "KM": K_sp // 32}
         _run_differential(
             self,
-            "sp24_i8_gemm",
+            "sp24_i8_gemm_k64",
             i8_src,
-            {
-                "A_nz": rng.integers(-8, 9, size=(M_sp, K_sp // 2), dtype=np.int8),
-                "A_meta": meta_sp,
-                "B": rng.integers(-8, 9, size=(N_sp, K_sp), dtype=np.int8),
-            },
-            {"M": M_sp, "N": N_sp, "K": K_sp, "KH": K_sp // 2, "KM": K_sp // 32},
+            i8_in,
+            i8_dims,
+            atol=0.0,
+            rtol=0.0,
+            check_cu=lambda kb, km, tp: self.assertIn("mma.sp::ordered_metadata.sync.aligned.m16n8k64.row.col.s32.s8.s8.s32", kb),
+            also_cubin_arch="sm_61",
+        )
+        _run_differential(
+            self,
+            "sp24_i8_gemm_k32",
+            i8_src,
+            i8_in,
+            i8_dims,
+            sched_overrides={"c0.tile_k": 32},
             atol=0.0,
             rtol=0.0,
             check_cu=lambda kb, km, tp: self.assertIn("mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32", kb),
-            also_cubin_arch="sm_61",
         )
 
         # f8e4m3 (m16n8k64 on sm_89+ + portable fallback on <sm_89)
@@ -926,6 +989,442 @@ class TestBeanV052CompilerFeatures(unittest.TestCase):
             text = py_file.read_text(encoding="utf-8")
             for tok in forbidden:
                 self.assertNotIn(tok, text, f"Forbidden ML heuristic token {tok!r} found in {py_file.name}")
+
+    # =========================================================================
+    # Hardening Regression Suite (Items 1-7 on top of 5feadd5)
+    # =========================================================================
+
+    def test_7a_slicerange_clamping_multislice_and_axis_dep_fallback(self) -> None:
+        rng = np.random.default_rng(201)
+        # 1. Negative start (`i32(-1)..K`), mismatched strides (`0..K:1` vs `0..K:2`), odd-K linear K-fold (`0..K:2 + 1..K:2`)
+        neg_src = """
+        bean neg_lo_gemm(A: bf16[M, K], B: bf16[N, K]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract(A[m, i32(-1)..K], B[n, i32(-1)..K]^T)
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "neg_lo_gemm", neg_src,
+            {"A": rng.standard_normal((19, 32)), "B": rng.standard_normal((17, 32))},
+            {"M": 19, "N": 17, "K": 32},
+        )
+
+        mismatched_src = """
+        bean mismatched_stride_gemm(A: bf16[M, K], B: bf16[N, K]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract(A[m, 0..K:1], B[n, 0..K:2]^T)
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "mismatched_stride_gemm", mismatched_src,
+            {"A": rng.standard_normal((19, 35)), "B": rng.standard_normal((17, 35))},
+            {"M": 19, "N": 17, "K": 35},
+        )
+
+        odd_kfold_src = """
+        bean odd_kfold_gemm(A: bf16[M, K], B: bf16[N, K]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract(bf16(A[m, 0..K:2] + A[m, 1..K:2]), B[n, 0..K:2]^T)
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "odd_kfold_gemm", odd_kfold_src,
+            {"A": rng.standard_normal((19, 35)), "B": rng.standard_normal((17, 35))},
+            {"M": 19, "N": 17, "K": 35},
+        )
+
+        # 2. Axis-dependent SliceRange (`m..K`) falls back cleanly from tc_mma to per-cell FMA (no undeclared `m` in SMEM load!)
+        axis_sr_src = """
+        bean axis_sr_gemm(A: bf16[M, K], B: bf16[N, K]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract(A[m, m..K], B[n, m..K]^T)
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "axis_sr_gemm", axis_sr_src,
+            {"A": rng.standard_normal((19, 32)), "B": rng.standard_normal((17, 32))},
+            {"M": 19, "N": 17, "K": 32},
+            check_cu=lambda kb, km, tp: self.assertNotIn("mma.sync.aligned", kb),
+        )
+
+    def test_7b_hoisted_if_pre_contract_let_substitution_and_unhoisted_guard(self) -> None:
+        rng = np.random.default_rng(202)
+        # 1. Single-axis pre-contract `let e_m = RowE[m]; if e_m > 0.5` -> substituted & hoisted with CTA ballot!
+        hoist_let_src = """
+        bean hoist_prelet_gemm(A: bf16[M, K], B: bf16[N, K], RowE: f32[M]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              let e_m = RowE[m]
+              if e_m > 0.5 {
+                Y[m, n] := contract(A[m, :], B[n, :]^T)
+              } else {
+                Y[m, n] := -0.25
+              }
+            }
+          }
+        }
+        """
+        row_e = np.array([1.0 if (i % 32) < 16 else 0.0 for i in range(35)], dtype=np.float32)
+        _run_differential(
+            self, "hoist_prelet_gemm", hoist_let_src,
+            {"A": rng.standard_normal((35, 32)), "B": rng.standard_normal((33, 32)), "RowE": row_e},
+            {"M": 35, "N": 33, "K": 32},
+            check_cu=lambda kb, km, tp: (
+                self.assertIn("_cta_tile_active", kb),
+                self.assertIn("__syncthreads_or", kb),
+                self.assertIn("mma.sync.aligned", kb),
+            ),
+        )
+
+        # 2. Two-axis unhoisted local `let e_mn = RowE[m] + ColE[n]; if e_mn > 0.5` -> skips hoisting safely!
+        unhoist_src = """
+        bean unhoist_local_gemm(A: bf16[M, K], B: bf16[N, K], RowE: f32[M], ColE: f32[N]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              let e_mn = RowE[m] + ColE[n]
+              if e_mn > 0.5 {
+                Y[m, n] := contract(A[m, :], B[n, :]^T)
+              } else {
+                Y[m, n] := 0.125
+              }
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "unhoist_local_gemm", unhoist_src,
+            {
+                "A": rng.standard_normal((33, 32)),
+                "B": rng.standard_normal((31, 32)),
+                "RowE": rng.uniform(-0.5, 1.0, size=(33,)).astype(np.float32),
+                "ColE": rng.uniform(-0.5, 1.0, size=(31,)).astype(np.float32),
+            },
+            {"M": 33, "N": 31, "K": 32},
+            check_cu=lambda kb, km, tp: self.assertNotIn("_cta_tile_active", kb),
+        )
+
+    def test_7c_par1d_tile_fold_and_expr_has_warp_lut_soundness(self) -> None:
+        from bean_lower import _expr_has_warp_lut
+        rng = np.random.default_rng(203)
+
+        # 1. _expr_has_warp_lut handles ContractSp24Expr, BlockScaleExpr, SliceRange without AttributeError
+        p_chk = parse_bean_source("""
+        bean wl_chk(A_nz: bf16[M, KH], A_meta: u32[M, KM], B: bf16[N, K]) -> (Y: f32[M, N]) {
+          par m in 0..M { par n in 0..N { Y[m, n] := contract_sp24(A_nz[m, :], A_meta[m, :], B[n, :]^T) } }
+        }
+        """)
+        self.assertFalse(_expr_has_warp_lut(p_chk.body[0].body[0].body[0].rhs))
+
+        # 2. Pattern-2 (par + scalar tile_fold) with contract_sp24 & operand view
+        M_p2, N_p2, K_p2 = 17, 19, 32
+        meta_p2 = _make_sp24_meta(M_p2, K_p2, rng)
+        p2_sp24_src = """
+        bean p2_sp24_sum(A_nz: bf16[M, KH], A_meta: u32[M, KM], B: bf16[N, K]) -> (Y: f32[M]) {
+          par m in 0..M {
+            let s = tile_fold n in 0..N using Sum {
+              let d = contract_sp24(A_nz[m, :], A_meta[m, :], B[n, :]^T)
+              d
+            }
+            Y[m] := s
+          }
+        }
+        """
+        _run_differential(
+            self, "p2_sp24_sum", p2_sp24_src,
+            {"A_nz": rng.standard_normal((M_p2, K_p2 // 2)), "A_meta": meta_p2, "B": rng.standard_normal((N_p2, K_p2))},
+            {"M": M_p2, "N": N_p2, "K": K_p2, "KH": K_p2 // 2, "KM": K_p2 // 32},
+        )
+
+        # 3. Pattern-4 (OnlineSoftmax tile_fold) with contract_sp24 and SliceRange view
+        p4_sp24_src = """
+        bean p4_sp24_attn(Q_nz: bf16[M, KH], Q_meta: u32[M, KM], K_t: bf16[N, K], V: bf16[N, D]) -> (O: f32[M, D]) {
+          par m in 0..M {
+            let (mx, ls, out_v) = tile_fold n in 0..N using OnlineSoftmax(D) {
+              let sc = contract_sp24(Q_nz[m, :], Q_meta[m, :], K_t[n, :]^T) * 0.25
+              (lift_lse(sc), V[n, :])
+            }
+            par d in 0..D {
+              O[m, d] := out_v[d]
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "p4_sp24_attn", p4_sp24_src,
+            {
+                "Q_nz": rng.standard_normal((16, 16)),
+                "Q_meta": _make_sp24_meta(16, 32, rng),
+                "K_t": rng.standard_normal((18, 32)),
+                "V": rng.standard_normal((18, 16)),
+            },
+            {"M": 16, "N": 18, "K": 32, "KH": 16, "KM": 1, "D": 16},
+        )
+
+        # 4. par1d with nested par containing operand-view contract & contract_sp24
+        par1d_view_src = """
+        bean par1d_view_gemm(X: f32[M, K], W: i8[N, K], SA: f32[M, KB], SB: f32[N, KB]) -> (Y: f32[M, N], OutRow: f32[M]) {
+          par m in 0..M {
+            let bias = SA[m, clamp_idx(0, KB)]
+            OutRow[m] := bias
+            par n in 0..N {
+              Y[m, n] := contract(block_scale(i8(X[m, :]), SA[m, :], 32), block_scale(W[n, :], SB[n, :], 32)^T) + bias
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "par1d_view_gemm", par1d_view_src,
+            {
+                "X": rng.uniform(-6.0, 6.0, size=(17, 32)).astype(np.float32),
+                "W": rng.integers(-6, 7, size=(15, 32), dtype=np.int8),
+                "SA": rng.uniform(0.2, 1.2, size=(17, 1)).astype(np.float32),
+                "SB": rng.uniform(0.2, 1.2, size=(15, 1)).astype(np.float32),
+            },
+            {"M": 17, "N": 15, "K": 32, "KB": 1},
+        )
+
+    def test_7d_sp24_km_bounds_and_f8e5m2_mixed_fp8(self) -> None:
+        rng = np.random.default_rng(204)
+        # 1. Truncated KM: K=64, KH=32, KM=1 => n_groups = min(16, 16, 8) = 8 (must zero sA past 2*n_groups!)
+        M_t, N_t, K_t = 19, 17, 64
+        meta_trunc = _make_sp24_meta(M_t, 32, rng)  # KM = 1 (only 8 groups = 32 dense cols!)
+        sp24_trunc_src = """
+        bean sp24_km_trunc(A_nz: bf16[M, KH], A_meta: u32[M, KM], B: bf16[N, K]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract_sp24(A_nz[m, :], A_meta[m, :], B[n, :]^T)
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "sp24_km_trunc", sp24_trunc_src,
+            {"A_nz": rng.standard_normal((M_t, K_t // 2)), "A_meta": meta_trunc, "B": rng.standard_normal((N_t, K_t))},
+            {"M": M_t, "N": N_t, "K": K_t, "KH": K_t // 2, "KM": 1},
+        )
+
+        # 2. Pure f8e5m2 and mixed (f8e4m3, f8e5m2) contract_sp24 -> m16n8k64 on sm_89+ & per-operand fallback
+        sp24_mixed_fp8_src = """
+        bean sp24_mixed_fp8(A_nz: f8e4m3[M, KH], A_meta: u32[M, KM], B: f8e5m2[N, K]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract_sp24(A_nz[m, :], A_meta[m, :], B[n, :]^T)
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "sp24_mixed_fp8", sp24_mixed_fp8_src,
+            {
+                "A_nz": rng.uniform(-2.0, 2.0, size=(32, 64)).astype(np.float32),
+                "A_meta": _make_sp24_meta(32, 128, rng),
+                "B": rng.uniform(-2.0, 2.0, size=(32, 128)).astype(np.float32),
+            },
+            {"M": 32, "N": 32, "K": 128, "KH": 64, "KM": 4},
+            check_cu=lambda kb, km, tp: (
+                self.assertIn("mma.sp::ordered_metadata.sync.aligned.m16n8k64.row.col.f32.e4m3.e5m2.f32", kb),
+                self.assertIn("bean_f8e4m3_to_f32", kb),
+                self.assertIn("bean_f8e5m2_to_f32", kb),
+            ),
+            also_cubin_arch="sm_89",
+        )
+
+    def test_7e_clamp_expr_in_operand_views_and_gbean_v2_roundtrip(self) -> None:
+        rng = np.random.default_rng(205)
+        clamp_src = """
+        bean clamped_i8_view(A: f32[M, K], W: i8[N, K], SC: f32[M]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract(i8(clamp(A[m, :] * SC[m], -127.0, 127.0)), W[n, :]^T)
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "clamped_i8_view", clamp_src,
+            {
+                "A": rng.uniform(-100.0, 100.0, size=(33, 64)).astype(np.float32),
+                "W": rng.integers(-6, 7, size=(31, 64), dtype=np.int8),
+                "SC": rng.uniform(0.5, 3.0, size=(33,)).astype(np.float32),
+            },
+            {"M": 33, "N": 31, "K": 64},
+            check_cu=lambda kb, km, tp: self.assertIn("m16n8k32.row.col.s32.s8.s8.s32", kb),
+        )
+        # Lossless .gbean v2 round-trip for ClampExpr in operand view
+        p0 = parse_bean_source(clamp_src)
+        enc = encode_bean_to_gbean_v2(p0)
+        p1 = decode_gbean_v2(
+            p0.name, p0.inputs, p0.outputs, enc["genes"],
+            isa_dict=enc["isa_dict"], const_pool=enc["const_pool"], int_const_pool=enc["int_const_pool"],
+        )
+        tp0 = typecheck_program(p0)
+        tp1 = typecheck_program(p1)
+        A_d = rng.uniform(-80.0, 80.0, size=(4, 16)).astype(np.float32)
+        W_d = rng.integers(-5, 6, size=(4, 16), dtype=np.int8)
+        SC_d = rng.uniform(0.5, 3.0, size=(4,)).astype(np.float32)
+        in_d = {"A": A_d.reshape(-1).tolist(), "W": W_d.astype(np.int32).reshape(-1).tolist(), "SC": SC_d.tolist()}
+        dims_d = {"M": 4, "N": 4, "K": 16}
+        np.testing.assert_allclose(interpret_bean(tp0, in_d, dims_d)["Y"], interpret_bean(tp1, in_d, dims_d)["Y"], atol=0.0, rtol=0.0)
+
+    def test_7f_multistage_pipelining_and_split_k_for_v052_contractions(self) -> None:
+        rng = np.random.default_rng(206)
+        M_p, N_p, K_p = 35, 33, 128
+        meta_p = _make_sp24_meta(M_p, K_p, rng)
+        sp24_src = """
+        bean sp24_pipe_sk(A_nz: bf16[M, KH], A_meta: u32[M, KM], B: bf16[N, K]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract_sp24(A_nz[m, :], A_meta[m, :], B[n, :]^T)
+            }
+          }
+        }
+        """
+        sp24_in = {"A_nz": rng.standard_normal((M_p, K_p // 2)), "A_meta": meta_p, "B": rng.standard_normal((N_p, K_p))}
+        sp24_dims = {"M": M_p, "N": N_p, "K": K_p, "KH": K_p // 2, "KM": K_p // 32}
+        # 1. Multi-stage cp.async pipelining (`pipe_stages=2`) + Split-K atomic (`split_k=2`) on contract_sp24
+        _run_differential(
+            self, "sp24_pipe2_sk2_atomic", sp24_src, sp24_in, sp24_dims,
+            sched_overrides={"c0.pipe_stages": 2, "c0.split_k": 2, "c0.split_k_mode": "atomic", "c0.tile_k": 32},
+            check_cu=lambda kb, km, tp: (
+                self.assertIn("cp_async", kb),
+                self.assertIn("ks_beg_c0", kb),
+                self.assertIn("atomicAdd", kb),
+            ),
+        )
+        # 2. Split-K workspace (`split_k=2, split_k_mode="workspace"`) on contract_sp24
+        _run_differential(
+            self, "sp24_pipe2_sk2_ws", sp24_src, sp24_in, sp24_dims,
+            sched_overrides={"c0.pipe_stages": 2, "c0.split_k": 2, "c0.split_k_mode": "workspace", "c0.tile_k": 32},
+            check_cu=lambda kb, km, tp: (
+                self.assertIsNotNone(km.splitk_reduce_km),
+                self.assertIn("ks_beg_c0", kb),
+            ),
+        )
+        # 3. Multi-stage (`pipe_stages=2`) + Split-K workspace on operand-view block_scale + multi-stage k_gather
+        blk_src = """
+        bean blk_pipe_sk(X: f32[M, K], W: i8[N, K], SA: f32[M, KB], SB: f32[N, KB]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract(block_scale(i8(X[m, :]), SA[m, :], 32), block_scale(W[n, :], SB[n, :], 32)^T)
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "blk_pipe2_sk2_ws", blk_src,
+            {
+                "X": rng.uniform(-8.0, 8.0, size=(33, 128)).astype(np.float32),
+                "W": rng.integers(-6, 7, size=(31, 128), dtype=np.int8),
+                "SA": rng.uniform(0.1, 1.2, size=(33, 4)).astype(np.float32),
+                "SB": rng.uniform(0.1, 1.2, size=(31, 4)).astype(np.float32),
+            },
+            {"M": 33, "N": 31, "K": 128, "KB": 4},
+            sched_overrides={"c0.pipe_stages": 2, "c0.split_k": 2, "c0.split_k_mode": "workspace", "c0.tile_k": 32},
+            check_cu=lambda kb, km, tp: (
+                self.assertIsNotNone(km.splitk_reduce_km),
+                self.assertIn("ks_beg_c0", kb),
+                self.assertIn("cp_async", kb),
+            ),
+        )
+        kg_src = """
+        bean kg_pipe2_sk2(A: bf16[M, KS], B: bf16[N, K], KIdx: i32[K]) -> (Y: f32[M, N]) {
+          par m in 0..M {
+            par n in 0..N {
+              Y[m, n] := contract(A[m, clamp_idx(KIdx[:], KS)], B[n, :]^T)
+            }
+          }
+        }
+        """
+        _run_differential(
+            self, "kg_pipe2_sk2", kg_src,
+            {
+                "A": rng.standard_normal((33, 64)),
+                "B": rng.standard_normal((31, 96)),
+                "KIdx": rng.integers(0, 64, size=(96,), dtype=np.int32),
+            },
+            {"M": 33, "N": 31, "KS": 64, "K": 96},
+            sched_overrides={"c0.pipe_stages": 2, "c0.split_k": 2, "c0.split_k_mode": "atomic", "c0.tile_k": 32},
+            check_cu=lambda kb, km, tp: (
+                self.assertIn("sIdx_ka_c0", kb),
+                self.assertIn("ks_beg_c0", kb),
+            ),
+        )
+
+    def test_7g_multi_backend_fail_closed_and_ast_serializers(self) -> None:
+        from bean_ast import BeanCompileError, IndexExpr, VarRef
+        from bean_emit_cute import emit_cute_module
+        from bean_emit_pallas import emit_pallas_module
+        from bean_emit_pytorch import emit_pytorch
+        from bean_emit_triton import emit_triton
+        from bean_evo_api import expr_from_dict, expr_to_dict
+        from bean_grad import bean_grad
+        from bean_verify_strict import verify_ml_strict
+
+        # 1. Fail-closed checks across all 6 backends on sp24 and operand-view specs
+        for src in (
+            """bean fc_sp24(A_nz: bf16[M, KH], A_meta: u32[M, KM], B: bf16[N, K]) -> (Y: f32[M, N]) {
+              par m in 0..M { par n in 0..N { Y[m, n] := contract_sp24(A_nz[m, :], A_meta[m, :], B[n, :]^T) } }
+            }""",
+            """bean fc_view(X: f32[M, K], W: i8[N, K], SA: f32[M, KB]) -> (Y: f32[M, N]) {
+              par m in 0..M { par n in 0..N { Y[m, n] := contract(block_scale(i8(X[m, :]), SA[m, :], 32), W[n, :]^T) } }
+            }""",
+        ):
+            prog = parse_bean_source(src)
+            tp = typecheck_program(prog)
+            with self.assertRaises(BeanCompileError):
+                emit_triton(tp)
+            with self.assertRaises(BeanCompileError):
+                emit_cute_module(tp)
+            with self.assertRaises(BeanCompileError):
+                emit_pallas_module(tp)
+            with self.assertRaises(BeanCompileError):
+                emit_pytorch(tp)
+            with self.assertRaises(BeanCompileError):
+                bean_grad(prog)
+            sc = derive_schedule_schema(tp, target="cpu")
+            q = sc.default_vector()
+            km = lower_typed_program(tp, target="cpu", sched=sc.unpack(q), q_vec=q)
+            res = verify_ml_strict(prog, km, emit_cpu(km, prog.name))
+            self.assertFalse(res.ok, f"verify_ml_strict must fail closed on {prog.name}")
+
+        # 2. bean_evo_api expr_to_dict / expr_from_dict round-trip + None SliceRange in opt/format_bean
+        sr_none = SliceRange(start=None, stop=None, step=None)
+        bs_ex = BlockScaleExpr(
+            expr=IndexExpr("A", [VarRef("m"), sr_none], transposed=False),
+            scale=IndexExpr("S", [VarRef("m"), None], transposed=False),
+            block_size=32,
+        )
+        sp_ex = ContractSp24Expr(
+            node_id="c0",
+            a_nz=IndexExpr("Anz", [VarRef("m"), None], transposed=False),
+            a_meta=IndexExpr("Am", [VarRef("m"), None], transposed=False),
+            b=IndexExpr("B", [VarRef("n"), None], transposed=True),
+        )
+        for ex in (sr_none, bs_ex, sp_ex):
+            rt = expr_from_dict(expr_to_dict(ex))
+            self.assertEqual(rt, ex)
+
+        # None-bounded SliceRange formatting & optimization safety
+        p_none = parse_bean_source("""
+        bean sr_none_test(A: bf16[M, K], B: bf16[N, K]) -> (Y: f32[M, N]) {
+          par m in 0..M { par n in 0..N { Y[m, n] := contract(A[m, 0..K:2], B[n, 0..K:2]^T) } }
+        }
+        """)
+        p_none.body[0].body[0].body[0].rhs.lhs.indices[1] = SliceRange(None, None, None)
+        self.assertIn(":", format_bean(p_none))
+        optimize_program(p_none)
 
 
 if __name__ == "__main__":

@@ -488,9 +488,27 @@ def _ml_expr_to_lean(e: ast.Expr, dim_syms: Set[str], tensor_shapes: Dict[str, L
                 raise ValueError(f"Unsupported stmt inside ML LetExpr in strict_v1: {type(s).__name__}")
             binds_s.append(f"({_lean_str(s.targets[0])}, {_ml_expr_to_lean(s.rhs, dim_syms, tensor_shapes)})")
         return f"(SrcMLExpr.letExpr {_lean_list(binds_s)} {_ml_expr_to_lean(e.result, dim_syms, tensor_shapes)})"
+    if isinstance(e, ast.ContractSp24Expr):
+        raise ValueError("Unsupported v0.5.2 ContractSp24Expr (`contract_sp24`) in strict_v1 (fail-closed)")
+    if isinstance(e, ast.BlockScaleExpr):
+        raise ValueError("Unsupported v0.5.2 BlockScaleExpr (`block_scale`) in strict_v1 (fail-closed)")
+    if isinstance(e, ast.SliceRange):
+        raise ValueError("Unsupported v0.5.2 SliceRange in strict_v1 (fail-closed)")
     if isinstance(e, ast.ContractExpr):
         l = e.lhs
         r = e.rhs
+        if not isinstance(l, ast.IndexExpr) or not isinstance(r, ast.IndexExpr):
+            raise ValueError(
+                f"Unsupported v0.5.2 contraction operand view ({type(l).__name__}, {type(r).__name__}) "
+                f"in strict_v1 (fail-closed)"
+            )
+        if any(
+            isinstance(ix, ast.SliceRange) or ast._is_k_gather_slice(ix)
+            for ix in list(l.indices) + list(r.indices)
+        ):
+            raise ValueError(
+                "Unsupported v0.5.2 sub-K SliceRange or k_gather contraction in strict_v1 (fail-closed)"
+            )
         l_k_axis = next((i for i, ix in enumerate(l.indices) if ix is None), len(l.indices) - 1)
         r_k_axis = next((i for i, ix in enumerate(r.indices) if ix is None), len(r.indices) - 1)
         if l_k_axis == len(l.indices) - 1:
@@ -1203,6 +1221,8 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False, ptr_dtypes: Opti
         )
     if isinstance(st, kir_mod.KCtaBarrier):
         return "KStmt.ctaBarrier"
+    if isinstance(st, kir_mod.KCtaAny):
+        raise ValueError("Unsupported v0.5.2 KCtaAny (CTA-uniform ballot tile skip) in strict_v1 (fail-closed)")
     if isinstance(st, kir_mod.KMonoidInit):
         sv = _lean_list([_kexpr_to_lean(v, prefer_512, ptr_dtypes) for v in st.state_vars])
         return f"(KStmt.monoidInit {_kmonoid_to_lean(st.monoid)} {sv})"
@@ -1242,6 +1262,8 @@ def _kstmt_to_lean(st: kir_mod.KStmt, prefer_512: bool = False, ptr_dtypes: Opti
             f"{_kexpr_to_lean(st.warp_n_off, prefer_512, ptr_dtypes)} {st.warp_size})"
         )
     if isinstance(st, kir_mod.KTcMmaGrid):
+        if bool(getattr(st, "is_sp24", False)):
+            raise ValueError("Unsupported v0.5.2 KTcMmaGrid is_sp24=True in strict_v1 (fail-closed)")
         if bool(getattr(st, "trans_a", False)):
             raise ValueError("Unsupported KTcMmaGrid trans_a=True in strict_v1 (fail-closed)")
         sl_a = _lean_opt(None if st.slot_a is None else _kexpr_to_lean(st.slot_a, prefer_512, ptr_dtypes))
@@ -5235,6 +5257,205 @@ def verify_ml_strict_batch(
 # 7. Public Entry Points (`verify_ml_strict`, `verify_alg_strict`, `verify_alg_bytecode_strict`)
 # ---------------------------------------------------------------------------
 
+def _check_ml_v052_unsupported(
+    prog: ast.BeanProgram,
+    km: kir_mod.KernelModule,
+    orig_prog: Optional[ast.BeanProgram] = None,
+) -> Optional[str]:
+    """Return an explicit fail-closed reason if `prog`, `orig_prog`, or `km` uses v0.5.2
+    constructs (`ContractSp24Expr`, `BlockScaleExpr`, `SliceRange`, operand views, `k_gather`,
+    `KCtaAny`, or `KTcMmaGrid.is_sp24`) not yet modeled in `strict_v1` Lean validation."""
+
+    def _scan_ast_expr(e: Optional[ast.Expr]) -> Optional[str]:
+        if e is None:
+            return None
+        if isinstance(e, ast.ContractSp24Expr):
+            return "v0.5.2 ContractSp24Expr (`contract_sp24`) is not yet supported in strict_v1 (fail-closed)"
+        if isinstance(e, ast.BlockScaleExpr):
+            return "v0.5.2 BlockScaleExpr (`block_scale`) is not yet supported in strict_v1 (fail-closed)"
+        if isinstance(e, ast.SliceRange):
+            return "v0.5.2 SliceRange is not yet supported in strict_v1 (fail-closed)"
+        if isinstance(e, ast.ContractExpr):
+            if not isinstance(e.lhs, ast.IndexExpr) or not isinstance(e.rhs, ast.IndexExpr):
+                return (
+                    f"v0.5.2 contraction operand view ({type(e.lhs).__name__}, {type(e.rhs).__name__}) "
+                    f"is not yet supported in strict_v1 (fail-closed)"
+                )
+            for ix in list(e.lhs.indices) + list(e.rhs.indices):
+                if isinstance(ix, ast.SliceRange) or ast._is_k_gather_slice(ix):
+                    return "v0.5.2 sub-K SliceRange or k_gather contraction is not yet supported in strict_v1 (fail-closed)"
+            return _scan_ast_expr(e.lhs) or _scan_ast_expr(e.rhs)
+        if isinstance(e, ast.IndexExpr):
+            for ix in e.indices:
+                if ast._is_k_gather_slice(ix):
+                    return "v0.5.2 k_gather slice is not yet supported in strict_v1 (fail-closed)"
+                err = _scan_ast_expr(ix)
+                if err:
+                    return err
+            return None
+        if isinstance(e, ast.GatherExpr):
+            for ix in e.indices:
+                err = _scan_ast_expr(ix)
+                if err:
+                    return err
+            return None
+        if isinstance(e, ast.UnaryOp):
+            return _scan_ast_expr(e.arg)
+        if isinstance(e, ast.BitOpExpr):
+            for a in e.args:
+                err = _scan_ast_expr(a)
+                if err:
+                    return err
+            return None
+        if isinstance(e, ast.BinOp):
+            return _scan_ast_expr(e.lhs) or _scan_ast_expr(e.rhs)
+        if isinstance(e, ast.MaskExpr):
+            return _scan_ast_expr(e.cond) or _scan_ast_expr(e.true_val) or _scan_ast_expr(e.false_val)
+        if isinstance(e, ast.ClampExpr):
+            return _scan_ast_expr(e.expr) or _scan_ast_expr(e.lo) or _scan_ast_expr(e.hi)
+        if isinstance(e, ast.OuterExpr):
+            return _scan_ast_expr(e.lhs) or _scan_ast_expr(e.rhs)
+        if isinstance(e, (ast.SafeIdxExpr, ast.SortExpr)):
+            return _scan_ast_expr(e.expr)
+        if isinstance(e, ast.RandExpr):
+            return _scan_ast_expr(e.seed) or _scan_ast_expr(e.stream) or _scan_ast_expr(e.step)
+        if isinstance(e, ast.PopOpExpr):
+            return _scan_ast_expr(e.arg)
+        if isinstance(e, ast.OracleCallExpr):
+            return _scan_ast_expr(e.arg)
+        if isinstance(e, ast.TupleExpr):
+            for el in e.elems:
+                err = _scan_ast_expr(el)
+                if err:
+                    return err
+            return None
+        if isinstance(e, ast.LetExpr):
+            for st in e.stmts:
+                err = _scan_ast_expr(st.rhs)
+                if err:
+                    return err
+            return _scan_ast_expr(e.result)
+        if isinstance(e, ast.TileFoldExpr):
+            for st in e.body_stmts:
+                err = _scan_ast_stmt(st)
+                if err:
+                    return err
+            return _scan_ast_expr(e.result)
+        if isinstance(e, ast.ScanFoldExpr):
+            err = _scan_ast_expr(e.reset_cond)
+            if err:
+                return err
+            for st in e.body_stmts:
+                err = _scan_ast_stmt(st)
+                if err:
+                    return err
+            return _scan_ast_expr(e.result)
+        return None
+
+    def _scan_ast_stmt(st: ast.Stmt) -> Optional[str]:
+        if isinstance(st, ast.LetStmt):
+            return _scan_ast_expr(st.rhs)
+        if isinstance(st, ast.StoreStmt):
+            for ix in st.indices:
+                err = _scan_ast_expr(ix)
+                if err:
+                    return err
+            return _scan_ast_expr(st.rhs)
+        if isinstance(st, (ast.ParStmt, ast.ForStmt)):
+            for s in st.body:
+                err = _scan_ast_stmt(s)
+                if err:
+                    return err
+            return None
+        if isinstance(st, ast.IfStmt):
+            err = _scan_ast_expr(st.cond)
+            if err:
+                return err
+            for s in st.then_body:
+                err = _scan_ast_stmt(s)
+                if err:
+                    return err
+            for s in st.else_body:
+                err = _scan_ast_stmt(s)
+                if err:
+                    return err
+            return None
+        if isinstance(st, ast.WhileTileStmt):
+            err = _scan_ast_expr(st.cond)
+            if err:
+                return err
+            for _, ce in (st.carry_inits or ()):
+                err = _scan_ast_expr(ce)
+                if err:
+                    return err
+            for s in st.body:
+                err = _scan_ast_stmt(s)
+                if err:
+                    return err
+            for _, ue in (st.carry_updates or ()):
+                err = _scan_ast_expr(ue)
+                if err:
+                    return err
+            return None
+        return None
+
+    def _scan_kexpr(e: Optional[kir_mod.KExpr]) -> Optional[str]:
+        if e is None:
+            return None
+        if isinstance(e, kir_mod.KLetExpr):
+            return _scan_kstmts(e.stmts) or _scan_kexpr(e.result)
+        if isinstance(e, kir_mod.KUnOp):
+            return _scan_kexpr(e.arg)
+        if isinstance(e, kir_mod.KBinOp):
+            return _scan_kexpr(e.lhs) or _scan_kexpr(e.rhs)
+        if isinstance(e, kir_mod.KFma):
+            return _scan_kexpr(e.a) or _scan_kexpr(e.b) or _scan_kexpr(e.c)
+        if isinstance(e, kir_mod.KSelect):
+            return _scan_kexpr(e.cond) or _scan_kexpr(e.true_val) or _scan_kexpr(e.false_val)
+        return None
+
+    def _scan_kstmts(stmts: Sequence[kir_mod.KStmt]) -> Optional[str]:
+        for st in stmts:
+            if isinstance(st, kir_mod.KCtaAny):
+                return "v0.5.2 KCtaAny (CTA-uniform ballot tile skip) is not yet supported in strict_v1 (fail-closed)"
+            if isinstance(st, kir_mod.KTcMmaGrid) and bool(getattr(st, "is_sp24", False)):
+                return "v0.5.2 KTcMmaGrid is_sp24=True is not yet supported in strict_v1 (fail-closed)"
+            if isinstance(st, kir_mod.KLoop):
+                err = _scan_kstmts(st.body)
+                if err:
+                    return err
+            elif isinstance(st, kir_mod.KIf):
+                err = _scan_kexpr(st.cond) or _scan_kstmts(st.then_body) or _scan_kstmts(st.else_body)
+                if err:
+                    return err
+            elif isinstance(st, kir_mod.KTileScan):
+                err = _scan_kstmts(st.body_stmts) or _scan_kstmts(st.epilogue_stmts)
+                if err:
+                    return err
+            elif isinstance(st, kir_mod.KDeclScalar):
+                err = _scan_kexpr(st.init)
+                if err:
+                    return err
+            elif isinstance(st, kir_mod.KAssign):
+                err = _scan_kexpr(st.lhs) or _scan_kexpr(st.rhs)
+                if err:
+                    return err
+            elif isinstance(st, kir_mod.KStoreGmem):
+                err = _scan_kexpr(st.val)
+                if err:
+                    return err
+        return None
+
+    for p in (prog, orig_prog):
+        if p is None:
+            continue
+        for st in p.body:
+            err = _scan_ast_stmt(st)
+            if err:
+                return err
+    return _scan_kstmts(km.body)
+
+
 def verify_ml_strict(
     prog: ast.BeanProgram,
     km: kir_mod.KernelModule,
@@ -5261,6 +5482,16 @@ def verify_ml_strict(
         return StrictVerifyResult(
             ok=False, mode="ml", fp_contract=fp_label, hw_contract=hw_label,
             error="packed_half_alu=True uses native bf16x2/f16x2 rounding outside strict_v1 FP32 contract (disable packed_half_alu for strict_v1)",
+        )
+    v052_err = _check_ml_v052_unsupported(prog, km, orig_prog=orig_prog)
+    if v052_err is not None:
+        return StrictVerifyResult(
+            ok=False,
+            version=STRICT_VERIFIER_VERSION,
+            mode="ml",
+            fp_contract=fp_label,
+            hw_contract=hw_label,
+            error=v052_err,
         )
     exp_assumes = tuple(
         (c.dim, c.op, int(c.value))
@@ -5461,6 +5692,16 @@ def verify_ml_direct_exec_strict(
         return StrictVerifyResult(
             ok=False, mode="ml_exec", fp_contract=fp_label, hw_contract=hw_label,
             error="packed_half_alu=True uses native bf16x2/f16x2 rounding outside strict_v1 FP32 contract",
+        )
+    v052_err = _check_ml_v052_unsupported(prog, km)
+    if v052_err is not None:
+        return StrictVerifyResult(
+            ok=False,
+            version=STRICT_VERIFIER_VERSION,
+            mode="ml_exec",
+            fp_contract=fp_label,
+            hw_contract=hw_label,
+            error=v052_err,
         )
     exp_assumes_de = tuple(
         (c.dim, c.op, int(c.value))

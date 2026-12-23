@@ -1101,6 +1101,60 @@ def decode_gbean_v2(
     #   lv_name -> (LetStmt([lv_name], rhs), direct_lv_deps, def_depth, creation_order)
     lazy_defs: Dict[str, Tuple[LetStmt, FrozenSet[str], int, int]] = {}
     materialized_lvs: Set[str] = set()
+    scalar_i32_set = set(scalar_i32_inputs)
+    let_defs: Dict[str, Expr] = {}
+
+    def _slice_expr_info(ex: Expr, *, allow_outer_for: bool, depth: int = 0) -> Tuple[bool, Optional[int]]:
+        """Verify an integer SliceRange bound/step is CTA-uniform (no `par`/fold/while_tile vars)
+        and fold any statically known integer value."""
+        if depth > 16:
+            return (False, None)
+        if isinstance(ex, NumLit):
+            return (True, int(ex.value)) if math.isfinite(ex.value) else (False, None)
+        if isinstance(ex, VarRef):
+            nm = ex.name
+            if nm in dim_set or nm in scalar_i32_set:
+                return (True, None)
+            if allow_outer_for:
+                for _fr in stack:
+                    if _fr.kind == "par":
+                        break
+                    if _fr.kind == "for" and _fr.var_name == nm:
+                        return (True, None)
+            if nm in let_defs:
+                return _slice_expr_info(let_defs[nm], allow_outer_for=allow_outer_for, depth=depth + 1)
+            if nm in lazy_defs:
+                return _slice_expr_info(lazy_defs[nm][0].rhs, allow_outer_for=allow_outer_for, depth=depth + 1)
+            return (False, None)
+        if isinstance(ex, UnaryOp):
+            u_ok, u_val = _slice_expr_info(ex.arg, allow_outer_for=allow_outer_for, depth=depth + 1)
+            if not u_ok:
+                return (False, None)
+            if ex.op == "i32":
+                return (True, u_val)
+            if ex.op == "-":
+                return (True, -u_val if u_val is not None else None)
+            if ex.op == "abs":
+                return (True, abs(u_val) if u_val is not None else None)
+            return (True, None)
+        if isinstance(ex, BinOp):
+            l_ok, l_val = _slice_expr_info(ex.lhs, allow_outer_for=allow_outer_for, depth=depth + 1)
+            r_ok, r_val = _slice_expr_info(ex.rhs, allow_outer_for=allow_outer_for, depth=depth + 1)
+            if not (l_ok and r_ok):
+                return (False, None)
+            if l_val is not None and r_val is not None:
+                if ex.op == "+":
+                    return (True, l_val + r_val)
+                if ex.op == "-":
+                    return (True, l_val - r_val)
+                if ex.op == "*":
+                    return (True, l_val * r_val)
+                if ex.op == "floordiv" and r_val != 0:
+                    return (True, l_val // r_val)
+                if ex.op == "mod" and r_val != 0:
+                    return (True, l_val % r_val)
+            return (True, None)
+        return (False, None)
 
     def in_fold() -> bool:
         return any(fr.kind in ("tile_fold", "scan_fold") for fr in stack)
@@ -1440,6 +1494,7 @@ def decode_gbean_v2(
             rhs_mat = _materialize_lazy(rhs, min_depth=1)
             vn = fresh("v")
             stack[-1].stmts.append(LetStmt([vn], rhs_mat))
+            let_defs[vn] = rhs_mat
             ref = VarRef(vn)
         if bank == "f":
             regs.f_slots[dst % max_f] = ref
@@ -2198,7 +2253,7 @@ def decode_gbean_v2(
             continue
 
         if op == "contract_view":
-            # Lossless composable operand-view builder subops (0x80..0x88)
+            # Lossless composable operand-view builder subops (0x80..0x89)
             if subop == 0x80:
                 slot_cv = dst & 0x0F
                 sels_cv = ((b >> 4) & 0x0F, c & 0x0F, (c >> 4) & 0x0F)
@@ -2239,12 +2294,27 @@ def decode_gbean_v2(
                     ie_cv = cv_slots[slot_cv]
                     k_ax_cv = cv_meta[slot_cv]["k_ax"]
                     orig_kd = cv_meta[slot_cv]["orig_k_dim"]
-                    s_start: Expr = regs.get_i(a) if (fl_sr & 1) else NumLit(0.0)
-                    s_stop: Expr = (
-                        regs.get_i(b) if (fl_sr & 2)
-                        else (NumLit(float(int(orig_kd))) if orig_kd.isdigit() else VarRef(orig_kd))
-                    )
-                    s_step: Optional[Expr] = regs.get_i(c) if (fl_sr & 4) else None
+                    orig_hi: Expr = NumLit(float(int(orig_kd))) if orig_kd.isdigit() else VarRef(orig_kd)
+                    s_start_raw: Expr = regs.get_i(a) if (fl_sr & 1) else NumLit(0.0)
+                    st_ok, st_val = _slice_expr_info(s_start_raw, allow_outer_for=True)
+                    if not st_ok:
+                        s_start: Expr = NumLit(0.0)
+                    elif st_val is not None and st_val < 0:
+                        s_start = NumLit(float(abs(st_val)))
+                    else:
+                        s_start = s_start_raw
+                    s_stop_raw: Expr = regs.get_i(b) if (fl_sr & 2) else orig_hi
+                    sp_ok, sp_val = _slice_expr_info(s_stop_raw, allow_outer_for=True)
+                    if not sp_ok or (sp_val is not None and sp_val < 0):
+                        s_stop: Expr = orig_hi
+                    else:
+                        s_stop = s_stop_raw
+                    if fl_sr & 4:
+                        s_step_raw = regs.get_i(c)
+                        stp_ok, stp_val = _slice_expr_info(s_step_raw, allow_outer_for=False)
+                        s_step: Optional[Expr] = None if (not stp_ok or (stp_val is not None and stp_val < 1)) else s_step_raw
+                    else:
+                        s_step = None
                     new_idxs = list(ie_cv.indices)
                     new_idxs[k_ax_cv] = SliceRange(start=s_start, stop=s_stop, step=s_step)
                     cv_slots[slot_cv] = IndexExpr(ie_cv.tensor, new_idxs, transposed=ie_cv.transposed)
@@ -2339,8 +2409,14 @@ def decode_gbean_v2(
                         continue
                 emit_let(NumLit(0.0), "f", dst)
                 continue
+            if subop == 0x89:
+                dst_s, src_s = dst & 0x0F, a & 0x0F
+                if src_s in cv_slots and cv_meta[src_s]["stage"] <= 1:
+                    cv_slots[dst_s] = ClampExpr(cv_slots[src_s], regs.get_f(b), regs.get_f(c))
+                    cv_meta[dst_s] = {**cv_meta[src_s], "stage": 1}
+                continue
 
-            # Direct single-word operand-view modes (total evolutionary decoding for subop < 0x80 or > 0x88)
+            # Direct single-word operand-view modes (total evolutionary decoding for subop < 0x80 or > 0x89)
             eff_sub = subop & 0x7F
             cv_mode = (eff_sub >> 5) & 0x03
             pidx_cv = eff_sub & 0x1F
@@ -2405,10 +2481,11 @@ def decode_gbean_v2(
                 l_pref = _build_tensor_indices(lp.shape[:-1], l_sels)
                 r_pref = _build_tensor_indices(rp.shape[:-1], r_sels)
                 if l_pref is not None and r_pref is not None:
-                    stride_v = (c & 0x03) + 1
+                    stride_v = max(1, (c & 0x03) + 1)
                     lo_mode = (c >> 2) & 0x03
                     if lo_mode == 1:
-                        lo_e: Expr = regs.get_i((c >> 4) & 0x0F)
+                        lo_sel = (c >> 4) & 0x0F
+                        lo_e: Expr = NumLit(float(abs(int(i_consts[lo_sel % len(i_consts)]))))
                     elif lo_mode == 3:
                         lo_e = NumLit(float((c >> 4) & 0x07))
                     else:
@@ -3739,6 +3816,8 @@ def encode_bean_to_gbean_v2(
                     return _cv_has_slice(x.arg)
                 if isinstance(x, BinOp):
                     return _cv_has_slice(x.lhs) or _cv_has_slice(x.rhs)
+                if isinstance(x, ClampExpr):
+                    return _cv_has_slice(x.expr)
                 if isinstance(x, BlockScaleExpr):
                     return _cv_has_slice(x.expr)
                 if isinstance(x, MaskExpr):
@@ -3828,6 +3907,20 @@ def encode_bean_to_gbean_v2(
                     z_sl = encode_as_f(NumLit(0.0), cur_env)
                     dst_sl = _alloc_cv_sl()
                     emit_word("contract_view", 0x86, dst_sl, z_sl, in_sl, (2 << 2) | _CV_LIN_OPS.index("-"))
+                    return dst_sl
+
+                if isinstance(op_e, ClampExpr) and _cv_has_slice(op_e.expr):
+                    if _cv_has_slice(op_e.lo) or _cv_has_slice(op_e.hi):
+                        raise BeanCompileError("v2 encoder: contract_view clamp() bounds must be scalar expressions")
+                    in_sl = _encode_cv_operand(op_e.expr)
+                    snap_cl = {k: set(v) for k, v in stmt_temps.items()}
+                    lo_f = encode_as_f(op_e.lo, cur_env)
+                    hi_f = encode_as_f(op_e.hi, cur_env)
+                    stmt_temps.clear()
+                    for tk, tv in snap_cl.items():
+                        stmt_temps[tk] = tv
+                    dst_sl = _alloc_cv_sl()
+                    emit_word("contract_view", 0x89, dst_sl, in_sl, lo_f, hi_f)
                     return dst_sl
 
                 if isinstance(op_e, BinOp) and op_e.op in _CV_LIN_OPS and _cv_has_slice(op_e):

@@ -773,8 +773,8 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
     if isinstance(e, VarRef):
         return e.name
     if isinstance(e, SliceRange):
-        s_lo = _fmt_expr(e.start) if e.start is not None else "0"
-        s_hi = _fmt_expr(e.stop) if e.stop is not None else ""
+        s_lo = "" if e.start is None else _fmt_expr(e.start)
+        s_hi = "" if e.stop is None else _fmt_expr(e.stop)
         if e.step is not None:
             return f"{s_lo}..{s_hi}:{_fmt_expr(e.step)}"
         return f"{s_lo}..{s_hi}"
