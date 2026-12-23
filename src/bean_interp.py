@@ -16,10 +16,10 @@ import struct
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BinOp, ClampExpr, ContractExpr, Expr, ForStmt, GatherExpr,
+    AbsentExpr, BeanCompileError, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt, GatherExpr,
     IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr, ParStmt,
     PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr, SortExpr, Stmt,
-    StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
 )
 
 _ABSENT = object()
@@ -48,6 +48,10 @@ DOMAIN_FAULT_PENALTIES: Dict[str, float] = {
 def _to_i32(v: int) -> int:
     u = int(v) & 0xFFFFFFFF
     return u - 0x100000000 if u >= 0x80000000 else u
+
+
+def _to_u32(v: Any) -> int:
+    return int(v) & 0xFFFFFFFF
 
 
 def _c_round(v: float) -> float:
@@ -510,21 +514,28 @@ def generate_inputs(
     domains = input_domains or {}
     for p in tp.program.inputs:
         if not p.shape:
-            if p.dtype == "i32":
+            if p.dtype in ("i32", "u32"):
                 if p.name in domains:
                     lo, hi = domains[p.name].resolve_bounds(dims)
-                    inputs[p.name] = int(rng.randrange(lo, hi))
+                    val_i = int(rng.randrange(lo, hi))
                 elif "causal" in p.name or "flag" in p.name or "mode" in p.name:
-                    inputs[p.name] = int(rng.randrange(0, 2))
+                    val_i = int(rng.randrange(0, 2))
                 elif "group" in p.name or "div" in p.name:
-                    inputs[p.name] = 2
+                    val_i = 2
                 else:
-                    inputs[p.name] = 1
+                    val_i = 1
+                inputs[p.name] = (val_i & 0xFFFFFFFF) if p.dtype == "u32" else val_i
             else:
                 inputs[p.name] = 1e-5 if "eps" in p.name else 0.75
             continue
         sz = tensor_size(p.shape, dims)
-        if p.dtype == "i32":
+        if p.dtype == "u32":
+            if p.name in domains:
+                lo, hi = domains[p.name].resolve_bounds(dims)
+                inputs[p.name] = [int(rng.randrange(lo, hi)) & 0xFFFFFFFF for _ in range(sz)]
+            else:
+                inputs[p.name] = [rng.randint(0, 0xFFFFFFFF) for _ in range(sz)]
+        elif p.dtype == "i32":
             if p.name in domains:
                 dom = domains[p.name]
                 lo, hi = dom.resolve_bounds(dims)
@@ -883,9 +894,12 @@ def _interpret_core(
             src = states[p.name]
             if len(src) != sz:
                 raise BeanCompileError(f"Initial state {p.name!r} length {len(src)} != expected {sz}")
-            state_bufs[p.name] = [int(v) if p.dtype == "i32" else float(v) for v in src]
+            state_bufs[p.name] = [
+                (int(v) & 0xFFFFFFFF) if p.dtype == "u32" else (int(v) if p.dtype == "i32" else float(v))
+                for v in src
+            ]
         else:
-            state_bufs[p.name] = [0 if p.dtype == "i32" else 0.0] * sz
+            state_bufs[p.name] = [0 if p.dtype in ("i32", "u32") else 0.0] * sz
     if budget is not None and total_state_bytes > budget.max_state_bytes:
         raise BeanNumericalDomainError(
             "state_budget_exceeded",
@@ -917,7 +931,12 @@ def _interpret_core(
         base_env[d] = int(v)
     for p in prog.inputs:
         if not p.shape:
-            base_env[p.name] = int(inputs[p.name]) if p.dtype == "i32" else float(inputs[p.name])
+            if p.dtype == "u32":
+                base_env[p.name] = int(inputs[p.name]) & 0xFFFFFFFF
+            elif p.dtype == "i32":
+                base_env[p.name] = int(inputs[p.name])
+            else:
+                base_env[p.name] = float(inputs[p.name])
 
     cnt = counters if counters is not None else {"steps": 0, "oracles": 0}
 
@@ -992,6 +1011,8 @@ def _interpret_core(
                         orig_idxs[ax] = p_idxs[k_a]
                     flat = _flat_index(base_p.shape, dims, orig_idxs)
                     v = read_bufs[base_tn][flat]
+                    if base_p.dtype == "u32":
+                        return int(v) & 0xFFFFFFFF
                     return int(v) if base_p.dtype == "i32" else float(v)
             param = read_params[e.tensor]
             if e.indices[-1] is None:
@@ -1003,12 +1024,16 @@ def _interpret_core(
             idxs = [int(eval_expr(x, env)) for x in e.indices]  # type: ignore[arg-type]
             flat = _flat_index(param.shape, dims, idxs)
             v = read_bufs[e.tensor][flat]
+            if param.dtype == "u32":
+                return int(v) & 0xFFFFFFFF
             return int(v) if param.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2") else float(v)
         if isinstance(e, GatherExpr):
             param = read_params[e.tensor]
             idxs = [int(eval_expr(x, env)) for x in e.indices]
             flat = _flat_index(param.shape, dims, idxs)
             v = read_bufs[e.tensor][flat]
+            if param.dtype == "u32":
+                return int(v) & 0xFFFFFFFF
             return int(v) if param.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2") else float(v)
         if isinstance(e, RandExpr):
             sd = int(eval_expr(e.seed, env))
@@ -1096,6 +1121,10 @@ def _interpret_core(
             _check_finite(v, f"unary({op_name}) arg")
             if op_name == "i32":
                 return int(v)
+            if op_name == "u32":
+                return int(v) & 0xFFFFFFFF
+            if op_name == "popc":
+                return bin(int(v) & 0xFFFFFFFF).count("1")
             if op_name == "bit_not":
                 return _to_i32(~int(v))
             if op_name == "-":
@@ -1307,7 +1336,45 @@ def _interpret_core(
             raw = eval_expr(e.arg, env)
             if isinstance(raw, list):
                 return [_eval_scalar_unop(e.op, float(x)) for x in raw]
+            if e.op in ("u32", "popc") and isinstance(raw, int) and not isinstance(raw, bool):
+                return (raw & 0xFFFFFFFF) if e.op == "u32" else bin(raw & 0xFFFFFFFF).count("1")
             return _eval_scalar_unop(e.op, float(raw))
+        if isinstance(e, BitOpExpr):
+            if e.op == "bfe":
+                xv = int(eval_expr(e.args[0], env)) & 0xFFFFFFFF
+                pv = int(eval_expr(e.args[1], env)) & 31
+                wv = max(0, min(32, int(eval_expr(e.args[2], env))))
+                if wv == 0:
+                    return 0
+                wmask = 0xFFFFFFFF if wv >= 32 else ((1 << wv) - 1)
+                return (xv >> pv) & wmask
+            if e.op == "bfi":
+                dv = int(eval_expr(e.args[0], env)) & 0xFFFFFFFF
+                sv = int(eval_expr(e.args[1], env)) & 0xFFFFFFFF
+                pv = int(eval_expr(e.args[2], env)) & 31
+                wv = max(0, min(32, int(eval_expr(e.args[3], env))))
+                if wv == 0:
+                    return dv
+                wmask = 0xFFFFFFFF if wv >= 32 else ((1 << wv) - 1)
+                fmask = (wmask << pv) & 0xFFFFFFFF
+                return (dv & (~fmask & 0xFFFFFFFF)) | (((sv & wmask) << pv) & 0xFFFFFFFF)
+            if e.op == "fshl":
+                hi = int(eval_expr(e.args[0], env)) & 0xFFFFFFFF
+                lo = int(eval_expr(e.args[1], env)) & 0xFFFFFFFF
+                sh = int(eval_expr(e.args[2], env)) & 31
+                return ((((hi << 32) | lo) << sh) >> 32) & 0xFFFFFFFF
+            if e.op == "fshr":
+                hi = int(eval_expr(e.args[0], env)) & 0xFFFFFFFF
+                lo = int(eval_expr(e.args[1], env)) & 0xFFFFFFFF
+                sh = int(eval_expr(e.args[2], env)) & 31
+                return (((hi << 32) | lo) >> sh) & 0xFFFFFFFF
+            if e.op == "warp_lut":
+                val = eval_expr(e.args[0], env)
+                lane = int(eval_expr(e.args[1], env)) & 31
+                if isinstance(val, list) and val:
+                    return val[lane % len(val)]
+                return val
+            raise BeanCompileError(f"Interpreter unsupported BitOpExpr {e.op!r}")
         if isinstance(e, ClampExpr):
             xv = eval_expr(e.expr, env)
             lv = float(eval_expr(e.lo, env))
@@ -1459,6 +1526,15 @@ def _interpret_core(
             for sub in branch:
                 exec_stmt(sub, benv)
             return
+        if isinstance(st, WhileTileStmt):
+            for _ in range(st.max_iters):
+                check_step_budget()
+                if not bool(eval_expr(st.cond, env)):
+                    break
+                wenv = dict(env)
+                for sub in st.body:
+                    exec_stmt(sub, wenv)
+            return
         if isinstance(st, LetStmt):
             val = eval_expr(st.rhs, env)
             if len(st.targets) == 1:
@@ -1474,9 +1550,15 @@ def _interpret_core(
             param = write_params[st.target]
             idxs = [int(eval_expr(x, env)) for x in st.indices]
             flat = _flat_index(param.shape, dims, idxs)
-            if param.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2"):
+            if param.dtype in ("i32", "u32", "i8", "u8", "i4x2", "f4e2m1x2"):
                 raw_v = eval_expr(st.rhs, env)
-                if param.dtype == "i32":
+                if param.dtype == "u32":
+                    uval = int(raw_v) & 0xFFFFFFFF
+                    if st.is_atomic:
+                        write_bufs[st.target][flat] = (int(write_bufs[st.target][flat]) + uval) & 0xFFFFFFFF
+                    else:
+                        write_bufs[st.target][flat] = uval
+                elif param.dtype == "i32":
                     ival = int(raw_v)
                     if st.is_atomic:
                         write_bufs[st.target][flat] = int(write_bufs[st.target][flat]) + ival

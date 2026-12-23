@@ -2120,3 +2120,199 @@ def select_adaptive_schedule(
         if not sg.ok:
             raise BeanCompileError(f"Zero-spill compile gate failed: {sg.error}")
     return out
+
+
+# ============================================================================
+# 6. Full Physically Legal ScheduleIR Space (Bitter-Lesson — Zero Heuristic Clamps)
+# ============================================================================
+
+def enumerate_physically_legal_schedules(
+    hw: HardwareSpec,
+    workload_family: str = "gemm",
+    *,
+    problem_dims: Optional[Dict[str, int]] = None,
+    allow_optin_smem: bool = True,
+    smem_precs: Optional[Sequence[str]] = None,
+    max_results: Optional[int] = None,
+) -> List[ScheduleIR]:
+    """Enumerate the FULL physically legal `ScheduleIR` space for `(hw, workload_family)`
+    bounded ONLY by hardware physics (`check_schedule_ir_legality`) — zero heuristic clamps
+    on tile sizes, warp decompositions, pipeline depths, swizzles, or sub-warp widths.
+
+    Used by `.gbean v3` Operator Capsules and unrestricted evolutionary search.
+    """
+    ws = max(1, int(hw.wave_size))
+    max_warps_cta = max(1, int(hw.max_threads_per_cta) // ws)
+    warp_counts: List[int] = []
+    w_cur = 1
+    while w_cur <= max_warps_cta:
+        warp_counts.append(w_cur)
+        w_cur *= 2
+
+    if smem_precs is not None:
+        precs = list(smem_precs)
+    else:
+        precs = ["f32"]
+        if hw.supports_bf16:
+            precs.append("bf16")
+        if hw.supports_wmma_f16 or hw.supports_tc_mma:
+            precs.append("f16")
+        if hw.supports_fp8_mma:
+            precs.append("fp8")
+
+    mma_modes: List[str] = ["fma"]
+    if hw.supports_wmma_f16:
+        mma_modes.append("wmma")
+    if hw.supports_tc_mma:
+        mma_modes.append("tc_mma")
+    if hw.supports_wgmma:
+        mma_modes.append("wgmma")
+    if hw.supports_mfma:
+        mma_modes.append("mfma")
+
+    stage_grid = [1, 2, 3, 4, 5, 6] if hw.supports_cp_async else [1, 2]
+    swizzle_grid = [0, 1, 2, 3, 4]
+
+    results: List[ScheduleIR] = []
+
+    def _try_add(cand: ScheduleIR) -> bool:
+        rep = check_schedule_ir_legality(
+            cand, hw, problem_dims=problem_dims, allow_optin_smem=allow_optin_smem
+        )
+        if rep.legal:
+            results.append(cand)
+            if max_results is not None and len(results) >= max_results:
+                return True
+        return False
+
+    if workload_family == "gemm":
+        bm_grid = [16, 32, 64, 128, 256]
+        bn_grid = [16, 32, 64, 128, 256]
+        bk_grid = [16, 32, 64, 128]
+        split_k_grid = [1, 2, 4]
+        for mma in mma_modes:
+            for prec in precs:
+                mma_shape = (
+                    "m64n64k16" if mma == "wgmma"
+                    else ("m16n8k32" if (prec == "fp8" and mma == "tc_mma") else "m16n8k16")
+                )
+                for bm in bm_grid:
+                    for bn in bn_grid:
+                        for bk in bk_grid:
+                            for warps in warp_counts:
+                                wm = 1
+                                while wm * wm < warps:
+                                    wm *= 2
+                                wn = max(1, warps // wm)
+                                for st in stage_grid:
+                                    for sk in split_k_grid:
+                                        for swz in swizzle_grid:
+                                            cand = ScheduleIR(
+                                                target=hw.backend,
+                                                workload_family="gemm",
+                                                tiling=TilingStrategy(
+                                                    BM=bm, BN=bn, BK=bk,
+                                                    tile_m=bm, tile_n=bn, tile_k=bk,
+                                                    split_k=sk,
+                                                ),
+                                                warp=WarpStrategy(
+                                                    warps_per_cta=warps,
+                                                    warp_m=wm,
+                                                    warp_n=wn,
+                                                    threads_per_cta=warps * ws,
+                                                    wave_size=ws,
+                                                ),
+                                                residency=ResidencyStrategy(
+                                                    smem_prec=prec,
+                                                    smem_swizzle=swz,
+                                                ),
+                                                pipeline=PipelineStrategy(
+                                                    stages=st,
+                                                    cp_async=(st >= 2 and hw.supports_cp_async),
+                                                    ldmatrix_mode=("x4" if (mma == "tc_mma" and hw.supports_ldmatrix) else "none"),
+                                                    tma_enabled=(mma == "wgmma" and hw.supports_tma),
+                                                ),
+                                                instruction=InstructionStrategy(
+                                                    mma_mode=mma,
+                                                    mma_shape=mma_shape,
+                                                ),
+                                            )
+                                            if _try_add(cand):
+                                                return results
+    elif workload_family == "attention":
+        br_grid = [16, 32, 64, 128]
+        bc_grid = [16, 32, 64, 128]
+        bk_grid = [16, 32, 64, 128]
+        q_res_grid = ["smem", "reg"]
+        kv_buf_grid = ["separate", "ring", "double"] if hw.supports_cp_async else ["separate"]
+        for mma in mma_modes:
+            for prec in precs:
+                for br in br_grid:
+                    for bc in bc_grid:
+                        for bk in bk_grid:
+                            for warps in warp_counts:
+                                for q_res in q_res_grid:
+                                    for kv_buf in kv_buf_grid:
+                                        st = 3 if kv_buf == "ring" else (2 if kv_buf == "double" else 1)
+                                        cand = ScheduleIR(
+                                            target=hw.backend,
+                                            workload_family="attention",
+                                            tiling=TilingStrategy(
+                                                BM=br, BN=bc, BK=bk, BD=bk, BR=br, BC=bc,
+                                                tile_m=br, tile_n=bc, tile_k=bk,
+                                            ),
+                                            warp=WarpStrategy(
+                                                warps_per_cta=warps,
+                                                warp_m=warps,
+                                                warp_n=1,
+                                                threads_per_cta=warps * ws,
+                                                wave_size=ws,
+                                            ),
+                                            residency=ResidencyStrategy(
+                                                q_resident=q_res,
+                                                smem_prec=prec,
+                                                kv_buf_mode=kv_buf,
+                                            ),
+                                            pipeline=PipelineStrategy(
+                                                stages=st,
+                                                cp_async=(st >= 2 and hw.supports_cp_async),
+                                            ),
+                                            instruction=InstructionStrategy(mma_mode=mma),
+                                        )
+                                        if _try_add(cand):
+                                            return results
+    else:
+        # Elementwise / reduction / row_block: full physical warp, vector, unroll & sub-warp grid
+        vec_grid = [1, 2, 4, 8, 16]
+        ept_grid = [1, 2, 4, 8, 16]
+        unroll_grid = [1, 2, 4, 8]
+        subwarp_grid = [0, 4, 8, 16, ws]
+        for prec in precs:
+            for warps in warp_counts:
+                for vw in vec_grid:
+                    for ept in ept_grid:
+                        for ur in unroll_grid:
+                            for sw_t in subwarp_grid:
+                                cand = ScheduleIR(
+                                    target=hw.backend,
+                                    workload_family=workload_family,
+                                    warp=WarpStrategy(
+                                        warps_per_cta=warps,
+                                        warp_m=1,
+                                        warp_n=1,
+                                        threads_per_cta=warps * ws,
+                                        wave_size=ws,
+                                    ),
+                                    residency=ResidencyStrategy(smem_prec=prec),
+                                    vectorisation=VectorisationStrategy(
+                                        vec_width=vw,
+                                        elem_per_thread=ept,
+                                        unroll_factor=ur,
+                                    ),
+                                    pipeline=PipelineStrategy(stages=1),
+                                    instruction=InstructionStrategy(mma_mode="fma"),
+                                    subwarp_threads=sw_t,
+                                )
+                                if _try_add(cand):
+                                    return results
+    return results

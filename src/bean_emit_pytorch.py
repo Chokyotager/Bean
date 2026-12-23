@@ -18,10 +18,10 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr,
     Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr, SortExpr,
-    Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
 )
 from bean_typecheck import TypedProgram
 from bean_interval import extract_fold_active_interval
@@ -37,6 +37,7 @@ _TORCH_DTYPE = {
     "i4x2": "torch.uint8",
     "f4e2m1x2": "torch.uint8",
     "i32": "torch.int32",
+    "u32": "torch.uint32",
 }
 
 
@@ -79,6 +80,8 @@ def _expr_may_fault(e: Expr) -> bool:
         if e.op in ("log", "log1p", "sqrt", "rsqrt", "exp", "expm1"):
             return True
         return _expr_may_fault(e.arg)
+    if isinstance(e, BitOpExpr):
+        return any(_expr_may_fault(a) for a in e.args)
     if isinstance(e, MaskExpr):
         return _expr_may_fault(e.cond) or _expr_may_fault(e.true_val) or _expr_may_fault(e.false_val)
     if isinstance(e, ClampExpr):
@@ -105,6 +108,8 @@ def _expr_has_contract(e: Expr) -> bool:
         return True
     if isinstance(e, UnaryOp):
         return _expr_has_contract(e.arg)
+    if isinstance(e, BitOpExpr):
+        return any(_expr_has_contract(a) for a in e.args)
     if isinstance(e, BinOp):
         return _expr_has_contract(e.lhs) or _expr_has_contract(e.rhs)
     if isinstance(e, MaskExpr):
@@ -123,7 +128,7 @@ def _stmt_has_contract(st: Stmt) -> bool:
         return _expr_has_contract(st.rhs)
     if isinstance(st, StoreStmt):
         return _expr_has_contract(st.rhs)
-    if isinstance(st, ParStmt):
+    if isinstance(st, (ParStmt, WhileTileStmt)):
         return any(_stmt_has_contract(s) for s in st.body)
     if isinstance(st, IfStmt):
         return (
@@ -136,7 +141,7 @@ def _stmt_has_contract(st: Stmt) -> bool:
 
 def _prog_has_contract_fold(stmts: List[Stmt]) -> bool:
     for st in stmts:
-        if isinstance(st, ParStmt) and _prog_has_contract_fold(st.body):
+        if isinstance(st, (ParStmt, WhileTileStmt)) and _prog_has_contract_fold(st.body):
             return True
         if isinstance(st, IfStmt) and (_prog_has_contract_fold(st.then_body) or _prog_has_contract_fold(st.else_body)):
             return True
@@ -183,6 +188,8 @@ class _ParallelPyTorchEmitter:
                 elif isinstance(st, IfStmt):
                     scan_stores(st.then_body, par_vars, True)
                     scan_stores(st.else_body, par_vars, True)
+                elif isinstance(st, WhileTileStmt):
+                    scan_stores(st.body, par_vars, True)
                 elif isinstance(st, StoreStmt):
                     store_counts[st.target] = store_counts.get(st.target, 0) + 1
                     if st.is_atomic or under_if:
@@ -389,9 +396,11 @@ class _ParallelPyTorchEmitter:
                 base = f"({e.tensor}.view(torch.float8_e5m2).float() if {e.tensor}.dtype == torch.uint8 else {e.tensor}.float())"
             elif param.dtype in ("f16", "bf16", "f32"):
                 base = f"{e.tensor}.float()"
+            elif param.dtype == "u32":
+                base = f"({e.tensor}.to(torch.int64) & 0xFFFFFFFF)"
             else:
                 base = f"{e.tensor}.to(torch.int64)"
-            kind = "i32" if param.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2") else "f32"
+            kind = "i32" if param.dtype in ("i32", "u32", "i8", "u8", "i4x2", "f4e2m1x2") else "f32"
 
         # Fast path: all indices are distinct active loop variables, static ints, or trailing `:` slice
         simple_axes: List[str] = []
@@ -595,6 +604,12 @@ class _ParallelPyTorchEmitter:
                 return (f"({ac}).float()" if aa else f"float({ac})", aa, "f32")
             if e.op == "i32":
                 return (f"({ac}).to(torch.int32)" if aa else f"int({ac})", aa, "i32")
+            if e.op == "u32":
+                self.needs_tensor_helpers = True
+                return (f"_bean_u32({ac})", aa, "i32")
+            if e.op == "popc":
+                self.needs_tensor_helpers = True
+                return (f"_bean_popc_u32({ac})", aa, "i32")
             if e.op == "f16":
                 t = self._to_tensor(ac, aa, ak)
                 return (f"({t}).to(torch.float16).float()", aa, "f32")
@@ -675,6 +690,25 @@ class _ParallelPyTorchEmitter:
                 t = self._to_tensor(ac, aa, ak) if not aa else ac
                 return (f"{fn_map[e.op]}({t})", aa, "f32")
             raise BeanCompileError(f"PyTorch emitter unsupported unary op {e.op!r}")
+        if isinstance(e, BitOpExpr):
+            self.needs_tensor_helpers = True
+            emitted_args = [self._emit_expr(a, active) for a in e.args]
+            out_ax: Tuple[str, ...] = ()
+            for _, aa, _ in emitted_args:
+                out_ax = self._union_axes(out_ax, aa, active)
+            aligned_args = [self._align(ac, aa, out_ax) for ac, aa, _ in emitted_args]
+            if e.op == "bfe":
+                return (f"_bean_bfe_u32({aligned_args[0]}, {aligned_args[1]}, {aligned_args[2]})", out_ax, "i32")
+            if e.op == "bfi":
+                return (f"_bean_bfi_u32({aligned_args[0]}, {aligned_args[1]}, {aligned_args[2]}, {aligned_args[3]})", out_ax, "i32")
+            if e.op == "fshl":
+                return (f"_bean_fshl_u32({aligned_args[0]}, {aligned_args[1]}, {aligned_args[2]})", out_ax, "i32")
+            if e.op == "fshr":
+                return (f"_bean_fshr_u32({aligned_args[0]}, {aligned_args[1]}, {aligned_args[2]})", out_ax, "i32")
+            if e.op == "warp_lut":
+                val_k = emitted_args[0][2]
+                return (f"_bean_warp_lut({aligned_args[0]}, {aligned_args[1]})", out_ax, val_k)
+            raise BeanCompileError(f"PyTorch emitter unsupported BitOpExpr {e.op!r}")
         if isinstance(e, ClampExpr):
             xc, xa, xk = self._emit_expr(e.expr, active)
             lc, la, lk = self._emit_expr(e.lo, active)
@@ -1036,6 +1070,8 @@ class _ParallelPyTorchEmitter:
                 return _count_var_uses(e.lhs, nm) + _count_var_uses(e.rhs, nm)
             if isinstance(e, UnaryOp):
                 return _count_var_uses(e.arg, nm)
+            if isinstance(e, BitOpExpr):
+                return sum(_count_var_uses(a, nm) for a in e.args)
             if isinstance(e, BinOp):
                 return _count_var_uses(e.lhs, nm) + _count_var_uses(e.rhs, nm)
             if isinstance(e, MaskExpr):
@@ -1053,6 +1089,8 @@ class _ParallelPyTorchEmitter:
                 return True
             if isinstance(e, UnaryOp):
                 return _has_absent(e.arg)
+            if isinstance(e, BitOpExpr):
+                return any(_has_absent(a) for a in e.args)
             if isinstance(e, BinOp):
                 return _has_absent(e.lhs) or _has_absent(e.rhs)
             if isinstance(e, MaskExpr):
@@ -1666,7 +1704,7 @@ class _ParallelPyTorchEmitter:
 
     def _emit_store(self, st: StoreStmt, active: Tuple[str, ...]) -> None:
         out_p = self.tp.output_map[st.target]
-        dt = _TORCH_DTYPE[out_p.dtype]
+        dt = "torch.int64" if (out_p.dtype == "u32" and st.target in self.prealloc_outs) else _TORCH_DTYPE[out_p.dtype]
         rc, ra, rk = self._emit_expr(st.rhs, active)
 
         def _cast_out(expr_s: str) -> str:
@@ -1682,6 +1720,8 @@ class _ParallelPyTorchEmitter:
                 return f"torch.clamp(_bean_round(torch.where(torch.isnan(({expr_s}).float()), 0.0, ({expr_s}).float())), 0.0, 255.0).to({dt})"
             if out_p.dtype in ("i4x2", "f4e2m1x2"):
                 return f"(({expr_s}).to(torch.int32) & 0xFF).to({dt})"
+            if out_p.dtype == "u32":
+                return f"(({expr_s}).to(torch.int64) & 0xFFFFFFFF).to({dt})"
             return f"({expr_s}).to({dt})"
 
         slice_parts: List[str] = []
@@ -2001,6 +2041,33 @@ class _ParallelPyTorchEmitter:
                         self._stmt_conds.pop()
                         self.var_axes = dict(saved_axes)
                         self.var_kind = dict(saved_kind)
+            elif isinstance(st, WhileTileStmt):
+                wt_act = self._fresh("_wt_act")
+                wt_i = self._fresh("_wt")
+                self.lines.append(f"    {wt_act} = None")
+                self.lines.append(f"    for {wt_i} in range({st.max_iters}):")
+                body_start = len(self.lines)
+                cc, ca, _ = self._emit_expr(st.cond, active)
+                cv = self._fresh("_wt_c")
+                self.lines.append(f"    {cv} = {cc}")
+                if ca:
+                    self.lines.append(f"    {wt_act} = ({cv}).bool() if {wt_act} is None else ({wt_act} & ({cv}).bool())")
+                    self.lines.append(f"    if not bool({wt_act}.any().item()): break")
+                else:
+                    self.lines.append(f"    if not bool({cv}): break")
+                saved_axes = dict(self.var_axes)
+                saved_kind = dict(self.var_kind)
+                if ca:
+                    self._stmt_conds.append((wt_act, ca))
+                try:
+                    self._emit_stmts(st.body, active)
+                finally:
+                    if ca:
+                        self._stmt_conds.pop()
+                    self.var_axes = dict(saved_axes)
+                    self.var_kind = dict(saved_kind)
+                for li in range(body_start, len(self.lines)):
+                    self.lines[li] = "    " + self.lines[li]
             elif isinstance(st, StoreStmt):
                 self._emit_store(st, active)
             else:
@@ -2050,11 +2117,15 @@ class _ParallelPyTorchEmitter:
         prealloc_lines: List[str] = []
         for p in self.prog.outputs:
             if p.name in self.prealloc_outs:
+                alloc_dt = "torch.int64" if p.dtype == "u32" else _TORCH_DTYPE[p.dtype]
                 prealloc_lines.append(
-                    f"    {p.name} = torch.zeros({_shape_tuple_str(p.shape)}, dtype={_TORCH_DTYPE[p.dtype]}, device=_dev)"
+                    f"    {p.name} = torch.zeros({_shape_tuple_str(p.shape)}, dtype={alloc_dt}, device=_dev)"
                 )
 
         self._emit_stmts(self.prog.body, ())
+        for p in self.prog.outputs:
+            if p.dtype == "u32" and p.name in self.prealloc_outs:
+                self.lines.append(f"    {p.name} = ({p.name} & 0xFFFFFFFF).to(torch.uint32)")
 
         ins_doc = ", ".join(f"{p.name}: {p.dtype}{'[' + ', '.join(p.shape) + ']' if p.shape else ''}" for p in self.prog.inputs)
         outs_doc = ", ".join(f"{p.name}: {p.dtype}[{', '.join(p.shape)}]" for p in self.prog.outputs)
@@ -2076,6 +2147,74 @@ class _ParallelPyTorchEmitter:
                 "        return torch.copysign(torch.floor(torch.abs(xf) + 0.5), xf)",
                 "    xf = float(x)",
                 "    return xf if not math.isfinite(xf) else math.copysign(math.floor(abs(xf) + 0.5), xf)",
+                "",
+                "def _bean_u32(x):",
+                "    return (x.to(torch.int64) & 0xFFFFFFFF) if isinstance(x, torch.Tensor) else (int(x) & 0xFFFFFFFF)",
+                "",
+                "def _bean_popc_u32(x):",
+                "    if isinstance(x, torch.Tensor):",
+                "        v = x.to(torch.int64) & 0xFFFFFFFF",
+                "        v = v - ((v >> 1) & 0x55555555)",
+                "        v = (v & 0x33333333) + ((v >> 2) & 0x33333333)",
+                "        v = (v + (v >> 4)) & 0x0F0F0F0F",
+                "        return (((v * 0x01010101) & 0xFFFFFFFF) >> 24).to(torch.int64)",
+                "    return bin(int(x) & 0xFFFFFFFF).count('1')",
+                "",
+                "def _bean_bfe_u32(x, pos, width):",
+                "    if any(isinstance(t, torch.Tensor) for t in (x, pos, width)):",
+                "        dev = next(t.device for t in (x, pos, width) if isinstance(t, torch.Tensor))",
+                "        xt = _bean_to_tensor(x, dev, torch.int64) & 0xFFFFFFFF",
+                "        pt = _bean_to_tensor(pos, dev, torch.int64) & 31",
+                "        wt = torch.clamp(_bean_to_tensor(width, dev, torch.int64), 0, 32)",
+                "        mask = torch.where(wt >= 32, torch.full_like(wt, 0xFFFFFFFF), (torch.ones_like(wt) << wt) - 1)",
+                "        return (xt >> pt) & mask",
+                "    p = int(pos) & 31",
+                "    w = max(0, min(32, int(width)))",
+                "    m = 0xFFFFFFFF if w >= 32 else ((1 << w) - 1)",
+                "    return ((int(x) & 0xFFFFFFFF) >> p) & m",
+                "",
+                "def _bean_bfi_u32(dst, src, pos, width):",
+                "    if any(isinstance(t, torch.Tensor) for t in (dst, src, pos, width)):",
+                "        dev = next(t.device for t in (dst, src, pos, width) if isinstance(t, torch.Tensor))",
+                "        dt = _bean_to_tensor(dst, dev, torch.int64) & 0xFFFFFFFF",
+                "        st = _bean_to_tensor(src, dev, torch.int64) & 0xFFFFFFFF",
+                "        pt = _bean_to_tensor(pos, dev, torch.int64) & 31",
+                "        wt = torch.clamp(_bean_to_tensor(width, dev, torch.int64), 0, 32)",
+                "        wm = torch.where(wt >= 32, torch.full_like(wt, 0xFFFFFFFF), (torch.ones_like(wt) << wt) - 1)",
+                "        fm = (wm << pt) & 0xFFFFFFFF",
+                "        return (dt & (~fm & 0xFFFFFFFF)) | (((st & wm) << pt) & 0xFFFFFFFF)",
+                "    p = int(pos) & 31",
+                "    w = max(0, min(32, int(width)))",
+                "    wm = 0xFFFFFFFF if w >= 32 else ((1 << w) - 1)",
+                "    fm = (wm << p) & 0xFFFFFFFF",
+                "    return ((int(dst) & 0xFFFFFFFF) & (~fm & 0xFFFFFFFF)) | ((((int(src) & 0xFFFFFFFF) & wm) << p) & 0xFFFFFFFF)",
+                "",
+                "def _bean_fshl_u32(hi, lo, shift):",
+                "    if any(isinstance(t, torch.Tensor) for t in (hi, lo, shift)):",
+                "        dev = next(t.device for t in (hi, lo, shift) if isinstance(t, torch.Tensor))",
+                "        ht = _bean_to_tensor(hi, dev, torch.int64) & 0xFFFFFFFF",
+                "        lt = _bean_to_tensor(lo, dev, torch.int64) & 0xFFFFFFFF",
+                "        st = _bean_to_tensor(shift, dev, torch.int64) & 31",
+                "        hi_p = (ht << st) & 0xFFFFFFFF",
+                "        lo_p = torch.where(st == 0, torch.zeros_like(lt), (lt >> (32 - st)) & 0xFFFFFFFF)",
+                "        return (hi_p | lo_p) & 0xFFFFFFFF",
+                "    s = int(shift) & 31",
+                "    return (((((int(hi) & 0xFFFFFFFF) << 32) | (int(lo) & 0xFFFFFFFF)) << s) >> 32) & 0xFFFFFFFF",
+                "",
+                "def _bean_fshr_u32(hi, lo, shift):",
+                "    if any(isinstance(t, torch.Tensor) for t in (hi, lo, shift)):",
+                "        dev = next(t.device for t in (hi, lo, shift) if isinstance(t, torch.Tensor))",
+                "        ht = _bean_to_tensor(hi, dev, torch.int64) & 0xFFFFFFFF",
+                "        lt = _bean_to_tensor(lo, dev, torch.int64) & 0xFFFFFFFF",
+                "        st = _bean_to_tensor(shift, dev, torch.int64) & 31",
+                "        lo_p = (lt >> st) & 0xFFFFFFFF",
+                "        hi_p = torch.where(st == 0, torch.zeros_like(ht), (ht << (32 - st)) & 0xFFFFFFFF)",
+                "        return (hi_p | lo_p) & 0xFFFFFFFF",
+                "    s = int(shift) & 31",
+                "    return ((((int(hi) & 0xFFFFFFFF) << 32) | (int(lo) & 0xFFFFFFFF)) >> s) & 0xFFFFFFFF",
+                "",
+                "def _bean_warp_lut(val, lane):",
+                "    return val",
                 "",
                 "def _bean_e8m0_scale(e, mask=None):",
                 "    et = e.to(torch.int64) & 0xFF if isinstance(e, torch.Tensor) else torch.tensor(int(e) & 0xFF, dtype=torch.int64)",
@@ -2382,6 +2521,10 @@ def _emit_alg_expr(e: Expr, tp: TypedProgram) -> str:
             return f"float({a})"
         if e.op == "i32":
             return f"int({a})"
+        if e.op == "u32":
+            return f"(int({a}) & 0xFFFFFFFF)"
+        if e.op == "popc":
+            return f"bin(int({a}) & 0xFFFFFFFF).count('1')"
         if e.op == "rsqrt":
             return f"(1.0 / math.sqrt({a}))"
         if e.op in ("exp", "log", "sqrt", "tanh", "sin", "cos", "erf"):
@@ -2397,6 +2540,19 @@ def _emit_alg_expr(e: Expr, tp: TypedProgram) -> str:
         if e.op == "f8e5m2":
             return f"float(torch.clamp(torch.tensor({a}, dtype=torch.float32), -57344.0, 57344.0).to(torch.float8_e5m2).float().item())"
         raise BeanCompileError(f"PyTorch alg emitter unsupported unary op {e.op!r}")
+    if isinstance(e, BitOpExpr):
+        ea = [_emit_alg_expr(a, tp) for a in e.args]
+        if e.op == "bfe":
+            return f"_bean_alg_bfe_u32({ea[0]}, {ea[1]}, {ea[2]})"
+        if e.op == "bfi":
+            return f"_bean_alg_bfi_u32({ea[0]}, {ea[1]}, {ea[2]}, {ea[3]})"
+        if e.op == "fshl":
+            return f"_bean_alg_fshl_u32({ea[0]}, {ea[1]}, {ea[2]})"
+        if e.op == "fshr":
+            return f"_bean_alg_fshr_u32({ea[0]}, {ea[1]}, {ea[2]})"
+        if e.op == "warp_lut":
+            return f"({ea[0]})"
+        raise BeanCompileError(f"PyTorch alg emitter unsupported BitOpExpr {e.op!r}")
     if isinstance(e, BinOp):
         l = _emit_alg_expr(e.lhs, tp)
         r = _emit_alg_expr(e.rhs, tp)
@@ -2473,6 +2629,27 @@ def _emit_algorithmic_pytorch(tp: TypedProgram, fn_name: str) -> str:
         "    vals = t.detach().cpu().tolist()",
         "    return sum(1 for j, x in enumerate(vals) if x < v or (x == v and j < i))",
         "",
+        "def _bean_alg_bfe_u32(x, pos, width) -> int:",
+        "    p = int(pos) & 31",
+        "    w = max(0, min(32, int(width)))",
+        "    m = 0xFFFFFFFF if w >= 32 else ((1 << w) - 1)",
+        "    return ((int(x) & 0xFFFFFFFF) >> p) & m",
+        "",
+        "def _bean_alg_bfi_u32(dst, src, pos, width) -> int:",
+        "    p = int(pos) & 31",
+        "    w = max(0, min(32, int(width)))",
+        "    wm = 0xFFFFFFFF if w >= 32 else ((1 << w) - 1)",
+        "    fm = (wm << p) & 0xFFFFFFFF",
+        "    return ((int(dst) & 0xFFFFFFFF) & (~fm & 0xFFFFFFFF)) | ((((int(src) & 0xFFFFFFFF) & wm) << p) & 0xFFFFFFFF)",
+        "",
+        "def _bean_alg_fshl_u32(hi, lo, shift) -> int:",
+        "    s = int(shift) & 31",
+        "    return (((((int(hi) & 0xFFFFFFFF) << 32) | (int(lo) & 0xFFFFFFFF)) << s) >> 32) & 0xFFFFFFFF",
+        "",
+        "def _bean_alg_fshr_u32(hi, lo, shift) -> int:",
+        "    s = int(shift) & 31",
+        "    return ((((int(hi) & 0xFFFFFFFF) << 32) | (int(lo) & 0xFFFFFFFF)) >> s) & 0xFFFFFFFF",
+        "",
         "",
     ]
 
@@ -2531,6 +2708,11 @@ def _emit_algorithmic_pytorch(tp: TypedProgram, fn_name: str) -> str:
                 if st.else_body:
                     lines.append(f"{pad}else:")
                     emit_body(st.else_body, ind + 4)
+            elif isinstance(st, WhileTileStmt):
+                lines.append(f"{pad}for _wt in range({st.max_iters}):")
+                lines.append(f"{pad}    if not ({_emit_alg_expr(st.cond, tp)}):")
+                lines.append(f"{pad}        break")
+                emit_body(st.body, ind + 4)
             elif isinstance(st, LetStmt):
                 lines.append(f"{pad}{st.targets[0]} = {_emit_alg_expr(st.rhs, tp)}")
             elif isinstance(st, StoreStmt):

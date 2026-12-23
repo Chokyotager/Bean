@@ -5255,6 +5255,7 @@ class MegaHybridEmitResult:
     caller_buffers: Tuple[Tuple[str, str, bool, bool], ...] = ()
     dim_args: Tuple[str, ...] = ()
     has_cublaslt: bool = False
+    has_cusparselt: bool = False
 
 
 def _flatten_buffer_values(val: Any) -> List[Any]:
@@ -5588,6 +5589,19 @@ def _cublaslt_dtype_enum(dt: str) -> Tuple[str, str]:
     return "CUDA_R_32F", "CUBLAS_COMPUTE_32F"
 
 
+def _cusparselt_dtype_enum(dtype_str: str) -> Tuple[str, str]:
+    d = str(dtype_str).lower()
+    if d in ("f16", "fp16"):
+        return "CUDA_R_16F", "CUSPARSE_COMPUTE_32F"
+    if d == "bf16":
+        return "CUDA_R_16BF", "CUSPARSE_COMPUTE_32F"
+    if d in ("i8", "int8"):
+        return "CUDA_R_8I", "CUSPARSE_COMPUTE_32I"
+    if d in ("f8e4m3", "fp8_e4m3"):
+        return "CUDA_R_8F_E4M3", "CUSPARSE_COMPUTE_32F"
+    return "CUDA_R_32F", "CUSPARSE_COMPUTE_32F"
+
+
 def _emit_hybrid_host_harness_cpp(
     graph: MegaGraph,
     plan: MegaHybridExecutionPlan,
@@ -5600,6 +5614,7 @@ def _emit_hybrid_host_harness_cpp(
     caller_buffers = [b for b in graph.buffers if b.name not in arena_buf_set and b.alias_of is None]
     extern_nodes = [seg.extern_node for seg in plan.segments if seg.kind == "extern" and seg.extern_node is not None]
     has_cublaslt = any(en.extern_kind == "cublaslt_gemm" for en in extern_nodes)
+    has_cusparselt = any(en.extern_kind == "cusparselt_matmul" for en in extern_nodes)
     has_cublaslt_fp8 = any(
         en.extern_kind == "cublaslt_gemm"
         and str(
@@ -5641,6 +5656,8 @@ def _emit_hybrid_host_harness_cpp(
     ]
     if has_cublaslt:
         lines.append("#include <cublasLt.h>")
+    if has_cusparselt:
+        lines.append("#include <cusparseLt.h>")
     lines.extend([
         "",
         "#ifndef BEAN_MEGA_TELEMETRY_RECORD_DEFINED",
@@ -5705,7 +5722,7 @@ def _emit_hybrid_host_harness_cpp(
     # Forward declarations for external C ABI / CuTe / FlashAttention callbacks
     declared_ext_syms: Set[str] = set()
     for en in extern_nodes:
-        if en.extern_kind == "cublaslt_gemm":
+        if en.extern_kind in ("cublaslt_gemm", "cusparselt_matmul"):
             continue
         sym = str(en.c_symbol_or_desc.get("symbol", f"bean_extern_{en.name}"))
         if sym in declared_ext_syms:
@@ -5766,6 +5783,8 @@ def _emit_hybrid_host_harness_cpp(
         h_params.append(f"int {d}")
     if has_cublaslt:
         h_params.append("cublasLtHandle_t lt_handle")
+    if has_cusparselt:
+        h_params.append("cusparseLtHandle_t sp_handle")
     h_params.extend([
         "unsigned int* __mega_counters",
         "unsigned int* __mega_work_cursors",
@@ -5953,6 +5972,76 @@ def _emit_hybrid_host_harness_cpp(
                     "      return -200 - static_cast<int>(__st);",
                     "    }",
                 ])
+            elif en.extern_kind == "cusparselt_matmul":
+                desc = en.c_symbol_or_desc
+                in_a = en.inputs[0] if len(en.inputs) >= 1 else ""
+                in_b = en.inputs[1] if len(en.inputs) >= 2 else in_a
+                out_d = en.outputs[0] if len(en.outputs) >= 1 else ""
+                in_c = en.inputs[2] if len(en.inputs) >= 3 else out_d
+                m_expr = str(desc.get("M", "M"))
+                n_expr = str(desc.get("N", "N"))
+                k_expr = str(desc.get("K", "K"))
+                dtype_str = str(desc.get("dtype", bmap[out_d].dtype if out_d in bmap else "f16"))
+                trans_a = str(desc.get("transA", "N")).upper()
+                trans_b = str(desc.get("transB", "N")).upper()
+                op_a = "CUSPARSE_OPERATION_TRANSPOSE" if trans_a in ("T", "TRANS", "1", "TRUE") else "CUSPARSE_OPERATION_NON_TRANSPOSE"
+                op_b = "CUSPARSE_OPERATION_TRANSPOSE" if trans_b in ("T", "TRANS", "1", "TRUE") else "CUSPARSE_OPERATION_NON_TRANSPOSE"
+                sparse_operand = str(desc.get("sparse_operand", "A")).upper()
+                cuda_dt, comp_dt = _cusparselt_dtype_enum(dtype_str)
+                alpha_val = float(desc.get("alpha", 1.0))
+                beta_val = float(desc.get("beta", 0.0))
+                align_val = int(desc.get("alignment", 16))
+                init_a_fn = "cusparseLtStructuredDescriptorInit" if sparse_operand != "B" else "cusparseLtDenseDescriptorInit"
+                init_b_fn = "cusparseLtStructuredDescriptorInit" if sparse_operand == "B" else "cusparseLtDenseDescriptorInit"
+                init_a_extra = ", CUSPARSELT_SPARSITY_50_PERCENT" if sparse_operand != "B" else ""
+                init_b_extra = ", CUSPARSELT_SPARSITY_50_PERCENT" if sparse_operand == "B" else ""
+                lines.extend([
+                    f"    const float __sp_alpha = {alpha_val!r}f;",
+                    f"    const float __sp_beta = {beta_val!r}f;",
+                    f"    const int64_t __sp_M = static_cast<int64_t>({m_expr});",
+                    f"    const int64_t __sp_N = static_cast<int64_t>({n_expr});",
+                    f"    const int64_t __sp_K = static_cast<int64_t>({k_expr});",
+                    f"    const cusparseOperation_t __sp_opA = {op_a};",
+                    f"    const cusparseOperation_t __sp_opB = {op_b};",
+                    "    const int64_t __sp_rowsA = (__sp_opA == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_M : __sp_K;",
+                    "    const int64_t __sp_colsA = (__sp_opA == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_K : __sp_M;",
+                    "    const int64_t __sp_rowsB = (__sp_opB == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_K : __sp_N;",
+                    "    const int64_t __sp_colsB = (__sp_opB == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_N : __sp_K;",
+                    "    cusparseLtMatDescriptor_t __matA{}, __matB{}, __matC{}, __matD{};",
+                    "    cusparseLtMatmulDescriptor_t __mm_desc{};",
+                    "    cusparseLtMatmulAlgSelection_t __alg_sel{};",
+                    "    cusparseLtMatmulPlan_t __sp_plan{};",
+                    "    bool __initA = false, __initB = false, __initC = false, __initD = false, __initPlan = false;",
+                    f"    cusparseStatus_t __sp_st = {init_a_fn}(&sp_handle, &__matA, __sp_rowsA, __sp_colsA, __sp_colsA, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW{init_a_extra});",
+                    "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) { __initA = true; }",
+                    f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {{ __sp_st = {init_b_fn}(&sp_handle, &__matB, __sp_rowsB, __sp_colsB, __sp_colsB, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW{init_b_extra}); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initB = true; }}",
+                    f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {{ __sp_st = cusparseLtDenseDescriptorInit(&sp_handle, &__matC, __sp_M, __sp_N, __sp_N, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initC = true; }}",
+                    f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {{ __sp_st = cusparseLtDenseDescriptorInit(&sp_handle, &__matD, __sp_M, __sp_N, __sp_N, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initD = true; }}",
+                    f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) __sp_st = cusparseLtMatmulDescriptorInit(&sp_handle, &__mm_desc, __sp_opA, __sp_opB, &__matA, &__matB, &__matC, &__matD, {comp_dt});",
+                    "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) __sp_st = cusparseLtMatmulAlgSelectionInit(&sp_handle, &__alg_sel, &__mm_desc, CUSPARSELT_MATMUL_ALG_DEFAULT);",
+                    "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) { __sp_st = cusparseLtMatmulPlanInit(&sp_handle, &__sp_plan, &__mm_desc, &__alg_sel); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initPlan = true; }",
+                    "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {",
+                    "      __sp_st = cusparseLtMatmul(",
+                    "          &sp_handle, &__sp_plan, &__sp_alpha,",
+                    f"          {_ptr_expr(in_a, for_const=True)},",
+                    f"          {_ptr_expr(in_b, for_const=True)},",
+                    "          &__sp_beta,",
+                    f"          {_ptr_expr(in_c, for_const=True)},",
+                    f"          {_ptr_expr(out_d, for_const=False)},",
+                    "          __ws_ptr, &stream, 1);",
+                    "    }",
+                    "    if (__initPlan) cusparseLtMatmulPlanDestroy(&__sp_plan);",
+                    "    if (__initD) cusparseLtMatDescriptorDestroy(&__matD);",
+                    "    if (__initC) cusparseLtMatDescriptorDestroy(&__matC);",
+                    "    if (__initB) cusparseLtMatDescriptorDestroy(&__matB);",
+                    "    if (__initA) cusparseLtMatDescriptorDestroy(&__matA);",
+                    "    if (__sp_st != CUSPARSE_STATUS_SUCCESS) {",
+                    "      cudaGraph_t __abort_g = nullptr;",
+                    "      cudaStreamEndCapture(stream, &__abort_g);",
+                    "      if (__abort_g != nullptr) cudaGraphDestroy(__abort_g);",
+                    "      return -300 - static_cast<int>(__sp_st);",
+                    "    }",
+                ])
             else:
                 sym = str(en.c_symbol_or_desc.get("symbol", f"bean_extern_{en.name}"))
                 ext_args: List[str] = (
@@ -6060,6 +6149,11 @@ def emit_mega_hybrid_cuda(
         for seg in eff_plan.segments
         if seg.kind == "extern"
     )
+    has_cusparselt = any(
+        seg.extern_node is not None and seg.extern_node.extern_kind == "cusparselt_matmul"
+        for seg in eff_plan.segments
+        if seg.kind == "extern"
+    )
     comb_parts: List[str] = [
         f"// Auto-generated by Bean P3-10 Hybrid MegaGraph CUDA Emitter ({graph.name})",
         "#include <cstddef>",
@@ -6072,6 +6166,8 @@ def emit_mega_hybrid_cuda(
     ]
     if has_cublaslt:
         comb_parts.append("#include <cublasLt.h>")
+    if has_cusparselt:
+        comb_parts.append("#include <cusparseLt.h>")
     comb_parts.extend([
         "",
         cuda_device_helpers_header(),
@@ -6140,6 +6236,7 @@ def emit_mega_hybrid_cuda(
         caller_buffers=caller_buf_meta,
         dim_args=tuple(graph.dim_args),
         has_cublaslt=has_cublaslt,
+        has_cusparselt=has_cusparselt,
     )
 
 

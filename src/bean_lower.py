@@ -14,10 +14,10 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Set, Tuple
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BinOp, ClampExpr, ContractExpr, Expr, ForStmt, GatherExpr, IfStmt,
+    AbsentExpr, BeanCompileError, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt, GatherExpr, IfStmt,
     IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr,
     RandExpr, SafeIdxExpr, ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp,
-    VarRef,
+    VarRef, WhileTileStmt,
 )
 from bean_typecheck import ContractInfo, MonoidInfo, TypedProgram, deduce_dim_divisibility
 from bean_interval import FoldSkipPlan, _parse_sym_pred, extract_fold_active_interval, extract_pred_union
@@ -85,6 +85,9 @@ def find_contracts_in_expr(e: Expr) -> List[ContractExpr]:
         out.extend(find_contracts_in_expr(e.rhs))
     elif isinstance(e, UnaryOp):
         out.extend(find_contracts_in_expr(e.arg))
+    elif isinstance(e, BitOpExpr):
+        for a in e.args:
+            out.extend(find_contracts_in_expr(a))
     elif isinstance(e, MaskExpr):
         out.extend(find_contracts_in_expr(e.cond))
         out.extend(find_contracts_in_expr(e.true_val))
@@ -104,7 +107,7 @@ def find_contracts_in_expr(e: Expr) -> List[ContractExpr]:
 
 
 def find_contracts_in_stmt(st: Stmt) -> List[ContractExpr]:
-    if isinstance(st, ParStmt):
+    if isinstance(st, (ParStmt, WhileTileStmt)):
         out: List[ContractExpr] = []
         for s in st.body:
             out.extend(find_contracts_in_stmt(s))
@@ -644,12 +647,12 @@ def _is_int_expr(e: Expr, tp: TypedProgram, int_vars: Optional[Set[str]] = None)
         if e.name in tp.dims:
             return True
         p = tp.input_map.get(e.name)
-        if p is not None and not p.shape and p.dtype == "i32":
+        if p is not None and not p.shape and p.dtype in ("i32", "u32"):
             return True
         return False
     if isinstance(e, (IndexExpr, GatherExpr)):
         p = tp.input_map.get(e.tensor) or tp.state_map.get(e.tensor)
-        return p is not None and p.dtype in ("i32", "i8", "u8", "i4x2", "f4e2m1x2")
+        return p is not None and p.dtype in ("i32", "u32", "i8", "u8", "i4x2", "f4e2m1x2")
     if isinstance(e, SafeIdxExpr):
         return True
     if isinstance(e, RandExpr):
@@ -657,10 +660,16 @@ def _is_int_expr(e: Expr, tp: TypedProgram, int_vars: Optional[Set[str]] = None)
     if isinstance(e, PopOpExpr):
         return e.op in ("argmin", "argmax", "rank_of")
     if isinstance(e, UnaryOp):
-        if e.op in ("i32", "i8", "u8", "unpack_i4_lo", "unpack_i4_hi", "bit_not"):
+        if e.op in ("i32", "u32", "popc", "i8", "u8", "unpack_i4_lo", "unpack_i4_hi", "bit_not"):
             return True
         if e.op == "-":
             return _is_int_expr(e.arg, tp, int_vars)
+        return False
+    if isinstance(e, BitOpExpr):
+        if e.op in ("bfe", "bfi", "fshl", "fshr"):
+            return True
+        if e.op == "warp_lut":
+            return _is_int_expr(e.args[0], tp, int_vars)
         return False
     if isinstance(e, BinOp):
         if e.op in ("floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr", "pack_i4x2", "pack_f4e2m1x2"):
@@ -688,13 +697,15 @@ def _is_int_expr(e: Expr, tp: TypedProgram, int_vars: Optional[Set[str]] = None)
 
 
 def _collect_prog_int_vars(tp: TypedProgram) -> Set[str]:
-    """Collect all loop variables, dims, scalar `i32` inputs, and integer `let` names in `tp`."""
-    ivs: Set[str] = set(tp.dims) | {p.name for p in tp.program.inputs if not p.shape and p.dtype == "i32"}
+    """Collect all loop variables, dims, scalar `i32`/`u32` inputs, and integer `let` names in `tp`."""
+    ivs: Set[str] = set(tp.dims) | {p.name for p in tp.program.inputs if not p.shape and p.dtype in ("i32", "u32")}
 
     def walk(stmts: List[Stmt]) -> None:
         for st in stmts:
             if isinstance(st, (ParStmt, ForStmt)):
                 ivs.add(st.var)
+                walk(st.body)
+            elif isinstance(st, WhileTileStmt):
                 walk(st.body)
             elif isinstance(st, IfStmt):
                 walk(st.then_body)
@@ -708,6 +719,21 @@ def _collect_prog_int_vars(tp: TypedProgram) -> Set[str]:
 
     walk(tp.program.body)
     return ivs
+
+
+def _make_while_tile_kloop(node_id: str, kcond: KExpr, max_iters: int, kbody: List[KStmt]) -> KLoop:
+    brk_guard = KIf(
+        KUnOp("!", kcond),
+        uniformity="laneVarying",
+        then_body=[KAssign(KVar("__bean_break"), KLit(1, "i32"))],
+    )
+    return KLoop(
+        var=f"__wt_{node_id}",
+        start=KLit(0, "i32"),
+        end=KLit(int(max_iters), "i32"),
+        step=KLit(1, "i32"),
+        body=[brk_guard] + list(kbody),
+    )
 
 
 def _lower_int_expr(
@@ -920,6 +946,20 @@ def _lower_expr(
         if e.op == "bit_not":
             arg = _lower_int_expr(e.arg, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
             return KUnOp("bit_not", arg)
+        if e.op == "u32":
+            arg = (
+                _lower_int_expr(e.arg, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+                if (_is_int_expr(e.arg, tp, ivs) or _exact_i32_lit(e.arg) is not None)
+                else _lower_expr(e.arg, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            )
+            return KUnOp("u32", arg)
+        if e.op == "popc":
+            arg = (
+                _lower_int_expr(e.arg, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+                if (_is_int_expr(e.arg, tp, ivs) or _exact_i32_lit(e.arg) is not None)
+                else _lower_expr(e.arg, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            )
+            return KUnOp("popc", arg)
         arg = _lower_expr(e.arg, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
         if e.op in ("lift_lse", "stop_grad"):
             return arg
@@ -929,6 +969,31 @@ def _lower_expr(
         elif e.op in ("f16", "bf16"):
             ptag = f"cast_{e.op}"
         return KUnOp(e.op, arg, precision_tag=ptag)
+    if isinstance(e, BitOpExpr):
+        if e.op == "bfe":
+            kx = _lower_int_expr(e.args[0], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            kp = _lower_int_expr(e.args[1], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            kw = _lower_int_expr(e.args[2], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            return KBinOp("bfe_u32", kx, KBinOp("__args", kp, kw))
+        if e.op == "bfi":
+            kd = _lower_int_expr(e.args[0], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            ks = _lower_int_expr(e.args[1], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            kp = _lower_int_expr(e.args[2], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            kw = _lower_int_expr(e.args[3], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            return KBinOp("bfi_u32", KBinOp("__args", kd, ks), KBinOp("__args", kp, kw))
+        if e.op in ("fshl", "fshr"):
+            khi = _lower_int_expr(e.args[0], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            klo = _lower_int_expr(e.args[1], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            ksh = _lower_int_expr(e.args[2], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            return KBinOp(f"{e.op}_u32", KBinOp("__args", khi, klo), ksh)
+        if e.op == "warp_lut":
+            klane = _lower_int_expr(e.args[1], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            if _is_int_expr(e.args[0], tp, ivs):
+                kval = _lower_int_expr(e.args[0], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+                return KBinOp("warp_lut_u32", kval, klane)
+            kval = _lower_expr(e.args[0], tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
+            return KBinOp("warp_lut_f32", kval, klane)
+        raise BeanCompileError(f"Unsupported BitOpExpr in lowering: {e.op!r}")
     if isinstance(e, ClampExpr):
         lx = _lower_expr(e.expr, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
         llo = _lower_expr(e.lo, tp, var_subst, contract_subst, fast_math, vec_load_subst, ivs)
@@ -1288,6 +1353,8 @@ def _collect_output_ast_exprs(tp: TypedProgram) -> List[Tuple[str, Any]]:
             return env[e.name]
         if isinstance(e, UnaryOp):
             return UnaryOp(e.op, subst_ast(e.arg, env))
+        if isinstance(e, BitOpExpr):
+            return BitOpExpr(e.op, [subst_ast(a, env) for a in e.args])
         if isinstance(e, BinOp):
             return BinOp(e.op, subst_ast(e.lhs, env), subst_ast(e.rhs, env))
         if isinstance(e, MaskExpr):
@@ -1307,7 +1374,7 @@ def _collect_output_ast_exprs(tp: TypedProgram) -> List[Tuple[str, Any]]:
     def walk(stmts: List[Stmt], env: Dict[str, Any]) -> None:
         cur = dict(env)
         for st in stmts:
-            if isinstance(st, (ParStmt, ForStmt)):
+            if isinstance(st, (ParStmt, ForStmt, WhileTileStmt)):
                 walk(st.body, cur)
             elif isinstance(st, IfStmt):
                 walk(st.then_body, cur)
@@ -1336,8 +1403,13 @@ def _collect_output_ast_exprs(tp: TypedProgram) -> List[Tuple[str, Any]]:
 
 def _collect_atomic_outputs(st: Stmt) -> List[str]:
     out: Set[str] = set()
-    if isinstance(st, ParStmt):
+    if isinstance(st, (ParStmt, ForStmt, WhileTileStmt)):
         for s in st.body:
+            out.update(_collect_atomic_outputs(s))
+    elif isinstance(st, IfStmt):
+        for s in st.then_body:
+            out.update(_collect_atomic_outputs(s))
+        for s in st.else_body:
             out.update(_collect_atomic_outputs(s))
     elif isinstance(st, StoreStmt) and st.is_atomic:
         out.add(st.target)
@@ -1362,11 +1434,19 @@ def _infer_ml_scalar_dtype(
     if isinstance(e, UnaryOp):
         if e.op in ("!", "isfinite", "isnan", "isinf"):
             return "bool"
-        if e.op in ("i32", "bit_not"):
+        if e.op == "u32":
+            return "u32"
+        if e.op in ("i32", "popc", "bit_not"):
             return "i32"
         if e.op == "-" and _is_int_expr(e.arg, tp, ivs):
             return "i32"
         return "f32"
+    if isinstance(e, BitOpExpr):
+        if e.op in ("bfe", "bfi", "fshl", "fshr"):
+            return "u32"
+        if e.op == "warp_lut":
+            return "u32" if _is_int_expr(e.args[0], tp, ivs) else "f32"
+        return "i32"
     if isinstance(e, BinOp):
         if e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
             return "bool"
@@ -1392,14 +1472,18 @@ def _infer_ml_scalar_dtype(
     if isinstance(e, VarRef):
         if e.name in bvs:
             return "bool"
+        p = tp.input_map.get(e.name)
+        if p is not None and not p.shape and p.dtype == "u32":
+            return "u32"
         if e.name in ivs:
             return "i32"
-        p = tp.input_map.get(e.name)
         if p is not None and not p.shape and p.dtype == "i32":
             return "i32"
         return "f32"
     if isinstance(e, (IndexExpr, GatherExpr)):
         p = tp.input_map.get(e.tensor) or tp.state_map.get(e.tensor)
+        if p is not None and p.dtype == "u32":
+            return "u32"
         if p is not None and p.dtype == "i32":
             return "i32"
         return "f32"
@@ -1543,6 +1627,9 @@ def _collect_bound_var_names_expr(e: Expr, out: Set[str]) -> None:
         _collect_bound_var_names_expr(e.result, out)
     elif isinstance(e, UnaryOp):
         _collect_bound_var_names_expr(e.arg, out)
+    elif isinstance(e, BitOpExpr):
+        for a in e.args:
+            _collect_bound_var_names_expr(a, out)
     elif isinstance(e, BinOp):
         _collect_bound_var_names_expr(e.lhs, out)
         _collect_bound_var_names_expr(e.rhs, out)
@@ -1576,6 +1663,9 @@ def _collect_bound_var_names(stmts: Sequence[Stmt], out: Set[str]) -> None:
         elif isinstance(st, (ParStmt, ForStmt)):
             out.add(st.var)
             _collect_bound_var_names(st.body, out)
+        elif isinstance(st, WhileTileStmt):
+            _collect_bound_var_names_expr(st.cond, out)
+            _collect_bound_var_names(st.body, out)
         elif isinstance(st, IfStmt):
             _collect_bound_var_names_expr(st.cond, out)
             _collect_bound_var_names(st.then_body, out)
@@ -1589,6 +1679,8 @@ def _rename_expr_vars(e: Expr, rmap: Dict[str, str]) -> Expr:
         return e
     if isinstance(e, UnaryOp):
         return UnaryOp(e.op, _rename_expr_vars(e.arg, rmap))
+    if isinstance(e, BitOpExpr):
+        return BitOpExpr(e.op, [_rename_expr_vars(a, rmap) for a in e.args])
     if isinstance(e, BinOp):
         return BinOp(e.op, _rename_expr_vars(e.lhs, rmap), _rename_expr_vars(e.rhs, rmap))
     if isinstance(e, MaskExpr):
@@ -1666,6 +1758,8 @@ def _rename_stmts_vars(stmts: Sequence[Stmt], rmap: Dict[str, str]) -> List[Stmt
             out.append(ForStmt(st.node_id, rmap.get(st.var, st.var), st.bound, _rename_stmts_vars(st.body, rmap)))
         elif isinstance(st, IfStmt):
             out.append(IfStmt(st.node_id, _rename_expr_vars(st.cond, rmap), _rename_stmts_vars(st.then_body, rmap), _rename_stmts_vars(st.else_body, rmap)))
+        elif isinstance(st, WhileTileStmt):
+            out.append(WhileTileStmt(st.node_id, _rename_expr_vars(st.cond, rmap), st.max_iters, _rename_stmts_vars(st.body, rmap)))
         else:
             out.append(st)
     return out
@@ -1684,6 +1778,8 @@ def _expr_has_shadow(e: Expr, seen: Set[str]) -> bool:
         return _expr_has_shadow(e.result, lseen)
     if isinstance(e, UnaryOp):
         return _expr_has_shadow(e.arg, seen)
+    if isinstance(e, BitOpExpr):
+        return any(_expr_has_shadow(a, seen) for a in e.args)
     if isinstance(e, BinOp):
         return _expr_has_shadow(e.lhs, seen) or _expr_has_shadow(e.rhs, seen)
     if isinstance(e, MaskExpr):
@@ -1717,6 +1813,9 @@ def _has_any_shadow(stmts: Sequence[Stmt], outer_visible: Optional[Set[str]] = N
         elif isinstance(st, IfStmt):
             if _expr_has_shadow(st.cond, seen) or _has_any_shadow(st.then_body, seen) or _has_any_shadow(st.else_body, seen):
                 return True
+        elif isinstance(st, WhileTileStmt):
+            if _expr_has_shadow(st.cond, seen) or _has_any_shadow(st.body, seen):
+                return True
     return False
 
 
@@ -1748,6 +1847,8 @@ def _uniquify_expr_shadows(e: Expr, cur_map: Dict[str, str], taken: Set[str], vi
         return VarRef(cur_map.get(e.name, e.name))
     if isinstance(e, UnaryOp):
         return UnaryOp(e.op, _uniquify_expr_shadows(e.arg, cur_map, taken, vis))
+    if isinstance(e, BitOpExpr):
+        return BitOpExpr(e.op, [_uniquify_expr_shadows(a, cur_map, taken, vis) for a in e.args])
     if isinstance(e, BinOp):
         return BinOp(e.op, _uniquify_expr_shadows(e.lhs, cur_map, taken, vis), _uniquify_expr_shadows(e.rhs, cur_map, taken, vis))
     if isinstance(e, MaskExpr):
@@ -1816,6 +1917,13 @@ def _uniquify_scope_shadows(
                 _uniquify_expr_shadows(st.cond, cur_map, taken, vis),
                 _uniquify_scope_shadows(st.then_body, cur_map, taken, vis),
                 _uniquify_scope_shadows(st.else_body, cur_map, taken, vis),
+            ))
+        elif isinstance(st, WhileTileStmt):
+            out.append(WhileTileStmt(
+                st.node_id,
+                _uniquify_expr_shadows(st.cond, cur_map, taken, vis),
+                st.max_iters,
+                _uniquify_scope_shadows(st.body, cur_map, taken, vis),
             ))
         else:
             out.append(st)
@@ -2664,12 +2772,58 @@ def _lower_row_block(
             # Filter to vectorisable dtypes (multi-input/multi-output with mixed non-vec i32 indices stays safe!)
             vec_in_acc = [a for a in in_1d_acc if _can_vec_width(tp, [a], ew_vw)]
             vec_out_acc = [a for a in out_1d_acc if _can_vec_width(tp, [a], ew_vw)]
+            has_wt_1d = any(isinstance(st_w, (WhileTileStmt, IfStmt)) for st_w in inner_body)
             can_vec_1d = (
-                ew_vw in (2, 4, 8, 16)
+                not has_wt_1d
+                and ew_vw in (2, 4, 8, 16)
                 and bool(vec_in_acc or vec_out_acc)
                 and _can_vec_width(tp, vec_in_acc + vec_out_acc, ew_vw)
             )
             eff_vw = ew_vw if can_vec_1d else 1
+
+            def _build_1d_stmts(
+                stmts_in: List[Stmt],
+                vmap: Dict[str, KExpr],
+                vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
+                collect_store: Optional[Dict[Tuple[str, Tuple[str, ...]], List[KExpr]]] = None,
+                lane_tag: str = "",
+            ) -> List[KStmt]:
+                sub: List[KStmt] = []
+                lvmap = dict(vmap)
+                for st_i in stmts_in:
+                    if isinstance(st_i, LetStmt):
+                        vname = f"{st_i.targets[0]}{lane_tag}"
+                        dt = _infer_ml_scalar_dtype(st_i.rhs, tp)
+                        sub.append(KDeclScalar(vname, dt, _lower_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst)))
+                        if lane_tag:
+                            lvmap[st_i.targets[0]] = KVar(vname)
+                    elif isinstance(st_i, StoreStmt):
+                        op = tp.output_map[st_i.target]
+                        val = (
+                            _lower_int_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst)
+                            if op.dtype in ("i32", "u32") and (_is_int_expr(st_i.rhs, tp) or _exact_i32_lit(st_i.rhs) is not None)
+                            else _lower_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst)
+                        )
+                        keys = tuple(_idx_key(ix) for ix in st_i.indices)
+                        if collect_store is not None and not st_i.is_atomic and (st_i.target, keys) in collect_store:
+                            collect_store[(st_i.target, keys)].append(val)
+                        else:
+                            kidxs = [_lower_index_expr(ix, tp, lvmap, {}, p0_fast, vec_subst) for ix in st_i.indices]
+                            sub.append(KStoreGmem(
+                                tensor=st_i.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                val=val, dtype=op.dtype, is_atomic=st_i.is_atomic,
+                                ownership=OutputOwnership("elemwise_1d", blk, 1, 1, blk, st_i.is_atomic),
+                            ))
+                    elif isinstance(st_i, WhileTileStmt):
+                        kcond = _lower_expr(st_i.cond, tp, lvmap, {}, p0_fast, vec_subst)
+                        kbody = _build_1d_stmts(st_i.body, lvmap, vec_subst, None, lane_tag)
+                        sub.append(_make_while_tile_kloop(st_i.node_id, kcond, st_i.max_iters, kbody))
+                    elif isinstance(st_i, IfStmt):
+                        kcond = _lower_expr(st_i.cond, tp, lvmap, {}, p0_fast, vec_subst)
+                        tb = _build_1d_stmts(st_i.then_body, lvmap, vec_subst, None, lane_tag)
+                        eb = _build_1d_stmts(st_i.else_body, lvmap, vec_subst, None, lane_tag) if st_i.else_body else []
+                        sub.append(KIf(kcond, uniformity="laneVarying", then_body=tb, else_body=eb))
+                return sub
 
             def _build_1d_iter(
                 idx_expr: KExpr,
@@ -2677,33 +2831,7 @@ def _lower_row_block(
                 collect_store: Optional[Dict[Tuple[str, Tuple[str, ...]], List[KExpr]]] = None,
                 lane_tag: str = "",
             ) -> List[KStmt]:
-                sub: List[KStmt] = []
-                vmap: Dict[str, KExpr] = {row_var: idx_expr}
-                for st_i in inner_body:
-                    if isinstance(st_i, LetStmt):
-                        vname = f"{st_i.targets[0]}{lane_tag}"
-                        dt = _infer_ml_scalar_dtype(st_i.rhs, tp)
-                        sub.append(KDeclScalar(vname, dt, _lower_expr(st_i.rhs, tp, vmap, {}, p0_fast, vec_subst)))
-                        if lane_tag:
-                            vmap[st_i.targets[0]] = KVar(vname)
-                    elif isinstance(st_i, StoreStmt):
-                        op = tp.output_map[st_i.target]
-                        val = (
-                            _lower_int_expr(st_i.rhs, tp, vmap, {}, p0_fast, vec_subst)
-                            if op.dtype == "i32" and (_is_int_expr(st_i.rhs, tp) or _exact_i32_lit(st_i.rhs) is not None)
-                            else _lower_expr(st_i.rhs, tp, vmap, {}, p0_fast, vec_subst)
-                        )
-                        keys = tuple(_idx_key(ix) for ix in st_i.indices)
-                        if collect_store is not None and not st_i.is_atomic and (st_i.target, keys) in collect_store:
-                            collect_store[(st_i.target, keys)].append(val)
-                        else:
-                            kidxs = [_lower_index_expr(ix, tp, vmap, {}, p0_fast, vec_subst) for ix in st_i.indices]
-                            sub.append(KStoreGmem(
-                                tensor=st_i.target, offset_u64=_u64_offset(op.shape, kidxs),
-                                val=val, dtype=op.dtype, is_atomic=st_i.is_atomic,
-                                ownership=OutputOwnership("elemwise_1d", blk, 1, 1, blk, st_i.is_atomic),
-                            ))
-                return sub
+                return _build_1d_stmts(inner_body, {row_var: idx_expr}, vec_subst, collect_store, lane_tag)
 
             def _build_scalar_path(tag: str) -> List[KStmt]:
                 sc_stmts: List[KStmt] = []
@@ -3612,6 +3740,50 @@ def _lower_row_block(
                     else:
                         body.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=[store_stmt]))
 
+                elif isinstance(st, WhileTileStmt):
+                    p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
+                    def _lower_row_wt_stmts(wst_list: List[Stmt]) -> List[KStmt]:
+                        wout: List[KStmt] = []
+                        for wst in wst_list:
+                            if isinstance(wst, LetStmt):
+                                wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
+                                wout.append(KDeclScalar(wst.targets[0], _infer_ml_scalar_dtype(wrhs, tp), _lower_expr(wrhs, tp, {}, {}, p0_fast)))
+                            elif isinstance(wst, StoreStmt):
+                                op = tp.output_map[wst.target]
+                                kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, {}, p0_fast) for ix in wst.indices]
+                                wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
+                                wval = (
+                                    _lower_int_expr(wrhs, tp, {}, {}, p0_fast)
+                                    if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp) or _exact_i32_lit(wrhs) is not None)
+                                    else _lower_expr(wrhs, tp, {}, {}, p0_fast)
+                                )
+                                wout.append(KStoreGmem(
+                                    tensor=wst.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                    val=wval, dtype=op.dtype, is_atomic=wst.is_atomic,
+                                    ownership=OutputOwnership("row_leader", 1, 1, 1, 1, wst.is_atomic),
+                                ))
+                            elif isinstance(wst, WhileTileStmt):
+                                wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, {}, {}, p0_fast)
+                                wout.append(_make_while_tile_kloop(wst.node_id, wcond, wst.max_iters, _lower_row_wt_stmts(wst.body)))
+                            elif isinstance(wst, IfStmt):
+                                wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, {}, {}, p0_fast)
+                                wout.append(KIf(wcond, uniformity="laneVarying", then_body=_lower_row_wt_stmts(wst.then_body), else_body=_lower_row_wt_stmts(wst.else_body)))
+                        return wout
+                    wt_k = _make_while_tile_kloop(
+                        st.node_id,
+                        _lower_expr(_resolve_nonscalar_expr(st.cond, tp, ns), tp, {}, {}, p0_fast),
+                        st.max_iters,
+                        _lower_row_wt_stmts(st.body),
+                    )
+                    if can_subwarp:
+                        body.append(KIf(
+                            KBinOp("&&", KVar("_row_valid"), KBinOp("==", KVar("_sub_lane"), KLit(0, "i32"))),
+                            uniformity="laneVarying",
+                            then_body=[wt_k],
+                        ))
+                    else:
+                        body.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=[wt_k]))
+
         body = _sink_tid0_only_loads(body)
 
         launch = LaunchMeta(
@@ -3820,7 +3992,7 @@ def _lower_row_block(
                 srhs = _resolve_nonscalar_expr(st.rhs, tp, ns)
                 sval = (
                     _lower_int_expr(srhs, tp, {}, {}, False, local_arr_subst)
-                    if op.dtype == "i32" and (_is_int_expr(srhs, tp) or _exact_i32_lit(srhs) is not None)
+                    if op.dtype in ("i32", "u32") and (_is_int_expr(srhs, tp) or _exact_i32_lit(srhs) is not None)
                     else _lower_expr(srhs, tp, {}, {}, False, local_arr_subst)
                 )
                 row_body.append(KStoreGmem(
@@ -3828,6 +4000,40 @@ def _lower_row_block(
                     val=sval,
                     dtype=op.dtype, is_atomic=st.is_atomic,
                     ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
+                ))
+            elif isinstance(st, WhileTileStmt):
+                def _lower_cpu_row_wt(wst_list: List[Stmt]) -> List[KStmt]:
+                    wout: List[KStmt] = []
+                    for wst in wst_list:
+                        if isinstance(wst, LetStmt):
+                            wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
+                            wout.append(KDeclScalar(wst.targets[0], _infer_ml_scalar_dtype(wrhs, tp), _lower_expr(wrhs, tp, {}, {}, False, local_arr_subst)))
+                        elif isinstance(wst, StoreStmt):
+                            op = tp.output_map[wst.target]
+                            kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, {}, False, local_arr_subst) for ix in wst.indices]
+                            wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
+                            wval = (
+                                _lower_int_expr(wrhs, tp, {}, {}, False, local_arr_subst)
+                                if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp) or _exact_i32_lit(wrhs) is not None)
+                                else _lower_expr(wrhs, tp, {}, {}, False, local_arr_subst)
+                            )
+                            wout.append(KStoreGmem(
+                                tensor=wst.target, offset_u64=_u64_offset(op.shape, kidxs),
+                                val=wval, dtype=op.dtype, is_atomic=wst.is_atomic,
+                                ownership=OutputOwnership("row_leader", 1, 1, 1, 1, wst.is_atomic),
+                            ))
+                        elif isinstance(wst, WhileTileStmt):
+                            wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, {}, {}, False, local_arr_subst)
+                            wout.append(_make_while_tile_kloop(wst.node_id, wcond, wst.max_iters, _lower_cpu_row_wt(wst.body)))
+                        elif isinstance(wst, IfStmt):
+                            wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, {}, {}, False, local_arr_subst)
+                            wout.append(KIf(wcond, uniformity="laneVarying", then_body=_lower_cpu_row_wt(wst.then_body), else_body=_lower_cpu_row_wt(wst.else_body)))
+                    return wout
+                row_body.append(_make_while_tile_kloop(
+                    st.node_id,
+                    _lower_expr(_resolve_nonscalar_expr(st.cond, tp, ns), tp, {}, {}, False, local_arr_subst),
+                    st.max_iters,
+                    _lower_cpu_row_wt(st.body),
                 ))
 
         cur_loop_body = row_body
@@ -3867,6 +4073,9 @@ def _free_vars_expr(e: Expr) -> Set[str]:
                 out.update(_free_vars_expr(ix))
     elif isinstance(e, UnaryOp):
         out.update(_free_vars_expr(e.arg))
+    elif isinstance(e, BitOpExpr):
+        for a in e.args:
+            out.update(_free_vars_expr(a))
     elif isinstance(e, BinOp):
         out.update(_free_vars_expr(e.lhs))
         out.update(_free_vars_expr(e.rhs))
@@ -5909,6 +6118,13 @@ def _lower_par2d(
                     skip_stmts=None, smem_epi_coords=smem_epi_coords, is_atomic_override=is_atomic_override, ep_ns=ep_ns,
                 ) if st.else_body else []
                 out_e.append(KIf(_lower_expr(cond_e, tp, loc_vmap, cmap_e, fast_math), uniformity="laneVarying", then_body=tb, else_body=eb))
+            elif isinstance(st, WhileTileStmt):
+                cond_e = _resolve_nonscalar_expr(st.cond, tp, ep_ns) if ep_ns is not None else st.cond
+                wb = _emit_epilogue_stmts_rec(
+                    st.body, loc_vmap, cmap_e, slot_sfx, ownership_fn,
+                    skip_stmts=None, smem_epi_coords=smem_epi_coords, is_atomic_override=is_atomic_override, ep_ns=ep_ns,
+                )
+                out_e.append(_make_while_tile_kloop(st.node_id, _lower_expr(cond_e, tp, loc_vmap, cmap_e, fast_math), st.max_iters, wb))
         return out_e
 
     def _emit_batch_z_prelude() -> str:
@@ -12593,11 +12809,19 @@ def _infer_alg_scalar_dtype(e: Expr, tp: TypedProgram, int_vars: Set[str], bool_
     if isinstance(e, UnaryOp):
         if e.op in ("!", "isfinite", "isnan", "isinf"):
             return "bool"
-        if e.op in ("i32", "bit_not"):
+        if e.op == "u32":
+            return "u32"
+        if e.op in ("i32", "popc", "bit_not"):
             return "i32"
         if e.op == "-" and _is_int_expr(e.arg, tp, int_vars):
             return "i32"
         return "f32"
+    if isinstance(e, BitOpExpr):
+        if e.op in ("bfe", "bfi", "fshl", "fshr"):
+            return "u32"
+        if e.op == "warp_lut":
+            return "u32" if _is_int_expr(e.args[0], tp, int_vars) else "f32"
+        return "i32"
     if isinstance(e, BinOp):
         if e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
             return "bool"
@@ -12623,11 +12847,16 @@ def _infer_alg_scalar_dtype(e: Expr, tp: TypedProgram, int_vars: Set[str], bool_
     if isinstance(e, VarRef):
         if e.name in bool_vars:
             return "bool"
+        p = tp.input_map.get(e.name)
+        if p is not None and not p.shape and p.dtype == "u32":
+            return "u32"
         if e.name in int_vars:
             return "i32"
         return "f32"
     if isinstance(e, (IndexExpr, GatherExpr)):
         p = tp.input_map.get(e.tensor) or tp.state_map.get(e.tensor)
+        if p is not None and p.dtype == "u32":
+            return "u32"
         if p is not None and p.dtype == "i32":
             return "i32"
         return "f32"
@@ -12717,6 +12946,9 @@ def _lower_algorithmic(
                     then_body=lower_stmts(st.then_body, li, lb, ls),
                     else_body=lower_stmts(st.else_body, li, lb, ls),
                 ))
+            elif isinstance(st, WhileTileStmt):
+                kcond = _lower_expr(_resolve_nonscalar_expr(st.cond, tp, ls), tp, {}, {}, False, int_vars=li)
+                out.append(_make_while_tile_kloop(st.node_id, kcond, st.max_iters, lower_stmts(st.body, li, lb, ls)))
             elif isinstance(st, LetStmt):
                 if isinstance(st.rhs, TileFoldExpr):
                     f = st.rhs
@@ -12758,7 +12990,7 @@ def _lower_algorithmic(
                 srhs = _resolve_nonscalar_expr(st.rhs, tp, ls)
                 sval = (
                     _lower_int_expr(srhs, tp, {}, {}, False, int_vars=li)
-                    if wp.dtype == "i32" and (_is_int_expr(srhs, tp, li) or _exact_i32_lit(srhs) is not None)
+                    if wp.dtype in ("i32", "u32") and (_is_int_expr(srhs, tp, li) or _exact_i32_lit(srhs) is not None)
                     else _lower_expr(srhs, tp, {}, {}, False, int_vars=li)
                 )
                 out.append(KStoreGmem(

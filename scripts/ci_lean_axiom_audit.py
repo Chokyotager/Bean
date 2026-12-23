@@ -122,6 +122,21 @@ AUDITED_THEOREMS = [
     "Bean.Verified.MegaOpt.partialInfeasible_sound",
     "Bean.Verified.MegaOpt.verifyMegaTree_sound",
     "Bean.Verified.MegaOpt.verifyMegaCert_sound",
+    # Bean v0.5 `.gbean v3` Operator Capsule theorems (14 theorems)
+    "Bean.Verified.GBeanV3.execTileControl_terminates_bounded",
+    "Bean.Verified.GBeanV3.execTileControl_peakSmem_le_bound",
+    "Bean.Verified.GBeanV3.checkTileSmemSafe_sound",
+    "Bean.Verified.GBeanV3.bfe32_lt_pow2",
+    "Bean.Verified.GBeanV3.bfi32_extract_roundtrip",
+    "Bean.Verified.GBeanV3.fshl32_lt_pow32",
+    "Bean.Verified.GBeanV3.fshr32_lt_pow32",
+    "Bean.Verified.GBeanV3.popc32_le_32",
+    "Bean.Verified.GBeanV3.warpLutIdx_lt_32",
+    "Bean.Verified.GBeanV3.checkMutSlotsSafe_sound",
+    "Bean.Verified.GBeanV3.checkDagAcyclic_sound",
+    "Bean.Verified.GBeanV3.checkStageSafe_sound",
+    "Bean.Verified.GBeanV3.checkDagSafe_sound",
+    "Bean.Verified.GBeanV3.checkCapsuleSafe_sound",
 ]
 
 

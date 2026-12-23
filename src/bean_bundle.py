@@ -49,7 +49,7 @@ from bean_verify_strict import (
 
 DTYPE_CODE: Dict[str, int] = {
     "f32": 0, "f16": 1, "bf16": 2,
-    "f8e4m3": 3, "f8e5m2": 4, "i8": 5, "u8": 6, "i4x2": 7, "i32": 8,
+    "f8e4m3": 3, "f8e5m2": 4, "i8": 5, "u8": 6, "i4x2": 7, "i32": 8, "u32": 9,
 }
 CODE_TO_DTYPE: Dict[int, str] = {v: k for k, v in DTYPE_CODE.items()}
 DTYPE_ITEMSIZE: Dict[str, int] = {
@@ -1096,6 +1096,7 @@ static inline size_t bean_dtype_itemsize(int dtype_code) {
     case 6: return 1u; // u8
     case 7: return 1u; // i4x2
     case 8: return 4u; // i32
+    case 9: return 4u; // u32
     default: return 0u;
   }
 }
@@ -1132,6 +1133,8 @@ def _extract_cpu_kernel_body(code: str) -> Tuple[str, str]:
 def _c_param_type_for_variant(p: Param, float_dtype: str, param_dtypes: Optional[Dict[str, str]] = None) -> str:
     dt = (param_dtypes or {}).get(p.name, p.dtype if (not p.shape or p.dtype not in FLOAT_DTYPES) else float_dtype)
     if not p.shape:
+        if dt == "u32":
+            return "unsigned int"
         return "int" if dt == "i32" else "float"
     return {
         "f32": "float",
@@ -1143,6 +1146,7 @@ def _c_param_type_for_variant(p: Param, float_dtype: str, param_dtypes: Optional
         "u8": "unsigned char",
         "i4x2": "unsigned char",
         "i32": "int",
+        "u32": "unsigned int",
     }[dt]
 
 
@@ -2034,6 +2038,7 @@ def _torch_schema_dtype_comment(dt: str) -> str:
         "i4x2": "at::kByte",
         "f4e2m1x2": "at::kByte",
         "i32": "at::kInt",
+        "u32": "at::kUInt32",
     }.get(dt, "at::kFloat")
 
 
@@ -2395,6 +2400,7 @@ def export_cpp_torch_extension(
         h_caller_bufs = tuple(getattr(hybrid_emit, "caller_buffers", ()))
         h_dim_args = tuple(getattr(hybrid_emit, "dim_args", ()))
         h_has_cublaslt = bool(getattr(hybrid_emit, "has_cublaslt", False))
+        h_has_cusparselt = bool(getattr(hybrid_emit, "has_cusparselt", False))
         if h_has_cublaslt:
             ext_lines.extend([
                 f"static int bean_{bname}_get_cublaslt_handle(cublasLtHandle_t* out_handle) {{",
@@ -2404,6 +2410,19 @@ def export_cpp_torch_extension(
                 "  std::call_once(init_flag, []() { g_init_st = cublasLtCreate(&g_handle); });",
                 "  if (g_init_st != CUBLAS_STATUS_SUCCESS || g_handle == nullptr) return -200 - static_cast<int>(g_init_st);",
                 "  *out_handle = g_handle;",
+                "  return 0;",
+                "}",
+                "",
+            ])
+        if h_has_cusparselt:
+            ext_lines.extend([
+                f"static int bean_{bname}_get_cusparselt_handle(cusparseLtHandle_t* out_handle) {{",
+                "  static std::once_flag init_flag;",
+                "  static cusparseLtHandle_t g_sp_handle{};",
+                "  static cusparseStatus_t g_sp_init_st = CUSPARSE_STATUS_SUCCESS;",
+                "  std::call_once(init_flag, []() { g_sp_init_st = cusparseLtInit(&g_sp_handle); });",
+                "  if (g_sp_init_st != CUSPARSE_STATUS_SUCCESS) return -300 - static_cast<int>(g_sp_init_st);",
+                "  *out_handle = g_sp_handle;",
                 "  return 0;",
                 "}",
                 "",
@@ -2429,6 +2448,12 @@ def export_cpp_torch_extension(
                 f"  int __lt_rc = bean_{bname}_get_cublaslt_handle(&__lt_handle);",
                 "  if (__lt_rc != 0) return __lt_rc;",
             ])
+        if h_has_cusparselt:
+            ext_lines.extend([
+                "  cusparseLtHandle_t __sp_handle{};",
+                f"  int __sp_rc = bean_{bname}_get_cusparselt_handle(&__sp_handle);",
+                "  if (__sp_rc != 0) return __sp_rc;",
+            ])
         h_call_args: List[str] = []
         for idx_io, (_bn, c_dt, is_ro, is_ptr_arr) in enumerate(h_caller_bufs):
             if is_ptr_arr:
@@ -2441,6 +2466,8 @@ def export_cpp_torch_extension(
             h_call_args.append(f"dims[{di}]")
         if h_has_cublaslt:
             h_call_args.append("__lt_handle")
+        if h_has_cusparselt:
+            h_call_args.append("__sp_handle")
         h_call_args.extend([
             "nullptr",
             "nullptr",
@@ -2589,6 +2616,7 @@ def export_cpp_torch_extension(
         "    case at::kChar: return 5;",
         "    case at::kByte: return 6;",
         "    case at::kInt: return 8;",
+        "    case at::kUInt32: return 9;",
         "    default: TORCH_CHECK(false, \"Unsupported tensor dtype for Bean C++ extension\");",
         "  }",
         "}",

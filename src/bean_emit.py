@@ -12,7 +12,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BinOp, ContractExpr, Expr, GatherExpr, IndexExpr, LetExpr, MaskExpr, NumLit,
+    AbsentExpr, BeanCompileError, BinOp, BitOpExpr, ContractExpr, Expr, GatherExpr, IndexExpr, LetExpr, MaskExpr, NumLit,
     OracleCallExpr, PopOpExpr, RandExpr, SafeIdxExpr, TileFoldExpr, TupleExpr,
     UnaryOp, VarRef,
 )
@@ -52,6 +52,11 @@ def _ast_to_lean_expr(e: Expr, tp_contracts: Dict[str, str]) -> str:
         return f'(.var "{e.tensor}")'
     if isinstance(e, UnaryOp):
         return f'(.unop "{e.op}" {_ast_to_lean_expr(e.arg, tp_contracts)})'
+    if isinstance(e, BitOpExpr):
+        acc = _ast_to_lean_expr(e.args[0], tp_contracts)
+        for a in e.args[1:]:
+            acc = f'(.pair {acc} {_ast_to_lean_expr(a, tp_contracts)})'
+        return f'(.unop "{e.op}" {acc})'
     if isinstance(e, BinOp):
         return f'(.binop "{e.op}" {_ast_to_lean_expr(e.lhs, tp_contracts)} {_ast_to_lean_expr(e.rhs, tp_contracts)})'
     if isinstance(e, MaskExpr):
@@ -500,6 +505,128 @@ def _km_uses_low_prec(km: KernelModule) -> bool:
     return any(p.dtype in _LOW_PREC_DTYPES for p in km.params) or _kstmts_uses_low_prec(km.body)
 
 
+_MACHINE_ATOM_UNOPS = {"popc", "u32"}
+_MACHINE_ATOM_BINOPS = {"bfe_u32", "bfi_u32", "fshl_u32", "fshr_u32", "warp_lut_f32", "warp_lut_u32"}
+
+
+def _kexpr_uses_machine_atoms(e: Optional[KExpr]) -> bool:
+    if e is None:
+        return False
+    if isinstance(e, KUnOp):
+        return e.op in _MACHINE_ATOM_UNOPS or _kexpr_uses_machine_atoms(e.arg)
+    if isinstance(e, KBinOp):
+        return e.op in _MACHINE_ATOM_BINOPS or _kexpr_uses_machine_atoms(e.lhs) or _kexpr_uses_machine_atoms(e.rhs)
+    if isinstance(e, KFma):
+        return _kexpr_uses_machine_atoms(e.a) or _kexpr_uses_machine_atoms(e.b) or _kexpr_uses_machine_atoms(e.c)
+    if isinstance(e, KSelect):
+        return _kexpr_uses_machine_atoms(e.cond) or _kexpr_uses_machine_atoms(e.true_val) or _kexpr_uses_machine_atoms(e.false_val)
+    if isinstance(e, KLetExpr):
+        return _kstmts_uses_machine_atoms(e.stmts) or _kexpr_uses_machine_atoms(e.result)
+    if isinstance(e, KArrayRef):
+        return any(_kexpr_uses_machine_atoms(ix) for ix in e.indices)
+    return False
+
+
+def _kstmts_uses_machine_atoms(stmts: List[KStmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, KDeclScalar) and (st.dtype == "u32" or _kexpr_uses_machine_atoms(st.init)):
+            return True
+        if isinstance(st, KDeclArray) and (st.dtype == "u32" or _kexpr_uses_machine_atoms(st.init_val)):
+            return True
+        if isinstance(st, KAssign) and (_kexpr_uses_machine_atoms(st.lhs) or _kexpr_uses_machine_atoms(st.rhs)):
+            return True
+        if isinstance(st, KIf) and (_kexpr_uses_machine_atoms(st.cond) or _kstmts_uses_machine_atoms(st.then_body) or _kstmts_uses_machine_atoms(st.else_body)):
+            return True
+        if isinstance(st, KLoop) and _kstmts_uses_machine_atoms(st.body):
+            return True
+        if isinstance(st, KStoreGmem) and (st.dtype == "u32" or _kexpr_uses_machine_atoms(st.val)):
+            return True
+        if isinstance(st, KStoreSmem) and _kexpr_uses_machine_atoms(st.val):
+            return True
+        if isinstance(st, KMonoidCombine) and any(_kexpr_uses_machine_atoms(v) for v in st.src_vars):
+            return True
+        if isinstance(st, KTileScan):
+            if (
+                _kexpr_uses_machine_atoms(st.reset_expr)
+                or _kstmts_uses_machine_atoms(st.body_stmts)
+                or any(_kexpr_uses_machine_atoms(e) for e in st.input_exprs)
+                or _kstmts_uses_machine_atoms(st.epilogue_stmts)
+            ):
+                return True
+    return False
+
+
+def _km_uses_machine_atoms(km: KernelModule) -> bool:
+    return any(p.dtype == "u32" for p in km.params) or _kstmts_uses_machine_atoms(km.body)
+
+
+def _machine_atom_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
+    qual = "__device__ __forceinline__" if is_gpu else "static inline"
+    if is_gpu and not is_rocm:
+        return [
+            f"{qual} int bean_popc_u32(unsigned int x) {{ return (int)__popc(x); }}",
+            f"{qual} unsigned int bean_bfe_u32(unsigned int x, int pos, int width) {{",
+            "  unsigned int p = (unsigned int)(pos & 31);",
+            "  unsigned int w = (unsigned int)(width < 0 ? 0 : (width > 32 ? 32 : width));",
+            "  unsigned int out;",
+            '  asm("bfe.u32 %0, %1, %2, %3;" : "=r"(out) : "r"(x), "r"(p), "r"(w));',
+            "  return out;",
+            "}",
+            f"{qual} unsigned int bean_bfi_u32(unsigned int dst, unsigned int src, int pos, int width) {{",
+            "  unsigned int p = (unsigned int)(pos & 31);",
+            "  unsigned int w = (unsigned int)(width < 0 ? 0 : (width > 32 ? 32 : width));",
+            "  unsigned int out;",
+            '  asm("bfi.b32 %0, %1, %2, %3, %4;" : "=r"(out) : "r"(src), "r"(dst), "r"(p), "r"(w));',
+            "  return out;",
+            "}",
+            f"{qual} unsigned int bean_fshl_u32(unsigned int hi, unsigned int lo, int shift) {{",
+            "  return __funnelshift_l(lo, hi, (unsigned int)(shift & 31));",
+            "}",
+            f"{qual} unsigned int bean_fshr_u32(unsigned int hi, unsigned int lo, int shift) {{",
+            "  return __funnelshift_r(lo, hi, (unsigned int)(shift & 31));",
+            "}",
+            f"{qual} float bean_warp_lut_f32(float val, int lane) {{",
+            "  return __shfl_sync(0xffffffffu, val, lane & 31);",
+            "}",
+            f"{qual} unsigned int bean_warp_lut_u32(unsigned int val, int lane) {{",
+            "  return __shfl_sync(0xffffffffu, val, lane & 31);",
+            "}",
+        ]
+    popc_body = "return (int)__popc(x);" if is_gpu else "return __builtin_popcount(x);"
+    wl_f32_body = "return __shfl(val, lane & 31);" if is_gpu else "(void)lane; return val;"
+    wl_u32_body = "return __shfl(val, lane & 31);" if is_gpu else "(void)lane; return val;"
+    return [
+        f"{qual} int bean_popc_u32(unsigned int x) {{ {popc_body} }}",
+        f"{qual} unsigned int bean_bfe_u32(unsigned int x, int pos, int width) {{",
+        "  unsigned int p = (unsigned int)(pos & 31);",
+        "  unsigned int w = (unsigned int)(width < 0 ? 0 : (width > 32 ? 32 : width));",
+        "  if (w == 0u) return 0u;",
+        "  unsigned int m = (w >= 32u) ? 0xFFFFFFFFu : ((1u << w) - 1u);",
+        "  return (x >> p) & m;",
+        "}",
+        f"{qual} unsigned int bean_bfi_u32(unsigned int dst, unsigned int src, int pos, int width) {{",
+        "  unsigned int p = (unsigned int)(pos & 31);",
+        "  unsigned int w = (unsigned int)(width < 0 ? 0 : (width > 32 ? 32 : width));",
+        "  if (w == 0u) return dst;",
+        "  unsigned int wm = (w >= 32u) ? 0xFFFFFFFFu : ((1u << w) - 1u);",
+        "  unsigned int fm = wm << p;",
+        "  return (dst & ~fm) | ((src & wm) << p);",
+        "}",
+        f"{qual} unsigned int bean_fshl_u32(unsigned int hi, unsigned int lo, int shift) {{",
+        "  unsigned int s = (unsigned int)(shift & 31);",
+        "  u64 comb = (((u64)hi) << 32) | (u64)lo;",
+        "  return (unsigned int)((comb << s) >> 32);",
+        "}",
+        f"{qual} unsigned int bean_fshr_u32(unsigned int hi, unsigned int lo, int shift) {{",
+        "  unsigned int s = (unsigned int)(shift & 31);",
+        "  u64 comb = (((u64)hi) << 32) | (u64)lo;",
+        "  return (unsigned int)(comb >> s);",
+        "}",
+        f"{qual} float bean_warp_lut_f32(float val, int lane) {{ {wl_f32_body} }}",
+        f"{qual} unsigned int bean_warp_lut_u32(unsigned int val, int lane) {{ {wl_u32_body} }}",
+    ]
+
+
 def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
     qual = "__device__ __forceinline__" if is_gpu else "static inline"
     u32_from_f32 = "__float_as_uint(x)" if is_gpu else "([&](float _x){ uint32_t _u; std::memcpy(&_u, &_x, 4); return _u; }(x))"
@@ -876,6 +1003,10 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"({a})"
         if e.op == "i32":
             return f"((int)({a}))"
+        if e.op == "u32":
+            return f"((unsigned int)(long long)({a}))"
+        if e.op == "popc":
+            return f"bean_popc_u32((unsigned int)({a}))"
         if e.op == "f32":
             return f"((float)({a}))"
         if e.op == "f16":
@@ -994,8 +1125,29 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
                 return f"std::isinf((float)({a}))"
         raise ValueError(f"Unsupported KUnOp {e.op}")
     if isinstance(e, KBinOp):
+        if e.op == "bfe_u32" and isinstance(e.rhs, KBinOp) and e.rhs.op == "__args":
+            lx = _emit_kexpr(e.lhs, smem_offsets, is_cuda)
+            lp = _emit_kexpr(e.rhs.lhs, smem_offsets, is_cuda)
+            lw = _emit_kexpr(e.rhs.rhs, smem_offsets, is_cuda)
+            return f"bean_bfe_u32((unsigned int)({lx}), (int)({lp}), (int)({lw}))"
+        if e.op == "bfi_u32" and isinstance(e.lhs, KBinOp) and e.lhs.op == "__args" and isinstance(e.rhs, KBinOp) and e.rhs.op == "__args":
+            ld = _emit_kexpr(e.lhs.lhs, smem_offsets, is_cuda)
+            ls = _emit_kexpr(e.lhs.rhs, smem_offsets, is_cuda)
+            lp = _emit_kexpr(e.rhs.lhs, smem_offsets, is_cuda)
+            lw = _emit_kexpr(e.rhs.rhs, smem_offsets, is_cuda)
+            return f"bean_bfi_u32((unsigned int)({ld}), (unsigned int)({ls}), (int)({lp}), (int)({lw}))"
+        if e.op in ("fshl_u32", "fshr_u32") and isinstance(e.lhs, KBinOp) and e.lhs.op == "__args":
+            lhi = _emit_kexpr(e.lhs.lhs, smem_offsets, is_cuda)
+            llo = _emit_kexpr(e.lhs.rhs, smem_offsets, is_cuda)
+            lsh = _emit_kexpr(e.rhs, smem_offsets, is_cuda)
+            fn = "bean_fshl_u32" if e.op == "fshl_u32" else "bean_fshr_u32"
+            return f"{fn}((unsigned int)({lhi}), (unsigned int)({llo}), (int)({lsh}))"
         l = _emit_kexpr(e.lhs, smem_offsets, is_cuda)
         r = _emit_kexpr(e.rhs, smem_offsets, is_cuda)
+        if e.op == "warp_lut_f32":
+            return f"bean_warp_lut_f32((float)({l}), (int)({r}))"
+        if e.op == "warp_lut_u32":
+            return f"bean_warp_lut_u32((unsigned int)({l}), (int)({r}))"
         if e.op == "pack_bf16x2":
             return f"bean_pack_bf16x2({l}, {r})"
         if e.op == "pack_f16x2":
@@ -1054,7 +1206,7 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
         f = _emit_kexpr(e.false_val, smem_offsets, is_cuda)
         return f"(({c}) ? ({t}) : ({f}))"
     if isinstance(e, KLetExpr):
-        _ct_map = {"f32": "float", "i32": "int", "u64": "uint64_t", "bool": "bool"}
+        _ct_map = {"f32": "float", "i32": "int", "u32": "unsigned int", "u64": "uint64_t", "bool": "bool"}
         ct = _ct_map.get(e.dtype, "float")
         parts: List[str] = []
         for st in e.stmts:
@@ -1754,6 +1906,10 @@ def _emit_gpu(
     if emit_helpers and _km_uses_low_prec(km):
         lines.extend(_low_prec_helpers(is_gpu=True, is_rocm=is_rocm))
 
+    if emit_helpers and _km_uses_machine_atoms(km):
+        lines.extend(_machine_atom_helpers(is_gpu=True, is_rocm=is_rocm))
+        lines.append("")
+
     if emit_helpers and _kstmts_have_cache_hint(km.body):
         lines.extend([
             "template <typename T>",
@@ -2267,7 +2423,15 @@ def _emit_gpu(
                 lines.append(f"{pad}if ({_emit_kexpr(st.cond, smem_offsets, True)}) return;")
             elif isinstance(st, KIf):
                 c = _emit_kexpr(st.cond, smem_offsets, True)
-                if c == "true" and not st.else_body:
+                if (
+                    len(st.then_body) == 1
+                    and not st.else_body
+                    and isinstance(st.then_body[0], KAssign)
+                    and isinstance(st.then_body[0].lhs, KVar)
+                    and st.then_body[0].lhs.name == "__bean_break"
+                ):
+                    lines.append(f"{pad}if ({c}) break;")
+                elif c == "true" and not st.else_body:
                     lines.append(f"{pad}{{")
                     emit_stmts(st.then_body, ind + 2)
                     lines.append(f"{pad}}}")
@@ -2407,6 +2571,8 @@ def _emit_gpu(
                         lines.append(f"{pad}bean_atomic_add_bf16(&{st.tensor}[{off}], (float)({val}));")
                     elif st.dtype == "f16":
                         lines.append(f"{pad}bean_atomic_add_f16(&{st.tensor}[{off}], (float)({val}));")
+                    elif st.dtype == "u32":
+                        lines.append(f"{pad}atomicAdd(&{st.tensor}[{off}], (unsigned int)({val}));")
                     else:
                         lines.append(f"{pad}atomicAdd(&{st.tensor}[{off}], {val});")
                 elif st.dtype == "bf16":
@@ -2423,6 +2589,8 @@ def _emit_gpu(
                     lines.append(f"{pad}{st.tensor}[{off}] = (unsigned char)bean_f32_to_u8_i32((float)({val}));")
                 elif st.dtype in ("i4x2", "f4e2m1x2"):
                     lines.append(f"{pad}{st.tensor}[{off}] = (unsigned char)((int)({val}) & 0xFF);")
+                elif st.dtype == "u32":
+                    lines.append(f"{pad}{st.tensor}[{off}] = (unsigned int)({val});")
                 else:
                     lines.append(f"{pad}{st.tensor}[{off}] = {val};")
             elif isinstance(st, KTcMmaGrid):
@@ -3845,6 +4013,7 @@ def cuda_device_helpers_header() -> str:
         "__device__ __forceinline__ uint2 bean_pack_f16x4(float a, float b, float c, float d) { return make_uint2(bean_pack_f16x2(a, b), bean_pack_f16x2(c, d)); }",
         "__device__ __forceinline__ uint4 bean_pack_f16x8(float a, float b, float c, float d, float e, float f, float g, float h) { return make_uint4(bean_pack_f16x2(a, b), bean_pack_f16x2(c, d), bean_pack_f16x2(e, f), bean_pack_f16x2(g, h)); }",
         *_low_prec_helpers(is_gpu=True, is_rocm=False),
+        *_machine_atom_helpers(is_gpu=True, is_rocm=False),
         "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)",
         "__device__ __forceinline__ unsigned int bean_smem_u32_ptr(const void* p) {",
         "  unsigned int addr;",
@@ -4333,6 +4502,10 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
             "",
         ])
 
+    if _km_uses_machine_atoms(km):
+        lines.extend(_machine_atom_helpers(is_gpu=False))
+        lines.append("")
+
     sig_args: List[str] = []
     for p in km.params:
         ct = _c_dtype(p.dtype)
@@ -4406,12 +4579,21 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                 if is_alg:
                     lines.append(f"{pad}if (!bean_tick_step(__budget)) return;")
                 c = _emit_kexpr(st.cond, smem_offsets, False)
-                lines.append(f"{pad}if ({c}) {{")
-                emit_stmts(st.then_body, ind + 2)
-                if st.else_body:
-                    lines.append(f"{pad}}} else {{")
-                    emit_stmts(st.else_body, ind + 2)
-                lines.append(f"{pad}}}")
+                if (
+                    len(st.then_body) == 1
+                    and not st.else_body
+                    and isinstance(st.then_body[0], KAssign)
+                    and isinstance(st.then_body[0].lhs, KVar)
+                    and st.then_body[0].lhs.name == "__bean_break"
+                ):
+                    lines.append(f"{pad}if ({c}) break;")
+                else:
+                    lines.append(f"{pad}if ({c}) {{")
+                    emit_stmts(st.then_body, ind + 2)
+                    if st.else_body:
+                        lines.append(f"{pad}}} else {{")
+                        emit_stmts(st.else_body, ind + 2)
+                    lines.append(f"{pad}}}")
             elif isinstance(st, KLoop):
                 if is_alg:
                     lines.append(f"{pad}if (!bean_tick_step(__budget)) return;")
@@ -4451,7 +4633,10 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                         val = f"bean_fault_or((float)({val}), __bean_fault)"
                     if st.is_atomic:
                         lines.append(f"{pad}#pragma omp atomic")
-                        lines.append(f"{pad}{st.tensor}[{off}] += {val};")
+                        if st.dtype == "u32":
+                            lines.append(f"{pad}{st.tensor}[{off}] += (unsigned int)({val});")
+                        else:
+                            lines.append(f"{pad}{st.tensor}[{off}] += {val};")
                     elif st.dtype == "bf16":
                         lines.append(f"{pad}{st.tensor}[{off}] = bean_f32_to_bf16({val});")
                     elif st.dtype == "f16":
@@ -4466,6 +4651,8 @@ def emit_cpu(km: KernelModule, fn_name: str) -> str:
                         lines.append(f"{pad}{st.tensor}[{off}] = (unsigned char)bean_f32_to_u8_i32((float)({val}));")
                     elif st.dtype in ("i4x2", "f4e2m1x2"):
                         lines.append(f"{pad}{st.tensor}[{off}] = (unsigned char)((int)({val}) & 0xFF);")
+                    elif st.dtype == "u32":
+                        lines.append(f"{pad}{st.tensor}[{off}] = (unsigned int)({val});")
                     else:
                         lines.append(f"{pad}{st.tensor}[{off}] = {val};")
             elif isinstance(st, KMonoidInit):

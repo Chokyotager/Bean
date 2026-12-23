@@ -11,10 +11,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 from bean_ast import (
-    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
-    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
 )
 
 
@@ -70,6 +70,7 @@ DTYPE_SPECS: Dict[str, DTypeSpec] = {
     "i4x2":     DTypeSpec("i4x2",     1, False, True,  True,  2, "i32", "i32", 7.0,          -8.0,          "unsigned char",  None),
     "f4e2m1x2": DTypeSpec("f4e2m1x2", 1, False, True,  True,  2, "i32", "f32", 6.0,          -6.0,          "unsigned char",  "e2m1"),
     "i32":      DTypeSpec("i32",      4, False, True,  False, 1, "i32", "i32", 2147483647.0, -2147483648.0, "int",            None),
+    "u32":      DTypeSpec("u32",      4, False, False, False, 1, "i32", "i32", 4294967295.0, 0.0,           "unsigned int",   None),
 }
 
 SUPPORTED_DTYPES = set(DTYPE_SPECS.keys())
@@ -83,7 +84,7 @@ SUPPORTED_UNARY_OPS = {
     "abs", "erf", "sin", "cos",
     "floor", "ceil", "round", "trunc",
     "isfinite", "isnan", "isinf",
-    "f32", "f16", "bf16", "f8e4m3", "f8e5m2", "f4e2m1", "i8", "u8", "i32",
+    "f32", "f16", "bf16", "f8e4m3", "f8e5m2", "f4e2m1", "i8", "u8", "i32", "u32", "popc",
     "e8m0_scale", "unpack_i4_lo", "unpack_i4_hi", "unpack_f4_lo", "unpack_f4_hi",
     "lift_lse", "stop_grad",
 }
@@ -320,7 +321,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
 
     dims = prog.dim_symbols()
     dim_set = set(dims)
-    scalar_i32_inputs = {p.name for p in prog.inputs if not p.shape and p.dtype == "i32"}
+    scalar_i32_inputs = {p.name for p in prog.inputs if not p.shape and p.dtype in ("i32", "u32")}
 
     for clause in prog.assumptions:
         if clause.dim not in dim_set:
@@ -543,7 +544,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 if not _is_numeric_type(arg_t):
                     raise BeanCompileError(f"lift_lse() expects scalar numeric arg, got {arg_t}")
                 return "lse_item"
-            if e.op in ("i32", "i8", "u8", "unpack_i4_lo", "unpack_i4_hi"):
+            if e.op in ("i32", "u32", "i8", "u8", "popc", "unpack_i4_lo", "unpack_i4_hi"):
                 if not _is_numeric_type(arg_t):
                     raise BeanCompileError(f"{e.op}() expects numeric arg, got {arg_t}")
                 return "i32"
@@ -552,7 +553,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                     return "f32" if _is_numeric_type(arg_t) else arg_t
                 raise BeanCompileError(f"stop_grad() expects numeric or vec arg, got {arg_t}")
             # Elementwise unary ops on vec:D
-            if arg_t.startswith("vec:") and e.op not in ("lift_lse", "i32", "i8", "u8", "unpack_i4_lo", "unpack_i4_hi", "!", "bit_not", "isfinite", "isnan", "isinf"):
+            if arg_t.startswith("vec:") and e.op not in ("lift_lse", "i32", "u32", "i8", "u8", "popc", "unpack_i4_lo", "unpack_i4_hi", "!", "bit_not", "isfinite", "isnan", "isinf"):
                 return arg_t
             if e.op in ("f32", "f16", "bf16", "f8e4m3", "f8e5m2", "f4e2m1", "e8m0_scale", "unpack_f4_lo", "unpack_f4_hi"):
                 if not _is_numeric_type(arg_t):
@@ -561,6 +562,34 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             if not _is_numeric_type(arg_t):
                 raise BeanCompileError(f"Unary op {e.op!r} expects numeric arg, got {arg_t}")
             return "f32"
+        if isinstance(e, BitOpExpr):
+            if e.op in ("bfe", "fshl", "fshr"):
+                if len(e.args) != 3:
+                    raise BeanCompileError(f"{e.op}() requires 3 arguments, got {len(e.args)}")
+                for a in e.args:
+                    at = check_expr(a, env, allow_fold=False)
+                    if not _is_numeric_type(at):
+                        raise BeanCompileError(f"{e.op}() expects numeric/int args, got {at}")
+                return "i32"
+            if e.op == "bfi":
+                if len(e.args) != 4:
+                    raise BeanCompileError(f"bfi() requires 4 arguments, got {len(e.args)}")
+                for a in e.args:
+                    at = check_expr(a, env, allow_fold=False)
+                    if not _is_numeric_type(at):
+                        raise BeanCompileError(f"bfi() expects numeric/int args, got {at}")
+                return "i32"
+            if e.op == "warp_lut":
+                if len(e.args) != 2:
+                    raise BeanCompileError(f"warp_lut() requires 2 arguments, got {len(e.args)}")
+                vt = check_expr(e.args[0], env, allow_fold=False)
+                lt = check_expr(e.args[1], env, allow_fold=False)
+                if not _is_numeric_type(vt):
+                    raise BeanCompileError(f"warp_lut() val arg must be numeric, got {vt}")
+                if not _is_numeric_type(lt):
+                    raise BeanCompileError(f"warp_lut() lane arg must be numeric/int, got {lt}")
+                return "f32" if _is_float_type(vt) else "i32"
+            raise BeanCompileError(f"Unsupported BitOpExpr op {e.op!r}")
         if isinstance(e, ClampExpr):
             xt = check_expr(e.expr, env, allow_fold=False)
             lt = check_expr(e.lo, env, allow_fold=False)
@@ -876,6 +905,16 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             eenv = dict(env)
             for sub in st.else_body:
                 check_stmt(sub, eenv, depth + 1)
+            return
+        if isinstance(st, WhileTileStmt):
+            if not isinstance(st.max_iters, int) or isinstance(st.max_iters, bool) or st.max_iters < 1:
+                raise BeanCompileError(f"while_tile requires max_iters >= 1, got {st.max_iters!r}")
+            ct = check_expr(st.cond, env, allow_fold=False)
+            if ct != "bool":
+                raise BeanCompileError(f"`while_tile` condition must be boolean, got {ct}")
+            wenv = dict(env)
+            for sub in st.body:
+                check_stmt(sub, wenv, depth + 1)
             return
         if isinstance(st, LetStmt):
             rhs_t = check_expr(st.rhs, env, allow_fold=True)

@@ -36,10 +36,10 @@ import random
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from bean_ast import (
-    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OracleDecl,
     OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr,
-    SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
 )
 
 # ============================================================================
@@ -231,6 +231,14 @@ _ISA_SPECS_LIST: Tuple[ISAOpSpec, ...] = (
     ISAOpSpec("dequant_mxfp4",    "low_prec_ext",   110, 0.6, optional_family="low_prec_ext"),
     ISAOpSpec("dequant_nvfp4",    "low_prec_ext",   111, 0.6, optional_family="low_prec_ext"),
     ISAOpSpec("cast_f4e2m1",      "low_prec_ext",   112, 0.5, optional_family="low_prec_ext"),
+    # Optional Bitter-Lesson machine atoms family at tail global IDs (zero legacy bloat!)
+    ISAOpSpec("popc_u32",         "machine_atoms",  113, 0.5, optional_family="machine_atoms"),
+    ISAOpSpec("bfe_u32",          "machine_atoms",  114, 0.5, optional_family="machine_atoms"),
+    ISAOpSpec("bfi_u32",          "machine_atoms",  115, 0.5, optional_family="machine_atoms"),
+    ISAOpSpec("fshl_u32",         "machine_atoms",  116, 0.5, optional_family="machine_atoms"),
+    ISAOpSpec("fshr_u32",         "machine_atoms",  117, 0.5, optional_family="machine_atoms"),
+    ISAOpSpec("warp_lut",         "machine_atoms",  118, 0.5, optional_family="machine_atoms"),
+    ISAOpSpec("enter_while_tile", "machine_atoms",  119, 0.5, optional_family="machine_atoms"),
 )
 
 UNIVERSAL_ISA_V2: Dict[str, ISAOpSpec] = {sp.name: sp for sp in _ISA_SPECS_LIST}
@@ -600,6 +608,9 @@ def _v2_expr_within_limits(ex: Expr, max_nodes: int, max_height: int) -> bool:
             stack_e.append((cur.expr, nh))
             stack_e.append((cur.lo, nh))
             stack_e.append((cur.hi, nh))
+        elif isinstance(cur, BitOpExpr):
+            for a_e in cur.args:
+                stack_e.append((a_e, nh))
         elif isinstance(cur, IndexExpr):
             for ix in cur.indices:
                 if ix is not None:
@@ -797,6 +808,8 @@ def _inline_frame_lets(expr: Expr, frame_stmts: List[Stmt]) -> Expr:
             return MaskExpr(_sub(e.cond, depth + 1), _sub(e.true_val, depth + 1), _sub(e.false_val, depth + 1))
         if isinstance(e, ClampExpr):
             return ClampExpr(_sub(e.expr, depth + 1), _sub(e.lo, depth + 1), _sub(e.hi, depth + 1))
+        if isinstance(e, BitOpExpr):
+            return BitOpExpr(e.op, [_sub(a_e, depth + 1) for a_e in e.args])
         if isinstance(e, IndexExpr):
             return IndexExpr(e.tensor, [None if ix is None else _sub(ix, depth + 1) for ix in e.indices], e.transposed)
         if isinstance(e, GatherExpr):
@@ -815,7 +828,7 @@ def _inline_frame_lets(expr: Expr, frame_stmts: List[Stmt]) -> Expr:
 
 @dataclass
 class _V2Frame:
-    kind: str  # 'root' | 'par' | 'for' | 'if' | 'tile_fold' | 'scan_fold'
+    kind: str  # 'root' | 'par' | 'for' | 'if' | 'while_tile' | 'tile_fold' | 'scan_fold'
     stmts: List[Stmt]
     saved_regs: Optional[_V2RegState] = None
     # Control / loop / fold metadata
@@ -823,6 +836,7 @@ class _V2Frame:
     var_name: str = ""
     bound: str = ""
     cond: Optional[Expr] = None
+    max_iters: int = 1
     then_stmts: Optional[List[Stmt]] = None
     in_else: bool = False
     # Fold metadata
@@ -887,7 +901,7 @@ def decode_gbean_v2(
     read_tensors = [p for p in inputs + sts if p.shape]
     state_tensors = [p for p in sts if p.shape]
     pop1d_tensors = [p for p in read_tensors if len(p.shape) == 1 and p.dtype in FLOAT_DTYPES]
-    scalar_i32_inputs = [p.name for p in inputs if not p.shape and p.dtype == "i32"]
+    scalar_i32_inputs = [p.name for p in inputs if not p.shape and p.dtype in ("i32", "u32")]
     for_bounds = list(dims) + [s for s in scalar_i32_inputs if s not in dims]
     contract_pairs = _discover_contract_pairs_nd(inputs)
     read_map = {p.name: p for p in read_tensors}
@@ -905,7 +919,7 @@ def decode_gbean_v2(
 
     i_base: List[Expr] = [UnaryOp("i32", NumLit(int(c))) for c in i_consts[:4]]
     for p in inputs:
-        if not p.shape and p.dtype == "i32":
+        if not p.shape and p.dtype in ("i32", "u32"):
             i_base.append(VarRef(p.name))
     for d in dims:
         i_base.append(VarRef(d))
@@ -940,7 +954,7 @@ def decode_gbean_v2(
         slot = len(regs.vec_slots[vd]) % MAX_VEC_SLOTS
         regs.vec_slots[vd][slot] = VarRef(p.name)
 
-    counters = {"v": 0, "lv": 0, "p": 0, "l": 0, "i": 0, "f": 0, "sf": 0, "c": 0, "s": 0}
+    counters = {"v": 0, "lv": 0, "p": 0, "l": 0, "i": 0, "wt": 0, "f": 0, "sf": 0, "c": 0, "s": 0}
 
     def fresh(prefix: str) -> str:
         n = counters[prefix]
@@ -984,6 +998,9 @@ def decode_gbean_v2(
                 work.append((cur.expr, bnd))
                 work.append((cur.lo, bnd))
                 work.append((cur.hi, bnd))
+            elif isinstance(cur, BitOpExpr):
+                for a_e in cur.args:
+                    work.append((a_e, bnd))
             elif isinstance(cur, IndexExpr):
                 if cur.tensor in lazy_defs and cur.tensor not in bnd:
                     found.add(cur.tensor)
@@ -1057,6 +1074,8 @@ def decode_gbean_v2(
             return MaskExpr(sp(rhs.cond), rhs.true_val, rhs.false_val)
         if isinstance(rhs, ClampExpr):
             return ClampExpr(sp(rhs.expr), sp(rhs.lo), sp(rhs.hi))
+        if isinstance(rhs, BitOpExpr):
+            return BitOpExpr(rhs.op, [sp(a_e) for a_e in rhs.args])
         if isinstance(rhs, IndexExpr):
             return IndexExpr(rhs.tensor, [None if ix is None else sp(ix) for ix in rhs.indices], rhs.transposed)
         if isinstance(rhs, GatherExpr):
@@ -1106,6 +1125,8 @@ def decode_gbean_v2(
                 _rename_lv_expr(ex.lo, rmap),
                 _rename_lv_expr(ex.hi, rmap),
             )
+        if isinstance(ex, BitOpExpr):
+            return BitOpExpr(ex.op, [_rename_lv_expr(a_e, rmap) for a_e in ex.args])
         if isinstance(ex, IndexExpr):
             tn = rmap.get(ex.tensor, ex.tensor)
             return IndexExpr(tn, [None if ix is None else _rename_lv_expr(ix, rmap) for ix in ex.indices], ex.transposed)
@@ -1339,6 +1360,10 @@ def decode_gbean_v2(
             assert tb is not None
             if tb or eb:
                 stack[-1].stmts.append(IfStmt(fr.node_id, fr.cond, tb, eb))
+        elif fr.kind == "while_tile":
+            assert fr.cond is not None
+            if fr.stmts:
+                stack[-1].stmts.append(WhileTileStmt(fr.node_id, fr.cond, max(1, fr.max_iters), fr.stmts))
         elif fr.kind in ("tile_fold", "scan_fold"):
             assert fold_res_expr is not None
             res_expr = fold_res_expr
@@ -1451,6 +1476,18 @@ def decode_gbean_v2(
                 cond_e = _materialize_lazy(regs.get_b(a), min_depth=1)
                 saved = regs.snapshot()
                 stack.append(_V2Frame(kind="if", stmts=[], saved_regs=saved, node_id=fresh("i"), cond=cond_e))
+            continue
+
+        if op == "enter_while_tile":
+            lazy_depth = 0
+            if not in_fold() and len(stack) - 1 < MAX_V2_NESTING:
+                cond_e = _materialize_lazy(regs.get_b(a), min_depth=1)
+                if (subop % 2) == 0:
+                    mi = (b % 64) + 1
+                else:
+                    mi = max(1, ((b & 0xFF) << 8) | (c & 0xFF))
+                saved = regs.snapshot()
+                stack.append(_V2Frame(kind="while_tile", stmts=[], saved_regs=saved, node_id=fresh("wt"), cond=cond_e, max_iters=mi))
             continue
 
         if op == "enter_tile_fold":
@@ -1671,6 +1708,29 @@ def decode_gbean_v2(
             emit_let(BinOp(op, regs.get_i(a), regs.get_i(b)), "i", dst); continue
         if op == "bit_not":
             emit_let(UnaryOp("bit_not", regs.get_i(a)), "i", dst); continue
+        if op == "popc_u32":
+            src_p = regs.get_f(a) if (subop % 2 == 1) else regs.get_i(a)
+            emit_let(UnaryOp("popc", src_p), "i", dst); continue
+        if op == "bfe_u32":
+            if subop == 1:
+                emit_let(UnaryOp("u32", regs.get_i(a)), "i", dst)
+            elif subop == 2:
+                emit_let(UnaryOp("u32", regs.get_f(a)), "i", dst)
+            else:
+                emit_let(BitOpExpr("bfe", [regs.get_i(a), regs.get_i(b), regs.get_i(c)]), "i", dst)
+            continue
+        if op == "bfi_u32":
+            emit_let(BitOpExpr("bfi", [regs.get_i(a), regs.get_i(b), regs.get_i(c), regs.get_i(subop)]), "i", dst); continue
+        if op == "fshl_u32":
+            emit_let(BitOpExpr("fshl", [regs.get_i(a), regs.get_i(b), regs.get_i(c)]), "i", dst); continue
+        if op == "fshr_u32":
+            emit_let(BitOpExpr("fshr", [regs.get_i(a), regs.get_i(b), regs.get_i(c)]), "i", dst); continue
+        if op == "warp_lut":
+            if (subop % 2) == 1:
+                emit_let(BitOpExpr("warp_lut", [regs.get_i(a), regs.get_i(b)]), "i", dst)
+            else:
+                emit_let(BitOpExpr("warp_lut", [regs.get_f(a), regs.get_i(b)]), "f", dst)
+            continue
         if op == "const_i":
             ival = int(i_consts[a % len(i_consts)]) if (subop == 0) else _decode_inline_int(subop, a, b, c)
             emit_let(UnaryOp("i32", NumLit(int(ival))), "i", dst); continue
@@ -2088,6 +2148,9 @@ def _collect_expr_var_refs(e: Expr, out: Set[str]) -> None:
         _collect_expr_var_refs(e.expr, out)
         _collect_expr_var_refs(e.lo, out)
         _collect_expr_var_refs(e.hi, out)
+    elif isinstance(e, BitOpExpr):
+        for a_e in e.args:
+            _collect_expr_var_refs(a_e, out)
     elif isinstance(e, IndexExpr):
         out.add(e.tensor)
         for ix in e.indices:
@@ -2159,6 +2222,9 @@ def _collect_stmts_var_refs(stmts: Sequence[Stmt], out: Set[str]) -> None:
             _collect_expr_var_refs(st.cond, out)
             _collect_stmts_var_refs(st.then_body, out)
             _collect_stmts_var_refs(st.else_body, out)
+        elif isinstance(st, WhileTileStmt):
+            _collect_expr_var_refs(st.cond, out)
+            _collect_stmts_var_refs(st.body, out)
 
 
 def encode_bean_to_gbean_v2(
@@ -2183,7 +2249,7 @@ def encode_bean_to_gbean_v2(
     read_tensors = [p for p in prog.inputs + prog.states if p.shape]
     state_tensors = [p for p in prog.states if p.shape]
     pop1d_tensors = [p for p in read_tensors if len(p.shape) == 1 and p.dtype in FLOAT_DTYPES]
-    scalar_i32_inputs = [p.name for p in prog.inputs if not p.shape and p.dtype == "i32"]
+    scalar_i32_inputs = [p.name for p in prog.inputs if not p.shape and p.dtype in ("i32", "u32")]
     for_bounds = list(dims) + [s for s in scalar_i32_inputs if s not in dims]
     contract_pairs = _discover_contract_pairs_nd(prog.inputs)
     read_map = {p.name: p for p in read_tensors}
@@ -2229,7 +2295,7 @@ def encode_bean_to_gbean_v2(
     for _ in i_consts[:4]:
         idx_i += 1
     for p in prog.inputs:
-        if not p.shape and p.dtype == "i32":
+        if not p.shape and p.dtype in ("i32", "u32"):
             i_slots_by_expr[f"var:{p.name}"] = idx_i
             idx_i += 1
     for d in dims:
@@ -2398,8 +2464,13 @@ def encode_bean_to_gbean_v2(
             return info is not None and info[0] in ("i", "idx")
         if isinstance(e, SafeIdxExpr):
             return True
-        if isinstance(e, UnaryOp) and e.op in ("i32", "i8", "u8", "bit_not", "unpack_i4_lo", "unpack_i4_hi"):
+        if isinstance(e, UnaryOp) and e.op in ("i32", "u32", "popc", "i8", "u8", "bit_not", "unpack_i4_lo", "unpack_i4_hi"):
             return True
+        if isinstance(e, BitOpExpr):
+            if e.op in ("bfe", "bfi", "fshl", "fshr"):
+                return True
+            if e.op == "warp_lut":
+                return _is_int_ast(e.args[0], cur_env)
         if isinstance(e, BinOp) and e.op in (
             "floordiv", "mod", "bit_and", "bit_or", "bit_xor", "shl", "shr",
             "pack_i4x2", "pack_f4e2m1x2",
@@ -2458,6 +2529,8 @@ def encode_bean_to_gbean_v2(
             elif isinstance(s, IfStmt):
                 out_b.update(_collect_inner_fold_bounds(s.then_body))
                 out_b.update(_collect_inner_fold_bounds(s.else_body))
+            elif isinstance(s, WhileTileStmt):
+                out_b.update(_collect_inner_fold_bounds(s.body))
         return out_b
 
     # Reserve idx slot 0 whenever a dimension is used by an inner fold in the program
@@ -2574,7 +2647,7 @@ def encode_bean_to_gbean_v2(
         # result slot, every intermediate temp slot allocated solely for its children is dead
         # and immediately released, so deep/wide trees (e.g. 511-node binary trees or 128-deep
         # unary chains) encode in O(height) registers instead of O(nodes).
-        if isinstance(e, (UnaryOp, BinOp, MaskExpr, ClampExpr, SafeIdxExpr, RandExpr, GatherExpr, ContractExpr, SortExpr, OracleCallExpr, LetExpr)):
+        if isinstance(e, (UnaryOp, BinOp, BitOpExpr, MaskExpr, ClampExpr, SafeIdxExpr, RandExpr, GatherExpr, ContractExpr, SortExpr, OracleCallExpr, LetExpr)):
             snap = {k: set(v) for k, v in stmt_temps.items()}
             res = _encode_expr_impl(e, cur_env, prefer_bank=prefer_bank, expect_dim=expect_dim)
             stmt_temps.clear()
@@ -2665,6 +2738,22 @@ def encode_bean_to_gbean_v2(
                 dst = alloc_i()
                 emit_word("cast_i32", 0, dst, sa, 0, 0)
                 return ("i", dst, None)
+            if e.op == "u32":
+                bk_u, sa_u, ex_u = encode_expr(e.arg, cur_env, prefer_bank="i" if _is_exact_int_operand(e.arg, cur_env) else None)
+                dst = alloc_i()
+                if bk_u in ("i", "idx"):
+                    emit_word("bfe_u32", 1, dst, _to_i_slot(bk_u, sa_u, ex_u), 0, 0)
+                else:
+                    emit_word("bfe_u32", 2, dst, sa_u, 0, 0)
+                return ("i", dst, None)
+            if e.op == "popc":
+                bk_p, sa_p, ex_p = encode_expr(e.arg, cur_env, prefer_bank="i" if _is_exact_int_operand(e.arg, cur_env) else None)
+                dst = alloc_i()
+                if bk_p in ("i", "idx"):
+                    emit_word("popc_u32", 0, dst, _to_i_slot(bk_p, sa_p, ex_p), 0, 0)
+                else:
+                    emit_word("popc_u32", 1, dst, sa_p, 0, 0)
+                return ("i", dst, None)
             if e.op in ("i8", "u8"):
                 bk_u, sa_u, ex_u = encode_expr(e.arg, cur_env)
                 dst = alloc_i()
@@ -2719,6 +2808,42 @@ def encode_bean_to_gbean_v2(
             dst = alloc_f()
             emit_word(_UNARY_OP_TO_V2[e.op], 0, dst, sa, 0, 0)
             return ("f", dst, None)
+
+        if isinstance(e, BitOpExpr):
+            if e.op == "bfe":
+                sx = encode_as_i(e.args[0], cur_env, allow_float_trunc=True)
+                sp = encode_as_i(e.args[1], cur_env, allow_float_trunc=True)
+                sw = encode_as_i(e.args[2], cur_env, allow_float_trunc=True)
+                dst = alloc_i()
+                emit_word("bfe_u32", 0, dst, sx, sp, sw)
+                return ("i", dst, None)
+            if e.op == "bfi":
+                sd = encode_as_i(e.args[0], cur_env, allow_float_trunc=True)
+                ss = encode_as_i(e.args[1], cur_env, allow_float_trunc=True)
+                sp = encode_as_i(e.args[2], cur_env, allow_float_trunc=True)
+                sw = encode_as_i(e.args[3], cur_env, allow_float_trunc=True)
+                dst = alloc_i()
+                emit_word("bfi_u32", sw, dst, sd, ss, sp)
+                return ("i", dst, None)
+            if e.op in ("fshl", "fshr"):
+                shi = encode_as_i(e.args[0], cur_env, allow_float_trunc=True)
+                slo = encode_as_i(e.args[1], cur_env, allow_float_trunc=True)
+                ssh = encode_as_i(e.args[2], cur_env, allow_float_trunc=True)
+                dst = alloc_i()
+                emit_word(f"{e.op}_u32", 0, dst, shi, slo, ssh)
+                return ("i", dst, None)
+            if e.op == "warp_lut":
+                sl = encode_as_i(e.args[1], cur_env, allow_float_trunc=True)
+                if _is_int_ast(e.args[0], cur_env):
+                    sv = encode_as_i(e.args[0], cur_env, allow_float_trunc=True)
+                    dst = alloc_i()
+                    emit_word("warp_lut", 1, dst, sv, sl, 0)
+                    return ("i", dst, None)
+                sv = encode_as_f(e.args[0], cur_env)
+                dst = alloc_f()
+                emit_word("warp_lut", 0, dst, sv, sl, 0)
+                return ("f", dst, None)
+            raise BeanCompileError(f"v2 encoder: unsupported BitOpExpr {e.op!r}")
 
         if isinstance(e, ClampExpr):
             bk_x, sx, ex_x = encode_expr(e.expr, cur_env)
@@ -3351,6 +3476,26 @@ def encode_bean_to_gbean_v2(
                     ivec_next.clear(); ivec_next.update(snap_v[1])
                     active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
                     active_view_slots.clear(); active_view_slots.update(snap_v[3])
+                elif isinstance(st, WhileTileStmt):
+                    _check_block_entry("while_tile")
+                    if st.max_iters < 1 or st.max_iters > 65535:
+                        raise BeanCompileError(
+                            f"v2 encoder: while_tile max_iters {st.max_iters} must be in 1..65535"
+                        )
+                    emit_word("lazy_expr", 0)
+                    sc = encode_as_b(st.cond, cur_env)
+                    emit_word("lazy_expr", 1)
+                    if st.max_iters <= 64:
+                        emit_word("enter_while_tile", 0, 0, sc, st.max_iters - 1, 0)
+                    else:
+                        emit_word("enter_while_tile", 1, 0, sc, (st.max_iters >> 8) & 0xFF, st.max_iters & 0xFF)
+                    snap_v = (dict(vec_next), dict(ivec_next), set(active_mat_slots), set(active_view_slots))
+                    encode_stmts(st.body, dict(cur_env), outer_live=set(), depth=depth + 1, inside_fold=inside_fold)
+                    emit_word("end_block")
+                    vec_next.clear(); vec_next.update(snap_v[0])
+                    ivec_next.clear(); ivec_next.update(snap_v[1])
+                    active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
+                    active_view_slots.clear(); active_view_slots.update(snap_v[3])
                 elif isinstance(st, LetStmt) and isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
                     fl = st.rhs
                     is_scan = isinstance(fl, ScanFoldExpr)
@@ -3616,6 +3761,13 @@ _V2_OP_PORTS["dequant_mxfp4"] = ("f", ((3, "f"), (4, "i")))
 _V2_OP_PORTS["dequant_nvfp4"] = ("f", ((3, "f"), (4, "f")))
 _V2_OP_PORTS["pack_i4x2"] = ("i", ((3, "f"), (4, "f")))
 _V2_OP_PORTS["pack_f4e2m1x2"] = ("i", ((3, "f"), (4, "f")))
+_V2_OP_PORTS["popc_u32"] = ("i", ((3, "i"),))
+_V2_OP_PORTS["bfe_u32"] = ("i", ((3, "i"), (4, "i"), (5, "i")))
+_V2_OP_PORTS["bfi_u32"] = ("i", ((1, "i"), (3, "i"), (4, "i"), (5, "i")))
+_V2_OP_PORTS["fshl_u32"] = ("i", ((3, "i"), (4, "i"), (5, "i")))
+_V2_OP_PORTS["fshr_u32"] = ("i", ((3, "i"), (4, "i"), (5, "i")))
+_V2_OP_PORTS["warp_lut"] = ("f", ((3, "f"), (4, "i")))
+_V2_OP_PORTS["enter_while_tile"] = (None, ((3, "b"),))
 
 _BANK_SLOT_LIMITS: Dict[str, Tuple[int, int]] = {
     "f": (0, MAX_F_SLOTS),
@@ -3666,7 +3818,7 @@ def _analyze_v2_dataflow(
 
         if op is None:
             continue
-        if op in ("enter_par", "enter_for", "enter_if", "enter_tile_fold", "enter_scan_fold"):
+        if op in ("enter_par", "enter_for", "enter_if", "enter_while_tile", "enter_tile_fold", "enter_scan_fold"):
             kind = op[len("enter_"):]
             snap = {bk: dict(mp) for bk, mp in cur_prods.items()}
             frame_stack.append((kind, snap))

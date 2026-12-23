@@ -19,3 +19,4 @@ import Bean.Verified.MultiGPU
 import Bean.Verified.CertifiedOpt
 import Bean.Verified.MegaOpt
 import Bean.Verified.CuTeLayout
+import Bean.Verified.GBeanV3

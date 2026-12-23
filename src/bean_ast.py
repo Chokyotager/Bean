@@ -223,6 +223,12 @@ class OracleCallExpr(Expr):
 
 
 @dataclass(eq=True)
+class BitOpExpr(Expr):
+    op: str                     # 'bfe' | 'bfi' | 'fshl' | 'fshr' | 'warp_lut'
+    args: List[Expr]
+
+
+@dataclass(eq=True)
 class Stmt:
     pass
 
@@ -267,6 +273,14 @@ class IfStmt(Stmt):
 
 
 @dataclass(eq=True)
+class WhileTileStmt(Stmt):
+    node_id: str
+    cond: Expr
+    max_iters: int
+    body: List[Stmt]
+
+
+@dataclass(eq=True)
 class BeanProgram:
     name: str
     inputs: List[Param]
@@ -300,6 +314,8 @@ class BeanProgram:
                     return True
                 if isinstance(s, ParStmt) and has_for(s.body):
                     return True
+                if isinstance(s, WhileTileStmt) and has_for(s.body):
+                    return True
                 if isinstance(s, IfStmt) and (has_for(s.then_body) or has_for(s.else_body)):
                     return True
             return False
@@ -307,7 +323,7 @@ class BeanProgram:
             for s in stmts:
                 if isinstance(s, IfStmt):
                     return True
-                if isinstance(s, ParStmt) and has_if(s.body):
+                if isinstance(s, (ParStmt, WhileTileStmt)) and has_if(s.body):
                     return True
             return False
         def has_contract_expr(e: Expr) -> bool:
@@ -317,6 +333,8 @@ class BeanProgram:
                 return has_contract_expr(e.lhs) or has_contract_expr(e.rhs)
             if isinstance(e, UnaryOp):
                 return has_contract_expr(e.arg)
+            if isinstance(e, BitOpExpr):
+                return any(has_contract_expr(a) for a in e.args)
             if isinstance(e, MaskExpr):
                 return has_contract_expr(e.cond) or has_contract_expr(e.true_val) or has_contract_expr(e.false_val)
             if isinstance(e, ClampExpr):
@@ -332,7 +350,7 @@ class BeanProgram:
             for s in stmts:
                 if isinstance(s, (LetStmt, StoreStmt)) and has_contract_expr(s.rhs):
                     return True
-                if isinstance(s, ParStmt) and has_contract_stmts(s.body):
+                if isinstance(s, (ParStmt, WhileTileStmt)) and has_contract_stmts(s.body):
                     return True
                 if isinstance(s, IfStmt) and (has_contract_stmts(s.then_body) or has_contract_stmts(s.else_body)):
                     return True
@@ -405,7 +423,7 @@ class BeanParser:
     def __init__(self, tokens: List[Token]):
         self.toks = tokens
         self.i = 0
-        self._counts = {"p": 0, "f": 0, "sf": 0, "c": 0, "s": 0, "l": 0, "if": 0}
+        self._counts = {"p": 0, "f": 0, "sf": 0, "c": 0, "s": 0, "l": 0, "if": 0, "wt": 0}
         self._oracle_names: set[str] = set()
 
     def _fresh(self, prefix: str) -> str:
@@ -585,6 +603,24 @@ class BeanParser:
                 self.eat("else")
                 else_b = self.parse_block()
             return IfStmt(nid, cond, then_b, else_b)
+        if t.text == "while_tile":
+            self.eat("while_tile")
+            nid = self._fresh("wt")
+            if self.peek().text == "(":
+                self.eat("(")
+                cond = self.parse_expr()
+                self.eat(")")
+            else:
+                cond = self.parse_expr()
+            self.eat("max_iters")
+            mi_tok = self.eat("INT")
+            max_iters = int(mi_tok.text)
+            if max_iters < 1:
+                raise BeanCompileError(
+                    f"while_tile requires max_iters >= 1, got {max_iters} at offset {mi_tok.pos}"
+                )
+            body = self.parse_block()
+            return WhileTileStmt(nid, cond, max_iters, body)
         if t.text == "let":
             self.eat("let")
             targets: List[str] = []
@@ -847,6 +883,22 @@ class BeanParser:
                     if len(args) != 2 or not isinstance(args[0], VarRef):
                         raise BeanCompileError("rank_of(Tensor, idx) requires 2 arguments")
                     return PopOpExpr(name, args[0].name, args[1])
+                if name == "bfe":
+                    if len(args) != 3:
+                        raise BeanCompileError("bfe(x, pos, width) takes exactly 3 arguments")
+                    return BitOpExpr("bfe", args)
+                if name == "bfi":
+                    if len(args) != 4:
+                        raise BeanCompileError("bfi(dst, src, pos, width) takes exactly 4 arguments")
+                    return BitOpExpr("bfi", args)
+                if name in ("fshl", "fshr"):
+                    if len(args) != 3:
+                        raise BeanCompileError(f"{name}(hi, lo, shift) takes exactly 3 arguments")
+                    return BitOpExpr(name, args)
+                if name == "warp_lut":
+                    if len(args) != 2:
+                        raise BeanCompileError("warp_lut(val, lane) takes exactly 2 arguments")
+                    return BitOpExpr("warp_lut", args)
                 if name in self._oracle_names:
                     if len(args) != 1:
                         raise BeanCompileError(f"Oracle {name}(vec) takes exactly 1 vector argument")

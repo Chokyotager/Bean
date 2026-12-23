@@ -78,6 +78,7 @@ py-modules = [
     "bean_fuzz",
     "bean_gbean",
     "bean_gbean_v2",
+    "bean_gbean_v3",
     "bean_grad",
     "bean_hw",
     "bean_interp",

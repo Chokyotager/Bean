@@ -17,10 +17,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 from bean_ast import (
-    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
-    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
     parse_assume_clauses_source, parse_bean_source,
 )
 
@@ -780,6 +780,9 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
         return f"{e.op}({e.tensor})"
     if isinstance(e, OracleCallExpr):
         return f"{e.oracle}({_fmt_expr(e.arg)})"
+    if isinstance(e, BitOpExpr):
+        args_s = ", ".join(_fmt_expr(a, ind) for a in e.args)
+        return f"{e.op}({args_s})"
     if isinstance(e, BinOp):
         if e.op in _FUNC_BINOPS:
             return f"{e.op}({_fmt_expr(e.lhs)}, {_fmt_expr(e.rhs)})"
@@ -856,6 +859,12 @@ def _fmt_stmt_bean(st: Stmt, ind: int) -> str:
             lines.append(f"{pad}}} else {{")
             for sub in st.else_body:
                 lines.append(_fmt_stmt_bean(sub, ind + 2))
+        lines.append(f"{pad}}}")
+        return "\n".join(lines)
+    if isinstance(st, WhileTileStmt):
+        lines = [f"{pad}while_tile ({_fmt_expr(st.cond, ind)}) max_iters {st.max_iters} {{"]
+        for sub in st.body:
+            lines.append(_fmt_stmt_bean(sub, ind + 2))
         lines.append(f"{pad}}}")
         return "\n".join(lines)
     if isinstance(st, LetStmt):

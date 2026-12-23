@@ -45,7 +45,16 @@ VALID_REGION_KINDS: Tuple[str, ...] = ("all", "same_tile", "row_group", "col_gro
 VALID_COMM_OPS: Tuple[str, ...] = ("none", "allreduce", "allgather", "reduce_scatter", "p2p")
 VALID_FP_CONTRACTS: Tuple[str, ...] = ("strict_ieee", "fast_math_standard", "relaxed_reassoc")
 VALID_INLINE_POLICIES: Tuple[str, ...] = ("noinline", "forceinline", "default")
-VALID_EXTERN_KINDS: Tuple[str, ...] = ("cublaslt_gemm", "cute_kernel", "flash_attn_ext", "custom_c_abi")
+VALID_EXTERN_KINDS: Tuple[str, ...] = ("cublaslt_gemm", "cusparselt_matmul", "cute_kernel", "flash_attn_ext", "custom_c_abi")
+VALID_DTYPES: Tuple[str, ...] = (
+    "f32", "f16", "bf16", "f8e4m3", "f8e5m2", "i8", "u8", "i4x2", "f4e2m1x2", "i32", "u32", "u16", "f64", "i64", "u64",
+)
+_DTYPE_BYTES: Dict[str, int] = {
+    "f32": 4, "i32": 4, "u32": 4,
+    "bf16": 2, "f16": 2, "u16": 2,
+    "f8e4m3": 1, "f8e5m2": 1, "i8": 1, "u8": 1, "i4x2": 1, "f4e2m1x2": 1,
+    "f64": 8, "i64": 8, "u64": 8,
+}
 
 DimVal = Union[int, str]
 
@@ -435,7 +444,7 @@ class MegaExternNode:
     """
 
     name: str
-    extern_kind: Literal["cublaslt_gemm", "cute_kernel", "flash_attn_ext", "custom_c_abi"]
+    extern_kind: Literal["cublaslt_gemm", "cusparselt_matmul", "cute_kernel", "flash_attn_ext", "custom_c_abi"]
     inputs: Tuple[str, ...]
     outputs: Tuple[str, ...]
     c_symbol_or_desc: Dict[str, Any] = field(default_factory=dict)
