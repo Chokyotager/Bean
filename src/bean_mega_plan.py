@@ -504,9 +504,10 @@ class MegaHybridExecutionPlan:
     alignment_bytes: int = HYBRID_ARENA_ALIGNMENT_BYTES
     hoisted_nodes: Tuple[str, ...] = ()
     extern_node_names: Tuple[str, ...] = ()
+    cut_optimality_cert: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "graph_name": self.graph_name,
             "segments": [s.to_dict() for s in self.segments],
             "buffer_offsets": dict(sorted(self.buffer_offsets.items())),
@@ -518,6 +519,9 @@ class MegaHybridExecutionPlan:
             "hoisted_nodes": list(self.hoisted_nodes),
             "extern_node_names": list(self.extern_node_names),
         }
+        if self.cut_optimality_cert is not None:
+            d["cut_optimality_cert"] = dict(self.cut_optimality_cert)
+        return d
 
 
 def _node_read_write_buffers(
@@ -680,6 +684,11 @@ def plan_mega_hybrid_graph(
     graph: MegaGraph,
     dims: Dict[str, int],
     envelope: Optional[Any] = None,
+    *,
+    certify_optimal_cuts: bool = False,
+    arch: str = "sm_90",
+    verify_in_lean: bool = True,
+    max_cert_nodes: int = 2048,
 ) -> MegaHybridExecutionPlan:
     """Partition a hybrid `MegaGraph` (Bean + `MegaExternNode`) into convex fused Bean segments
     around `MegaExternNode` barriers, hoist independent Bean nodes into existing segments to
@@ -1103,6 +1112,36 @@ def plan_mega_hybrid_graph(
             final_segments.append(seg)
 
     hoisted_ordered = tuple(nid for nid in topo if nid in hoisted_set)
+
+    cut_opt_cert: Optional[Dict[str, Any]] = None
+    if certify_optimal_cuts:
+        from bean_cert_opt import certify_mega_plan_optimality
+
+        cert_raw = certify_mega_plan_optimality(
+            graph,
+            dims=dims,
+            arch=arch,
+            verify_in_lean=verify_in_lean,
+            max_cert_nodes=max_cert_nodes,
+            envelope=envelope,
+        )
+        bp = cert_raw.get("best_partition")
+        cut_opt_cert = {
+            "status": cert_raw.get("status"),
+            "certified": bool(cert_raw.get("certified", False)),
+            "lean_verified": cert_raw.get("lean_verified"),
+            "lean_elapsed_s": cert_raw.get("lean_elapsed_s"),
+            "best_cost": cert_raw.get("best_cost"),
+            "lower_bound": cert_raw.get("lower_bound"),
+            "achieved_ratio": cert_raw.get("achieved_ratio"),
+            "tree_nodes": cert_raw.get("tree_nodes"),
+            "best_partition": (
+                {"seg_of": list(bp.seg_of), "num_segs": int(bp.num_segs)} if bp is not None else None
+            ),
+            "topo_node_ids": list(cert_raw.get("topo_node_ids", ())),
+            "model_optimality": cert_raw.get("model_optimality"),
+        }
+
     return MegaHybridExecutionPlan(
         graph_name=graph.name,
         segments=tuple(final_segments),
@@ -1114,4 +1153,28 @@ def plan_mega_hybrid_graph(
         alignment_bytes=align_req,
         hoisted_nodes=hoisted_ordered,
         extern_node_names=tuple(extern_order),
+        cut_optimality_cert=cut_opt_cert,
+    )
+
+
+def plan_mega_graph(
+    graph: MegaGraph,
+    dims: Dict[str, int],
+    envelope: Optional[Any] = None,
+    *,
+    certify_optimal_cuts: bool = False,
+    arch: str = "sm_90",
+    verify_in_lean: bool = True,
+    max_cert_nodes: int = 2048,
+) -> MegaHybridExecutionPlan:
+    """Unified Megakernel DAG planner supporting pure-Bean and hybrid Extern graphs,
+    with optional exact `1.00x` Lean-certified fusion-cut optimality (`certify_optimal_cuts=True`)."""
+    return plan_mega_hybrid_graph(
+        graph,
+        dims,
+        envelope=envelope,
+        certify_optimal_cuts=certify_optimal_cuts,
+        arch=arch,
+        verify_in_lean=verify_in_lean,
+        max_cert_nodes=max_cert_nodes,
     )

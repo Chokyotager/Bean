@@ -27,7 +27,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 
 # =============================================================================
@@ -57,6 +57,7 @@ ALLOWED_POW2: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
 LEGAL_ATTN_BR: Tuple[int, ...] = (16, 32, 64, 128)
 LEGAL_ATTN_BC: Tuple[int, ...] = (16, 32, 64)
 VALID_MMA_BACKENDS: Tuple[str, ...] = ("fma", "mmaSync", "wgmmaTma", "tcgen05", "mfma")
+MAX_CERT_NODES: int = 2048
 
 
 def is_allowed_pow2(x: int) -> bool:
@@ -149,6 +150,13 @@ class Workload:
     elem_bytes: int
     require_tc: bool = False
     require_async: bool = False
+    swizzle_log2: int = 0
+    cta_group_m: int = 1
+    subwarp_threads: int = 0
+    dual_contract_fuse: int = 0
+    fp8_elems_per_16b: int = 8
+    interval_skip_num: int = 1
+    interval_skip_den: int = 1
 
     def __post_init__(self) -> None:
         if self.kind not in VALID_WORKLOAD_KINDS:
@@ -166,9 +174,20 @@ class Workload:
             f"dim3 := {self.dim3}, "
             f"elemBytes := {self.elem_bytes}, "
             f"requireTc := {tc}, "
-            f"requireAsync := {ra}"
+            f"requireAsync := {ra}, "
+            f"swizzleLog2 := {self.swizzle_log2}, "
+            f"ctaGroupM := {self.cta_group_m}, "
+            f"subwarpThreads := {self.subwarp_threads}, "
+            f"dualContractFuse := {self.dual_contract_fuse}, "
+            f"fp8ElemsPer16B := {self.fp8_elems_per_16b}, "
+            f"intervalSkipNum := {self.interval_skip_num}, "
+            f"intervalSkipDen := {self.interval_skip_den}"
             " }"
         )
+
+
+CostParams = Workload
+SchedulePoint = None  # Bound to SchedPoint below
 
 
 @dataclass(frozen=True)
@@ -279,6 +298,65 @@ class SchedBox:
 
 
 # Preset Hardware Contracts & Workload / Domain Builders
+
+SchedulePoint = SchedPoint
+SearchSpace = SchedBox
+
+
+def hw_a100() -> HWContract:
+    """NVIDIA A100 SXM4 (Ampere sm_80, 108 SMs, mma.sync) exact integer hardware contract."""
+    return HWContract(
+        sm_count=108,
+        max_smem_per_block=163840,
+        max_smem_per_sm=167936,
+        max_threads_per_cta=1024,
+        max_warps_per_cta=32,
+        max_warps_per_sm=64,
+        warp_size=32,
+        max_regs_per_block=65536,
+        max_regs_per_thread=255,
+        mem_bw_bytes_per_us=2039000,
+        peak_ops_per_us=312000000,
+        scalar_ops_per_us=19500000,
+        launch_overhead_ns=2000,
+        sync_cost_ns=120,
+        supports_tc_mma=True,
+        supports_cp_async=True,
+        max_blocks_per_sm=32,
+        mma_backend="mmaSync",
+        mma_backend_boost_pct=100,
+        pipe_latency_ns=380,
+    )
+
+
+def resolve_hw_contract(hw_name: str) -> HWContract:
+    """Resolve an architecture or GPU profile name to an exact integer `HWContract`."""
+    hw_map = {
+        "a100": hw_a100,
+        "sm_80": hw_a100,
+        "rtx3090": hw_rtx3090,
+        "sm_86": hw_rtx3090,
+        "rtx4080super": hw_rtx4080_super,
+        "sm_89": hw_rtx4080_super,
+        "rtx5070": hw_rtx5070,
+        "sm_120": hw_rtx5070,
+        "h100": hw_h100,
+        "sm_90": hw_h100,
+        "sm_90a": hw_h100,
+        "b200": hw_b200,
+        "sm_100": hw_b200,
+        "sm_100a": hw_b200,
+        "mi300x": hw_mi300x,
+        "gfx942": hw_mi300x,
+        "gtx1070ti": hw_gtx1070ti,
+        "sm_61": hw_gtx1070ti,
+    }
+    hw_key = (hw_name or "").strip().lower()
+    if hw_key not in hw_map:
+        raise ValueError(
+            f"Unknown hw_name {hw_name!r}; expected one of {sorted(hw_map)}"
+        )
+    return hw_map[hw_key]()
 
 def hw_rtx3090() -> HWContract:
     """NVIDIA RTX 3090 (Ampere sm_86, 82 SMs, mma.sync) exact integer hardware contract."""
@@ -549,7 +627,14 @@ def hw_from_gpu_info(info: Any) -> HWContract:
     return hw_from_spec(spec)
 
 
-def reduction_workload(rows: int, cols: int, elem_bytes: int = 4) -> Workload:
+def reduction_workload(
+    rows: int,
+    cols: int,
+    elem_bytes: int = 4,
+    *,
+    subwarp_threads: int = 0,
+    fp8_elems_per_16b: int = 8,
+) -> Workload:
     return Workload(
         kind=WORKLOAD_REDUCTION,
         dim0=rows,
@@ -559,10 +644,23 @@ def reduction_workload(rows: int, cols: int, elem_bytes: int = 4) -> Workload:
         elem_bytes=elem_bytes,
         require_tc=False,
         require_async=False,
+        subwarp_threads=subwarp_threads,
+        fp8_elems_per_16b=fp8_elems_per_16b,
     )
 
 
-def gemm_workload(m: int, n: int, k: int, elem_bytes: int = 2, require_tc: bool = True) -> Workload:
+def gemm_workload(
+    m: int,
+    n: int,
+    k: int,
+    elem_bytes: int = 2,
+    require_tc: bool = True,
+    *,
+    swizzle_log2: int = 0,
+    cta_group_m: int = 1,
+    dual_contract_fuse: int = 0,
+    fp8_elems_per_16b: int = 8,
+) -> Workload:
     return Workload(
         kind=WORKLOAD_GEMM,
         dim0=m,
@@ -572,11 +670,25 @@ def gemm_workload(m: int, n: int, k: int, elem_bytes: int = 2, require_tc: bool 
         elem_bytes=elem_bytes,
         require_tc=require_tc,
         require_async=False,
+        swizzle_log2=swizzle_log2,
+        cta_group_m=cta_group_m,
+        dual_contract_fuse=dual_contract_fuse,
+        fp8_elems_per_16b=fp8_elems_per_16b,
     )
 
 
 def attention_workload(
-    batch_heads: int, seq_q: int, seq_kv: int, head_dim: int, elem_bytes: int = 2, require_tc: bool = True
+    batch_heads: int,
+    seq_q: int,
+    seq_kv: int,
+    head_dim: int,
+    elem_bytes: int = 2,
+    require_tc: bool = True,
+    *,
+    swizzle_log2: int = 0,
+    fp8_elems_per_16b: int = 8,
+    interval_skip_num: int = 1,
+    interval_skip_den: int = 1,
 ) -> Workload:
     return Workload(
         kind=WORKLOAD_ATTENTION,
@@ -587,6 +699,10 @@ def attention_workload(
         elem_bytes=elem_bytes,
         require_tc=require_tc,
         require_async=False,
+        swizzle_log2=swizzle_log2,
+        fp8_elems_per_16b=fp8_elems_per_16b,
+        interval_skip_num=interval_skip_num,
+        interval_skip_den=interval_skip_den,
     )
 
 
@@ -692,11 +808,87 @@ def range_has_multiple(r: AxisRange, step: int) -> bool:
     return r.lo <= r.hi and next_mult <= r.hi
 
 
+def dc_ways(w: Workload) -> int:
+    return 1 if w.dual_contract_fuse == 0 else max(2, w.dual_contract_fuse)
+
+
+def l2_group_div(w: Workload) -> int:
+    return max(1, min(8, w.cta_group_m))
+
+
+def smem_bank_factor(w: Workload) -> int:
+    return 4000 if w.swizzle_log2 == 0 else 3200
+
+
+def subwarp_pack(hw: HWContract, w: Workload) -> int:
+    if w.subwarp_threads == 0:
+        return 1
+    return max(1, hw.warp_size // max(1, min(hw.warp_size, w.subwarp_threads)))
+
+
+def eff_red_rows(hw: HWContract, w: Workload) -> int:
+    if w.subwarp_threads == 0:
+        return w.dim0
+    return ceil_div(w.dim0, subwarp_pack(hw, w))
+
+
+def max_red_vec(w: Workload) -> int:
+    return 4 if w.fp8_elems_per_16b <= 8 else 16
+
+
+def eff_skip(val: int, w: Workload) -> int:
+    if w.interval_skip_den == 0 or w.interval_skip_den <= w.interval_skip_num:
+        return val
+    return ceil_div(val * w.interval_skip_num, w.interval_skip_den)
+
+
+def tight_range_mult(r: AxisRange, step: int) -> AxisRange:
+    return AxisRange(ceil_div(r.lo, step) * step, (r.hi // step) * step)
+
+
+def tight_range_list(r: AxisRange, vals: Sequence[int]) -> AxisRange:
+    ins = [v for v in vals if r.lo <= v <= r.hi]
+    if not ins:
+        return AxisRange(1, 0)
+    return AxisRange(min(ins), max(ins))
+
+
+def tight_box(w: Workload, b: SchedBox) -> SchedBox:
+    if w.kind == WORKLOAD_REDUCTION:
+        return SchedBox(
+            tight_range_list(b.r0, ALLOWED_POW2),
+            tight_range_list(b.r1, ALLOWED_POW2),
+            b.r2,
+            b.r3,
+            b.r4,
+            b.r5,
+        )
+    if w.kind == WORKLOAD_GEMM:
+        return SchedBox(
+            tight_range_mult(b.r0, 16),
+            tight_range_mult(b.r1, 16),
+            tight_range_mult(b.r2, 16),
+            b.r3,
+            b.r4,
+            b.r5,
+        )
+    if w.kind == WORKLOAD_ATTENTION:
+        return SchedBox(
+            tight_range_list(b.r0, LEGAL_ATTN_BR),
+            tight_range_list(b.r1, LEGAL_ATTN_BC),
+            tight_range_mult(b.r2, 16),
+            b.r3,
+            b.r4,
+            b.r5,
+        )
+    return b
+
+
 def smem_bytes(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     if w.kind == WORKLOAD_REDUCTION:
         return (s.p1 // hw.warp_size) * 8
     if w.kind == WORKLOAD_GEMM:
-        return s.p3 * (s.p0 * s.p2 + s.p2 * s.p1) * w.elem_bytes
+        return s.p3 * (s.p0 * s.p2 + dc_ways(w) * s.p2 * s.p1) * w.elem_bytes
     return (
         (s.p5 + 2) * s.p1 * s.p2 * w.elem_bytes
         + nat_sub(1, s.p4) * s.p0 * s.p2 * w.elem_bytes
@@ -708,7 +900,7 @@ def smem_bytes_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     if w.kind == WORKLOAD_REDUCTION:
         return (b.r1.lo // hw.warp_size) * 8
     if w.kind == WORKLOAD_GEMM:
-        return b.r3.lo * (b.r0.lo * b.r2.lo + b.r2.lo * b.r1.lo) * w.elem_bytes
+        return b.r3.lo * (b.r0.lo * b.r2.lo + dc_ways(w) * b.r2.lo * b.r1.lo) * w.elem_bytes
     return (
         (b.r5.lo + 2) * b.r1.lo * b.r2.lo * w.elem_bytes
         + nat_sub(1, b.r4.hi) * b.r0.lo * b.r2.lo * w.elem_bytes
@@ -791,12 +983,28 @@ def ctas_per_sm_ub(hw: HWContract, w: Workload, b: SchedBox) -> int:
     return max(1, min(hw.max_blocks_per_sm, min(smem_cap, min(reg_cap, warp_cap))))
 
 
+def eff_num_ctas(hw: HWContract, w: Workload, s: SchedPoint) -> int:
+    if w.kind == WORKLOAD_REDUCTION:
+        return eff_red_rows(hw, w) * ceil_div(w.dim1, s.p1 * s.p3)
+    if w.kind == WORKLOAD_GEMM:
+        return ceil_div(w.dim0, s.p0) * ceil_div(w.dim1, s.p1) * s.p5
+    return w.dim0 * ceil_div(w.dim1, s.p0)
+
+
 def num_ctas(w: Workload, s: SchedPoint) -> int:
     if w.kind == WORKLOAD_REDUCTION:
         return w.dim0 * ceil_div(w.dim1, s.p1 * s.p3)
     if w.kind == WORKLOAD_GEMM:
         return ceil_div(w.dim0, s.p0) * ceil_div(w.dim1, s.p1) * s.p5
     return w.dim0 * ceil_div(w.dim1, s.p0)
+
+
+def eff_min_ctas_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
+    if w.kind == WORKLOAD_REDUCTION:
+        return eff_red_rows(hw, w) * ceil_div(w.dim1, b.r1.hi * b.r3.hi)
+    if w.kind == WORKLOAD_GEMM:
+        return ceil_div(w.dim0, b.r0.hi) * ceil_div(w.dim1, b.r1.hi) * b.r5.lo
+    return w.dim0 * ceil_div(w.dim1, b.r0.hi)
 
 
 def min_ctas_lb(w: Workload, b: SchedBox) -> int:
@@ -808,11 +1016,11 @@ def min_ctas_lb(w: Workload, b: SchedBox) -> int:
 
 
 def exec_waves(hw: HWContract, w: Workload, s: SchedPoint) -> int:
-    return ceil_div(num_ctas(w, s), hw.sm_count * ctas_per_sm(hw, w, s))
+    return ceil_div(eff_num_ctas(hw, w, s), hw.sm_count * ctas_per_sm(hw, w, s))
 
 
 def exec_waves_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
-    return ceil_div(min_ctas_lb(w, b), hw.sm_count * ctas_per_sm_ub(hw, w, b))
+    return ceil_div(eff_min_ctas_lb(hw, w, b), hw.sm_count * ctas_per_sm_ub(hw, w, b))
 
 
 def is_feasible(hw: HWContract, w: Workload, s: SchedPoint) -> bool:
@@ -832,7 +1040,7 @@ def is_feasible(hw: HWContract, w: Workload, s: SchedPoint) -> bool:
 
     if w.kind == WORKLOAD_REDUCTION:
         return (
-            is_allowed_pow2(s.p0) and 1 <= s.p0 <= 4
+            is_allowed_pow2(s.p0) and 1 <= s.p0 <= max_red_vec(w)
             and s.p0 * w.elem_bytes <= 16
             and (w.dim1 % s.p0 == 0)
             and is_allowed_pow2(s.p1) and hw.warp_size <= s.p1 <= hw.max_threads_per_cta
@@ -867,7 +1075,7 @@ def is_feasible(hw: HWContract, w: Workload, s: SchedPoint) -> bool:
     )
 
 
-def box_all_infeasible(hw: HWContract, w: Workload, b: SchedBox) -> bool:
+def box_all_infeasible_raw(hw: HWContract, w: Workload, b: SchedBox) -> bool:
     if b.is_empty():
         return True
     if not hw_valid(hw):
@@ -888,7 +1096,7 @@ def box_all_infeasible(hw: HWContract, w: Workload, b: SchedBox) -> bool:
 
     if w.kind == WORKLOAD_REDUCTION:
         return (
-            not range_has_pow2(b.r0) or b.r0.hi < 1 or b.r0.lo > 4
+            not range_has_pow2(b.r0) or b.r0.hi < 1 or b.r0.lo > max_red_vec(w)
             or b.r0.lo * w.elem_bytes > 16
             or not range_has_pow2(b.r1) or b.r1.hi < hw.warp_size
             or b.r1.lo > hw.max_threads_per_cta
@@ -923,9 +1131,15 @@ def box_all_infeasible(hw: HWContract, w: Workload, b: SchedBox) -> bool:
     )
 
 
+def box_all_infeasible(hw: HWContract, w: Workload, b: SchedBox) -> bool:
+    return box_all_infeasible_raw(hw, w, tight_box(w, b))
+
+
 def eff_peak_ops(hw: HWContract, w: Workload) -> int:
     if w.require_tc:
-        return max(1, (hw.peak_ops_per_us * hw.mma_backend_boost_pct) // 100)
+        if w.fp8_elems_per_16b <= 8:
+            return max(1, (hw.peak_ops_per_us * hw.mma_backend_boost_pct) // 100)
+        return max(1, (hw.peak_ops_per_us * hw.mma_backend_boost_pct * w.fp8_elems_per_16b) // 800)
     return hw.scalar_ops_per_us
 
 
@@ -954,7 +1168,7 @@ def gemm_pipe_factor(stages: int) -> int:
 def comm_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     if w.kind == WORKLOAD_REDUCTION:
         total_elems = w.dim0 * w.dim1
-        n_ctas = w.dim0 * ceil_div(w.dim1, s.p1 * s.p3)
+        n_ctas = eff_red_rows(hw, w) * ceil_div(w.dim1, s.p1 * s.p3)
         total_bytes = total_elems * w.elem_bytes + n_ctas * w.elem_bytes * 2
         vec_pen = (total_bytes * nat_sub(4, s.p0)) // 16
         return ceil_div((total_bytes + vec_pen) * 1000, hw.mem_bw_bytes_per_us)
@@ -962,15 +1176,16 @@ def comm_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
         m, n, k = w.dim0, w.dim1, w.dim2
         tiles_m = ceil_div(m, s.p0)
         tiles_n = ceil_div(n, s.p1)
-        io_floor = (m * k + k * n + m * n) * w.elem_bytes
+        kw = dc_ways(w)
+        io_floor = (m * k + kw * k * n + m * n) * w.elem_bytes
         tile_traffic = (
-            (nat_sub(tiles_n, 1) * m * k + nat_sub(tiles_m, 1) * k * n + nat_sub(s.p5, 1) * m * n)
+            (nat_sub(tiles_n, 1) * m * k + nat_sub(tiles_m, 1) * kw * k * n + nat_sub(s.p5, 1) * m * n)
             * w.elem_bytes
-        ) // 2
+        ) // (2 * l2_group_div(w))
         return ceil_div((io_floor + tile_traffic) * 1000, hw.mem_bw_bytes_per_us)
-    bh, nq, nkv, d = w.dim0, w.dim1, w.dim2, w.dim3
+    bh, nq, nkv, d = w.dim0, w.dim1, eff_skip(w.dim2, w), w.dim3
     q_tiles = ceil_div(nq, s.p0)
-    kv_tiles = ceil_div(nkv, s.p1)
+    kv_tiles = eff_skip(ceil_div(w.dim2, s.p1), w)
     d_tiles = ceil_div(d, s.p2)
     qo_bytes = 2 * bh * nq * d * w.elem_bytes
     kv_floor = 2 * bh * nkv * d * w.elem_bytes
@@ -983,7 +1198,7 @@ def comm_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
 def comm_cost_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     if w.kind == WORKLOAD_REDUCTION:
         total_elems = w.dim0 * w.dim1
-        min_ctas = w.dim0 * ceil_div(w.dim1, b.r1.hi * b.r3.hi)
+        min_ctas = eff_red_rows(hw, w) * ceil_div(w.dim1, b.r1.hi * b.r3.hi)
         min_bytes = total_elems * w.elem_bytes + min_ctas * w.elem_bytes * 2
         min_vec_pen = (min_bytes * nat_sub(4, b.r0.hi)) // 16
         return ceil_div((min_bytes + min_vec_pen) * 1000, hw.mem_bw_bytes_per_us)
@@ -991,15 +1206,16 @@ def comm_cost_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
         m, n, k = w.dim0, w.dim1, w.dim2
         min_tiles_m = ceil_div(m, b.r0.hi)
         min_tiles_n = ceil_div(n, b.r1.hi)
-        io_floor = (m * k + k * n + m * n) * w.elem_bytes
+        kw = dc_ways(w)
+        io_floor = (m * k + kw * k * n + m * n) * w.elem_bytes
         min_traffic = (
-            (nat_sub(min_tiles_n, 1) * m * k + nat_sub(min_tiles_m, 1) * k * n + nat_sub(b.r5.lo, 1) * m * n)
+            (nat_sub(min_tiles_n, 1) * m * k + nat_sub(min_tiles_m, 1) * kw * k * n + nat_sub(b.r5.lo, 1) * m * n)
             * w.elem_bytes
-        ) // 2
+        ) // (2 * l2_group_div(w))
         return ceil_div((io_floor + min_traffic) * 1000, hw.mem_bw_bytes_per_us)
-    bh, nq, nkv, d = w.dim0, w.dim1, w.dim2, w.dim3
+    bh, nq, nkv, d = w.dim0, w.dim1, eff_skip(w.dim2, w), w.dim3
     min_q_tiles = ceil_div(nq, b.r0.hi)
-    min_kv_tiles = ceil_div(nkv, b.r1.hi)
+    min_kv_tiles = eff_skip(ceil_div(w.dim2, b.r1.hi), w)
     min_d_tiles = ceil_div(d, b.r2.hi)
     qo_bytes = 2 * bh * nq * d * w.elem_bytes
     kv_floor = 2 * bh * nkv * d * w.elem_bytes
@@ -1019,14 +1235,15 @@ def compute_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
         return ceil_div((2 * total_elems + loop_ops) * 1000, hw.scalar_ops_per_us)
     if w.kind == WORKLOAD_GEMM:
         m, n, k = w.dim0, w.dim1, w.dim2
-        base_ops = 2 * m * n * k
-        k_loop_ops = 2 * m * n * ceil_div(k, s.p2)
+        kw = dc_ways(w)
+        base_ops = 2 * kw * m * n * k
+        k_loop_ops = 2 * kw * m * n * ceil_div(k, s.p2)
         tile_eff_ops = ((base_ops // 20) * (nat_sub(128, s.p0) + nat_sub(128, s.p1))) // 256
         pipe_ops = ((base_ops // 16) * nat_sub(4, s.p3)) // 4
         return ceil_div((base_ops + k_loop_ops + tile_eff_ops + pipe_ops) * 1000, eff_peak_ops(hw, w))
-    bh, nq, nkv, d = w.dim0, w.dim1, w.dim2, w.dim3
+    bh, nq, nkv, d = w.dim0, w.dim1, eff_skip(w.dim2, w), w.dim3
     base_ops = 4 * bh * nq * nkv * d
-    kv_tiles = ceil_div(nkv, s.p1)
+    kv_tiles = eff_skip(ceil_div(w.dim2, s.p1), w)
     d_tiles = ceil_div(d, s.p2)
     kv_pipe_ops = ((base_ops // 12) * attn_pipe_factor(s.p5)) // 20
     tile_eff_ops = ((base_ops // 16) * (nat_sub(64, s.p0) + nat_sub(64, s.p1))) // 128
@@ -1047,17 +1264,18 @@ def compute_cost_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
         return ceil_div((2 * total_elems + min_loop_ops) * 1000, hw.scalar_ops_per_us)
     if w.kind == WORKLOAD_GEMM:
         m, n, k = w.dim0, w.dim1, w.dim2
-        base_ops = 2 * m * n * k
-        min_k_loop_ops = 2 * m * n * ceil_div(k, b.r2.hi)
+        kw = dc_ways(w)
+        base_ops = 2 * kw * m * n * k
+        min_k_loop_ops = 2 * kw * m * n * ceil_div(k, b.r2.hi)
         min_tile_eff_ops = ((base_ops // 20) * (nat_sub(128, b.r0.hi) + nat_sub(128, b.r1.hi))) // 256
         min_pipe_ops = ((base_ops // 16) * nat_sub(4, b.r3.hi)) // 4
         return ceil_div(
             (base_ops + min_k_loop_ops + min_tile_eff_ops + min_pipe_ops) * 1000,
             eff_peak_ops(hw, w),
         )
-    bh, nq, nkv, d = w.dim0, w.dim1, w.dim2, w.dim3
+    bh, nq, nkv, d = w.dim0, w.dim1, eff_skip(w.dim2, w), w.dim3
     base_ops = 4 * bh * nq * nkv * d
-    min_kv_tiles = ceil_div(nkv, b.r1.hi)
+    min_kv_tiles = eff_skip(ceil_div(w.dim2, b.r1.hi), w)
     min_d_tiles = ceil_div(d, b.r2.hi)
     min_kv_pipe_ops = ((base_ops // 12) * attn_pipe_factor(b.r5.hi)) // 20
     min_tile_eff_ops = ((base_ops // 16) * (nat_sub(64, b.r0.hi) + nat_sub(64, b.r1.hi))) // 128
@@ -1079,7 +1297,7 @@ def crit_path_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     if w.kind == WORKLOAD_GEMM:
         k_iters = ceil_div(w.dim2, s.p2 * s.p5)
         return k_iters * hw.sync_cost_ns + nat_sub(s.p5, 1) * hw.sync_cost_ns * 4
-    kv_tiles = ceil_div(w.dim2, s.p1)
+    kv_tiles = eff_skip(ceil_div(w.dim2, s.p1), w)
     d_tiles = ceil_div(w.dim3, s.p2)
     return kv_tiles * d_tiles * (hw.sync_cost_ns * 2 + attn_pipe_stall_ns(hw, s.p5))
 
@@ -1094,14 +1312,14 @@ def crit_path_cost_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     if w.kind == WORKLOAD_GEMM:
         min_k_iters = ceil_div(w.dim2, b.r2.hi * b.r5.hi)
         return min_k_iters * hw.sync_cost_ns + nat_sub(b.r5.lo, 1) * hw.sync_cost_ns * 4
-    min_kv_tiles = ceil_div(w.dim2, b.r1.hi)
+    min_kv_tiles = eff_skip(ceil_div(w.dim2, b.r1.hi), w)
     min_d_tiles = ceil_div(w.dim3, b.r2.hi)
     return min_kv_tiles * min_d_tiles * (hw.sync_cost_ns * 2 + attn_pipe_stall_ns(hw, b.r5.hi))
 
 
 def occ_penalty(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     if w.kind == WORKLOAD_REDUCTION:
-        n_ctas = num_ctas(w, s)
+        n_ctas = eff_num_ctas(hw, w, s)
         waves = exec_waves(hw, w, s)
         reg_pen = ceil_div(regs_per_thread(hw, w, s) * 2000, hw.max_regs_per_thread)
         idle_pen = nat_sub(hw.sm_count, n_ctas) * 40
@@ -1110,24 +1328,24 @@ def occ_penalty(hw: HWContract, w: Workload, s: SchedPoint) -> int:
         warp_pen = nat_sub(8, s.p1 // hw.warp_size) * 150
         return reg_pen + idle_pen + sched_pen + wave_pen + warp_pen
     if w.kind == WORKLOAD_GEMM:
-        n_ctas = num_ctas(w, s)
+        n_ctas = eff_num_ctas(hw, w, s)
         waves = exec_waves(hw, w, s)
         k_iters = ceil_div(w.dim2, s.p2 * s.p5)
         idle_pen = nat_sub(hw.sm_count, n_ctas) * 120
         wave_pen = waves * hw.sync_cost_ns * 4
         pipe_pen = (waves * k_iters * ((hw.pipe_latency_ns * gemm_pipe_factor(s.p3)) // 20)) // 4
-        smem_pen = ceil_div(smem_bytes(hw, w, s) * 4000, hw.max_smem_per_sm)
+        smem_pen = ceil_div(smem_bytes(hw, w, s) * smem_bank_factor(w), hw.max_smem_per_sm)
         reg_pen = ceil_div(regs_per_thread(hw, w, s) * 3000, hw.max_regs_per_thread)
         warp_pen = nat_sub(8, s.p4) * 250 + s.p4 * 80
         return idle_pen + wave_pen + pipe_pen + smem_pen + reg_pen + warp_pen
-    n_ctas = num_ctas(w, s)
+    n_ctas = eff_num_ctas(hw, w, s)
     waves = exec_waves(hw, w, s)
-    kv_tiles = ceil_div(w.dim2, s.p1)
+    kv_tiles = eff_skip(ceil_div(w.dim2, s.p1), w)
     d_tiles = ceil_div(w.dim3, s.p2)
     idle_pen = nat_sub(hw.sm_count, n_ctas) * 120
     wave_pen = waves * hw.sync_cost_ns * 30
     pipe_pen = waves * kv_tiles * d_tiles * attn_pipe_stall_ns(hw, s.p5)
-    smem_pen = ceil_div(smem_bytes(hw, w, s) * 4000, hw.max_smem_per_sm)
+    smem_pen = ceil_div(smem_bytes(hw, w, s) * smem_bank_factor(w), hw.max_smem_per_sm)
     reg_pen = ceil_div(regs_per_thread(hw, w, s) * 3000, hw.max_regs_per_thread)
     warp_pen = nat_sub(8, s.p3) * 200 + s.p3 * 70
     return idle_pen + wave_pen + pipe_pen + smem_pen + reg_pen + warp_pen
@@ -1135,8 +1353,8 @@ def occ_penalty(hw: HWContract, w: Workload, s: SchedPoint) -> int:
 
 def occ_penalty_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
     if w.kind == WORKLOAD_REDUCTION:
-        min_ctas = min_ctas_lb(w, b)
-        max_ctas = w.dim0 * ceil_div(w.dim1, max(1, b.r1.lo) * max(1, b.r3.lo))
+        min_ctas = eff_min_ctas_lb(hw, w, b)
+        max_ctas = eff_red_rows(hw, w) * ceil_div(w.dim1, max(1, b.r1.lo) * max(1, b.r3.lo))
         waves_lb = exec_waves_lb(hw, w, b)
         reg_pen = ceil_div(regs_per_thread_lb(hw, w, b) * 2000, hw.max_regs_per_thread)
         idle_pen = nat_sub(hw.sm_count, max_ctas) * 40
@@ -1151,18 +1369,18 @@ def occ_penalty_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
         idle_pen = nat_sub(hw.sm_count, max_ctas) * 120
         wave_pen = waves_lb * hw.sync_cost_ns * 4
         pipe_pen = (waves_lb * min_k_iters * ((hw.pipe_latency_ns * gemm_pipe_factor(b.r3.hi)) // 20)) // 4
-        smem_pen = ceil_div(smem_bytes_lb(hw, w, b) * 4000, hw.max_smem_per_sm)
+        smem_pen = ceil_div(smem_bytes_lb(hw, w, b) * smem_bank_factor(w), hw.max_smem_per_sm)
         reg_pen = ceil_div(regs_per_thread_lb(hw, w, b) * 3000, hw.max_regs_per_thread)
         warp_pen = nat_sub(8, b.r4.hi) * 250 + b.r4.lo * 80
         return idle_pen + wave_pen + pipe_pen + smem_pen + reg_pen + warp_pen
     max_ctas = w.dim0 * ceil_div(w.dim1, max(1, b.r0.lo))
     waves_lb = exec_waves_lb(hw, w, b)
-    min_kv_tiles = ceil_div(w.dim2, b.r1.hi)
+    min_kv_tiles = eff_skip(ceil_div(w.dim2, b.r1.hi), w)
     min_d_tiles = ceil_div(w.dim3, b.r2.hi)
     idle_pen = nat_sub(hw.sm_count, max_ctas) * 120
     wave_pen = waves_lb * hw.sync_cost_ns * 30
     pipe_pen = waves_lb * min_kv_tiles * min_d_tiles * attn_pipe_stall_ns(hw, b.r5.hi)
-    smem_pen = ceil_div(smem_bytes_lb(hw, w, b) * 4000, hw.max_smem_per_sm)
+    smem_pen = ceil_div(smem_bytes_lb(hw, w, b) * smem_bank_factor(w), hw.max_smem_per_sm)
     reg_pen = ceil_div(regs_per_thread_lb(hw, w, b) * 3000, hw.max_regs_per_thread)
     warp_pen = nat_sub(8, b.r3.hi) * 200 + b.r3.lo * 70
     return idle_pen + wave_pen + pipe_pen + smem_pen + reg_pen + warp_pen
@@ -1176,12 +1394,16 @@ def eval_cost(hw: HWContract, w: Workload, s: SchedPoint) -> int:
     )
 
 
-def region_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
+def region_lb_raw(hw: HWContract, w: Workload, b: SchedBox) -> int:
     return (
         hw.launch_overhead_ns
         + max(comm_cost_lb(hw, w, b), compute_cost_lb(hw, w, b), crit_path_cost_lb(hw, w, b))
         + occ_penalty_lb(hw, w, b)
     )
+
+
+def region_lb(hw: HWContract, w: Workload, b: SchedBox) -> int:
+    return region_lb_raw(hw, w, tight_box(w, b))
 
 
 def dominates(hw: HWContract, w: Workload, s1: SchedPoint, s2: SchedPoint) -> bool:
@@ -1197,13 +1419,15 @@ def dominates(hw: HWContract, w: Workload, s1: SchedPoint, s2: SchedPoint) -> bo
 def box_dominated_by(hw: HWContract, w: Workload, witness: SchedPoint, b: SchedBox) -> bool:
     if not is_feasible(hw, w, witness):
         return False
-    pareto = (
-        comm_cost(hw, w, witness) <= comm_cost_lb(hw, w, b)
-        and compute_cost(hw, w, witness) <= compute_cost_lb(hw, w, b)
-        and crit_path_cost(hw, w, witness) <= crit_path_cost_lb(hw, w, b)
-        and occ_penalty(hw, w, witness) <= occ_penalty_lb(hw, w, b)
+    tb = tight_box(w, b)
+    if eval_cost(hw, w, witness) <= region_lb_raw(hw, w, tb):
+        return True
+    return (
+        comm_cost(hw, w, witness) <= comm_cost_lb(hw, w, tb)
+        and compute_cost(hw, w, witness) <= compute_cost_lb(hw, w, tb)
+        and crit_path_cost(hw, w, witness) <= crit_path_cost_lb(hw, w, tb)
+        and occ_penalty(hw, w, witness) <= occ_penalty_lb(hw, w, tb)
     )
-    return pareto or (eval_cost(hw, w, witness) <= region_lb(hw, w, b))
 
 
 # =============================================================================
@@ -1289,7 +1513,7 @@ def verify_tree(
 ) -> bool:
     if isinstance(tree, LeafFeasible):
         return (
-            is_singleton_box(cur_box, tree.s)
+            is_singleton_box(tight_box(w, cur_box), tree.s)
             and is_feasible(hw, w, tree.s)
             and eps_den * U <= eps_num * eval_cost(hw, w, tree.s)
         )
@@ -1310,6 +1534,52 @@ def verify_tree(
             and verify_tree(hw, w, tree.right_box, U, L, eps_num, eps_den, tree.right)
         )
     return False
+
+
+def verify_topk_tree(
+    hw: HWContract,
+    w: Workload,
+    cur_box: SchedBox,
+    top_k: List[SchedPoint],
+    kth_cost: int,
+    tree: CertTree,
+) -> bool:
+    if isinstance(tree, LeafFeasible):
+        return is_singleton_box(tight_box(w, cur_box), tree.s) and (
+            (tree.s in top_k) or (is_feasible(hw, w, tree.s) and kth_cost <= eval_cost(hw, w, tree.s))
+        )
+    if isinstance(tree, LeafInfeasible):
+        return tree.box == cur_box and box_all_infeasible(hw, w, cur_box)
+    if isinstance(tree, PruneByLB):
+        return tree.box == cur_box and kth_cost <= region_lb(hw, w, cur_box)
+    if isinstance(tree, PruneByDom):
+        return (
+            tree.box == cur_box
+            and kth_cost <= eval_cost(hw, w, tree.witness)
+            and box_dominated_by(hw, w, tree.witness, cur_box)
+        )
+    if isinstance(tree, Split):
+        return (
+            box_partition_complete(cur_box, tree.axis, tree.pivot, tree.left_box, tree.right_box)
+            and verify_topk_tree(hw, w, tree.left_box, top_k, kth_cost, tree.left)
+            and verify_topk_tree(hw, w, tree.right_box, top_k, kth_cost, tree.right)
+        )
+    return False
+
+
+def verify_topk_cert(
+    hw: HWContract,
+    w: Workload,
+    domain: SchedBox,
+    top_k: List[SchedPoint],
+    kth_cost: int,
+    tree: CertTree,
+) -> bool:
+    return (
+        kth_cost > 0
+        and all(in_box(c, domain) and is_feasible(hw, w, c) and eval_cost(hw, w, c) <= kth_cost for c in top_k)
+        and verify_topk_tree(hw, w, domain, top_k, kth_cost, tree)
+    )
 
 
 def verify_cert(
@@ -1445,21 +1715,31 @@ def _valid_axis_values(w: Workload, axis: int, r: AxisRange) -> List[int]:
     return list(range(r.lo, r.hi + 1))
 
 
-def _suggest_pivot(w: Workload, axis: int, r: AxisRange) -> int:
-    """Choose a pivot in `[r.lo, r.hi - 1]` that snaps off infeasible alignment gaps in 1 step."""
-    vals = _valid_axis_values(w, axis, r)
-    if not vals:
-        return (r.lo + r.hi) // 2
-    # Snap leading infeasible gap `[r.lo, vals[0] - 1]` if present
-    if vals[0] > r.lo:
-        return vals[0] - 1
-    # Snap trailing infeasible gap `[vals[-1] + 1, r.hi]` if present
-    if vals[-1] < r.hi:
-        return vals[-1]
-    if len(vals) >= 2:
-        mid_idx = (len(vals) - 1) // 2
-        return vals[mid_idx]
-    return (r.lo + r.hi) // 2
+def _suggest_pivots(w: Workload, axis: int, raw_r: AxisRange, tight_r: AxisRange) -> List[int]:
+    """Candidate pivots in `[raw_r.lo, raw_r.hi - 1]` aligned to valid discrete values."""
+    vals = _valid_axis_values(w, axis, tight_r)
+    if len(vals) < 2:
+        if raw_r.lo < raw_r.hi:
+            return [(raw_r.lo + raw_r.hi) // 2]
+        return []
+    cand_set: List[int] = []
+    if len(vals) <= 8:
+        raw_pivs = vals[:-1]
+    else:
+        idxs = [
+            (len(vals) - 1) // 2,
+            len(vals) // 4,
+            (3 * len(vals)) // 4,
+            0,
+            len(vals) - 2,
+        ]
+        raw_pivs = [vals[i] for i in idxs]
+    for p in raw_pivs:
+        if raw_r.lo <= p < raw_r.hi and p not in cand_set:
+            cand_set.append(p)
+    if not cand_set and raw_r.lo < raw_r.hi:
+        cand_set.append((raw_r.lo + raw_r.hi) // 2)
+    return cand_set
 
 
 def _choose_split(
@@ -1471,41 +1751,48 @@ def _choose_split(
     eps_num: int,
     eps_den: int,
 ) -> Tuple[int, int]:
-    """Prunable-child-aware strong-branching axis & pivot selection.
+    """Prunable-child-aware strong-branching axis & pivot selection over `tight_box(w, b)`.
     Prioritizes splits that immediately close one or both children (via infeasibility,
-    dominance, or epsilon-LB pruning), then maximizes the tighter child lower bound."""
+    LB pruning, or dominance), then maximizes the tighter child lower bound."""
+    tb = tight_box(w, b)
     candidates: List[Tuple[Tuple[int, int, int, int], int, int]] = []
     for axis in range(6):
-        r = b.get_axis(axis)
-        if r.lo >= r.hi:
+        raw_r = b.get_axis(axis)
+        t_r = tb.get_axis(axis)
+        if raw_r.lo >= raw_r.hi or t_r.lo >= t_r.hi:
             continue
-        pivot = _suggest_pivot(w, axis, r)
-        if not (r.lo <= pivot < r.hi):
-            pivot = (r.lo + r.hi) // 2
-        left_b = b.set_axis(axis, AxisRange(r.lo, pivot))
-        right_b = b.set_axis(axis, AxisRange(pivot + 1, r.hi))
+        for pivot in _suggest_pivots(w, axis, raw_r, t_r):
+            left_b = b.set_axis(axis, AxisRange(raw_r.lo, pivot))
+            right_b = b.set_axis(axis, AxisRange(pivot + 1, raw_r.hi))
 
-        closed_l = box_all_infeasible(hw, w, left_b)
-        lb_l = 10**18 if closed_l else region_lb(hw, w, left_b)
-        if not closed_l and best is not None and best_U is not None:
-            if box_dominated_by(hw, w, best, left_b) or (eps_den * best_U <= eps_num * lb_l):
-                closed_l = True
+            closed_l = box_all_infeasible(hw, w, left_b)
+            lb_l = 10**18 if closed_l else region_lb(hw, w, left_b)
+            if not closed_l and best is not None and best_U is not None:
+                if (eps_den * best_U <= eps_num * lb_l) or box_dominated_by(hw, w, best, left_b):
+                    closed_l = True
 
-        closed_r = box_all_infeasible(hw, w, right_b)
-        lb_r = 10**18 if closed_r else region_lb(hw, w, right_b)
-        if not closed_r and best is not None and best_U is not None:
-            if box_dominated_by(hw, w, best, right_b) or (eps_den * best_U <= eps_num * lb_r):
-                closed_r = True
+            closed_r = box_all_infeasible(hw, w, right_b)
+            lb_r = 10**18 if closed_r else region_lb(hw, w, right_b)
+            if not closed_r and best is not None and best_U is not None:
+                if (eps_den * best_U <= eps_num * lb_r) or box_dominated_by(hw, w, best, right_b):
+                    closed_r = True
 
-        closed_cnt = (1 if closed_l else 0) + (1 if closed_r else 0)
-        if closed_cnt == 2:
-            score = (2, 10**18, 10**18, r.hi - r.lo)
-        elif closed_cnt == 1:
-            lb_open = lb_r if closed_l else lb_l
-            score = (1, lb_open, lb_open, r.hi - r.lo)
-        else:
-            score = (0, min(lb_l, lb_r), max(lb_l, lb_r), r.hi - r.lo)
-        candidates.append((score, axis, pivot))
+            closed_cnt = (1 if closed_l else 0) + (1 if closed_r else 0)
+            span = t_r.hi - t_r.lo
+            if closed_cnt == 2:
+                score = (2, 10**18, 10**18, span)
+            elif closed_cnt == 1:
+                lb_open = lb_r if closed_l else lb_l
+                score = (1, lb_open, lb_open, span)
+            else:
+                score = (0, min(lb_l, lb_r), max(lb_l, lb_r), span)
+            candidates.append((score, axis, pivot))
+    if not candidates:
+        for axis in range(6):
+            raw_r = b.get_axis(axis)
+            if raw_r.lo < raw_r.hi:
+                return axis, (raw_r.lo + raw_r.hi) // 2
+        raise RuntimeError(f"Cannot split singleton box {b}")
     candidates.sort(key=lambda t: t[0], reverse=True)
     _, best_axis, best_pivot = candidates[0]
     return best_axis, best_pivot
@@ -1515,8 +1802,8 @@ def _warm_start_incumbent(
     hw: HWContract, w: Workload, domain: SchedBox, max_probes: int = 729
 ) -> Tuple[Optional[SchedPoint], Optional[int], int]:
     """Fast deterministic heuristic warm-start sampling feasible schedules across the full domain
-    (up to 3 evenly-spaced valid points per axis: hi, mid, lo -> <= 729 probes).
-    Strictly uncertified; used only to seed the initial incumbent upper bound `U`."""
+    followed by deterministic coordinate-descent local polish (strictly uncertified; used only
+    to seed a tight initial incumbent upper bound `U`)."""
     axis_vals = [_valid_axis_values(w, i, domain.get_axis(i)) for i in range(6)]
     if any(len(v) == 0 for v in axis_vals):
         return None, None, 0
@@ -1547,7 +1834,7 @@ def _warm_start_incumbent(
                     for a4 in sampled_axes[4]:
                         for a5 in sampled_axes[5]:
                             if probes >= max_probes:
-                                return best, best_cost, probes
+                                break
                             probes += 1
                             pt = SchedPoint(a0, a1, a2, a3, a4, a5)
                             if is_feasible(hw, w, pt):
@@ -1555,7 +1842,51 @@ def _warm_start_incumbent(
                                 if best_cost is None or c < best_cost:
                                     best = pt
                                     best_cost = c
+
+    # Fast deterministic coordinate-descent polish around best warm-start seed
+    improved = True
+    while improved and best is not None and best_cost is not None:
+        improved = False
+        coords = list(best.coords())
+        for ax in range(6):
+            for v in axis_vals[ax]:
+                if v == coords[ax]:
+                    continue
+                c2 = list(coords)
+                c2[ax] = v
+                pt = SchedPoint(*c2)
+                probes += 1
+                if is_feasible(hw, w, pt):
+                    c = eval_cost(hw, w, pt)
+                    if c < best_cost:
+                        best = pt
+                        best_cost = c
+                        coords = c2
+                        improved = True
     return best, best_cost, probes
+
+
+def _compress_cert_tree(
+    hw: HWContract,
+    w: Workload,
+    cur_box: SchedBox,
+    L: int,
+    best: SchedPoint,
+    best_U: int,
+    eps_num: int,
+    eps_den: int,
+    tree: CertTree,
+) -> CertTree:
+    """Collapse any `Split` whose box can now be closed directly by `PruneByLB` or `PruneByDom`."""
+    if not isinstance(tree, Split):
+        return tree
+    if L <= region_lb(hw, w, cur_box):
+        return PruneByLB(cur_box)
+    if box_dominated_by(hw, w, best, cur_box):
+        return PruneByDom(cur_box, best)
+    new_l = _compress_cert_tree(hw, w, tree.left_box, L, best, best_U, eps_num, eps_den, tree.left)
+    new_r = _compress_cert_tree(hw, w, tree.right_box, L, best, best_U, eps_num, eps_den, tree.right)
+    return Split(tree.axis, tree.pivot, tree.left_box, tree.right_box, new_l, new_r)
 
 
 def _probe_box_incumbent(
@@ -1590,11 +1921,12 @@ def certify_near_optimal(
     timeout_s: float = 10.0,
     max_nodes: int = 20000,
     warm_start: bool = True,
+    max_cert_nodes: int = MAX_CERT_NODES,
 ) -> CertOptResult:
     """Run proof-producing branch-and-bound + dominance pruning to certify
-    `eps_den * U <= eps_num * L` (default 1.01x: `100 * U <= 101 * L`) with `L > 0`.
+    `eps_den * U <= eps_num * L` with `L > 0` under hard `CertTree` cap `max_cert_nodes` (default 2048).
 
-    On timeout or node-budget exhaustion, terminates honestly with
+    On timeout or node/certificate-budget exhaustion, terminates honestly with
     `status="timeout_gap_reported"` and exact achieved `(U, L, U / L)` without claiming certification.
     """
     if eps_den <= 0 or eps_num < eps_den:
@@ -1619,12 +1951,14 @@ def certify_near_optimal(
     heapq.heappush(heap, (root.lb, -domain.volume(), root.node_id, root))
 
     nodes_explored = 0
+    splits_created = 0
+    max_splits = max(0, (int(max_cert_nodes) - 1) // 2)
     pruned_lb_min: Optional[int] = None
     timed_out = False
     budget_reason = ""
 
     while heap:
-        # Check whether global min open LB already certifies 1.01x near-optimality!
+        # Check whether global min open LB already certifies optimality!
         min_open_lb = heap[0][0]
         if (
             best is not None
@@ -1632,17 +1966,17 @@ def certify_near_optimal(
             and min_open_lb > 0
             and eps_den * best_U <= eps_num * min_open_lb
         ):
-            # Close every remaining open node in the heap!
+            # Close every remaining open node in the heap (prefer fast prune_lb over prune_dom!)
             while heap:
                 _, _, _, node = heapq.heappop(heap)
                 if box_all_infeasible(hw, workload, node.box):
                     node.kind = "infeasible"
-                elif box_dominated_by(hw, workload, best, node.box):
-                    node.kind = "prune_dom"
-                    node.witness = best
-                else:
+                elif eps_den * best_U <= eps_num * node.lb:
                     node.kind = "prune_lb"
                     pruned_lb_min = node.lb if pruned_lb_min is None else min(pruned_lb_min, node.lb)
+                else:
+                    node.kind = "prune_dom"
+                    node.witness = best
             break
 
         # Check timeout or node budget before expanding next node
@@ -1666,9 +2000,10 @@ def certify_near_optimal(
         # 2. Tighten incumbent by probing representative points in this box
         best, best_U = _probe_box_incumbent(hw, workload, node.box, best, best_U)
 
-        # 3. Singleton leaf handling
-        if node.box.is_singleton():
-            pt = node.box.lo_point()
+        # 3. Singleton leaf handling (using tightened discrete bounds)
+        tb = tight_box(workload, node.box)
+        if tb.is_singleton():
+            pt = tb.lo_point()
             if is_feasible(hw, workload, pt):
                 c = eval_cost(hw, workload, pt)
                 if best_U is None or c < best_U:
@@ -1680,17 +2015,24 @@ def certify_near_optimal(
                 node.kind = "infeasible"
             continue
 
-        # 4. Sound dominance pruning (prefer structural witness dominance when valid)
+        # 4. Sound region lower bound pruning within epsilon slack (fastest for Lean kernel!)
+        if best is not None and best_U is not None and eps_den * best_U <= eps_num * node.lb:
+            node.kind = "prune_lb"
+            pruned_lb_min = node.lb if pruned_lb_min is None else min(pruned_lb_min, node.lb)
+            continue
+
+        # 5. Sound dominance pruning fallback
         if best is not None and best_U is not None and box_dominated_by(hw, workload, best, node.box):
             node.kind = "prune_dom"
             node.witness = best
             continue
 
-        # 5. Sound region lower bound pruning within epsilon slack
-        if best is not None and best_U is not None and eps_den * best_U <= eps_num * node.lb:
-            node.kind = "prune_lb"
-            pruned_lb_min = node.lb if pruned_lb_min is None else min(pruned_lb_min, node.lb)
-            continue
+        # Enforce hard MAX_CERT_NODES cap before adding a split (each split adds 2 tree nodes)
+        if splits_created >= max_splits:
+            heapq.heappush(heap, (node.lb, -node.box.volume(), node.node_id, node))
+            timed_out = True
+            budget_reason = f"max_cert_nodes={max_cert_nodes} reached"
+            break
 
         # 6. Branch via prunable-child-aware strong-branching complete partition
         axis, pivot = _choose_split(hw, workload, node.box, best, best_U, eps_num, eps_den)
@@ -1708,6 +2050,7 @@ def certify_near_optimal(
         node.pivot = pivot
         node.left = left_node
         node.right = right_node
+        splits_created += 1
 
         # Immediately classify trivially infeasible children to avoid extra heap pops
         for child in (left_node, right_node):
@@ -1813,8 +2156,9 @@ def certify_near_optimal(
             },
         )
 
-    # Case C: Certified near-optimal! Export tree and verify locally against Python mirror
-    cert_tree = root.to_cert_tree()
+    # Case C: Certified optimal / near-optimal! Export, compress, and verify locally against Python mirror
+    raw_tree = root.to_cert_tree()
+    cert_tree = _compress_cert_tree(hw, workload, domain, global_L, best, best_U, eps_num, eps_den, raw_tree)
     assert global_L > 0, f"Expected L > 0, got {global_L}"
     assert eps_den * best_U <= eps_num * global_L, (
         f"Gap invariant violated: {eps_den} * {best_U} > {eps_num} * {global_L}"
@@ -1951,18 +2295,16 @@ def verify_lean_source(
     lean_dir: Optional[Union[str, Path]] = None,
     timeout_s: float = 120.0,
 ) -> LeanVerifyResult:
-    """Independently verify a Lean 4 certificate source string using cached-env direct `lean`."""
+    """Independently verify a Lean 4 certificate source string inside `tempfile.TemporaryDirectory()`."""
     from bean_lean_runner import run_lean
 
     ldir = Path(lean_dir) if lean_dir is not None else _default_lean_dir()
 
     t0 = time.perf_counter()
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".lean", prefix="bean_cert_opt_", delete=False, encoding="utf-8"
-    ) as tf:
-        tf.write(lean_source)
-        tmp_path = tf.name
-    try:
+    with tempfile.TemporaryDirectory(prefix="bean_cert_opt_") as tmp_dir:
+        tmp_path = os.path.join(tmp_dir, "cert.lean")
+        with open(tmp_path, "w", encoding="utf-8") as tf:
+            tf.write(lean_source)
         pr = run_lean([tmp_path], ldir, timeout_s=timeout_s)
         elapsed_s = time.perf_counter() - t0
         return LeanVerifyResult(
@@ -1973,11 +2315,6 @@ def verify_lean_source(
             elapsed_s=elapsed_s,
             lean_source=lean_source,
         )
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
 
 
 def verify_lean_certificate(
@@ -1991,37 +2328,14 @@ def verify_lean_certificate(
     return verify_lean_source(lean_src, lean_dir=lean_dir, timeout_s=timeout_s)
 
 
-def certify_workload_near_optimal(
-    workload_kind: str,
-    hw_name: str = "rtx3090",
+def _build_workload_and_domain(
+    workload_or_kind: Union[str, Workload],
+    hw: HWContract,
     dims: Optional[Dict[str, int]] = None,
-    eps_num: int = 101,
-    eps_den: int = 100,
-    verify_lean: bool = False,
-    timeout_s: float = 10.0,
+    domain: Optional[SchedBox] = None,
     mega_envelope: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """Run proof-producing `CertifiedOpt` near-optimality search and optional Lean 4 verification.
-
-    When `mega_envelope` (`MegaEnvelope`) is supplied, constrains the hardware contract
-    and schedule search domain to match the uniform megakernel CTA geometry, SMEM ceiling,
-    and register budget (`block_threads`, `max_smem_bytes`, `max_regs`).
-    """
-    hw_map = {
-        "rtx3090": hw_rtx3090,
-        "rtx4080super": hw_rtx4080_super,
-        "rtx5070": hw_rtx5070,
-        "h100": hw_h100,
-        "b200": hw_b200,
-        "mi300x": hw_mi300x,
-        "gtx1070ti": hw_gtx1070ti,
-    }
-    hw_key = (hw_name or "").strip().lower()
-    if hw_key not in hw_map:
-        raise ValueError(
-            f"Unknown hw_name {hw_name!r}; expected one of {sorted(hw_map)}"
-        )
-    hw = hw_map[hw_key]()
+) -> Tuple[HWContract, Workload, SchedBox]:
+    """Resolve `(hw, workload, domain)` from a workload kind string or `Workload` instance."""
     if mega_envelope is not None:
         env_thr = max(hw.warp_size, int(mega_envelope.block_threads))
         env_warps = max(1, env_thr // max(1, hw.warp_size))
@@ -2033,19 +2347,25 @@ def certify_workload_near_optimal(
             max_regs_per_thread=min(hw.max_regs_per_thread, int(mega_envelope.max_regs)),
         )
     d = dims or {}
-    if workload_kind == "reduction":
+    if isinstance(workload_or_kind, Workload):
+        wl = workload_or_kind
+        if domain is not None:
+            dom = domain
+        elif wl.kind == WORKLOAD_REDUCTION:
+            dom = default_reduction_domain()
+            if wl.fp8_elems_per_16b > 8:
+                dom = replace(dom, r0=AxisRange(1, 16))
+        elif wl.kind == WORKLOAD_GEMM:
+            dom = default_gemm_domain()
+        else:
+            dom = default_attention_domain(head_dim=max(16, wl.dim3))
+    elif workload_or_kind == "reduction":
         wl = reduction_workload(rows=int(d.get("rows", 1)), cols=int(d.get("cols", 1024 * 1024)))
-        dom = default_reduction_domain()
-        if mega_envelope is not None:
-            thr = int(mega_envelope.block_threads)
-            dom = replace(dom, r1=AxisRange(thr, thr))
-    elif workload_kind == "gemm":
+        dom = domain if domain is not None else default_reduction_domain()
+    elif workload_or_kind == "gemm":
         wl = gemm_workload(m=int(d.get("M", 2048)), n=int(d.get("N", 2048)), k=int(d.get("K", 2048)))
-        dom = default_gemm_domain()
-        if mega_envelope is not None:
-            env_warps = max(1, int(mega_envelope.block_threads) // max(1, hw.warp_size))
-            dom = replace(dom, r4=AxisRange(env_warps, env_warps))
-    elif workload_kind == "attention":
+        dom = domain if domain is not None else default_gemm_domain()
+    elif workload_or_kind == "attention":
         hd = int(d.get("D", 64))
         wl = attention_workload(
             batch_heads=int(d.get("BH", 32)),
@@ -2053,25 +2373,1147 @@ def certify_workload_near_optimal(
             seq_kv=int(d.get("M", 1024)),
             head_dim=hd,
         )
-        dom = default_attention_domain(head_dim=hd)
-        if mega_envelope is not None:
+        dom = domain if domain is not None else default_attention_domain(head_dim=hd)
+    else:
+        raise ValueError(
+            f"Unsupported workload_kind {workload_or_kind!r}; expected reduction|gemm|attention or Workload"
+        )
+
+    if mega_envelope is not None:
+        if wl.kind == WORKLOAD_REDUCTION:
+            thr = int(mega_envelope.block_threads)
+            dom = replace(dom, r1=AxisRange(thr, thr))
+        elif wl.kind == WORKLOAD_GEMM:
+            env_warps = max(1, int(mega_envelope.block_threads) // max(1, hw.warp_size))
+            dom = replace(dom, r4=AxisRange(env_warps, env_warps))
+        elif wl.kind == WORKLOAD_ATTENTION:
             env_warps = max(1, int(mega_envelope.block_threads) // max(1, hw.warp_size))
             dom = replace(dom, r3=AxisRange(env_warps, env_warps))
-    else:
-        raise ValueError(f"Unsupported workload_kind {workload_kind!r}; expected reduction|gemm|attention")
+    return hw, wl, dom
 
-    res = certify_near_optimal(hw, wl, dom, eps_num=eps_num, eps_den=eps_den, timeout_s=timeout_s)
+
+def certify_workload_near_optimal(
+    workload_kind: Union[str, Workload],
+    hw_name: str = "rtx3090",
+    dims: Optional[Dict[str, int]] = None,
+    eps_num: int = 1,
+    eps_den: int = 1,
+    verify_lean: bool = False,
+    timeout_s: float = 10.0,
+    mega_envelope: Optional[Any] = None,
+    domain: Optional[SchedBox] = None,
+    max_cert_nodes: int = MAX_CERT_NODES,
+) -> Dict[str, Any]:
+    """Run proof-producing `CertifiedOpt v2` search (exact `1.00x` by default; `eps_num=101, eps_den=100`
+    supported for backward compatibility) and optional Lean 4 kernel verification.
+
+    When `mega_envelope` (`MegaEnvelope`) is supplied, constrains the hardware contract
+    and schedule search domain to match the uniform megakernel CTA geometry, SMEM ceiling,
+    and register budget (`block_threads`, `max_smem_bytes`, `max_regs`).
+    """
+    hw0 = resolve_hw_contract(hw_name)
+    hw, wl, dom = _build_workload_and_domain(
+        workload_kind, hw0, dims=dims, domain=domain, mega_envelope=mega_envelope
+    )
+    res = certify_near_optimal(
+        hw,
+        wl,
+        dom,
+        eps_num=eps_num,
+        eps_den=eps_den,
+        timeout_s=timeout_s,
+        max_cert_nodes=max_cert_nodes,
+    )
     lean_ok: Optional[bool] = None
+    lean_elapsed_s: Optional[float] = None
     if verify_lean and res.certified:
-        lean_ok = verify_lean_certificate(res, f"cert_{workload_kind}").ok
+        lv = verify_lean_certificate(res, f"cert_{wl.kind}")
+        lean_ok = lv.ok
+        lean_elapsed_s = lv.elapsed_s
     return {
         "status": res.status,
         "certified": res.certified,
         "lean_verified": lean_ok,
+        "lean_elapsed_s": lean_elapsed_s,
         "upper_bound_U": res.upper_bound_U,
         "lower_bound_L": res.lower_bound_L,
+        "eps_num": eps_num,
+        "eps_den": eps_den,
         "achieved_ratio": res.achieved_ratio,
         "nodes_explored": res.nodes_explored,
+        "tree_nodes": res.leaf_counts.get("total", 0),
         "best_schedule": res.best_schedule,
         "evidence_kind": "certified_model_bound" if res.certified else "analytical_estimate",
+        "result": res,
     }
+
+
+def certify_schedule_ir_exact_1x(
+    workload_kind: Union[str, Workload],
+    hw_name: str = "rtx3090",
+    dims: Optional[Dict[str, int]] = None,
+    *,
+    domain: Optional[SchedBox] = None,
+    verify_lean: bool = True,
+    timeout_s: float = 10.0,
+    max_cert_nodes: int = MAX_CERT_NODES,
+    mega_envelope: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Certify exact `1.00x` (`eps_num=1, eps_den=1`) ScheduleIR optimality in Lean 4."""
+    return certify_workload_near_optimal(
+        workload_kind=workload_kind,
+        hw_name=hw_name,
+        dims=dims,
+        eps_num=1,
+        eps_den=1,
+        verify_lean=verify_lean,
+        timeout_s=timeout_s,
+        mega_envelope=mega_envelope,
+        domain=domain,
+        max_cert_nodes=max_cert_nodes,
+    )
+
+
+# =============================================================================
+# 7. Certified Top-k Prune-and-Measure (`verifyTopKCert_sound`, Bean v0.5)
+# =============================================================================
+
+def export_lean_topk_certificate(
+    hw: HWContract,
+    workload: Workload,
+    domain: SchedBox,
+    top_k: List[SchedPoint],
+    kth_cost: int,
+    tree: CertTree,
+    theorem_name: str,
+) -> str:
+    """Generate a standalone Lean 4 Top-k Prune-and-Measure proof certificate checked via
+    `by decide` and `Bean.Verified.CertifiedOpt.verifyTopKCert_sound`."""
+    safe_ns = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in theorem_name)
+    topk_lean = "[" + ", ".join(c.to_lean() for c in top_k) + "]"
+    return (
+        "import Bean.Verified.CertifiedOpt\n\n"
+        "open Bean.Verified.CertifiedOpt\n\n"
+        f"namespace Bean.CertTopK.{safe_ns}\n\n"
+        f"def hw : HWContract := {hw.to_lean()}\n"
+        f"def wl : Workload := {workload.to_lean()}\n"
+        f"def dom : SchedBox := {domain.to_lean()}\n"
+        f"def topK : List SchedPoint := {topk_lean}\n"
+        f"def kthCost : Nat := {kth_cost}\n\n"
+        f"def tree : CertTree :=\n  {tree.to_lean()}\n\n"
+        f"theorem {safe_ns}_topk_cert :\n"
+        "    verifyTopKCert hw wl dom topK kthCost tree = true := by\n"
+        "  decide\n\n"
+        f"theorem {safe_ns}_topk_sound :\n"
+        "    (∀ c ∈ topK, inBox c dom = true ∧ isFeasible hw wl c = true ∧ evalCost hw wl c ≤ kthCost) ∧\n"
+        "    (∀ s, inBox s dom = true → isFeasible hw wl s = true → s ∉ topK →\n"
+        "      kthCost ≤ evalCost hw wl s) :=\n"
+        f"  verifyTopKCert_sound hw wl dom topK kthCost tree {safe_ns}_topk_cert\n\n"
+        f"end Bean.CertTopK.{safe_ns}\n"
+    )
+
+
+def _compress_topk_tree(
+    hw: HWContract,
+    w: Workload,
+    cur_box: SchedBox,
+    kth_cost: int,
+    tree: CertTree,
+) -> CertTree:
+    if not isinstance(tree, Split):
+        return tree
+    if kth_cost <= region_lb(hw, w, cur_box):
+        return PruneByLB(cur_box)
+    new_l = _compress_topk_tree(hw, w, tree.left_box, kth_cost, tree.left)
+    new_r = _compress_topk_tree(hw, w, tree.right_box, kth_cost, tree.right)
+    return Split(tree.axis, tree.pivot, tree.left_box, tree.right_box, new_l, new_r)
+
+
+def certify_topk_schedules(
+    workload: Union[str, Workload],
+    hw_name: str = "rtx3090",
+    *,
+    k: int = 8,
+    dims: Optional[Dict[str, int]] = None,
+    domain: Optional[SchedBox] = None,
+    verify_lean: bool = True,
+    timeout_s: float = 10.0,
+    max_cert_nodes: int = MAX_CERT_NODES,
+    mega_envelope: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Prune the discrete schedule lattice down to a mathematically certified top-`k` set
+    under hard `CertTree` cap `max_cert_nodes` (default `MAX_CERT_NODES = 2048`), optionally
+    checked by Lean 4's kernel via `Bean.Verified.CertifiedOpt.verifyTopKCert_sound`."""
+    if k <= 0:
+        raise ValueError(f"k must be >= 1, got {k}")
+    t0 = time.perf_counter()
+    hw0 = resolve_hw_contract(hw_name)
+    hw, wl, dom = _build_workload_and_domain(
+        workload, hw0, dims=dims, domain=domain, mega_envelope=mega_envelope
+    )
+
+    # Maintain top-k distinct feasible points as sorted list of (cost, coords, SchedPoint)
+    topk_map: Dict[Tuple[int, int, int, int, int, int], Tuple[int, SchedPoint]] = {}
+
+    def _consider(pt: SchedPoint) -> None:
+        if not in_box(pt, dom) or not is_feasible(hw, wl, pt):
+            return
+        key = pt.coords()
+        if key in topk_map:
+            return
+        c = eval_cost(hw, wl, pt)
+        if len(topk_map) < k:
+            topk_map[key] = (c, pt)
+            return
+        worst_key = max(topk_map.keys(), key=lambda kk: (topk_map[kk][0], kk))
+        if (c, key) < (topk_map[worst_key][0], worst_key):
+            del topk_map[worst_key]
+            topk_map[key] = (c, pt)
+
+    def _kth_cost() -> Optional[int]:
+        if len(topk_map) < k:
+            return None
+        return max(v[0] for v in topk_map.values())
+
+    def _best_cost() -> Optional[int]:
+        if not topk_map:
+            return None
+        return min(v[0] for v in topk_map.values())
+
+    # Warm-start top-k via sampling + coordinate neighborhood around best seed
+    ws_best, _, _ = _warm_start_incumbent(hw, wl, dom)
+    axis_vals = [_valid_axis_values(wl, i, dom.get_axis(i)) for i in range(6)]
+    if ws_best is not None:
+        _consider(ws_best)
+        base_coords = list(ws_best.coords())
+        for ax in range(6):
+            for v in axis_vals[ax]:
+                c2 = list(base_coords)
+                c2[ax] = v
+                _consider(SchedPoint(*c2))
+
+    next_id = 0
+    root_lb = region_lb(hw, wl, dom)
+    root = _BBNode(dom, root_lb, next_id)
+    next_id += 1
+
+    heap: List[Tuple[int, int, int, _BBNode]] = []
+    heapq.heappush(heap, (root.lb, -dom.volume(), root.node_id, root))
+
+    nodes_explored = 0
+    splits_created = 0
+    max_splits = max(0, (int(max_cert_nodes) - 1) // 2)
+    timed_out = False
+    budget_reason = ""
+
+    while heap:
+        kc = _kth_cost()
+        if kc is not None and heap[0][0] >= kc:
+            while heap:
+                _, _, _, node = heapq.heappop(heap)
+                if box_all_infeasible(hw, wl, node.box):
+                    node.kind = "infeasible"
+                else:
+                    node.kind = "prune_lb"
+            break
+
+        if (time.perf_counter() - t0) >= timeout_s:
+            timed_out = True
+            budget_reason = f"timeout_s={timeout_s} reached"
+            break
+
+        _, _, _, node = heapq.heappop(heap)
+        nodes_explored += 1
+
+        if box_all_infeasible(hw, wl, node.box):
+            node.kind = "infeasible"
+            continue
+
+        # Probe representative points inside box to populate top-k
+        bvals = [_valid_axis_values(wl, i, tight_box(wl, node.box).get_axis(i)) for i in range(6)]
+        if all(bvals):
+            for coords in (
+                tuple(v[0] for v in bvals),
+                tuple(v[-1] for v in bvals),
+                tuple(v[len(v) // 2] for v in bvals),
+            ):
+                _consider(SchedPoint(*coords))
+
+        tb = tight_box(wl, node.box)
+        if tb.is_singleton():
+            pt = tb.lo_point()
+            if is_feasible(hw, wl, pt):
+                _consider(pt)
+                node.kind = "feasible"
+                node.witness = pt
+            else:
+                node.kind = "infeasible"
+            continue
+
+        kc = _kth_cost()
+        if kc is not None and node.lb >= kc:
+            node.kind = "prune_lb"
+            continue
+
+        if splits_created >= max_splits:
+            heapq.heappush(heap, (node.lb, -node.box.volume(), node.node_id, node))
+            timed_out = True
+            budget_reason = f"max_cert_nodes={max_cert_nodes} reached"
+            break
+
+        # Choose split minimizing remaining open frontier relative to kth_cost (or best_cost)
+        ref_pt = min(topk_map.values(), key=lambda x: x[0])[1] if topk_map else None
+        ref_cost = kc if kc is not None else _best_cost()
+        axis, pivot = _choose_split(hw, wl, node.box, ref_pt, ref_cost, 1, 1)
+        r = node.box.get_axis(axis)
+        left_box = node.box.set_axis(axis, AxisRange(r.lo, pivot))
+        right_box = node.box.set_axis(axis, AxisRange(pivot + 1, r.hi))
+
+        left_node = _BBNode(left_box, region_lb(hw, wl, left_box), next_id)
+        next_id += 1
+        right_node = _BBNode(right_box, region_lb(hw, wl, right_box), next_id)
+        next_id += 1
+
+        node.kind = "split"
+        node.axis = axis
+        node.pivot = pivot
+        node.left = left_node
+        node.right = right_node
+        splits_created += 1
+
+        for child in (left_node, right_node):
+            if box_all_infeasible(hw, wl, child.box):
+                child.kind = "infeasible"
+            else:
+                heapq.heappush(heap, (child.lb, -child.box.volume(), child.node_id, child))
+
+    elapsed_s = time.perf_counter() - t0
+    sorted_items = sorted(topk_map.values(), key=lambda x: (x[0], x[1].coords()))
+    top_k_pts = [pt for _, pt in sorted_items]
+    top_k_costs = [c for c, _ in sorted_items]
+    best_ub = top_k_costs[0] if top_k_costs else None
+    kth_cost = top_k_costs[-1] if top_k_costs else 0
+    open_min_lb = min((e[0] for e in heap), default=(kth_cost if kth_cost > 0 else root_lb))
+    best_lb = min(open_min_lb, best_ub) if best_ub is not None else open_min_lb
+
+    if timed_out:
+        ratio = (best_ub / best_lb) if (best_ub is not None and best_lb > 0) else None
+        return {
+            "status": "timeout_gap_reported",
+            "certified": False,
+            "lean_verified": False,
+            "lean_elapsed_s": None,
+            "reason": budget_reason,
+            "k": k,
+            "top_k": top_k_pts,
+            "top_k_costs": top_k_costs,
+            "best_schedule": top_k_pts[0] if top_k_pts else None,
+            "best_cost": best_ub,
+            "kth_cost": kth_cost,
+            "lower_bound_L": best_lb,
+            "upper_bound_U": best_ub,
+            "achieved_ratio": ratio,
+            "nodes_explored": nodes_explored,
+            "tree_nodes": 2 * splits_created + 1,
+            "elapsed_s": elapsed_s,
+            "hw": hw,
+            "workload": wl,
+            "domain": dom,
+            "cert_tree": None,
+        }
+
+    if not top_k_pts:
+        return {
+            "status": "infeasible",
+            "certified": False,
+            "lean_verified": False,
+            "lean_elapsed_s": None,
+            "k": k,
+            "top_k": [],
+            "top_k_costs": [],
+            "best_schedule": None,
+            "best_cost": None,
+            "kth_cost": 0,
+            "lower_bound_L": root_lb,
+            "upper_bound_U": None,
+            "achieved_ratio": None,
+            "nodes_explored": nodes_explored,
+            "tree_nodes": 0,
+            "elapsed_s": elapsed_s,
+            "hw": hw,
+            "workload": wl,
+            "domain": dom,
+            "cert_tree": None,
+        }
+
+    raw_tree = root.to_cert_tree()
+    cert_tree = _compress_topk_tree(hw, wl, dom, kth_cost, raw_tree)
+    assert verify_topk_cert(hw, wl, dom, top_k_pts, kth_cost, cert_tree), (
+        "Internal error: emitted Top-k certificate failed Python mirror verifier!"
+    )
+    leaf_counts = count_tree_nodes(cert_tree)
+
+    lean_ok: Optional[bool] = None
+    lean_elapsed_s: Optional[float] = None
+    if verify_lean:
+        lean_src = export_lean_topk_certificate(
+            hw, wl, dom, top_k_pts, kth_cost, cert_tree, f"topk_{wl.kind}_k{k}"
+        )
+        lv = verify_lean_source(lean_src)
+        lean_ok = lv.ok
+        lean_elapsed_s = lv.elapsed_s
+
+    return {
+        "status": "certified",
+        "certified": True,
+        "lean_verified": bool(lean_ok) if verify_lean else None,
+        "lean_elapsed_s": lean_elapsed_s,
+        "k": k,
+        "top_k": top_k_pts,
+        "top_k_costs": top_k_costs,
+        "best_schedule": top_k_pts[0],
+        "best_cost": best_ub,
+        "kth_cost": kth_cost,
+        "lower_bound_L": best_ub,
+        "upper_bound_U": best_ub,
+        "achieved_ratio": 1.0,
+        "nodes_explored": nodes_explored,
+        "tree_nodes": leaf_counts["total"],
+        "leaf_counts": leaf_counts,
+        "elapsed_s": elapsed_s,
+        "hw": hw,
+        "workload": wl,
+        "domain": dom,
+        "cert_tree": cert_tree,
+    }
+
+
+# =============================================================================
+# 8. Exact 1.00x MegaGraph Fusion-Cut Optimality (`Bean.Verified.MegaOpt`)
+# =============================================================================
+
+@dataclass(frozen=True)
+class MegaOptGraph:
+    num_nodes: int
+    edges: Tuple[Tuple[int, int], ...]
+    is_extern: Tuple[bool, ...]
+    smem_bytes: Tuple[int, ...]
+    reg_est: Tuple[int, ...]
+    output_bytes: Tuple[int, ...]
+
+    def to_lean(self) -> str:
+        edges_s = "[" + ", ".join(f"({u}, {v})" for u, v in self.edges) + "]"
+        ext_s = "[" + ", ".join("true" if b else "false" for b in self.is_extern) + "]"
+        sm_s = "[" + ", ".join(str(int(x)) for x in self.smem_bytes) + "]"
+        rg_s = "[" + ", ".join(str(int(x)) for x in self.reg_est) + "]"
+        ob_s = "[" + ", ".join(str(int(x)) for x in self.output_bytes) + "]"
+        return (
+            "{ "
+            f"numNodes := {self.num_nodes}, "
+            f"edges := {edges_s}, "
+            f"isExtern := {ext_s}, "
+            f"smemBytes := {sm_s}, "
+            f"regEst := {rg_s}, "
+            f"outputBytes := {ob_s}"
+            " }"
+        )
+
+
+@dataclass(frozen=True)
+class MegaCostParams:
+    hbm_byte_weight: int
+    kernel_launch_penalty: int
+    persistent_barrier_penalty: int
+    smem_cap_bytes: int
+    reg_cap: int
+
+    def to_lean(self) -> str:
+        return (
+            "{ "
+            f"hbmByteWeight := {self.hbm_byte_weight}, "
+            f"kernelLaunchPenalty := {self.kernel_launch_penalty}, "
+            f"persistentBarrierPenalty := {self.persistent_barrier_penalty}, "
+            f"smemCapBytes := {self.smem_cap_bytes}, "
+            f"regCap := {self.reg_cap}"
+            " }"
+        )
+
+
+@dataclass(frozen=True)
+class MegaPartition:
+    seg_of: Tuple[int, ...]
+    num_segs: int
+
+    def to_lean(self) -> str:
+        seg_s = "[" + ", ".join(str(int(s)) for s in self.seg_of) + "]"
+        return f"{{ segOf := {seg_s}, numSegs := {self.num_segs} }}"
+
+
+@dataclass(frozen=True)
+class MegaLeafPrune:
+    def to_lean(self) -> str:
+        return "MegaCertTree.leafPrune"
+
+
+@dataclass(frozen=True)
+class MegaLeafInfeasible:
+    def to_lean(self) -> str:
+        return "MegaCertTree.leafInfeasible"
+
+
+@dataclass(frozen=True)
+class MegaLeafComplete:
+    def to_lean(self) -> str:
+        return "MegaCertTree.leafComplete"
+
+
+@dataclass(frozen=True)
+class MegaBranch:
+    cutoff: int
+    children: Tuple["MegaCertTree", ...]
+
+    def to_lean(self) -> str:
+        ch_s = "[" + ", ".join(c.to_lean() for c in self.children) + "]"
+        return f"MegaCertTree.branch {self.cutoff} {ch_s}"
+
+
+MegaCertTree = Union[MegaLeafPrune, MegaLeafInfeasible, MegaLeafComplete, MegaBranch]
+
+
+def _mega_get_nat(xs: Sequence[int], i: int) -> int:
+    return xs[i] if 0 <= i < len(xs) else 0
+
+
+def _mega_get_bool(xs: Sequence[bool], i: int) -> bool:
+    return bool(xs[i]) if 0 <= i < len(xs) else False
+
+
+def mega_seg_smem(g: MegaOptGraph, seg_of: Sequence[int], s: int) -> int:
+    return sum(_mega_get_nat(g.smem_bytes, i) for i in range(len(seg_of)) if _mega_get_nat(seg_of, i) == s)
+
+
+def mega_seg_max_reg(g: MegaOptGraph, seg_of: Sequence[int], s: int) -> int:
+    acc = 0
+    for i in range(len(seg_of)):
+        if _mega_get_nat(seg_of, i) == s:
+            r = _mega_get_nat(g.reg_est, i)
+            if r > acc:
+                acc = r
+    return acc
+
+
+def mega_extern_isolated(g: MegaOptGraph, seg_of: Sequence[int]) -> bool:
+    for u in range(g.num_nodes):
+        if _mega_get_bool(g.is_extern, u):
+            su = _mega_get_nat(seg_of, u)
+            for v in range(g.num_nodes):
+                if u != v and su == _mega_get_nat(seg_of, v):
+                    return False
+    return True
+
+
+def valid_mega_partition(g: MegaOptGraph, params: MegaCostParams, p: MegaPartition) -> bool:
+    if g.num_nodes > 64 or len(p.seg_of) != g.num_nodes:
+        return False
+    if g.num_nodes == 0:
+        if p.num_segs != 0:
+            return False
+    else:
+        if not (0 < p.num_segs <= g.num_nodes):
+            return False
+    if any(s >= p.num_segs or s < 0 for s in p.seg_of):
+        return False
+    for u, v in g.edges:
+        if _mega_get_nat(p.seg_of, u) > _mega_get_nat(p.seg_of, v):
+            return False
+    if not mega_extern_isolated(g, p.seg_of):
+        return False
+    for s in range(p.num_segs):
+        if mega_seg_smem(g, p.seg_of, s) > params.smem_cap_bytes:
+            return False
+        if mega_seg_max_reg(g, p.seg_of, s) > params.reg_cap:
+            return False
+    return True
+
+
+def mega_seg_launch_cost(params: MegaCostParams, num_segs: int) -> int:
+    if num_segs <= 0:
+        return 0
+    return num_segs * params.kernel_launch_penalty + (num_segs - 1) * params.persistent_barrier_penalty
+
+
+def eval_mega_cost(g: MegaOptGraph, params: MegaCostParams, p: MegaPartition) -> int:
+    cut_cost = 0
+    for u, v in g.edges:
+        if _mega_get_nat(p.seg_of, u) < _mega_get_nat(p.seg_of, v):
+            cut_cost += params.hbm_byte_weight * 2 * _mega_get_nat(g.output_bytes, u)
+    return cut_cost + mega_seg_launch_cost(params, p.num_segs)
+
+
+def mega_max_seg_plus1(pi: Sequence[int]) -> int:
+    return max((s + 1 for s in pi), default=0)
+
+
+def mega_min_complete_segs(g: MegaOptGraph, pi: Sequence[int]) -> int:
+    if g.num_nodes == 0:
+        return 0
+    return max(1, mega_max_seg_plus1(pi))
+
+
+def mega_min_segs_lb(g: MegaOptGraph, pi: Sequence[int]) -> int:
+    base = 0 if g.num_nodes == 0 else 1
+    uniq = len(set(pi))
+    rem_ext = sum(1 for i in range(len(pi), g.num_nodes) if _mega_get_bool(g.is_extern, i))
+    return max(base, mega_max_seg_plus1(pi), uniq + rem_ext)
+
+
+def mega_total_cut_lb(g: MegaOptGraph, params: MegaCostParams, pi: Sequence[int]) -> int:
+    n_pi = len(pi)
+    total = 0
+    for u, v in g.edges:
+        committed = (u < n_pi and v < n_pi and _mega_get_nat(pi, u) < _mega_get_nat(pi, v))
+        unavoidable = (
+            u < g.num_nodes
+            and v < g.num_nodes
+            and u != v
+            and (_mega_get_bool(g.is_extern, u) or _mega_get_bool(g.is_extern, v))
+        )
+        if committed or unavoidable:
+            total += params.hbm_byte_weight * 2 * _mega_get_nat(g.output_bytes, u)
+    return total
+
+
+def mega_lower_bound(g: MegaOptGraph, params: MegaCostParams, pi: Sequence[int]) -> int:
+    return mega_total_cut_lb(g, params, pi) + mega_seg_launch_cost(params, mega_min_segs_lb(g, pi))
+
+
+def mega_lower_bound_with_min_segs(
+    g: MegaOptGraph, params: MegaCostParams, pi: Sequence[int], min_segs_floor: int
+) -> int:
+    return mega_total_cut_lb(g, params, pi) + mega_seg_launch_cost(
+        params, max(mega_min_segs_lb(g, pi), min_segs_floor)
+    )
+
+
+def mega_partial_infeasible(g: MegaOptGraph, params: MegaCostParams, pi: Sequence[int]) -> bool:
+    if g.num_nodes > 64 or len(pi) > g.num_nodes:
+        return True
+    if any(s >= g.num_nodes or s < 0 for s in pi):
+        return True
+    n_pi = len(pi)
+    for u, v in g.edges:
+        if u < n_pi and v < n_pi and pi[v] < pi[u]:
+            return True
+    for u in range(n_pi):
+        if _mega_get_bool(g.is_extern, u):
+            for v in range(n_pi):
+                if u != v and pi[u] == pi[v]:
+                    return True
+    for s in set(pi):
+        if mega_seg_smem(g, pi, s) > params.smem_cap_bytes:
+            return True
+        if mega_seg_max_reg(g, pi, s) > params.reg_cap:
+            return True
+    return False
+
+
+def verify_mega_tree(
+    g: MegaOptGraph,
+    params: MegaCostParams,
+    best: MegaPartition,
+    eps_num: int,
+    eps_den: int,
+    pi: Tuple[int, ...],
+    tree: MegaCertTree,
+) -> bool:
+    best_cost = eval_mega_cost(g, params, best)
+    if isinstance(tree, MegaLeafPrune):
+        return eps_den * best_cost <= eps_num * mega_lower_bound(g, params, pi)
+    if isinstance(tree, MegaLeafInfeasible):
+        return mega_partial_infeasible(g, params, pi)
+    if isinstance(tree, MegaLeafComplete):
+        if len(pi) != g.num_nodes:
+            return False
+        p_min = MegaPartition(pi, mega_min_complete_segs(g, pi))
+        return (not valid_mega_partition(g, params, p_min)) or (
+            eps_den * best_cost <= eps_num * eval_mega_cost(g, params, p_min)
+        )
+    if isinstance(tree, MegaBranch):
+        if not (len(pi) < g.num_nodes and len(tree.children) == tree.cutoff):
+            return False
+        tail_ok = (tree.cutoff >= g.num_nodes) or (
+            eps_den * best_cost <= eps_num * mega_lower_bound_with_min_segs(g, params, pi, tree.cutoff + 1)
+        )
+        if not tail_ok:
+            return False
+        return all(
+            verify_mega_tree(g, params, best, eps_num, eps_den, pi + (idx,), ch)
+            for idx, ch in enumerate(tree.children)
+        )
+    return False
+
+
+def verify_mega_cert(
+    g: MegaOptGraph,
+    params: MegaCostParams,
+    best: MegaPartition,
+    eps_num: int,
+    eps_den: int,
+    tree: MegaCertTree,
+) -> bool:
+    return (
+        eps_den > 0
+        and eps_den <= eps_num
+        and valid_mega_partition(g, params, best)
+        and verify_mega_tree(g, params, best, eps_num, eps_den, (), tree)
+    )
+
+
+def count_mega_tree_nodes(tree: MegaCertTree) -> int:
+    if isinstance(tree, MegaBranch):
+        return 1 + sum(count_mega_tree_nodes(c) for c in tree.children)
+    return 1
+
+
+def export_lean_mega_certificate(
+    g: MegaOptGraph,
+    params: MegaCostParams,
+    best: MegaPartition,
+    eps_num: int,
+    eps_den: int,
+    tree: MegaCertTree,
+    theorem_name: str,
+) -> str:
+    """Generate a standalone Lean 4 MegaGraph fusion-cut optimality certificate checked via
+    `by decide` and `Bean.Verified.MegaOpt.verifyMegaCert_sound`."""
+    safe_ns = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in theorem_name)
+    return (
+        "import Bean.Verified.MegaOpt\n\n"
+        "open Bean.Verified.MegaOpt\n\n"
+        f"namespace Bean.CertMega.{safe_ns}\n\n"
+        f"def g : MegaOptGraph := {g.to_lean()}\n"
+        f"def params : MegaCostParams := {params.to_lean()}\n"
+        f"def best : MegaPartition := {best.to_lean()}\n"
+        f"def epsNum : Nat := {eps_num}\n"
+        f"def epsDen : Nat := {eps_den}\n\n"
+        f"def tree : MegaCertTree :=\n  {tree.to_lean()}\n\n"
+        f"theorem {safe_ns}_mega_cert :\n"
+        "    verifyMegaCert g params best epsNum epsDen tree = true := by\n"
+        "  decide\n\n"
+        f"theorem {safe_ns}_mega_optimal :\n"
+        "    ValidPartition g params best = true ∧\n"
+        "    ∀ p, ValidPartition g params p = true →\n"
+        "      epsDen * evalMegaCost g params best ≤ epsNum * evalMegaCost g params p :=\n"
+        f"  verifyMegaCert_sound g params best epsNum epsDen tree {safe_ns}_mega_cert\n\n"
+        f"end Bean.CertMega.{safe_ns}\n"
+    )
+
+
+def _greedy_mega_candidates(g: MegaOptGraph, params: MegaCostParams) -> List[MegaPartition]:
+    """Generate fast valid candidate partitions (1-seg fused, SMEM-greedy, extern-slot, all-singleton)."""
+    n = g.num_nodes
+    if n == 0:
+        return [MegaPartition((), 0)]
+    cands: List[MegaPartition] = []
+
+    # 1. All fused into 1 segment
+    p1 = MegaPartition(tuple(0 for _ in range(n)), 1)
+    if valid_mega_partition(g, params, p1):
+        cands.append(p1)
+
+    # 2. All singletons [0, 1, ..., n-1]
+    p_all = MegaPartition(tuple(range(n)), n)
+    if valid_mega_partition(g, params, p_all):
+        cands.append(p_all)
+
+    # 3. Greedy topological packing respecting externs, edges, SMEM & reg caps
+    preds: List[List[int]] = [[] for _ in range(n)]
+    for u, v in g.edges:
+        if 0 <= u < n and 0 <= v < n and u != v:
+            preds[v].append(u)
+
+    seg_of: List[int] = []
+    seg_smem_acc: List[int] = []
+    seg_reg_acc: List[int] = []
+    seg_is_ext: List[bool] = []
+    for i in range(n):
+        min_s = max((seg_of[u] for u in preds[i] if u < i), default=0)
+        is_ext = _mega_get_bool(g.is_extern, i)
+        sm = _mega_get_nat(g.smem_bytes, i)
+        rg = _mega_get_nat(g.reg_est, i)
+        placed = -1
+        if not is_ext:
+            # Prefer latest existing compatible segment >= min_s (or earliest >= min_s)
+            for s in range(len(seg_smem_acc) - 1, min_s - 1, -1):
+                if (
+                    not seg_is_ext[s]
+                    and seg_smem_acc[s] + sm <= params.smem_cap_bytes
+                    and max(seg_reg_acc[s], rg) <= params.reg_cap
+                ):
+                    placed = s
+                    break
+        if placed == -1:
+            placed = max(len(seg_smem_acc), min_s)
+            while len(seg_smem_acc) <= placed:
+                seg_smem_acc.append(0)
+                seg_reg_acc.append(0)
+                seg_is_ext.append(False)
+        seg_of.append(placed)
+        seg_smem_acc[placed] += sm
+        seg_reg_acc[placed] = max(seg_reg_acc[placed], rg)
+        if is_ext:
+            seg_is_ext[placed] = True
+    p_greedy = MegaPartition(tuple(seg_of), max(1, max(seg_of) + 1))
+    if valid_mega_partition(g, params, p_greedy):
+        cands.append(p_greedy)
+
+    return cands
+
+
+def certify_mega_opt(
+    g: MegaOptGraph,
+    params: MegaCostParams,
+    *,
+    eps_num: int = 1,
+    eps_den: int = 1,
+    verify_in_lean: bool = True,
+    max_cert_nodes: int = MAX_CERT_NODES,
+    timeout_s: float = 10.0,
+    theorem_name: str = "mega_fusion_cut",
+) -> Dict[str, Any]:
+    """Certify exact `1.00x` (or `eps_num/eps_den`) MegaGraph fusion-cut optimality under
+    hard `MegaCertTree` cap `max_cert_nodes` (default `MAX_CERT_NODES = 2048`)."""
+    if eps_den <= 0 or eps_num < eps_den:
+        raise ValueError(f"Invalid ratio {eps_num}/{eps_den}")
+    t0 = time.perf_counter()
+
+    # Phase 1: Seed best valid partition via greedy + best-first search
+    cands = _greedy_mega_candidates(g, params)
+    best: Optional[MegaPartition] = min(cands, key=lambda p: eval_mega_cost(g, params, p)) if cands else None
+    best_cost: Optional[int] = eval_mega_cost(g, params, best) if best is not None else None
+
+    # Quick best-first search to find exact optimal partition before building final proof tree
+    root_lb = mega_lower_bound(g, params, ())
+    pq: List[Tuple[int, int, Tuple[int, ...]]] = [(root_lb, 0, ())]
+    search_steps = 0
+    max_search_steps = max(256, max_cert_nodes * 4)
+    while pq and search_steps < max_search_steps and (time.perf_counter() - t0) < timeout_s:
+        lb, neg_len, pi = heapq.heappop(pq)
+        if best_cost is not None and eps_den * best_cost <= eps_num * lb:
+            break
+        search_steps += 1
+        if mega_partial_infeasible(g, params, pi):
+            continue
+        if len(pi) == g.num_nodes:
+            p_cand = MegaPartition(pi, mega_min_complete_segs(g, pi))
+            if valid_mega_partition(g, params, p_cand):
+                c = eval_mega_cost(g, params, p_cand)
+                if best_cost is None or c < best_cost:
+                    best = p_cand
+                    best_cost = c
+            continue
+        # Branch up to tight cutoff
+        limit = g.num_nodes
+        if best_cost is not None:
+            for cut in range(g.num_nodes + 1):
+                if cut == g.num_nodes or eps_den * best_cost <= eps_num * mega_lower_bound_with_min_segs(
+                    g, params, pi, cut + 1
+                ):
+                    limit = cut
+                    break
+        for s in range(limit):
+            nxt = pi + (s,)
+            if mega_partial_infeasible(g, params, nxt):
+                continue
+            nlb = mega_lower_bound(g, params, nxt)
+            if best_cost is not None and eps_den * best_cost <= eps_num * nlb:
+                continue
+            heapq.heappush(pq, (nlb, -(len(nxt)), nxt))
+
+    if best is None or best_cost is None:
+        return {
+            "status": "infeasible",
+            "certified": False,
+            "lean_verified": False,
+            "lean_elapsed_s": None,
+            "best_partition": None,
+            "best_cost": None,
+            "lower_bound": root_lb,
+            "achieved_ratio": None,
+            "tree_nodes": 0,
+            "elapsed_s": time.perf_counter() - t0,
+        }
+
+    # Phase 2: Build compact certified `MegaCertTree` respecting hard `max_cert_nodes` cap
+    class _BudgetExceeded(Exception):
+        pass
+
+    node_counter = [0]
+    min_open_lb = [best_cost]
+
+    def _build_tree(pi: Tuple[int, ...]) -> MegaCertTree:
+        nonlocal best, best_cost
+        node_counter[0] += 1
+        if node_counter[0] > max_cert_nodes or (time.perf_counter() - t0) >= timeout_s:
+            cur_lb = mega_lower_bound(g, params, pi)
+            if cur_lb < min_open_lb[0]:
+                min_open_lb[0] = cur_lb
+            raise _BudgetExceeded()
+
+        if mega_partial_infeasible(g, params, pi):
+            return MegaLeafInfeasible()
+
+        lb_here = mega_lower_bound(g, params, pi)
+        if eps_den * best_cost <= eps_num * lb_here:
+            return MegaLeafPrune()
+
+        if len(pi) == g.num_nodes:
+            p_min = MegaPartition(pi, mega_min_complete_segs(g, pi))
+            if valid_mega_partition(g, params, p_min):
+                c_min = eval_mega_cost(g, params, p_min)
+                if eps_den * best_cost > eps_num * c_min:
+                    # Strictly better partition discovered during proof construction!
+                    best = p_min
+                    best_cost = c_min
+                    raise RuntimeError("__RESTART_BETTER_BEST__")
+            return MegaLeafComplete()
+
+        # Find minimal cutoff such that all s >= cutoff are pruned in O(1)
+        cutoff = g.num_nodes
+        for cut in range(g.num_nodes + 1):
+            if cut == g.num_nodes or eps_den * best_cost <= eps_num * mega_lower_bound_with_min_segs(
+                g, params, pi, cut + 1
+            ):
+                cutoff = cut
+                break
+
+        children: List[MegaCertTree] = []
+        for s in range(cutoff):
+            children.append(_build_tree(pi + (s,)))
+        return MegaBranch(cutoff=cutoff, children=tuple(children))
+
+    cert_tree: Optional[MegaCertTree] = None
+    budget_hit = False
+    for _ in range(4):
+        node_counter[0] = 0
+        min_open_lb[0] = best_cost
+        try:
+            cert_tree = _build_tree(())
+            break
+        except _BudgetExceeded:
+            budget_hit = True
+            break
+        except RuntimeError as exc:
+            if str(exc) == "__RESTART_BETTER_BEST__":
+                continue
+            raise
+
+    elapsed_s = time.perf_counter() - t0
+    if budget_hit or cert_tree is None:
+        lb_rep = max(root_lb, min(min_open_lb[0], best_cost))
+        ratio = (best_cost / lb_rep) if lb_rep > 0 else None
+        return {
+            "status": "timeout_gap_reported",
+            "certified": False,
+            "lean_verified": False,
+            "lean_elapsed_s": None,
+            "reason": f"max_cert_nodes={max_cert_nodes} reached",
+            "best_partition": best,
+            "best_cost": best_cost,
+            "lower_bound": lb_rep,
+            "upper_bound": best_cost,
+            "achieved_ratio": ratio,
+            "tree_nodes": node_counter[0],
+            "elapsed_s": elapsed_s,
+            "cert_tree": None,
+            "model_optimality": {
+                "status": "timeout_gap_reported",
+                "cert_tier": "mega_opt_v2_1.00x",
+                "eps_num": eps_num,
+                "eps_den": eps_den,
+                "best_lb": lb_rep,
+                "best_ub": best_cost,
+                "achieved_ratio": ratio,
+                "lean_verified": False,
+            },
+        }
+
+    assert verify_mega_cert(g, params, best, eps_num, eps_den, cert_tree), (
+        "Internal error: emitted MegaCertTree failed Python mirror verifier!"
+    )
+    tree_nodes = count_mega_tree_nodes(cert_tree)
+
+    lean_ok: Optional[bool] = None
+    lean_elapsed_s: Optional[float] = None
+    if verify_in_lean:
+        lean_src = export_lean_mega_certificate(
+            g, params, best, eps_num, eps_den, cert_tree, theorem_name
+        )
+        lv = verify_lean_source(lean_src)
+        lean_ok = lv.ok
+        lean_elapsed_s = lv.elapsed_s
+
+    return {
+        "status": "certified",
+        "certified": True,
+        "lean_verified": bool(lean_ok) if verify_in_lean else None,
+        "lean_elapsed_s": lean_elapsed_s,
+        "best_partition": best,
+        "best_cost": best_cost,
+        "lower_bound": best_cost if eps_num == eps_den else (best_cost * eps_den) // eps_num,
+        "upper_bound": best_cost,
+        "eps_num": eps_num,
+        "eps_den": eps_den,
+        "achieved_ratio": 1.0 if eps_num == eps_den else eps_num / eps_den,
+        "tree_nodes": tree_nodes,
+        "elapsed_s": elapsed_s,
+        "cert_tree": cert_tree,
+        "model_optimality": {
+            "status": "certified_exact_1.00x" if eps_num == eps_den else "certified",
+            "cert_tier": "mega_opt_v2_1.00x",
+            "eps_num": eps_num,
+            "eps_den": eps_den,
+            "best_lb": best_cost if eps_num == eps_den else (best_cost * eps_den) // eps_num,
+            "best_ub": best_cost,
+            "achieved_ratio": 1.0 if eps_num == eps_den else eps_num / eps_den,
+            "lean_verified": bool(lean_ok) if verify_in_lean else False,
+            "tree_nodes": tree_nodes,
+        },
+    }
+
+
+def mega_graph_to_opt_problem(
+    mega_graph: Any,
+    dims: Optional[Dict[str, int]] = None,
+    arch: str = "sm_90",
+    envelope: Optional[Any] = None,
+) -> Tuple[MegaOptGraph, MegaCostParams, List[str]]:
+    """Translate a `bean_mega_ir.MegaGraph` into `(MegaOptGraph, MegaCostParams, topo_node_ids)`."""
+    from bean_mega_ir import MegaExternNode
+    from bean_mega_plan import build_hybrid_dependency_dag
+
+    topo, adj, _, _ = build_hybrid_dependency_dag(mega_graph)
+    idx_of = {nid: i for i, nid in enumerate(topo)}
+    nmap = mega_graph.node_map()
+    bmap = mega_graph.buffer_map()
+    d = dict(dims or {})
+
+    edges: List[Tuple[int, int]] = []
+    for u_id in topo:
+        u = idx_of[u_id]
+        for v_id in sorted(adj[u_id], key=lambda x: idx_of[x]):
+            v = idx_of[v_id]
+            if u != v:
+                edges.append((u, v))
+
+    is_extern: List[bool] = []
+    smem_list: List[int] = []
+    reg_list: List[int] = []
+    out_bytes_list: List[int] = []
+
+    for nid in topo:
+        node = nmap[nid]
+        ext = isinstance(node, MegaExternNode)
+        is_extern.append(ext)
+
+        # Estimate node SMEM & registers (explicit override/metadata > conservative family default)
+        if ext:
+            sm_est = int(getattr(node, "smem_bytes", 0) or 0)
+            rg_est = int(getattr(node, "reg_est", 64) or 64)
+            out_bufs = list(node.all_write_buffers())
+        else:
+            ov = getattr(node, "sched_overrides", {}) or {}
+            sm_est = int(ov.get("smem_bytes", 8192))
+            rg_est = int(ov.get("reg_est", 64))
+            out_bufs = [b.buffer for b in node.output_bindings.values()]
+        smem_list.append(max(0, sm_est))
+        reg_list.append(max(0, rg_est))
+
+        ob = 0
+        for bname in dict.fromkeys(out_bufs):
+            buf = bmap.get(bname)
+            if buf is None:
+                continue
+            try:
+                ob += max(1, buf.num_bytes_concrete(d))
+            except Exception:
+                # Symbolic fallback when dims omitted: 1024 elements per symbolic axis
+                sz = buf.elem_bytes
+                for sdim in buf.shape:
+                    sz *= int(sdim) if isinstance(sdim, int) else 256
+                ob += max(1, sz)
+        out_bytes_list.append(ob)
+
+    hw = resolve_hw_contract(arch)
+    smem_cap = int(envelope.max_smem_bytes) if envelope is not None else hw.max_smem_per_block
+    reg_cap = int(envelope.max_regs) if envelope is not None else hw.max_regs_per_thread
+    # Scale HBM byte weight & launch/barrier penalties to integer nanoseconds / units
+    # HBM weight = 1 unit per KiB-equivalent or 1 per byte (use exact integer weights preserving ratios)
+    params = MegaCostParams(
+        hbm_byte_weight=1,
+        kernel_launch_penalty=max(1000, hw.launch_overhead_ns * 100),
+        persistent_barrier_penalty=max(500, hw.sync_cost_ns * 200),
+        smem_cap_bytes=max(1, smem_cap),
+        reg_cap=max(1, reg_cap),
+    )
+    opt_g = MegaOptGraph(
+        num_nodes=len(topo),
+        edges=tuple(edges),
+        is_extern=tuple(is_extern),
+        smem_bytes=tuple(smem_list),
+        reg_est=tuple(reg_list),
+        output_bytes=tuple(out_bytes_list),
+    )
+    return opt_g, params, topo
+
+
+def certify_mega_plan_optimality(
+    mega_graph: Any,
+    dims: Optional[Dict[str, int]] = None,
+    arch: str = "sm_90",
+    verify_in_lean: bool = True,
+    max_cert_nodes: int = MAX_CERT_NODES,
+    *,
+    envelope: Optional[Any] = None,
+    params: Optional[MegaCostParams] = None,
+    eps_num: int = 1,
+    eps_den: int = 1,
+    timeout_s: float = 10.0,
+) -> Dict[str, Any]:
+    """Certify exact `1.00x` fusion-cut optimality for a `MegaGraph` (or `MegaOptGraph`)
+    using `Bean.Verified.MegaOpt.verifyMegaCert_sound`."""
+    if isinstance(mega_graph, MegaOptGraph):
+        opt_g = mega_graph
+        topo = [f"n{i}" for i in range(opt_g.num_nodes)]
+        if params is None:
+            hw = resolve_hw_contract(arch)
+            params = MegaCostParams(
+                hbm_byte_weight=1,
+                kernel_launch_penalty=max(1000, hw.launch_overhead_ns * 100),
+                persistent_barrier_penalty=max(500, hw.sync_cost_ns * 200),
+                smem_cap_bytes=hw.max_smem_per_block,
+                reg_cap=hw.max_regs_per_thread,
+            )
+        tname = "mega_opt_graph"
+    else:
+        opt_g, auto_params, topo = mega_graph_to_opt_problem(
+            mega_graph, dims=dims, arch=arch, envelope=envelope
+        )
+        if params is None:
+            params = auto_params
+        tname = f"mega_{getattr(mega_graph, 'name', 'graph')}"
+
+    res = certify_mega_opt(
+        opt_g,
+        params,
+        eps_num=eps_num,
+        eps_den=eps_den,
+        verify_in_lean=verify_in_lean,
+        max_cert_nodes=max_cert_nodes,
+        timeout_s=timeout_s,
+        theorem_name=tname,
+    )
+    res["topo_node_ids"] = topo
+    res["opt_graph"] = opt_g
+    res["cost_params"] = params
+    return res

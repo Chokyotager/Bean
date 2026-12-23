@@ -112,6 +112,16 @@ AUDITED_THEOREMS = [
     "Bean.Verified.CuTeLayout.tiled2D_non_overlapping",
     "Bean.Verified.CuTeLayout.checkLayoutSafe_sound",
     "Bean.Verified.CuTeLayout.checkLayoutSafe2DInjective_sound",
+    # Bean v0.5 P4-12b CertifiedOpt v2 + Top-k + MegaOpt exact 1.00x theorems (9 theorems)
+    "Bean.Verified.CertifiedOpt.tightBox_sound",
+    "Bean.Verified.CertifiedOpt.verifyCert_sound",
+    "Bean.Verified.CertifiedOpt.verifyTopKTree_sound",
+    "Bean.Verified.CertifiedOpt.verifyTopKCert_sound",
+    "Bean.Verified.MegaOpt.megaLowerBound_sound",
+    "Bean.Verified.MegaOpt.megaLowerBoundWithMinSegs_sound",
+    "Bean.Verified.MegaOpt.partialInfeasible_sound",
+    "Bean.Verified.MegaOpt.verifyMegaTree_sound",
+    "Bean.Verified.MegaOpt.verifyMegaCert_sound",
 ]
 
 

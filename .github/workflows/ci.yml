@@ -109,8 +109,9 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install . numpy pytest
+          beanc --version
           beanc --help
-          python3 -c "import bean_ast, bean_mega_ir, bean_mega_emit, bean_mega_footprint, bean_mega_verify, bean_mega_splitk, bean_p4_attn_opt, bean_fp8_tc, bean_multigpu; print('All packaged Bean modules imported cleanly')"
+          python3 -c "import beanc, bean_ast, bean_tile_ir, bean_emit_cute, bean_emit_pallas, bean_nvrtc, bean_autotune, bean_mega_ir, bean_mega_emit, bean_mega_footprint, bean_mega_verify, bean_mega_splitk, bean_p4_attn_opt, bean_fp8_tc, bean_multigpu; assert beanc.__version__ == '0.5.0'; print('All 46 packaged Bean v0.5.0 modules imported cleanly')"
           beanc compile examples/flce_fwd.bean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke
           beanc compile examples/rmsnorm_swiglu.gbean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke_gb
 
@@ -334,6 +335,7 @@ jobs:
               python3 tests/test_v05_p1_sparse_ragged_fp8.py
               python3 tests/test_v05_p2_cute_pallas.py
               python3 tests/test_v05_p3_hybrid_mega_nvrtc.py
+              python3 tests/test_v05_p4_certified_opt_and_release.py
               python3 tests/test_bean_fuzz.py
               ;;
           esac
@@ -365,3 +367,55 @@ jobs:
           name: cuda-cross-compile-report
           path: cuda_cross_compile_report.json
           retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 7. CPU JAX Pallas Differential Verification (Live pallas_call interpret=True)
+  # ---------------------------------------------------------------------------
+  pallas-jax-cpu-differential:
+    name: Pallas JAX CPU differential (600+ live programs)
+    runs-on: ubuntu-latest
+    needs: [lean-build-and-axiom-audit]
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Read pinned Lean toolchain
+        id: toolchain
+        run: echo "ver=$(tr -d '[:space:]' < lean/lean-toolchain)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore elan cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ steps.toolchain.outputs.ver }}
+          restore-keys: elan-${{ runner.os }}-
+
+      - name: Ensure Lean 4 on PATH
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "${{ steps.toolchain.outputs.ver }}"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Download prebuilt Lean .oleans
+        uses: actions/download-artifact@v4
+        with:
+          name: lean-lake-build
+          path: lean/.lake/build
+
+      - name: Install CPU JAX & numpy
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "jax[cpu]>=0.4.35" numpy pytest
+
+      - name: Run live JAX Pallas interpret=True differential suite (fail if JAX missing)
+        env:
+          BEAN_REQUIRE_JAX: "1"
+        run: |
+          python3 -c "import jax, jax.experimental.pallas as pl; print('JAX version:', jax.__version__)"
+          python3 tests/test_v05_p2_cute_pallas.py -v

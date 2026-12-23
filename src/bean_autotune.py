@@ -762,8 +762,281 @@ def autotune_schedule_fast(
     )
 
 
+def _sched_point_to_legacy_dict(
+    tp: TypedProgram,
+    schema: ScheduleSchema,
+    fam: str,
+    pt: Any,
+    hw: HardwareSpec,
+) -> Dict[str, Any]:
+    """Map a certified `SchedPoint` into a concrete `ScheduleSchema` dictionary for `tp`."""
+    base = schema.unpack(schema.default_vector())
+    named = pt.to_named_dict(fam) if hasattr(pt, "to_named_dict") else {}
+    if fam == "reduction":
+        for k_name in list(base):
+            if k_name.endswith(".vec_width") or k_name == "vec_width":
+                base[k_name] = named.get("vec_width", base[k_name])
+            elif k_name.endswith(".block_size") or k_name == "block_size" or k_name.endswith(".threads"):
+                base[k_name] = named.get("block_size", base[k_name])
+            elif k_name.endswith(".unroll") or k_name == "unroll":
+                base[k_name] = named.get("unroll", base[k_name])
+            elif k_name.endswith(".elem_per_thread") or k_name.endswith(".items_per_thread"):
+                base[k_name] = named.get("items_per_thread", base[k_name])
+    elif fam == "gemm":
+        warps = max(1, int(named.get("warps", 4)))
+        wm = 2 if warps >= 4 else 1
+        wn = max(1, warps // wm)
+        for k_name in list(base):
+            if k_name.endswith(".tile_m") or k_name == "tile_m":
+                base[k_name] = named.get("BM", base[k_name])
+            elif k_name.endswith(".tile_n") or k_name == "tile_n":
+                base[k_name] = named.get("BN", base[k_name])
+            elif k_name.endswith(".tile_k") or k_name == "tile_k":
+                base[k_name] = named.get("BK", base[k_name])
+            elif k_name.endswith(".pipe_stages") or k_name == "pipe_stages":
+                base[k_name] = named.get("stages", base[k_name])
+            elif k_name.endswith(".warps_m"):
+                base[k_name] = wm
+            elif k_name.endswith(".warps_n"):
+                base[k_name] = wn
+            elif k_name.endswith(".threads"):
+                base[k_name] = warps * int(getattr(hw, "wave_size", 32))
+    elif fam == "attention":
+        for k_name in list(base):
+            if k_name.endswith(".tile_m") or k_name.endswith(".br"):
+                base[k_name] = named.get("BR", base[k_name])
+            elif k_name.endswith(".tile_n") or k_name.endswith(".bc"):
+                base[k_name] = named.get("BC", base[k_name])
+            elif k_name.endswith(".tile_k") or k_name.endswith(".bk"):
+                base[k_name] = named.get("BK", base[k_name])
+            elif k_name.endswith(".threads"):
+                base[k_name] = int(named.get("warps", 4)) * int(getattr(hw, "wave_size", 32))
+    try:
+        q_can = schema.canonicalize(schema.pack(base))
+        return schema.unpack(q_can)
+    except Exception:
+        return base
+
+
+def _workload_from_tp(tp: TypedProgram, dims: Optional[Dict[str, int]]) -> Tuple[str, Any, Dict[str, int]]:
+    from bean_cert_opt import attention_workload, gemm_workload, reduction_workload
+
+    fam, dt = _infer_family_and_dtype(tp)
+    eff_dims = dict(dims) if (dims is not None and len(dims) > 0) else _default_dims_for_program(tp, fam)
+    elem_bytes = 1 if dt in ("f8e4m3", "f8e5m2", "i8") else (2 if dt in ("bf16", "f16") else 4)
+    fp8_elems = 16 if dt in ("f8e4m3", "f8e5m2") else 8
+    if fam == "attention":
+        bh = int(eff_dims.get("BH", eff_dims.get("B", 2) * eff_dims.get("H", 16)))
+        sq = int(eff_dims.get("Nq", eff_dims.get("N", eff_dims.get("S", 1024))))
+        skv = int(eff_dims.get("Nkv", eff_dims.get("M", eff_dims.get("S", 1024))))
+        hd = int(eff_dims.get("D", 64))
+        wl = attention_workload(
+            bh, sq, skv, hd, elem_bytes=elem_bytes, require_tc=(elem_bytes <= 2), fp8_elems_per_16b=fp8_elems
+        )
+        return fam, wl, eff_dims
+    if fam == "gemm":
+        m = int(eff_dims.get("M", 1024))
+        n = int(eff_dims.get("N", 1024))
+        k = int(eff_dims.get("K", 1024))
+        wl = gemm_workload(
+            m, n, k, elem_bytes=elem_bytes, require_tc=(elem_bytes <= 2), fp8_elems_per_16b=fp8_elems
+        )
+        return fam, wl, eff_dims
+    rows = int(eff_dims.get("rows", eff_dims.get("R", eff_dims.get("M", 1))))
+    cols = int(eff_dims.get("cols", eff_dims.get("C", eff_dims.get("N", 1048576))))
+    wl = reduction_workload(rows, cols, elem_bytes=elem_bytes, fp8_elems_per_16b=fp8_elems)
+    return "reduction", wl, eff_dims
+
+
+def autotune_certified_topk(
+    tp_or_workload: Any,
+    *,
+    hw_name: str = "rtx3090",
+    k: int = 8,
+    dims: Optional[Dict[str, int]] = None,
+    prefer_nvrtc: bool = True,
+    verify_lean: bool = True,
+    cache_dir: Optional[str] = None,
+    domain: Optional[Any] = None,
+    max_cert_nodes: int = 2048,
+    warmup: int = 2,
+    iters: int = 5,
+) -> Dict[str, Any]:
+    """Certified Top-k Prune-and-Measure autotuner (Bean v0.5 P4-12b).
+
+    1. Mathematically prunes the discrete schedule lattice down to the certified top-`k`
+       schedules via `bean_cert_opt.certify_topk_schedules` (verified by Lean 4's kernel
+       via `Bean.Verified.CertifiedOpt.verifyTopKCert_sound` when `verify_lean=True`).
+    2. When `tp_or_workload` is a `TypedProgram` and `dims` + a live CUDA GPU + NVRTC/nvcc
+       are available, compiles and benchmarks those `k` finalists on GPU via `bean_nvrtc`.
+    3. Emits a STRICTLY SEPARATED dual-field report distinguishing `model_optimality`
+       from `physical_measurement`.
+    """
+    from bean_cert_opt import MAX_CERT_NODES, Workload, certify_topk_schedules
+
+    cap_nodes = min(int(max_cert_nodes), MAX_CERT_NODES) if max_cert_nodes > 0 else MAX_CERT_NODES
+    is_tp = isinstance(tp_or_workload, TypedProgram)
+
+    if is_tp:
+        fam, wl, eff_dims = _workload_from_tp(tp_or_workload, dims)
+        wl_arg: Any = wl
+    elif isinstance(tp_or_workload, Workload):
+        fam = tp_or_workload.kind
+        wl_arg = tp_or_workload
+        eff_dims = dict(dims or {})
+    elif isinstance(tp_or_workload, str):
+        fam = tp_or_workload
+        wl_arg = tp_or_workload
+        eff_dims = dict(dims or {})
+    else:
+        raise TypeError(
+            f"tp_or_workload must be TypedProgram, Workload, or workload kind str; got {type(tp_or_workload)!r}"
+        )
+
+    cert_rep = certify_topk_schedules(
+        wl_arg,
+        hw_name=hw_name,
+        k=k,
+        dims=eff_dims if eff_dims else None,
+        domain=domain,
+        verify_lean=verify_lean,
+        max_cert_nodes=cap_nodes,
+    )
+    topk_pts = list(cert_rep.get("top_k", ()))
+    topk_costs = list(cert_rep.get("top_k_costs", ()))
+    certified = bool(cert_rep.get("certified", False))
+
+    model_status = "certified_exact_1.00x" if certified else "timeout_gap_reported"
+    model_opt_block: Dict[str, Any] = {
+        "status": model_status,
+        "cert_tier": "certified_opt_v2_1.00x",
+        "eps_num": 1,
+        "eps_den": 1,
+        "topk_k": int(k),
+        "num_finalists": len(topk_pts),
+        "best_cost_ns": cert_rep.get("best_cost"),
+        "kth_cost_ns": cert_rep.get("kth_cost"),
+        "lower_bound_ns": cert_rep.get("lower_bound_L"),
+        "achieved_ratio": cert_rep.get("achieved_ratio"),
+        "lean_verified": bool(cert_rep.get("lean_verified", False)),
+        "lean_elapsed_s": cert_rep.get("lean_elapsed_s"),
+        "cert_tree_nodes": int(cert_rep.get("tree_nodes", 0)),
+        "claim_scope": (
+            "exact_analytical_cost_model_over_declared_domain"
+            if certified
+            else "analytical_cost_model_only_NOT_certified"
+        ),
+    }
+
+    # Optional physical GPU timing of the certified top-k finalists when TypedProgram + live GPU + dims exist
+    measured_on_gpu = False
+    device_name: Optional[str] = None
+    winner_ms: Optional[float] = None
+    winner_schedule: Any = topk_pts[0] if topk_pts else None
+    compiler_used = "analytical"
+    candidate_timings: List[Dict[str, Any]] = []
+
+    live_dims_provided = dims is not None and len(dims) > 0
+    if is_tp and live_dims_provided and topk_pts:
+        env = probe_nvrtc_environment()
+        compiler_ready = (
+            env.cuda_driver_available
+            and ((prefer_nvrtc and env.nvrtc_available) or env.nvcc_fallback_available)
+        )
+        live_dev_info = _select_live_cuda_device("", "cuda") if compiler_ready else None
+        if live_dev_info is not None:
+            dev_idx, live_arch, torch = live_dev_info
+            try:
+                device_name = str(torch.cuda.get_device_name(dev_idx))
+            except Exception:
+                device_name = f"cuda:{dev_idx}"
+            hw_spec = discover_hardware_spec(live_arch)
+            schema = derive_schedule_schema(tp_or_workload, target="cuda")
+            compiler = NvrtcCompiler(cache_dir=cache_dir, nvrtc_lib=None, allow_nvcc_fallback=True)
+            if not prefer_nvrtc:
+                compiler._nvrtc_lib = None
+
+            seen_q: set[Tuple[int, ...]] = set()
+            param_bufs: Optional[Dict[str, Any]] = None
+            best_meas_ms: Optional[float] = None
+            for idx_pt, pt in enumerate(topk_pts):
+                sd = _sched_point_to_legacy_dict(tp_or_workload, schema, fam, pt, hw_spec)
+                try:
+                    q_vec = tuple(int(x) for x in schema.canonicalize(schema.pack(sd)))
+                except Exception:
+                    q_vec = tuple(schema.default_vector())
+                if q_vec in seen_q:
+                    continue
+                seen_q.add(q_vec)
+                try:
+                    km = lower_typed_program(tp_or_workload, "cuda", sd, list(q_vec))
+                    if param_bufs is None:
+                        param_bufs = _allocate_param_buffers(
+                            km.params, eff_dims, device_index=dev_idx, torch=torch
+                        )
+                    meas_ms, comp_u, comp_ms = _time_candidate_on_gpu(
+                        km,
+                        tp_or_workload.program.name,
+                        eff_dims,
+                        param_bufs,
+                        compiler=compiler,
+                        arch=live_arch,
+                        device_index=dev_idx,
+                        warmup=warmup,
+                        iters=iters,
+                        torch=torch,
+                    )
+                    measured_on_gpu = True
+                    compiler_used = comp_u
+                    candidate_timings.append(
+                        {
+                            "rank": idx_pt,
+                            "schedule": pt.to_named_dict(fam),
+                            "model_cost_ns": topk_costs[idx_pt] if idx_pt < len(topk_costs) else None,
+                            "measured_ms": float(meas_ms),
+                            "compile_time_ms": float(comp_ms),
+                            "ok": True,
+                        }
+                    )
+                    if best_meas_ms is None or meas_ms < best_meas_ms:
+                        best_meas_ms = float(meas_ms)
+                        winner_ms = float(meas_ms)
+                        winner_schedule = pt
+                except Exception as exc:
+                    candidate_timings.append(
+                        {
+                            "rank": idx_pt,
+                            "schedule": pt.to_named_dict(fam),
+                            "model_cost_ns": topk_costs[idx_pt] if idx_pt < len(topk_costs) else None,
+                            "measured_ms": None,
+                            "ok": False,
+                            "error": str(exc),
+                        }
+                    )
+
+    physical_block: Dict[str, Any] = {
+        "measured_on_gpu": measured_on_gpu,
+        "device_name": device_name,
+        "winner_ms": winner_ms,
+        "compiler_used": compiler_used,
+        "candidate_timings": candidate_timings,
+    }
+
+    return {
+        "best_schedule": winner_schedule,
+        "best_schedule_named": (
+            winner_schedule.to_named_dict(fam) if winner_schedule is not None and hasattr(winner_schedule, "to_named_dict") else None
+        ),
+        "topk_schedules": topk_pts,
+        "topk_costs_ns": topk_costs,
+        "model_optimality": model_opt_block,
+        "physical_measurement": physical_block,
+    }
+
+
 __all__ = [
     "AutotuneCandidateReport",
     "AutotuneResult",
     "autotune_schedule_fast",
+    "autotune_certified_topk",
 ]

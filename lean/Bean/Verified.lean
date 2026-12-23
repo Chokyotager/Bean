@@ -17,4 +17,5 @@ import Bean.Verified.ScanSort
 import Bean.Verified.NextGenHW
 import Bean.Verified.MultiGPU
 import Bean.Verified.CertifiedOpt
+import Bean.Verified.MegaOpt
 import Bean.Verified.CuTeLayout

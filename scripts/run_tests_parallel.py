@@ -89,6 +89,7 @@ GPU_SUITES: List[str] = [
     "tests/test_v05_p1_sparse_ragged_fp8.py",
     "tests/test_v05_p2_cute_pallas.py",
     "tests/test_v05_p3_hybrid_mega_nvrtc.py",
+    "tests/test_v05_p4_certified_opt_and_release.py",
 ]
 
 

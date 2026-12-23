@@ -1,6 +1,6 @@
 # Bean 🫘
 
-Bean is a semantics-driven kernel and bounded algorithmic language (`.bean`) with a **100% total evolvable byte-genome form (`.gbean`)** that lowers a typed mathematical AST into executable `KernelIR`, compiling simultaneously to **Lean 4**, **CUDA**, **ROCm/HIP**, **CPU (OpenMP + SIMD)**, and **standalone PyTorch**.
+Bean is a semantics-driven kernel and bounded algorithmic language (`.bean`) with a **100% total evolvable byte-genome form (`.gbean`)** that lowers a typed mathematical AST into executable `KernelIR` and `TileProgramIR`, compiling simultaneously to **Lean 4**, **CUDA**, **ROCm/HIP**, **CPU (OpenMP + SIMD)**, **Triton**, **CuTe DSL (`cutlass.cute`)**, **JAX Pallas (`jax.experimental.pallas`)**, and **standalone PyTorch** — with **100% Python stdlib core (`dependencies = []`)**.
 
 Each `.gbean` file carries an evolvable **genome-local ISA dictionary** with stable local identifiers, independently mutable active instruction subsets, configurable proposal weights, and preserved neutral genetic material, whilst keeping hardware schedules (`@cuda`, `@rocm`, `@cpu`) cleanly separated from mathematical semantics. Any finite byte sequence after `gene` — empty, mutated, or random — decodes deterministically to a valid, type-checked, terminating `.bean` program.
 
@@ -73,7 +73,7 @@ def flce_fwd(H: torch.Tensor, W: torch.Tensor, target: torch.Tensor):
 
 [`examples/`](examples/) includes paired `.bean` and `.gbean` implementations covering **ML kernels** (FLCE forward/backward, RMSNorm + SwiGLU forward/backward, FlashAttention & 4D GQA FlashAttention, LayerNorm + GELU, BF16 Tensor Core linear + GELU, online Softmax, fused SwiGLU linear, 4D RoPE, and 3D GroupNorm) as well as **bounded stateful meta-optimisers** (`meta_anneal_opt`, `meta_pop_opt`). The universal ISA also supports FlexAttention masks with `absent`, sparse `TopK(K)` FFNs, segmented `scan_fold` recurrences, `Welford`/`Min`/`ArgMin`/`ArgMax`/`Entropy`/N-ary `Product(...)` monoids, stable nonlinearities, quantisation (`quant_i8`), bitwise ops, `outer`/`permute`/`sort`, and gradient primitives (`stop_grad`, `straight_through`, `scatter_add`).
 
-Hardware schedules (`@cuda`, `@rocm`, `@cpu`) are cleanly separated from mathematical semantics and expose multi-warp Tensor Core CTA tiling (`16×16` up to `128×128`), generalised `NN`/`NT`/`TN`/`TT` contractions, native BF16/FP16/FP8 shared memory with XOR bank-conflict swizzles, 1–4 stage `cp.async` + `ldmatrix` pipelines (with portable `<sm_80`/ROCm fallbacks and CDNA MFMA / Hopper `sm_90a` TMA+WGMMA / Blackwell `sm_100a`/`sm_120a` FP4 backends), deterministic Split-K and Pattern-2 Split-V, persistent/swizzled CTA traversal, `reg_pack` and vectorised SMEM epilogues, two-phase causal and tiled PairBias Pattern-4 FlashAttention/GQA, formally verified compositional megakernels (with chunked `dynamic_ready`/`work_steal` schedulers, parallel `MegaParamTableLoop` reductions, and compact 2D SMEM handoffs), multi-GPU collective graphs, automatic inactive-knob pruning, canonicalisation, zero-spill compile gating, and pre-compilation hardware resource gating. See [`docs/COMPLETION_MATRIX_V04.md`](docs/COMPLETION_MATRIX_V04.md) for the formal verification and hardware support matrix.
+Hardware schedules (`@cuda`, `@rocm`, `@cpu`) are cleanly separated from mathematical semantics and expose multi-warp Tensor Core CTA tiling (`16×16` up to `128×128`), generalised `NN`/`NT`/`TN`/`TT` contractions, gather-indexed and CSR-ragged contractions, native BF16/FP16/FP8 shared memory with XOR bank-conflict swizzles, 1–4 stage `cp.async` + `ldmatrix` pipelines (with portable `<sm_80`/ROCm fallbacks and CDNA MFMA / Hopper `sm_90a` TMA+WGMMA / Blackwell `sm_100a`/`sm_120a` FP4 backends), Pattern-2B fused GEMM + online FP8 `amax`/requantisation epilogues, deterministic Split-K and Pattern-2 Split-V, persistent/swizzled CTA traversal, `reg_pack` and vectorised SMEM epilogues, generalised 2D block-mask / Prefix-LM / Sink+Window / Doc-ID two-phase Pattern-4 FlashAttention/GQA, formally verified compositional and hybrid `MegaExternNode` CUDA-Graph megakernels (with 256B-aligned unified arenas, chunked `dynamic_ready`/`work_steal` schedulers, parallel `MegaParamTableLoop` reductions, and compact 2D SMEM handoffs), in-process `ctypes` NVRTC JIT (`bean_nvrtc.py`), zero-Python-overhead C++17 `TORCH_LIBRARY` (`CUDA`+`Meta`+C ABI) export, multi-GPU collective graphs, proof-producing exact `1.00x` `CertifiedOpt v2` (`ScheduleIR` + Top-$k$ prune-and-measure + `MegaOpt.lean` fusion-cut optimality), automatic inactive-knob pruning, canonicalisation, zero-spill compile gating, and pre-compilation hardware resource gating. See [`docs/COMPLETION_MATRIX_V05.md`](docs/COMPLETION_MATRIX_V05.md) for the v0.5.0 capability, formal verification, and hardware validation matrix.
 
 ## Usage
 
@@ -95,18 +95,27 @@ python3 src/beanc.py expand examples/flce_fwd_v2.gbean
 # Optimise and canonicalise a .bean or .gbean file whilst preserving its original genome bit-for-bit:
 python3 src/beanc.py optimize examples/flce_fwd_v2.gbean --canonical
 
-# Decompile any .gbean or .bean file into standalone PyTorch:
+# Decompile any .gbean or .bean file into standalone PyTorch, CuTe DSL, or JAX Pallas:
 python3 src/beanc.py decompile examples/flce_fwd_v2.gbean --to pytorch
+python3 src/beanc.py decompile examples/flce_fwd_v2.gbean --to cute
+python3 src/beanc.py decompile examples/flce_fwd_v2.gbean --to pallas
 
 # Compile to Lean 4 (checked), CUDA, ROCm/HIP, and CPU with opt-in strict_v1 formal translation validation
-# (strict_v1 intentionally fails closed on PyTorch, which has no Lean 4 TargetValidator certificate):
+# (strict_v1 fails closed on DSL targets unless --allow-structural-dsl-cert is explicitly opted in):
 python3 src/beanc.py compile examples/flce_fwd_v2.gbean --targets lean,cuda,rocm,cpu --check-lean --verify-strict
 
-# Compile all backends including standalone PyTorch (standard mode):
-python3 src/beanc.py compile examples/flce_fwd_v2.gbean --targets lean,cuda,rocm,cpu,pytorch --check-lean
+# Compile CuTe DSL & JAX Pallas with static structural + Lean CuTeLayout certification:
+python3 src/beanc.py compile examples/bf16_linear_gelu.bean --targets cute,pallas --verify-strict --allow-structural-dsl-cert
 
-# Export a specialised multi-schedule Pareto bundle (.so or .cuh + PyTorch wrapper):
+# Compile all backends including standalone PyTorch, Triton, CuTe DSL, and JAX Pallas (standard mode):
+python3 src/beanc.py compile examples/flce_fwd_v2.gbean --targets lean,cuda,rocm,cpu,pytorch,triton,cute,pallas --check-lean
+
+# Export a specialised multi-schedule Pareto bundle (.so / .cuh + PyTorch wrapper, or C++17 TORCH_LIBRARY ABI):
 python3 src/beanc.py bundle examples/gqa_flash_attn.bean --target cpu --dtypes f32,bf16 --out-dir out_bundle
+python3 src/beanc.py bundle examples/bf16_linear_gelu.bean --target cuda --dtypes bf16 --out-dir out_bundle --export-cpp-torch-ext out_cpp_ext
+
+# Certify exact 1.00x global schedule optimality in Lean 4:
+python3 src/beanc.py certify-opt --workload gemm --hw h100 --eps 1.00 --verify-lean
 
 # Inspect the auto-pruned per-node schedule schema (cuda, rocm, or cpu):
 python3 src/beanc.py schema examples/fused_swiglu_linear.bean --target rocm

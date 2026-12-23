@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+__version__ = "0.5.0"
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bean_ast import BeanProgram, parse_bean_file
 from bean_gbean import GBeanFile, format_bean, format_gbean_file, parse_gbean_file
@@ -630,7 +632,8 @@ def cmd_certify_opt(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="beanc", description="Bean Semantics-Driven Lean4+CUDA+ROCm+CPU+PyTorch Compiler")
+    ap = argparse.ArgumentParser(prog="beanc", description="Bean Semantics-Driven Lean4+CUDA+ROCm+CPU+PyTorch+Triton+CuTe+Pallas Compiler")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sp_ex = sub.add_parser("expand", help="Translate compact .gbean genome to readable .bean")
@@ -703,10 +706,10 @@ def main() -> int:
     sp_hw.add_argument("--calibrate", action="store_true", help="Run live CUDA/cuBLAS microbenchmark calibration")
     sp_hw.set_defaults(func=cmd_hw_info)
 
-    sp_cert = sub.add_parser("certify-opt", help="Run proof-producing CertifiedOpt near-optimality search (default 1.01x)")
+    sp_cert = sub.add_parser("certify-opt", help="Run proof-producing CertifiedOpt v2 optimality search (default exact 1.00x)")
     sp_cert.add_argument("--workload", choices=["reduction", "gemm", "attention"], required=True)
     sp_cert.add_argument("--hw", choices=["rtx3090", "rtx4080super", "rtx5070", "h100", "b200", "mi300x", "gtx1070ti"], default="rtx3090")
-    sp_cert.add_argument("--eps", type=float, default=1.01, help="Approximation factor (e.g. 1.01 or 1.00)")
+    sp_cert.add_argument("--eps", type=float, default=1.00, help="Approximation factor (default: 1.00 for exact global optimality)")
     sp_cert.add_argument("--timeout", type=float, default=10.0)
     sp_cert.add_argument("--verify-lean", action="store_true", help="Independently check generated certificate via Lean 4")
     sp_cert.set_defaults(func=cmd_certify_opt)
