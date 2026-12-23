@@ -586,15 +586,45 @@ def _machine_atom_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
             "  return __funnelshift_r(lo, hi, (unsigned int)(shift & 31));",
             "}",
             f"{qual} float bean_warp_lut_f32(float val, int lane) {{",
-            "  return __shfl_sync(0xffffffffu, val, lane & 31);",
+            "  unsigned int __mask = __activemask();",
+            "  int __src = lane & 31;",
+            "  unsigned int __self;",
+            '  asm("mov.u32 %0, %%laneid;" : "=r"(__self));',
+            "  int __valid = (int)((__mask >> __src) & 1u);",
+            "  float __res = __shfl_sync(__mask, val, __valid ? __src : (int)__self);",
+            "  return __valid ? __res : val;",
             "}",
             f"{qual} unsigned int bean_warp_lut_u32(unsigned int val, int lane) {{",
-            "  return __shfl_sync(0xffffffffu, val, lane & 31);",
+            "  unsigned int __mask = __activemask();",
+            "  int __src = lane & 31;",
+            "  unsigned int __self;",
+            '  asm("mov.u32 %0, %%laneid;" : "=r"(__self));',
+            "  int __valid = (int)((__mask >> __src) & 1u);",
+            "  unsigned int __res = __shfl_sync(__mask, val, __valid ? __src : (int)__self);",
+            "  return __valid ? __res : val;",
             "}",
         ]
     popc_body = "return (int)__popc(x);" if is_gpu else "return __builtin_popcount(x);"
-    wl_f32_body = "return __shfl(val, lane & 31);" if is_gpu else "(void)lane; return val;"
-    wl_u32_body = "return __shfl(val, lane & 31);" if is_gpu else "(void)lane; return val;"
+    if is_gpu:
+        wl_f32_body = (
+            "unsigned long long __mask = __ballot(1); "
+            "int __src = lane & 31; "
+            "unsigned int __base = (__lane_id() & ~31u); "
+            "int __valid = (int)((__mask >> (__base + (unsigned int)__src)) & 1ull); "
+            "float __shf = __shfl(val, __src, 32); "
+            "return __valid ? __shf : val;"
+        )
+        wl_u32_body = (
+            "unsigned long long __mask = __ballot(1); "
+            "int __src = lane & 31; "
+            "unsigned int __base = (__lane_id() & ~31u); "
+            "int __valid = (int)((__mask >> (__base + (unsigned int)__src)) & 1ull); "
+            "unsigned int __shf = __shfl(val, __src, 32); "
+            "return __valid ? __shf : val;"
+        )
+    else:
+        wl_f32_body = "(void)lane; return val;"
+        wl_u32_body = "(void)lane; return val;"
     return [
         f"{qual} int bean_popc_u32(unsigned int x) {{ {popc_body} }}",
         f"{qual} unsigned int bean_bfe_u32(unsigned int x, int pos, int width) {{",

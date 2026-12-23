@@ -749,9 +749,13 @@ class _V2RegState:
             return self.b_slots[s]
         return self.b_base[slot % len(self.b_base)]
 
-    def get_idx(self, dim: str, slot: int) -> Optional[Expr]:
+    def get_idx(self, dim: str, slot: int, wt_bounds: Optional[Dict[str, int]] = None) -> Optional[Expr]:
         if dim.isdigit():
             lim = int(dim)
+            if lim > 0 and slot >= 128 and wt_bounds:
+                cand = self.i_slots.get((slot - 128) % MAX_I_SLOTS)
+                if isinstance(cand, VarRef) and cand.name in wt_bounds and 0 < wt_bounds[cand.name] <= lim:
+                    return cand
             return NumLit(float(slot % lim)) if lim > 0 else None
         m = self.idx_slots.get(dim)
         if not m:
@@ -839,6 +843,12 @@ class _V2Frame:
     max_iters: int = 1
     then_stmts: Optional[List[Stmt]] = None
     in_else: bool = False
+    # Extended WhileTileStmt metadata
+    wt_iter_var: Optional[str] = None
+    wt_carry_inits: List[Tuple[str, Expr]] = field(default_factory=list)
+    wt_carry_updates: List[Tuple[str, Expr]] = field(default_factory=list)
+    wt_carry_meta: List[Tuple[str, str, int]] = field(default_factory=list)  # (cname, bank 'f'|'i', dst_slot)
+    wt_cond_set: bool = False
     # Fold metadata
     monoid_name: str = ""
     monoid_comps: Tuple[str, ...] = ()
@@ -954,10 +964,10 @@ def decode_gbean_v2(
         slot = len(regs.vec_slots[vd]) % MAX_VEC_SLOTS
         regs.vec_slots[vd][slot] = VarRef(p.name)
 
-    counters = {"v": 0, "lv": 0, "p": 0, "l": 0, "i": 0, "wt": 0, "f": 0, "sf": 0, "c": 0, "s": 0}
+    counters = {"v": 0, "lv": 0, "p": 0, "l": 0, "i": 0, "wt": 0, "wt_i": 0, "wc": 0, "f": 0, "sf": 0, "c": 0, "s": 0}
 
     def fresh(prefix: str) -> str:
-        n = counters[prefix]
+        n = counters.get(prefix, 0)
         counters[prefix] = n + 1
         return f"{prefix}{n}"
 
@@ -1286,10 +1296,15 @@ def decode_gbean_v2(
     def _build_tensor_indices(shape: List[str], sels: Sequence[int]) -> Optional[List[Expr]]:
         if not sels:
             return [] if not shape else None
+        wt_b = {
+            fr.wt_iter_var: fr.max_iters
+            for fr in stack
+            if fr.kind == "while_tile" and fr.wt_iter_var is not None
+        }
         idxs: List[Expr] = []
         for ax, dsym in enumerate(shape):
             sel = sels[ax] if ax < len(sels) else sels[ax % len(sels)]
-            ix = regs.get_idx(dsym, sel)
+            ix = regs.get_idx(dsym, sel, wt_bounds=wt_b)
             if ix is None:
                 return None
             idxs.append(ix)
@@ -1362,8 +1377,27 @@ def decode_gbean_v2(
                 stack[-1].stmts.append(IfStmt(fr.node_id, fr.cond, tb, eb))
         elif fr.kind == "while_tile":
             assert fr.cond is not None
-            if fr.stmts:
-                stack[-1].stmts.append(WhileTileStmt(fr.node_id, fr.cond, max(1, fr.max_iters), fr.stmts))
+            if fr.wt_carry_inits:
+                upds = list(fr.wt_carry_updates)
+                while len(upds) < len(fr.wt_carry_inits):
+                    cn = fr.wt_carry_inits[len(upds)][0]
+                    upds.append((cn, VarRef(cn)))
+                stack[-1].stmts.append(WhileTileStmt(
+                    fr.node_id, fr.cond, max(1, fr.max_iters), fr.stmts,
+                    iter_var=fr.wt_iter_var,
+                    carry_inits=list(fr.wt_carry_inits),
+                    carry_updates=upds,
+                ))
+                for cn, bank, dst_sl in fr.wt_carry_meta:
+                    if bank == "i":
+                        regs.i_slots[dst_sl % MAX_I_SLOTS] = VarRef(cn)
+                    else:
+                        regs.f_slots[dst_sl % max_f] = VarRef(cn)
+            elif fr.stmts:
+                stack[-1].stmts.append(WhileTileStmt(
+                    fr.node_id, fr.cond, max(1, fr.max_iters), fr.stmts,
+                    iter_var=fr.wt_iter_var,
+                ))
         elif fr.kind in ("tile_fold", "scan_fold"):
             assert fold_res_expr is not None
             res_expr = fold_res_expr
@@ -1480,14 +1514,69 @@ def decode_gbean_v2(
 
         if op == "enter_while_tile":
             lazy_depth = 0
-            if not in_fold() and len(stack) - 1 < MAX_V2_NESTING:
-                cond_e = _materialize_lazy(regs.get_b(a), min_depth=1)
-                if (subop % 2) == 0:
-                    mi = (b % 64) + 1
-                else:
+            if subop == 2:
+                # Extended while_tile header: optional iter_var + carries + inner cond
+                if not in_fold() and len(stack) - 1 < MAX_V2_NESTING:
                     mi = max(1, ((b & 0xFF) << 8) | (c & 0xFF))
-                saved = regs.snapshot()
-                stack.append(_V2Frame(kind="while_tile", stmts=[], saved_regs=saved, node_id=fresh("wt"), cond=cond_e, max_iters=mi))
+                    saved = regs.snapshot()
+                    iv_name: Optional[str] = None
+                    if a & 1:
+                        iv_name = fresh("wt_i")
+                        regs.i_slots[dst % MAX_I_SLOTS] = VarRef(iv_name)
+                    stack.append(_V2Frame(
+                        kind="while_tile", stmts=[], saved_regs=saved, node_id=fresh("wt"),
+                        cond=BinOp("==", NumLit(0.0), NumLit(0.0)), max_iters=mi,
+                        wt_iter_var=iv_name, wt_cond_set=False,
+                    ))
+            elif subop == 3:
+                # Declare loop-carried variable in current while_tile header
+                if (
+                    len(stack) > 1
+                    and stack[-1].kind == "while_tile"
+                    and not stack[-1].stmts
+                    and not stack[-1].wt_cond_set
+                    and len(stack[-1].wt_carry_inits) < 16
+                    and stack[-1].saved_regs is not None
+                ):
+                    fr = stack[-1]
+                    bank = "i" if (a % 2) == 1 else "f"
+                    raw_init = fr.saved_regs.get_i(b) if bank == "i" else fr.saved_regs.get_f(b)
+                    init_e = _materialize_lazy(raw_init, min_depth=1)
+                    cn = fresh("wc")
+                    fr.wt_carry_inits.append((cn, init_e))
+                    fr.wt_carry_meta.append((cn, bank, dst))
+                    if bank == "i":
+                        regs.i_slots[dst % MAX_I_SLOTS] = VarRef(cn)
+                    else:
+                        regs.f_slots[dst % max_f] = VarRef(cn)
+            elif subop == 4:
+                # Bind condition inside current while_tile (sees iter_var + carry vars!)
+                if len(stack) > 1 and stack[-1].kind == "while_tile" and not stack[-1].wt_cond_set:
+                    fr = stack[-1]
+                    fr.cond = _materialize_lazy(regs.get_b(a), min_depth=1)
+                    fr.wt_cond_set = True
+            elif subop == 5:
+                # Record next continue_with carry update inside current while_tile
+                if (
+                    len(stack) > 1
+                    and stack[-1].kind == "while_tile"
+                    and len(stack[-1].wt_carry_updates) < len(stack[-1].wt_carry_inits)
+                ):
+                    fr = stack[-1]
+                    c_idx = len(fr.wt_carry_updates)
+                    cn, bank, _ = fr.wt_carry_meta[c_idx]
+                    raw_upd = regs.get_i(a) if bank == "i" else regs.get_f(a)
+                    upd_e = _materialize_lazy(raw_upd, min_depth=1)
+                    fr.wt_carry_updates.append((cn, upd_e))
+            else:
+                if not in_fold() and len(stack) - 1 < MAX_V2_NESTING:
+                    cond_e = _materialize_lazy(regs.get_b(a), min_depth=1)
+                    if (subop % 2) == 0:
+                        mi = (b % 64) + 1
+                    else:
+                        mi = max(1, ((b & 0xFF) << 8) | (c & 0xFF))
+                    saved = regs.snapshot()
+                    stack.append(_V2Frame(kind="while_tile", stmts=[], saved_regs=saved, node_id=fresh("wt"), cond=cond_e, max_iters=mi, wt_cond_set=True))
             continue
 
         if op == "enter_tile_fold":
@@ -2223,8 +2312,18 @@ def _collect_stmts_var_refs(stmts: Sequence[Stmt], out: Set[str]) -> None:
             _collect_stmts_var_refs(st.then_body, out)
             _collect_stmts_var_refs(st.else_body, out)
         elif isinstance(st, WhileTileStmt):
-            _collect_expr_var_refs(st.cond, out)
-            _collect_stmts_var_refs(st.body, out)
+            for _, ce in st.carry_inits:
+                _collect_expr_var_refs(ce, out)
+            inner_wt: Set[str] = set()
+            _collect_expr_var_refs(st.cond, inner_wt)
+            _collect_stmts_var_refs(st.body, inner_wt)
+            for _, ue in st.carry_updates:
+                _collect_expr_var_refs(ue, inner_wt)
+            if st.iter_var is not None:
+                inner_wt.discard(st.iter_var)
+            for cn, _ in st.carry_inits:
+                inner_wt.discard(cn)
+            out.update(inner_wt)
 
 
 def encode_bean_to_gbean_v2(
@@ -2581,8 +2680,14 @@ def encode_bean_to_gbean_v2(
 
     def encode_idx_expr(ix: Expr, dim_sym: str, cur_env: Dict[str, Tuple[str, int, Any]]) -> int:
         if dim_sym.isdigit():
-            assert isinstance(ix, NumLit)
-            return int(ix.value)
+            if isinstance(ix, NumLit):
+                return int(ix.value)
+            if isinstance(ix, VarRef) and ix.name in cur_env:
+                info_i = cur_env[ix.name]
+                if info_i[0] == "i" and isinstance(info_i[2], tuple) and len(info_i[2]) == 2 and info_i[2][0] == "wt_bound":
+                    if 0 < int(info_i[2][1]) <= int(dim_sym) and 0 <= info_i[1] < 64:
+                        return 128 + int(info_i[1])
+            raise BeanCompileError(f"Expected static int literal or bounded while_tile iter var for dim {dim_sym!r}, got {ix}")
         bank, slot, ex = encode_expr(ix, cur_env, prefer_bank="idx", expect_dim=dim_sym)
         if bank == "idx":
             ex_dim = ex[0] if isinstance(ex, tuple) else ex
@@ -3400,6 +3505,10 @@ def encode_bean_to_gbean_v2(
                 for t in st_k.targets:
                     running_live.discard(t)
                 _collect_expr_var_refs(st_k.rhs, running_live)
+            elif isinstance(st_k, WhileTileStmt):
+                for cn, _ in st_k.carry_inits:
+                    running_live.discard(cn)
+                _collect_stmts_var_refs([st_k], running_live)
             else:
                 _collect_stmts_var_refs([st_k], running_live)
 
@@ -3482,20 +3591,122 @@ def encode_bean_to_gbean_v2(
                         raise BeanCompileError(
                             f"v2 encoder: while_tile max_iters {st.max_iters} must be in 1..65535"
                         )
-                    emit_word("lazy_expr", 0)
-                    sc = encode_as_b(st.cond, cur_env)
-                    emit_word("lazy_expr", 1)
-                    if st.max_iters <= 64:
-                        emit_word("enter_while_tile", 0, 0, sc, st.max_iters - 1, 0)
+                    if st.iter_var is None and not st.carry_inits:
+                        emit_word("lazy_expr", 0)
+                        sc = encode_as_b(st.cond, cur_env)
+                        emit_word("lazy_expr", 1)
+                        if st.max_iters <= 64:
+                            emit_word("enter_while_tile", 0, 0, sc, st.max_iters - 1, 0)
+                        else:
+                            emit_word("enter_while_tile", 1, 0, sc, (st.max_iters >> 8) & 0xFF, st.max_iters & 0xFF)
+                        snap_v = (dict(vec_next), dict(ivec_next), set(active_mat_slots), set(active_view_slots))
+                        encode_stmts(st.body, dict(cur_env), outer_live=set(), depth=depth + 1, inside_fold=inside_fold)
+                        emit_word("end_block")
+                        vec_next.clear(); vec_next.update(snap_v[0])
+                        ivec_next.clear(); ivec_next.update(snap_v[1])
+                        active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
+                        active_view_slots.clear(); active_view_slots.update(snap_v[3])
                     else:
-                        emit_word("enter_while_tile", 1, 0, sc, (st.max_iters >> 8) & 0xFF, st.max_iters & 0xFF)
-                    snap_v = (dict(vec_next), dict(ivec_next), set(active_mat_slots), set(active_view_slots))
-                    encode_stmts(st.body, dict(cur_env), outer_live=set(), depth=depth + 1, inside_fold=inside_fold)
-                    emit_word("end_block")
-                    vec_next.clear(); vec_next.update(snap_v[0])
-                    ivec_next.clear(); ivec_next.update(snap_v[1])
-                    active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
-                    active_view_slots.clear(); active_view_slots.update(snap_v[3])
+                        if len(st.carry_inits) > 16:
+                            raise BeanCompileError(
+                                f"v2 encoder: while_tile carry count {len(st.carry_inits)} exceeds limit 16"
+                            )
+                        # 1. Encode carry initializers in outer scope (pinning init slots so they don't collide)
+                        init_specs: List[Tuple[str, str, int]] = []
+                        for cn, ce in st.carry_inits:
+                            if _is_int_ast(ce, cur_env):
+                                s_init = encode_as_i(ce, cur_env)
+                                bk_c = "i"
+                            else:
+                                s_init = encode_as_f(ce, cur_env)
+                                bk_c = "f"
+                            stmt_temps.setdefault((bk_c, None), set()).add(s_init)
+                            init_specs.append((cn, bk_c, s_init))
+
+                        # 2. Allocate post-loop surviving register slots for carry variables
+                        #    WITHOUT clobbering any outer variable live INSIDE or AFTER while_tile!
+                        wt_inner_refs: Set[str] = set()
+                        _collect_expr_var_refs(st.cond, wt_inner_refs)
+                        _collect_stmts_var_refs(st.body, wt_inner_refs)
+                        for _, u_expr in st.carry_updates:
+                            _collect_expr_var_refs(u_expr, wt_inner_refs)
+                        keep_after_wt = live_after[idx_st] | pinned_names | wt_inner_refs
+                        surviving_env = {k: v for k, v in cur_env.items() if k in keep_after_wt}
+                        busy_f = _busy_slots("f", None, env_override=surviving_env) | set(stmt_temps.get(("f", None), set()))
+                        busy_i = _busy_slots("i", None, env_override=surviving_env) | set(stmt_temps.get(("i", None), set()))
+                        carry_alloc: List[Tuple[str, str, int, int]] = []
+                        for cn, bk_c, s_init in init_specs:
+                            if bk_c == "i":
+                                dst_c = next((s for s in range(i_pinned, IDX_I_MIRROR_BASE) if s not in busy_i), None)
+                                if dst_c is None:
+                                    raise BeanCompileError(f"v2 encoder: out of i-slots for while_tile carry {cn!r}")
+                                busy_i.add(dst_c)
+                            else:
+                                dst_c = next((s for s in range(f_pinned, max_f) if s not in busy_f), None)
+                                if dst_c is None:
+                                    raise BeanCompileError(f"v2 encoder: out of f-slots for while_tile carry {cn!r}")
+                                busy_f.add(dst_c)
+                            carry_alloc.append((cn, bk_c, s_init, dst_c))
+
+                        # 3. Allocate iter_var slot if present & emit extended enter_while_tile (subop=2)
+                        iter_sl = 0
+                        if st.iter_var is not None:
+                            iter_sl = next((s for s in range(i_pinned, IDX_I_MIRROR_BASE) if s not in busy_i), None)
+                            if iter_sl is None:
+                                raise BeanCompileError(f"v2 encoder: out of i-slots for while_tile iter_var {st.iter_var!r}")
+                            busy_i.add(iter_sl)
+                        emit_word(
+                            "enter_while_tile", 2, iter_sl,
+                            1 if st.iter_var is not None else 0,
+                            (st.max_iters >> 8) & 0xFF, st.max_iters & 0xFF,
+                        )
+
+                        # 4. Declare carries inside frame header (subop=3)
+                        wenv = dict(cur_env)
+                        if st.iter_var is not None:
+                            wenv[st.iter_var] = ("i", iter_sl, ("wt_bound", st.max_iters))
+                        for cn, bk_c, s_init, dst_c in carry_alloc:
+                            emit_word("enter_while_tile", 3, dst_c, 1 if bk_c == "i" else 0, s_init, 0)
+                            wenv[cn] = (bk_c, dst_c, None)
+
+                        # 5. Encode condition lazily inside frame (subop=4) so it sees iter_var + carries!
+                        prev_ref_wt = cur_env_ref[0]
+                        cur_env_ref[0] = wenv
+                        stmt_temps.clear()
+                        emit_word("lazy_expr", 0)
+                        sc = encode_as_b(st.cond, wenv)
+                        emit_word("lazy_expr", 1)
+                        emit_word("enter_while_tile", 4, 0, sc, 0, 0)
+
+                        # 6. Encode body keeping vars needed by carry_updates alive
+                        upd_live: Set[str] = set()
+                        for _, ue in st.carry_updates:
+                            _collect_expr_var_refs(ue, upd_live)
+                        if st.iter_var is not None:
+                            upd_live.add(st.iter_var)
+                        for cn, _, _, _ in carry_alloc:
+                            upd_live.add(cn)
+                        snap_v = (dict(vec_next), dict(ivec_next), set(active_mat_slots), set(active_view_slots))
+                        encode_stmts(st.body, wenv, outer_live=upd_live, depth=depth + 1, inside_fold=inside_fold)
+
+                        # 7. Encode carry updates lazily (subop=5)
+                        cur_env_ref[0] = wenv
+                        for (cn, bk_c, _, _), (_, ue) in zip(carry_alloc, st.carry_updates):
+                            stmt_temps.clear()
+                            emit_word("lazy_expr", 0)
+                            su = encode_as_i(ue, wenv, allow_float_trunc=True) if bk_c == "i" else encode_as_f(ue, wenv)
+                            emit_word("lazy_expr", 1)
+                            emit_word("enter_while_tile", 5, 0, su, 0, 0)
+
+                        # 8. Close frame & expose carry variables into outer cur_env!
+                        emit_word("end_block")
+                        cur_env_ref[0] = prev_ref_wt
+                        vec_next.clear(); vec_next.update(snap_v[0])
+                        ivec_next.clear(); ivec_next.update(snap_v[1])
+                        active_mat_slots.clear(); active_mat_slots.update(snap_v[2])
+                        active_view_slots.clear(); active_view_slots.update(snap_v[3])
+                        for cn, bk_c, _, dst_c in carry_alloc:
+                            cur_env[cn] = (bk_c, dst_c, None)
                 elif isinstance(st, LetStmt) and isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
                     fl = st.rhs
                     is_scan = isinstance(fl, ScanFoldExpr)

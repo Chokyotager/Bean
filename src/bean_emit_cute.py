@@ -52,6 +52,7 @@ from bean_ast import (
     AbsentExpr,
     BeanCompileError,
     BinOp,
+    BitOpExpr,
     ClampExpr,
     ContractExpr,
     Expr,
@@ -72,6 +73,7 @@ from bean_ast import (
     TupleExpr,
     UnaryOp,
     VarRef,
+    WhileTileStmt,
 )
 from bean_sched_ir import ScheduleIR
 from bean_tile_ir import (
@@ -603,6 +605,7 @@ _BEAN_TO_CUTLASS_TY: Dict[str, str] = {
     "i4x2": "cutlass.Uint8",
     "f4e2m1x2": "cutlass.Uint8",
     "i32": "cutlass.Int32",
+    "u32": "cutlass.Uint32",
 }
 
 _BEAN_TO_TORCH_TY: Dict[str, str] = {
@@ -616,6 +619,7 @@ _BEAN_TO_TORCH_TY: Dict[str, str] = {
     "i4x2": "torch.uint8",
     "f4e2m1x2": "torch.uint8",
     "i32": "torch.int32",
+    "u32": "torch.uint32",
 }
 
 _BEAN_ELEM_BYTES: Dict[str, int] = {
@@ -629,6 +633,7 @@ _BEAN_ELEM_BYTES: Dict[str, int] = {
     "i4x2": 1,
     "f4e2m1x2": 1,
     "i32": 4,
+    "u32": 4,
 }
 
 
@@ -665,6 +670,9 @@ def _collect_free_vars(e: Expr) -> Set[str]:
             out.update(_collect_free_vars(ix))
     elif isinstance(e, UnaryOp):
         out.update(_collect_free_vars(e.arg))
+    elif isinstance(e, BitOpExpr):
+        for a in e.args:
+            out.update(_collect_free_vars(a))
     elif isinstance(e, BinOp):
         out.update(_collect_free_vars(e.lhs))
         out.update(_collect_free_vars(e.rhs))
@@ -741,6 +749,8 @@ def _collect_zero_init_outputs(tp: TypedProgram, tile_ir: TileProgramIR) -> Set[
         for st in stmts:
             if isinstance(st, ParStmt):
                 _walk(st.body, under_if)
+            elif isinstance(st, WhileTileStmt):
+                _walk(st.body, True)
             elif isinstance(st, IfStmt):
                 _walk(st.then_body, True)
                 _walk(st.else_body, True)
@@ -848,6 +858,8 @@ class _CuteExprEmitter:
                 raise BeanCompileError(f"CuTe emitter: unsupported slice indexing on {e.tensor!r}")
             icodes = [self.emit(ix) for ix in non_none]
             ld = f"{e.tensor}_t[{_emit_nd_idx_tuple(icodes)}]"
+            if param.dtype == "u32":
+                return f"cutlass.Uint32({ld})"
             if param.dtype in FLOAT_DTYPES:
                 return f"cutlass.Float32({ld})"
             return f"cutlass.Int32({ld})"
@@ -885,6 +897,24 @@ class _CuteExprEmitter:
                 return f"cutlass.Float32({ac})"
             if op == "i32":
                 return f"cutlass.Int32({ac})"
+            if op == "u32":
+                if isinstance(e.arg, NumLit) and e.arg.value == int(e.arg.value):
+                    return f"cutlass.Uint32({int(e.arg.value) & 0xFFFFFFFF})"
+                return f"cutlass.Uint32({ac})"
+            if op == "popc":
+                v = self._fresh("_popc")
+                src_u = (
+                    f"cutlass.Uint32({int(e.arg.value) & 0xFFFFFFFF})"
+                    if (isinstance(e.arg, NumLit) and e.arg.value == int(e.arg.value))
+                    else f"cutlass.Uint32({ac})"
+                )
+                self.extra_lines.extend([
+                    f"{self.indent}{v} = {src_u}",
+                    f"{self.indent}{v} = {v} - (({v} >> cutlass.Uint32(1)) & cutlass.Uint32(0x55555555))",
+                    f"{self.indent}{v} = ({v} & cutlass.Uint32(0x33333333)) + (({v} >> cutlass.Uint32(2)) & cutlass.Uint32(0x33333333))",
+                    f"{self.indent}{v} = ({v} + ({v} >> cutlass.Uint32(4))) & cutlass.Uint32(0x0F0F0F0F)",
+                ])
+                return f"cutlass.Int32(({v} * cutlass.Uint32(0x01010101)) >> cutlass.Uint32(24))"
             if op == "f16":
                 return f"cutlass.Float32(cutlass.Float16({ac}))"
             if op == "bf16":
@@ -954,6 +984,88 @@ class _CuteExprEmitter:
                 self.extra_lines.append(f"{self.indent}{v} = cutlass.Float32({ac})")
                 return f"(cute.math.abs({v}) >= 3.4028235e38)"
             raise BeanCompileError(f"CuTe emitter: unsupported unary op {op!r}")
+        if isinstance(e, BitOpExpr):
+            bop = e.op
+
+            def _u32_code(arg: Expr) -> str:
+                if isinstance(arg, NumLit) and arg.value == int(arg.value):
+                    return f"cutlass.Uint32({int(arg.value) & 0xFFFFFFFF})"
+                return f"cutlass.Uint32({self.emit(arg)})"
+
+            def _i32_code(arg: Expr) -> str:
+                if isinstance(arg, NumLit) and arg.value == int(arg.value):
+                    return f"cutlass.Int32({int(arg.value)})"
+                return f"cutlass.Int32({self.emit(arg)})"
+
+            if bop == "bfe":
+                xv = self._fresh("_bfe_x")
+                pv = self._fresh("_bfe_p")
+                wv = self._fresh("_bfe_w")
+                wc = self._fresh("_bfe_wc")
+                ws = self._fresh("_bfe_ws")
+                wm = self._fresh("_bfe_wm")
+                self.extra_lines.extend([
+                    f"{self.indent}{xv} = {_u32_code(e.args[0])}",
+                    f"{self.indent}{pv} = {_u32_code(e.args[1])} & cutlass.Uint32(31)",
+                    f"{self.indent}{wv} = {_i32_code(e.args[2])}",
+                    f"{self.indent}{wc} = cute.where({wv} < 0, cutlass.Int32(0), cute.where({wv} > 32, cutlass.Int32(32), {wv}))",
+                    f"{self.indent}{ws} = cutlass.Uint32(cute.where({wc} > 31, cutlass.Int32(31), {wc}))",
+                    f"{self.indent}{wm} = cute.where({wc} >= 32, cutlass.Uint32(0xFFFFFFFF), (cutlass.Uint32(1) << {ws}) - cutlass.Uint32(1))",
+                ])
+                return f"(({xv} >> {pv}) & {wm})"
+            if bop == "bfi":
+                dv = self._fresh("_bfi_d")
+                sv = self._fresh("_bfi_s")
+                pv = self._fresh("_bfi_p")
+                wv = self._fresh("_bfi_w")
+                wc = self._fresh("_bfi_wc")
+                ws = self._fresh("_bfi_ws")
+                wm = self._fresh("_bfi_wm")
+                fm = self._fresh("_bfi_fm")
+                self.extra_lines.extend([
+                    f"{self.indent}{dv} = {_u32_code(e.args[0])}",
+                    f"{self.indent}{sv} = {_u32_code(e.args[1])}",
+                    f"{self.indent}{pv} = {_u32_code(e.args[2])} & cutlass.Uint32(31)",
+                    f"{self.indent}{wv} = {_i32_code(e.args[3])}",
+                    f"{self.indent}{wc} = cute.where({wv} < 0, cutlass.Int32(0), cute.where({wv} > 32, cutlass.Int32(32), {wv}))",
+                    f"{self.indent}{ws} = cutlass.Uint32(cute.where({wc} > 31, cutlass.Int32(31), {wc}))",
+                    f"{self.indent}{wm} = cute.where({wc} >= 32, cutlass.Uint32(0xFFFFFFFF), (cutlass.Uint32(1) << {ws}) - cutlass.Uint32(1))",
+                    f"{self.indent}{fm} = {wm} << {pv}",
+                ])
+                return f"(({dv} & (~{fm})) | (({sv} & {wm}) << {pv}))"
+            if bop == "fshl":
+                hv = self._fresh("_fshl_h")
+                lv = self._fresh("_fshl_l")
+                sv = self._fresh("_fshl_s")
+                si = self._fresh("_fshl_si")
+                self.extra_lines.extend([
+                    f"{self.indent}{hv} = {_u32_code(e.args[0])}",
+                    f"{self.indent}{lv} = {_u32_code(e.args[1])}",
+                    f"{self.indent}{sv} = {_u32_code(e.args[2])} & cutlass.Uint32(31)",
+                    f"{self.indent}{si} = cute.where({sv} == cutlass.Uint32(0), cutlass.Uint32(0), cutlass.Uint32(32) - {sv})",
+                ])
+                return f"cute.where({sv} == cutlass.Uint32(0), {hv}, ({hv} << {sv}) | ({lv} >> {si}))"
+            if bop == "fshr":
+                hv = self._fresh("_fshr_h")
+                lv = self._fresh("_fshr_l")
+                sv = self._fresh("_fshr_s")
+                si = self._fresh("_fshr_si")
+                self.extra_lines.extend([
+                    f"{self.indent}{hv} = {_u32_code(e.args[0])}",
+                    f"{self.indent}{lv} = {_u32_code(e.args[1])}",
+                    f"{self.indent}{sv} = {_u32_code(e.args[2])} & cutlass.Uint32(31)",
+                    f"{self.indent}{si} = cute.where({sv} == cutlass.Uint32(0), cutlass.Uint32(0), cutlass.Uint32(32) - {sv})",
+                ])
+                return f"cute.where({sv} == cutlass.Uint32(0), {lv}, ({lv} >> {sv}) | ({hv} << {si}))"
+            if bop == "warp_lut":
+                vv = self._fresh("_wl_v")
+                lv = self._fresh("_wl_l")
+                self.extra_lines.extend([
+                    f"{self.indent}{vv} = {self.emit(e.args[0])}",
+                    f"{self.indent}{lv} = {_i32_code(e.args[1])} & cutlass.Int32(31)",
+                ])
+                return f"cute.arch.shuffle_sync({vv}, offset={lv}, mask=-1, mask_and_clamp=31)"
+            raise BeanCompileError(f"CuTe emitter: unsupported BitOpExpr {bop!r}")
         if isinstance(e, BinOp):
             op = e.op
             if op == "straight_through":
@@ -1049,7 +1161,7 @@ def _kernel_and_jit_params(tp: TypedProgram) -> Tuple[List[str], List[str], List
             j_sig.append(f"{nm}: cute.Tensor")
             pass_names.append(nm)
         else:
-            cty = "cutlass.Int32" if p.dtype == "i32" else "cutlass.Float32"
+            cty = "cutlass.Uint32" if p.dtype == "u32" else ("cutlass.Int32" if p.dtype == "i32" else "cutlass.Float32")
             k_sig.append(f"{p.name}: {cty}")
             j_sig.append(f"{p.name}: {cty}")
             pass_names.append(p.name)
@@ -1206,7 +1318,7 @@ def _emit_host_launcher(
         if p.shape:
             call_args.append(f"{p.name}_t")
         else:
-            call_args.append(f"int({p.name})" if p.dtype == "i32" else f"float({p.name})")
+            call_args.append(f"int({p.name})" if p.dtype in ("i32", "u32") else f"float({p.name})")
     for p in prog.outputs:
         call_args.append(f"{p.name}_t")
     for d in tp.dims:
@@ -1427,29 +1539,97 @@ def _emit_cute_elementwise(
 
     vec_var_map: Dict[str, str] = {}
     em = _CuteExprEmitter(tp, var_map, vec_var_map=vec_var_map, extra_lines=lines, indent="            ")
-    for st in tile_ir.body_stmts:
-        if isinstance(st, LetStmt):
-            if isinstance(st.rhs, ScanFoldExpr):
-                vmap = _emit_cute_scan_fold(tp, st, st.rhs, em.var_map, lines, "            ", sched.block_size)
-                em.vec_var_map.update(vmap)
-            else:
-                vc = em.emit(st.rhs)
-                lines.append(f"            {st.targets[0]} = {vc}")
-                em.var_map[st.targets[0]] = st.targets[0]
-        elif isinstance(st, StoreStmt):
-            out_p = tp.output_map[st.target]
-            icodes = [em.emit(ix) for ix in st.indices]
-            vc = em.emit(st.rhs)
-            lines.append(f"            _r_tmp[_v] = cutlass.Float32({vc})")
-            lines.append("            cute.autovec_copy(_r_tmp, _r_out)")
-            sv = _emit_cute_store_cast("_r_out[_v]", out_p)
-            if st.is_atomic:
-                flat_off = _emit_flat_idx_expr(out_p.shape, icodes)
-                lines.append(f"            cute.arch.atomic_add({st.target}_t, {flat_off}, {sv})")
-            else:
-                lines.append(f"            {st.target}_t[{_emit_nd_idx_tuple(icodes)}] = {sv}")
-        else:
-            raise BeanCompileError(f"CuTe elementwise emitter unsupported stmt {type(st).__name__}")
+    wt_ctr = [0]
+
+    def _emit_ew_stmts(stmts: Sequence[Stmt], cur_ind: str) -> None:
+        prev_ind = em.indent
+        em.indent = cur_ind
+        try:
+            for st in stmts:
+                if isinstance(st, LetStmt):
+                    if isinstance(st.rhs, ScanFoldExpr):
+                        vmap = _emit_cute_scan_fold(tp, st, st.rhs, em.var_map, lines, cur_ind, sched.block_size)
+                        em.vec_var_map.update(vmap)
+                    else:
+                        vc = em.emit(st.rhs)
+                        lines.append(f"{cur_ind}{st.targets[0]} = {vc}")
+                        em.var_map[st.targets[0]] = st.targets[0]
+                elif isinstance(st, IfStmt):
+                    cc = em.emit(st.cond)
+                    lines.append(f"{cur_ind}if {cc}:")
+                    saved = dict(em.var_map)
+                    _emit_ew_stmts(st.then_body, cur_ind + "    ")
+                    em.var_map = saved
+                    if st.else_body:
+                        lines.append(f"{cur_ind}else:")
+                        saved2 = dict(em.var_map)
+                        _emit_ew_stmts(st.else_body, cur_ind + "    ")
+                        em.var_map = saved2
+                    em.indent = cur_ind
+                elif isinstance(st, WhileTileStmt):
+                    wt_ctr[0] += 1
+                    wid = wt_ctr[0]
+                    wt_iter_var = getattr(st, "iter_var", None)
+                    wt_carry_inits = list(getattr(st, "carry_inits", ()) or ())
+                    wt_carry_updates = list(getattr(st, "carry_updates", ()) or ())
+                    carry_vars: List[Tuple[str, str]] = []
+                    for cname, cinit in wt_carry_inits:
+                        ic = em.emit(cinit)
+                        cv = f"_wt_c_{wid}_{cname}"
+                        lines.append(f"{cur_ind}{cv} = {ic}")
+                        em.var_map[cname] = cv
+                        carry_vars.append((cname, cv))
+                    act_v = f"_wt_act_{wid}"
+                    loop_v = f"_wt_i_{wid}"
+                    lines.append(f"{cur_ind}{act_v} = True")
+                    lines.append(f"{cur_ind}for {loop_v} in range(0, {int(st.max_iters)}):")
+                    bind = cur_ind + "    "
+                    body_ind = bind + "    "
+                    saved = dict(em.var_map)
+                    if wt_iter_var:
+                        em.var_map[wt_iter_var] = f"cutlass.Int32({loop_v})"
+                    lines.append(f"{bind}if {act_v}:")
+                    em.indent = body_ind
+                    cc = em.emit(st.cond)
+                    lines.append(f"{body_ind}{act_v} = {act_v} and bool({cc})")
+                    lines.append(f"{bind}if {act_v}:")
+                    if not st.body and not wt_carry_updates:
+                        lines.append(f"{body_ind}pass")
+                    _emit_ew_stmts(st.body, body_ind)
+                    em.indent = body_ind
+                    upd_map = dict(wt_carry_updates)
+                    nxt_vars: List[Tuple[str, str]] = []
+                    for cname, cv in carry_vars:
+                        if cname in upd_map:
+                            uc = em.emit(upd_map[cname])
+                            nv = f"_wt_nxt_{wid}_{cname}"
+                            lines.append(f"{body_ind}{nv} = {uc}")
+                            nxt_vars.append((cv, nv))
+                    for cv, nv in nxt_vars:
+                        lines.append(f"{body_ind}{cv} = {nv}")
+                    em.var_map = saved
+                    em.indent = cur_ind
+                elif isinstance(st, StoreStmt):
+                    out_p = tp.output_map[st.target]
+                    icodes = [em.emit(ix) for ix in st.indices]
+                    vc = em.emit(st.rhs)
+                    if out_p.dtype in ("u32", "i32"):
+                        sv = _emit_cute_store_cast(vc, out_p)
+                    else:
+                        lines.append(f"{cur_ind}_r_tmp[_v] = cutlass.Float32({vc})")
+                        lines.append(f"{cur_ind}cute.autovec_copy(_r_tmp, _r_out)")
+                        sv = _emit_cute_store_cast("_r_out[_v]", out_p)
+                    if st.is_atomic:
+                        flat_off = _emit_flat_idx_expr(out_p.shape, icodes)
+                        lines.append(f"{cur_ind}cute.arch.atomic_add({st.target}_t, {flat_off}, {sv})")
+                    else:
+                        lines.append(f"{cur_ind}{st.target}_t[{_emit_nd_idx_tuple(icodes)}] = {sv}")
+                else:
+                    raise BeanCompileError(f"CuTe elementwise emitter unsupported stmt {type(st).__name__}")
+        finally:
+            em.indent = prev_ind
+
+    _emit_ew_stmts(tile_ir.body_stmts, "            ")
 
     lines.extend([
         "",
@@ -1937,23 +2117,88 @@ def _emit_cute_row_block(
                     lines.append(f"            _{pid}_rem = _{pid}_rem // cutlass.Int32({ip.bound})")
                 in_var_map[ip.var] = f"_{pid}_{ip.var}"
             in_em = _CuteExprEmitter(tp, in_var_map, vec_var_map=vec_var_map, extra_lines=lines, indent="            ")
-            for ist in inner_body:
-                if isinstance(ist, LetStmt):
-                    vc = in_em.emit(ist.rhs)
-                    lines.append(f"            _{pid}_{ist.targets[0]} = {vc}")
-                    in_em.var_map[ist.targets[0]] = f"_{pid}_{ist.targets[0]}"
-                elif isinstance(ist, StoreStmt):
-                    out_p = tp.output_map[ist.target]
-                    icodes = [in_em.emit(ix) for ix in ist.indices]
-                    vc = in_em.emit(ist.rhs)
-                    sv = _emit_cute_store_cast(vc, out_p)
-                    if ist.is_atomic:
-                        flat_off = _emit_flat_idx_expr(out_p.shape, icodes)
-                        lines.append(f"            cute.arch.atomic_add({ist.target}_t, {flat_off}, {sv})")
-                    else:
-                        lines.append(f"            {ist.target}_t[{_emit_nd_idx_tuple(icodes)}] = {sv}")
-                else:
-                    raise BeanCompileError(f"CuTe row-block inner par unsupported stmt {type(ist).__name__}")
+            in_wt_ctr = [0]
+
+            def _emit_rb_in_stmts(istmts: Sequence[Stmt], cur_ind: str) -> None:
+                prev_ind = in_em.indent
+                in_em.indent = cur_ind
+                try:
+                    for ist in istmts:
+                        if isinstance(ist, LetStmt):
+                            vc = in_em.emit(ist.rhs)
+                            lines.append(f"{cur_ind}_{pid}_{ist.targets[0]} = {vc}")
+                            in_em.var_map[ist.targets[0]] = f"_{pid}_{ist.targets[0]}"
+                        elif isinstance(ist, IfStmt):
+                            cc = in_em.emit(ist.cond)
+                            lines.append(f"{cur_ind}if {cc}:")
+                            saved = dict(in_em.var_map)
+                            _emit_rb_in_stmts(ist.then_body, cur_ind + "    ")
+                            in_em.var_map = saved
+                            if ist.else_body:
+                                lines.append(f"{cur_ind}else:")
+                                saved2 = dict(in_em.var_map)
+                                _emit_rb_in_stmts(ist.else_body, cur_ind + "    ")
+                                in_em.var_map = saved2
+                            in_em.indent = cur_ind
+                        elif isinstance(ist, WhileTileStmt):
+                            in_wt_ctr[0] += 1
+                            wid = in_wt_ctr[0]
+                            wt_iter_var = getattr(ist, "iter_var", None)
+                            wt_carry_inits = list(getattr(ist, "carry_inits", ()) or ())
+                            wt_carry_updates = list(getattr(ist, "carry_updates", ()) or ())
+                            carry_vars: List[Tuple[str, str]] = []
+                            for cname, cinit in wt_carry_inits:
+                                ic = in_em.emit(cinit)
+                                cv = f"_{pid}_wtc_{wid}_{cname}"
+                                lines.append(f"{cur_ind}{cv} = {ic}")
+                                in_em.var_map[cname] = cv
+                                carry_vars.append((cname, cv))
+                            act_v = f"_{pid}_wtact_{wid}"
+                            loop_v = f"_{pid}_wti_{wid}"
+                            lines.append(f"{cur_ind}{act_v} = True")
+                            lines.append(f"{cur_ind}for {loop_v} in range(0, {int(ist.max_iters)}):")
+                            bind = cur_ind + "    "
+                            body_ind = bind + "    "
+                            saved = dict(in_em.var_map)
+                            if wt_iter_var:
+                                in_em.var_map[wt_iter_var] = f"cutlass.Int32({loop_v})"
+                            lines.append(f"{bind}if {act_v}:")
+                            in_em.indent = body_ind
+                            cc = in_em.emit(ist.cond)
+                            lines.append(f"{body_ind}{act_v} = {act_v} and bool({cc})")
+                            lines.append(f"{bind}if {act_v}:")
+                            if not ist.body and not wt_carry_updates:
+                                lines.append(f"{body_ind}pass")
+                            _emit_rb_in_stmts(ist.body, body_ind)
+                            in_em.indent = body_ind
+                            upd_map = dict(wt_carry_updates)
+                            nxt_vars: List[Tuple[str, str]] = []
+                            for cname, cv in carry_vars:
+                                if cname in upd_map:
+                                    uc = in_em.emit(upd_map[cname])
+                                    nv = f"_{pid}_wtnxt_{wid}_{cname}"
+                                    lines.append(f"{body_ind}{nv} = {uc}")
+                                    nxt_vars.append((cv, nv))
+                            for cv, nv in nxt_vars:
+                                lines.append(f"{body_ind}{cv} = {nv}")
+                            in_em.var_map = saved
+                            in_em.indent = cur_ind
+                        elif isinstance(ist, StoreStmt):
+                            out_p = tp.output_map[ist.target]
+                            icodes = [in_em.emit(ix) for ix in ist.indices]
+                            vc = in_em.emit(ist.rhs)
+                            sv = _emit_cute_store_cast(vc, out_p)
+                            if ist.is_atomic:
+                                flat_off = _emit_flat_idx_expr(out_p.shape, icodes)
+                                lines.append(f"{cur_ind}cute.arch.atomic_add({ist.target}_t, {flat_off}, {sv})")
+                            else:
+                                lines.append(f"{cur_ind}{ist.target}_t[{_emit_nd_idx_tuple(icodes)}] = {sv}")
+                        else:
+                            raise BeanCompileError(f"CuTe row-block inner par unsupported stmt {type(ist).__name__}")
+                finally:
+                    in_em.indent = prev_ind
+
+            _emit_rb_in_stmts(inner_body, "            ")
         else:
             raise BeanCompileError(f"CuTe row-block unsupported stmt {type(st).__name__}")
 
@@ -2343,6 +2588,8 @@ def _emit_gemm_tile_body(
     ep_cmap = {cid: f"{acc_nm}[_em, _en]" for cid, acc_nm in contract_acc_map.items()}
     ep_em = _CuteExprEmitter(tp, ep_vm, contract_map=ep_cmap, extra_lines=lines, indent=ep_ind)
 
+    ep_wt_ctr = [0]
+
     def _emit_ep_stmts(stmts: Sequence[Stmt], cur_ind: str) -> None:
         ep_em.indent = cur_ind
         for st in stmts:
@@ -2362,6 +2609,49 @@ def _emit_gemm_tile_body(
                     saved2 = dict(ep_em.var_map)
                     _emit_ep_stmts(st.else_body, cur_ind + "    ")
                     ep_em.var_map = saved2
+                ep_em.indent = cur_ind
+            elif isinstance(st, WhileTileStmt):
+                ep_wt_ctr[0] += 1
+                wid = ep_wt_ctr[0]
+                wt_iter_var = getattr(st, "iter_var", None)
+                wt_carry_inits = list(getattr(st, "carry_inits", ()) or ())
+                wt_carry_updates = list(getattr(st, "carry_updates", ()) or ())
+                carry_vars: List[Tuple[str, str]] = []
+                for cname, cinit in wt_carry_inits:
+                    ic = ep_em.emit(cinit)
+                    cv = f"_ep_wtc_{wid}_{cname}"
+                    lines.append(f"{cur_ind}{cv} = {ic}")
+                    ep_em.var_map[cname] = cv
+                    carry_vars.append((cname, cv))
+                act_v = f"_ep_wtact_{wid}"
+                loop_v = f"_ep_wti_{wid}"
+                lines.append(f"{cur_ind}{act_v} = True")
+                lines.append(f"{cur_ind}for {loop_v} in range(0, {int(st.max_iters)}):")
+                bind = cur_ind + "    "
+                body_ind = bind + "    "
+                saved = dict(ep_em.var_map)
+                if wt_iter_var:
+                    ep_em.var_map[wt_iter_var] = f"cutlass.Int32({loop_v})"
+                lines.append(f"{bind}if {act_v}:")
+                ep_em.indent = body_ind
+                cc = ep_em.emit(st.cond)
+                lines.append(f"{body_ind}{act_v} = {act_v} and bool({cc})")
+                lines.append(f"{bind}if {act_v}:")
+                if not st.body and not wt_carry_updates:
+                    lines.append(f"{body_ind}pass")
+                _emit_ep_stmts(st.body, body_ind)
+                ep_em.indent = body_ind
+                upd_map = dict(wt_carry_updates)
+                nxt_vars: List[Tuple[str, str]] = []
+                for cname, cv in carry_vars:
+                    if cname in upd_map:
+                        uc = ep_em.emit(upd_map[cname])
+                        nv = f"_ep_wtnxt_{wid}_{cname}"
+                        lines.append(f"{body_ind}{nv} = {uc}")
+                        nxt_vars.append((cv, nv))
+                for cv, nv in nxt_vars:
+                    lines.append(f"{body_ind}{cv} = {nv}")
+                ep_em.var_map = saved
                 ep_em.indent = cur_ind
             elif isinstance(st, StoreStmt):
                 out_p = tp.output_map[st.target]

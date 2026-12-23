@@ -5745,6 +5745,8 @@ def _emit_hybrid_host_harness_cpp(
     cache_key_struct = f"BeanHybridGraphKey_{graph.name}"
     cache_map_fn = f"bean_hybrid_graph_cache_{graph.name}"
     cache_mtx_fn = f"bean_hybrid_graph_mutex_{graph.name}"
+    sp_plan_struct = f"BeanCusparseLtPlanEntry_{graph.name}"
+    sp_cache_map_fn = f"bean_cusparselt_plan_cache_{graph.name}"
     lines.extend([
         "",
         f"struct {cache_key_struct} {{",
@@ -5764,6 +5766,21 @@ def _emit_hybrid_host_harness_cpp(
         f"  static std::map<{cache_key_struct}, cudaGraphExec_t> cache;",
         "  return cache;",
         "}",
+    ])
+    if has_cusparselt:
+        lines.extend([
+            "",
+            f"struct {sp_plan_struct} {{",
+            "  std::vector<cusparseLtMatmulPlan_t> plans;",
+            "  std::vector<void*> compressed_bufs;",
+            "  std::vector<const void*> comp_ptrs;",
+            "};",
+            f"static std::map<{cache_key_struct}, {sp_plan_struct}>& {sp_cache_map_fn}() {{",
+            f"  static std::map<{cache_key_struct}, {sp_plan_struct}> sp_cache;",
+            "  return sp_cache;",
+            "}",
+        ])
+    lines.extend([
         "",
         f'extern "C" void {graph.name}_destroy_graph_cache() {{',
         f"  std::lock_guard<std::mutex> lk({cache_mtx_fn}());",
@@ -5772,6 +5789,21 @@ def _emit_hybrid_host_harness_cpp(
         "    if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);",
         "  }",
         "  cache.clear();",
+    ])
+    if has_cusparselt:
+        lines.extend([
+            f"  auto& sp_cache = {sp_cache_map_fn}();",
+            "  for (auto& kv : sp_cache) {",
+            "    for (auto& __pl : kv.second.plans) {",
+            "      cusparseLtMatmulPlanDestroy(&__pl);",
+            "    }",
+            "    for (void* __cb : kv.second.compressed_bufs) {",
+            "      if (__cb != nullptr) cudaFree(__cb);",
+            "    }",
+            "  }",
+            "  sp_cache.clear();",
+        ])
+    lines.extend([
         "}",
         "",
     ])
@@ -5827,10 +5859,175 @@ def _emit_hybrid_host_harness_cpp(
     lines.append("    return (launch_err == cudaSuccess) ? 0 : static_cast<int>(launch_err);")
     lines.append("  }")
     lines.append("")
-    lines.append("  cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);")
-    lines.append("  if (err != cudaSuccess) return static_cast<int>(err);")
     lines.append("  unsigned char* __arena_base = reinterpret_cast<unsigned char*>(arena_ptr);")
     lines.append("  (void)__arena_base;")
+
+    # Pre-capture cuSPARSELt plan creation, workspace verification, and 2:4 compression
+    cusparselt_seg_index: Dict[int, int] = {}
+    if has_cusparselt:
+        sp_nodes: List[Tuple[int, Any]] = []
+        for seg_i, seg in enumerate(plan.segments):
+            if seg.kind != "bean_segment" and seg.extern_node is not None and seg.extern_node.extern_kind == "cusparselt_matmul":
+                cusparselt_seg_index[seg_i] = len(sp_nodes)
+                sp_nodes.append((seg_i, seg.extern_node))
+        lines.extend([
+            "",
+            f"  // Pre-capture cuSPARSELt plan setup, workspace verification & 2:4 compression ({len(sp_nodes)} op(s))",
+            f"  auto& __sp_cache = {sp_cache_map_fn}();",
+            f"  {sp_plan_struct} __sp_entry_build;",
+            f"  __sp_entry_build.plans.reserve({len(sp_nodes)}u);",
+            f"  __sp_entry_build.comp_ptrs.reserve({len(sp_nodes)}u);",
+            "  auto __cleanup_sp_build = [&]() {",
+            "    for (auto& __pl : __sp_entry_build.plans) { cusparseLtMatmulPlanDestroy(&__pl); }",
+            "    for (void* __cb : __sp_entry_build.compressed_bufs) { if (__cb != nullptr) cudaFree(__cb); }",
+            "    __sp_entry_build.plans.clear();",
+            "    __sp_entry_build.compressed_bufs.clear();",
+            "    __sp_entry_build.comp_ptrs.clear();",
+            "  };",
+        ])
+        for sp_idx, (_seg_i, en) in enumerate(sp_nodes):
+            desc = en.c_symbol_or_desc
+            ws_bytes = int(en.workspace_bytes)
+            in_a = en.inputs[0] if len(en.inputs) >= 1 else ""
+            in_b = en.inputs[1] if len(en.inputs) >= 2 else in_a
+            out_d = en.outputs[0] if len(en.outputs) >= 1 else ""
+            m_expr = str(desc.get("M", "M"))
+            n_expr = str(desc.get("N", "N"))
+            k_expr = str(desc.get("K", "K"))
+            dtype_str = str(desc.get("dtype", bmap[out_d].dtype if out_d in bmap else "f16"))
+            trans_a = str(desc.get("transA", "N")).upper()
+            trans_b = str(desc.get("transB", "N")).upper()
+            op_a = "CUSPARSE_OPERATION_TRANSPOSE" if trans_a in ("T", "TRANS", "1", "TRUE") else "CUSPARSE_OPERATION_NON_TRANSPOSE"
+            op_b = "CUSPARSE_OPERATION_TRANSPOSE" if trans_b in ("T", "TRANS", "1", "TRUE") else "CUSPARSE_OPERATION_NON_TRANSPOSE"
+            sparse_operand = str(desc.get("sparse_operand", "A")).upper()
+            precompressed = bool(desc.get("precompressed", False))
+            cuda_dt, comp_dt = _cusparselt_dtype_enum(dtype_str)
+            align_val = int(desc.get("alignment", 16))
+            init_a_fn = "cusparseLtStructuredDescriptorInit" if sparse_operand != "B" else "cusparseLtDenseDescriptorInit"
+            init_b_fn = "cusparseLtStructuredDescriptorInit" if sparse_operand == "B" else "cusparseLtDenseDescriptorInit"
+            init_a_extra = ", CUSPARSELT_SPARSITY_50_PERCENT" if sparse_operand != "B" else ""
+            init_b_extra = ", CUSPARSELT_SPARSITY_50_PERCENT" if sparse_operand == "B" else ""
+            sparse_ptr_expr = _ptr_expr(in_b if sparse_operand == "B" else in_a, for_const=True)
+            lines.extend([
+                f"  // Pre-capture cuSPARSELt plan[{sp_idx}] for extern node {en.name} (precompressed={precompressed})",
+                "  {",
+                f"    const int64_t __sp_M = static_cast<int64_t>({m_expr});",
+                f"    const int64_t __sp_N = static_cast<int64_t>({n_expr});",
+                f"    const int64_t __sp_K = static_cast<int64_t>({k_expr});",
+                f"    const cusparseOperation_t __sp_opA = {op_a};",
+                f"    const cusparseOperation_t __sp_opB = {op_b};",
+                "    const int64_t __sp_rowsA = (__sp_opA == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_M : __sp_K;",
+                "    const int64_t __sp_colsA = (__sp_opA == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_K : __sp_M;",
+                "    const int64_t __sp_rowsB = (__sp_opB == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_K : __sp_N;",
+                "    const int64_t __sp_colsB = (__sp_opB == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_N : __sp_K;",
+                "    cusparseLtMatDescriptor_t __matA{}, __matB{}, __matC{}, __matD{};",
+                "    cusparseLtMatmulDescriptor_t __mm_desc{};",
+                "    cusparseLtMatmulAlgSelection_t __alg_sel{};",
+                "    cusparseLtMatmulPlan_t __sp_plan{};",
+                "    bool __initA = false, __initB = false, __initC = false, __initD = false, __initPlan = false;",
+                f"    cusparseStatus_t __sp_st = {init_a_fn}(&sp_handle, &__matA, __sp_rowsA, __sp_colsA, __sp_colsA, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW{init_a_extra});",
+                "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) { __initA = true; }",
+                f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {{ __sp_st = {init_b_fn}(&sp_handle, &__matB, __sp_rowsB, __sp_colsB, __sp_colsB, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW{init_b_extra}); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initB = true; }}",
+                f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {{ __sp_st = cusparseLtDenseDescriptorInit(&sp_handle, &__matC, __sp_M, __sp_N, __sp_N, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initC = true; }}",
+                f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {{ __sp_st = cusparseLtDenseDescriptorInit(&sp_handle, &__matD, __sp_M, __sp_N, __sp_N, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initD = true; }}",
+                f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) __sp_st = cusparseLtMatmulDescriptorInit(&sp_handle, &__mm_desc, __sp_opA, __sp_opB, &__matA, &__matB, &__matC, &__matD, {comp_dt});",
+                "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) __sp_st = cusparseLtMatmulAlgSelectionInit(&sp_handle, &__alg_sel, &__mm_desc, CUSPARSELT_MATMUL_ALG_DEFAULT);",
+                "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) { __sp_st = cusparseLtMatmulPlanInit(&sp_handle, &__sp_plan, &__mm_desc, &__alg_sel); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initPlan = true; }",
+                "    if (__initD) cusparseLtMatDescriptorDestroy(&__matD);",
+                "    if (__initC) cusparseLtMatDescriptorDestroy(&__matC);",
+                "    if (__initB) cusparseLtMatDescriptorDestroy(&__matB);",
+                "    if (__initA) cusparseLtMatDescriptorDestroy(&__matA);",
+                "    if (__sp_st != CUSPARSE_STATUS_SUCCESS) {",
+                "      if (__initPlan) cusparseLtMatmulPlanDestroy(&__sp_plan);",
+                "      __cleanup_sp_build();",
+                "      return -300 - static_cast<int>(__sp_st);",
+                "    }",
+                "    size_t __req_ws = 0;",
+                "    __sp_st = cusparseLtMatmulGetWorkspace(&sp_handle, &__sp_plan, &__req_ws);",
+                "    if (__sp_st != CUSPARSE_STATUS_SUCCESS) {",
+                "      cusparseLtMatmulPlanDestroy(&__sp_plan);",
+                "      __cleanup_sp_build();",
+                "      return -300 - static_cast<int>(__sp_st);",
+                "    }",
+                f"    if (__req_ws > {ws_bytes}ULL) {{",
+                "      cusparseLtMatmulPlanDestroy(&__sp_plan);",
+                "      __cleanup_sp_build();",
+                "      return -305;",
+                "    }",
+            ])
+            if not precompressed:
+                lines.extend([
+                    "    size_t __comp_bytes = 0, __comp_buf_bytes = 0;",
+                    "    __sp_st = cusparseLtSpMMACompressedSize(&sp_handle, &__sp_plan, &__comp_bytes, &__comp_buf_bytes);",
+                    "    if (__sp_st != CUSPARSE_STATUS_SUCCESS) {",
+                    "      cusparseLtMatmulPlanDestroy(&__sp_plan);",
+                    "      __cleanup_sp_build();",
+                    "      return -300 - static_cast<int>(__sp_st);",
+                    "    }",
+                    "    void* __comp_dev = nullptr;",
+                    "    void* __comp_tmp = nullptr;",
+                    "    cudaError_t __cm_err = cudaMalloc(&__comp_dev, (__comp_bytes > 0ULL) ? __comp_bytes : 1ULL);",
+                    "    if (__cm_err != cudaSuccess) {",
+                    "      cusparseLtMatmulPlanDestroy(&__sp_plan);",
+                    "      __cleanup_sp_build();",
+                    "      return -306;",
+                    "    }",
+                    "    if (__comp_buf_bytes > 0ULL) {",
+                    "      __cm_err = cudaMalloc(&__comp_tmp, __comp_buf_bytes);",
+                    "      if (__cm_err != cudaSuccess) {",
+                    "        cudaFree(__comp_dev);",
+                    "        cusparseLtMatmulPlanDestroy(&__sp_plan);",
+                    "        __cleanup_sp_build();",
+                    "        return -306;",
+                    "      }",
+                    "    }",
+                    "    __sp_st = cusparseLtSpMMACompress(",
+                    "        &sp_handle, &__sp_plan,",
+                    f"        reinterpret_cast<const void*>({sparse_ptr_expr}),",
+                    "        __comp_dev, __comp_tmp, stream);",
+                    "    cudaError_t __sync_err = cudaStreamSynchronize(stream);",
+                    "    if (__comp_tmp != nullptr) cudaFree(__comp_tmp);",
+                    "    if (__sp_st != CUSPARSE_STATUS_SUCCESS) {",
+                    "      cudaFree(__comp_dev);",
+                    "      cusparseLtMatmulPlanDestroy(&__sp_plan);",
+                    "      __cleanup_sp_build();",
+                    "      return -300 - static_cast<int>(__sp_st);",
+                    "    }",
+                    "    if (__sync_err != cudaSuccess) {",
+                    "      cudaFree(__comp_dev);",
+                    "      cusparseLtMatmulPlanDestroy(&__sp_plan);",
+                    "      __cleanup_sp_build();",
+                    "      return static_cast<int>(__sync_err);",
+                    "    }",
+                    "    __sp_entry_build.plans.push_back(__sp_plan);",
+                    "    __sp_entry_build.compressed_bufs.push_back(__comp_dev);",
+                    "    __sp_entry_build.comp_ptrs.push_back(reinterpret_cast<const void*>(__comp_dev));",
+                ])
+            else:
+                lines.extend([
+                    "    __sp_entry_build.plans.push_back(__sp_plan);",
+                    f"    __sp_entry_build.comp_ptrs.push_back(reinterpret_cast<const void*>({sparse_ptr_expr}));",
+                ])
+            lines.append("  }")
+        lines.extend([
+            "  auto& __sp_entry = __sp_cache[cache_key];",
+            "  __sp_entry = std::move(__sp_entry_build);",
+            "  auto __rollback_sp_entry = [&]() {",
+            "    auto __sp_it = __sp_cache.find(cache_key);",
+            "    if (__sp_it != __sp_cache.end()) {",
+            "      for (auto& __pl : __sp_it->second.plans) { cusparseLtMatmulPlanDestroy(&__pl); }",
+            "      for (void* __cb : __sp_it->second.compressed_bufs) { if (__cb != nullptr) cudaFree(__cb); }",
+            "      __sp_cache.erase(__sp_it);",
+            "    }",
+            "  };",
+        ])
+
+    lines.append("")
+    lines.append("  cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);")
+    if has_cusparselt:
+        lines.append("  if (err != cudaSuccess) { __rollback_sp_entry(); return static_cast<int>(err); }")
+    else:
+        lines.append("  if (err != cudaSuccess) return static_cast<int>(err);")
     lines.append("")
 
     for seg_i, seg in enumerate(plan.segments):
@@ -5859,6 +6056,8 @@ def _emit_hybrid_host_harness_cpp(
             lines.append("      cudaGraph_t __abort_g = nullptr;")
             lines.append("      cudaStreamEndCapture(stream, &__abort_g);")
             lines.append("      if (__abort_g != nullptr) cudaGraphDestroy(__abort_g);")
+            if has_cusparselt:
+                lines.append("      __rollback_sp_entry();")
             lines.append("      return __rc;")
             lines.append("    }")
             lines.append("  }")
@@ -5969,76 +6168,49 @@ def _emit_hybrid_host_harness_cpp(
                     "      cudaGraph_t __abort_g = nullptr;",
                     "      cudaStreamEndCapture(stream, &__abort_g);",
                     "      if (__abort_g != nullptr) cudaGraphDestroy(__abort_g);",
+                ])
+                if has_cusparselt:
+                    lines.append("      __rollback_sp_entry();")
+                lines.extend([
                     "      return -200 - static_cast<int>(__st);",
                     "    }",
                 ])
             elif en.extern_kind == "cusparselt_matmul":
                 desc = en.c_symbol_or_desc
+                sp_idx = cusparselt_seg_index[seg_i]
                 in_a = en.inputs[0] if len(en.inputs) >= 1 else ""
                 in_b = en.inputs[1] if len(en.inputs) >= 2 else in_a
                 out_d = en.outputs[0] if len(en.outputs) >= 1 else ""
                 in_c = en.inputs[2] if len(en.inputs) >= 3 else out_d
-                m_expr = str(desc.get("M", "M"))
-                n_expr = str(desc.get("N", "N"))
-                k_expr = str(desc.get("K", "K"))
-                dtype_str = str(desc.get("dtype", bmap[out_d].dtype if out_d in bmap else "f16"))
-                trans_a = str(desc.get("transA", "N")).upper()
-                trans_b = str(desc.get("transB", "N")).upper()
-                op_a = "CUSPARSE_OPERATION_TRANSPOSE" if trans_a in ("T", "TRANS", "1", "TRUE") else "CUSPARSE_OPERATION_NON_TRANSPOSE"
-                op_b = "CUSPARSE_OPERATION_TRANSPOSE" if trans_b in ("T", "TRANS", "1", "TRUE") else "CUSPARSE_OPERATION_NON_TRANSPOSE"
                 sparse_operand = str(desc.get("sparse_operand", "A")).upper()
-                cuda_dt, comp_dt = _cusparselt_dtype_enum(dtype_str)
                 alpha_val = float(desc.get("alpha", 1.0))
                 beta_val = float(desc.get("beta", 0.0))
-                align_val = int(desc.get("alignment", 16))
-                init_a_fn = "cusparseLtStructuredDescriptorInit" if sparse_operand != "B" else "cusparseLtDenseDescriptorInit"
-                init_b_fn = "cusparseLtStructuredDescriptorInit" if sparse_operand == "B" else "cusparseLtDenseDescriptorInit"
-                init_a_extra = ", CUSPARSELT_SPARSITY_50_PERCENT" if sparse_operand != "B" else ""
-                init_b_extra = ", CUSPARSELT_SPARSITY_50_PERCENT" if sparse_operand == "B" else ""
+                a_call_ptr = (
+                    f"__sp_entry.comp_ptrs[{sp_idx}]"
+                    if sparse_operand != "B"
+                    else _ptr_expr(in_a, for_const=True)
+                )
+                b_call_ptr = (
+                    f"__sp_entry.comp_ptrs[{sp_idx}]"
+                    if sparse_operand == "B"
+                    else _ptr_expr(in_b, for_const=True)
+                )
                 lines.extend([
                     f"    const float __sp_alpha = {alpha_val!r}f;",
                     f"    const float __sp_beta = {beta_val!r}f;",
-                    f"    const int64_t __sp_M = static_cast<int64_t>({m_expr});",
-                    f"    const int64_t __sp_N = static_cast<int64_t>({n_expr});",
-                    f"    const int64_t __sp_K = static_cast<int64_t>({k_expr});",
-                    f"    const cusparseOperation_t __sp_opA = {op_a};",
-                    f"    const cusparseOperation_t __sp_opB = {op_b};",
-                    "    const int64_t __sp_rowsA = (__sp_opA == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_M : __sp_K;",
-                    "    const int64_t __sp_colsA = (__sp_opA == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_K : __sp_M;",
-                    "    const int64_t __sp_rowsB = (__sp_opB == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_K : __sp_N;",
-                    "    const int64_t __sp_colsB = (__sp_opB == CUSPARSE_OPERATION_NON_TRANSPOSE) ? __sp_N : __sp_K;",
-                    "    cusparseLtMatDescriptor_t __matA{}, __matB{}, __matC{}, __matD{};",
-                    "    cusparseLtMatmulDescriptor_t __mm_desc{};",
-                    "    cusparseLtMatmulAlgSelection_t __alg_sel{};",
-                    "    cusparseLtMatmulPlan_t __sp_plan{};",
-                    "    bool __initA = false, __initB = false, __initC = false, __initD = false, __initPlan = false;",
-                    f"    cusparseStatus_t __sp_st = {init_a_fn}(&sp_handle, &__matA, __sp_rowsA, __sp_colsA, __sp_colsA, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW{init_a_extra});",
-                    "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) { __initA = true; }",
-                    f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {{ __sp_st = {init_b_fn}(&sp_handle, &__matB, __sp_rowsB, __sp_colsB, __sp_colsB, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW{init_b_extra}); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initB = true; }}",
-                    f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {{ __sp_st = cusparseLtDenseDescriptorInit(&sp_handle, &__matC, __sp_M, __sp_N, __sp_N, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initC = true; }}",
-                    f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {{ __sp_st = cusparseLtDenseDescriptorInit(&sp_handle, &__matD, __sp_M, __sp_N, __sp_N, {align_val}u, {cuda_dt}, CUSPARSE_ORDER_ROW); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initD = true; }}",
-                    f"    if (__sp_st == CUSPARSE_STATUS_SUCCESS) __sp_st = cusparseLtMatmulDescriptorInit(&sp_handle, &__mm_desc, __sp_opA, __sp_opB, &__matA, &__matB, &__matC, &__matD, {comp_dt});",
-                    "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) __sp_st = cusparseLtMatmulAlgSelectionInit(&sp_handle, &__alg_sel, &__mm_desc, CUSPARSELT_MATMUL_ALG_DEFAULT);",
-                    "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) { __sp_st = cusparseLtMatmulPlanInit(&sp_handle, &__sp_plan, &__mm_desc, &__alg_sel); if (__sp_st == CUSPARSE_STATUS_SUCCESS) __initPlan = true; }",
-                    "    if (__sp_st == CUSPARSE_STATUS_SUCCESS) {",
-                    "      __sp_st = cusparseLtMatmul(",
-                    "          &sp_handle, &__sp_plan, &__sp_alpha,",
-                    f"          {_ptr_expr(in_a, for_const=True)},",
-                    f"          {_ptr_expr(in_b, for_const=True)},",
-                    "          &__sp_beta,",
-                    f"          {_ptr_expr(in_c, for_const=True)},",
-                    f"          {_ptr_expr(out_d, for_const=False)},",
-                    "          __ws_ptr, &stream, 1);",
-                    "    }",
-                    "    if (__initPlan) cusparseLtMatmulPlanDestroy(&__sp_plan);",
-                    "    if (__initD) cusparseLtMatDescriptorDestroy(&__matD);",
-                    "    if (__initC) cusparseLtMatDescriptorDestroy(&__matC);",
-                    "    if (__initB) cusparseLtMatDescriptorDestroy(&__matB);",
-                    "    if (__initA) cusparseLtMatDescriptorDestroy(&__matA);",
+                    "    cusparseStatus_t __sp_st = cusparseLtMatmul(",
+                    f"        &sp_handle, &__sp_entry.plans[{sp_idx}], &__sp_alpha,",
+                    f"        {a_call_ptr},",
+                    f"        {b_call_ptr},",
+                    "        &__sp_beta,",
+                    f"        {_ptr_expr(in_c, for_const=True)},",
+                    f"        {_ptr_expr(out_d, for_const=False)},",
+                    "        __ws_ptr, &stream, 1);",
                     "    if (__sp_st != CUSPARSE_STATUS_SUCCESS) {",
                     "      cudaGraph_t __abort_g = nullptr;",
                     "      cudaStreamEndCapture(stream, &__abort_g);",
                     "      if (__abort_g != nullptr) cudaGraphDestroy(__abort_g);",
+                    "      __rollback_sp_entry();",
                     "      return -300 - static_cast<int>(__sp_st);",
                     "    }",
                 ])
@@ -6057,6 +6229,10 @@ def _emit_hybrid_host_harness_cpp(
                     "      cudaGraph_t __abort_g = nullptr;",
                     "      cudaStreamEndCapture(stream, &__abort_g);",
                     "      if (__abort_g != nullptr) cudaGraphDestroy(__abort_g);",
+                ])
+                if has_cusparselt:
+                    lines.append("      __rollback_sp_entry();")
+                lines.extend([
                     "      return __rc;",
                     "    }",
                 ])
@@ -6066,11 +6242,21 @@ def _emit_hybrid_host_harness_cpp(
         "",
         "  cudaGraph_t captured_graph = nullptr;",
         "  err = cudaStreamEndCapture(stream, &captured_graph);",
-        "  if (err != cudaSuccess) return static_cast<int>(err);",
+    ])
+    if has_cusparselt:
+        lines.append("  if (err != cudaSuccess) { __rollback_sp_entry(); return static_cast<int>(err); }")
+    else:
+        lines.append("  if (err != cudaSuccess) return static_cast<int>(err);")
+    lines.extend([
         "  cudaGraphExec_t graph_exec = nullptr;",
         "  err = cudaGraphInstantiate(&graph_exec, captured_graph, nullptr, nullptr, 0);",
         "  cudaGraphDestroy(captured_graph);",
-        "  if (err != cudaSuccess) return static_cast<int>(err);",
+    ])
+    if has_cusparselt:
+        lines.append("  if (err != cudaSuccess) { __rollback_sp_entry(); return static_cast<int>(err); }")
+    else:
+        lines.append("  if (err != cudaSuccess) return static_cast<int>(err);")
+    lines.extend([
         "  cache[cache_key] = graph_exec;",
         "  err = cudaGraphLaunch(graph_exec, stream);",
         "  return (err == cudaSuccess) ? 0 : static_cast<int>(err);",

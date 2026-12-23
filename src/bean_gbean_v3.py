@@ -313,6 +313,99 @@ def tile_control_while(max_iters: int, cond_id: int, body: TileControlNode) -> T
     return TileControlNode(kind="while_tile", max_iters=int(max_iters), cond_id=int(cond_id), first=body)
 
 
+def tile_control_step_bound(ctrl: TileControlNode) -> int:
+    """Mirror `Bean.Verified.GBeanV3.tileControlStepBound` exactly."""
+    if ctrl.kind in ("noop", "smem_use"):
+        return 1
+    if ctrl.kind == "seq":
+        a = tile_control_step_bound(ctrl.first) if ctrl.first is not None else 1
+        b = tile_control_step_bound(ctrl.second) if ctrl.second is not None else 1
+        return a + b
+    if ctrl.kind == "if_tile":
+        t = tile_control_step_bound(ctrl.first) if ctrl.first is not None else 1
+        e = tile_control_step_bound(ctrl.second) if ctrl.second is not None else 1
+        return 1 + max(t, e)
+    if ctrl.kind == "while_tile":
+        b = tile_control_step_bound(ctrl.first) if ctrl.first is not None else 1
+        return 1 + int(ctrl.max_iters) * (1 + b)
+    return 1
+
+
+def tile_control_peak_smem_bound(ctrl: TileControlNode) -> int:
+    """Mirror `Bean.Verified.GBeanV3.tileControlPeakSmemBound` exactly."""
+    if ctrl.kind == "noop":
+        return 0
+    if ctrl.kind == "smem_use":
+        return int(ctrl.smem_bytes)
+    if ctrl.kind == "seq":
+        a = tile_control_peak_smem_bound(ctrl.first) if ctrl.first is not None else 0
+        b = tile_control_peak_smem_bound(ctrl.second) if ctrl.second is not None else 0
+        return max(a, b)
+    if ctrl.kind == "if_tile":
+        t = tile_control_peak_smem_bound(ctrl.first) if ctrl.first is not None else 0
+        e = tile_control_peak_smem_bound(ctrl.second) if ctrl.second is not None else 0
+        return max(t, e)
+    if ctrl.kind == "while_tile":
+        if int(ctrl.max_iters) <= 0:
+            return 0
+        return tile_control_peak_smem_bound(ctrl.first) if ctrl.first is not None else 0
+    return 0
+
+
+def extract_tile_control_from_program(prog: BeanProgram, smem_bytes: int = 0) -> TileControlNode:
+    """Auto-extract a sound `TileControlNode` from a leaf `.bean` / `.gbean v2` `BeanProgram`.
+
+    Walks `ParStmt`, `ForStmt`, `IfStmt` (-> `tile_control_if`), `WhileTileStmt`
+    (-> `tile_control_while(st.max_iters, ...)`), and leaf compute/contracts
+    (-> `tile_control_smem(smem_bytes)`).
+    """
+    from bean_ast import ForStmt, IfStmt, ParStmt, WhileTileStmt
+
+    cond_counter = [0]
+    eff_smem = max(0, int(smem_bytes))
+
+    def _seq_nodes(nodes: List[TileControlNode]) -> TileControlNode:
+        non_noop = [n for n in nodes if n.kind != "noop"]
+        if not non_noop:
+            return tile_control_smem(eff_smem) if eff_smem > 0 else tile_control_noop()
+        cur = non_noop[0]
+        for nxt in non_noop[1:]:
+            cur = tile_control_seq(cur, nxt)
+        return cur
+
+    def _walk_stmts(stmts: Sequence[Any]) -> TileControlNode:
+        parts: List[TileControlNode] = []
+        has_leaf_compute = False
+        for st in stmts:
+            if isinstance(st, ParStmt):
+                parts.append(_walk_stmts(st.body))
+            elif isinstance(st, ForStmt):
+                parts.append(_walk_stmts(st.body))
+            elif isinstance(st, IfStmt):
+                cid = cond_counter[0]
+                cond_counter[0] += 1
+                then_c = _walk_stmts(st.then_body) if st.then_body else tile_control_noop()
+                else_c = _walk_stmts(st.else_body) if st.else_body else tile_control_noop()
+                parts.append(tile_control_if(cid, then_c, else_c))
+            elif isinstance(st, WhileTileStmt):
+                cid = cond_counter[0]
+                cond_counter[0] += 1
+                body_c = _walk_stmts(st.body)
+                if eff_smem > 0 and tile_control_peak_smem_bound(body_c) < eff_smem:
+                    body_c = tile_control_seq(tile_control_smem(eff_smem), body_c) if body_c.kind != "noop" else tile_control_smem(eff_smem)
+                parts.append(tile_control_while(max(1, int(st.max_iters)), cid, body_c))
+            else:
+                has_leaf_compute = True
+        if has_leaf_compute and eff_smem > 0:
+            parts.insert(0, tile_control_smem(eff_smem))
+        return _seq_nodes(parts)
+
+    res = _walk_stmts(prog.body)
+    if eff_smem > 0 and tile_control_peak_smem_bound(res) < eff_smem:
+        res = tile_control_seq(tile_control_smem(eff_smem), res) if res.kind != "noop" else tile_control_smem(eff_smem)
+    return res
+
+
 # ============================================================================
 # 2. Capsule Stages, Multi-Stage DAGs & `.gbean v3` Capsule Dataclass
 # ============================================================================
@@ -891,6 +984,101 @@ def parse_gbean_v3_file(path: Union[str, Path]) -> GBeanV3Capsule:
 # 4. Evolutionary Mutation Operators (Immutable `io_sig`, Evolvable `state_sig`/DAG/Schedule)
 # ============================================================================
 
+def _propagate_buffer_dtype_in_dag(
+    dag: CapsuleDagSpec,
+    buf_name: str,
+    new_dtype: str,
+    io_names: set[str],
+) -> CapsuleDagSpec:
+    """Propagate `buf_name -> new_dtype` across all `gbean_v2` leaf `Param`s, `extern_desc['dtype']`,
+    and any coupled non-`io_sig` intermediate outputs in `dag` so `to_mega_graph()` stays type-valid."""
+    from bean_gbean import GBeanFile
+
+    # BFS queue of (buffer_name, dtype) updates for non-io_sig intermediates coupled through externs
+    pending: List[Tuple[str, str]] = [(buf_name, new_dtype)]
+    updated_bufs: Dict[str, str] = {buf_name: new_dtype}
+
+    stages = list(dag.stages)
+    intermediates = list(dag.intermediates)
+    inter_map = {b.name: i for i, b in enumerate(intermediates)}
+
+    while pending:
+        cur_buf, cur_dt = pending.pop(0)
+        if cur_buf in inter_map:
+            ii = inter_map[cur_buf]
+            if intermediates[ii].dtype != cur_dt:
+                intermediates[ii] = replace(intermediates[ii], dtype=cur_dt)
+
+        for si, st in enumerate(stages):
+            reads_buf = [k for k, v in st.inputs.items() if v == cur_buf]
+            writes_buf = [k for k, v in st.outputs.items() if v == cur_buf]
+            if not reads_buf and not writes_buf:
+                continue
+
+            if st.kind == "gbean_v2" and st.gbean_v2 is not None:
+                gb = st.gbean_v2
+                new_ins = [
+                    Param(p.name, cur_dt, list(p.shape), is_output=False) if p.name in reads_buf else p
+                    for p in gb.inputs
+                ]
+                new_outs = [
+                    Param(p.name, cur_dt, list(p.shape), is_output=True) if p.name in writes_buf else p
+                    for p in gb.outputs
+                ]
+                new_gb = replace(gb, inputs=new_ins, outputs=new_outs)
+                # Ensure total decoding succeeds and re-sync control metadata
+                new_prog = new_gb.program
+                new_ctrl = (
+                    extract_tile_control_from_program(new_prog, st.effective_smem_bytes())
+                    if st.control != tile_control_noop()
+                    else st.control
+                )
+                stages[si] = replace(st, gbean_v2=new_gb, control=new_ctrl)
+            elif st.kind == "extern":
+                ndesc = dict(st.extern_desc)
+                ndesc["dtype"] = cur_dt
+                stages[si] = replace(st, extern_desc=ndesc)
+                # If extern writes a non-io_sig intermediate buffer, keep its dtype consistent too
+                for out_b in st.outputs.values():
+                    if out_b not in io_names and out_b in inter_map and updated_bufs.get(out_b) != cur_dt:
+                        updated_bufs[out_b] = cur_dt
+                        pending.append((out_b, cur_dt))
+
+    return replace(dag, stages=tuple(stages), intermediates=tuple(intermediates))
+
+
+def _compatible_dtypes_for_state_param(capsule: GBeanV3Capsule, sp_name: str, cur_dtype: str) -> List[str]:
+    """Compute candidate dtypes compatible with every stage bound to `sp_name` across `fwd_dag`/`bwd_dag`."""
+    dags = [capsule.fwd_dag] + ([capsule.bwd_dag] if capsule.bwd_dag is not None else [])
+    allowed: Optional[set[str]] = None
+    default_pool = ("f32", "bf16", "f16", "f8e4m3", "u32")
+
+    for dag in dags:
+        for st in dag.stages:
+            bound_in = [k for k, v in st.inputs.items() if v == sp_name]
+            if not bound_in:
+                continue
+            if st.kind == "extern":
+                if st.extern_kind == "cublaslt_gemm":
+                    st_set = {"f32", "bf16", "f16", "f8e4m3"}
+                elif st.extern_kind == "cusparselt_matmul":
+                    st_set = {"bf16", "f16", "f8e4m3", "i8"}
+                else:
+                    st_set = {"f32", "bf16", "f16"}
+                allowed = st_set if allowed is None else (allowed & st_set)
+            elif st.kind == "gbean_v2" and st.gbean_v2 is not None:
+                # Check if leaf program uses this param in a float-only contraction or bitop
+                prog_txt = format_gbean_file(st.gbean_v2)
+                if cur_dtype == "u32" and ("bfe_u32" in prog_txt or "popc_u32" in prog_txt):
+                    st_set = {"u32", "i32"}
+                else:
+                    st_set = {"f32", "bf16", "f16", "f8e4m3", "u32"}
+                allowed = st_set if allowed is None else (allowed & st_set)
+
+    cand_order = [d for d in ("f32", "bf16", "f16", "f8e4m3", "i8", "u32", "i32") if (allowed is None and d in default_pool) or (allowed is not None and d in allowed)]
+    return [d for d in cand_order if d != cur_dtype]
+
+
 def mutate_v3_capsule(
     capsule: GBeanV3Capsule,
     *,
@@ -903,7 +1091,8 @@ def mutate_v3_capsule(
     """Apply a semantics-safe structural or evolutionary mutation to a `.gbean v3` capsule.
 
     Guarantees `capsule.io_sig` is preserved identically (external `A -> C` ABI never drifts)
-    while `state_sig`, leaf `.gbean v2` genes, physical `ScheduleIR`, and fuel bounds evolve freely.
+    while `state_sig`, leaf `.gbean v2` genes, physical `ScheduleIR`, and fuel bounds evolve freely,
+    and every mutated capsule lowers cleanly through `to_mega_graph()`.
     """
     r = rng if rng is not None else random.Random(0)
     eff_hw = hw if hw is not None else discover_hardware_spec("sm_86")
@@ -917,19 +1106,26 @@ def mutate_v3_capsule(
             ti = r.choice(v2_idxs)
             st = new_stages[ti]
             assert st.gbean_v2 is not None and st.gbean_v2.isa_dict is not None
-            mut_g, mut_d, mut_fc = mutate_v2_genome(
-                st.gbean_v2.genes,
-                st.gbean_v2.isa_dict,
-                st.gbean_v2.const_pool or [],
-                r,
-            )
-            mut_gb = replace(
-                st.gbean_v2,
-                genes=mut_g,
-                isa_dict=mut_d,
-                const_pool=mut_fc,
-            )
-            new_stages[ti] = replace(st, gbean_v2=mut_gb)
+            orig_prog = st.gbean_v2.program
+            best_gb = st.gbean_v2
+            # Retry up to 8 draws to prefer phenotypic AST changes over neutral v2 introns
+            cur_genes = list(st.gbean_v2.genes)
+            cur_dict = st.gbean_v2.isa_dict
+            cur_fc = list(st.gbean_v2.const_pool or [])
+            for _attempt in range(8):
+                mut_g, mut_d, mut_fc = mutate_v2_genome(cur_genes, cur_dict, cur_fc, r)
+                cand_gb = replace(
+                    st.gbean_v2,
+                    genes=mut_g,
+                    isa_dict=mut_d,
+                    const_pool=mut_fc,
+                )
+                best_gb = cand_gb
+                cur_genes, cur_dict, cur_fc = mut_g, mut_d, mut_fc
+                if cand_gb.program != orig_prog:
+                    break
+            new_ctrl = extract_tile_control_from_program(best_gb.program, st.effective_smem_bytes())
+            new_stages[ti] = replace(st, gbean_v2=best_gb, control=new_ctrl)
         return replace(capsule, fwd_dag=replace(capsule.fwd_dag, stages=tuple(new_stages)))
 
     if chosen == "mutate_schedule":
@@ -945,12 +1141,34 @@ def mutate_v3_capsule(
         return replace(capsule, fwd_dag=replace(capsule.fwd_dag, stages=tuple(new_stages)))
 
     if chosen == "mutate_state_dtype" and capsule.state_sig:
-        idx = r.randrange(len(capsule.state_sig))
-        cur = capsule.state_sig[idx]
-        alt_dtypes = [d for d in ("f32", "bf16", "f16", "f8e4m3", "u32") if d != cur.dtype]
-        new_st = list(capsule.state_sig)
-        new_st[idx] = replace(cur, dtype=r.choice(alt_dtypes))
-        return replace(capsule, state_sig=tuple(new_st))
+        io_names = {p.name for p in capsule.io_sig.inputs} | {p.name for p in capsule.io_sig.outputs}
+        if capsule.bwd_dag is not None:
+            io_names |= {p.name for p in capsule.bwd_dag.extra_io_inputs} | {p.name for p in capsule.bwd_dag.extra_io_outputs}
+        indices = list(range(len(capsule.state_sig)))
+        r.shuffle(indices)
+        for idx in indices:
+            cur = capsule.state_sig[idx]
+            alt_dtypes = _compatible_dtypes_for_state_param(capsule, cur.name, cur.dtype)
+            r.shuffle(alt_dtypes)
+            for new_dt in alt_dtypes:
+                new_st = list(capsule.state_sig)
+                new_st[idx] = replace(cur, dtype=new_dt)
+                new_fwd = _propagate_buffer_dtype_in_dag(capsule.fwd_dag, cur.name, new_dt, io_names)
+                new_bwd = (
+                    _propagate_buffer_dtype_in_dag(capsule.bwd_dag, cur.name, new_dt, io_names)
+                    if capsule.bwd_dag is not None
+                    else None
+                )
+                cand_cap = replace(capsule, state_sig=tuple(new_st), fwd_dag=new_fwd, bwd_dag=new_bwd)
+                try:
+                    # Verify every mutated capsule lowers cleanly through MegaGraph validation
+                    cand_cap.to_mega_graph("fwd")
+                    if cand_cap.bwd_dag is not None:
+                        cand_cap.to_mega_graph("bwd")
+                    return cand_cap
+                except Exception:
+                    continue
+        return capsule
 
     if chosen == "add_state_aux":
         existing = {p.name for p in capsule.state_sig}
@@ -971,7 +1189,14 @@ def mutate_v3_capsule(
         ti = r.randrange(len(new_stages))
         st = new_stages[ti]
         new_iters = r.choice([1, 2, 4, 8, 16])
-        new_ctrl = tile_control_while(new_iters, 0, tile_control_smem(st.effective_smem_bytes()))
+        ast_min_steps = 1
+        ast_min_smem = st.effective_smem_bytes()
+        if st.kind == "gbean_v2" and st.gbean_v2 is not None:
+            ast_c = extract_tile_control_from_program(st.gbean_v2.program, ast_min_smem)
+            ast_min_steps = tile_control_step_bound(ast_c)
+            ast_min_smem = max(ast_min_smem, tile_control_peak_smem_bound(ast_c))
+        eff_iters = max(new_iters, ast_min_steps)
+        new_ctrl = tile_control_while(eff_iters, 0, tile_control_smem(ast_min_smem))
         new_stages[ti] = replace(st, control=new_ctrl)
         return replace(capsule, fwd_dag=replace(capsule.fwd_dag, stages=tuple(new_stages)))
 
@@ -994,6 +1219,8 @@ class GBeanV3VerifyReport:
     bwd_stages_checked: int
     extern_nodes_assumed_abi: Tuple[str, ...]
     prepare_outside_tcb: bool = True
+    hybrid_arena_verified: bool = False
+    leaves_strict_v1_verified: bool = False
     errors: Tuple[str, ...] = ()
 
 
@@ -1002,29 +1229,71 @@ def _layout_to_lean(ly: CuteLayoutSpec) -> str:
     return f"({{ modes := {modes} }}, {int(ly.buf_len)})"
 
 
+def _topo_order_capsule_stages(
+    dag: CapsuleDagSpec,
+) -> Tuple[List[CapsuleStage], List[Tuple[int, int]], bool]:
+    """Deterministic Kahn topological sort over `dag.stages`.
+
+    If acyclic (even when stages are declared out of order!), returns stages in topological
+    order `0..numStages-1` with strictly forward edges `(u < v)`.
+    If a true dependency cycle exists, preserves declaration order with backward edges so
+    both Python and Lean `checkDagAcyclic` reject it fail-closed.
+    """
+    n = len(dag.stages)
+    idx_of = {st.stage_id: i for i, st in enumerate(dag.stages)}
+    prod_of: Dict[str, int] = {}
+    for i, st in enumerate(dag.stages):
+        for ob in st.outputs.values():
+            prod_of[ob] = i
+
+    raw_edges: set[Tuple[int, int]] = set()
+    for i, st in enumerate(dag.stages):
+        for ib in st.inputs.values():
+            if ib in prod_of and prod_of[ib] != i:
+                raw_edges.add((prod_of[ib], i))
+    for src_id, dst_id, _ in dag.explicit_edges:
+        if src_id in idx_of and dst_id in idx_of and src_id != dst_id:
+            raw_edges.add((idx_of[src_id], idx_of[dst_id]))
+
+    adj: Dict[int, List[int]] = {i: [] for i in range(n)}
+    indeg: Dict[int, int] = {i: 0 for i in range(n)}
+    for u, v in sorted(raw_edges):
+        adj[u].append(v)
+        indeg[v] += 1
+
+    ready = sorted(i for i in range(n) if indeg[i] == 0)
+    topo_old: List[int] = []
+    while ready:
+        cur = ready.pop(0)
+        topo_old.append(cur)
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+                ready.sort()
+
+    if len(topo_old) != n:
+        # True dependency cycle -> preserve original indices & backward edges so Lean rejects it
+        return list(dag.stages), sorted(raw_edges), False
+
+    new_idx_of = {old_i: new_i for new_i, old_i in enumerate(topo_old)}
+    ordered_stages = [dag.stages[old_i] for old_i in topo_old]
+    remapped_edges = sorted((new_idx_of[u], new_idx_of[v]) for (u, v) in raw_edges)
+    return ordered_stages, remapped_edges, True
+
+
 def _dag_to_lean(
     dag: CapsuleDagSpec,
     hw: HardwareSpec,
     dims: Dict[str, int],
 ) -> Tuple[str, List[str]]:
-    idx_of = {st.stage_id: i for i, st in enumerate(dag.stages)}
-    # Build edges from buffer dependencies + explicit edges
-    prod_of: Dict[str, int] = {}
-    for i, st in enumerate(dag.stages):
-        for ob in st.outputs.values():
-            prod_of[ob] = i
-    edges_set: set[Tuple[int, int]] = set()
-    for i, st in enumerate(dag.stages):
-        for ib in st.inputs.values():
-            if ib in prod_of and prod_of[ib] != i:
-                edges_set.add((prod_of[ib], i))
-    for src_id, dst_id, _ in dag.explicit_edges:
-        if src_id in idx_of and dst_id in idx_of and src_id != dst_id:
-            edges_set.add((idx_of[src_id], idx_of[dst_id]))
+    ordered_stages, edges_list, is_acyclic = _topo_order_capsule_stages(dag)
+    errs: List[str] = []
+    if not is_acyclic:
+        errs.append(f"Capsule DAG {dag.name!r} contains a dependency cycle")
 
     stage_strs: List[str] = []
-    errs: List[str] = []
-    for i, st in enumerate(dag.stages):
+    for i, st in enumerate(ordered_stages):
         is_ext = (st.kind == "extern")
         smem_b = st.effective_smem_bytes(dims)
         regs = int(st.regs_per_thread_est)
@@ -1039,8 +1308,31 @@ def _dag_to_lean(
             thr = int(hw.wave_size) * 4
             uses_tc = False
             uses_async = False
+
+        # Auto-extract TileControlNode from leaf AST and reject any explicit under-reporting!
+        eff_ctrl = st.control
+        if st.kind == "gbean_v2" and st.gbean_v2 is not None:
+            ast_ctrl = extract_tile_control_from_program(st.gbean_v2.program, smem_b)
+            if st.control == tile_control_noop():
+                eff_ctrl = ast_ctrl
+            else:
+                exp_steps = tile_control_step_bound(st.control)
+                ast_steps = tile_control_step_bound(ast_ctrl)
+                exp_smem = tile_control_peak_smem_bound(st.control)
+                ast_smem = tile_control_peak_smem_bound(ast_ctrl)
+                if exp_steps < ast_steps:
+                    errs.append(
+                        f"Stage {st.stage_id!r} explicit TileControlNode step bound ({exp_steps}) "
+                        f"under-reports leaf AST while_tile/control fuel bound ({ast_steps})"
+                    )
+                if exp_smem < ast_smem:
+                    errs.append(
+                        f"Stage {st.stage_id!r} explicit TileControlNode peak SMEM ({exp_smem} B) "
+                        f"under-reports leaf AST SMEM bound ({ast_smem} B)"
+                    )
+
         lays_s = "[" + ", ".join(_layout_to_lean(ly) for ly in st.cute_layouts) + "]"
-        ctrl_s = st.control.to_lean()
+        ctrl_s = eff_ctrl.to_lean()
         stage_strs.append(
             "{ "
             f"stageId := {i}, "
@@ -1054,8 +1346,8 @@ def _dag_to_lean(
             f"layouts := {lays_s}"
             " }"
         )
-    edges_s = "[" + ", ".join(f"({u}, {v})" for u, v in sorted(edges_set)) + "]"
-    dag_s = f"{{ numStages := {len(dag.stages)}, stages := [{', '.join(stage_strs)}], edges := {edges_s} }}"
+    edges_s = "[" + ", ".join(f"({u}, {v})" for u, v in edges_list) + "]"
+    dag_s = f"{{ numStages := {len(ordered_stages)}, stages := [{', '.join(stage_strs)}], edges := {edges_s} }}"
     return dag_s, errs
 
 
@@ -1125,11 +1417,17 @@ def verify_gbean_v3_strict(
     *,
     hw: Optional[HardwareSpec] = None,
     verify_lean: bool = True,
+    verify_hybrid_plan: bool = True,
+    verify_leaves_strict_v1: bool = False,
 ) -> GBeanV3VerifyReport:
     """Verify `.gbean v3` capsule runtime memory, `mut_state` 256B disjointness,
     `CuTeLayout` bounds, `while_tile`/`if_tile` termination & SMEM safety, DAG acyclicity,
-    and physical `ScheduleIR` legality in Lean 4 (`Bean.Verified.GBeanV3`)."""
+    physical `ScheduleIR` legality in Lean 4 (`Bean.Verified.GBeanV3`), AND unified 256B
+    hybrid arena / optional leaf `TargetValidator` `strict_v1` chaining."""
     from bean_cert_opt import verify_lean_source
+    from bean_mega_emit import emit_mega_hybrid_cuda
+    from bean_mega_verify import verify_mega_hybrid_strict
+    from bean_sched import MegaEnvelope
 
     eff_hw = hw if hw is not None else discover_hardware_spec("sm_86")
     externs = tuple(
@@ -1164,12 +1462,47 @@ def verify_gbean_v3_strict(
         if not lv.ok:
             errs.append(f"Lean Bean.Verified.GBeanV3.checkCapsuleSafe failed: {lv.stderr or lv.stdout}")
 
-    passed = (len(errs) == 0) and (lean_ok if verify_lean else True)
-    tier = (
-        ("gbean_v3_lean_v1+extern_assumed_abi" if externs else "gbean_v3_lean_v1")
-        if (passed and lean_ok)
-        else "gbean_v3_static_only"
-    )
+    hybrid_ok = False
+    leaves_ok = False
+    if verify_hybrid_plan and not errs:
+        env = MegaEnvelope.for_arch(eff_hw.arch if eff_hw.arch.startswith("sm_") else "sm_86")
+        dirs_to_check: List[Literal["fwd", "bwd"]] = ["fwd"] + (["bwd"] if capsule.bwd_dag is not None else [])
+        all_h_ok = True
+        all_leaves_ok = bool(verify_leaves_strict_v1)
+        for dname in dirs_to_check:
+            try:
+                mg = capsule.to_mega_graph(direction=dname, dims=dims)
+                hp = plan_mega_hybrid_graph(mg, dims, envelope=env)
+                he = emit_mega_hybrid_cuda(mg, dims, envelope=env, plan=hp)
+                hv = verify_mega_hybrid_strict(
+                    mg,
+                    he,
+                    dims,
+                    envelope=env,
+                    verify_tiles_strict_v1=verify_leaves_strict_v1,
+                    run_ptxas=False,
+                )
+                if not hv.passed:
+                    all_h_ok = False
+                    errs.extend(f"[{dname} hybrid] {e}" for e in hv.errors)
+                if verify_leaves_strict_v1 and not hv.tile_strict_v1_passed:
+                    all_leaves_ok = False
+            except Exception as exc:
+                all_h_ok = False
+                all_leaves_ok = False
+                errs.append(f"[{dname} hybrid] {exc}")
+        hybrid_ok = all_h_ok
+        leaves_ok = all_h_ok and all_leaves_ok
+
+    passed = (len(errs) == 0) and (lean_ok if verify_lean else True) and (hybrid_ok if verify_hybrid_plan else True)
+    ext_suffix = "+extern_assumed_abi" if externs else ""
+    if passed and lean_ok and leaves_ok:
+        tier = f"gbean_v3_full_strict_v1{ext_suffix}"
+    elif passed and lean_ok:
+        tier = f"gbean_v3_envelope_lean_v1{ext_suffix}"
+    else:
+        tier = "gbean_v3_static_only"
+
     return GBeanV3VerifyReport(
         passed=passed,
         lean_verified=lean_ok,
@@ -1181,6 +1514,8 @@ def verify_gbean_v3_strict(
         bwd_stages_checked=len(capsule.bwd_dag.stages) if capsule.bwd_dag is not None else 0,
         extern_nodes_assumed_abi=externs,
         prepare_outside_tcb=True,
+        hybrid_arena_verified=hybrid_ok,
+        leaves_strict_v1_verified=leaves_ok,
         errors=tuple(errs),
     )
 
@@ -1513,6 +1848,7 @@ __all__ = [
     "PreparedCapsuleState",
     "TileControlNode",
     "export_lean_gbean_v3_certificate",
+    "extract_tile_control_from_program",
     "format_gbean_v3",
     "mutate_v3_capsule",
     "parse_gbean_v3_file",
@@ -1520,8 +1856,10 @@ __all__ = [
     "prepare_capsule_state",
     "tile_control_if",
     "tile_control_noop",
+    "tile_control_peak_smem_bound",
     "tile_control_seq",
     "tile_control_smem",
+    "tile_control_step_bound",
     "tile_control_while",
     "verify_gbean_v3_strict",
 ]

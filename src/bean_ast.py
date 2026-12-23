@@ -3,7 +3,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 
 class BeanCompileError(Exception):
@@ -278,6 +278,9 @@ class WhileTileStmt(Stmt):
     cond: Expr
     max_iters: int
     body: List[Stmt]
+    iter_var: Optional[str] = None
+    carry_inits: List[Tuple[str, Expr]] = field(default_factory=list)
+    carry_updates: List[Tuple[str, Expr]] = field(default_factory=list)
 
 
 @dataclass(eq=True)
@@ -350,8 +353,16 @@ class BeanProgram:
             for s in stmts:
                 if isinstance(s, (LetStmt, StoreStmt)) and has_contract_expr(s.rhs):
                     return True
-                if isinstance(s, (ParStmt, WhileTileStmt)) and has_contract_stmts(s.body):
+                if isinstance(s, ParStmt) and has_contract_stmts(s.body):
                     return True
+                if isinstance(s, WhileTileStmt):
+                    if (
+                        has_contract_expr(s.cond)
+                        or any(has_contract_expr(ce) for _, ce in s.carry_inits)
+                        or any(has_contract_expr(ue) for _, ue in s.carry_updates)
+                        or has_contract_stmts(s.body)
+                    ):
+                        return True
                 if isinstance(s, IfStmt) and (has_contract_stmts(s.then_body) or has_contract_stmts(s.else_body)):
                     return True
             return False
@@ -604,23 +615,7 @@ class BeanParser:
                 else_b = self.parse_block()
             return IfStmt(nid, cond, then_b, else_b)
         if t.text == "while_tile":
-            self.eat("while_tile")
-            nid = self._fresh("wt")
-            if self.peek().text == "(":
-                self.eat("(")
-                cond = self.parse_expr()
-                self.eat(")")
-            else:
-                cond = self.parse_expr()
-            self.eat("max_iters")
-            mi_tok = self.eat("INT")
-            max_iters = int(mi_tok.text)
-            if max_iters < 1:
-                raise BeanCompileError(
-                    f"while_tile requires max_iters >= 1, got {max_iters} at offset {mi_tok.pos}"
-                )
-            body = self.parse_block()
-            return WhileTileStmt(nid, cond, max_iters, body)
+            return self.parse_while_tile()
         if t.text == "let":
             self.eat("let")
             targets: List[str] = []
@@ -643,6 +638,153 @@ class BeanParser:
             self.eat("scatter")
             return self.parse_store(is_atomic=False)
         return self.parse_store(is_atomic=False)
+
+    _BUILTIN_CALL_NAMES = frozenset({
+        "contract", "mask", "clamp", "outer", "permute",
+        "sort_asc", "sort_desc", "argsort_asc", "argsort_desc",
+        "max", "min", "floordiv", "idiv", "mod", "pow",
+        "quant_i8", "quant_f8e4m3", "quant_f8e5m2", "quant_f4e2m1",
+        "dequant", "dequant_mxfp4", "dequant_nvfp4",
+        "pack_i4x2", "pack_f4e2m1x2", "straight_through",
+        "bit_and", "bit_or", "bit_xor", "bit_not", "shl", "shr",
+        "rand_u01", "rand_norm", "rand_idx", "clamp_idx", "wrap_idx",
+        "gather", "argmin", "argmax", "reduce_min", "reduce_max",
+        "reduce_mean", "reduce_sum", "rank_of",
+        "bfe", "bfi", "fshl", "fshr", "warp_lut",
+        "exp", "log", "log1p", "expm1", "sqrt", "rsqrt",
+        "tanh", "sigmoid", "softplus", "logsigmoid",
+        "abs", "erf", "sin", "cos", "floor", "ceil", "round", "trunc",
+        "isfinite", "isnan", "isinf",
+        "f32", "f16", "bf16", "f8e4m3", "f8e5m2", "f4e2m1",
+        "i8", "u8", "i32", "u32", "popc", "e8m0_scale",
+        "unpack_i4_lo", "unpack_i4_hi", "unpack_f4_lo", "unpack_f4_hi",
+        "lift_lse", "stop_grad", "absent",
+    })
+
+    def _parse_carry_clause(self) -> List[Tuple[str, Expr]]:
+        self.eat("carry")
+        self.eat("(")
+        inits: List[Tuple[str, Expr]] = []
+        seen: set[str] = set()
+        while self.peek().text != ")":
+            cname = self.eat("IDENT").text
+            if cname in seen:
+                raise BeanCompileError(f"Duplicate carry variable {cname!r} in while_tile")
+            seen.add(cname)
+            self.eat("=")
+            cexpr = self.parse_expr()
+            inits.append((cname, cexpr))
+            if self.peek().text == ",":
+                self.eat(",")
+        self.eat(")")
+        return inits
+
+    def _looks_like_indexed_while_header(self) -> bool:
+        t0 = self.peek(0)
+        if t0.kind != "IDENT" or t0.text == "carry":
+            return False
+        t1 = self.peek(1)
+        if t1.text == "in" or t1.text == "carry":
+            return True
+        if t1.text == "(" and t0.text not in self._BUILTIN_CALL_NAMES and t0.text not in self._oracle_names:
+            # Verify the token immediately after the matching `)` is `max_iters` or `carry`
+            depth = 0
+            k = 1
+            while True:
+                tk = self.peek(k)
+                if tk.kind == "EOF":
+                    return False
+                if tk.text == "(":
+                    depth += 1
+                elif tk.text == ")":
+                    depth -= 1
+                    if depth == 0:
+                        after = self.peek(k + 1)
+                        return after.text in ("max_iters", "carry", "{")
+                k += 1
+        return False
+
+    def parse_while_tile(self) -> WhileTileStmt:
+        self.eat("while_tile")
+        nid = self._fresh("wt")
+        iter_var: Optional[str] = None
+        max_iters: Optional[int] = None
+        carry_inits: List[Tuple[str, Expr]] = []
+
+        if self._looks_like_indexed_while_header():
+            iter_var = self.eat("IDENT").text
+            if self.peek().text == "in":
+                self.eat("in")
+                self.eat("0")
+                self.eat("DOTDOT")
+                mi_tok = self.eat("INT")
+                max_iters = int(mi_tok.text)
+                if max_iters < 1:
+                    raise BeanCompileError(
+                        f"while_tile requires max_iters >= 1, got {max_iters} at offset {mi_tok.pos}"
+                    )
+
+        if self.peek().text == "carry":
+            carry_inits = self._parse_carry_clause()
+
+        if self.peek().text == "(":
+            self.eat("(")
+            cond = self.parse_expr()
+            self.eat(")")
+        else:
+            cond = self.parse_expr()
+
+        if max_iters is None:
+            self.eat("max_iters")
+            mi_tok = self.eat("INT")
+            max_iters = int(mi_tok.text)
+            if max_iters < 1:
+                raise BeanCompileError(
+                    f"while_tile requires max_iters >= 1, got {max_iters} at offset {mi_tok.pos}"
+                )
+
+        if self.peek().text == "carry":
+            if carry_inits:
+                raise BeanCompileError("Duplicate carry (...) clause on while_tile")
+            carry_inits = self._parse_carry_clause()
+
+        self.eat("{")
+        body: List[Stmt] = []
+        upd_exprs: Optional[List[Expr]] = None
+        while self.peek().text != "}":
+            if self.peek().text == "continue_with":
+                if upd_exprs is not None:
+                    raise BeanCompileError("Duplicate continue_with (...) clause in while_tile")
+                self.eat("continue_with")
+                self.eat("(")
+                upd_exprs = []
+                while self.peek().text != ")":
+                    upd_exprs.append(self.parse_expr())
+                    if self.peek().text == ",":
+                        self.eat(",")
+                self.eat(")")
+                if self.peek().text != "}":
+                    raise BeanCompileError("continue_with (...) must be the final clause in while_tile body")
+                break
+            body.append(self.parse_stmt())
+        self.eat("}")
+
+        carry_updates: List[Tuple[str, Expr]] = []
+        if carry_inits:
+            if upd_exprs is None or len(upd_exprs) != len(carry_inits):
+                got_n = 0 if upd_exprs is None else len(upd_exprs)
+                raise BeanCompileError(
+                    f"while_tile carry_updates count ({got_n}) must match carry_inits count ({len(carry_inits)})"
+                )
+            carry_updates = [(cn, ue) for (cn, _), ue in zip(carry_inits, upd_exprs)]
+        elif upd_exprs is not None:
+            if len(upd_exprs) != 0:
+                raise BeanCompileError("continue_with (...) requires a carry (...) clause on while_tile")
+
+        return WhileTileStmt(
+            nid, cond, max_iters, body,
+            iter_var=iter_var, carry_inits=carry_inits, carry_updates=carry_updates,
+        )
 
     def parse_store(self, is_atomic: bool) -> StoreStmt:
         nid = self._fresh("s")

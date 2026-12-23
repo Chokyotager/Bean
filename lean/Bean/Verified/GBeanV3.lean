@@ -15,8 +15,8 @@ Formalises and proves:
        and never accumulates across loop iterations or sequential blocks
   2. **Universal `u32` Bitter-Lesson Machine Atoms**:
      - `bfe32`, `bfi32`, `fshl32`, `fshr32`, `popc32Aux`, `popc32`, `warpLutIdx`
-     - `bfe32_lt_pow2`, `bfi32_extract_roundtrip`, `fshl32_lt_pow32`, `fshr32_lt_pow32`,
-       `popc32_le_32`, `warpLutIdx_lt_32`
+     - `bfe32_lt_pow2`, `bfi32_lt_pow32`, `bfi32_extract_roundtrip`, `fshl32_lt_pow32`,
+       `fshr32_lt_pow32`, `popc32_le_32`, `warpLutIdx_lt_32`
   3. **`.gbean v3` Operator Capsule Soundness**:
      - `CapsuleMutSlot`, `CapsuleHWCap`, `CapsuleStageDesc`, `CapsuleDagDesc`, `CapsuleSpec`
      - `slotsDisjoint`, `checkMutSlotsSafe`, `checkDagAcyclic`, `checkStageSafe`,
@@ -221,16 +221,22 @@ theorem checkTileSmemSafe_sound (smemCap : Nat) (op : TileControlOp)
     2. Universal `u32` Bitter-Lesson Machine Atoms
     ========================================================================== -/
 
-/-- Unsigned bitfield extract: bits `[pos, pos + w)` of `x`. -/
+/-- Unsigned 32-bit bitfield extract: bits `[pos % 32, pos % 32 + min w 32)` of `x % 2^32`
+    (matches `bean_bfe_u32`). -/
 def bfe32 (x pos w : Nat) : Nat :=
-  (x / (2 ^ pos)) % (2 ^ w)
+  ((x % (2 ^ 32)) / (2 ^ (pos % 32))) % (2 ^ (min w 32))
 
-/-- Bitfield insert: clears bits `[pos, pos + w)` in `dst` and inserts `(src % 2^w) * 2^pos`. -/
+/-- 32-bit bitfield insert: clears bits `[pos % 32, pos % 32 + min w 32)` in `dst % 2^32`,
+    inserts `(src % 2^(min w 32)) * 2^(pos % 32)`, and reduces modulo `2^32`
+    (matches `bean_bfi_u32`). -/
 def bfi32 (dst src pos w : Nat) : Nat :=
-  let lo := dst % (2 ^ pos)
-  let hi := dst / (2 ^ (pos + w))
-  let fld := src % (2 ^ w)
-  lo + fld * (2 ^ pos) + hi * (2 ^ (pos + w))
+  let d   := dst % (2 ^ 32)
+  let p   := pos % 32
+  let w'  := min w 32
+  let lo  := d % (2 ^ p)
+  let hi  := d / (2 ^ (p + w'))
+  let fld := src % (2 ^ w')
+  (lo + fld * (2 ^ p) + hi * (2 ^ (p + w'))) % (2 ^ 32)
 
 /-- 32-bit funnel shift left modulo `2^32` (matches PTX `shf.l.wrap` / CUDA `__funnelshift_l`). -/
 def fshl32 (hi lo sh : Nat) : Nat :=
@@ -257,23 +263,74 @@ def popc32 (x : Nat) : Nat :=
 def warpLutIdx (lane : Nat) : Nat :=
   lane % 32
 
-/-- `bfe32 x pos w` is always strictly less than `2 ^ w`. -/
+/-- `bfe32 x pos w` is always strictly less than `2 ^ w` (and in fact `< 2 ^ (min w 32)`). -/
 theorem bfe32_lt_pow2 (x pos w : Nat) : bfe32 x pos w < 2 ^ w :=
-  Nat.mod_lt _ (Nat.two_pow_pos w)
+  Nat.lt_of_lt_of_le
+    (Nat.mod_lt _ (Nat.two_pow_pos (min w 32)))
+    (Nat.pow_le_pow_right (by decide) (Nat.min_le_left w 32))
 
-/-- Extracting `[pos, pos + w)` immediately after `bfi32 dst src pos w` recovers `src % 2 ^ w`. -/
-theorem bfi32_extract_roundtrip (dst src pos w : Nat) :
-    bfe32 (bfi32 dst src pos w) pos w = src % (2 ^ w) := by
+/-- `bfi32 dst src pos w` is always strictly less than `2 ^ 32`. -/
+theorem bfi32_lt_pow32 (dst src pos w : Nat) : bfi32 dst src pos w < 2 ^ 32 :=
+  Nat.mod_lt _ (Nat.two_pow_pos 32)
+
+/-- Extracting `[pos % 32, pos % 32 + min w 32)` immediately after `bfi32 dst src pos w`
+    recovers `src % 2 ^ (min w 32)` whenever the bitfield fits within 32 bits. -/
+theorem bfi32_extract_roundtrip (dst src pos w : Nat) (h : pos % 32 + min w 32 ≤ 32) :
+    bfe32 (bfi32 dst src pos w) pos (min w 32) = src % (2 ^ (min w 32)) := by
   unfold bfe32 bfi32
   dsimp only
-  have hpos : 0 < 2 ^ pos := Nat.two_pow_pos pos
-  have hlo : dst % (2 ^ pos) < 2 ^ pos := Nat.mod_lt dst hpos
-  have hpow : 2 ^ (pos + w) = 2 ^ w * 2 ^ pos := by
+  let p := pos % 32
+  let w' := min w 32
+  let d := dst % (2 ^ 32)
+  change ((d % 2 ^ p + src % 2 ^ w' * 2 ^ p + d / 2 ^ (p + w') * 2 ^ (p + w')) % 2 ^ 32 % 2 ^ 32) /
+      2 ^ p % 2 ^ min w' 32 = src % 2 ^ w'
+  have hmin : min w' 32 = w' := Nat.min_eq_left (Nat.min_le_right w 32)
+  rw [hmin]
+  have hpos : 0 < 2 ^ p := Nat.two_pow_pos p
+  have hw : 0 < 2 ^ w' := Nat.two_pow_pos w'
+  have hlo : d % (2 ^ p) < 2 ^ p := Nat.mod_lt d hpos
+  have hfld : src % (2 ^ w') < 2 ^ w' := Nat.mod_lt src hw
+  have hpow : 2 ^ (p + w') = 2 ^ w' * 2 ^ p := by
     rw [Nat.pow_add, Nat.mul_comm]
+  have hlow_lt : d % (2 ^ p) + src % (2 ^ w') * (2 ^ p) < 2 ^ (p + w') := by
+    have h1 : d % (2 ^ p) + src % (2 ^ w') * (2 ^ p) < 2 ^ p + src % (2 ^ w') * (2 ^ p) :=
+      Nat.add_lt_add_right hlo _
+    have h2 : 2 ^ p + src % (2 ^ w') * (2 ^ p) = (src % (2 ^ w') + 1) * (2 ^ p) := by
+      rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
+    have h3 : (src % (2 ^ w') + 1) * (2 ^ p) ≤ 2 ^ w' * (2 ^ p) :=
+      Nat.mul_le_mul_right (2 ^ p) hfld
+    rw [hpow]
+    exact Nat.lt_of_lt_of_le (h2 ▸ h1) h3
+  have hpow32 : 2 ^ 32 = 2 ^ (32 - (p + w')) * 2 ^ (p + w') := by
+    rw [← Nat.pow_add, Nat.sub_add_cancel h]
+  have hd_lt : d < 2 ^ 32 := Nat.mod_lt dst (Nat.two_pow_pos 32)
+  have hhi_lt : d / 2 ^ (p + w') < 2 ^ (32 - (p + w')) := by
+    apply Nat.lt_of_not_le
+    intro hge
+    have hmul : 2 ^ (32 - (p + w')) * 2 ^ (p + w') ≤ (d / 2 ^ (p + w')) * 2 ^ (p + w') :=
+      Nat.mul_le_mul_right _ hge
+    have hdiv : (d / 2 ^ (p + w')) * 2 ^ (p + w') ≤ d := Nat.div_mul_le_self d _
+    omega
+  have hraw_lt :
+      d % (2 ^ p) + src % (2 ^ w') * (2 ^ p) + d / (2 ^ (p + w')) * (2 ^ (p + w')) < 2 ^ 32 := by
+    have h1 :
+        d % (2 ^ p) + src % (2 ^ w') * (2 ^ p) + d / (2 ^ (p + w')) * (2 ^ (p + w')) <
+        2 ^ (p + w') + d / (2 ^ (p + w')) * (2 ^ (p + w')) :=
+      Nat.add_lt_add_right hlow_lt _
+    have h2 :
+        2 ^ (p + w') + d / (2 ^ (p + w')) * (2 ^ (p + w')) =
+        (d / (2 ^ (p + w')) + 1) * (2 ^ (p + w')) := by
+      rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
+    have h3 :
+        (d / (2 ^ (p + w')) + 1) * (2 ^ (p + w')) ≤ 2 ^ (32 - (p + w')) * (2 ^ (p + w')) :=
+      Nat.mul_le_mul_right _ hhi_lt
+    rw [hpow32]
+    exact Nat.lt_of_lt_of_le (h2 ▸ h1) h3
+  rw [Nat.mod_eq_of_lt hraw_lt, Nat.mod_eq_of_lt hraw_lt]
   have hrew :
-      dst % 2 ^ pos + src % 2 ^ w * 2 ^ pos + dst / 2 ^ (pos + w) * 2 ^ (pos + w) =
-      dst % 2 ^ pos + (src % 2 ^ w + dst / 2 ^ (pos + w) * 2 ^ w) * 2 ^ pos := by
-    rw [hpow, ← Nat.mul_assoc (dst / (2 ^ w * 2 ^ pos)) (2 ^ w) (2 ^ pos),
+      d % 2 ^ p + src % 2 ^ w' * 2 ^ p + d / 2 ^ (p + w') * 2 ^ (p + w') =
+      d % 2 ^ p + (src % 2 ^ w' + d / 2 ^ (p + w') * 2 ^ w') * 2 ^ p := by
+    rw [hpow, ← Nat.mul_assoc (d / (2 ^ w' * 2 ^ p)) (2 ^ w') (2 ^ p),
         Nat.add_assoc, ← Nat.add_mul]
   rw [hrew, Nat.add_mul_div_right _ _ hpos, Nat.div_eq_of_lt hlo, Nat.zero_add,
       Nat.add_mul_mod_self_right, Nat.mod_mod]

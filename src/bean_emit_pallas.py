@@ -44,6 +44,7 @@ from bean_ast import (
     AbsentExpr,
     BeanCompileError,
     BinOp,
+    BitOpExpr,
     ClampExpr,
     ContractExpr,
     Expr,
@@ -63,6 +64,7 @@ from bean_ast import (
     TupleExpr,
     UnaryOp,
     VarRef,
+    WhileTileStmt,
 )
 from bean_sched_ir import ScheduleIR
 from bean_tile_ir import (
@@ -196,7 +198,65 @@ _BEAN_TO_JNP_STR: Dict[str, str] = {
     "i4x2": "jnp.uint8",
     "f4e2m1x2": "jnp.uint8",
     "i32": "jnp.int32",
+    "u32": "jnp.uint32",
 }
+
+
+def _store_src_dtype_str(bean_dtype: str) -> str:
+    if bean_dtype == "u32":
+        return "jnp.uint32"
+    if bean_dtype == "i32":
+        return "jnp.int32"
+    return "jnp.float32"
+
+
+def _store_zero_lit(bean_dtype: str) -> str:
+    if bean_dtype == "u32":
+        return "jnp.uint32(0)"
+    if bean_dtype == "i32":
+        return "jnp.int32(0)"
+    return "jnp.float32(0.0)"
+
+
+def _program_uses_warp_lut(tp: TypedProgram) -> bool:
+    def _e_has(e: Optional[Expr]) -> bool:
+        if e is None:
+            return False
+        if isinstance(e, BitOpExpr):
+            return e.op == "warp_lut" or any(_e_has(a) for a in e.args)
+        if isinstance(e, UnaryOp):
+            return _e_has(e.arg)
+        if isinstance(e, BinOp):
+            return _e_has(e.lhs) or _e_has(e.rhs)
+        if isinstance(e, MaskExpr):
+            return _e_has(e.cond) or _e_has(e.true_val) or _e_has(e.false_val)
+        if isinstance(e, ClampExpr):
+            return _e_has(e.expr) or _e_has(e.lo) or _e_has(e.hi)
+        if isinstance(e, TupleExpr):
+            return any(_e_has(el) for el in e.elems)
+        if isinstance(e, LetExpr):
+            return any(_e_has(st.rhs) for st in e.stmts) or _e_has(e.result)
+        if isinstance(e, TileFoldExpr):
+            return any(_s_has(s) for s in e.body_stmts) or _e_has(e.result)
+        return False
+
+    def _s_has(st: Stmt) -> bool:
+        if isinstance(st, ParStmt):
+            return any(_s_has(s) for s in st.body)
+        if isinstance(st, WhileTileStmt):
+            return (
+                _e_has(st.cond)
+                or any(_e_has(ie) for _, ie in (getattr(st, "carry_inits", ()) or ()))
+                or any(_e_has(ue) for _, ue in (getattr(st, "carry_updates", ()) or ()))
+                or any(_s_has(s) for s in st.body)
+            )
+        if isinstance(st, IfStmt):
+            return _e_has(st.cond) or any(_s_has(s) for s in st.then_body) or any(_s_has(s) for s in st.else_body)
+        if isinstance(st, (LetStmt, StoreStmt)):
+            return _e_has(st.rhs)
+        return False
+
+    return any(_s_has(s) for s in tp.program.body)
 
 
 def _collect_free_vars(e: Optional[Expr]) -> Set[str]:
@@ -216,6 +276,9 @@ def _collect_free_vars(e: Optional[Expr]) -> Set[str]:
             out.update(_collect_free_vars(ix))
     elif isinstance(e, UnaryOp):
         out.update(_collect_free_vars(e.arg))
+    elif isinstance(e, BitOpExpr):
+        for a in e.args:
+            out.update(_collect_free_vars(a))
     elif isinstance(e, BinOp):
         out.update(_collect_free_vars(e.lhs))
         out.update(_collect_free_vars(e.rhs))
@@ -258,6 +321,9 @@ def _collect_index_exprs_in_expr(e: Optional[Expr], out: List[IndexExpr]) -> Non
             _collect_index_exprs_in_expr(ix, out)
     elif isinstance(e, UnaryOp):
         _collect_index_exprs_in_expr(e.arg, out)
+    elif isinstance(e, BitOpExpr):
+        for a in e.args:
+            _collect_index_exprs_in_expr(a, out)
     elif isinstance(e, BinOp):
         _collect_index_exprs_in_expr(e.lhs, out)
         _collect_index_exprs_in_expr(e.rhs, out)
@@ -291,6 +357,14 @@ def _collect_index_exprs_in_stmt(st: Stmt, out: List[IndexExpr]) -> None:
     if isinstance(st, ParStmt):
         for s in st.body:
             _collect_index_exprs_in_stmt(s, out)
+    elif isinstance(st, WhileTileStmt):
+        _collect_index_exprs_in_expr(st.cond, out)
+        for _cn, ie in (getattr(st, "carry_inits", ()) or ()):
+            _collect_index_exprs_in_expr(ie, out)
+        for s in st.body:
+            _collect_index_exprs_in_stmt(s, out)
+        for _cn, ue in (getattr(st, "carry_updates", ()) or ()):
+            _collect_index_exprs_in_expr(ue, out)
     elif isinstance(st, IfStmt):
         _collect_index_exprs_in_expr(st.cond, out)
         for s in st.then_body:
@@ -380,6 +454,8 @@ def _collect_atomic_outputs(stmts: Sequence[Stmt]) -> Set[str]:
     def _walk(ss: Sequence[Stmt]) -> None:
         for st in ss:
             if isinstance(st, ParStmt):
+                _walk(st.body)
+            elif isinstance(st, WhileTileStmt):
                 _walk(st.body)
             elif isinstance(st, IfStmt):
                 _walk(st.then_body)
@@ -494,6 +570,11 @@ class _PallasExprEmitter:
         safe_div_vars: Optional[Set[str]] = None,
         extra_lines: Optional[List[str]] = None,
         indent: str = "        ",
+        warp_lut_mode: str = "none",
+        warp_lut_tile_off: str = "0",
+        warp_lut_r_bound: str = "0",
+        warp_lut_tile_shape: Tuple[str, ...] = ("_bs",),
+        active_mask_expr: Optional[str] = None,
     ):
         self.tp = tp
         self.var_map = dict(var_map)
@@ -506,15 +587,32 @@ class _PallasExprEmitter:
         self.safe_div_vars: Set[str] = set(safe_div_vars or ())
         self.extra_lines = extra_lines if extra_lines is not None else []
         self.indent = indent
+        self.warp_lut_mode = warp_lut_mode
+        self.warp_lut_tile_off = warp_lut_tile_off
+        self.warp_lut_r_bound = warp_lut_r_bound
+        self.warp_lut_tile_shape = tuple(warp_lut_tile_shape)
+        self.active_mask_expr = active_mask_expr
         self._tmp = 0
 
     def _fresh(self, pfx: str = "_t") -> str:
         self._tmp += 1
         return f"{pfx}_{self._tmp}"
 
+    def _emit_u32_lit_or_expr(self, arg: Expr) -> str:
+        if isinstance(arg, NumLit) and arg.value == int(arg.value):
+            return f"jnp.uint32({int(arg.value) & 0xFFFFFFFF})"
+        return self.emit(arg)
+
+    def _emit_i32_lit_or_expr(self, arg: Expr) -> str:
+        if isinstance(arg, NumLit) and arg.value == int(arg.value):
+            return f"jnp.int32({int(arg.value)})"
+        return self.emit(arg)
+
     def _cast_loaded(self, expr_s: str, dtype: str) -> str:
         if dtype in FLOAT_DTYPES:
             return f"jnp.asarray({expr_s}, dtype=jnp.float32)"
+        if dtype == "u32":
+            return f"jnp.asarray({expr_s}, dtype=jnp.uint32)"
         return f"jnp.asarray({expr_s}, dtype=jnp.int32)"
 
     def emit(self, e: Expr) -> str:
@@ -532,6 +630,8 @@ class _PallasExprEmitter:
                 return f"jnp.int32({e.name})"
             if e.name in self.tp.input_map and not self.tp.input_map[e.name].shape:
                 p = self.tp.input_map[e.name]
+                if p.dtype == "u32":
+                    return f"jnp.uint32({e.name})"
                 return f"jnp.int32({e.name})" if p.dtype == "i32" else f"jnp.float32({e.name})"
             return e.name
         if isinstance(e, ContractExpr):
@@ -583,6 +683,12 @@ class _PallasExprEmitter:
                 return f"jnp.asarray({ac}, dtype=jnp.float32)"
             if op == "i32":
                 return f"jnp.asarray({ac}, dtype=jnp.int32)"
+            if op == "u32":
+                if isinstance(e.arg, NumLit) and e.arg.value == int(e.arg.value):
+                    return f"jnp.uint32({int(e.arg.value) & 0xFFFFFFFF})"
+                return f"jnp.asarray({ac}, dtype=jnp.uint32)"
+            if op == "popc":
+                return f"lax.population_count(jnp.asarray({self._emit_u32_lit_or_expr(e.arg)}, dtype=jnp.uint32)).astype(jnp.int32)"
             if op == "i8":
                 return f"jnp.clip(jnp.rint(jnp.asarray({ac}, dtype=jnp.float32)), -128.0, 127.0).astype(jnp.int32)"
             if op == "u8":
@@ -646,6 +752,26 @@ class _PallasExprEmitter:
             if op == "isinf":
                 return f"jnp.isinf(jnp.asarray({ac}, dtype=jnp.float32))"
             raise BeanCompileError(f"Pallas emitter: unsupported unary op {op!r}")
+        if isinstance(e, BitOpExpr):
+            bop = e.op
+            if bop == "bfe":
+                return f"_bean_bfe_u32({self._emit_u32_lit_or_expr(e.args[0])}, {self._emit_i32_lit_or_expr(e.args[1])}, {self._emit_i32_lit_or_expr(e.args[2])})"
+            if bop == "bfi":
+                return f"_bean_bfi_u32({self._emit_u32_lit_or_expr(e.args[0])}, {self._emit_u32_lit_or_expr(e.args[1])}, {self._emit_i32_lit_or_expr(e.args[2])}, {self._emit_i32_lit_or_expr(e.args[3])})"
+            if bop == "fshl":
+                return f"_bean_fshl_u32({self._emit_u32_lit_or_expr(e.args[0])}, {self._emit_u32_lit_or_expr(e.args[1])}, {self._emit_i32_lit_or_expr(e.args[2])})"
+            if bop == "fshr":
+                return f"_bean_fshr_u32({self._emit_u32_lit_or_expr(e.args[0])}, {self._emit_u32_lit_or_expr(e.args[1])}, {self._emit_i32_lit_or_expr(e.args[2])})"
+            if bop == "warp_lut":
+                vc = self.emit(e.args[0])
+                lc = self._emit_i32_lit_or_expr(e.args[1])
+                am = self.active_mask_expr or "jnp.bool_(True)"
+                if self.warp_lut_mode == "1d":
+                    return f"_bean_warp_lut_1d({vc}, {lc}, {self.warp_lut_tile_off}, {self.warp_lut_r_bound}, {am}, {self.warp_lut_tile_shape[0]})"
+                if self.warp_lut_mode == "2d":
+                    return f"_bean_warp_lut_2d({vc}, {lc}, {self.warp_lut_tile_off}, {self.warp_lut_r_bound}, {am}, {self.warp_lut_tile_shape[0]}, {self.warp_lut_tile_shape[1]})"
+                return vc
+            raise BeanCompileError(f"Pallas emitter: unsupported BitOpExpr {bop!r}")
         if isinstance(e, BinOp):
             op = e.op
             if op == "straight_through":
@@ -793,6 +919,70 @@ def _emit_module_header(tp: TypedProgram, tile_ir: TileProgramIR, sched: PallasS
         "    return jnp.asarray(val, dtype=dtype)",
         "",
         "",
+        "def _bean_bfe_u32(x, pos, width):",
+        "    xv = jnp.asarray(x, dtype=jnp.uint32)",
+        "    pv = jnp.bitwise_and(jnp.asarray(pos, dtype=jnp.uint32), jnp.uint32(31))",
+        "    wc = jnp.clip(jnp.asarray(width, dtype=jnp.int32), jnp.int32(0), jnp.int32(32)).astype(jnp.uint32)",
+        "    ws = jnp.minimum(wc, jnp.uint32(31))",
+        "    wm = jnp.where(wc >= jnp.uint32(32), jnp.uint32(0xFFFFFFFF), jnp.left_shift(jnp.uint32(1), ws) - jnp.uint32(1))",
+        "    return jnp.bitwise_and(jnp.right_shift(xv, pv), wm)",
+        "",
+        "",
+        "def _bean_bfi_u32(dst, src, pos, width):",
+        "    dv = jnp.asarray(dst, dtype=jnp.uint32)",
+        "    sv = jnp.asarray(src, dtype=jnp.uint32)",
+        "    pv = jnp.bitwise_and(jnp.asarray(pos, dtype=jnp.uint32), jnp.uint32(31))",
+        "    wc = jnp.clip(jnp.asarray(width, dtype=jnp.int32), jnp.int32(0), jnp.int32(32)).astype(jnp.uint32)",
+        "    ws = jnp.minimum(wc, jnp.uint32(31))",
+        "    wm = jnp.where(wc >= jnp.uint32(32), jnp.uint32(0xFFFFFFFF), jnp.left_shift(jnp.uint32(1), ws) - jnp.uint32(1))",
+        "    fm = jnp.left_shift(wm, pv)",
+        "    return jnp.bitwise_or(jnp.bitwise_and(dv, jnp.bitwise_not(fm)), jnp.left_shift(jnp.bitwise_and(sv, wm), pv))",
+        "",
+        "",
+        "def _bean_fshl_u32(hi, lo, sh):",
+        "    hv = jnp.asarray(hi, dtype=jnp.uint32)",
+        "    lv = jnp.asarray(lo, dtype=jnp.uint32)",
+        "    sv = jnp.bitwise_and(jnp.asarray(sh, dtype=jnp.uint32), jnp.uint32(31))",
+        "    si = jnp.where(sv == jnp.uint32(0), jnp.uint32(0), jnp.uint32(32) - sv)",
+        "    return jnp.where(sv == jnp.uint32(0), hv, jnp.bitwise_or(jnp.left_shift(hv, sv), jnp.right_shift(lv, si)))",
+        "",
+        "",
+        "def _bean_fshr_u32(hi, lo, sh):",
+        "    hv = jnp.asarray(hi, dtype=jnp.uint32)",
+        "    lv = jnp.asarray(lo, dtype=jnp.uint32)",
+        "    sv = jnp.bitwise_and(jnp.asarray(sh, dtype=jnp.uint32), jnp.uint32(31))",
+        "    si = jnp.where(sv == jnp.uint32(0), jnp.uint32(0), jnp.uint32(32) - sv)",
+        "    return jnp.where(sv == jnp.uint32(0), lv, jnp.bitwise_or(jnp.right_shift(lv, sv), jnp.left_shift(hv, si)))",
+        "",
+        "",
+        "def _bean_warp_lut_1d(val, lane, tile_off, r_bound, active_mask, tile_len):",
+        "    val_a = jnp.broadcast_to(jnp.asarray(val), (tile_len,))",
+        "    lane_a = jnp.bitwise_and(jnp.broadcast_to(jnp.asarray(lane, dtype=jnp.int32), (tile_len,)), jnp.int32(31))",
+        "    act_a = jnp.broadcast_to(jnp.asarray(active_mask, dtype=jnp.bool_), (tile_len,))",
+        "    local_r = jnp.arange(tile_len, dtype=jnp.int32)",
+        "    wb_local = jnp.floor_divide(local_r, jnp.int32(32)) * jnp.int32(32)",
+        "    src_local = wb_local + lane_a",
+        "    src_global = jnp.asarray(tile_off, dtype=jnp.int32) + src_local",
+        "    src_clamped = jnp.clip(src_local, jnp.int32(0), jnp.int32(tile_len - 1))",
+        "    src_valid = jnp.logical_and(src_global < jnp.asarray(r_bound, dtype=jnp.int32), act_a[src_clamped])",
+        "    return jnp.where(src_valid, val_a[src_clamped], val_a)",
+        "",
+        "",
+        "def _bean_warp_lut_2d(val, lane, tile_off, r_bound, active_mask, tile_m, tile_n):",
+        "    val_a = jnp.broadcast_to(jnp.asarray(val), (tile_m, tile_n))",
+        "    lane_a = jnp.bitwise_and(jnp.broadcast_to(jnp.asarray(lane, dtype=jnp.int32), (tile_m, tile_n)), jnp.int32(31))",
+        "    act_a = jnp.broadcast_to(jnp.asarray(active_mask, dtype=jnp.bool_), (tile_m, tile_n))",
+        "    local_r = jnp.arange(tile_n, dtype=jnp.int32)[None, :]",
+        "    wb_local = jnp.floor_divide(local_r, jnp.int32(32)) * jnp.int32(32)",
+        "    src_local = wb_local + lane_a",
+        "    src_global = jnp.asarray(tile_off, dtype=jnp.int32) + src_local",
+        "    src_clamped = jnp.clip(src_local, jnp.int32(0), jnp.int32(tile_n - 1))",
+        "    src_act = jnp.take_along_axis(act_a, src_clamped, axis=1)",
+        "    src_val = jnp.take_along_axis(val_a, src_clamped, axis=1)",
+        "    src_valid = jnp.logical_and(src_global < jnp.asarray(r_bound, dtype=jnp.int32), src_act)",
+        "    return jnp.where(src_valid, src_val, val_a)",
+        "",
+        "",
     ])
     return lines
 
@@ -845,7 +1035,7 @@ def _emit_run_signature_and_prolog(
                 lines.append(f"    {sym} = int(_{p.name}_in.shape[{ax}])")
                 bound_dims.add(sym)
     for p in scalar_inputs:
-        lines.append(f"    {p.name} = int({p.name})" if p.dtype == "i32" else f"    {p.name} = float({p.name})")
+        lines.append(f"    {p.name} = int({p.name})" if p.dtype in ("i32", "u32") else f"    {p.name} = float({p.name})")
 
     # Emit host `assume` guards on exact logical dimensions BEFORE padding or pallas_call
     valid_assume_vars = bound_dims | {p.name for p in scalar_inputs}
@@ -960,12 +1150,15 @@ def _emit_pallas_elementwise(
         ix_by_tensor.setdefault(ix.tensor, []).append(ix)
 
     atomic_outs = _collect_atomic_outputs(cls.body_stmts)
+    use_warp_lut = _program_uses_warp_lut(tp)
     stores: List[StoreStmt] = []
 
     def _collect_stores(ss: Sequence[Stmt]) -> None:
         for st in ss:
             if isinstance(st, StoreStmt):
                 stores.append(st)
+            elif isinstance(st, WhileTileStmt):
+                _collect_stores(st.body)
             elif isinstance(st, IfStmt):
                 _collect_stores(st.then_body)
                 _collect_stores(st.else_body)
@@ -978,7 +1171,11 @@ def _emit_pallas_elementwise(
     is_1d = len(pars) == 1
     if is_1d:
         p0 = pars[0]
-        lines.append(f"    _bs = {_tile_dim_expr(p0.bound, sched.block_size, sched, is_row_tpu=False)}")
+        raw_bs_expr = _tile_dim_expr(p0.bound, sched.block_size, sched, is_row_tpu=False)
+        if use_warp_lut:
+            lines.append(f"    _bs = _round_up({raw_bs_expr}, 32)")
+        else:
+            lines.append(f"    _bs = {raw_bs_expr}")
         lines.append(f"    _n_pad = {_pad_dim_expr(p0.bound, '_bs', sched, tpu_min_align=128)}")
         lines.append("    _grid = (_cdiv(_n_pad, _bs),)")
         grid_arity = 1
@@ -1044,51 +1241,187 @@ def _emit_pallas_elementwise(
             direct_tensor_exprs=direct_in_exprs,
             extra_lines=lines,
             indent="        ",
+            warp_lut_mode="1d",
+            warp_lut_tile_off="(_pid0 * _bs)",
+            warp_lut_r_bound=p0.bound,
+            warp_lut_tile_shape=("_bs",),
+            active_mask_expr="_mask",
         )
         out_mode_map = {p.name: mode for p, mode, _ in out_meta}
         for p, mode, _ in out_meta:
             if mode == "atomic_part":
                 lines.append(f"        _acc_out_{p.name} = jnp.zeros(_{p.name}_full_sh, dtype=jnp.float32)")
 
-        def _emit_1d_stmts(stmts: Sequence[Stmt], active_pred: Optional[str]) -> None:
-            for st in stmts:
-                if isinstance(st, LetStmt):
-                    vc = em.emit(st.rhs)
-                    lines.append(f"        _v_{st.targets[0]} = {vc}")
-                    em.var_map[st.targets[0]] = f"_v_{st.targets[0]}"
-                elif isinstance(st, IfStmt):
-                    cc = em.emit(st.cond)
-                    cn = em._fresh("_ifc")
-                    lines.append(f"        {cn} = ({cc})")
-                    tp_p = cn if active_pred is None else f"jnp.logical_and({active_pred}, {cn})"
-                    saved = dict(em.var_map)
-                    _emit_1d_stmts(st.then_body, tp_p)
-                    em.var_map = saved
-                    if st.else_body:
-                        ep_p = f"jnp.logical_not({cn})" if active_pred is None else f"jnp.logical_and({active_pred}, jnp.logical_not({cn}))"
-                        saved2 = dict(em.var_map)
-                        _emit_1d_stmts(st.else_body, ep_p)
-                        em.var_map = saved2
-                elif isinstance(st, StoreStmt):
-                    out_p = tp.output_map[st.target]
-                    vc = em.emit(st.rhs)
-                    eff_m = "_mask" if active_pred is None else f"jnp.logical_and(_mask, {active_pred})"
-                    if out_mode_map[st.target] == "direct":
-                        val_tile = f"jnp.broadcast_to(jnp.asarray({vc}, dtype=jnp.float32), (_bs,))"
-                        if active_pred is not None:
-                            val_tile = f"jnp.where({eff_m}, {val_tile}, jnp.float32(0.0))"
-                        lines.append(f"        {st.target}_ref[...] = _bean_store_cast({val_tile}, {st.target}_ref.dtype)")
+        wt_ctr_1d = [0]
+
+        def _scan_body_stores_1d(ss: Sequence[Stmt]) -> Tuple[List[str], List[str]]:
+            d_outs: List[str] = []
+            a_outs: List[str] = []
+            def _walk_s(sub: Sequence[Stmt]) -> None:
+                for x in sub:
+                    if isinstance(x, StoreStmt):
+                        if out_mode_map[x.target] == "direct":
+                            if x.target not in d_outs:
+                                d_outs.append(x.target)
+                        elif x.target not in a_outs:
+                            a_outs.append(x.target)
+                    elif isinstance(x, WhileTileStmt):
+                        _walk_s(x.body)
+                    elif isinstance(x, IfStmt):
+                        _walk_s(x.then_body)
+                        _walk_s(x.else_body)
+            _walk_s(ss)
+            return d_outs, a_outs
+
+        def _emit_1d_stmts(
+            stmts: Sequence[Stmt],
+            active_pred: Optional[str],
+            cur_ind: str = "        ",
+            dir_carry_map: Optional[Dict[str, str]] = None,
+        ) -> None:
+            prev_ind = em.indent
+            prev_act = em.active_mask_expr
+            em.indent = cur_ind
+            em.active_mask_expr = "_mask" if active_pred is None else f"jnp.logical_and(_mask, {active_pred})"
+            try:
+                for st in stmts:
+                    if isinstance(st, LetStmt):
+                        vc = em.emit(st.rhs)
+                        lines.append(f"{cur_ind}_v_{st.targets[0]} = {vc}")
+                        em.var_map[st.targets[0]] = f"_v_{st.targets[0]}"
+                    elif isinstance(st, IfStmt):
+                        cc = em.emit(st.cond)
+                        cn = em._fresh("_ifc")
+                        lines.append(f"{cur_ind}{cn} = ({cc})")
+                        tp_p = cn if active_pred is None else f"jnp.logical_and({active_pred}, {cn})"
+                        saved = dict(em.var_map)
+                        _emit_1d_stmts(st.then_body, tp_p, cur_ind, dir_carry_map)
+                        em.var_map = saved
+                        if st.else_body:
+                            ep_p = f"jnp.logical_not({cn})" if active_pred is None else f"jnp.logical_and({active_pred}, jnp.logical_not({cn}))"
+                            saved2 = dict(em.var_map)
+                            _emit_1d_stmts(st.else_body, ep_p, cur_ind, dir_carry_map)
+                            em.var_map = saved2
+                    elif isinstance(st, WhileTileStmt):
+                        wt_ctr_1d[0] += 1
+                        wid = wt_ctr_1d[0]
+                        wt_iter_var = getattr(st, "iter_var", None)
+                        wt_carry_inits = list(getattr(st, "carry_inits", ()) or ())
+                        wt_carry_updates = list(getattr(st, "carry_updates", ()) or ())
+                        d_outs, a_outs = _scan_body_stores_1d(st.body)
+                        init_act_expr = "_mask" if active_pred is None else f"jnp.logical_and(_mask, {active_pred})"
+                        lines.append(f"{cur_ind}_wt_act_init_{wid} = jnp.broadcast_to(jnp.asarray({init_act_expr}, dtype=jnp.bool_), (_bs,))")
+                        init_parts: List[str] = [f"_wt_act_init_{wid}"]
+                        body_unpack: List[str] = [f"_wt_act_{wid}"]
+                        carry_names: List[Tuple[str, str]] = []
+                        for cname, cinit in wt_carry_inits:
+                            ic = em.emit(cinit)
+                            ci_v = f"_wt_ci_{wid}_{cname}"
+                            cv = f"_wt_c_{wid}_{cname}"
+                            lines.append(f"{cur_ind}{ci_v} = jnp.broadcast_to(jnp.asarray({ic}), (_bs,))")
+                            init_parts.append(ci_v)
+                            body_unpack.append(cv)
+                            carry_names.append((cname, cv))
+                        inner_dir_map: Dict[str, str] = dict(dir_carry_map or {})
+                        for do in d_outs:
+                            if dir_carry_map and do in dir_carry_map:
+                                init_parts.append(dir_carry_map[do])
+                            else:
+                                sdt = _store_src_dtype_str(tp.output_map[do].dtype)
+                                lines.append(f"{cur_ind}_wt_do_init_{wid}_{do} = jnp.zeros((_bs,), dtype={sdt})")
+                                init_parts.append(f"_wt_do_init_{wid}_{do}")
+                            dv = f"_wt_do_{wid}_{do}"
+                            body_unpack.append(dv)
+                            inner_dir_map[do] = dv
+                        for ao in a_outs:
+                            init_parts.append(f"_acc_out_{ao}")
+                            body_unpack.append(f"_acc_out_{ao}")
+
+                        lines.append(f"{cur_ind}def _wt_body_{wid}(_wt_idx_{wid}, _wt_carry_{wid}):")
+                        bind = cur_ind + "    "
+                        if len(body_unpack) == 1:
+                            lines.append(f"{bind}({body_unpack[0]},) = _wt_carry_{wid}")
+                        else:
+                            lines.append(f"{bind}{', '.join(body_unpack)} = _wt_carry_{wid}")
+                        saved_vm = dict(em.var_map)
+                        if wt_iter_var:
+                            em.var_map[wt_iter_var] = f"jnp.asarray(_wt_idx_{wid}, dtype=jnp.int32)"
+                        for cname, cv in carry_names:
+                            em.var_map[cname] = cv
+                        em.indent = bind
+                        em.active_mask_expr = f"_wt_act_{wid}"
+                        cc = em.emit(st.cond)
+                        lines.append(f"{bind}_wt_cond_{wid} = jnp.broadcast_to(jnp.asarray({cc}, dtype=jnp.bool_), (_bs,))")
+                        lines.append(f"{bind}_wt_act_{wid} = jnp.logical_and(_wt_act_{wid}, _wt_cond_{wid})")
+                        _emit_1d_stmts(st.body, f"_wt_act_{wid}", bind, inner_dir_map)
+                        em.indent = bind
+                        em.active_mask_expr = f"_wt_act_{wid}"
+                        upd_map = dict(wt_carry_updates)
+                        nxt_pairs: List[Tuple[str, str]] = []
+                        for cname, cv in carry_names:
+                            if cname in upd_map:
+                                uc = em.emit(upd_map[cname])
+                                nv = f"_wt_u_{wid}_{cname}"
+                                lines.append(f"{bind}{nv} = jnp.broadcast_to(jnp.asarray({uc}, dtype={cv}.dtype), (_bs,))")
+                                nxt_pairs.append((cv, nv))
+                        for cv, nv in nxt_pairs:
+                            lines.append(f"{bind}{cv} = jnp.where(_wt_act_{wid}, {nv}, {cv})")
+                        ret_s = "(" + ", ".join(body_unpack) + ("," if len(body_unpack) == 1 else "") + ")"
+                        lines.append(f"{bind}return {ret_s}")
+                        em.var_map = saved_vm
+                        em.indent = cur_ind
+                        em.active_mask_expr = "_mask" if active_pred is None else f"jnp.logical_and(_mask, {active_pred})"
+
+                        init_s = "(" + ", ".join(init_parts) + ("," if len(init_parts) == 1 else "") + ")"
+                        lines.append(f"{cur_ind}_wt_res_{wid} = lax.fori_loop(0, {int(st.max_iters)}, _wt_body_{wid}, {init_s})")
+                        fin_unpack: List[str] = [f"_wt_act_fin_{wid}"]
+                        for cname, _cv in carry_names:
+                            fv = f"_wt_fin_{wid}_{cname}"
+                            fin_unpack.append(fv)
+                            em.var_map[cname] = fv
+                        for do in d_outs:
+                            if dir_carry_map and do in dir_carry_map:
+                                fin_unpack.append(dir_carry_map[do])
+                            else:
+                                fin_unpack.append(f"_wt_do_fin_{wid}_{do}")
+                        for ao in a_outs:
+                            fin_unpack.append(f"_acc_out_{ao}")
+                        if len(fin_unpack) == 1:
+                            lines.append(f"{cur_ind}({fin_unpack[0]},) = _wt_res_{wid}")
+                        else:
+                            lines.append(f"{cur_ind}{', '.join(fin_unpack)} = _wt_res_{wid}")
+                        for do in d_outs:
+                            if not (dir_carry_map and do in dir_carry_map):
+                                lines.append(f"{cur_ind}{do}_ref[...] = _bean_store_cast(_wt_do_fin_{wid}_{do}, {do}_ref.dtype)")
+                    elif isinstance(st, StoreStmt):
+                        out_p = tp.output_map[st.target]
+                        vc = em.emit(st.rhs)
+                        eff_m = "_mask" if active_pred is None else f"jnp.logical_and(_mask, {active_pred})"
+                        sdt = _store_src_dtype_str(out_p.dtype)
+                        zlit = _store_zero_lit(out_p.dtype)
+                        if out_mode_map[st.target] == "direct":
+                            val_tile = f"jnp.broadcast_to(jnp.asarray({vc}, dtype={sdt}), (_bs,))"
+                            if dir_carry_map and st.target in dir_carry_map:
+                                dv = dir_carry_map[st.target]
+                                lines.append(f"{cur_ind}{dv} = jnp.where({eff_m}, {val_tile}, {dv})")
+                            else:
+                                if active_pred is not None:
+                                    val_tile = f"jnp.where({eff_m}, {val_tile}, {zlit})"
+                                lines.append(f"{cur_ind}{st.target}_ref[...] = _bean_store_cast({val_tile}, {st.target}_ref.dtype)")
+                        else:
+                            idx_cs = [
+                                f"jnp.clip(jnp.asarray({em.emit(ix)}, dtype=jnp.int32), 0, ({d}) - 1)"
+                                for ix, d in zip(st.indices, out_p.shape)
+                            ]
+                            contrib = f"jnp.where({eff_m}, jnp.asarray({vc}, dtype=jnp.float32), jnp.float32(0.0))"
+                            lines.append(
+                                f"{cur_ind}_acc_out_{st.target} = _acc_out_{st.target}.at[{', '.join(idx_cs)}].add({contrib})"
+                            )
                     else:
-                        idx_cs = [
-                            f"jnp.clip(jnp.asarray({em.emit(ix)}, dtype=jnp.int32), 0, ({d}) - 1)"
-                            for ix, d in zip(st.indices, out_p.shape)
-                        ]
-                        contrib = f"jnp.where({eff_m}, jnp.asarray({vc}, dtype=jnp.float32), jnp.float32(0.0))"
-                        lines.append(
-                            f"        _acc_out_{st.target} = _acc_out_{st.target}.at[{', '.join(idx_cs)}].add({contrib})"
-                        )
-                else:
-                    raise BeanCompileError(f"Pallas elementwise unsupported stmt {type(st).__name__}")
+                        raise BeanCompileError(f"Pallas elementwise unsupported stmt {type(st).__name__}")
+            finally:
+                em.indent = prev_ind
+                em.active_mask_expr = prev_act
 
         _emit_1d_stmts(cls.body_stmts, None)
         for p, mode, _ in out_meta:
@@ -1100,7 +1433,11 @@ def _emit_pallas_elementwise(
         batch_pars = pars[:-2]
         par_m, par_n = pars[-2], pars[-1]
         lines.append(f"    _bm = {_tile_dim_expr(par_m.bound, min(sched.block_m, 64), sched, is_row_tpu=True)}")
-        lines.append(f"    _bn = {_tile_dim_expr(par_n.bound, max(sched.block_n, 128) if sched.backend == 'mosaic_tpu' else min(sched.block_n, 128), sched, is_row_tpu=False)}")
+        raw_bn_expr = _tile_dim_expr(par_n.bound, max(sched.block_n, 128) if sched.backend == 'mosaic_tpu' else min(sched.block_n, 128), sched, is_row_tpu=False)
+        if use_warp_lut:
+            lines.append(f"    _bn = _round_up({raw_bn_expr}, 32)")
+        else:
+            lines.append(f"    _bn = {raw_bn_expr}")
         lines.append(f"    _m_pad = {_pad_dim_expr(par_m.bound, '_bm', sched, tpu_min_align=8)}")
         lines.append(f"    _n_pad = {_pad_dim_expr(par_n.bound, '_bn', sched, tpu_min_align=128)}")
         grid_dims = [p.bound for p in batch_pars] + ["_cdiv(_m_pad, _bm)", "_cdiv(_n_pad, _bn)"]
@@ -1207,51 +1544,187 @@ def _emit_pallas_elementwise(
             direct_tensor_exprs=direct_in_exprs,
             extra_lines=lines,
             indent="        ",
+            warp_lut_mode="2d",
+            warp_lut_tile_off="(_pid_n * _bn)",
+            warp_lut_r_bound=par_n.bound,
+            warp_lut_tile_shape=("_bm", "_bn"),
+            active_mask_expr="_mask_mn",
         )
         out_mode_map = {p.name: mode for p, mode, _ in out_meta}
         for p, mode, _ in out_meta:
             if mode == "atomic_part":
                 lines.append(f"        _acc_out_{p.name} = jnp.zeros(_{p.name}_full_sh, dtype=jnp.float32)")
 
-        def _emit_nd_stmts(stmts: Sequence[Stmt], active_pred: Optional[str]) -> None:
-            for st in stmts:
-                if isinstance(st, LetStmt):
-                    vc = em.emit(st.rhs)
-                    lines.append(f"        _v_{st.targets[0]} = {vc}")
-                    em.var_map[st.targets[0]] = f"_v_{st.targets[0]}"
-                elif isinstance(st, IfStmt):
-                    cc = em.emit(st.cond)
-                    cn = em._fresh("_ifc")
-                    lines.append(f"        {cn} = ({cc})")
-                    tp_p = cn if active_pred is None else f"jnp.logical_and({active_pred}, {cn})"
-                    saved = dict(em.var_map)
-                    _emit_nd_stmts(st.then_body, tp_p)
-                    em.var_map = saved
-                    if st.else_body:
-                        ep_p = f"jnp.logical_not({cn})" if active_pred is None else f"jnp.logical_and({active_pred}, jnp.logical_not({cn}))"
-                        saved2 = dict(em.var_map)
-                        _emit_nd_stmts(st.else_body, ep_p)
-                        em.var_map = saved2
-                elif isinstance(st, StoreStmt):
-                    out_p = tp.output_map[st.target]
-                    vc = em.emit(st.rhs)
-                    eff_m = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
-                    if out_mode_map[st.target] == "direct":
-                        val_tile = f"jnp.broadcast_to(jnp.asarray({vc}, dtype=jnp.float32), (_bm, _bn))"
-                        if active_pred is not None:
-                            val_tile = f"jnp.where({eff_m}, {val_tile}, jnp.float32(0.0))"
-                        lines.append(f"        {st.target}_ref[...] = _bean_store_cast({val_tile}, {st.target}_ref.dtype)")
+        wt_ctr_nd = [0]
+
+        def _scan_body_stores_nd(ss: Sequence[Stmt]) -> Tuple[List[str], List[str]]:
+            d_outs: List[str] = []
+            a_outs: List[str] = []
+            def _walk_s(sub: Sequence[Stmt]) -> None:
+                for x in sub:
+                    if isinstance(x, StoreStmt):
+                        if out_mode_map[x.target] == "direct":
+                            if x.target not in d_outs:
+                                d_outs.append(x.target)
+                        elif x.target not in a_outs:
+                            a_outs.append(x.target)
+                    elif isinstance(x, WhileTileStmt):
+                        _walk_s(x.body)
+                    elif isinstance(x, IfStmt):
+                        _walk_s(x.then_body)
+                        _walk_s(x.else_body)
+            _walk_s(ss)
+            return d_outs, a_outs
+
+        def _emit_nd_stmts(
+            stmts: Sequence[Stmt],
+            active_pred: Optional[str],
+            cur_ind: str = "        ",
+            dir_carry_map: Optional[Dict[str, str]] = None,
+        ) -> None:
+            prev_ind = em.indent
+            prev_act = em.active_mask_expr
+            em.indent = cur_ind
+            em.active_mask_expr = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
+            try:
+                for st in stmts:
+                    if isinstance(st, LetStmt):
+                        vc = em.emit(st.rhs)
+                        lines.append(f"{cur_ind}_v_{st.targets[0]} = {vc}")
+                        em.var_map[st.targets[0]] = f"_v_{st.targets[0]}"
+                    elif isinstance(st, IfStmt):
+                        cc = em.emit(st.cond)
+                        cn = em._fresh("_ifc")
+                        lines.append(f"{cur_ind}{cn} = ({cc})")
+                        tp_p = cn if active_pred is None else f"jnp.logical_and({active_pred}, {cn})"
+                        saved = dict(em.var_map)
+                        _emit_nd_stmts(st.then_body, tp_p, cur_ind, dir_carry_map)
+                        em.var_map = saved
+                        if st.else_body:
+                            ep_p = f"jnp.logical_not({cn})" if active_pred is None else f"jnp.logical_and({active_pred}, jnp.logical_not({cn}))"
+                            saved2 = dict(em.var_map)
+                            _emit_nd_stmts(st.else_body, ep_p, cur_ind, dir_carry_map)
+                            em.var_map = saved2
+                    elif isinstance(st, WhileTileStmt):
+                        wt_ctr_nd[0] += 1
+                        wid = wt_ctr_nd[0]
+                        wt_iter_var = getattr(st, "iter_var", None)
+                        wt_carry_inits = list(getattr(st, "carry_inits", ()) or ())
+                        wt_carry_updates = list(getattr(st, "carry_updates", ()) or ())
+                        d_outs, a_outs = _scan_body_stores_nd(st.body)
+                        init_act_expr = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
+                        lines.append(f"{cur_ind}_wt_act_init_{wid} = jnp.broadcast_to(jnp.asarray({init_act_expr}, dtype=jnp.bool_), (_bm, _bn))")
+                        init_parts: List[str] = [f"_wt_act_init_{wid}"]
+                        body_unpack: List[str] = [f"_wt_act_{wid}"]
+                        carry_names: List[Tuple[str, str]] = []
+                        for cname, cinit in wt_carry_inits:
+                            ic = em.emit(cinit)
+                            ci_v = f"_wt_ci_{wid}_{cname}"
+                            cv = f"_wt_c_{wid}_{cname}"
+                            lines.append(f"{cur_ind}{ci_v} = jnp.broadcast_to(jnp.asarray({ic}), (_bm, _bn))")
+                            init_parts.append(ci_v)
+                            body_unpack.append(cv)
+                            carry_names.append((cname, cv))
+                        inner_dir_map: Dict[str, str] = dict(dir_carry_map or {})
+                        for do in d_outs:
+                            if dir_carry_map and do in dir_carry_map:
+                                init_parts.append(dir_carry_map[do])
+                            else:
+                                sdt = _store_src_dtype_str(tp.output_map[do].dtype)
+                                lines.append(f"{cur_ind}_wt_do_init_{wid}_{do} = jnp.zeros((_bm, _bn), dtype={sdt})")
+                                init_parts.append(f"_wt_do_init_{wid}_{do}")
+                            dv = f"_wt_do_{wid}_{do}"
+                            body_unpack.append(dv)
+                            inner_dir_map[do] = dv
+                        for ao in a_outs:
+                            init_parts.append(f"_acc_out_{ao}")
+                            body_unpack.append(f"_acc_out_{ao}")
+
+                        lines.append(f"{cur_ind}def _wt_body_{wid}(_wt_idx_{wid}, _wt_carry_{wid}):")
+                        bind = cur_ind + "    "
+                        if len(body_unpack) == 1:
+                            lines.append(f"{bind}({body_unpack[0]},) = _wt_carry_{wid}")
+                        else:
+                            lines.append(f"{bind}{', '.join(body_unpack)} = _wt_carry_{wid}")
+                        saved_vm = dict(em.var_map)
+                        if wt_iter_var:
+                            em.var_map[wt_iter_var] = f"jnp.asarray(_wt_idx_{wid}, dtype=jnp.int32)"
+                        for cname, cv in carry_names:
+                            em.var_map[cname] = cv
+                        em.indent = bind
+                        em.active_mask_expr = f"_wt_act_{wid}"
+                        cc = em.emit(st.cond)
+                        lines.append(f"{bind}_wt_cond_{wid} = jnp.broadcast_to(jnp.asarray({cc}, dtype=jnp.bool_), (_bm, _bn))")
+                        lines.append(f"{bind}_wt_act_{wid} = jnp.logical_and(_wt_act_{wid}, _wt_cond_{wid})")
+                        _emit_nd_stmts(st.body, f"_wt_act_{wid}", bind, inner_dir_map)
+                        em.indent = bind
+                        em.active_mask_expr = f"_wt_act_{wid}"
+                        upd_map = dict(wt_carry_updates)
+                        nxt_pairs: List[Tuple[str, str]] = []
+                        for cname, cv in carry_names:
+                            if cname in upd_map:
+                                uc = em.emit(upd_map[cname])
+                                nv = f"_wt_u_{wid}_{cname}"
+                                lines.append(f"{bind}{nv} = jnp.broadcast_to(jnp.asarray({uc}, dtype={cv}.dtype), (_bm, _bn))")
+                                nxt_pairs.append((cv, nv))
+                        for cv, nv in nxt_pairs:
+                            lines.append(f"{bind}{cv} = jnp.where(_wt_act_{wid}, {nv}, {cv})")
+                        ret_s = "(" + ", ".join(body_unpack) + ("," if len(body_unpack) == 1 else "") + ")"
+                        lines.append(f"{bind}return {ret_s}")
+                        em.var_map = saved_vm
+                        em.indent = cur_ind
+                        em.active_mask_expr = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
+
+                        init_s = "(" + ", ".join(init_parts) + ("," if len(init_parts) == 1 else "") + ")"
+                        lines.append(f"{cur_ind}_wt_res_{wid} = lax.fori_loop(0, {int(st.max_iters)}, _wt_body_{wid}, {init_s})")
+                        fin_unpack: List[str] = [f"_wt_act_fin_{wid}"]
+                        for cname, _cv in carry_names:
+                            fv = f"_wt_fin_{wid}_{cname}"
+                            fin_unpack.append(fv)
+                            em.var_map[cname] = fv
+                        for do in d_outs:
+                            if dir_carry_map and do in dir_carry_map:
+                                fin_unpack.append(dir_carry_map[do])
+                            else:
+                                fin_unpack.append(f"_wt_do_fin_{wid}_{do}")
+                        for ao in a_outs:
+                            fin_unpack.append(f"_acc_out_{ao}")
+                        if len(fin_unpack) == 1:
+                            lines.append(f"{cur_ind}({fin_unpack[0]},) = _wt_res_{wid}")
+                        else:
+                            lines.append(f"{cur_ind}{', '.join(fin_unpack)} = _wt_res_{wid}")
+                        for do in d_outs:
+                            if not (dir_carry_map and do in dir_carry_map):
+                                lines.append(f"{cur_ind}{do}_ref[...] = _bean_store_cast(_wt_do_fin_{wid}_{do}, {do}_ref.dtype)")
+                    elif isinstance(st, StoreStmt):
+                        out_p = tp.output_map[st.target]
+                        vc = em.emit(st.rhs)
+                        eff_m = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
+                        sdt = _store_src_dtype_str(out_p.dtype)
+                        zlit = _store_zero_lit(out_p.dtype)
+                        if out_mode_map[st.target] == "direct":
+                            val_tile = f"jnp.broadcast_to(jnp.asarray({vc}, dtype={sdt}), (_bm, _bn))"
+                            if dir_carry_map and st.target in dir_carry_map:
+                                dv = dir_carry_map[st.target]
+                                lines.append(f"{cur_ind}{dv} = jnp.where({eff_m}, {val_tile}, {dv})")
+                            else:
+                                if active_pred is not None:
+                                    val_tile = f"jnp.where({eff_m}, {val_tile}, {zlit})"
+                                lines.append(f"{cur_ind}{st.target}_ref[...] = _bean_store_cast({val_tile}, {st.target}_ref.dtype)")
+                        else:
+                            idx_cs = [
+                                f"jnp.clip(jnp.asarray({em.emit(ix)}, dtype=jnp.int32), 0, ({d}) - 1)"
+                                for ix, d in zip(st.indices, out_p.shape)
+                            ]
+                            contrib = f"jnp.where({eff_m}, jnp.broadcast_to(jnp.asarray({vc}, dtype=jnp.float32), (_bm, _bn)), jnp.float32(0.0))"
+                            lines.append(
+                                f"{cur_ind}_acc_out_{st.target} = _acc_out_{st.target}.at[{', '.join(idx_cs)}].add({contrib})"
+                            )
                     else:
-                        idx_cs = [
-                            f"jnp.clip(jnp.asarray({em.emit(ix)}, dtype=jnp.int32), 0, ({d}) - 1)"
-                            for ix, d in zip(st.indices, out_p.shape)
-                        ]
-                        contrib = f"jnp.where({eff_m}, jnp.broadcast_to(jnp.asarray({vc}, dtype=jnp.float32), (_bm, _bn)), jnp.float32(0.0))"
-                        lines.append(
-                            f"        _acc_out_{st.target} = _acc_out_{st.target}.at[{', '.join(idx_cs)}].add({contrib})"
-                        )
-                else:
-                    raise BeanCompileError(f"Pallas N-D elementwise unsupported stmt {type(st).__name__}")
+                        raise BeanCompileError(f"Pallas N-D elementwise unsupported stmt {type(st).__name__}")
+            finally:
+                em.indent = prev_ind
+                em.active_mask_expr = prev_act
 
         _emit_nd_stmts(cls.body_stmts, None)
         g_zeros = ", ".join("0" for _ in range(grid_arity))
@@ -1458,12 +1931,16 @@ def _emit_pallas_row_block(
 
     # Determine row tile size (BM_r = 8 on mosaic_tpu with tpu_align_8x128, else 1)
     single_outer = len(pars) == 1
+    use_warp_lut_rb = _program_uses_warp_lut(tp)
     if sched.backend == "mosaic_tpu" and sched.tpu_align_8x128:
         lines.append("    _bm_r = 8")
         lines.append("    _bs = " + str(max(128, ((int(sched.block_size) + 127) // 128) * 128)))
     else:
         lines.append("    _bm_r = 1")
-        lines.append(f"    _bs = {max(1, int(sched.block_size))}")
+        bs_val = max(1, int(sched.block_size))
+        if use_warp_lut_rb:
+            bs_val = max(32, ((bs_val + 31) // 32) * 32)
+        lines.append(f"    _bs = {bs_val}")
 
     lines.append(f"    _num_rows = {host_rows}")
     if single_outer:
@@ -1490,6 +1967,8 @@ def _emit_pallas_row_block(
             if isinstance(st, StoreStmt):
                 all_stores.append(st)
             elif isinstance(st, ParStmt):
+                _gather_stores(st.body)
+            elif isinstance(st, WhileTileStmt):
                 _gather_stores(st.body)
             elif isinstance(st, IfStmt):
                 _gather_stores(st.then_body)
@@ -1819,58 +2298,148 @@ def _emit_pallas_row_block(
                 tensor_ref_exprs={p.name: f"{p.name}_ref[...]" for p in tensor_inputs if in_modes[p.name] == "row_2d"},
                 extra_lines=lines,
                 indent="            ",
+                warp_lut_mode="2d",
+                warp_lut_tile_off="_c0",
+                warp_lut_r_bound=f"_{pid_tag}_tot",
+                warp_lut_tile_shape=("_bm_r", "_bs"),
+                active_mask_expr="(_mask_row[:, None] & _imask[None, :])",
             )
             single_inner_var = inner_pars[0].var if len(inner_pars) == 1 else ""
+            in_wt_ctr = [0]
 
-            def _emit_inner_stmts(istmts: Sequence[Stmt], active_pred: Optional[str]) -> None:
-                for ist in istmts:
-                    if isinstance(ist, LetStmt):
-                        vc = _emit_row2d_aware(in_em, ist.rhs, single_inner_var, "_c0") if single_inner_var else in_em.emit(ist.rhs)
-                        lines.append(f"            _{pid_tag}_l_{ist.targets[0]} = {vc}")
-                        in_em.var_map[ist.targets[0]] = f"_{pid_tag}_l_{ist.targets[0]}"
-                    elif isinstance(ist, IfStmt):
-                        cc = _emit_row2d_aware(in_em, ist.cond, single_inner_var, "_c0") if single_inner_var else in_em.emit(ist.cond)
-                        cn = in_em._fresh("_iifc")
-                        lines.append(f"            {cn} = ({cc})")
-                        tp_p = cn if active_pred is None else f"jnp.logical_and({active_pred}, {cn})"
-                        sv = dict(in_em.var_map)
-                        _emit_inner_stmts(ist.then_body, tp_p)
-                        in_em.var_map = sv
-                        if ist.else_body:
-                            ep_p = f"jnp.logical_not({cn})" if active_pred is None else f"jnp.logical_and({active_pred}, jnp.logical_not({cn}))"
-                            sv2 = dict(in_em.var_map)
-                            _emit_inner_stmts(ist.else_body, ep_p)
-                            in_em.var_map = sv2
-                    elif isinstance(ist, StoreStmt):
-                        out_p = tp.output_map[ist.target]
-                        vc = _emit_row2d_aware(in_em, ist.rhs, single_inner_var, "_c0") if single_inner_var else in_em.emit(ist.rhs)
-                        val_2d = f"jnp.broadcast_to(jnp.asarray({vc}, dtype=jnp.float32), (_bm_r, _bs))"
-                        eff_2d = "(_mask_row[:, None] & _imask[None, :])"
-                        if active_pred is not None:
-                            eff_2d = f"({eff_2d} & ({active_pred}))"
-                        omode = out_mode_map[ist.target]
-                        if omode == "row_2d" and single_inner_var and isinstance(ist.indices[1], VarRef) and ist.indices[1].name == single_inner_var:
+            def _emit_inner_stmts(
+                istmts: Sequence[Stmt],
+                active_pred: Optional[str],
+                cur_ind: str = "            ",
+            ) -> None:
+                prev_ind = in_em.indent
+                prev_act = in_em.active_mask_expr
+                in_em.indent = cur_ind
+                base_2d_act = "(_mask_row[:, None] & _imask[None, :])"
+                in_em.active_mask_expr = base_2d_act if active_pred is None else f"({base_2d_act} & ({active_pred}))"
+                try:
+                    for ist in istmts:
+                        if isinstance(ist, LetStmt):
+                            vc = _emit_row2d_aware(in_em, ist.rhs, single_inner_var, "_c0") if single_inner_var else in_em.emit(ist.rhs)
+                            lines.append(f"{cur_ind}_{pid_tag}_l_{ist.targets[0]} = {vc}")
+                            in_em.var_map[ist.targets[0]] = f"_{pid_tag}_l_{ist.targets[0]}"
+                        elif isinstance(ist, IfStmt):
+                            cc = _emit_row2d_aware(in_em, ist.cond, single_inner_var, "_c0") if single_inner_var else in_em.emit(ist.cond)
+                            cn = in_em._fresh("_iifc")
+                            lines.append(f"{cur_ind}{cn} = ({cc})")
+                            tp_p = cn if active_pred is None else f"jnp.logical_and({active_pred}, {cn})"
+                            sv = dict(in_em.var_map)
+                            _emit_inner_stmts(ist.then_body, tp_p, cur_ind)
+                            in_em.var_map = sv
+                            if ist.else_body:
+                                ep_p = f"jnp.logical_not({cn})" if active_pred is None else f"jnp.logical_and({active_pred}, jnp.logical_not({cn}))"
+                                sv2 = dict(in_em.var_map)
+                                _emit_inner_stmts(ist.else_body, ep_p, cur_ind)
+                                in_em.var_map = sv2
+                        elif isinstance(ist, WhileTileStmt):
+                            in_wt_ctr[0] += 1
+                            wid = in_wt_ctr[0]
+                            wt_iter_var = getattr(ist, "iter_var", None)
+                            wt_carry_inits = list(getattr(ist, "carry_inits", ()) or ())
+                            wt_carry_updates = list(getattr(ist, "carry_updates", ()) or ())
+                            init_act_expr = base_2d_act if active_pred is None else f"jnp.logical_and({base_2d_act}, {active_pred})"
+                            lines.append(f"{cur_ind}_{pid_tag}_wt_act_init_{wid} = jnp.broadcast_to(jnp.asarray({init_act_expr}, dtype=jnp.bool_), (_bm_r, _bs))")
+                            init_parts: List[str] = [f"_{pid_tag}_wt_act_init_{wid}"]
+                            body_unpack: List[str] = [f"_{pid_tag}_wt_act_{wid}"]
+                            carry_names: List[Tuple[str, str]] = []
+                            for cname, cinit in wt_carry_inits:
+                                ic = _emit_row2d_aware(in_em, cinit, single_inner_var, "_c0") if single_inner_var else in_em.emit(cinit)
+                                ci_v = f"_{pid_tag}_wt_ci_{wid}_{cname}"
+                                cv = f"_{pid_tag}_wt_c_{wid}_{cname}"
+                                lines.append(f"{cur_ind}{ci_v} = jnp.broadcast_to(jnp.asarray({ic}), (_bm_r, _bs))")
+                                init_parts.append(ci_v)
+                                body_unpack.append(cv)
+                                carry_names.append((cname, cv))
+                            for po in part_outs_in_par:
+                                init_parts.append(f"_part_{po}")
+                                body_unpack.append(f"_part_{po}")
+                            lines.append(f"{cur_ind}def _{pid_tag}_wt_body_{wid}(_wt_idx_{wid}, _wt_carry_{wid}):")
+                            bind = cur_ind + "    "
+                            if len(body_unpack) == 1:
+                                lines.append(f"{bind}({body_unpack[0]},) = _wt_carry_{wid}")
+                            else:
+                                lines.append(f"{bind}{', '.join(body_unpack)} = _wt_carry_{wid}")
+                            sv = dict(in_em.var_map)
+                            if wt_iter_var:
+                                in_em.var_map[wt_iter_var] = f"jnp.asarray(_wt_idx_{wid}, dtype=jnp.int32)"
+                            for cname, cv in carry_names:
+                                in_em.var_map[cname] = cv
+                            in_em.indent = bind
+                            in_em.active_mask_expr = f"_{pid_tag}_wt_act_{wid}"
+                            cc = _emit_row2d_aware(in_em, ist.cond, single_inner_var, "_c0") if single_inner_var else in_em.emit(ist.cond)
+                            lines.append(f"{bind}_{pid_tag}_wt_cond_{wid} = jnp.broadcast_to(jnp.asarray({cc}, dtype=jnp.bool_), (_bm_r, _bs))")
+                            lines.append(f"{bind}_{pid_tag}_wt_act_{wid} = jnp.logical_and(_{pid_tag}_wt_act_{wid}, _{pid_tag}_wt_cond_{wid})")
+                            _emit_inner_stmts(ist.body, f"_{pid_tag}_wt_act_{wid}", bind)
+                            in_em.indent = bind
+                            in_em.active_mask_expr = f"_{pid_tag}_wt_act_{wid}"
+                            upd_map = dict(wt_carry_updates)
+                            nxt_pairs: List[Tuple[str, str]] = []
+                            for cname, cv in carry_names:
+                                if cname in upd_map:
+                                    uc = _emit_row2d_aware(in_em, upd_map[cname], single_inner_var, "_c0") if single_inner_var else in_em.emit(upd_map[cname])
+                                    nv = f"_{pid_tag}_wt_u_{wid}_{cname}"
+                                    lines.append(f"{bind}{nv} = jnp.broadcast_to(jnp.asarray({uc}, dtype={cv}.dtype), (_bm_r, _bs))")
+                                    nxt_pairs.append((cv, nv))
+                            for cv, nv in nxt_pairs:
+                                lines.append(f"{bind}{cv} = jnp.where(_{pid_tag}_wt_act_{wid}, {nv}, {cv})")
+                            ret_s = "(" + ", ".join(body_unpack) + ("," if len(body_unpack) == 1 else "") + ")"
+                            lines.append(f"{bind}return {ret_s}")
+                            in_em.var_map = sv
+                            in_em.indent = cur_ind
+                            in_em.active_mask_expr = base_2d_act if active_pred is None else f"({base_2d_act} & ({active_pred}))"
+                            init_s = "(" + ", ".join(init_parts) + ("," if len(init_parts) == 1 else "") + ")"
+                            lines.append(f"{cur_ind}_{pid_tag}_wt_res_{wid} = lax.fori_loop(0, {int(ist.max_iters)}, _{pid_tag}_wt_body_{wid}, {init_s})")
+                            fin_unpack: List[str] = [f"_{pid_tag}_wt_act_fin_{wid}"]
+                            for cname, _cv in carry_names:
+                                fv = f"_{pid_tag}_wt_fin_{wid}_{cname}"
+                                fin_unpack.append(fv)
+                                in_em.var_map[cname] = fv
+                            for po in part_outs_in_par:
+                                fin_unpack.append(f"_part_{po}")
+                            if len(fin_unpack) == 1:
+                                lines.append(f"{cur_ind}({fin_unpack[0]},) = _{pid_tag}_wt_res_{wid}")
+                            else:
+                                lines.append(f"{cur_ind}{', '.join(fin_unpack)} = _{pid_tag}_wt_res_{wid}")
+                        elif isinstance(ist, StoreStmt):
+                            out_p = tp.output_map[ist.target]
+                            vc = _emit_row2d_aware(in_em, ist.rhs, single_inner_var, "_c0") if single_inner_var else in_em.emit(ist.rhs)
+                            sdt = _store_src_dtype_str(out_p.dtype)
+                            zlit = _store_zero_lit(out_p.dtype)
+                            val_2d = f"jnp.broadcast_to(jnp.asarray({vc}, dtype={sdt}), (_bm_r, _bs))"
+                            eff_2d = "(_mask_row[:, None] & _imask[None, :])"
                             if active_pred is not None:
-                                val_2d = f"jnp.where({eff_2d}, {val_2d}, jnp.float32(0.0))"
-                            lines.append(
-                                f"            {ist.target}_ref[:, pl.ds(_c0, _bs)] = _bean_store_cast({val_2d}, {ist.target}_ref.dtype)"
-                            )
-                        elif omode == "atomic_1d" and single_inner_var and isinstance(ist.indices[0], VarRef) and ist.indices[0].name == single_inner_var:
-                            lines.append(
-                                f"            {ist.target}_ref[0, pl.ds(_c0, _bs)] = "
-                                f"jnp.sum(jnp.where({eff_2d}, {val_2d}, jnp.float32(0.0)), axis=0).astype(jnp.float32)"
-                            )
+                                eff_2d = f"({eff_2d} & ({active_pred}))"
+                            omode = out_mode_map[ist.target]
+                            if omode == "row_2d" and single_inner_var and isinstance(ist.indices[1], VarRef) and ist.indices[1].name == single_inner_var:
+                                if active_pred is not None:
+                                    val_2d = f"jnp.where({eff_2d}, {val_2d}, {zlit})"
+                                lines.append(
+                                    f"{cur_ind}{ist.target}_ref[:, pl.ds(_c0, _bs)] = _bean_store_cast({val_2d}, {ist.target}_ref.dtype)"
+                                )
+                            elif omode == "atomic_1d" and single_inner_var and isinstance(ist.indices[0], VarRef) and ist.indices[0].name == single_inner_var:
+                                lines.append(
+                                    f"{cur_ind}{ist.target}_ref[0, pl.ds(_c0, _bs)] = "
+                                    f"jnp.sum(jnp.where({eff_2d}, jnp.asarray({val_2d}, dtype=jnp.float32), jnp.float32(0.0)), axis=0).astype(jnp.float32)"
+                                )
+                            else:
+                                idx_cs = [
+                                    f"jnp.clip(jnp.asarray({in_em.emit(ix)}, dtype=jnp.int32), 0, ({d}) - 1)"
+                                    for ix, d in zip(ist.indices, out_p.shape)
+                                ]
+                                contrib = f"jnp.where({eff_2d}, jnp.asarray({val_2d}, dtype=jnp.float32), jnp.float32(0.0))"
+                                lines.append(
+                                    f"{cur_ind}_part_{ist.target} = _part_{ist.target}.at[{', '.join(idx_cs)}].add({contrib})"
+                                )
                         else:
-                            idx_cs = [
-                                f"jnp.clip(jnp.asarray({in_em.emit(ix)}, dtype=jnp.int32), 0, ({d}) - 1)"
-                                for ix, d in zip(ist.indices, out_p.shape)
-                            ]
-                            contrib = f"jnp.where({eff_2d}, {val_2d}, jnp.float32(0.0))"
-                            lines.append(
-                                f"            _part_{ist.target} = _part_{ist.target}.at[{', '.join(idx_cs)}].add({contrib})"
-                            )
-                    else:
-                        raise BeanCompileError(f"Pallas row-block inner par unsupported stmt {type(ist).__name__}")
+                            raise BeanCompileError(f"Pallas row-block inner par unsupported stmt {type(ist).__name__}")
+                finally:
+                    in_em.indent = prev_ind
+                    in_em.active_mask_expr = prev_act
 
             _emit_inner_stmts(inner_body, None)
             if part_outs_in_par:
@@ -2531,52 +3100,133 @@ def _emit_pallas_gemm(
             contract_map=contract_map,
             extra_lines=lines,
             indent=ind,
+            warp_lut_mode="2d",
+            warp_lut_tile_off="(_pid_n * _bn)",
+            warp_lut_r_bound=par_n.bound,
+            warp_lut_tile_shape=("_bm", "_bn"),
+            active_mask_expr="_mask_mn",
         )
+        ep_wt_ctr = [0]
 
-        def _emit_ep(stmts: Sequence[Stmt], active_pred: Optional[str]) -> None:
-            for st in stmts:
-                if isinstance(st, LetStmt):
-                    vc = ep_em.emit(st.rhs)
-                    vn = ep_em._fresh(f"_ep_{st.targets[0]}")
-                    lines.append(f"{ind}{vn} = {vc}")
-                    ep_em.var_map[st.targets[0]] = vn
-                elif isinstance(st, IfStmt):
-                    cc = ep_em.emit(st.cond)
-                    cn = ep_em._fresh("_ifc")
-                    lines.append(f"{ind}{cn} = ({cc})")
-                    tp_p = cn if active_pred is None else f"jnp.logical_and({active_pred}, {cn})"
-                    sv = dict(ep_em.var_map)
-                    _emit_ep(st.then_body, tp_p)
-                    ep_em.var_map = sv
-                    if st.else_body:
-                        ep_p = f"jnp.logical_not({cn})" if active_pred is None else f"jnp.logical_and({active_pred}, jnp.logical_not({cn}))"
-                        sv2 = dict(ep_em.var_map)
-                        _emit_ep(st.else_body, ep_p)
-                        ep_em.var_map = sv2
-                elif isinstance(st, StoreStmt):
-                    vc = ep_em.emit(st.rhs)
-                    val_2d = f"jnp.broadcast_to(jnp.asarray({vc}, dtype=jnp.float32), (_bm, _bn))"
-                    eff_m = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
-                    if scatter_carry_mode and st.target in out_scatter_map:
-                        g = out_scatter_map[st.target]
-                        mdst_pad = f"_{st.target}_mdst_pad"
-                        raw_dst = ep_em.emit(st.indices[-2])
-                        # Reduce row-level predicate (shape (_bm,)) and safe destination index
-                        lines.append(f"{ind}_sc_dst_{st.target} = jnp.clip(jnp.asarray({raw_dst}, dtype=jnp.int32).reshape((_bm,)), 0, ({g.bound_expr}) - 1)")
-                        lines.append(f"{ind}_sc_ok_{st.target} = jnp.broadcast_to({eff_m}, (_bm, _bn))")
-                        lines.append(f"{ind}_sc_row_ok_{st.target} = jnp.any(_sc_ok_{st.target}, axis=1)")
-                        lines.append(f"{ind}_sc_safe_{st.target} = jnp.where(_sc_row_ok_{st.target}, _sc_dst_{st.target}, jnp.int32({mdst_pad}))")
-                        lines.append(f"{ind}_sc_cur_{st.target} = _sc_buf_{st.target}[_sc_safe_{st.target}, :]")
-                        lines.append(f"{ind}_sc_upd_{st.target} = jnp.where(_sc_ok_{st.target}, {val_2d}, _sc_cur_{st.target})")
-                        lines.append(f"{ind}_sc_buf_{st.target} = _sc_buf_{st.target}.at[_sc_safe_{st.target}, :].set(_sc_upd_{st.target})")
-                    elif scatter_carry_mode:
-                        lines.append(f"{ind}_sc_buf_{st.target} = lax.dynamic_update_slice(_sc_buf_{st.target}, {val_2d}, (_m0, 0))")
+        def _emit_ep(stmts: Sequence[Stmt], active_pred: Optional[str], cur_ind: str = ind) -> None:
+            prev_ind = ep_em.indent
+            prev_act = ep_em.active_mask_expr
+            ep_em.indent = cur_ind
+            ep_em.active_mask_expr = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
+            try:
+                for st in stmts:
+                    if isinstance(st, LetStmt):
+                        vc = ep_em.emit(st.rhs)
+                        vn = ep_em._fresh(f"_ep_{st.targets[0]}")
+                        lines.append(f"{cur_ind}{vn} = {vc}")
+                        ep_em.var_map[st.targets[0]] = vn
+                    elif isinstance(st, IfStmt):
+                        cc = ep_em.emit(st.cond)
+                        cn = ep_em._fresh("_ifc")
+                        lines.append(f"{cur_ind}{cn} = ({cc})")
+                        tp_p = cn if active_pred is None else f"jnp.logical_and({active_pred}, {cn})"
+                        sv = dict(ep_em.var_map)
+                        _emit_ep(st.then_body, tp_p, cur_ind)
+                        ep_em.var_map = sv
+                        if st.else_body:
+                            ep_p = f"jnp.logical_not({cn})" if active_pred is None else f"jnp.logical_and({active_pred}, jnp.logical_not({cn}))"
+                            sv2 = dict(ep_em.var_map)
+                            _emit_ep(st.else_body, ep_p, cur_ind)
+                            ep_em.var_map = sv2
+                    elif isinstance(st, WhileTileStmt):
+                        ep_wt_ctr[0] += 1
+                        wid = ep_wt_ctr[0]
+                        wt_iter_var = getattr(st, "iter_var", None)
+                        wt_carry_inits = list(getattr(st, "carry_inits", ()) or ())
+                        wt_carry_updates = list(getattr(st, "carry_updates", ()) or ())
+                        init_act_expr = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
+                        lines.append(f"{cur_ind}_ep_wt_act_init_{wid} = jnp.broadcast_to(jnp.asarray({init_act_expr}, dtype=jnp.bool_), (_bm, _bn))")
+                        init_parts: List[str] = [f"_ep_wt_act_init_{wid}"]
+                        body_unpack: List[str] = [f"_ep_wt_act_{wid}"]
+                        carry_names: List[Tuple[str, str]] = []
+                        for cname, cinit in wt_carry_inits:
+                            ic = ep_em.emit(cinit)
+                            ci_v = f"_ep_wt_ci_{wid}_{cname}"
+                            cv = f"_ep_wt_c_{wid}_{cname}"
+                            lines.append(f"{cur_ind}{ci_v} = jnp.broadcast_to(jnp.asarray({ic}), (_bm, _bn))")
+                            init_parts.append(ci_v)
+                            body_unpack.append(cv)
+                            carry_names.append((cname, cv))
+                        lines.append(f"{cur_ind}def _ep_wt_body_{wid}(_wt_idx_{wid}, _wt_carry_{wid}):")
+                        bind = cur_ind + "    "
+                        if len(body_unpack) == 1:
+                            lines.append(f"{bind}({body_unpack[0]},) = _wt_carry_{wid}")
+                        else:
+                            lines.append(f"{bind}{', '.join(body_unpack)} = _wt_carry_{wid}")
+                        sv = dict(ep_em.var_map)
+                        if wt_iter_var:
+                            ep_em.var_map[wt_iter_var] = f"jnp.asarray(_wt_idx_{wid}, dtype=jnp.int32)"
+                        for cname, cv in carry_names:
+                            ep_em.var_map[cname] = cv
+                        ep_em.indent = bind
+                        ep_em.active_mask_expr = f"_ep_wt_act_{wid}"
+                        cc = ep_em.emit(st.cond)
+                        lines.append(f"{bind}_ep_wt_cond_{wid} = jnp.broadcast_to(jnp.asarray({cc}, dtype=jnp.bool_), (_bm, _bn))")
+                        lines.append(f"{bind}_ep_wt_act_{wid} = jnp.logical_and(_ep_wt_act_{wid}, _ep_wt_cond_{wid})")
+                        _emit_ep(st.body, f"_ep_wt_act_{wid}", bind)
+                        ep_em.indent = bind
+                        ep_em.active_mask_expr = f"_ep_wt_act_{wid}"
+                        upd_map = dict(wt_carry_updates)
+                        nxt_pairs: List[Tuple[str, str]] = []
+                        for cname, cv in carry_names:
+                            if cname in upd_map:
+                                uc = ep_em.emit(upd_map[cname])
+                                nv = f"_ep_wt_u_{wid}_{cname}"
+                                lines.append(f"{bind}{nv} = jnp.broadcast_to(jnp.asarray({uc}, dtype={cv}.dtype), (_bm, _bn))")
+                                nxt_pairs.append((cv, nv))
+                        for cv, nv in nxt_pairs:
+                            lines.append(f"{bind}{cv} = jnp.where(_ep_wt_act_{wid}, {nv}, {cv})")
+                        ret_s = "(" + ", ".join(body_unpack) + ("," if len(body_unpack) == 1 else "") + ")"
+                        lines.append(f"{bind}return {ret_s}")
+                        ep_em.var_map = sv
+                        ep_em.indent = cur_ind
+                        ep_em.active_mask_expr = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
+                        init_s = "(" + ", ".join(init_parts) + ("," if len(init_parts) == 1 else "") + ")"
+                        lines.append(f"{cur_ind}_ep_wt_res_{wid} = lax.fori_loop(0, {int(st.max_iters)}, _ep_wt_body_{wid}, {init_s})")
+                        fin_unpack: List[str] = [f"_ep_wt_act_fin_{wid}"]
+                        for cname, _cv in carry_names:
+                            fv = f"_ep_wt_fin_{wid}_{cname}"
+                            fin_unpack.append(fv)
+                            ep_em.var_map[cname] = fv
+                        if len(fin_unpack) == 1:
+                            lines.append(f"{cur_ind}({fin_unpack[0]},) = _ep_wt_res_{wid}")
+                        else:
+                            lines.append(f"{cur_ind}{', '.join(fin_unpack)} = _ep_wt_res_{wid}")
+                    elif isinstance(st, StoreStmt):
+                        out_p = tp.output_map[st.target]
+                        vc = ep_em.emit(st.rhs)
+                        sdt = _store_src_dtype_str(out_p.dtype)
+                        zlit = _store_zero_lit(out_p.dtype)
+                        val_2d = f"jnp.broadcast_to(jnp.asarray({vc}, dtype={sdt}), (_bm, _bn))"
+                        eff_m = "_mask_mn" if active_pred is None else f"jnp.logical_and(_mask_mn, {active_pred})"
+                        if scatter_carry_mode and st.target in out_scatter_map:
+                            g = out_scatter_map[st.target]
+                            mdst_pad = f"_{st.target}_mdst_pad"
+                            raw_dst = ep_em.emit(st.indices[-2])
+                            # Reduce row-level predicate (shape (_bm,)) and safe destination index
+                            lines.append(f"{cur_ind}_sc_dst_{st.target} = jnp.clip(jnp.asarray({raw_dst}, dtype=jnp.int32).reshape((_bm,)), 0, ({g.bound_expr}) - 1)")
+                            lines.append(f"{cur_ind}_sc_ok_{st.target} = jnp.broadcast_to({eff_m}, (_bm, _bn))")
+                            lines.append(f"{cur_ind}_sc_row_ok_{st.target} = jnp.any(_sc_ok_{st.target}, axis=1)")
+                            lines.append(f"{cur_ind}_sc_safe_{st.target} = jnp.where(_sc_row_ok_{st.target}, _sc_dst_{st.target}, jnp.int32({mdst_pad}))")
+                            lines.append(f"{cur_ind}_sc_cur_{st.target} = _sc_buf_{st.target}[_sc_safe_{st.target}, :]")
+                            lines.append(f"{cur_ind}_sc_upd_{st.target} = jnp.where(_sc_ok_{st.target}, jnp.asarray({val_2d}, dtype=jnp.float32), _sc_cur_{st.target})")
+                            lines.append(f"{cur_ind}_sc_buf_{st.target} = _sc_buf_{st.target}.at[_sc_safe_{st.target}, :].set(_sc_upd_{st.target})")
+                        elif scatter_carry_mode:
+                            lines.append(f"{cur_ind}_sc_buf_{st.target} = lax.dynamic_update_slice(_sc_buf_{st.target}, jnp.asarray({val_2d}, dtype=jnp.float32), (_m0, 0))")
+                        else:
+                            if active_pred is not None:
+                                val_2d = f"jnp.where({eff_m}, {val_2d}, {zlit})"
+                            lines.append(f"{cur_ind}{st.target}_ref[...] = _bean_store_cast({val_2d}, {st.target}_ref.dtype)")
                     else:
-                        if active_pred is not None:
-                            val_2d = f"jnp.where({eff_m}, {val_2d}, jnp.float32(0.0))"
-                        lines.append(f"{ind}{st.target}_ref[...] = _bean_store_cast({val_2d}, {st.target}_ref.dtype)")
-                else:
-                    raise BeanCompileError(f"Pallas GEMM epilogue unsupported stmt {type(st).__name__}")
+                        raise BeanCompileError(f"Pallas GEMM epilogue unsupported stmt {type(st).__name__}")
+            finally:
+                ep_em.indent = prev_ind
+                ep_em.active_mask_expr = prev_act
 
         _emit_ep(cls.body_stmts, None)
 

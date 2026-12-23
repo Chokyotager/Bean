@@ -706,6 +706,11 @@ def _collect_prog_int_vars(tp: TypedProgram) -> Set[str]:
                 ivs.add(st.var)
                 walk(st.body)
             elif isinstance(st, WhileTileStmt):
+                if st.iter_var is not None:
+                    ivs.add(st.iter_var)
+                for cn, ce in st.carry_inits:
+                    if _is_int_expr(ce, tp, ivs):
+                        ivs.add(cn)
                 walk(st.body)
             elif isinstance(st, IfStmt):
                 walk(st.then_body)
@@ -721,19 +726,549 @@ def _collect_prog_int_vars(tp: TypedProgram) -> Set[str]:
     return ivs
 
 
-def _make_while_tile_kloop(node_id: str, kcond: KExpr, max_iters: int, kbody: List[KStmt]) -> KLoop:
+def _expr_has_warp_lut(e: Expr) -> bool:
+    if isinstance(e, BitOpExpr):
+        return e.op == "warp_lut" or any(_expr_has_warp_lut(a) for a in e.args)
+    if isinstance(e, UnaryOp):
+        return _expr_has_warp_lut(e.arg)
+    if isinstance(e, BinOp):
+        return _expr_has_warp_lut(e.lhs) or _expr_has_warp_lut(e.rhs)
+    if isinstance(e, MaskExpr):
+        return _expr_has_warp_lut(e.cond) or _expr_has_warp_lut(e.true_val) or _expr_has_warp_lut(e.false_val)
+    if isinstance(e, ClampExpr):
+        return _expr_has_warp_lut(e.expr) or _expr_has_warp_lut(e.lo) or _expr_has_warp_lut(e.hi)
+    if isinstance(e, LetExpr):
+        return any(_expr_has_warp_lut(st.rhs) for st in e.stmts) or _expr_has_warp_lut(e.result)
+    if isinstance(e, IndexExpr):
+        return any(_expr_has_warp_lut(ix) for ix in e.indices if ix is not None)
+    if isinstance(e, GatherExpr):
+        return any(_expr_has_warp_lut(ix) for ix in e.indices)
+    if isinstance(e, SafeIdxExpr):
+        return _expr_has_warp_lut(e.expr)
+    if isinstance(e, RandExpr):
+        return _expr_has_warp_lut(e.seed) or _expr_has_warp_lut(e.stream) or _expr_has_warp_lut(e.step)
+    if isinstance(e, PopOpExpr):
+        return e.arg is not None and _expr_has_warp_lut(e.arg)
+    if isinstance(e, (ContractExpr, OuterExpr)):
+        return _expr_has_warp_lut(e.lhs) or _expr_has_warp_lut(e.rhs)
+    if isinstance(e, SortExpr):
+        return _expr_has_warp_lut(e.expr)
+    if isinstance(e, OracleCallExpr):
+        return _expr_has_warp_lut(e.arg)
+    if isinstance(e, TupleExpr):
+        return any(_expr_has_warp_lut(el) for el in e.elems)
+    if isinstance(e, (TileFoldExpr, ScanFoldExpr)):
+        return (
+            _stmts_has_warp_lut(e.body_stmts)
+            or _expr_has_warp_lut(e.result)
+            or (isinstance(e, ScanFoldExpr) and e.reset_cond is not None and _expr_has_warp_lut(e.reset_cond))
+        )
+    return False
+
+
+def _stmts_has_warp_lut(stmts: Sequence[Stmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, LetStmt) and _expr_has_warp_lut(st.rhs):
+            return True
+        if isinstance(st, StoreStmt):
+            if any(_expr_has_warp_lut(ix) for ix in st.indices) or _expr_has_warp_lut(st.rhs):
+                return True
+        if isinstance(st, (ParStmt, ForStmt)) and _stmts_has_warp_lut(st.body):
+            return True
+        if isinstance(st, IfStmt):
+            if _expr_has_warp_lut(st.cond) or _stmts_has_warp_lut(st.then_body) or _stmts_has_warp_lut(st.else_body):
+                return True
+        if isinstance(st, WhileTileStmt):
+            if (
+                _expr_has_warp_lut(st.cond)
+                or any(_expr_has_warp_lut(ce) for _, ce in st.carry_inits)
+                or any(_expr_has_warp_lut(ue) for _, ue in st.carry_updates)
+                or _stmts_has_warp_lut(st.body)
+            ):
+                return True
+    return False
+
+
+def _has_nested_par_with_warp_lut(stmts: Sequence[Stmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, ParStmt):
+            if _stmts_has_warp_lut(st.body):
+                return True
+        elif isinstance(st, ForStmt):
+            if _has_nested_par_with_warp_lut(st.body):
+                return True
+        elif isinstance(st, IfStmt):
+            if _has_nested_par_with_warp_lut(st.then_body) or _has_nested_par_with_warp_lut(st.else_body):
+                return True
+        elif isinstance(st, WhileTileStmt):
+            if _has_nested_par_with_warp_lut(st.body):
+                return True
+    return False
+
+
+def _make_while_tile_kloop(
+    node_id: str,
+    kcond: KExpr,
+    max_iters: int,
+    kbody: List[KStmt],
+    *,
+    loop_var: Optional[str] = None,
+) -> KLoop:
     brk_guard = KIf(
         KUnOp("!", kcond),
         uniformity="laneVarying",
         then_body=[KAssign(KVar("__bean_break"), KLit(1, "i32"))],
     )
     return KLoop(
-        var=f"__wt_{node_id}",
+        var=loop_var if loop_var is not None else f"__wt_{node_id}",
         start=KLit(0, "i32"),
         end=KLit(int(max_iters), "i32"),
         step=KLit(1, "i32"),
         body=[brk_guard] + list(kbody),
     )
+
+
+def _lower_while_tile_kstmts(
+    st: WhileTileStmt,
+    tp: TypedProgram,
+    vmap: Dict[str, KExpr],
+    int_vars: Set[str],
+    lower_expr_fn,
+    lower_int_expr_fn,
+    lower_body_fn,
+    *,
+    lane_tag: str = "",
+) -> List[KStmt]:
+    """Lower `WhileTileStmt` (including optional `iter_var` and register-carried `carry_inits`/`carry_updates`)
+    purely to scalar registers with zero HBM state traffic."""
+    out: List[KStmt] = []
+    wt_var = f"__wt_{st.node_id}{lane_tag}"
+    inner_vmap = dict(vmap)
+    inner_ivs = set(int_vars)
+    if st.iter_var is not None:
+        inner_vmap[st.iter_var] = KVar(wt_var)
+        inner_ivs.add(st.iter_var)
+
+    carry_specs: List[Tuple[str, str, str]] = []
+    for cn, ce in st.carry_inits:
+        ct = _infer_ml_scalar_dtype(ce, tp, int_vars=int_vars)
+        c_kname = f"{cn}{lane_tag}"
+        kinit = lower_int_expr_fn(ce, vmap, int_vars) if ct in ("i32", "u32") else lower_expr_fn(ce, vmap, int_vars)
+        out.append(KDeclScalar(c_kname, ct, kinit))
+        if lane_tag:
+            inner_vmap[cn] = KVar(c_kname)
+            vmap[cn] = KVar(c_kname)
+        if ct in ("i32", "u32"):
+            inner_ivs.add(cn)
+            int_vars.add(cn)
+        carry_specs.append((cn, c_kname, ct))
+
+    kcond = lower_expr_fn(st.cond, inner_vmap, inner_ivs)
+    body_vmap = dict(inner_vmap)
+    body_ivs = set(inner_ivs)
+    kbody = lower_body_fn(st.body, body_vmap, body_ivs)
+
+    if st.carry_updates:
+        tmp_names: List[Tuple[str, str]] = []
+        for idx_c, ((cn, c_kname, ct), (_, ue)) in enumerate(zip(carry_specs, st.carry_updates)):
+            tmp_n = f"_wt_next_{st.node_id}_{idx_c}_{cn}{lane_tag}"
+            kupd = (
+                lower_int_expr_fn(ue, body_vmap, body_ivs)
+                if ct in ("i32", "u32")
+                else lower_expr_fn(ue, body_vmap, body_ivs)
+            )
+            kbody.append(KDeclScalar(tmp_n, ct, kupd))
+            tmp_names.append((c_kname, tmp_n))
+        for c_kname, tmp_n in tmp_names:
+            kbody.append(KAssign(KVar(c_kname), KVar(tmp_n)))
+
+    out.append(_make_while_tile_kloop(st.node_id, kcond, st.max_iters, kbody, loop_var=wt_var))
+    return out
+
+
+def _lower_cpu_warp_lut_par(
+    par_var: str,
+    par_bound: str,
+    stmts: List[Stmt],
+    tp: TypedProgram,
+    *,
+    ns: Optional[_NonScalarEnv] = None,
+    local_arr_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
+    is_omp: bool = False,
+    omp_threads: int = 1,
+    write_map_override: Optional[Dict[str, Param]] = None,
+    int_vars_init: Optional[Set[str]] = None,
+) -> List[KStmt]:
+    """Lower an innermost CPU `ParStmt` containing `warp_lut` in 32-lane logical-warp tiles
+    with lockstep array evaluation and per-iteration active tracking inside `WhileTileStmt`."""
+    write_map = write_map_override if write_map_override is not None else tp.output_map
+    cur_ns = ns.copy() if ns is not None else _NonScalarEnv()
+    arr_sub = local_arr_subst or {}
+    base_ivs = set(int_vars_init) if int_vars_init is not None else _collect_prog_int_vars(tp)
+    base_ivs.add(par_var)
+    uid = [0]
+
+    def fresh(prefix: str) -> str:
+        k = uid[0]
+        uid[0] += 1
+        return f"{prefix}_{k}"
+
+    wb_var = fresh("_wb")
+    wlen_var = fresh("_wlen")
+    wl_var = fresh("_wl")
+    init_act_arr = fresh("_wlut_act")
+
+    def _extract_warp_luts(
+        e: Expr,
+        lane_vmap: Dict[str, KExpr],
+        lane_ivs: Set[str],
+        act_arr: str,
+        out_stmts: List[KStmt],
+    ) -> Expr:
+        if not _expr_has_warp_lut(e):
+            return e
+        if isinstance(e, BitOpExpr) and e.op == "warp_lut":
+            val_e = _extract_warp_luts(e.args[0], lane_vmap, lane_ivs, act_arr, out_stmts)
+            lane_e = _extract_warp_luts(e.args[1], lane_vmap, lane_ivs, act_arr, out_stmts)
+            is_int_v = _is_int_expr(val_e, tp, lane_ivs)
+            vdt = "u32" if is_int_v else "f32"
+            v_arr = fresh("_wlut_v")
+            o_arr = fresh("_wlut_out")
+            src_v = fresh("_wsrc")
+            out_stmts.append(KDeclArray(v_arr, vdt, [32]))
+            out_stmts.append(KDeclArray(o_arr, vdt, [32]))
+            # Pass 1: evaluate `val_e` across all active lanes in the 32-lane logical warp
+            kval = (
+                _lower_int_expr(val_e, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+                if is_int_v
+                else _lower_expr(val_e, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+            )
+            out_stmts.append(KLoop(
+                var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                body=[KIf(
+                    KArrayRef(act_arr, [KVar(wl_var)]),
+                    uniformity="laneVarying",
+                    then_body=[KAssign(KArrayRef(v_arr, [KVar(wl_var)]), kval)],
+                )],
+            ))
+            # Pass 2: active-mask + tail-checked shuffle from lane `src = lane & 31`
+            klane = _lower_int_expr(lane_e, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+            src_ok = KBinOp(
+                "&&",
+                KBinOp("<", KVar(src_v), KVar(wlen_var)),
+                KArrayRef(act_arr, [KVar(src_v)]),
+            )
+            picked_expr = KSelect(
+                src_ok,
+                KArrayRef(v_arr, [KVar(src_v)]),
+                KArrayRef(v_arr, [KVar(wl_var)]),
+            )
+            out_stmts.append(KLoop(
+                var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                body=[KIf(
+                    KArrayRef(act_arr, [KVar(wl_var)]),
+                    uniformity="laneVarying",
+                    then_body=[
+                        KDeclScalar(src_v, "i32", KBinOp("&", klane, KLit(31, "i32"))),
+                        KAssign(KArrayRef(o_arr, [KVar(wl_var)]), picked_expr),
+                    ],
+                )],
+            ))
+            tmp_sym = fresh("__wl_res")
+            lane_vmap[tmp_sym] = KArrayRef(o_arr, [KVar(wl_var)])
+            if is_int_v:
+                lane_ivs.add(tmp_sym)
+            return VarRef(tmp_sym)
+
+        if isinstance(e, UnaryOp):
+            return UnaryOp(e.op, _extract_warp_luts(e.arg, lane_vmap, lane_ivs, act_arr, out_stmts))
+        if isinstance(e, BinOp):
+            return BinOp(
+                e.op,
+                _extract_warp_luts(e.lhs, lane_vmap, lane_ivs, act_arr, out_stmts),
+                _extract_warp_luts(e.rhs, lane_vmap, lane_ivs, act_arr, out_stmts),
+            )
+        if isinstance(e, BitOpExpr):
+            return BitOpExpr(e.op, [_extract_warp_luts(a, lane_vmap, lane_ivs, act_arr, out_stmts) for a in e.args])
+        if isinstance(e, MaskExpr):
+            return MaskExpr(
+                _extract_warp_luts(e.cond, lane_vmap, lane_ivs, act_arr, out_stmts),
+                _extract_warp_luts(e.true_val, lane_vmap, lane_ivs, act_arr, out_stmts),
+                _extract_warp_luts(e.false_val, lane_vmap, lane_ivs, act_arr, out_stmts),
+            )
+        if isinstance(e, ClampExpr):
+            return ClampExpr(
+                _extract_warp_luts(e.expr, lane_vmap, lane_ivs, act_arr, out_stmts),
+                _extract_warp_luts(e.lo, lane_vmap, lane_ivs, act_arr, out_stmts),
+                _extract_warp_luts(e.hi, lane_vmap, lane_ivs, act_arr, out_stmts),
+            )
+        if isinstance(e, IndexExpr):
+            return IndexExpr(
+                e.tensor,
+                [None if ix is None else _extract_warp_luts(ix, lane_vmap, lane_ivs, act_arr, out_stmts) for ix in e.indices],
+                e.transposed,
+            )
+        if isinstance(e, GatherExpr):
+            return GatherExpr(e.tensor, [_extract_warp_luts(ix, lane_vmap, lane_ivs, act_arr, out_stmts) for ix in e.indices])
+        if isinstance(e, SafeIdxExpr):
+            return SafeIdxExpr(e.op, _extract_warp_luts(e.expr, lane_vmap, lane_ivs, act_arr, out_stmts), e.bound_dim)
+        if isinstance(e, RandExpr):
+            return RandExpr(
+                e.op,
+                _extract_warp_luts(e.seed, lane_vmap, lane_ivs, act_arr, out_stmts),
+                _extract_warp_luts(e.stream, lane_vmap, lane_ivs, act_arr, out_stmts),
+                _extract_warp_luts(e.step, lane_vmap, lane_ivs, act_arr, out_stmts),
+                e.bound_dim,
+            )
+        if isinstance(e, PopOpExpr):
+            return PopOpExpr(
+                e.op, e.tensor,
+                None if e.arg is None else _extract_warp_luts(e.arg, lane_vmap, lane_ivs, act_arr, out_stmts),
+            )
+        if isinstance(e, LetExpr):
+            l_vmap = dict(lane_vmap)
+            l_ivs = set(lane_ivs)
+            for lst in e.stmts:
+                lrhs = _extract_warp_luts(lst.rhs, l_vmap, l_ivs, act_arr, out_stmts)
+                ldt = _infer_ml_scalar_dtype(lrhs, tp, int_vars=l_ivs)
+                larr = fresh(f"_wlv_{lst.targets[0]}")
+                out_stmts.append(KDeclArray(larr, ldt, [32]))
+                klv = (
+                    _lower_int_expr(lrhs, tp, l_vmap, {}, False, arr_sub, l_ivs)
+                    if ldt in ("i32", "u32")
+                    else _lower_expr(lrhs, tp, l_vmap, {}, False, arr_sub, l_ivs)
+                )
+                out_stmts.append(KLoop(
+                    var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                    body=[KIf(KArrayRef(act_arr, [KVar(wl_var)]), uniformity="laneVarying", then_body=[
+                        KAssign(KArrayRef(larr, [KVar(wl_var)]), klv)
+                    ])],
+                ))
+                l_vmap[lst.targets[0]] = KArrayRef(larr, [KVar(wl_var)])
+                if ldt in ("i32", "u32"):
+                    l_ivs.add(lst.targets[0])
+            res_e = _extract_warp_luts(e.result, l_vmap, l_ivs, act_arr, out_stmts)
+            rdt = _infer_ml_scalar_dtype(res_e, tp, int_vars=l_ivs)
+            rarr = fresh("_wle_res")
+            out_stmts.append(KDeclArray(rarr, rdt, [32]))
+            krv = (
+                _lower_int_expr(res_e, tp, l_vmap, {}, False, arr_sub, l_ivs)
+                if rdt in ("i32", "u32")
+                else _lower_expr(res_e, tp, l_vmap, {}, False, arr_sub, l_ivs)
+            )
+            out_stmts.append(KLoop(
+                var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                body=[KIf(KArrayRef(act_arr, [KVar(wl_var)]), uniformity="laneVarying", then_body=[
+                    KAssign(KArrayRef(rarr, [KVar(wl_var)]), krv)
+                ])],
+            ))
+            rsym = fresh("__wle_sym")
+            lane_vmap[rsym] = KArrayRef(rarr, [KVar(wl_var)])
+            if rdt in ("i32", "u32"):
+                lane_ivs.add(rsym)
+            return VarRef(rsym)
+        return e
+
+    def _lower_warp_stmts(
+        sts: List[Stmt],
+        lane_vmap: Dict[str, KExpr],
+        lane_ivs: Set[str],
+        act_arr: str,
+        st_ns: _NonScalarEnv,
+    ) -> List[KStmt]:
+        out: List[KStmt] = []
+        for st in sts:
+            if isinstance(st, LetStmt):
+                if _bind_nonscalar_let(st.targets[0], st.rhs, tp, st_ns):
+                    continue
+                rhs_res = _resolve_nonscalar_expr(st.rhs, tp, st_ns)
+                rhs_ex = _extract_warp_luts(rhs_res, lane_vmap, lane_ivs, act_arr, out)
+                dt = _infer_ml_scalar_dtype(rhs_ex, tp, int_vars=lane_ivs)
+                arr_nm = fresh(f"_wv_{st.targets[0]}")
+                out.append(KDeclArray(arr_nm, dt, [32]))
+                krhs = (
+                    _lower_int_expr(rhs_ex, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+                    if dt in ("i32", "u32")
+                    else _lower_expr(rhs_ex, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+                )
+                out.append(KLoop(
+                    var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                    body=[KIf(
+                        KArrayRef(act_arr, [KVar(wl_var)]),
+                        uniformity="laneVarying",
+                        then_body=[KAssign(KArrayRef(arr_nm, [KVar(wl_var)]), krhs)],
+                    )],
+                ))
+                lane_vmap[st.targets[0]] = KArrayRef(arr_nm, [KVar(wl_var)])
+                if dt in ("i32", "u32"):
+                    lane_ivs.add(st.targets[0])
+            elif isinstance(st, StoreStmt):
+                op = write_map[st.target]
+                idx_exs = [
+                    _extract_warp_luts(_resolve_nonscalar_expr(ix, tp, st_ns), lane_vmap, lane_ivs, act_arr, out)
+                    for ix in st.indices
+                ]
+                rhs_ex = _extract_warp_luts(_resolve_nonscalar_expr(st.rhs, tp, st_ns), lane_vmap, lane_ivs, act_arr, out)
+                kidxs = [_lower_index_expr(ix, tp, lane_vmap, {}, False, arr_sub, lane_ivs) for ix in idx_exs]
+                kval = (
+                    _lower_int_expr(rhs_ex, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+                    if op.dtype in ("i32", "u32") and (_is_int_expr(rhs_ex, tp, lane_ivs) or _exact_i32_lit(rhs_ex) is not None)
+                    else _lower_expr(rhs_ex, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+                )
+                out.append(KLoop(
+                    var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                    body=[KIf(
+                        KArrayRef(act_arr, [KVar(wl_var)]),
+                        uniformity="laneVarying",
+                        then_body=[KStoreGmem(
+                            tensor=st.target, offset_u64=_u64_offset(op.shape, kidxs),
+                            val=kval, dtype=op.dtype, is_atomic=st.is_atomic,
+                            ownership=OutputOwnership("row_1d_threads", 32, 1, 1, 32, st.is_atomic),
+                        )],
+                    )],
+                ))
+            elif isinstance(st, IfStmt):
+                cond_ex = _extract_warp_luts(_resolve_nonscalar_expr(st.cond, tp, st_ns), lane_vmap, lane_ivs, act_arr, out)
+                kcond = _lower_expr(cond_ex, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+                t_act = fresh("_wact_t")
+                e_act = fresh("_wact_e")
+                c_tmp = fresh("_wc")
+                out.append(KDeclArray(t_act, "bool", [32]))
+                if st.else_body:
+                    out.append(KDeclArray(e_act, "bool", [32]))
+                split_body: List[KStmt] = [
+                    KDeclScalar(c_tmp, "bool", KBinOp("&&", KArrayRef(act_arr, [KVar(wl_var)]), kcond)),
+                    KAssign(KArrayRef(t_act, [KVar(wl_var)]), KVar(c_tmp)),
+                ]
+                if st.else_body:
+                    split_body.append(KAssign(
+                        KArrayRef(e_act, [KVar(wl_var)]),
+                        KBinOp("&&", KArrayRef(act_arr, [KVar(wl_var)]), KUnOp("!", KVar(c_tmp))),
+                    ))
+                out.append(KLoop(var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"), body=split_body))
+                out.extend(_lower_warp_stmts(st.then_body, dict(lane_vmap), set(lane_ivs), t_act, st_ns.copy()))
+                if st.else_body:
+                    out.extend(_lower_warp_stmts(st.else_body, dict(lane_vmap), set(lane_ivs), e_act, st_ns.copy()))
+            elif isinstance(st, ForStmt):
+                b_expr: KExpr = KLit(int(st.bound), "i32") if st.bound.isdigit() else KVar(st.bound)
+                f_vmap = dict(lane_vmap)
+                f_ivs = set(lane_ivs) | {st.var}
+                f_body = _lower_warp_stmts(st.body, f_vmap, f_ivs, act_arr, st_ns.copy())
+                out.append(KLoop(var=st.var, start=KLit(0, "i32"), end=b_expr, step=KLit(1, "i32"), body=f_body))
+            elif isinstance(st, WhileTileStmt):
+                # 1. Initialize carry arrays across active lanes before loop (surviving after loop!)
+                carry_arrs: List[Tuple[str, str, str]] = []
+                for cn, ce in st.carry_inits:
+                    ce_ex = _extract_warp_luts(_resolve_nonscalar_expr(ce, tp, st_ns), lane_vmap, lane_ivs, act_arr, out)
+                    ct = _infer_ml_scalar_dtype(ce_ex, tp, int_vars=lane_ivs)
+                    carr = fresh(f"_wcarry_{cn}")
+                    out.append(KDeclArray(carr, ct, [32]))
+                    kinit = (
+                        _lower_int_expr(ce_ex, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+                        if ct in ("i32", "u32")
+                        else _lower_expr(ce_ex, tp, lane_vmap, {}, False, arr_sub, lane_ivs)
+                    )
+                    out.append(KLoop(
+                        var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                        body=[KIf(KArrayRef(act_arr, [KVar(wl_var)]), uniformity="laneVarying", then_body=[
+                            KAssign(KArrayRef(carr, [KVar(wl_var)]), kinit)
+                        ])],
+                    ))
+                    lane_vmap[cn] = KArrayRef(carr, [KVar(wl_var)])
+                    if ct in ("i32", "u32"):
+                        lane_ivs.add(cn)
+                    carry_arrs.append((cn, carr, ct))
+
+                # 2. Initialize monotonic per-lane active mask `_wt_act[32]`
+                wt_act = fresh("_wlut_wt_act")
+                out.append(KDeclArray(wt_act, "bool", [32]))
+                out.append(KLoop(
+                    var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                    body=[KAssign(KArrayRef(wt_act, [KVar(wl_var)]), KArrayRef(act_arr, [KVar(wl_var)]))],
+                ))
+
+                wt_var = fresh(f"__wt_{st.node_id}")
+                w_vmap = dict(lane_vmap)
+                w_ivs = set(lane_ivs)
+                if st.iter_var is not None:
+                    w_vmap[st.iter_var] = KVar(wt_var)
+                    w_ivs.add(st.iter_var)
+
+                loop_body: List[KStmt] = []
+                cond_ex = _extract_warp_luts(_resolve_nonscalar_expr(st.cond, tp, st_ns), w_vmap, w_ivs, wt_act, loop_body)
+                kcond = _lower_expr(cond_ex, tp, w_vmap, {}, False, arr_sub, w_ivs)
+                any_v = fresh("_wt_any")
+                loop_body.append(KDeclScalar(any_v, "bool", KLit(False, "bool")))
+                loop_body.append(KLoop(
+                    var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                    body=[KIf(
+                        KArrayRef(wt_act, [KVar(wl_var)]),
+                        uniformity="laneVarying",
+                        then_body=[KIf(
+                            kcond,
+                            uniformity="laneVarying",
+                            then_body=[KAssign(KVar(any_v), KLit(True, "bool"))],
+                            else_body=[KAssign(KArrayRef(wt_act, [KVar(wl_var)]), KLit(False, "bool"))],
+                        )],
+                    )],
+                ))
+                loop_body.append(KIf(
+                    KUnOp("!", KVar(any_v)),
+                    uniformity="ctaUniform",
+                    then_body=[KAssign(KVar("__bean_break"), KLit(1, "i32"))],
+                ))
+                loop_body.extend(_lower_warp_stmts(st.body, w_vmap, w_ivs, wt_act, st_ns.copy()))
+                if st.carry_updates:
+                    nxt_arrs: List[Tuple[str, str]] = []
+                    for (cn, carr, ct), (_, ue) in zip(carry_arrs, st.carry_updates):
+                        ue_ex = _extract_warp_luts(_resolve_nonscalar_expr(ue, tp, st_ns), w_vmap, w_ivs, wt_act, loop_body)
+                        narr = fresh(f"_wnxt_{cn}")
+                        loop_body.append(KDeclArray(narr, ct, [32]))
+                        kupd = (
+                            _lower_int_expr(ue_ex, tp, w_vmap, {}, False, arr_sub, w_ivs)
+                            if ct in ("i32", "u32")
+                            else _lower_expr(ue_ex, tp, w_vmap, {}, False, arr_sub, w_ivs)
+                        )
+                        loop_body.append(KLoop(
+                            var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                            body=[KIf(KArrayRef(wt_act, [KVar(wl_var)]), uniformity="laneVarying", then_body=[
+                                KAssign(KArrayRef(narr, [KVar(wl_var)]), kupd)
+                            ])],
+                        ))
+                        nxt_arrs.append((carr, narr))
+                    copy_body = [
+                        KAssign(KArrayRef(carr, [KVar(wl_var)]), KArrayRef(narr, [KVar(wl_var)]))
+                        for carr, narr in nxt_arrs
+                    ]
+                    loop_body.append(KLoop(
+                        var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+                        body=[KIf(KArrayRef(wt_act, [KVar(wl_var)]), uniformity="laneVarying", then_body=copy_body)],
+                    ))
+                out.append(KLoop(
+                    var=wt_var, start=KLit(0, "i32"), end=KLit(int(st.max_iters), "i32"),
+                    step=KLit(1, "i32"), body=loop_body,
+                ))
+            else:
+                raise BeanCompileError(f"CPU warp_lut lowering unsupported stmt {type(st).__name__}")
+        return out
+
+    bound_k: KExpr = KLit(int(par_bound), "i32") if par_bound.isdigit() else KVar(par_bound)
+    rem_k = KBinOp("-", bound_k, KVar(wb_var))
+    wlen_init = KSelect(KBinOp("<", rem_k, KLit(32, "i32")), rem_k, KLit(32, "i32"))
+    tile_body: List[KStmt] = [
+        KDeclScalar(wlen_var, "i32", wlen_init),
+        KDeclArray(init_act_arr, "bool", [32]),
+        KLoop(
+            var=wl_var, start=KLit(0, "i32"), end=KVar(wlen_var), step=KLit(1, "i32"),
+            body=[KAssign(KArrayRef(init_act_arr, [KVar(wl_var)]), KLit(True, "bool"))],
+        ),
+    ]
+    init_vmap: Dict[str, KExpr] = {par_var: KBinOp("+", KVar(wb_var), KVar(wl_var))}
+    tile_body.extend(_lower_warp_stmts(stmts, init_vmap, base_ivs, init_act_arr, cur_ns))
+    return [KLoop(
+        var=wb_var, start=KLit(0, "i32"), end=bound_k, step=KLit(32, "i32"),
+        body=tile_body, is_omp=is_omp, omp_threads=omp_threads,
+    )]
 
 
 def _lower_int_expr(
@@ -1664,8 +2199,15 @@ def _collect_bound_var_names(stmts: Sequence[Stmt], out: Set[str]) -> None:
             out.add(st.var)
             _collect_bound_var_names(st.body, out)
         elif isinstance(st, WhileTileStmt):
+            if st.iter_var is not None:
+                out.add(st.iter_var)
+            for cn, ce in st.carry_inits:
+                out.add(cn)
+                _collect_bound_var_names_expr(ce, out)
             _collect_bound_var_names_expr(st.cond, out)
             _collect_bound_var_names(st.body, out)
+            for _, ue in st.carry_updates:
+                _collect_bound_var_names_expr(ue, out)
         elif isinstance(st, IfStmt):
             _collect_bound_var_names_expr(st.cond, out)
             _collect_bound_var_names(st.then_body, out)
@@ -1759,7 +2301,15 @@ def _rename_stmts_vars(stmts: Sequence[Stmt], rmap: Dict[str, str]) -> List[Stmt
         elif isinstance(st, IfStmt):
             out.append(IfStmt(st.node_id, _rename_expr_vars(st.cond, rmap), _rename_stmts_vars(st.then_body, rmap), _rename_stmts_vars(st.else_body, rmap)))
         elif isinstance(st, WhileTileStmt):
-            out.append(WhileTileStmt(st.node_id, _rename_expr_vars(st.cond, rmap), st.max_iters, _rename_stmts_vars(st.body, rmap)))
+            out.append(WhileTileStmt(
+                st.node_id,
+                _rename_expr_vars(st.cond, rmap),
+                st.max_iters,
+                _rename_stmts_vars(st.body, rmap),
+                iter_var=None if st.iter_var is None else rmap.get(st.iter_var, st.iter_var),
+                carry_inits=[(rmap.get(cn, cn), _rename_expr_vars(ce, rmap)) for cn, ce in st.carry_inits],
+                carry_updates=[(rmap.get(un, un), _rename_expr_vars(ue, rmap)) for un, ue in st.carry_updates],
+            ))
         else:
             out.append(st)
     return out
@@ -1814,7 +2364,21 @@ def _has_any_shadow(stmts: Sequence[Stmt], outer_visible: Optional[Set[str]] = N
             if _expr_has_shadow(st.cond, seen) or _has_any_shadow(st.then_body, seen) or _has_any_shadow(st.else_body, seen):
                 return True
         elif isinstance(st, WhileTileStmt):
-            if _expr_has_shadow(st.cond, seen) or _has_any_shadow(st.body, seen):
+            wseen = set(seen)
+            if st.iter_var is not None:
+                if st.iter_var in wseen:
+                    return True
+                wseen.add(st.iter_var)
+            for cn, ce in st.carry_inits:
+                if _expr_has_shadow(ce, seen) or cn in wseen:
+                    return True
+                wseen.add(cn)
+                seen.add(cn)
+            if (
+                _expr_has_shadow(st.cond, wseen)
+                or _has_any_shadow(st.body, wseen)
+                or any(_expr_has_shadow(ue, wseen) for _, ue in st.carry_updates)
+            ):
                 return True
     return False
 
@@ -1919,11 +2483,54 @@ def _uniquify_scope_shadows(
                 _uniquify_scope_shadows(st.else_body, cur_map, taken, vis),
             ))
         elif isinstance(st, WhileTileStmt):
+            new_inits_u: List[Tuple[str, Expr]] = []
+            wmap = dict(cur_map)
+            wvis = set(vis)
+            new_iv: Optional[str] = None
+            if st.iter_var is not None:
+                if st.iter_var in wvis:
+                    cand = f"{st.iter_var}_s1"
+                    k = 2
+                    while cand in taken:
+                        cand = f"{st.iter_var}_s{k}"
+                        k += 1
+                    taken.add(cand)
+                    wmap[st.iter_var] = cand
+                    wvis.add(cand)
+                    new_iv = cand
+                else:
+                    wvis.add(st.iter_var)
+                    new_iv = st.iter_var
+            new_cnames_u: List[str] = []
+            for cn, ce in st.carry_inits:
+                nce = _uniquify_expr_shadows(ce, cur_map, taken, vis)
+                if cn in wvis:
+                    cand = f"{cn}_s1"
+                    k = 2
+                    while cand in taken:
+                        cand = f"{cn}_s{k}"
+                        k += 1
+                    taken.add(cand)
+                    cur_map[cn] = cand
+                    wmap[cn] = cand
+                    vis.add(cand)
+                    wvis.add(cand)
+                    new_cnames_u.append(cand)
+                    new_inits_u.append((cand, nce))
+                else:
+                    vis.add(cn)
+                    wvis.add(cn)
+                    new_cnames_u.append(cn)
+                    new_inits_u.append((cn, nce))
+            new_cond_u = _uniquify_expr_shadows(st.cond, wmap, taken, wvis)
+            new_body_u = _uniquify_scope_shadows(st.body, wmap, taken, wvis)
+            new_upds_u = [
+                (ncn, _uniquify_expr_shadows(ue, wmap, taken, wvis))
+                for (_, ue), ncn in zip(st.carry_updates, new_cnames_u)
+            ]
             out.append(WhileTileStmt(
-                st.node_id,
-                _uniquify_expr_shadows(st.cond, cur_map, taken, vis),
-                st.max_iters,
-                _uniquify_scope_shadows(st.body, cur_map, taken, vis),
+                st.node_id, new_cond_u, st.max_iters, new_body_u,
+                iter_var=new_iv, carry_inits=new_inits_u, carry_updates=new_upds_u,
             ))
         else:
             out.append(st)
@@ -2772,7 +3379,7 @@ def _lower_row_block(
             # Filter to vectorisable dtypes (multi-input/multi-output with mixed non-vec i32 indices stays safe!)
             vec_in_acc = [a for a in in_1d_acc if _can_vec_width(tp, [a], ew_vw)]
             vec_out_acc = [a for a in out_1d_acc if _can_vec_width(tp, [a], ew_vw)]
-            has_wt_1d = any(isinstance(st_w, (WhileTileStmt, IfStmt)) for st_w in inner_body)
+            has_wt_1d = any(isinstance(st_w, (WhileTileStmt, IfStmt)) for st_w in inner_body) or _stmts_has_warp_lut(inner_body)
             can_vec_1d = (
                 not has_wt_1d
                 and ew_vw in (2, 4, 8, 16)
@@ -2787,41 +3394,54 @@ def _lower_row_block(
                 vec_subst: Optional[Dict[Tuple[str, Tuple[str, ...]], KExpr]] = None,
                 collect_store: Optional[Dict[Tuple[str, Tuple[str, ...]], List[KExpr]]] = None,
                 lane_tag: str = "",
+                ivs_in: Optional[Set[str]] = None,
             ) -> List[KStmt]:
                 sub: List[KStmt] = []
                 lvmap = dict(vmap)
+                livs = set(ivs_in) if ivs_in is not None else _collect_prog_int_vars(tp)
                 for st_i in stmts_in:
                     if isinstance(st_i, LetStmt):
                         vname = f"{st_i.targets[0]}{lane_tag}"
-                        dt = _infer_ml_scalar_dtype(st_i.rhs, tp)
-                        sub.append(KDeclScalar(vname, dt, _lower_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst)))
+                        dt = _infer_ml_scalar_dtype(st_i.rhs, tp, int_vars=livs)
+                        krhs = (
+                            _lower_int_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst, livs)
+                            if dt in ("i32", "u32")
+                            else _lower_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst, livs)
+                        )
+                        sub.append(KDeclScalar(vname, dt, krhs))
                         if lane_tag:
                             lvmap[st_i.targets[0]] = KVar(vname)
+                        if dt in ("i32", "u32"):
+                            livs.add(st_i.targets[0])
                     elif isinstance(st_i, StoreStmt):
                         op = tp.output_map[st_i.target]
                         val = (
-                            _lower_int_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst)
-                            if op.dtype in ("i32", "u32") and (_is_int_expr(st_i.rhs, tp) or _exact_i32_lit(st_i.rhs) is not None)
-                            else _lower_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst)
+                            _lower_int_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst, livs)
+                            if op.dtype in ("i32", "u32") and (_is_int_expr(st_i.rhs, tp, livs) or _exact_i32_lit(st_i.rhs) is not None)
+                            else _lower_expr(st_i.rhs, tp, lvmap, {}, p0_fast, vec_subst, livs)
                         )
                         keys = tuple(_idx_key(ix) for ix in st_i.indices)
                         if collect_store is not None and not st_i.is_atomic and (st_i.target, keys) in collect_store:
                             collect_store[(st_i.target, keys)].append(val)
                         else:
-                            kidxs = [_lower_index_expr(ix, tp, lvmap, {}, p0_fast, vec_subst) for ix in st_i.indices]
+                            kidxs = [_lower_index_expr(ix, tp, lvmap, {}, p0_fast, vec_subst, livs) for ix in st_i.indices]
                             sub.append(KStoreGmem(
                                 tensor=st_i.target, offset_u64=_u64_offset(op.shape, kidxs),
                                 val=val, dtype=op.dtype, is_atomic=st_i.is_atomic,
                                 ownership=OutputOwnership("elemwise_1d", blk, 1, 1, blk, st_i.is_atomic),
                             ))
                     elif isinstance(st_i, WhileTileStmt):
-                        kcond = _lower_expr(st_i.cond, tp, lvmap, {}, p0_fast, vec_subst)
-                        kbody = _build_1d_stmts(st_i.body, lvmap, vec_subst, None, lane_tag)
-                        sub.append(_make_while_tile_kloop(st_i.node_id, kcond, st_i.max_iters, kbody))
+                        sub.extend(_lower_while_tile_kstmts(
+                            st_i, tp, lvmap, livs,
+                            lambda ex, vm, iv: _lower_expr(ex, tp, vm, {}, p0_fast, vec_subst, iv),
+                            lambda ex, vm, iv: _lower_int_expr(ex, tp, vm, {}, p0_fast, vec_subst, iv),
+                            lambda bs, vm, iv: _build_1d_stmts(bs, vm, vec_subst, None, lane_tag, iv),
+                            lane_tag=lane_tag,
+                        ))
                     elif isinstance(st_i, IfStmt):
-                        kcond = _lower_expr(st_i.cond, tp, lvmap, {}, p0_fast, vec_subst)
-                        tb = _build_1d_stmts(st_i.then_body, lvmap, vec_subst, None, lane_tag)
-                        eb = _build_1d_stmts(st_i.else_body, lvmap, vec_subst, None, lane_tag) if st_i.else_body else []
+                        kcond = _lower_expr(st_i.cond, tp, lvmap, {}, p0_fast, vec_subst, livs)
+                        tb = _build_1d_stmts(st_i.then_body, lvmap, vec_subst, None, lane_tag, livs)
+                        eb = _build_1d_stmts(st_i.else_body, lvmap, vec_subst, None, lane_tag, livs) if st_i.else_body else []
                         sub.append(KIf(kcond, uniformity="laneVarying", then_body=tb, else_body=eb))
                 return sub
 
@@ -3040,6 +3660,7 @@ def _lower_row_block(
         ]
         can_subwarp = (
             (not can_row_block)
+            and (not _stmts_has_warp_lut(inner_body))
             and ns.is_empty()
             and req_subwarp in (4, 8, 16, 32)
             and (ws % req_subwarp == 0)
@@ -3642,6 +4263,7 @@ def _lower_row_block(
                         return sub
 
                     has_in_contracts = bool(find_contracts_in_stmt(st))
+                    has_in_wlut = _stmts_has_warp_lut(st.body) or any(isinstance(x, (WhileTileStmt, IfStmt)) for x in st.body)
                     par_start_k = KVar("_sub_lane") if can_subwarp else KVar("tid")
                     par_step_n = req_subwarp if can_subwarp else blk
                     vec_info = (
@@ -3649,7 +4271,7 @@ def _lower_row_block(
                             _collect_stmts_contiguous_accesses_nd(st.body, outer_var_set, col_var, tp)
                             if can_subwarp else _collect_stmts_contiguous_accesses(st.body, row_var, col_var, tp)
                         )
-                        if ((is_1d_outer or can_subwarp) and vec_w in (2, 4, 8) and ns.is_empty() and not has_in_contracts)
+                        if ((is_1d_outer or can_subwarp) and vec_w in (2, 4, 8) and ns.is_empty() and not has_in_contracts and not has_in_wlut)
                         else None
                     )
                     par_work: List[KStmt] = []
@@ -3742,47 +4364,68 @@ def _lower_row_block(
 
                 elif isinstance(st, WhileTileStmt):
                     p0_fast = sched.get(f"{p0.node_id}.math_mode", "ieee") == "fast"
-                    def _lower_row_wt_stmts(wst_list: List[Stmt]) -> List[KStmt]:
+                    leader_cond = (
+                        KBinOp("&&", KVar("_row_valid"), KBinOp("==", KVar("_sub_lane"), KLit(0, "i32")))
+                        if can_subwarp
+                        else KBinOp("==", KVar("tid"), KLit(0, "i32"))
+                    )
+                    def _lower_row_wt_stmts(wst_list: List[Stmt], vm: Dict[str, KExpr], ivs_w: Set[str]) -> List[KStmt]:
                         wout: List[KStmt] = []
+                        wvm = dict(vm)
+                        wivs = set(ivs_w)
                         for wst in wst_list:
                             if isinstance(wst, LetStmt):
                                 wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
-                                wout.append(KDeclScalar(wst.targets[0], _infer_ml_scalar_dtype(wrhs, tp), _lower_expr(wrhs, tp, {}, {}, p0_fast)))
+                                wdt = _infer_ml_scalar_dtype(wrhs, tp, int_vars=wivs)
+                                kw = (
+                                    _lower_int_expr(wrhs, tp, wvm, {}, p0_fast, int_vars=wivs)
+                                    if wdt in ("i32", "u32")
+                                    else _lower_expr(wrhs, tp, wvm, {}, p0_fast, int_vars=wivs)
+                                )
+                                wout.append(KDeclScalar(wst.targets[0], wdt, kw))
+                                if wdt in ("i32", "u32"):
+                                    wivs.add(wst.targets[0])
                             elif isinstance(wst, StoreStmt):
                                 op = tp.output_map[wst.target]
-                                kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, {}, p0_fast) for ix in wst.indices]
+                                kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, wvm, {}, p0_fast, int_vars=wivs) for ix in wst.indices]
                                 wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
                                 wval = (
-                                    _lower_int_expr(wrhs, tp, {}, {}, p0_fast)
-                                    if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp) or _exact_i32_lit(wrhs) is not None)
-                                    else _lower_expr(wrhs, tp, {}, {}, p0_fast)
+                                    _lower_int_expr(wrhs, tp, wvm, {}, p0_fast, int_vars=wivs)
+                                    if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp, wivs) or _exact_i32_lit(wrhs) is not None)
+                                    else _lower_expr(wrhs, tp, wvm, {}, p0_fast, int_vars=wivs)
                                 )
-                                wout.append(KStoreGmem(
+                                gstore = KStoreGmem(
                                     tensor=wst.target, offset_u64=_u64_offset(op.shape, kidxs),
                                     val=wval, dtype=op.dtype, is_atomic=wst.is_atomic,
                                     ownership=OutputOwnership("row_leader", 1, 1, 1, 1, wst.is_atomic),
-                                ))
+                                )
+                                wout.append(KIf(leader_cond, uniformity="laneVarying", then_body=[gstore]))
                             elif isinstance(wst, WhileTileStmt):
-                                wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, {}, {}, p0_fast)
-                                wout.append(_make_while_tile_kloop(wst.node_id, wcond, wst.max_iters, _lower_row_wt_stmts(wst.body)))
+                                wout.extend(_lower_while_tile_kstmts(
+                                    wst, tp, wvm, wivs,
+                                    lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
+                                    lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
+                                    _lower_row_wt_stmts,
+                                ))
                             elif isinstance(wst, IfStmt):
-                                wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, {}, {}, p0_fast)
-                                wout.append(KIf(wcond, uniformity="laneVarying", then_body=_lower_row_wt_stmts(wst.then_body), else_body=_lower_row_wt_stmts(wst.else_body)))
+                                wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, wvm, {}, p0_fast, int_vars=wivs)
+                                wout.append(KIf(
+                                    wcond, uniformity="laneVarying",
+                                    then_body=_lower_row_wt_stmts(wst.then_body, wvm, wivs),
+                                    else_body=_lower_row_wt_stmts(wst.else_body, wvm, wivs),
+                                ))
                         return wout
-                    wt_k = _make_while_tile_kloop(
-                        st.node_id,
-                        _lower_expr(_resolve_nonscalar_expr(st.cond, tp, ns), tp, {}, {}, p0_fast),
-                        st.max_iters,
-                        _lower_row_wt_stmts(st.body),
+                    wt_stmts = _lower_while_tile_kstmts(
+                        st, tp, {}, _collect_prog_int_vars(tp),
+                        lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
+                        lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, p0_fast, int_vars=i_v),
+                        _lower_row_wt_stmts,
                     )
-                    if can_subwarp:
-                        body.append(KIf(
-                            KBinOp("&&", KVar("_row_valid"), KBinOp("==", KVar("_sub_lane"), KLit(0, "i32"))),
-                            uniformity="laneVarying",
-                            then_body=[wt_k],
-                        ))
+                    if st.carry_inits:
+                        # All lanes in row compute scalar carries in registers so post-loop stores/pars see them directly!
+                        body.extend(wt_stmts)
                     else:
-                        body.append(KIf(KBinOp("==", KVar("tid"), KLit(0, "i32")), uniformity="laneVarying", then_body=[wt_k]))
+                        body.append(KIf(leader_cond, uniformity="laneVarying", then_body=wt_stmts))
 
         body = _sink_tid0_only_loads(body)
 
@@ -3795,6 +4438,34 @@ def _lower_row_block(
     else:
         # CPU: OpenMP parallel over outer `par` loop(s)
         threads = int(sched.get(f"{p0.node_id}.threads", 16))
+        if (
+            not any(isinstance(st, ParStmt) for st in inner_body)
+            and not any(isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr) for st in inner_body)
+            and _stmts_has_warp_lut(inner_body)
+        ):
+            innermost_par = outer_pars[-1]
+            cur_loop_body = _lower_cpu_warp_lut_par(
+                innermost_par.var, innermost_par.bound, inner_body, tp,
+                ns=ns, is_omp=(len(outer_pars) == 1), omp_threads=threads if len(outer_pars) == 1 else 1,
+            )
+            for idx_op in range(len(outer_pars) - 2, -1, -1):
+                opar = outer_pars[idx_op]
+                cur_loop_body = [KLoop(
+                    var=opar.var, start=KLit(0, "i32"), end=KVar(opar.bound), step=KLit(1, "i32"),
+                    body=cur_loop_body, is_omp=(idx_op == 0), omp_threads=threads if idx_op == 0 else 1,
+                )]
+            body.extend(cur_loop_body)
+            launch = LaunchMeta(
+                target="cpu", grid_expr=("1", "1", "1"), block_dims=(1, 1, 1),
+                dynamic_smem_bytes=0, threads_per_cta=threads, uses_atomic=uses_atomic,
+                atomic_outputs=atomic_outputs,
+            )
+            return KernelModule(
+                name=prog.name, target=target, program=prog,
+                params=prog.all_params(), dim_args=tp.dims, launch=launch,
+                body=body, sched_dict=sched, q_vec=list(q_vec),
+                output_ast_exprs=_collect_output_ast_exprs(tp),
+            )
         row_body: List[KStmt] = []
         local_arr_subst: Dict[Tuple[str, Tuple[str, ...]], KExpr] = {}
         for st in inner_body:
@@ -3934,6 +4605,11 @@ def _lower_row_block(
                 rhs_res = _resolve_nonscalar_expr(st.rhs, tp, ns)
                 row_body.append(KDeclScalar(st.targets[0], _infer_ml_scalar_dtype(rhs_res, tp), _lower_expr(rhs_res, tp, {}, {}, False, local_arr_subst)))
             elif isinstance(st, ParStmt):
+                if _stmts_has_warp_lut(st.body) and not _has_nested_par_with_warp_lut(st.body):
+                    row_body.extend(_lower_cpu_warp_lut_par(
+                        st.var, st.bound, st.body, tp, ns=ns, local_arr_subst=local_arr_subst,
+                    ))
+                    continue
                 inner: List[KStmt] = []
                 in_ns = ns.copy()
                 def _lower_inline_contracts_cpu(expr_in: Expr, out_s: List[KStmt]) -> Dict[str, KExpr]:
@@ -4002,20 +4678,30 @@ def _lower_row_block(
                     ownership=OutputOwnership("row_leader", 1, 1, 1, 1, st.is_atomic),
                 ))
             elif isinstance(st, WhileTileStmt):
-                def _lower_cpu_row_wt(wst_list: List[Stmt]) -> List[KStmt]:
+                def _lower_cpu_row_wt(wst_list: List[Stmt], vm: Dict[str, KExpr], ivs_w: Set[str]) -> List[KStmt]:
                     wout: List[KStmt] = []
+                    wvm = dict(vm)
+                    wivs = set(ivs_w)
                     for wst in wst_list:
                         if isinstance(wst, LetStmt):
                             wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
-                            wout.append(KDeclScalar(wst.targets[0], _infer_ml_scalar_dtype(wrhs, tp), _lower_expr(wrhs, tp, {}, {}, False, local_arr_subst)))
+                            wdt = _infer_ml_scalar_dtype(wrhs, tp, int_vars=wivs)
+                            kw = (
+                                _lower_int_expr(wrhs, tp, wvm, {}, False, local_arr_subst, wivs)
+                                if wdt in ("i32", "u32")
+                                else _lower_expr(wrhs, tp, wvm, {}, False, local_arr_subst, wivs)
+                            )
+                            wout.append(KDeclScalar(wst.targets[0], wdt, kw))
+                            if wdt in ("i32", "u32"):
+                                wivs.add(wst.targets[0])
                         elif isinstance(wst, StoreStmt):
                             op = tp.output_map[wst.target]
-                            kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, {}, {}, False, local_arr_subst) for ix in wst.indices]
+                            kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ns), tp, wvm, {}, False, local_arr_subst, wivs) for ix in wst.indices]
                             wrhs = _resolve_nonscalar_expr(wst.rhs, tp, ns)
                             wval = (
-                                _lower_int_expr(wrhs, tp, {}, {}, False, local_arr_subst)
-                                if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp) or _exact_i32_lit(wrhs) is not None)
-                                else _lower_expr(wrhs, tp, {}, {}, False, local_arr_subst)
+                                _lower_int_expr(wrhs, tp, wvm, {}, False, local_arr_subst, wivs)
+                                if op.dtype in ("i32", "u32") and (_is_int_expr(wrhs, tp, wivs) or _exact_i32_lit(wrhs) is not None)
+                                else _lower_expr(wrhs, tp, wvm, {}, False, local_arr_subst, wivs)
                             )
                             wout.append(KStoreGmem(
                                 tensor=wst.target, offset_u64=_u64_offset(op.shape, kidxs),
@@ -4023,17 +4709,25 @@ def _lower_row_block(
                                 ownership=OutputOwnership("row_leader", 1, 1, 1, 1, wst.is_atomic),
                             ))
                         elif isinstance(wst, WhileTileStmt):
-                            wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, {}, {}, False, local_arr_subst)
-                            wout.append(_make_while_tile_kloop(wst.node_id, wcond, wst.max_iters, _lower_cpu_row_wt(wst.body)))
+                            wout.extend(_lower_while_tile_kstmts(
+                                wst, tp, wvm, wivs,
+                                lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
+                                lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
+                                _lower_cpu_row_wt,
+                            ))
                         elif isinstance(wst, IfStmt):
-                            wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, {}, {}, False, local_arr_subst)
-                            wout.append(KIf(wcond, uniformity="laneVarying", then_body=_lower_cpu_row_wt(wst.then_body), else_body=_lower_cpu_row_wt(wst.else_body)))
+                            wcond = _lower_expr(_resolve_nonscalar_expr(wst.cond, tp, ns), tp, wvm, {}, False, local_arr_subst, wivs)
+                            wout.append(KIf(
+                                wcond, uniformity="laneVarying",
+                                then_body=_lower_cpu_row_wt(wst.then_body, wvm, wivs),
+                                else_body=_lower_cpu_row_wt(wst.else_body, wvm, wivs),
+                            ))
                     return wout
-                row_body.append(_make_while_tile_kloop(
-                    st.node_id,
-                    _lower_expr(_resolve_nonscalar_expr(st.cond, tp, ns), tp, {}, {}, False, local_arr_subst),
-                    st.max_iters,
-                    _lower_cpu_row_wt(st.body),
+                row_body.extend(_lower_while_tile_kstmts(
+                    st, tp, {}, _collect_prog_int_vars(tp),
+                    lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
+                    lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ns), tp, v_m, {}, False, local_arr_subst, i_v),
+                    _lower_cpu_row_wt,
                 ))
 
         cur_loop_body = row_body
@@ -6119,12 +6813,16 @@ def _lower_par2d(
                 ) if st.else_body else []
                 out_e.append(KIf(_lower_expr(cond_e, tp, loc_vmap, cmap_e, fast_math), uniformity="laneVarying", then_body=tb, else_body=eb))
             elif isinstance(st, WhileTileStmt):
-                cond_e = _resolve_nonscalar_expr(st.cond, tp, ep_ns) if ep_ns is not None else st.cond
-                wb = _emit_epilogue_stmts_rec(
-                    st.body, loc_vmap, cmap_e, slot_sfx, ownership_fn,
-                    skip_stmts=None, smem_epi_coords=smem_epi_coords, is_atomic_override=is_atomic_override, ep_ns=ep_ns,
-                )
-                out_e.append(_make_while_tile_kloop(st.node_id, _lower_expr(cond_e, tp, loc_vmap, cmap_e, fast_math), st.max_iters, wb))
+                out_e.extend(_lower_while_tile_kstmts(
+                    st, tp, loc_vmap, _collect_prog_int_vars(tp),
+                    lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ep_ns) if ep_ns is not None else ex, tp, v_m, cmap_e, fast_math, int_vars=i_v),
+                    lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ep_ns) if ep_ns is not None else ex, tp, v_m, cmap_e, fast_math, int_vars=i_v),
+                    lambda bs, v_m, _iv: _emit_epilogue_stmts_rec(
+                        bs, v_m, cmap_e, slot_sfx, ownership_fn,
+                        skip_stmts=None, smem_epi_coords=smem_epi_coords, is_atomic_override=is_atomic_override, ep_ns=ep_ns,
+                    ),
+                    lane_tag=slot_sfx,
+                ))
         return out_e
 
     def _emit_batch_z_prelude() -> str:
@@ -8226,33 +8924,48 @@ def _lower_par2d(
                 ),
             ], dot_k_chunk=bk))
 
-        skip_cpu_ids = {id(s) for s in hoisted_batch_lets} | {id(s) for s in pre_contract_lets}
-        cell_body.extend(_emit_epilogue_stmts_rec(
-            p1.body, {}, cmap, "",
-            lambda is_at: OutputOwnership("block_2d", 1, 1, 1, 1, is_at),
-            skip_stmts=skip_cpu_ids, ep_ns=cell_ns,
-        ))
+        if not contracts and _stmts_has_warp_lut(p1.body):
+            wl_n_body = _lower_cpu_warp_lut_par(n_var, n_bound, p1.body, tp, ns=cell_ns)
+            outer_m_wl = KLoop(
+                m_var, KLit(0, "i32"), KVar(m_bound), KLit(1, "i32"), wl_n_body,
+                is_omp=(not bpars), omp_threads=threads if not bpars else 1,
+            )
+            cur_p3_wl: List[KStmt] = [outer_m_wl]
+            for idx_bp in range(len(bpars) - 1, -1, -1):
+                bp = bpars[idx_bp]
+                cur_p3_wl = [KLoop(
+                    var=bp.var, start=KLit(0, "i32"), end=KVar(bp.bound), step=KLit(1, "i32"),
+                    body=cur_p3_wl, is_omp=(idx_bp == 0), omp_threads=threads if idx_bp == 0 else 1,
+                )]
+            body.extend(cur_p3_wl)
+        else:
+            skip_cpu_ids = {id(s) for s in hoisted_batch_lets} | {id(s) for s in pre_contract_lets}
+            cell_body.extend(_emit_epilogue_stmts_rec(
+                p1.body, {}, cmap, "",
+                lambda is_at: OutputOwnership("block_2d", 1, 1, 1, 1, is_at),
+                skip_stmts=skip_cpu_ids, ep_ns=cell_ns,
+            ))
 
-        inner_n = KLoop(n_var, KVar("n0"), KSelect(KBinOp("<", KBinOp("+", KVar("n0"), KLit(bn, "i32")), KVar(n_bound)),
-                                                   KBinOp("+", KVar("n0"), KLit(bn, "i32")), KVar(n_bound)),
-                        KLit(1, "i32"), cell_body)
-        inner_m = KLoop(m_var, KVar("m0"), KSelect(KBinOp("<", KBinOp("+", KVar("m0"), KLit(bm, "i32")), KVar(m_bound)),
-                                                   KBinOp("+", KVar("m0"), KLit(bm, "i32")), KVar(m_bound)),
-                        KLit(1, "i32"), [inner_n])
-        outer_n = KLoop("n0", KLit(0, "i32"), KVar(n_bound), KLit(bn, "i32"), [inner_m])
-        outer_m = KLoop("m0", KLit(0, "i32"), KVar(m_bound), KLit(bm, "i32"), [outer_n],
-                        is_omp=(not bpars), omp_threads=threads if not bpars else 1)
-        cur_p3: List[KStmt] = [
-            KDeclScalar(hbl.targets[0], _infer_ml_scalar_dtype(hbl.rhs, tp), _lower_expr(hbl.rhs, tp, {}, {}, False))
-            for hbl in hoisted_batch_lets
-        ] + [outer_m]
-        for idx_bp in range(len(bpars) - 1, -1, -1):
-            bp = bpars[idx_bp]
-            cur_p3 = [KLoop(
-                var=bp.var, start=KLit(0, "i32"), end=KVar(bp.bound), step=KLit(1, "i32"),
-                body=cur_p3, is_omp=(idx_bp == 0), omp_threads=threads if idx_bp == 0 else 1,
-            )]
-        body.extend(cur_p3)
+            inner_n = KLoop(n_var, KVar("n0"), KSelect(KBinOp("<", KBinOp("+", KVar("n0"), KLit(bn, "i32")), KVar(n_bound)),
+                                                       KBinOp("+", KVar("n0"), KLit(bn, "i32")), KVar(n_bound)),
+                            KLit(1, "i32"), cell_body)
+            inner_m = KLoop(m_var, KVar("m0"), KSelect(KBinOp("<", KBinOp("+", KVar("m0"), KLit(bm, "i32")), KVar(m_bound)),
+                                                       KBinOp("+", KVar("m0"), KLit(bm, "i32")), KVar(m_bound)),
+                            KLit(1, "i32"), [inner_n])
+            outer_n = KLoop("n0", KLit(0, "i32"), KVar(n_bound), KLit(bn, "i32"), [inner_m])
+            outer_m = KLoop("m0", KLit(0, "i32"), KVar(m_bound), KLit(bm, "i32"), [outer_n],
+                            is_omp=(not bpars), omp_threads=threads if not bpars else 1)
+            cur_p3: List[KStmt] = [
+                KDeclScalar(hbl.targets[0], _infer_ml_scalar_dtype(hbl.rhs, tp), _lower_expr(hbl.rhs, tp, {}, {}, False))
+                for hbl in hoisted_batch_lets
+            ] + [outer_m]
+            for idx_bp in range(len(bpars) - 1, -1, -1):
+                bp = bpars[idx_bp]
+                cur_p3 = [KLoop(
+                    var=bp.var, start=KLit(0, "i32"), end=KVar(bp.bound), step=KLit(1, "i32"),
+                    body=cur_p3, is_omp=(idx_bp == 0), omp_threads=threads if idx_bp == 0 else 1,
+                )]
+            body.extend(cur_p3)
         launch = LaunchMeta(
             target="cpu", grid_expr=("1", "1", "1"), block_dims=(1, 1, 1),
             dynamic_smem_bytes=0, threads_per_cta=threads, uses_atomic=uses_atomic,
@@ -12934,6 +13647,11 @@ def _lower_algorithmic(
                     body=lower_stmts(st.body, li | {st.var}, lb, ls),
                 ))
             elif isinstance(st, ParStmt):
+                if target == "cpu" and _stmts_has_warp_lut(st.body) and not _has_nested_par_with_warp_lut(st.body):
+                    out.extend(_lower_cpu_warp_lut_par(
+                        st.var, st.bound, st.body, tp, ns=ls, write_map_override=write_map, int_vars_init=li,
+                    ))
+                    continue
                 b_expr = KLit(int(st.bound), "i32") if st.bound.isdigit() else KVar(st.bound)
                 out.append(KLoop(
                     var=st.var, start=KLit(0, "i32"), end=b_expr, step=KLit(1, "i32"),
@@ -12947,8 +13665,69 @@ def _lower_algorithmic(
                     else_body=lower_stmts(st.else_body, li, lb, ls),
                 ))
             elif isinstance(st, WhileTileStmt):
-                kcond = _lower_expr(_resolve_nonscalar_expr(st.cond, tp, ls), tp, {}, {}, False, int_vars=li)
-                out.append(_make_while_tile_kloop(st.node_id, kcond, st.max_iters, lower_stmts(st.body, li, lb, ls)))
+                def _alg_wt_body(bs: List[Stmt], vm: Dict[str, KExpr], ivs_w: Set[str]) -> List[KStmt]:
+                    if not vm:
+                        return lower_stmts(bs, ivs_w, lb, ls)
+                    # Substitute iter_var -> KVar(wt_var) via AST VarRef replacement if needed
+                    b_sub: List[KStmt] = []
+                    li_w = set(ivs_w)
+                    lb_w = set(lb)
+                    ls_w = ls.copy()
+                    for bst in bs:
+                        if isinstance(bst, LetStmt):
+                            if _bind_nonscalar_let(bst.targets[0], bst.rhs, tp, ls_w):
+                                continue
+                            rhs_r = _resolve_nonscalar_expr(bst.rhs, tp, ls_w)
+                            dt_w = _infer_alg_scalar_dtype(rhs_r, tp, li_w, lb_w)
+                            kr_w = (
+                                _lower_int_expr(rhs_r, tp, vm, {}, False, int_vars=li_w)
+                                if dt_w in ("i32", "u32")
+                                else _lower_expr(rhs_r, tp, vm, {}, False, int_vars=li_w)
+                            )
+                            b_sub.append(KDeclScalar(bst.targets[0], dt_w, kr_w))
+                            if dt_w in ("i32", "u32"):
+                                li_w.add(bst.targets[0])
+                            elif dt_w == "bool":
+                                lb_w.add(bst.targets[0])
+                        elif isinstance(bst, StoreStmt):
+                            wp = write_map[bst.target]
+                            kidxs = [_lower_index_expr(_resolve_nonscalar_expr(ix, tp, ls_w), tp, vm, {}, False, int_vars=li_w) for ix in bst.indices]
+                            if bst.is_atomic and bst.target in tp.output_map:
+                                atomic_outs.add(bst.target)
+                            srhs = _resolve_nonscalar_expr(bst.rhs, tp, ls_w)
+                            sval = (
+                                _lower_int_expr(srhs, tp, vm, {}, False, int_vars=li_w)
+                                if wp.dtype in ("i32", "u32") and (_is_int_expr(srhs, tp, li_w) or _exact_i32_lit(srhs) is not None)
+                                else _lower_expr(srhs, tp, vm, {}, False, int_vars=li_w)
+                            )
+                            b_sub.append(KStoreGmem(
+                                tensor=bst.target, offset_u64=_u64_offset(wp.shape, kidxs),
+                                val=sval, dtype=wp.dtype, is_atomic=bst.is_atomic,
+                                ownership=OutputOwnership("row_leader", 1, 1, 1, 1, bst.is_atomic),
+                            ))
+                        elif isinstance(bst, IfStmt):
+                            b_sub.append(KIf(
+                                cond=_lower_expr(_resolve_nonscalar_expr(bst.cond, tp, ls_w), tp, vm, {}, False, int_vars=li_w),
+                                uniformity="ctaUniform",
+                                then_body=_alg_wt_body(bst.then_body, vm, li_w),
+                                else_body=_alg_wt_body(bst.else_body, vm, li_w),
+                            ))
+                        elif isinstance(bst, WhileTileStmt):
+                            b_sub.extend(_lower_while_tile_kstmts(
+                                bst, tp, dict(vm), li_w,
+                                lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ls_w), tp, v_m, {}, False, int_vars=i_v),
+                                lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ls_w), tp, v_m, {}, False, int_vars=i_v),
+                                _alg_wt_body,
+                            ))
+                        else:
+                            b_sub.extend(lower_stmts([bst], li_w, lb_w, ls_w))
+                    return b_sub
+                out.extend(_lower_while_tile_kstmts(
+                    st, tp, {}, li,
+                    lambda ex, v_m, i_v: _lower_expr(_resolve_nonscalar_expr(ex, tp, ls), tp, v_m, {}, False, int_vars=i_v),
+                    lambda ex, v_m, i_v: _lower_int_expr(_resolve_nonscalar_expr(ex, tp, ls), tp, v_m, {}, False, int_vars=i_v),
+                    _alg_wt_body,
+                ))
             elif isinstance(st, LetStmt):
                 if isinstance(st.rhs, TileFoldExpr):
                     f = st.rhs

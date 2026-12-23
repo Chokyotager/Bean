@@ -707,7 +707,29 @@ class _ParallelPyTorchEmitter:
                 return (f"_bean_fshr_u32({aligned_args[0]}, {aligned_args[1]}, {aligned_args[2]})", out_ax, "i32")
             if e.op == "warp_lut":
                 val_k = emitted_args[0][2]
-                return (f"_bean_warp_lut({aligned_args[0]}, {aligned_args[1]})", out_ax, val_k)
+                if not active:
+                    return (aligned_args[0], out_ax, val_k)
+                inner_ax = active[-1]
+                # Intersect any enclosing dynamic statement masks (WhileTileStmt / IfStmt)
+                act_expr: Optional[str] = None
+                act_ax: Tuple[str, ...] = ()
+                for mc, ma in self._stmt_conds:
+                    if not ma:
+                        continue
+                    act_ax = self._union_axes(act_ax, ma, active)
+                if act_ax:
+                    parts_m = [f"({self._align(mc, ma, act_ax)}).bool()" for mc, ma in self._stmt_conds if ma]
+                    act_expr = " & ".join(parts_m)
+                eff_ax = self._union_axes(out_ax, act_ax, active) if act_expr is not None else out_ax
+                if inner_ax not in eff_ax:
+                    # Value & mask are uniform along innermost par axis -> warp_lut is identity on val
+                    return (aligned_args[0], out_ax, val_k)
+                v_al = self._align(emitted_args[0][0], emitted_args[0][1], eff_ax)
+                l_al = self._align(emitted_args[1][0], emitted_args[1][1], eff_ax)
+                if act_expr is not None:
+                    m_al = self._align(f"({act_expr})", act_ax, eff_ax)
+                    return (f"_bean_warp_lut({v_al}, {l_al}, {m_al})", eff_ax, val_k)
+                return (f"_bean_warp_lut({v_al}, {l_al})", eff_ax, val_k)
             raise BeanCompileError(f"PyTorch emitter unsupported BitOpExpr {e.op!r}")
         if isinstance(e, ClampExpr):
             xc, xa, xk = self._emit_expr(e.expr, active)
@@ -2042,28 +2064,75 @@ class _ParallelPyTorchEmitter:
                         self.var_axes = dict(saved_axes)
                         self.var_kind = dict(saved_kind)
             elif isinstance(st, WhileTileStmt):
+                # Initialize register-carried variables before the loop (persisting after loop exit!)
+                carry_meta: List[Tuple[str, str]] = []
+                if st.carry_inits:
+                    self.needs_tensor_helpers = True
+                    act_shape_s = _shape_tuple_str([self.var_dim[ax] for ax in active]) if active else None
+                    for cn, ce in st.carry_inits:
+                        ic, ia, ik = self._emit_expr(ce, active)
+                        ck = "i32" if ik == "i32" else "f32"
+                        cdt = "torch.int64" if ck == "i32" else "torch.float32"
+                        if active:
+                            ic_al = self._align(ic, ia, active)
+                            self.lines.append(
+                                f"    {cn} = torch.broadcast_to(_bean_to_tensor({ic_al}, _dev, {cdt}), {act_shape_s}).clone()"
+                            )
+                            self.var_axes[cn] = active
+                        else:
+                            self.lines.append(f"    {cn} = {ic}")
+                            self.var_axes[cn] = ia
+                        self.var_kind[cn] = ck
+                        carry_meta.append((cn, ck))
+
                 wt_act = self._fresh("_wt_act")
-                wt_i = self._fresh("_wt")
+                wt_i = st.iter_var if st.iter_var is not None else self._fresh("_wt")
                 self.lines.append(f"    {wt_act} = None")
                 self.lines.append(f"    for {wt_i} in range({st.max_iters}):")
                 body_start = len(self.lines)
-                cc, ca, _ = self._emit_expr(st.cond, active)
-                cv = self._fresh("_wt_c")
-                self.lines.append(f"    {cv} = {cc}")
-                if ca:
-                    self.lines.append(f"    {wt_act} = ({cv}).bool() if {wt_act} is None else ({wt_act} & ({cv}).bool())")
-                    self.lines.append(f"    if not bool({wt_act}.any().item()): break")
-                else:
-                    self.lines.append(f"    if not bool({cv}): break")
                 saved_axes = dict(self.var_axes)
                 saved_kind = dict(self.var_kind)
-                if ca:
-                    self._stmt_conds.append((wt_act, ca))
+                if st.iter_var is not None:
+                    self.var_axes[st.iter_var] = ()
+                    self.var_kind[st.iter_var] = "i32"
+                pushed_cond = False
                 try:
-                    self._emit_stmts(st.body, active)
-                finally:
+                    cc, ca, _ = self._emit_expr(st.cond, active)
+                    cv = self._fresh("_wt_c")
+                    self.lines.append(f"    {cv} = {cc}")
                     if ca:
+                        act_ax = active if active else ca
+                        c_al = self._align(cv, ca, act_ax)
+                        self.lines.append(f"    {wt_act} = ({c_al}).bool() if {wt_act} is None else ({wt_act} & ({c_al}).bool())")
+                        self.lines.append(f"    if not bool({wt_act}.any().item()): break")
+                        self._stmt_conds.append((wt_act, act_ax))
+                        pushed_cond = True
+                    else:
+                        self.lines.append(f"    if not bool({cv}): break")
+                    self._emit_stmts(st.body, active)
+                    if st.carry_updates:
+                        nxt_vars: List[Tuple[str, str]] = []
+                        for (cn, _), (_, ue) in zip(carry_meta, st.carry_updates):
+                            uc, ua, _ = self._emit_expr(ue, active)
+                            u_al = self._align(uc, ua, active) if active else uc
+                            nv = self._fresh(f"_wt_nxt_{cn}_")
+                            self.lines.append(f"    {nv} = {u_al}")
+                            nxt_vars.append((cn, nv))
+                        for cn, nv in nxt_vars:
+                            if pushed_cond:
+                                self.lines.append(
+                                    f"    {cn} = torch.where({wt_act}, _bean_to_tensor({nv}, _dev, {cn}.dtype), {cn})"
+                                )
+                            elif active:
+                                self.lines.append(
+                                    f"    {cn} = torch.broadcast_to(_bean_to_tensor({nv}, _dev, {cn}.dtype), {cn}.shape).clone()"
+                                )
+                            else:
+                                self.lines.append(f"    {cn} = {nv}")
+                finally:
+                    if pushed_cond:
                         self._stmt_conds.pop()
+                    # Restore non-carry scope (carry vars were registered in saved_axes/saved_kind before loop!)
                     self.var_axes = dict(saved_axes)
                     self.var_kind = dict(saved_kind)
                 for li in range(body_start, len(self.lines)):
@@ -2213,8 +2282,33 @@ class _ParallelPyTorchEmitter:
                 "    s = int(shift) & 31",
                 "    return ((((int(hi) & 0xFFFFFFFF) << 32) | (int(lo) & 0xFFFFFFFF)) >> s) & 0xFFFFFFFF",
                 "",
-                "def _bean_warp_lut(val, lane):",
-                "    return val",
+                "def _bean_warp_lut(val, lane, active_mask=None):",
+                "    if not isinstance(val, torch.Tensor) and not isinstance(lane, torch.Tensor):",
+                "        return val",
+                "    dev = val.device if isinstance(val, torch.Tensor) else lane.device",
+                "    val_t = val if isinstance(val, torch.Tensor) else torch.tensor(val, device=dev)",
+                "    lane_t = lane.to(torch.int64) if isinstance(lane, torch.Tensor) else torch.tensor(int(lane), dtype=torch.int64, device=dev)",
+                "    if val_t.ndim == 0 and lane_t.ndim == 0:",
+                "        return val_t",
+                "    bshape = torch.broadcast_shapes(val_t.shape, lane_t.shape)",
+                "    if active_mask is not None and isinstance(active_mask, torch.Tensor):",
+                "        bshape = torch.broadcast_shapes(bshape, active_mask.shape)",
+                "    val_b = val_t.expand(bshape)",
+                "    lane_b = lane_t.expand(bshape)",
+                "    R = bshape[-1]",
+                "    r_idx = torch.arange(R, device=dev, dtype=torch.int64)",
+                "    wb = (r_idx // 32) * 32",
+                "    src_r = wb + (lane_b & 31)",
+                "    valid = src_r < R",
+                "    src_clamped = src_r.clamp(0, max(0, R - 1))",
+                "    if active_mask is not None:",
+                "        if isinstance(active_mask, torch.Tensor):",
+                "            am_b = active_mask.bool().expand(bshape)",
+                "            valid = valid & torch.gather(am_b, -1, src_clamped)",
+                "        else:",
+                "            valid = valid & bool(active_mask)",
+                "    gathered = torch.gather(val_b, -1, src_clamped)",
+                "    return torch.where(valid, gathered, val_b)",
                 "",
                 "def _bean_e8m0_scale(e, mask=None):",
                 "    et = e.to(torch.int64) & 0xFF if isinstance(e, torch.Tensor) else torch.tensor(int(e) & 0xFF, dtype=torch.int64)",
@@ -2709,10 +2803,19 @@ def _emit_algorithmic_pytorch(tp: TypedProgram, fn_name: str) -> str:
                     lines.append(f"{pad}else:")
                     emit_body(st.else_body, ind + 4)
             elif isinstance(st, WhileTileStmt):
-                lines.append(f"{pad}for _wt in range({st.max_iters}):")
+                for cn, ce in st.carry_inits:
+                    lines.append(f"{pad}{cn} = {_emit_alg_expr(ce, tp)}")
+                wt_i = st.iter_var if st.iter_var is not None else "_wt"
+                lines.append(f"{pad}for {wt_i} in range({st.max_iters}):")
                 lines.append(f"{pad}    if not ({_emit_alg_expr(st.cond, tp)}):")
                 lines.append(f"{pad}        break")
                 emit_body(st.body, ind + 4)
+                if st.carry_updates:
+                    tmps = [f"_wt_next_{idx_c}_{cn}" for idx_c, (cn, _) in enumerate(st.carry_updates)]
+                    for tmp_n, (_, ue) in zip(tmps, st.carry_updates):
+                        lines.append(f"{pad}    {tmp_n} = {_emit_alg_expr(ue, tp)}")
+                    for tmp_n, (cn, _) in zip(tmps, st.carry_updates):
+                        lines.append(f"{pad}    {cn} = {tmp_n}")
             elif isinstance(st, LetStmt):
                 lines.append(f"{pad}{st.targets[0]} = {_emit_alg_expr(st.rhs, tp)}")
             elif isinstance(st, StoreStmt):

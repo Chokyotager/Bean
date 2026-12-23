@@ -56,7 +56,148 @@ def cmd_encode(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_gbean_v3_file(path: str) -> bool:
+    if not path.endswith(".gbean"):
+        return False
+    try:
+        head = Path(path).read_text(encoding="utf-8").splitlines()[:6]
+        return any(ln.strip() == "version 3" for ln in head)
+    except Exception:
+        return False
+
+
+def _decompile_gbean_v3(path: str) -> str:
+    from bean_gbean_v3 import parse_gbean_v3_file
+
+    cap = parse_gbean_v3_file(path)
+    io_in = ", ".join(f"{p.name}: {p.dtype}[{', '.join(p.shape)}]" for p in cap.io_sig.inputs)
+    io_out = ", ".join(f"{p.name}: {p.dtype}[{', '.join(p.shape)}]" for p in cap.io_sig.outputs)
+    st_s = ", ".join(f"{p.name}: {p.dtype}[{', '.join(p.shape)}] (init={p.init_kind})" for p in cap.state_sig)
+    mut_s = ", ".join(f"{m.name}: {m.dtype}[{', '.join(m.shape)}] (align={m.alignment_bytes}B)" for m in cap.mut_state)
+    lines: List[str] = [
+        f"// Bean .gbean v3 Operator Capsule: {cap.name}",
+        f"// io_sig:    ({io_in}) -> ({io_out})",
+        f"// state_sig: ({st_s or 'none'})",
+        f"// mut_state: ({mut_s or 'none'})",
+        "",
+    ]
+
+    def _fmt_dag(tag: str, dag: Any) -> None:
+        lines.append(f"// === {tag}: {dag.name} ({len(dag.stages)} stage(s)) ===")
+        for idx, st in enumerate(dag.stages):
+            if st.kind == "gbean_v2" and st.gbean_v2 is not None:
+                lines.append(
+                    f"// Stage [{idx}] {st.stage_id} (gbean_v2, fuse_group={st.smem_fuse_group}, "
+                    f"in={st.inputs}, out={st.outputs})"
+                )
+                lines.append(format_bean(st.gbean_v2.program).rstrip())
+            else:
+                lines.append(
+                    f"// Stage [{idx}] {st.stage_id} (extern={st.extern_kind}, "
+                    f"workspace={st.workspace_bytes}B, in={st.inputs}, out={st.outputs}, desc={st.extern_desc})"
+                )
+            lines.append("")
+
+    _fmt_dag("fwd_dag", cap.fwd_dag)
+    if cap.bwd_dag is not None:
+        _fmt_dag("bwd_dag", cap.bwd_dag)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _compile_gbean_v3(args: argparse.Namespace) -> int:
+    from bean_gbean_v3 import parse_gbean_v3_file, verify_gbean_v3_strict
+    from bean_mega_emit import emit_mega_hybrid_cuda
+    from bean_mega_plan import plan_mega_hybrid_graph
+    from bean_sched import MegaEnvelope
+    from bean_sched_ir import discover_hardware_spec
+
+    cap = parse_gbean_v3_file(args.bean_file)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Default concrete dims for arena/hybrid emission (overridable via --sched M=...,N=...,K=...)
+    dims: Dict[str, int] = {d: 16 for d in cap.inferred_dim_args()}
+    if getattr(args, "sched", ""):
+        for item in args.sched.split(","):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                k, v = k.strip(), v.strip()
+                if v.isdigit():
+                    dims[k] = int(v)
+
+    arch = (getattr(args, "cuda_arch", "") or "").strip() or "sm_86"
+    hw = discover_hardware_spec(arch)
+    env = MegaEnvelope.for_arch(arch if arch.startswith("sm_") else "sm_86")
+
+    verify_info: Any = None
+    if getattr(args, "verify_strict", False):
+        vrep = verify_gbean_v3_strict(cap, dims, hw=hw, verify_lean=True, verify_hybrid_plan=True)
+        if not vrep.passed:
+            print(
+                f"[beanc] STRICT .gbean v3 VERIFICATION FAILED for {cap.name}:\n"
+                + "\n".join(vrep.errors),
+                file=sys.stderr,
+            )
+            return 1
+        verify_info = {
+            "passed": True,
+            "lean_verified": bool(vrep.lean_verified),
+            "cert_tier": vrep.cert_tier,
+            "lean_elapsed_s": vrep.lean_elapsed_s,
+            "persistent_bytes": int(vrep.persistent_bytes),
+            "scratch_bytes": int(vrep.scratch_bytes),
+            "hybrid_arena_verified": bool(vrep.hybrid_arena_verified),
+            "leaves_strict_v1_verified": bool(vrep.leaves_strict_v1_verified),
+            "extern_nodes_assumed_abi": list(vrep.extern_nodes_assumed_abi),
+            "prepare_outside_tcb": True,
+        }
+
+    mg_fwd = cap.to_mega_graph("fwd", dims=dims)
+    hp_fwd = plan_mega_hybrid_graph(mg_fwd, dims, envelope=env)
+    he_fwd = emit_mega_hybrid_cuda(mg_fwd, dims, envelope=env, plan=hp_fwd)
+    fwd_path = out_dir / f"{cap.name}_fwd_hybrid.cu"
+    fwd_path.write_text(he_fwd.combined_cu_source, encoding="utf-8")
+    print(f"[beanc] wrote .gbean v3 fwd hybrid CUDA: {fwd_path}")
+
+    bwd_path_str: Optional[str] = None
+    if cap.bwd_dag is not None:
+        mg_bwd = cap.to_mega_graph("bwd", dims=dims)
+        hp_bwd = plan_mega_hybrid_graph(mg_bwd, dims, envelope=env)
+        he_bwd = emit_mega_hybrid_cuda(mg_bwd, dims, envelope=env, plan=hp_bwd)
+        bwd_path = out_dir / f"{cap.name}_bwd_hybrid.cu"
+        bwd_path.write_text(he_bwd.combined_cu_source, encoding="utf-8")
+        bwd_path_str = str(bwd_path)
+        print(f"[beanc] wrote .gbean v3 bwd hybrid CUDA: {bwd_path}")
+
+    manifest_v3: Dict[str, Any] = {
+        "version": 3,
+        "capsule": cap.name,
+        "io_sig": cap.io_sig.to_dict(),
+        "state_sig": [sp.to_dict() for sp in cap.state_sig],
+        "mut_state": [ms.to_dict() for ms in cap.mut_state],
+        "dims": dims,
+        "fwd_hybrid_cu": str(fwd_path),
+        "bwd_hybrid_cu": bwd_path_str,
+        "extern_nodes_assumed_abi": list(he_fwd.extern_nodes_assumed_abi),
+    }
+    if verify_info is not None:
+        manifest_v3["strict_verify"] = verify_info
+
+    mpath = out_dir / f"{cap.name}_v3_manifest.json"
+    mpath.write_text(json.dumps(manifest_v3, indent=2), encoding="utf-8")
+    print(f"[beanc] wrote .gbean v3 manifest:        {mpath}")
+    return 0
+
+
 def cmd_decompile(args: argparse.Namespace) -> int:
+    if _is_gbean_v3_file(args.bean_file):
+        text = _decompile_gbean_v3(args.bean_file)
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8")
+            print(f"[beanc] decompiled .gbean v3 capsule {args.bean_file} -> {args.out}")
+        else:
+            sys.stdout.write(text)
+        return 0
     prog, g_scheds = _load_program(args.bean_file)
     if getattr(args, "opt", False):
         opt_res = optimize_program(prog, original_schedules=g_scheds)
@@ -133,6 +274,8 @@ def cmd_schema(args: argparse.Namespace) -> int:
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
+    if _is_gbean_v3_file(args.bean_file):
+        return _compile_gbean_v3(args)
     raw_genes = None
     gbean_version = None
     gbean_file = None

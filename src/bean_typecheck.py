@@ -360,6 +360,10 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
     for d in dims:
         base_env[d] = "i32"
 
+    # Track statically bounded integer iteration variables (e.g. `while_tile it in 0..8` or `for k in 0..8`)
+    # so indexing static dimensions `X[i, it]` is accepted iff bound <= static_dim.
+    static_iter_bounds: Dict[str, int] = {}
+
     def check_dim_index(
         idx_expr: Expr, expected_dim: str, tensor_name: str, axis: int, env: Dict[str, str]
     ) -> None:
@@ -371,6 +375,13 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                     return
                 raise BeanCompileError(
                     f"Static index out of bounds on {tensor_name}[axis {axis}]: {ival} not in [0, {lim})"
+                )
+            if isinstance(idx_expr, VarRef) and idx_expr.name in static_iter_bounds:
+                sb = static_iter_bounds[idx_expr.name]
+                if 0 < sb <= lim:
+                    return
+                raise BeanCompileError(
+                    f"Static index variable {idx_expr.name!r} (0..{sb}) exceeds static dimension {lim} on {tensor_name}[axis {axis}]"
                 )
             raise BeanCompileError(
                 f"Static dimension {expected_dim} on {tensor_name}[axis {axis}] requires an integer literal in [0, {lim})"
@@ -909,12 +920,58 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
         if isinstance(st, WhileTileStmt):
             if not isinstance(st.max_iters, int) or isinstance(st.max_iters, bool) or st.max_iters < 1:
                 raise BeanCompileError(f"while_tile requires max_iters >= 1, got {st.max_iters!r}")
-            ct = check_expr(st.cond, env, allow_fold=False)
-            if ct != "bool":
-                raise BeanCompileError(f"`while_tile` condition must be boolean, got {ct}")
+            if len(st.carry_updates) != len(st.carry_inits):
+                raise BeanCompileError(
+                    f"while_tile carry_updates count ({len(st.carry_updates)}) != carry_inits count ({len(st.carry_inits)})"
+                )
+            carry_types: List[Tuple[str, str]] = []
+            seen_carries: Set[str] = set()
+            for cname, init_expr in st.carry_inits:
+                if cname in seen_carries:
+                    raise BeanCompileError(f"Duplicate carry variable {cname!r} in while_tile")
+                seen_carries.add(cname)
+                init_t = check_expr(init_expr, env, allow_fold=False)
+                if not _is_numeric_type(init_t):
+                    raise BeanCompileError(
+                        f"while_tile carry {cname!r} init must be numeric, got {init_t}"
+                    )
+                ct = "i32" if _is_int_type(init_t) else "f32"
+                carry_types.append((cname, ct))
+
             wenv = dict(env)
-            for sub in st.body:
-                check_stmt(sub, wenv, depth + 1)
+            prev_sb: Optional[Tuple[str, Optional[int]]] = None
+            if st.iter_var is not None:
+                wenv[st.iter_var] = "i32"
+                prev_sb = (st.iter_var, static_iter_bounds.get(st.iter_var))
+                static_iter_bounds[st.iter_var] = int(st.max_iters)
+            for cname, ct in carry_types:
+                wenv[cname] = ct
+            try:
+                ct_cond = check_expr(st.cond, wenv, allow_fold=False)
+                if ct_cond != "bool":
+                    raise BeanCompileError(f"`while_tile` condition must be boolean, got {ct_cond}")
+                for sub in st.body:
+                    check_stmt(sub, wenv, depth + 1)
+                for (cname, ct), (uname, upd_expr) in zip(carry_types, st.carry_updates):
+                    if uname != cname:
+                        raise BeanCompileError(
+                            f"while_tile carry update name mismatch: expected {cname!r}, got {uname!r}"
+                        )
+                    ut = check_expr(upd_expr, wenv, allow_fold=False)
+                    if not _is_numeric_type(ut):
+                        raise BeanCompileError(
+                            f"while_tile carry {cname!r} update must be numeric (compatible with {ct}), got {ut}"
+                        )
+            finally:
+                if prev_sb is not None:
+                    iv_name, old_lim = prev_sb
+                    if old_lim is None:
+                        static_iter_bounds.pop(iv_name, None)
+                    else:
+                        static_iter_bounds[iv_name] = old_lim
+            # Preserve register-carried variables in enclosing env for post-loop reads (zero HBM traffic!)
+            for cname, ct in carry_types:
+                env[cname] = ct
             return
         if isinstance(st, LetStmt):
             rhs_t = check_expr(st.rhs, env, allow_fold=True)

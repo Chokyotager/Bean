@@ -23,10 +23,10 @@ import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
-    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
 )
 from bean_typecheck import TypedProgram, typecheck_program
 from bean_gbean import GBeanFile
@@ -215,6 +215,53 @@ def _eval_const_num(e: Expr) -> Optional[float]:
     return None
 
 
+def _eval_const_int(e: Expr) -> Optional[int]:
+    if isinstance(e, NumLit) and math.isfinite(e.value):
+        return int(e.value)
+    if isinstance(e, UnaryOp):
+        if e.op == "i32":
+            return _eval_const_int(e.arg)
+        if e.op == "u32":
+            iv = _eval_const_int(e.arg)
+            return None if iv is None else (iv & 0xFFFFFFFF)
+        if e.op == "-":
+            iv = _eval_const_int(e.arg)
+            return None if iv is None else -iv
+    return None
+
+
+def _eval_bitop_const(op: str, ivs: List[int]) -> Optional[int]:
+    if op == "bfe" and len(ivs) == 3:
+        xv = ivs[0] & 0xFFFFFFFF
+        pv = ivs[1] & 31
+        wv = max(0, min(32, ivs[2]))
+        if wv == 0:
+            return 0
+        wmask = 0xFFFFFFFF if wv >= 32 else ((1 << wv) - 1)
+        return (xv >> pv) & wmask
+    if op == "bfi" and len(ivs) == 4:
+        dv = ivs[0] & 0xFFFFFFFF
+        sv = ivs[1] & 0xFFFFFFFF
+        pv = ivs[2] & 31
+        wv = max(0, min(32, ivs[3]))
+        if wv == 0:
+            return dv
+        wmask = 0xFFFFFFFF if wv >= 32 else ((1 << wv) - 1)
+        fmask = (wmask << pv) & 0xFFFFFFFF
+        return (dv & (~fmask & 0xFFFFFFFF)) | (((sv & wmask) << pv) & 0xFFFFFFFF)
+    if op == "fshl" and len(ivs) == 3:
+        hi = ivs[0] & 0xFFFFFFFF
+        lo = ivs[1] & 0xFFFFFFFF
+        sh = ivs[2] & 31
+        return ((((hi << 32) | lo) << sh) >> 32) & 0xFFFFFFFF
+    if op == "fshr" and len(ivs) == 3:
+        hi = ivs[0] & 0xFFFFFFFF
+        lo = ivs[1] & 0xFFFFFFFF
+        sh = ivs[2] & 31
+        return (((hi << 32) | lo) >> sh) & 0xFFFFFFFF
+    return None
+
+
 def _eval_const_bool(e: Expr) -> Optional[bool]:
     if isinstance(e, UnaryOp) and e.op == "!":
         inner = _eval_const_bool(e.arg)
@@ -378,7 +425,14 @@ def is_total_pure(e: Expr, preserve_faults: bool = True) -> bool:
             return False
         if not preserve_faults:
             return True
-        if e.op in ("-", "!", "abs", "tanh", "erf", "sin", "cos", "f32", "i32", "bf16", "lift_lse"):
+        if e.op in (
+            "-", "!", "bit_not", "abs", "tanh", "sigmoid", "softplus", "logsigmoid",
+            "erf", "sin", "cos", "floor", "ceil", "round", "trunc",
+            "isfinite", "isnan", "isinf", "stop_grad",
+            "f32", "i32", "u32", "popc", "bf16", "f8e4m3", "f8e5m2", "f4e2m1",
+            "i8", "u8", "unpack_i4_lo", "unpack_i4_hi", "unpack_f4_lo", "unpack_f4_hi",
+            "lift_lse",
+        ):
             return True
         if e.op in ("exp", "log", "sqrt", "rsqrt"):
             cv = _eval_const_num(e.arg)
@@ -390,6 +444,8 @@ def is_total_pure(e: Expr, preserve_faults: bool = True) -> bool:
             cv = _eval_const_num(e.arg)
             return cv is not None and abs(cv) <= 65504.0
         return False
+    if isinstance(e, BitOpExpr):
+        return all(is_total_pure(a, preserve_faults) for a in e.args)
     if isinstance(e, BinOp):
         if e.op == "&&":
             if _eval_const_bool(e.lhs) is False:
@@ -454,6 +510,14 @@ def _stmt_has_side_effect_or_fault(s: Stmt, preserve_faults: bool) -> bool:
         )
     if isinstance(s, (ParStmt, ForStmt)):
         return any(_stmt_has_side_effect_or_fault(x, preserve_faults) for x in s.body)
+    if isinstance(s, WhileTileStmt):
+        if not is_total_pure(s.cond, preserve_faults):
+            return True
+        if any(not is_total_pure(ce, preserve_faults) for _, ce in s.carry_inits):
+            return True
+        if any(not is_total_pure(ue, preserve_faults) for _, ue in s.carry_updates):
+            return True
+        return any(_stmt_has_side_effect_or_fault(x, preserve_faults) for x in s.body)
     return True
 
 
@@ -473,6 +537,9 @@ def _collect_free_vars_expr(e: Expr, out: Set[str]) -> None:
             _collect_free_vars_expr(ix, out)
     elif isinstance(e, UnaryOp):
         _collect_free_vars_expr(e.arg, out)
+    elif isinstance(e, BitOpExpr):
+        for a in e.args:
+            _collect_free_vars_expr(a, out)
     elif isinstance(e, BinOp):
         _collect_free_vars_expr(e.lhs, out)
         _collect_free_vars_expr(e.rhs, out)
@@ -562,6 +629,33 @@ def _collect_free_vars_stmts(stmts: Sequence[Stmt], out: Set[str]) -> None:
             _collect_free_vars_stmts(s.then_body, used)
             _collect_free_vars_stmts(s.else_body, used)
             out.update(used - bound)
+        elif isinstance(s, WhileTileStmt):
+            for _, ce in s.carry_inits:
+                _collect_free_vars_expr(ce, used)
+            out.update(used - bound)
+            inner_wt: Set[str] = set()
+            _collect_free_vars_expr(s.cond, inner_wt)
+            # Collect body + carry_updates together so body-bound lets don't appear free in carry_updates
+            body_bound: Set[str] = set()
+            for bst in s.body:
+                bused: Set[str] = set()
+                _collect_free_vars_stmts([bst], bused)
+                inner_wt.update(bused - body_bound)
+                if isinstance(bst, LetStmt):
+                    body_bound.update(bst.targets)
+                elif isinstance(bst, WhileTileStmt):
+                    body_bound.update(cn for cn, _ in bst.carry_inits)
+            for _, ue in s.carry_updates:
+                uused: Set[str] = set()
+                _collect_free_vars_expr(ue, uused)
+                inner_wt.update(uused - body_bound)
+            if s.iter_var is not None:
+                inner_wt.discard(s.iter_var)
+            for cn, _ in s.carry_inits:
+                inner_wt.discard(cn)
+            out.update(inner_wt - bound)
+            for cn, _ in s.carry_inits:
+                bound.add(cn)
 
 
 def _collect_all_binders_stmts(stmts: Sequence[Stmt]) -> Set[str]:
@@ -578,6 +672,12 @@ def _collect_all_binders_stmts(stmts: Sequence[Stmt]) -> Set[str]:
         elif isinstance(s, IfStmt):
             out.update(_collect_all_binders_stmts(s.then_body))
             out.update(_collect_all_binders_stmts(s.else_body))
+        elif isinstance(s, WhileTileStmt):
+            if s.iter_var is not None:
+                out.add(s.iter_var)
+            for cn, _ in s.carry_inits:
+                out.add(cn)
+            out.update(_collect_all_binders_stmts(s.body))
     return out
 
 
@@ -592,6 +692,8 @@ def _collect_written_outputs_stmts(stmts: Sequence[Stmt], out_names: Set[str]) -
         elif isinstance(s, IfStmt):
             written.update(_collect_written_outputs_stmts(s.then_body, out_names))
             written.update(_collect_written_outputs_stmts(s.else_body, out_names))
+        elif isinstance(s, WhileTileStmt):
+            written.update(_collect_written_outputs_stmts(s.body, out_names))
     return written
 
 
@@ -609,6 +711,8 @@ def _rename_expr(e: Expr, env: Dict[str, str]) -> Expr:
         return GatherExpr(e.tensor, [_rename_expr(ix, env) for ix in e.indices])
     if isinstance(e, UnaryOp):
         return UnaryOp(e.op, _rename_expr(e.arg, env))
+    if isinstance(e, BitOpExpr):
+        return BitOpExpr(e.op, [_rename_expr(a, env) for a in e.args])
     if isinstance(e, BinOp):
         return BinOp(e.op, _rename_expr(e.lhs, env), _rename_expr(e.rhs, env))
     if isinstance(e, MaskExpr):
@@ -677,6 +781,21 @@ def _rename_stmts_scoped(stmts: Sequence[Stmt], env: Dict[str, str]) -> Tuple[Li
             tb, _ = _rename_stmts_scoped(s.then_body, dict(cur))
             eb, _ = _rename_stmts_scoped(s.else_body, dict(cur))
             out.append(IfStmt(s.node_id, _rename_expr(s.cond, cur), tb, eb))
+        elif isinstance(s, WhileTileStmt):
+            new_inits = [(cn, _rename_expr(ce, cur)) for cn, ce in s.carry_inits]
+            inner = dict(cur)
+            if s.iter_var is not None:
+                inner.pop(s.iter_var, None)
+            for cn, _ in s.carry_inits:
+                inner.pop(cn, None)
+                cur.pop(cn, None)
+            nc = _rename_expr(s.cond, inner)
+            nb, inner2 = _rename_stmts_scoped(s.body, inner)
+            new_upds = [(un, _rename_expr(ue, inner2)) for un, ue in s.carry_updates]
+            out.append(WhileTileStmt(
+                s.node_id, nc, s.max_iters, nb,
+                iter_var=s.iter_var, carry_inits=new_inits, carry_updates=new_upds,
+            ))
         else:
             out.append(s)
     return out, cur
@@ -730,6 +849,37 @@ def _capture_avoiding_splice(
             tb, _ = _rename_stmts_scoped(s.then_body, dict(ren))
             eb, _ = _rename_stmts_scoped(s.else_body, dict(ren))
             out.append(IfStmt(s.node_id, _rename_expr(s.cond, ren), tb, eb))
+        elif isinstance(s, WhileTileStmt):
+            new_inits: List[Tuple[str, Expr]] = []
+            inner = dict(ren)
+            if s.iter_var is not None:
+                inner.pop(s.iter_var, None)
+            new_cnames: List[str] = []
+            for cn, ce in s.carry_inits:
+                nce = _rename_expr(ce, ren)
+                if cn in avoid_names:
+                    while True:
+                        cand = f"{cn}_s{fresh_counter[0]}"
+                        fresh_counter[0] += 1
+                        if cand not in used_names:
+                            break
+                    used_names.add(cand)
+                    ren[cn] = cand
+                    inner[cn] = cand
+                    new_cnames.append(cand)
+                    new_inits.append((cand, nce))
+                else:
+                    ren.pop(cn, None)
+                    inner.pop(cn, None)
+                    new_cnames.append(cn)
+                    new_inits.append((cn, nce))
+            nc = _rename_expr(s.cond, inner)
+            nb, inner2 = _rename_stmts_scoped(s.body, inner)
+            new_upds = [(ncn, _rename_expr(ue, inner2)) for (_, ue), ncn in zip(s.carry_updates, new_cnames)]
+            out.append(WhileTileStmt(
+                s.node_id, nc, s.max_iters, nb,
+                iter_var=s.iter_var, carry_inits=new_inits, carry_updates=new_upds,
+            ))
         else:
             out.append(s)
     return out
@@ -754,6 +904,8 @@ def _expr_sort_key(e: Expr) -> str:
         return f"3:{e.tensor}[{idxs}]"
     if isinstance(e, UnaryOp):
         return f"4:{e.op}({_expr_sort_key(e.arg)})"
+    if isinstance(e, BitOpExpr):
+        return f"4B:{e.op}({','.join(_expr_sort_key(a) for a in e.args)})"
     if isinstance(e, BinOp):
         return f"5:{e.op}({_expr_sort_key(e.lhs)},{_expr_sort_key(e.rhs)})"
     if isinstance(e, MaskExpr):
@@ -936,12 +1088,24 @@ def _fold_and_simplify_expr(
                     return _make_false_expr() if cb else _make_true_expr()
             elif e.op == "i32":
                 # Keep explicit UnaryOp("i32", NumLit(int(v))) to preserve i32 type in typechecker & lowering!
-                cv = _eval_const_num(arg)
-                if cv is not None:
-                    iv = float(int(cv))
-                    if iv != cv:
+                iv_i = _eval_const_int(arg)
+                if iv_i is not None:
+                    folded_i = UnaryOp("i32", NumLit(_norm_zero(float(iv_i))))
+                    if UnaryOp("i32", arg) != folded_i:
                         stats.constants_folded += 1
-                    return UnaryOp("i32", NumLit(_norm_zero(iv)))
+                    return folded_i
+            elif e.op == "u32":
+                iv_u = _eval_const_int(arg)
+                if iv_u is not None:
+                    folded_u = UnaryOp("u32", NumLit(_norm_zero(float(iv_u & 0xFFFFFFFF))))
+                    if UnaryOp("u32", arg) != folded_u:
+                        stats.constants_folded += 1
+                    return folded_u
+            elif e.op == "popc":
+                iv_p = _eval_const_int(arg)
+                if iv_p is not None:
+                    stats.constants_folded += 1
+                    return UnaryOp("i32", NumLit(float(bin(iv_p & 0xFFFFFFFF).count("1"))))
             elif e.op in ("f16", "bf16") and cfg.fold_low_precision:
                 cv = _eval_const_num(arg)
                 if cv is not None:
@@ -976,6 +1140,31 @@ def _fold_and_simplify_expr(
                 stats.identities_simplified += 1
                 return arg
         return UnaryOp(e.op, arg)
+
+    if isinstance(e, BitOpExpr):
+        nargs = [
+            _fold_and_simplify_expr(a, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env)
+            for a in e.args
+        ]
+        if cfg.constant_folding:
+            if e.op in ("bfe", "bfi", "fshl", "fshr"):
+                c_ints = [_eval_const_int(a) for a in nargs]
+                if all(v is not None for v in c_ints):
+                    res_b = _eval_bitop_const(e.op, [int(v) for v in c_ints])  # type: ignore[arg-type]
+                    if res_b is not None:
+                        stats.constants_folded += 1
+                        return UnaryOp("u32", NumLit(_norm_zero(float(res_b & 0xFFFFFFFF))))
+            elif e.op == "warp_lut" and len(nargs) == 2:
+                # NEVER constant-fold warp_lut unless `val` is provably constant AND `lane` is pure!
+                val_a, lane_a = nargs[0], nargs[1]
+                val_is_const = (
+                    _eval_const_num(val_a) is not None
+                    or (isinstance(val_a, UnaryOp) and val_a.op in ("i32", "u32") and _eval_const_num(val_a.arg) is not None)
+                )
+                if val_is_const and is_total_pure(lane_a, cfg.preserve_faults):
+                    stats.constants_folded += 1
+                    return val_a
+        return BitOpExpr(e.op, nargs)
 
     if isinstance(e, BinOp):
         lhs = _fold_and_simplify_expr(e.lhs, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env)
@@ -1158,7 +1347,11 @@ def _is_non_f32_expr(e: Expr, non_f32_vars: Set[str]) -> bool:
         return True
     if isinstance(e, PopOpExpr) and e.op in ("argmin", "argmax", "rank_of"):
         return True
-    if isinstance(e, UnaryOp) and e.op in ("i32", "!", "lift_lse"):
+    if isinstance(e, UnaryOp) and e.op in ("i32", "u32", "popc", "!", "lift_lse", "bit_not", "i8", "u8", "unpack_i4_lo", "unpack_i4_hi"):
+        return True
+    if isinstance(e, BitOpExpr):
+        if e.op == "warp_lut":
+            return len(e.args) > 0 and _is_non_f32_expr(e.args[0], non_f32_vars)
         return True
     if isinstance(e, BinOp) and e.op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "floordiv", "mod"):
         return True
@@ -1192,6 +1385,18 @@ def _stmts_struct_eq(a: Sequence[Stmt], b: Sequence[Stmt]) -> bool:
                 _expr_sort_key(sa.cond) != _expr_sort_key(sb.cond)
                 or not _stmts_struct_eq(sa.then_body, sb.then_body)
                 or not _stmts_struct_eq(sa.else_body, sb.else_body)
+            ):
+                return False
+        elif isinstance(sa, WhileTileStmt) and isinstance(sb, WhileTileStmt):
+            if (
+                sa.iter_var != sb.iter_var
+                or sa.max_iters != sb.max_iters
+                or len(sa.carry_inits) != len(sb.carry_inits)
+                or any(cna != cnb or _expr_sort_key(cea) != _expr_sort_key(ceb) for (cna, cea), (cnb, ceb) in zip(sa.carry_inits, sb.carry_inits))
+                or _expr_sort_key(sa.cond) != _expr_sort_key(sb.cond)
+                or not _stmts_struct_eq(sa.body, sb.body)
+                or len(sa.carry_updates) != len(sb.carry_updates)
+                or any(una != unb or _expr_sort_key(uea) != _expr_sort_key(ueb) for (una, uea), (unb, ueb) in zip(sa.carry_updates, sb.carry_updates))
             ):
                 return False
         elif sa != sb:
@@ -1384,6 +1589,122 @@ def _fold_and_elim_branches_stmts(
                                 cur_scope.add(t)
                     continue
             result.append(IfStmt(s.node_id, ncond, opt_t, opt_e))
+
+        elif isinstance(s, WhileTileStmt):
+            new_inits: List[Tuple[str, Expr]] = [
+                (cn, _fold_and_simplify_expr(ce, cur_f, cur_b, cur_v, vec_tensors, cfg, stats, cur_nf, cur_cp))
+                for cn, ce in s.carry_inits
+            ]
+            inner_f = dict(cur_f)
+            inner_b = dict(cur_b)
+            inner_v = set(cur_v)
+            inner_nf = set(cur_nf)
+            inner_sc = set(cur_scope)
+            inner_cp = dict(cur_cp)
+            if s.iter_var is not None:
+                inner_f.pop(s.iter_var, None)
+                inner_b.pop(s.iter_var, None)
+                inner_v.discard(s.iter_var)
+                inner_nf.add(s.iter_var)
+                inner_sc.add(s.iter_var)
+                inner_cp = {k: v for k, v in inner_cp.items() if k != s.iter_var and v != s.iter_var}
+            for cn, nce in new_inits:
+                inner_f.pop(cn, None)
+                inner_b.pop(cn, None)
+                inner_v.discard(cn)
+                inner_sc.add(cn)
+                inner_cp = {k: v for k, v in inner_cp.items() if k != cn and v != cn}
+                if _is_non_f32_expr(nce, cur_nf):
+                    inner_nf.add(cn)
+                else:
+                    inner_nf.discard(cn)
+
+            ncond = _fold_and_simplify_expr(s.cond, inner_f, inner_b, inner_v, vec_tensors, cfg, stats, inner_nf, inner_cp)
+            cb = _eval_const_bool(ncond)
+            other_w = all_prog_stmts_written_elsewhere | _collect_written_outputs_stmts(
+                result + stmts[idx_st + 1:], out_names
+            )
+            if cfg.unreachable_branch_elim and cb is False:
+                dropped_w = _collect_written_outputs_stmts(s.body, out_names)
+                sole_outs = dropped_w - other_w
+                if not sole_outs:
+                    stats.unreachable_branches_eliminated += 1
+                    # Preserve carry_inits as LetStmts before eliminating the dead loop!
+                    for cn, nce in new_inits:
+                        result.append(LetStmt([cn], nce))
+                        cur_f.pop(cn, None)
+                        cur_b.pop(cn, None)
+                        cur_v.discard(cn)
+                        cur_nf.discard(cn)
+                        cur_scope.add(cn)
+                        cur_cp = {k: v for k, v in cur_cp.items() if k != cn and v != cn}
+                        if cfg.constant_folding:
+                            cv = _eval_const_num(nce)
+                            if cv is not None:
+                                cur_f[cn] = cv
+                        if cfg.canonicalize and isinstance(nce, VarRef) and nce.name != cn and nce.name not in vec_tensors:
+                            cur_cp[cn] = nce.name
+                        if _is_non_f32_expr(nce, cur_nf):
+                            cur_nf.add(cn)
+                    continue
+
+            nb = _fold_and_elim_branches_stmts(
+                s.body, inner_f, inner_b, inner_v, vec_tensors, inner_nf, inner_sc,
+                out_names, other_w, cfg, stats, fresh_counter, inner_cp,
+            )
+            # Prepare env for carry_updates: kill any variables bound inside `nb` so outer constants/copies don't leak over them
+            upd_f = dict(inner_f)
+            upd_b = dict(inner_b)
+            upd_v = set(inner_v)
+            upd_nf = set(inner_nf)
+            upd_cp = dict(inner_cp)
+            for bst in nb:
+                if isinstance(bst, LetStmt):
+                    for t in bst.targets:
+                        upd_f.pop(t, None); upd_b.pop(t, None); upd_v.discard(t); upd_nf.discard(t)
+                        upd_cp = {k: v for k, v in upd_cp.items() if k != t and v != t}
+                    if len(bst.targets) == 1:
+                        t0 = bst.targets[0]
+                        if cfg.constant_folding:
+                            cv = _eval_const_num(bst.rhs)
+                            cb2 = _eval_const_bool(bst.rhs)
+                            if cv is not None:
+                                upd_f[t0] = cv
+                            elif cb2 is not None:
+                                upd_b[t0] = cb2
+                        if cfg.canonicalize and isinstance(bst.rhs, VarRef) and bst.rhs.name != t0 and bst.rhs.name not in vec_tensors:
+                            upd_cp[t0] = bst.rhs.name
+                        if _is_vec_like_expr(bst.rhs, upd_v, vec_tensors):
+                            upd_v.add(t0)
+                        elif _is_non_f32_expr(bst.rhs, upd_nf):
+                            upd_nf.add(t0)
+                elif isinstance(bst, WhileTileStmt):
+                    for cn2, nce2 in bst.carry_inits:
+                        upd_f.pop(cn2, None); upd_b.pop(cn2, None); upd_v.discard(cn2)
+                        upd_cp = {k: v for k, v in upd_cp.items() if k != cn2 and v != cn2}
+                        if _is_non_f32_expr(nce2, upd_nf):
+                            upd_nf.add(cn2)
+                        else:
+                            upd_nf.discard(cn2)
+            new_upds = [
+                (un, _fold_and_simplify_expr(ue, upd_f, upd_b, upd_v, vec_tensors, cfg, stats, upd_nf, upd_cp))
+                for un, ue in s.carry_updates
+            ]
+            result.append(WhileTileStmt(
+                s.node_id, ncond, s.max_iters, nb,
+                iter_var=s.iter_var, carry_inits=new_inits, carry_updates=new_upds,
+            ))
+            # Expose carry variables into outer scope (value is loop-dependent, so drop any stale outer const/copy!)
+            for cn, nce in new_inits:
+                cur_f.pop(cn, None)
+                cur_b.pop(cn, None)
+                cur_v.discard(cn)
+                cur_scope.add(cn)
+                cur_cp = {k: v for k, v in cur_cp.items() if k != cn and v != cn}
+                if _is_non_f32_expr(nce, cur_nf):
+                    cur_nf.add(cn)
+                else:
+                    cur_nf.discard(cn)
         else:
             result.append(s)
     return result
@@ -1473,6 +1794,61 @@ def _dce_stmts(
             live_b.discard(s.var)
             live.update(live_b)
 
+        elif isinstance(s, WhileTileStmt):
+            carry_names = [cn for cn, _ in s.carry_inits]
+            carry_set = set(carry_names)
+            cond_vars: Set[str] = set()
+            _collect_free_vars_expr(s.cond, cond_vars)
+            # Fixed-point liveness across post-loop uses, cond, body, and carry_updates
+            needed_carries: Set[str] = {cn for cn in carry_names if cn in live}
+            needed_carries.update(cn for cn in carry_names if cn in cond_vars)
+            for (cn, ie), (_, ue) in zip(s.carry_inits, s.carry_updates):
+                if not is_total_pure(ie, cfg.preserve_faults) or not is_total_pure(ue, cfg.preserve_faults):
+                    needed_carries.add(cn)
+            while True:
+                upd_live_fp: Set[str] = set()
+                for cn, ue in s.carry_updates:
+                    if cn in needed_carries:
+                        _collect_free_vars_expr(ue, upd_live_fp)
+                dummy_st = OptimizationStats()
+                nb_fp, live_b_fp = _dce_stmts(s.body, upd_live_fp, cfg, dummy_st, is_top_level=False)
+                added = {cn for cn in carry_names if cn in live_b_fp and cn not in needed_carries}
+                if not added:
+                    break
+                needed_carries.update(added)
+
+            # Check if entire WhileTileStmt is dead (no live carries, no side-effecting body, pure cond)
+            if not needed_carries and not nb_fp and is_total_pure(s.cond, cfg.preserve_faults):
+                stats.dead_loops_eliminated += 1
+                continue
+
+            # Run final DCE on body with real stats using fixed-point `needed_carries`
+            upd_live_final: Set[str] = set()
+            kept_inits: List[Tuple[str, Expr]] = []
+            kept_updates: List[Tuple[str, Expr]] = []
+            for (cn, ie), (un, ue) in zip(s.carry_inits, s.carry_updates):
+                if cn in needed_carries:
+                    kept_inits.append((cn, ie))
+                    kept_updates.append((un, ue))
+                    _collect_free_vars_expr(ue, upd_live_final)
+                else:
+                    stats.dead_lets_eliminated += 1
+            nb, live_b = _dce_stmts(s.body, upd_live_final, cfg, stats, is_top_level=False)
+            kept_rev.append(WhileTileStmt(
+                s.node_id, s.cond, s.max_iters, nb,
+                iter_var=s.iter_var, carry_inits=kept_inits, carry_updates=kept_updates,
+            ))
+            # Update outer liveness: carry vars are defined by WhileTileStmt
+            for cn in carry_names:
+                live.discard(cn)
+            loop_in = set(live_b) | cond_vars
+            if s.iter_var is not None:
+                loop_in.discard(s.iter_var)
+            loop_in -= carry_set
+            live.update(loop_in)
+            for _, ie in kept_inits:
+                _collect_free_vars_expr(ie, live)
+
         else:
             kept_rev.append(s)
 
@@ -1500,6 +1876,10 @@ def _expr_is_inlineable_in_canon(e: Expr, state_names: Set[str], preserve_faults
         return all(_expr_is_inlineable_in_canon(ix, state_names, preserve_faults) for ix in e.indices)
     if isinstance(e, UnaryOp):
         return _expr_is_inlineable_in_canon(e.arg, state_names, preserve_faults)
+    if isinstance(e, BitOpExpr):
+        if e.op == "warp_lut":
+            return False
+        return all(_expr_is_inlineable_in_canon(a, state_names, preserve_faults) for a in e.args)
     if isinstance(e, BinOp):
         return (
             _expr_is_inlineable_in_canon(e.lhs, state_names, preserve_faults)
@@ -1528,6 +1908,8 @@ def _count_var_uses_expr(e: Expr, target: str) -> int:
         return sum(_count_var_uses_expr(ix, target) for ix in e.indices)
     if isinstance(e, UnaryOp):
         return _count_var_uses_expr(e.arg, target)
+    if isinstance(e, BitOpExpr):
+        return sum(_count_var_uses_expr(a, target) for a in e.args)
     if isinstance(e, BinOp):
         return _count_var_uses_expr(e.lhs, target) + _count_var_uses_expr(e.rhs, target)
     if isinstance(e, MaskExpr):
@@ -1590,6 +1972,8 @@ def _subst_var_expr(e: Expr, target: str, repl: Expr) -> Expr:
         return GatherExpr(e.tensor, [_subst_var_expr(ix, target, repl) for ix in e.indices])
     if isinstance(e, UnaryOp):
         return UnaryOp(e.op, _subst_var_expr(e.arg, target, repl))
+    if isinstance(e, BitOpExpr):
+        return BitOpExpr(e.op, [_subst_var_expr(a, target, repl) for a in e.args])
     if isinstance(e, BinOp):
         return BinOp(e.op, _subst_var_expr(e.lhs, target, repl), _subst_var_expr(e.rhs, target, repl))
     if isinstance(e, MaskExpr):
@@ -1640,6 +2024,12 @@ def _inline_single_use_stmts(stmts: List[Stmt], state_names: Set[str], preserve_
                 s.node_id, s.cond,
                 _inline_single_use_stmts(s.then_body, state_names, preserve_faults),
                 _inline_single_use_stmts(s.else_body, state_names, preserve_faults),
+            ))
+        elif isinstance(s, WhileTileStmt):
+            cur.append(WhileTileStmt(
+                s.node_id, s.cond, s.max_iters,
+                _inline_single_use_stmts(s.body, state_names, preserve_faults),
+                iter_var=s.iter_var, carry_inits=list(s.carry_inits), carry_updates=list(s.carry_updates),
             ))
         elif isinstance(s, LetStmt) and isinstance(s.rhs, TileFoldExpr):
             f = s.rhs
@@ -1696,9 +2086,23 @@ def _inline_single_use_stmts(stmts: List[Stmt], state_names: Set[str], preserve_
                     if u_c > 0:
                         total_uses += u_c
                         use_stmt_idx = j
+                elif isinstance(sj, WhileTileStmt):
+                    inner_f2: Set[str] = set()
+                    _collect_free_vars_stmts([sj], inner_f2)
+                    if v in inner_f2:
+                        safe = False
+                        break
+                    if any(cn == v for cn, _ in sj.carry_inits):
+                        break
+                    if any(cn in rhs_free for cn, _ in sj.carry_inits):
+                        rem_free_w: Set[str] = set()
+                        _collect_free_vars_stmts(cur[j + 1:], rem_free_w)
+                        if v in rem_free_w:
+                            safe = False
+                        break
                 else:
                     # Don't sink into ParStmt / ForStmt loops!
-                    inner_f2: Set[str] = set()
+                    inner_f2 = set()
                     _collect_free_vars_stmts([sj], inner_f2)
                     if v in inner_f2:
                         safe = False
@@ -1734,6 +2138,7 @@ def alpha_canonicalize_program(prog: BeanProgram) -> BeanProgram:
     c_cnt = [0]
     l_cnt = [0]
     if_cnt = [0]
+    wt_cnt = [0]
     s_cnt = [0]
 
     reserved: Set[str] = (
@@ -1761,6 +2166,8 @@ def alpha_canonicalize_program(prog: BeanProgram) -> BeanProgram:
             return GatherExpr(e.tensor, [canon_expr(ix, env) for ix in e.indices])
         if isinstance(e, UnaryOp):
             return UnaryOp(e.op, canon_expr(e.arg, env))
+        if isinstance(e, BitOpExpr):
+            return BitOpExpr(e.op, [canon_expr(a, env) for a in e.args])
         if isinstance(e, BinOp):
             return BinOp(e.op, canon_expr(e.lhs, env), canon_expr(e.rhs, env))
         if isinstance(e, MaskExpr):
@@ -1845,6 +2252,30 @@ def alpha_canonicalize_program(prog: BeanProgram) -> BeanProgram:
                 tb, _ = canon_stmts(s.then_body, dict(cur))
                 eb, _ = canon_stmts(s.else_body, dict(cur))
                 out.append(IfStmt(iid, nc, tb, eb))
+            elif isinstance(s, WhileTileStmt):
+                wtid = f"wt{wt_cnt[0]}"; wt_cnt[0] += 1
+                new_inits_c: List[Tuple[str, Expr]] = []
+                new_cnames_c: List[str] = []
+                inner_wt = dict(cur)
+                new_iv: Optional[str] = None
+                if s.iter_var is not None:
+                    new_iv = fresh_var()
+                    inner_wt[s.iter_var] = new_iv
+                for cn, ce in s.carry_inits:
+                    nce = canon_expr(ce, cur)
+                    ncn = fresh_var()
+                    new_cnames_c.append(ncn)
+                    new_inits_c.append((ncn, nce))
+                    inner_wt[cn] = ncn
+                nc = canon_expr(s.cond, inner_wt)
+                nb, inner_wt2 = canon_stmts(s.body, inner_wt)
+                new_upds_c = [(ncn, canon_expr(ue, inner_wt2)) for (_, ue), ncn in zip(s.carry_updates, new_cnames_c)]
+                out.append(WhileTileStmt(
+                    wtid, nc, s.max_iters, nb,
+                    iter_var=new_iv, carry_inits=new_inits_c, carry_updates=new_upds_c,
+                ))
+                for (cn, _), ncn in zip(s.carry_inits, new_cnames_c):
+                    cur[cn] = ncn
             else:
                 out.append(s)
         return out, cur
@@ -1860,11 +2291,112 @@ def alpha_canonicalize_program(prog: BeanProgram) -> BeanProgram:
     )
 
 
+def _opt_expr_to_dict(e: Expr) -> Dict[str, Any]:
+    if isinstance(e, AbsentExpr):
+        return {"k": "AbsentExpr"}
+    if isinstance(e, NumLit):
+        return {"k": "NumLit", "v": e.value}
+    if isinstance(e, VarRef):
+        return {"k": "VarRef", "n": e.name}
+    if isinstance(e, IndexExpr):
+        return {
+            "k": "IndexExpr", "t": e.tensor,
+            "idx": [None if ix is None else _opt_expr_to_dict(ix) for ix in e.indices],
+            "T": e.transposed,
+        }
+    if isinstance(e, UnaryOp):
+        return {"k": "UnaryOp", "op": e.op, "a": _opt_expr_to_dict(e.arg)}
+    if isinstance(e, BitOpExpr):
+        return {"k": "BitOpExpr", "op": e.op, "args": [_opt_expr_to_dict(a) for a in e.args]}
+    if isinstance(e, BinOp):
+        return {"k": "BinOp", "op": e.op, "l": _opt_expr_to_dict(e.lhs), "r": _opt_expr_to_dict(e.rhs)}
+    if isinstance(e, MaskExpr):
+        return {"k": "MaskExpr", "c": _opt_expr_to_dict(e.cond), "t": _opt_expr_to_dict(e.true_val), "f": _opt_expr_to_dict(e.false_val)}
+    if isinstance(e, LetExpr):
+        return {"k": "LetExpr", "st": [_opt_stmt_to_dict(s) for s in e.stmts], "res": _opt_expr_to_dict(e.result)}
+    if isinstance(e, ContractExpr):
+        return {"k": "ContractExpr", "id": e.node_id, "l": _opt_expr_to_dict(e.lhs), "r": _opt_expr_to_dict(e.rhs)}
+    if isinstance(e, TupleExpr):
+        return {"k": "TupleExpr", "el": [_opt_expr_to_dict(x) for x in e.elems]}
+    if isinstance(e, TileFoldExpr):
+        return {
+            "k": "TileFoldExpr", "id": e.node_id, "v": e.var, "b": e.bound, "m": e.monoid,
+            "st": [_opt_stmt_to_dict(s) for s in e.body_stmts], "res": _opt_expr_to_dict(e.result),
+        }
+    if isinstance(e, RandExpr):
+        return {
+            "k": "RandExpr", "op": e.op,
+            "s": _opt_expr_to_dict(e.seed), "st": _opt_expr_to_dict(e.stream), "k2": _opt_expr_to_dict(e.step),
+            "d": e.bound_dim,
+        }
+    if isinstance(e, SafeIdxExpr):
+        return {"k": "SafeIdxExpr", "op": e.op, "e": _opt_expr_to_dict(e.expr), "d": e.bound_dim}
+    if isinstance(e, GatherExpr):
+        return {"k": "GatherExpr", "t": e.tensor, "idx": [_opt_expr_to_dict(x) for x in e.indices]}
+    if isinstance(e, PopOpExpr):
+        return {"k": "PopOpExpr", "op": e.op, "t": e.tensor, "a": None if e.arg is None else _opt_expr_to_dict(e.arg)}
+    if isinstance(e, ClampExpr):
+        return {"k": "ClampExpr", "e": _opt_expr_to_dict(e.expr), "lo": _opt_expr_to_dict(e.lo), "hi": _opt_expr_to_dict(e.hi)}
+    if isinstance(e, OuterExpr):
+        return {"k": "OuterExpr", "l": _opt_expr_to_dict(e.lhs), "r": _opt_expr_to_dict(e.rhs)}
+    if isinstance(e, PermuteExpr):
+        return {"k": "PermuteExpr", "t": e.tensor, "p": list(e.perm)}
+    if isinstance(e, SortExpr):
+        return {"k": "SortExpr", "op": e.op, "e": _opt_expr_to_dict(e.expr)}
+    if isinstance(e, ScanFoldExpr):
+        return {
+            "k": "ScanFoldExpr", "id": e.node_id, "v": e.var, "b": e.bound, "m": e.monoid,
+            "st": [_opt_stmt_to_dict(s) for s in e.body_stmts], "res": _opt_expr_to_dict(e.result),
+            "rst": None if e.reset_cond is None else _opt_expr_to_dict(e.reset_cond),
+            "inc": bool(e.inclusive), "rev": bool(e.reverse),
+        }
+    if isinstance(e, OracleCallExpr):
+        return {"k": "OracleCallExpr", "o": e.oracle, "a": _opt_expr_to_dict(e.arg)}
+    raise TypeError(f"Unknown Expr {type(e)}")
+
+
+def _opt_stmt_to_dict(s: Stmt) -> Dict[str, Any]:
+    if isinstance(s, ParStmt):
+        return {"k": "ParStmt", "id": s.node_id, "v": s.var, "b": s.bound, "body": [_opt_stmt_to_dict(x) for x in s.body]}
+    if isinstance(s, ForStmt):
+        return {"k": "ForStmt", "id": s.node_id, "v": s.var, "b": s.bound, "body": [_opt_stmt_to_dict(x) for x in s.body]}
+    if isinstance(s, IfStmt):
+        return {
+            "k": "IfStmt", "id": s.node_id, "c": _opt_expr_to_dict(s.cond),
+            "t": [_opt_stmt_to_dict(x) for x in s.then_body], "e": [_opt_stmt_to_dict(x) for x in s.else_body],
+        }
+    if isinstance(s, WhileTileStmt):
+        return {
+            "k": "WhileTileStmt", "id": s.node_id, "c": _opt_expr_to_dict(s.cond),
+            "mi": int(s.max_iters), "iv": s.iter_var,
+            "ci": [[cn, _opt_expr_to_dict(ce)] for cn, ce in s.carry_inits],
+            "body": [_opt_stmt_to_dict(x) for x in s.body],
+            "cu": [[un, _opt_expr_to_dict(ue)] for un, ue in s.carry_updates],
+        }
+    if isinstance(s, LetStmt):
+        return {"k": "LetStmt", "tgts": list(s.targets), "rhs": _opt_expr_to_dict(s.rhs)}
+    if isinstance(s, StoreStmt):
+        return {
+            "k": "StoreStmt", "id": s.node_id, "t": s.target,
+            "idx": [_opt_expr_to_dict(x) for x in s.indices], "rhs": _opt_expr_to_dict(s.rhs), "atom": s.is_atomic,
+        }
+    raise TypeError(f"Unknown Stmt {type(s)}")
+
+
 def _program_canonical_json(prog: BeanProgram) -> str:
     """Serialize a BeanProgram deterministically for canonical hashing (excluding program name)."""
-    from bean_evo_api import program_to_dict
-    d = program_to_dict(prog)
-    d.pop("name", None)
+    d: Dict[str, Any] = {
+        "inputs": [{"n": p.name, "dt": p.dtype, "sh": list(p.shape)} for p in prog.inputs],
+        "outputs": [{"n": p.name, "dt": p.dtype, "sh": list(p.shape)} for p in prog.outputs],
+        "body": [_opt_stmt_to_dict(s) for s in prog.body],
+    }
+    if prog.states:
+        d["states"] = [{"n": p.name, "dt": p.dtype, "sh": list(p.shape)} for p in prog.states]
+    if prog.oracles:
+        d["oracles"] = [
+            {"n": o.name, "adt": o.arg_dtype, "adim": o.arg_dim, "rdt": o.ret_dtype}
+            for o in prog.oracles
+        ]
     return json.dumps(d, sort_keys=True)
 
 

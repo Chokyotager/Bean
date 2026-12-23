@@ -658,6 +658,33 @@ def parse_gbean_file(
         return parse_gbean_source(f.read(), default_v2_banks=default_v2_banks)
 
 
+def parse_gbean_any(
+    text: str,
+    *,
+    default_v2_banks: Optional[Tuple[int, int, int]] = None,
+):
+    """Unified `.gbean` v1/v2/v3 parser dispatching `version 3` capsules cleanly."""
+    for raw in text.splitlines():
+        line = raw.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if line == "version 3" or line.startswith("version 3 "):
+            from bean_gbean_v3 import parse_gbean_v3_text
+            return parse_gbean_v3_text(text)
+        break
+    return parse_gbean_source(text, default_v2_banks=default_v2_banks)
+
+
+def parse_gbean_any_file(
+    path: str,
+    *,
+    default_v2_banks: Optional[Tuple[int, int, int]] = None,
+):
+    """Read and parse any `.gbean` v1/v2/v3 file from disk."""
+    with open(path, "r", encoding="utf-8") as f:
+        return parse_gbean_any(f.read(), default_v2_banks=default_v2_banks)
+
+
 def _fmt_oracle(o: OracleDecl) -> str:
     return f"{o.name}(x: {o.arg_dtype}[{o.arg_dim}]) -> {o.ret_dtype}"
 
@@ -862,9 +889,20 @@ def _fmt_stmt_bean(st: Stmt, ind: int) -> str:
         lines.append(f"{pad}}}")
         return "\n".join(lines)
     if isinstance(st, WhileTileStmt):
-        lines = [f"{pad}while_tile ({_fmt_expr(st.cond, ind)}) max_iters {st.max_iters} {{"]
+        carry_s = ""
+        if st.carry_inits:
+            inits_str = ", ".join(f"{cn} = {_fmt_expr(ce, ind)}" for cn, ce in st.carry_inits)
+            carry_s = f" carry ({inits_str})"
+        if st.iter_var is not None:
+            hdr = f"{pad}while_tile {st.iter_var} in 0..{st.max_iters}{carry_s} ({_fmt_expr(st.cond, ind)}) {{"
+        else:
+            hdr = f"{pad}while_tile ({_fmt_expr(st.cond, ind)}) max_iters {st.max_iters}{carry_s} {{"
+        lines = [hdr]
         for sub in st.body:
             lines.append(_fmt_stmt_bean(sub, ind + 2))
+        if st.carry_updates:
+            upds_str = ", ".join(_fmt_expr(ue, ind + 2) for _, ue in st.carry_updates)
+            lines.append(f"{' ' * (ind + 2)}continue_with ({upds_str})")
         lines.append(f"{pad}}}")
         return "\n".join(lines)
     if isinstance(st, LetStmt):

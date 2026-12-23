@@ -31,9 +31,9 @@ import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr,
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, Param, ParStmt,
-    SafeIdxExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
+    SafeIdxExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
 )
 from bean_sched import KnobSpec, ScheduleSchema
 from bean_sched_ir import ScheduleIR
@@ -190,6 +190,7 @@ _BEAN_TO_TORCH_STR: Dict[str, str] = {
     "u8": "torch.uint8",
     "i4x2": "torch.uint8",
     "i32": "torch.int32",
+    "u32": "torch.uint32",
 }
 
 _BEAN_TO_TL_STR: Dict[str, str] = {
@@ -199,6 +200,7 @@ _BEAN_TO_TL_STR: Dict[str, str] = {
     "i8": "tl.int8",
     "u8": "tl.uint8",
     "i32": "tl.int32",
+    "u32": "tl.uint32",
 }
 
 
@@ -217,6 +219,9 @@ def _collect_free_vars(e: Expr) -> Set[str]:
             out.update(_collect_free_vars(ix))
     elif isinstance(e, UnaryOp):
         out.update(_collect_free_vars(e.arg))
+    elif isinstance(e, BitOpExpr):
+        for a in e.args:
+            out.update(_collect_free_vars(a))
     elif isinstance(e, BinOp):
         out.update(_collect_free_vars(e.lhs))
         out.update(_collect_free_vars(e.rhs))
@@ -313,6 +318,171 @@ _TRITON_FP8_HELPERS: List[str] = [
 ]
 
 
+_TRITON_BITOP_HELPERS: List[str] = [
+    "@triton.jit",
+    "def _bean_popc_u32(x):",
+    "    v = tl.cast(x, tl.uint32)",
+    "    v = v - ((v >> tl.cast(1, tl.uint32)) & tl.cast(0x55555555, tl.uint32))",
+    "    v = (v & tl.cast(0x33333333, tl.uint32)) + ((v >> tl.cast(2, tl.uint32)) & tl.cast(0x33333333, tl.uint32))",
+    "    v = (v + (v >> tl.cast(4, tl.uint32))) & tl.cast(0x0F0F0F0F, tl.uint32)",
+    "    return tl.cast((v * tl.cast(0x01010101, tl.uint32)) >> tl.cast(24, tl.uint32), tl.int32)",
+    "",
+    "",
+    "@triton.jit",
+    "def _bean_bfe_u32(x, pos, width):",
+    "    xv = tl.cast(x, tl.uint32)",
+    "    pv = tl.cast(pos, tl.uint32) & tl.cast(31, tl.uint32)",
+    "    wc = tl.cast(tl.minimum(tl.maximum(tl.cast(width, tl.int32), 0), 32), tl.uint32)",
+    "    ws = tl.minimum(wc, tl.cast(31, tl.uint32))",
+    "    wm = tl.where(wc >= tl.cast(32, tl.uint32), tl.cast(0xFFFFFFFF, tl.uint32), (tl.cast(1, tl.uint32) << ws) - tl.cast(1, tl.uint32))",
+    "    return (xv >> pv) & wm",
+    "",
+    "",
+    "@triton.jit",
+    "def _bean_bfi_u32(dst, src, pos, width):",
+    "    dv = tl.cast(dst, tl.uint32)",
+    "    sv = tl.cast(src, tl.uint32)",
+    "    pv = tl.cast(pos, tl.uint32) & tl.cast(31, tl.uint32)",
+    "    wc = tl.cast(tl.minimum(tl.maximum(tl.cast(width, tl.int32), 0), 32), tl.uint32)",
+    "    ws = tl.minimum(wc, tl.cast(31, tl.uint32))",
+    "    wm = tl.where(wc >= tl.cast(32, tl.uint32), tl.cast(0xFFFFFFFF, tl.uint32), (tl.cast(1, tl.uint32) << ws) - tl.cast(1, tl.uint32))",
+    "    fm = wm << pv",
+    "    return (dv & (~fm)) | ((sv & wm) << pv)",
+    "",
+    "",
+    "@triton.jit",
+    "def _bean_fshl_u32(hi, lo, sh):",
+    "    hv = tl.cast(hi, tl.uint32)",
+    "    lv = tl.cast(lo, tl.uint32)",
+    "    sv = tl.cast(sh, tl.uint32) & tl.cast(31, tl.uint32)",
+    "    si = tl.where(sv == tl.cast(0, tl.uint32), tl.cast(0, tl.uint32), tl.cast(32, tl.uint32) - sv)",
+    "    return tl.where(sv == tl.cast(0, tl.uint32), hv, (hv << sv) | (lv >> si))",
+    "",
+    "",
+    "@triton.jit",
+    "def _bean_fshr_u32(hi, lo, sh):",
+    "    hv = tl.cast(hi, tl.uint32)",
+    "    lv = tl.cast(lo, tl.uint32)",
+    "    sv = tl.cast(sh, tl.uint32) & tl.cast(31, tl.uint32)",
+    "    si = tl.where(sv == tl.cast(0, tl.uint32), tl.cast(0, tl.uint32), tl.cast(32, tl.uint32) - sv)",
+    "    return tl.where(sv == tl.cast(0, tl.uint32), lv, (lv >> sv) | (hv << si))",
+    "",
+    "",
+    "@triton.jit",
+    "def _bean_warp_lut_1d(val, lane, active_mask, BLOCK_SIZE: tl.constexpr):",
+    "    _ones = tl.full([BLOCK_SIZE], True, tl.int1)",
+    "    _v1d = tl.where(_ones, val, val)",
+    "    if BLOCK_SIZE >= 32 and (BLOCK_SIZE % 32) == 0:",
+    "        _l1d = tl.where(_ones, tl.cast(lane, tl.int32) & 31, tl.cast(lane, tl.int32) & 31)",
+    "        _a1d = tl.where(_ones, tl.cast(active_mask, tl.int32), tl.cast(active_mask, tl.int32))",
+    "        _wv = tl.reshape(_v1d, [BLOCK_SIZE // 32, 32])",
+    "        _wl = tl.reshape(_l1d, [BLOCK_SIZE // 32, 32])",
+    "        _wa = tl.reshape(_a1d, [BLOCK_SIZE // 32, 32])",
+    "        _gv = tl.reshape(tl.gather(_wv, _wl, axis=1), [BLOCK_SIZE])",
+    "        _ga = tl.reshape(tl.gather(_wa, _wl, axis=1), [BLOCK_SIZE]) != 0",
+    "        return tl.where(_ga, _gv, _v1d)",
+    "    return _v1d",
+    "",
+    "",
+    "@triton.jit",
+    "def _bean_warp_lut_2d(val, lane, active_mask, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):",
+    "    _ones = tl.full([BLOCK_M, BLOCK_N], True, tl.int1)",
+    "    _v2d = tl.where(_ones, val, val)",
+    "    if BLOCK_N >= 32 and (BLOCK_N % 32) == 0:",
+    "        _l2d = tl.where(_ones, tl.cast(lane, tl.int32) & 31, tl.cast(lane, tl.int32) & 31)",
+    "        _a2d = tl.where(_ones, tl.cast(active_mask, tl.int32), tl.cast(active_mask, tl.int32))",
+    "        _wv = tl.reshape(_v2d, [BLOCK_M, BLOCK_N // 32, 32])",
+    "        _wl = tl.reshape(_l2d, [BLOCK_M, BLOCK_N // 32, 32])",
+    "        _wa = tl.reshape(_a2d, [BLOCK_M, BLOCK_N // 32, 32])",
+    "        _gv = tl.reshape(tl.gather(_wv, _wl, axis=2), [BLOCK_M, BLOCK_N])",
+    "        _ga = tl.reshape(tl.gather(_wa, _wl, axis=2), [BLOCK_M, BLOCK_N]) != 0",
+    "        return tl.where(_ga, _gv, _v2d)",
+    "    return _v2d",
+    "",
+    "",
+]
+
+
+def _program_uses_bitops(tp: TypedProgram) -> bool:
+    def _e_has(e: Expr) -> bool:
+        if isinstance(e, BitOpExpr):
+            return True
+        if isinstance(e, UnaryOp):
+            return e.op == "popc" or _e_has(e.arg)
+        if isinstance(e, BinOp):
+            return _e_has(e.lhs) or _e_has(e.rhs)
+        if isinstance(e, MaskExpr):
+            return _e_has(e.cond) or _e_has(e.true_val) or _e_has(e.false_val)
+        if isinstance(e, ClampExpr):
+            return _e_has(e.expr) or _e_has(e.lo) or _e_has(e.hi)
+        if isinstance(e, TupleExpr):
+            return any(_e_has(el) for el in e.elems)
+        if isinstance(e, LetExpr):
+            return any(_e_has(st.rhs) for st in e.stmts) or _e_has(e.result)
+        if isinstance(e, TileFoldExpr):
+            return any(_s_has(s) for s in e.body_stmts) or _e_has(e.result)
+        return False
+
+    def _s_has(st: Stmt) -> bool:
+        if isinstance(st, ParStmt):
+            return any(_s_has(s) for s in st.body)
+        if isinstance(st, WhileTileStmt):
+            if _e_has(st.cond):
+                return True
+            if any(_e_has(ie) for _, ie in (getattr(st, "carry_inits", ()) or ())):
+                return True
+            if any(_e_has(ue) for _, ue in (getattr(st, "carry_updates", ()) or ())):
+                return True
+            return any(_s_has(s) for s in st.body)
+        if isinstance(st, IfStmt):
+            return _e_has(st.cond) or any(_s_has(s) for s in st.then_body) or any(_s_has(s) for s in st.else_body)
+        if isinstance(st, (LetStmt, StoreStmt)):
+            return _e_has(st.rhs)
+        return False
+
+    return any(_s_has(s) for s in tp.program.body)
+
+
+def _program_uses_warp_lut(tp: TypedProgram) -> bool:
+    def _e_has(e: Expr) -> bool:
+        if isinstance(e, BitOpExpr):
+            return e.op == "warp_lut" or any(_e_has(a) for a in e.args)
+        if isinstance(e, UnaryOp):
+            return _e_has(e.arg)
+        if isinstance(e, BinOp):
+            return _e_has(e.lhs) or _e_has(e.rhs)
+        if isinstance(e, MaskExpr):
+            return _e_has(e.cond) or _e_has(e.true_val) or _e_has(e.false_val)
+        if isinstance(e, ClampExpr):
+            return _e_has(e.expr) or _e_has(e.lo) or _e_has(e.hi)
+        if isinstance(e, TupleExpr):
+            return any(_e_has(el) for el in e.elems)
+        if isinstance(e, LetExpr):
+            return any(_e_has(st.rhs) for st in e.stmts) or _e_has(e.result)
+        if isinstance(e, TileFoldExpr):
+            return any(_s_has(s) for s in e.body_stmts) or _e_has(e.result)
+        return False
+
+    def _s_has(st: Stmt) -> bool:
+        if isinstance(st, ParStmt):
+            return any(_s_has(s) for s in st.body)
+        if isinstance(st, WhileTileStmt):
+            if _e_has(st.cond):
+                return True
+            if any(_e_has(ie) for _, ie in (getattr(st, "carry_inits", ()) or ())):
+                return True
+            if any(_e_has(ue) for _, ue in (getattr(st, "carry_updates", ()) or ())):
+                return True
+            return any(_s_has(s) for s in st.body)
+        if isinstance(st, IfStmt):
+            return _e_has(st.cond) or any(_s_has(s) for s in st.then_body) or any(_s_has(s) for s in st.else_body)
+        if isinstance(st, (LetStmt, StoreStmt)):
+            return _e_has(st.rhs)
+        return False
+
+    return any(_s_has(s) for s in tp.program.body)
+
+
 def _program_uses_f8e4m3(tp: TypedProgram) -> bool:
     for p in list(tp.program.inputs) + list(tp.program.outputs):
         if p.dtype == "f8e4m3":
@@ -321,6 +491,8 @@ def _program_uses_f8e4m3(tp: TypedProgram) -> bool:
     def _e_has(e: Expr) -> bool:
         if isinstance(e, UnaryOp):
             return e.op == "f8e4m3" or _e_has(e.arg)
+        if isinstance(e, BitOpExpr):
+            return any(_e_has(a) for a in e.args)
         if isinstance(e, BinOp):
             return e.op == "quant_f8e4m3" or _e_has(e.lhs) or _e_has(e.rhs)
         if isinstance(e, MaskExpr):
@@ -338,6 +510,13 @@ def _program_uses_f8e4m3(tp: TypedProgram) -> bool:
     def _s_has(st: Stmt) -> bool:
         if isinstance(st, ParStmt):
             return any(_s_has(s) for s in st.body)
+        if isinstance(st, WhileTileStmt):
+            return (
+                _e_has(st.cond)
+                or any(_e_has(ie) for _, ie in (getattr(st, "carry_inits", ()) or ()))
+                or any(_e_has(ue) for _, ue in (getattr(st, "carry_updates", ()) or ()))
+                or any(_s_has(s) for s in st.body)
+            )
         if isinstance(st, IfStmt):
             return _e_has(st.cond) or any(_s_has(s) for s in st.then_body) or any(_s_has(s) for s in st.else_body)
         if isinstance(st, (LetStmt, StoreStmt)):
@@ -370,6 +549,9 @@ class _TritonExprEmitter:
         safe_div_vars: Optional[Set[str]] = None,
         extra_lines: Optional[List[str]] = None,
         indent: str = "    ",
+        warp_lut_mode: str = "none",
+        warp_lut_block_shape: Tuple[str, ...] = ("BLOCK_SIZE",),
+        active_mask_expr: Optional[str] = None,
     ):
         self.tp = tp
         self.var_map = dict(var_map)
@@ -380,7 +562,20 @@ class _TritonExprEmitter:
         self.safe_div_vars: Set[str] = set(safe_div_vars or ())
         self.extra_lines = extra_lines if extra_lines is not None else []
         self.indent = indent
+        self.warp_lut_mode = warp_lut_mode
+        self.warp_lut_block_shape = tuple(warp_lut_block_shape)
+        self.active_mask_expr = active_mask_expr
         self._tmp = 0
+
+    def _emit_u32_lit_or_expr(self, arg: Expr) -> str:
+        if isinstance(arg, NumLit) and arg.value == int(arg.value):
+            return f"tl.cast({int(arg.value) & 0xFFFFFFFF}, tl.uint32)"
+        return self.emit(arg)
+
+    def _emit_i32_lit_or_expr(self, arg: Expr) -> str:
+        if isinstance(arg, NumLit) and arg.value == int(arg.value):
+            return str(int(arg.value))
+        return self.emit(arg)
 
     def _fresh(self, pfx: str = "_tmp") -> str:
         self._tmp += 1
@@ -440,13 +635,15 @@ class _TritonExprEmitter:
                 raise BeanCompileError(f"Triton emitter: unsupported slice indexing on {e.tensor!r}")
             off = self._emit_flat_offset(param.shape, non_none)
             m = self._combined_mask_for_indices(non_none)
-            other_lit = "0" if param.dtype in ("i32", "i8", "u8", "i4x2", "f8e4m3") else "0.0"
+            other_lit = "0" if param.dtype in ("i32", "u32", "i8", "u8", "i4x2", "f8e4m3") else "0.0"
             if m is not None:
                 ld = f"tl.load({e.tensor}_ptr + ({off}), mask=({m}), other={other_lit})"
             else:
                 ld = f"tl.load({e.tensor}_ptr + ({off}))"
             if param.dtype == "f8e4m3":
                 return f"_bean_f8e4m3_u8_to_f32({ld})"
+            if param.dtype == "u32":
+                return f"tl.cast({ld}, tl.uint32)"
             if param.dtype in FLOAT_DTYPES:
                 return f"tl.cast({ld}, tl.float32)"
             return f"tl.cast({ld}, tl.int32)"
@@ -480,6 +677,12 @@ class _TritonExprEmitter:
                 return f"tl.cast({ac}, tl.float32)"
             if op == "i32":
                 return f"tl.cast({ac}, tl.int32)"
+            if op == "u32":
+                if isinstance(e.arg, NumLit) and e.arg.value == int(e.arg.value):
+                    return f"tl.cast({int(e.arg.value) & 0xFFFFFFFF}, tl.uint32)"
+                return f"tl.cast({ac}, tl.uint32)"
+            if op == "popc":
+                return f"_bean_popc_u32({self._emit_u32_lit_or_expr(e.arg)})"
             if op == "f16":
                 return f"tl.cast(tl.cast({ac}, tl.float16), tl.float32)"
             if op == "bf16":
@@ -535,6 +738,26 @@ class _TritonExprEmitter:
             if op == "isinf":
                 return f"(_libdev.isinf(tl.cast({ac}, tl.float32)) != 0)"
             raise BeanCompileError(f"Triton emitter: unsupported unary op {op!r}")
+        if isinstance(e, BitOpExpr):
+            bop = e.op
+            if bop == "bfe":
+                return f"_bean_bfe_u32({self._emit_u32_lit_or_expr(e.args[0])}, {self._emit_i32_lit_or_expr(e.args[1])}, {self._emit_i32_lit_or_expr(e.args[2])})"
+            if bop == "bfi":
+                return f"_bean_bfi_u32({self._emit_u32_lit_or_expr(e.args[0])}, {self._emit_u32_lit_or_expr(e.args[1])}, {self._emit_i32_lit_or_expr(e.args[2])}, {self._emit_i32_lit_or_expr(e.args[3])})"
+            if bop == "fshl":
+                return f"_bean_fshl_u32({self._emit_u32_lit_or_expr(e.args[0])}, {self._emit_u32_lit_or_expr(e.args[1])}, {self._emit_i32_lit_or_expr(e.args[2])})"
+            if bop == "fshr":
+                return f"_bean_fshr_u32({self._emit_u32_lit_or_expr(e.args[0])}, {self._emit_u32_lit_or_expr(e.args[1])}, {self._emit_i32_lit_or_expr(e.args[2])})"
+            if bop == "warp_lut":
+                vc = self.emit(e.args[0])
+                lc = self._emit_i32_lit_or_expr(e.args[1])
+                am = self.active_mask_expr or self.default_mask or "True"
+                if self.warp_lut_mode == "1d":
+                    return f"_bean_warp_lut_1d({vc}, {lc}, {am}, {self.warp_lut_block_shape[0]})"
+                if self.warp_lut_mode == "2d":
+                    return f"_bean_warp_lut_2d({vc}, {lc}, {am}, {self.warp_lut_block_shape[0]}, {self.warp_lut_block_shape[1]})"
+                return vc
+            raise BeanCompileError(f"Triton emitter: unsupported BitOpExpr {bop!r}")
         if isinstance(e, BinOp):
             op = e.op
             if op == "straight_through":
@@ -651,6 +874,8 @@ def _collect_atomic_output_names(stmts: Sequence[Stmt], *, include_conditional: 
         for st in ss:
             if isinstance(st, ParStmt):
                 _walk(st.body, under_if)
+            elif isinstance(st, WhileTileStmt):
+                _walk(st.body, True)
             elif isinstance(st, IfStmt):
                 _walk(st.then_body, True)
                 _walk(st.else_body, True)
@@ -692,7 +917,7 @@ def _emit_kernel_param_list(tp: TypedProgram, constexpr_params: Sequence[str]) -
                 l_args.append(f"_{p.name}_c")
         else:
             k_params.append(p.name)
-            l_args.append(f"int({p.name})" if p.dtype == "i32" else f"float({p.name})")
+            l_args.append(f"int({p.name})" if p.dtype in ("i32", "u32") else f"float({p.name})")
     for p in tp.program.outputs:
         k_params.append(f"{p.name}_ptr")
         if p.dtype == "f8e4m3":
@@ -718,7 +943,7 @@ def _emit_launcher_prolog(tp: TypedProgram, fn_name: str, zero_init_outs: Set[st
                 if not sym.isdigit():
                     in_dims.add(sym)
         else:
-            sig_parts.append(f"{p.name}: {'int' if p.dtype == 'i32' else 'float'}")
+            sig_parts.append(f"{p.name}: {'int' if p.dtype in ('i32', 'u32') else 'float'}")
     out_only_dims = [d for d in tp.dims if not d.isdigit() and d not in in_dims]
     if out_only_dims:
         sig_parts.append("*, " + ", ".join(f"{d}: int = 1" for d in out_only_dims))
@@ -795,6 +1020,8 @@ def _emit_triton_elementwise(
     zero_outs = _collect_zero_init_output_names(tp, cls)
     k_params, l_args = _emit_kernel_param_list(tp, ["BLOCK_SIZE"])
     pars = cls.outer_pars
+    use_warp_lut = _program_uses_warp_lut(tp)
+    use_2d_warp_grid = use_warp_lut and len(pars) > 1
     total_expr = " * ".join(f"tl.cast({p.bound}, tl.int64)" for p in pars)
     host_total = " * ".join(p.bound for p in pars)
 
@@ -809,61 +1036,176 @@ def _emit_triton_elementwise(
     ]
     if _program_uses_f8e4m3(tp):
         lines.extend(_TRITON_FP8_HELPERS)
+    if _program_uses_bitops(tp):
+        lines.extend(_TRITON_BITOP_HELPERS)
     lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
-        "    pid = tl.program_id(0)",
-        "    flat_idx = tl.cast(pid, tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)",
-        f"    total = {total_expr}",
-        "    mask = flat_idx < total",
-        "    _rem = flat_idx",
     ])
 
-    # Decode multi-dimensional par indices from flat_idx (innermost first)
     var_map: Dict[str, str] = {}
     mask_map: Dict[str, str] = {}
-    for idx_i in range(len(pars) - 1, -1, -1):
-        p = pars[idx_i]
-        if idx_i == 0:
-            lines.append(f"    {p.var} = tl.cast(_rem, tl.int32)")
-        else:
-            lines.append(f"    {p.var} = tl.cast(_rem % tl.cast({p.bound}, tl.int64), tl.int32)")
-            lines.append(f"    _rem = _rem // tl.cast({p.bound}, tl.int64)")
-        var_map[p.var] = p.var
-        mask_map[p.var] = "mask"
-
-    em = _TritonExprEmitter(tp, var_map, mask_map=mask_map, default_mask="mask", extra_lines=lines, indent="    ")
-    for st in cls.body_stmts:
-        if isinstance(st, LetStmt):
-            val_c = em.emit(st.rhs)
-            lines.append(f"    {st.targets[0]} = {val_c}")
-            em.var_map[st.targets[0]] = st.targets[0]
-        elif isinstance(st, StoreStmt):
-            out_p = tp.output_map[st.target]
-            off = em._emit_flat_offset(out_p.shape, st.indices)
-            val_c = em.emit(st.rhs)
-            sv = _emit_triton_store_val(val_c, out_p)
-            if st.is_atomic:
-                lines.append(
-                    f"    tl.atomic_add({st.target}_ptr + ({off}), {sv}, mask=mask)"
-                )
+    if use_2d_warp_grid:
+        inner_p = pars[-1]
+        outer_ps = pars[:-1]
+        lines.extend([
+            "    pid_r = tl.program_id(0)",
+            "    pid_o = tl.cast(tl.program_id(1), tl.int64)",
+            f"    {inner_p.var} = tl.cast(pid_r, tl.int32) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)",
+            f"    mask = {inner_p.var} < {inner_p.bound}",
+            "    _rem = pid_o",
+        ])
+        for idx_i in range(len(outer_ps) - 1, -1, -1):
+            p = outer_ps[idx_i]
+            if idx_i == 0:
+                lines.append(f"    {p.var} = tl.cast(_rem, tl.int32)")
             else:
-                lines.append(
-                    f"    tl.store({st.target}_ptr + ({off}), {sv}, mask=mask)"
-                )
-        else:
-            raise BeanCompileError(f"Triton elementwise emitter unsupported stmt {type(st).__name__}")
+                lines.append(f"    {p.var} = tl.cast(_rem % tl.cast({p.bound}, tl.int64), tl.int32)")
+                lines.append(f"    _rem = _rem // tl.cast({p.bound}, tl.int64)")
+            var_map[p.var] = p.var
+        var_map[inner_p.var] = inner_p.var
+        mask_map[inner_p.var] = "mask"
+    else:
+        lines.extend([
+            "    pid = tl.program_id(0)",
+            "    flat_idx = tl.cast(pid, tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)",
+            f"    total = {total_expr}",
+            "    mask = flat_idx < total",
+            "    _rem = flat_idx",
+        ])
+        for idx_i in range(len(pars) - 1, -1, -1):
+            p = pars[idx_i]
+            if idx_i == 0:
+                lines.append(f"    {p.var} = tl.cast(_rem, tl.int32)")
+            else:
+                lines.append(f"    {p.var} = tl.cast(_rem % tl.cast({p.bound}, tl.int64), tl.int32)")
+                lines.append(f"    _rem = _rem // tl.cast({p.bound}, tl.int64)")
+            var_map[p.var] = p.var
+            mask_map[p.var] = "mask"
+
+    em = _TritonExprEmitter(
+        tp,
+        var_map,
+        mask_map=mask_map,
+        default_mask="mask",
+        extra_lines=lines,
+        indent="    ",
+        warp_lut_mode="1d",
+        warp_lut_block_shape=("BLOCK_SIZE",),
+        active_mask_expr="mask",
+    )
+    wt_ctr = [0]
+
+    def _emit_ew_stmts(stmts: Sequence[Stmt], active_pred: str, ind: str) -> None:
+        prev_ind = em.indent
+        prev_act = em.active_mask_expr
+        em.indent = ind
+        em.active_mask_expr = active_pred
+        try:
+            for st in stmts:
+                if isinstance(st, LetStmt):
+                    val_c = em.emit(st.rhs)
+                    lines.append(f"{ind}{st.targets[0]} = {val_c}")
+                    em.var_map[st.targets[0]] = st.targets[0]
+                elif isinstance(st, IfStmt):
+                    wt_ctr[0] += 1
+                    cid = wt_ctr[0]
+                    cc = em.emit(st.cond)
+                    cname = f"_if_c_{cid}"
+                    lines.append(f"{ind}{cname} = ({cc})")
+                    then_p = f"(({active_pred}) & ({cname}))"
+                    saved_vm = dict(em.var_map)
+                    _emit_ew_stmts(st.then_body, then_p, ind)
+                    em.var_map = saved_vm
+                    if st.else_body:
+                        else_p = f"(({active_pred}) & (~({cname})))"
+                        saved_vm2 = dict(em.var_map)
+                        _emit_ew_stmts(st.else_body, else_p, ind)
+                        em.var_map = saved_vm2
+                elif isinstance(st, WhileTileStmt):
+                    wt_ctr[0] += 1
+                    wid = wt_ctr[0]
+                    wt_iter_var = getattr(st, "iter_var", None)
+                    wt_carry_inits = list(getattr(st, "carry_inits", ()) or ())
+                    wt_carry_updates = list(getattr(st, "carry_updates", ()) or ())
+                    ones_v = f"_wt_ones_{wid}"
+                    lines.append(f"{ind}{ones_v} = tl.full([BLOCK_SIZE], True, tl.int1)")
+                    carry_vars: List[Tuple[str, str]] = []
+                    for cname, cinit in wt_carry_inits:
+                        ic = em.emit(cinit)
+                        cv = f"_wt_c_{wid}_{cname}"
+                        lines.append(f"{ind}{cv} = tl.where({ones_v}, {ic}, {ic})")
+                        em.var_map[cname] = cv
+                        carry_vars.append((cname, cv))
+                    act_v = f"_wt_act_{wid}"
+                    lines.append(f"{ind}{act_v} = tl.where({ones_v}, {active_pred}, {active_pred})")
+                    loop_v = f"_wt_i_{wid}"
+                    lines.append(f"{ind}for {loop_v} in range(0, {int(st.max_iters)}):")
+                    bind = ind + "    "
+                    saved_vm = dict(em.var_map)
+                    em.indent = bind
+                    em.active_mask_expr = act_v
+                    if wt_iter_var:
+                        em.var_map[wt_iter_var] = f"tl.cast({loop_v}, tl.int32)"
+                    cc = em.emit(st.cond)
+                    lines.append(f"{bind}{act_v} = {act_v} & ({cc})")
+                    _emit_ew_stmts(st.body, act_v, bind)
+                    upd_map = dict(wt_carry_updates)
+                    nxt_vars: List[Tuple[str, str]] = []
+                    for cname, cv in carry_vars:
+                        if cname in upd_map:
+                            uc = em.emit(upd_map[cname])
+                            nv = f"_wt_nxt_{wid}_{cname}"
+                            lines.append(f"{bind}{nv} = {uc}")
+                            nxt_vars.append((cv, nv))
+                    for cv, nv in nxt_vars:
+                        lines.append(f"{bind}{cv} = tl.where({act_v}, tl.cast({nv}, {cv}.dtype), {cv})")
+                    em.var_map = saved_vm
+                    em.indent = ind
+                    em.active_mask_expr = active_pred
+                elif isinstance(st, StoreStmt):
+                    out_p = tp.output_map[st.target]
+                    off = em._emit_flat_offset(out_p.shape, st.indices)
+                    val_c = em.emit(st.rhs)
+                    sv = _emit_triton_store_val(val_c, out_p)
+                    if st.is_atomic:
+                        lines.append(
+                            f"{ind}tl.atomic_add({st.target}_ptr + ({off}), {sv}, mask=({active_pred}))"
+                        )
+                    else:
+                        lines.append(
+                            f"{ind}tl.store({st.target}_ptr + ({off}), {sv}, mask=({active_pred}))"
+                        )
+                else:
+                    raise BeanCompileError(f"Triton elementwise emitter unsupported stmt {type(st).__name__}")
+        finally:
+            em.indent = prev_ind
+            em.active_mask_expr = prev_act
+
+    _emit_ew_stmts(cls.body_stmts, "mask", "    ")
 
     lines.extend(["", ""])
     lines.extend(_emit_launcher_prolog(tp, kernel_name, zero_outs))
-    lines.append(f"    _total = {host_total}")
-    lines.append("    if _total > 0:")
-    lines.append(f"        _bs = {int(sched.block_size)}")
-    lines.append("        _grid = (triton.cdiv(_total, _bs),)")
-    lines.append(
-        f"        _{kernel_name}_triton_kernel[_grid]({', '.join(l_args)}, "
-        f"BLOCK_SIZE=_bs, num_warps={int(sched.num_warps)})"
-    )
+    if use_2d_warp_grid:
+        outer_total = " * ".join(p.bound for p in pars[:-1])
+        lines.append(f"    _outer = {outer_total}")
+        lines.append(f"    _inner = {pars[-1].bound}")
+        lines.append("    if _outer > 0 and _inner > 0:")
+        lines.append(f"        _bs = {max(32, ((int(sched.block_size) + 31) // 32) * 32)}")
+        lines.append("        _grid = (triton.cdiv(_inner, _bs), _outer)")
+        lines.append(
+            f"        _{kernel_name}_triton_kernel[_grid]({', '.join(l_args)}, "
+            f"BLOCK_SIZE=_bs, num_warps={int(sched.num_warps)})"
+        )
+    else:
+        lines.append(f"    _total = {host_total}")
+        lines.append("    if _total > 0:")
+        lines.append(f"        _bs = {max(32, ((int(sched.block_size) + 31) // 32) * 32) if use_warp_lut else int(sched.block_size)}")
+        lines.append("        _grid = (triton.cdiv(_total, _bs),)")
+        lines.append(
+            f"        _{kernel_name}_triton_kernel[_grid]({', '.join(l_args)}, "
+            f"BLOCK_SIZE=_bs, num_warps={int(sched.num_warps)})"
+        )
     lines.extend(_emit_launcher_return(tp))
     return "\n".join(lines)
 
@@ -894,6 +1236,8 @@ def _emit_triton_row_block(
     ]
     if _program_uses_f8e4m3(tp):
         lines.extend(_TRITON_FP8_HELPERS)
+    if _program_uses_bitops(tp):
+        lines.extend(_TRITON_BITOP_HELPERS)
     lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
@@ -1062,29 +1406,99 @@ def _emit_triton_row_block(
                 default_mask=f"_{pid_tag}_mask",
                 extra_lines=lines,
                 indent="        ",
+                warp_lut_mode="1d",
+                warp_lut_block_shape=("BLOCK_SIZE",),
+                active_mask_expr=f"_{pid_tag}_mask",
             )
-            for ist in inner_body:
-                if isinstance(ist, LetStmt):
-                    vc = in_em.emit(ist.rhs)
-                    lines.append(f"        _{pid_tag}_{ist.targets[0]} = {vc}")
-                    in_em.var_map[ist.targets[0]] = f"_{pid_tag}_{ist.targets[0]}"
-                elif isinstance(ist, StoreStmt):
-                    out_p = tp.output_map[ist.target]
-                    off = in_em._emit_flat_offset(out_p.shape, ist.indices)
-                    vc = in_em.emit(ist.rhs)
-                    sv = _emit_triton_store_val(vc, out_p)
-                    if ist.is_atomic:
-                        lines.append(
-                            f"        tl.atomic_add({ist.target}_ptr + ({off}), "
-                            f"{sv}, mask=_{pid_tag}_mask)"
-                        )
-                    else:
-                        lines.append(
-                            f"        tl.store({ist.target}_ptr + ({off}), "
-                            f"{sv}, mask=_{pid_tag}_mask)"
-                        )
-                else:
-                    raise BeanCompileError(f"Triton row-block inner par unsupported stmt {type(ist).__name__}")
+            in_wt_ctr = [0]
+
+            def _emit_rb_inner_stmts(istmts: Sequence[Stmt], active_p: str, ind: str) -> None:
+                prev_ind = in_em.indent
+                prev_act = in_em.active_mask_expr
+                in_em.indent = ind
+                in_em.active_mask_expr = active_p
+                try:
+                    for ist in istmts:
+                        if isinstance(ist, LetStmt):
+                            vc = in_em.emit(ist.rhs)
+                            lines.append(f"{ind}_{pid_tag}_{ist.targets[0]} = {vc}")
+                            in_em.var_map[ist.targets[0]] = f"_{pid_tag}_{ist.targets[0]}"
+                        elif isinstance(ist, IfStmt):
+                            in_wt_ctr[0] += 1
+                            cid = in_wt_ctr[0]
+                            cc = in_em.emit(ist.cond)
+                            cn = f"_{pid_tag}_ifc_{cid}"
+                            lines.append(f"{ind}{cn} = ({cc})")
+                            saved_vm = dict(in_em.var_map)
+                            _emit_rb_inner_stmts(ist.then_body, f"(({active_p}) & ({cn}))", ind)
+                            in_em.var_map = saved_vm
+                            if ist.else_body:
+                                saved_vm2 = dict(in_em.var_map)
+                                _emit_rb_inner_stmts(ist.else_body, f"(({active_p}) & (~({cn})))", ind)
+                                in_em.var_map = saved_vm2
+                        elif isinstance(ist, WhileTileStmt):
+                            in_wt_ctr[0] += 1
+                            wid = in_wt_ctr[0]
+                            wt_iter_var = getattr(ist, "iter_var", None)
+                            wt_carry_inits = list(getattr(ist, "carry_inits", ()) or ())
+                            wt_carry_updates = list(getattr(ist, "carry_updates", ()) or ())
+                            ones_v = f"_{pid_tag}_wtones_{wid}"
+                            lines.append(f"{ind}{ones_v} = tl.full([BLOCK_SIZE], True, tl.int1)")
+                            carry_vars: List[Tuple[str, str]] = []
+                            for cname, cinit in wt_carry_inits:
+                                ic = in_em.emit(cinit)
+                                cv = f"_{pid_tag}_wtc_{wid}_{cname}"
+                                lines.append(f"{ind}{cv} = tl.where({ones_v}, {ic}, {ic})")
+                                in_em.var_map[cname] = cv
+                                carry_vars.append((cname, cv))
+                            act_v = f"_{pid_tag}_wtact_{wid}"
+                            lines.append(f"{ind}{act_v} = tl.where({ones_v}, {active_p}, {active_p})")
+                            loop_v = f"_{pid_tag}_wti_{wid}"
+                            lines.append(f"{ind}for {loop_v} in range(0, {int(ist.max_iters)}):")
+                            bind = ind + "    "
+                            saved_vm = dict(in_em.var_map)
+                            in_em.indent = bind
+                            in_em.active_mask_expr = act_v
+                            if wt_iter_var:
+                                in_em.var_map[wt_iter_var] = f"tl.cast({loop_v}, tl.int32)"
+                            cc = in_em.emit(ist.cond)
+                            lines.append(f"{bind}{act_v} = {act_v} & ({cc})")
+                            _emit_rb_inner_stmts(ist.body, act_v, bind)
+                            upd_map = dict(wt_carry_updates)
+                            nxt_vars: List[Tuple[str, str]] = []
+                            for cname, cv in carry_vars:
+                                if cname in upd_map:
+                                    uc = in_em.emit(upd_map[cname])
+                                    nv = f"_{pid_tag}_wtnxt_{wid}_{cname}"
+                                    lines.append(f"{bind}{nv} = {uc}")
+                                    nxt_vars.append((cv, nv))
+                            for cv, nv in nxt_vars:
+                                lines.append(f"{bind}{cv} = tl.where({act_v}, tl.cast({nv}, {cv}.dtype), {cv})")
+                            in_em.var_map = saved_vm
+                            in_em.indent = ind
+                            in_em.active_mask_expr = active_p
+                        elif isinstance(ist, StoreStmt):
+                            out_p = tp.output_map[ist.target]
+                            off = in_em._emit_flat_offset(out_p.shape, ist.indices)
+                            vc = in_em.emit(ist.rhs)
+                            sv = _emit_triton_store_val(vc, out_p)
+                            if ist.is_atomic:
+                                lines.append(
+                                    f"{ind}tl.atomic_add({ist.target}_ptr + ({off}), "
+                                    f"{sv}, mask=({active_p}))"
+                                )
+                            else:
+                                lines.append(
+                                    f"{ind}tl.store({ist.target}_ptr + ({off}), "
+                                    f"{sv}, mask=({active_p}))"
+                                )
+                        else:
+                            raise BeanCompileError(f"Triton row-block inner par unsupported stmt {type(ist).__name__}")
+                finally:
+                    in_em.indent = prev_ind
+                    in_em.active_mask_expr = prev_act
+
+            _emit_rb_inner_stmts(inner_body, f"_{pid_tag}_mask", "        ")
         else:
             raise BeanCompileError(f"Triton row-block emitter unsupported stmt {type(st).__name__}")
 
@@ -1355,59 +1769,114 @@ def _emit_gemm_core_body(
         contract_map=contract_map,
         extra_lines=lines,
         indent=indent,
+        warp_lut_mode="2d",
+        warp_lut_block_shape=("BLOCK_M", "BLOCK_N"),
+        active_mask_expr="mask_mn",
     )
     if_ctr = [0]
 
-    def _emit_ep_stmts(stmts: Sequence[Stmt], active_pred: Optional[str]) -> None:
-        for st in stmts:
-            if isinstance(st, LetStmt):
-                if id(st) in hoisted_ids:
-                    continue
-                vc = ep_em.emit(st.rhs)
-                if_ctr[0] += 1
-                vname = f"_ep_{st.targets[0]}_{if_ctr[0]}"
-                lines.append(f"{indent}{vname} = {vc}")
-                ep_em.var_map[st.targets[0]] = vname
-                used_m = ep_em._combined_mask_for_indices([st.rhs])
-                if used_m is not None:
-                    ep_em.mask_map[st.targets[0]] = used_m
-            elif isinstance(st, IfStmt):
-                if_ctr[0] += 1
-                cid_if = if_ctr[0]
-                cond_c = ep_em.emit(st.cond)
-                cname = f"_if_c_{cid_if}"
-                lines.append(f"{indent}{cname} = ({cond_c})")
-                then_p = cname if active_pred is None else f"(({active_pred}) & ({cname}))"
-                saved_vm = dict(ep_em.var_map)
-                saved_mm = dict(ep_em.mask_map)
-                _emit_ep_stmts(st.then_body, then_p)
-                ep_em.var_map = saved_vm
-                ep_em.mask_map = saved_mm
-                if st.else_body:
-                    else_p = f"(~({cname}))" if active_pred is None else f"(({active_pred}) & (~({cname})))"
-                    saved_vm2 = dict(ep_em.var_map)
-                    saved_mm2 = dict(ep_em.mask_map)
-                    _emit_ep_stmts(st.else_body, else_p)
-                    ep_em.var_map = saved_vm2
-                    ep_em.mask_map = saved_mm2
-            elif isinstance(st, StoreStmt):
-                out_p = tp.output_map[st.target]
-                off = ep_em._emit_flat_offset(out_p.shape, st.indices)
-                vc = ep_em.emit(st.rhs)
-                if len(out_p.shape) >= 2 and _is_scalar_code(vc):
-                    vc = f"(tl.cast({vc}, tl.float32) + tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32))"
-                sm = ep_em._combined_mask_for_indices(st.indices) or "mask_mn"
-                if len(out_p.shape) >= 2 and sm != "mask_mn":
-                    sm = f"(mask_mn & ({sm}))"
-                if active_pred is not None:
-                    sm = f"(({sm}) & ({active_pred}))"
-                sv = _emit_triton_store_val(vc, out_p)
-                if st.is_atomic:
-                    lines.append(f"{indent}tl.atomic_add({st.target}_ptr + ({off}), {sv}, mask=({sm}))")
+    def _emit_ep_stmts(stmts: Sequence[Stmt], active_pred: Optional[str], cur_ind: str = indent) -> None:
+        prev_ind = ep_em.indent
+        prev_act = ep_em.active_mask_expr
+        ep_em.indent = cur_ind
+        ep_em.active_mask_expr = "mask_mn" if active_pred is None else f"(mask_mn & ({active_pred}))"
+        try:
+            for st in stmts:
+                if isinstance(st, LetStmt):
+                    if id(st) in hoisted_ids:
+                        continue
+                    vc = ep_em.emit(st.rhs)
+                    if_ctr[0] += 1
+                    vname = f"_ep_{st.targets[0]}_{if_ctr[0]}"
+                    lines.append(f"{cur_ind}{vname} = {vc}")
+                    ep_em.var_map[st.targets[0]] = vname
+                    used_m = ep_em._combined_mask_for_indices([st.rhs])
+                    if used_m is not None:
+                        ep_em.mask_map[st.targets[0]] = used_m
+                elif isinstance(st, IfStmt):
+                    if_ctr[0] += 1
+                    cid_if = if_ctr[0]
+                    cond_c = ep_em.emit(st.cond)
+                    cname = f"_if_c_{cid_if}"
+                    lines.append(f"{cur_ind}{cname} = ({cond_c})")
+                    then_p = cname if active_pred is None else f"(({active_pred}) & ({cname}))"
+                    saved_vm = dict(ep_em.var_map)
+                    saved_mm = dict(ep_em.mask_map)
+                    _emit_ep_stmts(st.then_body, then_p, cur_ind)
+                    ep_em.var_map = saved_vm
+                    ep_em.mask_map = saved_mm
+                    if st.else_body:
+                        else_p = f"(~({cname}))" if active_pred is None else f"(({active_pred}) & (~({cname})))"
+                        saved_vm2 = dict(ep_em.var_map)
+                        saved_mm2 = dict(ep_em.mask_map)
+                        _emit_ep_stmts(st.else_body, else_p, cur_ind)
+                        ep_em.var_map = saved_vm2
+                        ep_em.mask_map = saved_mm2
+                elif isinstance(st, WhileTileStmt):
+                    if_ctr[0] += 1
+                    wid = if_ctr[0]
+                    wt_iter_var = getattr(st, "iter_var", None)
+                    wt_carry_inits = list(getattr(st, "carry_inits", ()) or ())
+                    wt_carry_updates = list(getattr(st, "carry_updates", ()) or ())
+                    ones_v = f"_ep_wtones_{wid}"
+                    lines.append(f"{cur_ind}{ones_v} = tl.full([BLOCK_M, BLOCK_N], True, tl.int1)")
+                    carry_vars: List[Tuple[str, str]] = []
+                    for cname, cinit in wt_carry_inits:
+                        ic = ep_em.emit(cinit)
+                        cv = f"_ep_wtc_{wid}_{cname}"
+                        lines.append(f"{cur_ind}{cv} = tl.where({ones_v}, {ic}, {ic})")
+                        ep_em.var_map[cname] = cv
+                        carry_vars.append((cname, cv))
+                    act_v = f"_ep_wtact_{wid}"
+                    init_act = "mask_mn" if active_pred is None else f"(mask_mn & ({active_pred}))"
+                    lines.append(f"{cur_ind}{act_v} = tl.where({ones_v}, {init_act}, {init_act})")
+                    loop_v = f"_ep_wti_{wid}"
+                    lines.append(f"{cur_ind}for {loop_v} in range(0, {int(st.max_iters)}):")
+                    bind = cur_ind + "    "
+                    saved_vm = dict(ep_em.var_map)
+                    saved_mm = dict(ep_em.mask_map)
+                    ep_em.indent = bind
+                    ep_em.active_mask_expr = act_v
+                    if wt_iter_var:
+                        ep_em.var_map[wt_iter_var] = f"tl.cast({loop_v}, tl.int32)"
+                    cc = ep_em.emit(st.cond)
+                    lines.append(f"{bind}{act_v} = {act_v} & ({cc})")
+                    _emit_ep_stmts(st.body, act_v, bind)
+                    upd_map = dict(wt_carry_updates)
+                    nxt_vars: List[Tuple[str, str]] = []
+                    for cname, cv in carry_vars:
+                        if cname in upd_map:
+                            uc = ep_em.emit(upd_map[cname])
+                            nv = f"_ep_wtnxt_{wid}_{cname}"
+                            lines.append(f"{bind}{nv} = {uc}")
+                            nxt_vars.append((cv, nv))
+                    for cv, nv in nxt_vars:
+                        lines.append(f"{bind}{cv} = tl.where({act_v}, tl.cast({nv}, {cv}.dtype), {cv})")
+                    ep_em.var_map = saved_vm
+                    ep_em.mask_map = saved_mm
+                    ep_em.indent = cur_ind
+                    ep_em.active_mask_expr = "mask_mn" if active_pred is None else f"(mask_mn & ({active_pred}))"
+                elif isinstance(st, StoreStmt):
+                    out_p = tp.output_map[st.target]
+                    off = ep_em._emit_flat_offset(out_p.shape, st.indices)
+                    vc = ep_em.emit(st.rhs)
+                    if len(out_p.shape) >= 2 and _is_scalar_code(vc):
+                        vc = f"(tl.cast({vc}, tl.float32) + tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32))"
+                    sm = ep_em._combined_mask_for_indices(st.indices) or "mask_mn"
+                    if len(out_p.shape) >= 2 and sm != "mask_mn":
+                        sm = f"(mask_mn & ({sm}))"
+                    if active_pred is not None:
+                        sm = f"(({sm}) & ({active_pred}))"
+                    sv = _emit_triton_store_val(vc, out_p)
+                    if st.is_atomic:
+                        lines.append(f"{cur_ind}tl.atomic_add({st.target}_ptr + ({off}), {sv}, mask=({sm}))")
+                    else:
+                        lines.append(f"{cur_ind}tl.store({st.target}_ptr + ({off}), {sv}, mask=({sm}))")
                 else:
-                    lines.append(f"{indent}tl.store({st.target}_ptr + ({off}), {sv}, mask=({sm}))")
-            else:
-                raise BeanCompileError(f"Triton GEMM epilogue unsupported stmt {type(st).__name__}")
+                    raise BeanCompileError(f"Triton GEMM epilogue unsupported stmt {type(st).__name__}")
+        finally:
+            ep_em.indent = prev_ind
+            ep_em.active_mask_expr = prev_act
 
     _emit_ep_stmts(cls.body_stmts, None)
 
@@ -1465,6 +1934,8 @@ def _emit_triton_ragged_gemm(
     ]
     if _program_uses_f8e4m3(tp):
         lines.extend(_TRITON_FP8_HELPERS)
+    if _program_uses_bitops(tp):
+        lines.extend(_TRITON_BITOP_HELPERS)
     lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
@@ -1586,6 +2057,8 @@ def _emit_triton_gemm(
     ]
     if _program_uses_f8e4m3(tp):
         lines.extend(_TRITON_FP8_HELPERS)
+    if _program_uses_bitops(tp):
+        lines.extend(_TRITON_BITOP_HELPERS)
     lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
@@ -1803,6 +2276,8 @@ def _emit_triton_attention(
     ]
     if _program_uses_f8e4m3(tp):
         lines.extend(_TRITON_FP8_HELPERS)
+    if _program_uses_bitops(tp):
+        lines.extend(_TRITON_BITOP_HELPERS)
     lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
@@ -2480,6 +2955,8 @@ def _emit_triton_streaming_contract_fold(
     ]
     if _program_uses_f8e4m3(tp):
         lines.extend(_TRITON_FP8_HELPERS)
+    if _program_uses_bitops(tp):
+        lines.extend(_TRITON_BITOP_HELPERS)
     lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",

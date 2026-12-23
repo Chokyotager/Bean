@@ -868,6 +868,86 @@ def _check_runtime_assumptions(tp: TypedProgram, dims: Dict[str, int]) -> None:
             )
 
 
+def _expr_has_warp_lut(e: Expr) -> bool:
+    if isinstance(e, BitOpExpr):
+        return e.op == "warp_lut" or any(_expr_has_warp_lut(a) for a in e.args)
+    if isinstance(e, UnaryOp):
+        return _expr_has_warp_lut(e.arg)
+    if isinstance(e, BinOp):
+        return _expr_has_warp_lut(e.lhs) or _expr_has_warp_lut(e.rhs)
+    if isinstance(e, MaskExpr):
+        return _expr_has_warp_lut(e.cond) or _expr_has_warp_lut(e.true_val) or _expr_has_warp_lut(e.false_val)
+    if isinstance(e, ClampExpr):
+        return _expr_has_warp_lut(e.expr) or _expr_has_warp_lut(e.lo) or _expr_has_warp_lut(e.hi)
+    if isinstance(e, LetExpr):
+        return any(_expr_has_warp_lut(st.rhs) for st in e.stmts) or _expr_has_warp_lut(e.result)
+    if isinstance(e, IndexExpr):
+        return any(_expr_has_warp_lut(ix) for ix in e.indices if ix is not None)
+    if isinstance(e, GatherExpr):
+        return any(_expr_has_warp_lut(ix) for ix in e.indices)
+    if isinstance(e, SafeIdxExpr):
+        return _expr_has_warp_lut(e.expr)
+    if isinstance(e, RandExpr):
+        return _expr_has_warp_lut(e.seed) or _expr_has_warp_lut(e.stream) or _expr_has_warp_lut(e.step)
+    if isinstance(e, PopOpExpr):
+        return e.arg is not None and _expr_has_warp_lut(e.arg)
+    if isinstance(e, (ContractExpr, OuterExpr)):
+        return _expr_has_warp_lut(e.lhs) or _expr_has_warp_lut(e.rhs)
+    if isinstance(e, SortExpr):
+        return _expr_has_warp_lut(e.expr)
+    if isinstance(e, OracleCallExpr):
+        return _expr_has_warp_lut(e.arg)
+    if isinstance(e, TupleExpr):
+        return any(_expr_has_warp_lut(el) for el in e.elems)
+    if isinstance(e, (TileFoldExpr, ScanFoldExpr)):
+        return (
+            _stmts_has_warp_lut(e.body_stmts)
+            or _expr_has_warp_lut(e.result)
+            or (isinstance(e, ScanFoldExpr) and e.reset_cond is not None and _expr_has_warp_lut(e.reset_cond))
+        )
+    return False
+
+
+def _stmts_has_warp_lut(stmts: List[Stmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, LetStmt) and _expr_has_warp_lut(st.rhs):
+            return True
+        if isinstance(st, StoreStmt):
+            if any(_expr_has_warp_lut(ix) for ix in st.indices) or _expr_has_warp_lut(st.rhs):
+                return True
+        if isinstance(st, (ParStmt, ForStmt)) and _stmts_has_warp_lut(st.body):
+            return True
+        if isinstance(st, IfStmt):
+            if _expr_has_warp_lut(st.cond) or _stmts_has_warp_lut(st.then_body) or _stmts_has_warp_lut(st.else_body):
+                return True
+        if isinstance(st, WhileTileStmt):
+            if (
+                _expr_has_warp_lut(st.cond)
+                or any(_expr_has_warp_lut(ce) for _, ce in st.carry_inits)
+                or any(_expr_has_warp_lut(ue) for _, ue in st.carry_updates)
+                or _stmts_has_warp_lut(st.body)
+            ):
+                return True
+    return False
+
+
+def _has_nested_par_with_warp_lut(stmts: List[Stmt]) -> bool:
+    for st in stmts:
+        if isinstance(st, ParStmt):
+            if _stmts_has_warp_lut(st.body):
+                return True
+        elif isinstance(st, ForStmt):
+            if _has_nested_par_with_warp_lut(st.body):
+                return True
+        elif isinstance(st, IfStmt):
+            if _has_nested_par_with_warp_lut(st.then_body) or _has_nested_par_with_warp_lut(st.else_body):
+                return True
+        elif isinstance(st, WhileTileStmt):
+            if _has_nested_par_with_warp_lut(st.body):
+                return True
+    return False
+
+
 def _interpret_core(
     tp: TypedProgram,
     inputs: Dict[str, Any],
@@ -1498,10 +1578,198 @@ def _interpret_core(
             return unpacked
         raise BeanCompileError(f"Interpreter unsupported expr {type(e).__name__}")
 
+    def eval_expr_warp(e: Expr, lane_envs: List[Dict[str, Any]], lane_active: List[bool]) -> List[Any]:
+        wlen = len(lane_envs)
+        if not _expr_has_warp_lut(e):
+            return [eval_expr(e, lane_envs[l]) if lane_active[l] else None for l in range(wlen)]
+        if isinstance(e, BitOpExpr) and e.op == "warp_lut":
+            vals = eval_expr_warp(e.args[0], lane_envs, lane_active)
+            lanes = eval_expr_warp(e.args[1], lane_envs, lane_active)
+            out_w: List[Any] = [None] * wlen
+            for l in range(wlen):
+                if not lane_active[l]:
+                    continue
+                src = int(lanes[l]) & 31
+                if src < wlen and lane_active[src]:
+                    out_w[l] = vals[src]
+                else:
+                    out_w[l] = vals[l]
+            return out_w
+        if isinstance(e, MaskExpr):
+            conds = eval_expr_warp(e.cond, lane_envs, lane_active)
+            t_act = [lane_active[l] and bool(conds[l]) for l in range(wlen)]
+            f_act = [lane_active[l] and not bool(conds[l]) for l in range(wlen)]
+            tvs = eval_expr_warp(e.true_val, lane_envs, t_act) if any(t_act) else [None] * wlen
+            fvs = eval_expr_warp(e.false_val, lane_envs, f_act) if any(f_act) else [None] * wlen
+            return [tvs[l] if t_act[l] else (fvs[l] if f_act[l] else None) for l in range(wlen)]
+        if isinstance(e, BinOp) and e.op in ("&&", "||"):
+            lvals = eval_expr_warp(e.lhs, lane_envs, lane_active)
+            if e.op == "&&":
+                r_act = [lane_active[l] and bool(lvals[l]) for l in range(wlen)]
+                rvals = eval_expr_warp(e.rhs, lane_envs, r_act) if any(r_act) else [None] * wlen
+                return [(bool(lvals[l]) and bool(rvals[l])) if lane_active[l] else None for l in range(wlen)]
+            r_act = [lane_active[l] and not bool(lvals[l]) for l in range(wlen)]
+            rvals = eval_expr_warp(e.rhs, lane_envs, r_act) if any(r_act) else [None] * wlen
+            return [(bool(lvals[l]) or bool(rvals[l])) if lane_active[l] else None for l in range(wlen)]
+        if isinstance(e, LetExpr):
+            sub_envs = [dict(le) for le in lane_envs]
+            exec_stmts_warp(e.stmts, sub_envs, lane_active)
+            return eval_expr_warp(e.result, sub_envs, lane_active)
+        if isinstance(e, TupleExpr):
+            elem_lists = [eval_expr_warp(el, lane_envs, lane_active) for el in e.elems]
+            return [[el[l] for el in elem_lists] if lane_active[l] else None for l in range(wlen)]
+
+        # Generic shallow-shell evaluation preserving exact scalar/domain semantics for every operator!
+        child_vals: List[Tuple[str, List[Any]]] = []
+
+        def _cap(sub_e: Expr) -> Expr:
+            if not _expr_has_warp_lut(sub_e):
+                return sub_e
+            nm = f"__wl_tmp_{len(child_vals)}"
+            child_vals.append((nm, eval_expr_warp(sub_e, lane_envs, lane_active)))
+            return VarRef(nm)
+
+        if isinstance(e, UnaryOp):
+            shell: Expr = UnaryOp(e.op, _cap(e.arg))
+        elif isinstance(e, BinOp):
+            shell = BinOp(e.op, _cap(e.lhs), _cap(e.rhs))
+        elif isinstance(e, BitOpExpr):
+            shell = BitOpExpr(e.op, [_cap(a) for a in e.args])
+        elif isinstance(e, ClampExpr):
+            shell = ClampExpr(_cap(e.expr), _cap(e.lo), _cap(e.hi))
+        elif isinstance(e, IndexExpr):
+            shell = IndexExpr(e.tensor, [None if ix is None else _cap(ix) for ix in e.indices], e.transposed)
+        elif isinstance(e, GatherExpr):
+            shell = GatherExpr(e.tensor, [_cap(ix) for ix in e.indices])
+        elif isinstance(e, SafeIdxExpr):
+            shell = SafeIdxExpr(e.op, _cap(e.expr), e.bound_dim)
+        elif isinstance(e, RandExpr):
+            shell = RandExpr(e.op, _cap(e.seed), _cap(e.stream), _cap(e.step), e.bound_dim)
+        elif isinstance(e, PopOpExpr):
+            shell = PopOpExpr(e.op, e.tensor, None if e.arg is None else _cap(e.arg))
+        elif isinstance(e, SortExpr):
+            shell = SortExpr(e.op, _cap(e.expr))
+        elif isinstance(e, OracleCallExpr):
+            shell = OracleCallExpr(e.oracle, _cap(e.arg))
+        else:
+            return [eval_expr(e, lane_envs[l]) if lane_active[l] else None for l in range(wlen)]
+
+        res_w: List[Any] = [None] * wlen
+        for l in range(wlen):
+            if not lane_active[l]:
+                continue
+            tmp_env = dict(lane_envs[l])
+            for nm, cvals in child_vals:
+                tmp_env[nm] = cvals[l]
+            res_w[l] = eval_expr(shell, tmp_env)
+        return res_w
+
+    def exec_stmts_warp(stmts_w: List[Stmt], lane_envs: List[Dict[str, Any]], lane_active: List[bool]) -> None:
+        wlen = len(lane_envs)
+        for st in stmts_w:
+            if not any(lane_active):
+                return
+            check_step_budget()
+            if isinstance(st, LetStmt):
+                vals = eval_expr_warp(st.rhs, lane_envs, lane_active)
+                for l in range(wlen):
+                    if not lane_active[l]:
+                        continue
+                    v = vals[l]
+                    if len(st.targets) == 1:
+                        if isinstance(st.rhs, (TileFoldExpr, ScanFoldExpr)):
+                            lane_envs[l][st.targets[0]] = v[0]
+                        else:
+                            lane_envs[l][st.targets[0]] = v
+                    else:
+                        for tgt, tv in zip(st.targets, v):
+                            lane_envs[l][tgt] = tv
+            elif isinstance(st, StoreStmt):
+                idx_lists = [eval_expr_warp(ix, lane_envs, lane_active) for ix in st.indices]
+                rhs_vals = eval_expr_warp(st.rhs, lane_envs, lane_active)
+                for l in range(wlen):
+                    if not lane_active[l]:
+                        continue
+                    tmp_env = dict(lane_envs[l])
+                    idx_refs: List[Expr] = []
+                    for k_i, il in enumerate(idx_lists):
+                        nm = f"__wl_sidx_{k_i}"
+                        tmp_env[nm] = il[l]
+                        idx_refs.append(VarRef(nm))
+                    tmp_env["__wl_srhs"] = rhs_vals[l]
+                    exec_stmt(StoreStmt(st.node_id, st.target, idx_refs, VarRef("__wl_srhs"), st.is_atomic), tmp_env)
+            elif isinstance(st, IfStmt):
+                conds = eval_expr_warp(st.cond, lane_envs, lane_active)
+                t_act = [lane_active[l] and bool(conds[l]) for l in range(wlen)]
+                f_act = [lane_active[l] and not bool(conds[l]) for l in range(wlen)]
+                if any(t_act):
+                    t_envs = [dict(le) for le in lane_envs]
+                    exec_stmts_warp(st.then_body, t_envs, t_act)
+                if any(f_act):
+                    f_envs = [dict(le) for le in lane_envs]
+                    exec_stmts_warp(st.else_body, f_envs, f_act)
+            elif isinstance(st, ForStmt):
+                first_l = next(l for l in range(wlen) if lane_active[l])
+                bound = resolve_bound(st.bound, lane_envs[first_l])
+                if bound < 0:
+                    raise BeanNumericalDomainError("oob_index", f"Negative for bound {bound}")
+                fenvs = [dict(le) for le in lane_envs]
+                for it in range(bound):
+                    check_step_budget()
+                    for l in range(wlen):
+                        if lane_active[l]:
+                            fenvs[l][st.var] = it
+                    exec_stmts_warp(st.body, fenvs, lane_active)
+            elif isinstance(st, WhileTileStmt):
+                if st.carry_inits:
+                    init_lists = [(cn, eval_expr_warp(ce, lane_envs, lane_active)) for cn, ce in st.carry_inits]
+                    for l in range(wlen):
+                        if lane_active[l]:
+                            for cn, ivals in init_lists:
+                                lane_envs[l][cn] = ivals[l]
+                wt_act = list(lane_active)
+                for it_val in range(st.max_iters):
+                    if not any(wt_act):
+                        break
+                    check_step_budget()
+                    wenvs = [dict(le) for le in lane_envs]
+                    if st.iter_var is not None:
+                        for l in range(wlen):
+                            if wt_act[l]:
+                                wenvs[l][st.iter_var] = it_val
+                    conds = eval_expr_warp(st.cond, wenvs, wt_act)
+                    wt_act = [wt_act[l] and bool(conds[l]) for l in range(wlen)]
+                    if not any(wt_act):
+                        break
+                    exec_stmts_warp(st.body, wenvs, wt_act)
+                    if st.carry_updates:
+                        upd_lists = [(cn, eval_expr_warp(ue, wenvs, wt_act)) for cn, ue in st.carry_updates]
+                        for l in range(wlen):
+                            if wt_act[l]:
+                                for cn, uvals in upd_lists:
+                                    lane_envs[l][cn] = uvals[l]
+            elif isinstance(st, ParStmt):
+                for l in range(wlen):
+                    if lane_active[l]:
+                        exec_stmt(st, lane_envs[l])
+            else:
+                raise BeanCompileError(f"Interpreter warp-mode unsupported stmt {type(st).__name__}")
+
     def exec_stmt(st: Stmt, env: Dict[str, Any]) -> None:
         check_step_budget()
         if isinstance(st, ParStmt):
             bound = resolve_bound(st.bound, env)
+            if _stmts_has_warp_lut(st.body) and not _has_nested_par_with_warp_lut(st.body):
+                for wb in range(0, bound, 32):
+                    wlen = min(32, bound - wb)
+                    lane_envs = []
+                    for l in range(wlen):
+                        check_step_budget()
+                        le = dict(env)
+                        le[st.var] = wb + l
+                        lane_envs.append(le)
+                    exec_stmts_warp(st.body, lane_envs, [True] * wlen)
+                return
             penv = dict(env)
             for it in range(bound):
                 check_step_budget()
@@ -1527,13 +1795,23 @@ def _interpret_core(
                 exec_stmt(sub, benv)
             return
         if isinstance(st, WhileTileStmt):
-            for _ in range(st.max_iters):
+            if st.carry_inits:
+                init_vals = [(cn, eval_expr(ce, env)) for cn, ce in st.carry_inits]
+                for cn, cv in init_vals:
+                    env[cn] = cv
+            for it_val in range(st.max_iters):
                 check_step_budget()
-                if not bool(eval_expr(st.cond, env)):
-                    break
                 wenv = dict(env)
+                if st.iter_var is not None:
+                    wenv[st.iter_var] = it_val
+                if not bool(eval_expr(st.cond, wenv)):
+                    break
                 for sub in st.body:
                     exec_stmt(sub, wenv)
+                if st.carry_updates:
+                    next_vals = [(cn, eval_expr(ue, wenv)) for cn, ue in st.carry_updates]
+                    for cn, nv in next_vals:
+                        env[cn] = nv
             return
         if isinstance(st, LetStmt):
             val = eval_expr(st.rhs, env)
