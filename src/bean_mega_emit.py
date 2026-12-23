@@ -4601,11 +4601,59 @@ def emit_mega_cuda(
         else:
             _min_blks = _min_blks_reg
         _lb_str = f"{block_threads}, {_min_blks}"
+    # P0-FixA: Resolve ALL MegaNode `assume` clauses upfront against BOTH dynamic `abi_dims` and static `dims`!
+    # Fail closed at compile time if a static dim violates an assume OR if an assume dim is unmapped.
+    abi_dim_set = set(abi_dim_names)
+    mega_dyn_assumes: List[Tuple[str, str, int, str, str]] = []  # (gdim, op, val, nid, clause_str)
+    mega_dyn_assumes_by_node: Dict[str, List[Tuple[str, str, int, str]]] = {}
+    seen_mega_assumes: Set[Tuple[str, str, int]] = set()
+    for nid in topo:
+        node_a = nmap[nid]
+        op_prog, _km_a = tile_modules[node_a.op_name]
+        if op_prog is None:
+            continue
+        node_dyn_list: List[Tuple[str, str, int, str]] = []
+        for cl in getattr(op_prog, "assumptions", ()):
+            bound_val = node_a.dim_bindings.get(cl.dim, cl.dim)
+            if isinstance(bound_val, int):
+                ok_c = (bound_val % int(cl.value) == 0) if cl.op == "mod" else (bound_val >= int(cl.value))
+                if not ok_c:
+                    raise MegaIRValidationError(
+                        f"Node {nid!r} static dim binding {cl.dim}={bound_val} violates assume {cl.format_clause()}"
+                    )
+                continue
+            gdim = str(bound_val)
+            if gdim in abi_dim_set:
+                node_dyn_list.append((gdim, cl.op, int(cl.value), cl.format_clause()))
+                akey = (gdim, cl.op, int(cl.value))
+                if akey not in seen_mega_assumes:
+                    seen_mega_assumes.add(akey)
+                    mega_dyn_assumes.append((gdim, cl.op, int(cl.value), nid, cl.format_clause()))
+            elif gdim in dims:
+                static_v = int(dims[gdim])
+                ok_c = (static_v % int(cl.value) == 0) if cl.op == "mod" else (static_v >= int(cl.value))
+                if not ok_c:
+                    raise MegaIRValidationError(
+                        f"Node {nid!r} static dim {cl.dim}->{gdim}={static_v} violates assume {cl.format_clause()}"
+                    )
+            else:
+                raise MegaIRValidationError(
+                    f"Node {nid!r} assume dim {cl.dim!r} (mapped to {gdim!r}) is unmapped in abi_dims and static dims"
+                )
+        if node_dyn_list:
+            mega_dyn_assumes_by_node[nid] = node_dyn_list
+
     lines.append(f'extern "C" __global__ void __launch_bounds__({_lb_str})')
     lines.append(f"{kernel_name}(")
     lines.append(f"    {k_param_decl})")
     lines.append("{")
     lines.append("  extern __shared__ __align__(128) unsigned char __bean_mega_smem[];")
+    # P0-FixA: Kernel-entry runtime `assume` guards against direct CUDA kernel launches!
+    for gdim, op_a, val_a, nid_a, cl_str in mega_dyn_assumes:
+        if op_a == "mod":
+            lines.append(f"  if (({gdim} % {val_a}) != 0) return; // Assume guard ({nid_a}): {cl_str}")
+        elif op_a == "ge":
+            lines.append(f"  if (({gdim}) < {val_a}) return; // Assume guard ({nid_a}): {cl_str}")
     if scheduling_mode in ("dynamic_ready", "work_steal"):
         lines.append("  __shared__ int __smem_claimed_grp;")
         lines.append("  __shared__ int __smem_claimed_tile;")
@@ -4754,6 +4802,11 @@ def emit_mega_cuda(
         lines.append(f'extern "C" __global__ void __launch_bounds__({block_threads})')
         lines.append(f"bean_mega_fb_{graph.name}_{nid}(" + ", ".join(fb_params) + ") {")
         lines.append("  extern __shared__ __align__(128) unsigned char __bean_fb_smem[];")
+        for gdim, op_a, val_a, cl_str in mega_dyn_assumes_by_node.get(nid, ()):
+            if op_a == "mod":
+                lines.append(f"  if (({gdim} % {val_a}) != 0) return; // Assume guard ({nid}): {cl_str}")
+            elif op_a == "ge":
+                lines.append(f"  if (({gdim}) < {val_a}) return; // Assume guard ({nid}): {cl_str}")
         if pt_for_n is not None:
             pv = pt_for_n.param_var
             null_checks = " || ".join(f"{tb}[{pv}] == nullptr" for tb in pt_for_n.table_buffers)
@@ -4859,7 +4912,6 @@ def emit_mega_cuda(
     lines.append("    " + ",\n    ".join(launch_params) + ")")
     lines.append("{")
     # Runtime dimension, pointer, alias-slot, counter & cursor bounds validation (P0-3)
-    abi_dim_set = set(abi_dim_names)
     for d in abi_dim_names:
         if d.upper() == "POS":
             lines.append(f"  if ({d} < 0) return -3; // Invalid negative position")
@@ -4873,33 +4925,12 @@ def emit_mega_cuda(
         lines.append("  if ((HQ % HKV) != 0 || (HQ * HD) != D) return -3; // Invalid GQA head geometry")
     if {"HKV", "HD", "NKV"}.issubset(abi_dim_set):
         lines.append("  if ((HKV * HD) != NKV) return -3; // Invalid KV head geometry")
-    # P0-2: Enforce every node's declared `assume` clauses BEFORE launching persistent or fallback kernels!
-    seen_mega_assumes: Set[Tuple[str, str, int]] = set()
-    for nid in topo:
-        node_a = nmap[nid]
-        op_prog, _km_a = tile_modules[node_a.op_name]
-        if op_prog is None:
-            continue
-        for cl in getattr(op_prog, "assumptions", ()):
-            bound_val = node_a.dim_bindings.get(cl.dim, cl.dim)
-            if isinstance(bound_val, int):
-                ok_c = (bound_val % int(cl.value) == 0) if cl.op == "mod" else (bound_val >= int(cl.value))
-                if not ok_c:
-                    raise ValueError(
-                        f"Node {nid!r} static dim binding {cl.dim}={bound_val} violates assume {cl.format_clause()}"
-                    )
-                continue
-            gdim = str(bound_val)
-            if gdim not in abi_dim_set:
-                continue
-            akey = (gdim, cl.op, int(cl.value))
-            if akey in seen_mega_assumes:
-                continue
-            seen_mega_assumes.add(akey)
-            if cl.op == "mod":
-                lines.append(f"  if (({gdim} % {int(cl.value)}) != 0) return -22; // Assume violated on {nid}: {cl.format_clause()}")
-            elif cl.op == "ge":
-                lines.append(f"  if (({gdim}) < {int(cl.value)}) return -22; // Assume violated on {nid}: {cl.format_clause()}")
+    # P0-FixA: Enforce every node's declared dynamic `assume` clauses BEFORE launching persistent or fallback kernels!
+    for gdim, op_a, val_a, nid_a, cl_str in mega_dyn_assumes:
+        if op_a == "mod":
+            lines.append(f"  if (({gdim} % {val_a}) != 0) return -22; // Assume violated on {nid_a}: {cl_str}")
+        elif op_a == "ge":
+            lines.append(f"  if (({gdim}) < {val_a}) return -22; // Assume violated on {nid_a}: {cl_str}")
     # P0-2: Validate concrete lengths_buffer capacity against runtime num_params_dim
     for pt in ordered_pt_loops:
         lb_s0 = bmap[pt.lengths_buffer].shape[0]

@@ -32,12 +32,16 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Un
 
 from bean_ast import (
     AbsentExpr, BeanCompileError, BeanProgram, BinOp, ClampExpr, ContractExpr, Expr,
-    GatherExpr, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, Param, ParStmt,
+    GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, Param, ParStmt,
     SafeIdxExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef,
 )
 from bean_sched import KnobSpec, ScheduleSchema
 from bean_sched_ir import ScheduleIR
 from bean_tile_ir import (
+    BlockMaskScheduleDescriptor,
+    EpilogueQuantDescriptor,
+    GatherDescriptor,
+    RaggedSegmentDescriptor,
     TileProgramIR,
     classify_tile_program,
     find_contracts_in_expr,
@@ -258,6 +262,99 @@ def _is_scalar_code(code: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", code.strip()))
 
 
+_TRITON_FP8_HELPERS: List[str] = [
+    "@triton.jit",
+    "def _bean_f32_to_f8e4m3_u8(x):",
+    "    xf = tl.cast(x, tl.float32)",
+    "    bits = xf.to(tl.uint32, bitcast=True)",
+    "    sign = (bits >> 31) & 1",
+    "    abs_bits = bits & 0x7FFFFFFF",
+    "    is_nan = abs_bits > 0x7F800000",
+    "    is_sat = abs_bits >= 0x43E00000",
+    "    f_exp = (abs_bits >> 23) & 0xFF",
+    "    f_mant = abs_bits & 0x7FFFFF",
+    "    e4 = f_exp - 120",
+    "    rbit = (f_mant >> 19) & 1",
+    "    sticky = ((f_mant & 0x7FFFF) != 0).to(tl.uint32)",
+    "    lsb = (f_mant >> 20) & 1",
+    "    m3 = (f_mant >> 20) + ((rbit & (sticky | lsb)) != 0).to(tl.uint32)",
+    "    carry = (m3 == 8).to(tl.uint32)",
+    "    m3 = tl.where(carry != 0, tl.cast(0, tl.uint32), m3)",
+    "    e4 = e4 + carry",
+    "    norm_sat = (e4 > 15) | ((e4 == 15) & (m3 >= 7))",
+    "    norm_res = tl.where(norm_sat, tl.cast(0x7E, tl.uint32), (e4 << 3) | m3)",
+    "    full_m = tl.cast(0x800000, tl.uint32) | f_mant",
+    "    sh = tl.where(f_exp >= 117, 141 - f_exp, tl.cast(24, tl.uint32))",
+    "    q = full_m >> sh",
+    "    rem = full_m & ((tl.cast(1, tl.uint32) << sh) - 1)",
+    "    half = tl.cast(1, tl.uint32) << (sh - 1)",
+    "    q = q + ((rem > half) | ((rem == half) & ((q & 1) != 0))).to(tl.uint32)",
+    "    sub_res = tl.where(f_exp < 117, tl.cast(0, tl.uint32), tl.where(q >= 8, tl.cast(8, tl.uint32), q))",
+    "    mag = tl.where(is_nan, tl.cast(0x7F, tl.uint32), tl.where(is_sat, tl.cast(0x7E, tl.uint32), tl.where(f_exp >= 121, norm_res, sub_res)))",
+    "    return tl.cast((sign << 7) | mag, tl.uint8)",
+    "",
+    "",
+    "@triton.jit",
+    "def _bean_f8e4m3_u8_to_f32(u):",
+    "    u32 = tl.cast(u, tl.uint32) & 0xFF",
+    "    sign = (u32 >> 7) & 1",
+    "    exp = (u32 >> 3) & 0xF",
+    "    mant = u32 & 0x7",
+    "    is_nan = (exp == 15) & (mant == 7)",
+    "    norm_bits = (sign << 31) | ((exp + 120) << 23) | (mant << 20)",
+    "    norm_f = norm_bits.to(tl.float32, bitcast=True)",
+    "    sgn_f = tl.where(sign != 0, -1.0, 1.0)",
+    "    sub_f = sgn_f * tl.cast(mant, tl.float32) * (1.0 / 512.0)",
+    "    nan_bits = (sign << 31) | tl.cast(0x7FC00000, tl.uint32)",
+    "    nan_f = nan_bits.to(tl.float32, bitcast=True)",
+    "    return tl.where(is_nan, nan_f, tl.where(exp == 0, sub_f, norm_f))",
+    "",
+    "",
+]
+
+
+def _program_uses_f8e4m3(tp: TypedProgram) -> bool:
+    for p in list(tp.program.inputs) + list(tp.program.outputs):
+        if p.dtype == "f8e4m3":
+            return True
+
+    def _e_has(e: Expr) -> bool:
+        if isinstance(e, UnaryOp):
+            return e.op == "f8e4m3" or _e_has(e.arg)
+        if isinstance(e, BinOp):
+            return e.op == "quant_f8e4m3" or _e_has(e.lhs) or _e_has(e.rhs)
+        if isinstance(e, MaskExpr):
+            return _e_has(e.cond) or _e_has(e.true_val) or _e_has(e.false_val)
+        if isinstance(e, ClampExpr):
+            return _e_has(e.expr) or _e_has(e.lo) or _e_has(e.hi)
+        if isinstance(e, TupleExpr):
+            return any(_e_has(el) for el in e.elems)
+        if isinstance(e, LetExpr):
+            return any(_e_has(st.rhs) for st in e.stmts) or _e_has(e.result)
+        if isinstance(e, TileFoldExpr):
+            return any(_s_has(s) for s in e.body_stmts) or _e_has(e.result)
+        return False
+
+    def _s_has(st: Stmt) -> bool:
+        if isinstance(st, ParStmt):
+            return any(_s_has(s) for s in st.body)
+        if isinstance(st, IfStmt):
+            return _e_has(st.cond) or any(_s_has(s) for s in st.then_body) or any(_s_has(s) for s in st.else_body)
+        if isinstance(st, (LetStmt, StoreStmt)):
+            return _e_has(st.rhs)
+        return False
+
+    return any(_s_has(s) for s in tp.program.body)
+
+
+def _emit_triton_store_val(val_code: str, out_param: Param) -> str:
+    if out_param.dtype == "f8e4m3":
+        return f"_bean_f32_to_f8e4m3_u8({val_code})"
+    if out_param.dtype == "f8e5m2":
+        return f"tl.cast(tl.minimum(tl.maximum(tl.cast({val_code}, tl.float32), -57344.0), 57344.0), tl.float8e5)"
+    return f"tl.cast({val_code}, {out_param.name}_ptr.dtype.element_ty)"
+
+
 class _TritonExprEmitter:
     """Generic Bean Expr -> Triton expression translator supporting scalar, 1D, and 2D tiled contexts."""
 
@@ -270,6 +367,7 @@ class _TritonExprEmitter:
         default_mask: Optional[str] = None,
         contract_map: Optional[Dict[str, str]] = None,
         vec_var_map: Optional[Dict[str, str]] = None,
+        safe_div_vars: Optional[Set[str]] = None,
         extra_lines: Optional[List[str]] = None,
         indent: str = "    ",
     ):
@@ -279,6 +377,7 @@ class _TritonExprEmitter:
         self.default_mask = default_mask
         self.contract_map = dict(contract_map or {})
         self.vec_var_map = dict(vec_var_map or {})  # local vector name -> triton var
+        self.safe_div_vars: Set[str] = set(safe_div_vars or ())
         self.extra_lines = extra_lines if extra_lines is not None else []
         self.indent = indent
         self._tmp = 0
@@ -295,8 +394,6 @@ class _TritonExprEmitter:
         for vn, mv in self.mask_map.items():
             if vn in used_vars and mv not in masks:
                 masks.append(mv)
-        if not masks and self.default_mask is not None:
-            return self.default_mask
         if not masks:
             return None
         if len(masks) == 1:
@@ -343,11 +440,13 @@ class _TritonExprEmitter:
                 raise BeanCompileError(f"Triton emitter: unsupported slice indexing on {e.tensor!r}")
             off = self._emit_flat_offset(param.shape, non_none)
             m = self._combined_mask_for_indices(non_none)
-            other_lit = "0" if param.dtype in ("i32", "i8", "u8", "i4x2") else "0.0"
+            other_lit = "0" if param.dtype in ("i32", "i8", "u8", "i4x2", "f8e4m3") else "0.0"
             if m is not None:
                 ld = f"tl.load({e.tensor}_ptr + ({off}), mask=({m}), other={other_lit})"
             else:
                 ld = f"tl.load({e.tensor}_ptr + ({off}))"
+            if param.dtype == "f8e4m3":
+                return f"_bean_f8e4m3_u8_to_f32({ld})"
             if param.dtype in FLOAT_DTYPES:
                 return f"tl.cast({ld}, tl.float32)"
             return f"tl.cast({ld}, tl.int32)"
@@ -385,6 +484,10 @@ class _TritonExprEmitter:
                 return f"tl.cast(tl.cast({ac}, tl.float16), tl.float32)"
             if op == "bf16":
                 return f"tl.cast(tl.cast({ac}, tl.bfloat16), tl.float32)"
+            if op == "f8e4m3":
+                return f"_bean_f8e4m3_u8_to_f32(_bean_f32_to_f8e4m3_u8({ac}))"
+            if op == "f8e5m2":
+                return f"tl.cast(tl.cast(tl.minimum(tl.maximum(tl.cast({ac}, tl.float32), -57344.0), 57344.0), tl.float8e5), tl.float32)"
             if op == "exp":
                 return f"tl.exp(tl.cast({ac}, tl.float32))"
             if op == "expm1":
@@ -444,6 +547,16 @@ class _TritonExprEmitter:
                 return f"tl.minimum({lc}, {rc})"
             if op == "pow":
                 return f"_libdev.pow(tl.cast({lc}, tl.float32), tl.cast({rc}, tl.float32))"
+            if op == "quant_f8e4m3":
+                return f"_bean_f8e4m3_u8_to_f32(_bean_f32_to_f8e4m3_u8(tl.cast({lc}, tl.float32) / tl.cast({rc}, tl.float32)))"
+            if op == "quant_f8e5m2":
+                return f"tl.cast(tl.cast(tl.minimum(tl.maximum(tl.cast({lc}, tl.float32) / tl.cast({rc}, tl.float32), -57344.0), 57344.0), tl.float8e5), tl.float32)"
+            if op == "quant_i8":
+                return f"(tl.minimum(tl.maximum(_libdev.rint(tl.cast({lc}, tl.float32) / tl.cast({rc}, tl.float32)), -127.0), 127.0) * tl.cast({rc}, tl.float32))"
+            if op == "dequant":
+                return f"(tl.cast({lc}, tl.float32) * tl.cast({rc}, tl.float32))"
+            if op == "/" and isinstance(e.rhs, VarRef) and e.rhs.name in self.safe_div_vars:
+                return f"tl.where(({rc}) > 0.0, tl.cast({lc}, tl.float32) / tl.where(({rc}) > 0.0, tl.cast({rc}, tl.float32), 1.0), 0.0)"
             if op == "floordiv":
                 # Floor division in Python/Triton matches math floor div for positive divisors;
                 # handle negative cleanly:
@@ -531,13 +644,32 @@ def _expr_contains_absent(e: Expr, absent_lets: Dict[str, Expr]) -> bool:
     return False
 
 
-def _collect_atomic_output_names(stmts: Sequence[Stmt]) -> Set[str]:
+def _collect_atomic_output_names(stmts: Sequence[Stmt], *, include_conditional: bool = False) -> Set[str]:
     out: Set[str] = set()
-    for st in stmts:
-        if isinstance(st, ParStmt):
-            out.update(_collect_atomic_output_names(st.body))
-        elif isinstance(st, StoreStmt) and st.is_atomic:
-            out.add(st.target)
+
+    def _walk(ss: Sequence[Stmt], under_if: bool) -> None:
+        for st in ss:
+            if isinstance(st, ParStmt):
+                _walk(st.body, under_if)
+            elif isinstance(st, IfStmt):
+                _walk(st.then_body, True)
+                _walk(st.else_body, True)
+            elif isinstance(st, StoreStmt):
+                if st.is_atomic or (include_conditional and under_if):
+                    out.add(st.target)
+
+    _walk(stmts, False)
+    return out
+
+
+def _collect_zero_init_output_names(tp: TypedProgram, cls: TileProgramIR) -> Set[str]:
+    out = _collect_atomic_output_names(tp.program.body, include_conditional=True)
+    for g in cls.gathers:
+        if g.operand == "out":
+            out.add(g.tensor_name)
+    if cls.ragged is not None:
+        for p in tp.program.outputs:
+            out.add(p.name)
     return out
 
 
@@ -552,13 +684,21 @@ def _emit_kernel_param_list(tp: TypedProgram, constexpr_params: Sequence[str]) -
     for p in tp.program.inputs:
         if p.shape:
             k_params.append(f"{p.name}_ptr")
-            l_args.append(f"_{p.name}_c")
+            if p.dtype == "f8e4m3":
+                l_args.append(f"_{p.name}_c.view(torch.uint8)")
+            elif p.dtype == "f8e5m2":
+                l_args.append(f"_{p.name}_c.view(torch.float8_e5m2)")
+            else:
+                l_args.append(f"_{p.name}_c")
         else:
             k_params.append(p.name)
             l_args.append(f"int({p.name})" if p.dtype == "i32" else f"float({p.name})")
     for p in tp.program.outputs:
         k_params.append(f"{p.name}_ptr")
-        l_args.append(p.name)
+        if p.dtype == "f8e4m3":
+            l_args.append(f"{p.name}.view(torch.uint8)")
+        else:
+            l_args.append(p.name)
     for d in tp.dims:
         k_params.append(d)
         l_args.append(d)
@@ -567,19 +707,27 @@ def _emit_kernel_param_list(tp: TypedProgram, constexpr_params: Sequence[str]) -
     return k_params, l_args
 
 
-def _emit_launcher_prolog(tp: TypedProgram, fn_name: str, atomic_outs: Set[str]) -> List[str]:
+def _emit_launcher_prolog(tp: TypedProgram, fn_name: str, zero_init_outs: Set[str]) -> List[str]:
     prog = tp.program
     sig_parts: List[str] = []
+    in_dims: Set[str] = set()
     for p in prog.inputs:
         if p.shape:
             sig_parts.append(f"{p.name}: torch.Tensor")
+            for sym in p.shape:
+                if not sym.isdigit():
+                    in_dims.add(sym)
         else:
             sig_parts.append(f"{p.name}: {'int' if p.dtype == 'i32' else 'float'}")
+    out_only_dims = [d for d in tp.dims if not d.isdigit() and d not in in_dims]
+    if out_only_dims:
+        sig_parts.append("*, " + ", ".join(f"{d}: int = 1" for d in out_only_dims))
+
     lines = [
         f"def run_{fn_name}({', '.join(sig_parts)}):",
         f'    """Experimental Triton launcher for Bean kernel `{prog.name}`."""',
     ]
-    bound_dims: Set[str] = set()
+    bound_dims: Set[str] = set(out_only_dims)
     first_t: Optional[str] = None
     for p in prog.inputs:
         if not p.shape:
@@ -617,8 +765,13 @@ def _emit_launcher_prolog(tp: TypedProgram, fn_name: str, atomic_outs: Set[str])
     for p in prog.outputs:
         shape_s = "(" + ", ".join(s if s.isdigit() else s for s in p.shape) + ("," if len(p.shape) == 1 else "") + ")"
         dt_s = _BEAN_TO_TORCH_STR[p.dtype]
-        alloc = "torch.zeros" if p.name in atomic_outs else "torch.empty"
-        lines.append(f"    {p.name} = {alloc}({shape_s}, dtype={dt_s}, device=_dev)")
+        if p.name in zero_init_outs:
+            if p.dtype in ("f8e4m3", "f8e5m2"):
+                lines.append(f"    {p.name} = torch.zeros({shape_s}, dtype=torch.uint8, device=_dev).view({dt_s})")
+            else:
+                lines.append(f"    {p.name} = torch.zeros({shape_s}, dtype={dt_s}, device=_dev)")
+        else:
+            lines.append(f"    {p.name} = torch.empty({shape_s}, dtype={dt_s}, device=_dev)")
     return lines
 
 
@@ -639,7 +792,7 @@ def _emit_triton_elementwise(
     kernel_name: str,
     sched: TritonSchedule,
 ) -> str:
-    atomic_outs = _collect_atomic_output_names(tp.program.body)
+    zero_outs = _collect_zero_init_output_names(tp, cls)
     k_params, l_args = _emit_kernel_param_list(tp, ["BLOCK_SIZE"])
     pars = cls.outer_pars
     total_expr = " * ".join(f"tl.cast({p.bound}, tl.int64)" for p in pars)
@@ -653,6 +806,10 @@ def _emit_triton_elementwise(
         "_libdev = tl.extra.cuda.libdevice",
         "",
         "",
+    ]
+    if _program_uses_f8e4m3(tp):
+        lines.extend(_TRITON_FP8_HELPERS)
+    lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
         "    pid = tl.program_id(0)",
@@ -660,7 +817,7 @@ def _emit_triton_elementwise(
         f"    total = {total_expr}",
         "    mask = flat_idx < total",
         "    _rem = flat_idx",
-    ]
+    ])
 
     # Decode multi-dimensional par indices from flat_idx (innermost first)
     var_map: Dict[str, str] = {}
@@ -685,21 +842,20 @@ def _emit_triton_elementwise(
             out_p = tp.output_map[st.target]
             off = em._emit_flat_offset(out_p.shape, st.indices)
             val_c = em.emit(st.rhs)
+            sv = _emit_triton_store_val(val_c, out_p)
             if st.is_atomic:
                 lines.append(
-                    f"    tl.atomic_add({st.target}_ptr + ({off}), "
-                    f"tl.cast({val_c}, {st.target}_ptr.dtype.element_ty), mask=mask)"
+                    f"    tl.atomic_add({st.target}_ptr + ({off}), {sv}, mask=mask)"
                 )
             else:
                 lines.append(
-                    f"    tl.store({st.target}_ptr + ({off}), "
-                    f"tl.cast({val_c}, {st.target}_ptr.dtype.element_ty), mask=mask)"
+                    f"    tl.store({st.target}_ptr + ({off}), {sv}, mask=mask)"
                 )
         else:
             raise BeanCompileError(f"Triton elementwise emitter unsupported stmt {type(st).__name__}")
 
     lines.extend(["", ""])
-    lines.extend(_emit_launcher_prolog(tp, kernel_name, atomic_outs))
+    lines.extend(_emit_launcher_prolog(tp, kernel_name, zero_outs))
     lines.append(f"    _total = {host_total}")
     lines.append("    if _total > 0:")
     lines.append(f"        _bs = {int(sched.block_size)}")
@@ -722,7 +878,7 @@ def _emit_triton_row_block(
     kernel_name: str,
     sched: TritonSchedule,
 ) -> str:
-    atomic_outs = _collect_atomic_output_names(tp.program.body)
+    zero_outs = _collect_zero_init_output_names(tp, cls)
     k_params, l_args = _emit_kernel_param_list(tp, ["BLOCK_SIZE"])
     pars = cls.outer_pars
     host_rows = " * ".join(p.bound for p in pars)
@@ -735,11 +891,15 @@ def _emit_triton_row_block(
         "_libdev = tl.extra.cuda.libdevice",
         "",
         "",
+    ]
+    if _program_uses_f8e4m3(tp):
+        lines.extend(_TRITON_FP8_HELPERS)
+    lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
         "    _row_pid = tl.cast(tl.program_id(0), tl.int64)",
         "    _rem = _row_pid",
-    ]
+    ])
 
     outer_var_map: Dict[str, str] = {}
     for idx_i in range(len(pars) - 1, -1, -1):
@@ -868,10 +1028,11 @@ def _emit_triton_row_block(
             out_p = tp.output_map[st.target]
             off = s_em._emit_flat_offset(out_p.shape, st.indices)
             vc = s_em.emit(st.rhs)
+            sv = _emit_triton_store_val(vc, out_p)
             if st.is_atomic:
-                lines.append(f"    tl.atomic_add({st.target}_ptr + ({off}), tl.cast({vc}, {st.target}_ptr.dtype.element_ty))")
+                lines.append(f"    tl.atomic_add({st.target}_ptr + ({off}), {sv})")
             else:
-                lines.append(f"    tl.store({st.target}_ptr + ({off}), tl.cast({vc}, {st.target}_ptr.dtype.element_ty))")
+                lines.append(f"    tl.store({st.target}_ptr + ({off}), {sv})")
         elif isinstance(st, ParStmt):
             # Inner par loop (e.g. par d in 0..D { ... }) — supports nested inner pars too!
             inner_pars, inner_body = _unwrap_perfect_pars([st])
@@ -911,15 +1072,16 @@ def _emit_triton_row_block(
                     out_p = tp.output_map[ist.target]
                     off = in_em._emit_flat_offset(out_p.shape, ist.indices)
                     vc = in_em.emit(ist.rhs)
+                    sv = _emit_triton_store_val(vc, out_p)
                     if ist.is_atomic:
                         lines.append(
                             f"        tl.atomic_add({ist.target}_ptr + ({off}), "
-                            f"tl.cast({vc}, {ist.target}_ptr.dtype.element_ty), mask=_{pid_tag}_mask)"
+                            f"{sv}, mask=_{pid_tag}_mask)"
                         )
                     else:
                         lines.append(
                             f"        tl.store({ist.target}_ptr + ({off}), "
-                            f"tl.cast({vc}, {ist.target}_ptr.dtype.element_ty), mask=_{pid_tag}_mask)"
+                            f"{sv}, mask=_{pid_tag}_mask)"
                         )
                 else:
                     raise BeanCompileError(f"Triton row-block inner par unsupported stmt {type(ist).__name__}")
@@ -927,7 +1089,7 @@ def _emit_triton_row_block(
             raise BeanCompileError(f"Triton row-block emitter unsupported stmt {type(st).__name__}")
 
     lines.extend(["", ""])
-    lines.extend(_emit_launcher_prolog(tp, kernel_name, atomic_outs))
+    lines.extend(_emit_launcher_prolog(tp, kernel_name, zero_outs))
     lines.append(f"    _rows = {host_rows}")
     lines.append("    if _rows > 0:")
     lines.append(f"        _bs = {int(sched.block_size)}")
@@ -941,8 +1103,463 @@ def _emit_triton_row_block(
 
 
 # ============================================================================
-# 7. Class 4: Generic 2D GEMM & Linear+Epilogue Emitter (`tl.dot`)
+# 7. Class 4: Generic 2D GEMM, Gather/Scatter & Ragged CSR Emitter (`tl.dot`)
 # ============================================================================
+
+def _emit_gemm_core_body(
+    tp: TypedProgram,
+    cls: _AstClassification,
+    par_m: ParStmt,
+    par_n: ParStmt,
+    base_var_map: Dict[str, str],
+    lines: List[str],
+    indent: str,
+) -> None:
+    """Emit pre-contract gather prefetching, tiled `tl.dot` K-loops, and predicated epilogue."""
+    m_var, n_var = par_m.var, par_n.var
+    scalar_vars: Set[str] = set(base_var_map.keys())
+    m_vars: Set[str] = {m_var}
+    n_vars: Set[str] = {n_var}
+    hoisted_ids: Set[int] = set()
+    # var_name -> ("s" | "m" | "n", triton_var_name)
+    hoisted_map: Dict[str, Tuple[str, str]] = {}
+
+    s_em = _TritonExprEmitter(tp, dict(base_var_map), extra_lines=lines, indent=indent)
+    m_em = _TritonExprEmitter(
+        tp,
+        {**base_var_map, m_var: "offs_m"},
+        mask_map={m_var: "mask_m"},
+        default_mask="mask_m",
+        extra_lines=lines,
+        indent=indent,
+    )
+    n_em = _TritonExprEmitter(
+        tp,
+        {**base_var_map, n_var: "offs_n"},
+        mask_map={n_var: "mask_n"},
+        default_mask="mask_n",
+        extra_lines=lines,
+        indent=indent,
+    )
+
+    known_non_local = set(tp.dims) | set(tp.input_map.keys())
+
+    def _hoist_scan(stmts: Sequence[Stmt]) -> None:
+        for st in stmts:
+            if isinstance(st, LetStmt) and len(st.targets) == 1 and not find_contracts_in_expr(st.rhs):
+                tgt = st.targets[0]
+                if tgt in hoisted_map:
+                    continue
+                fvs = _collect_free_vars(st.rhs) - known_non_local
+                if not fvs.issubset(scalar_vars | m_vars | n_vars):
+                    continue
+                uses_m = bool(fvs & m_vars)
+                uses_n = bool(fvs & n_vars)
+                hname = f"_h_{tgt}"
+                if not uses_m and not uses_n:
+                    vc = s_em.emit(st.rhs)
+                    lines.append(f"{indent}{hname} = {vc}")
+                    scalar_vars.add(tgt)
+                    hoisted_map[tgt] = ("s", hname)
+                    s_em.var_map[tgt] = hname
+                    m_em.var_map[tgt] = hname
+                    n_em.var_map[tgt] = hname
+                    hoisted_ids.add(id(st))
+                elif uses_m and not uses_n:
+                    vc = m_em.emit(st.rhs)
+                    lines.append(f"{indent}{hname} = {vc}")
+                    m_vars.add(tgt)
+                    hoisted_map[tgt] = ("m", hname)
+                    m_em.var_map[tgt] = hname
+                    m_em.mask_map[tgt] = "mask_m"
+                    hoisted_ids.add(id(st))
+                elif uses_n and not uses_m:
+                    vc = n_em.emit(st.rhs)
+                    lines.append(f"{indent}{hname} = {vc}")
+                    n_vars.add(tgt)
+                    hoisted_map[tgt] = ("n", hname)
+                    n_em.var_map[tgt] = hname
+                    n_em.mask_map[tgt] = "mask_n"
+                    hoisted_ids.add(id(st))
+            elif isinstance(st, IfStmt):
+                _hoist_scan(st.then_body)
+                _hoist_scan(st.else_body)
+
+    _hoist_scan(cls.body_stmts)
+
+    def _bcast_var_map_for_2d(m_suffix: str, n_suffix: str) -> Dict[str, str]:
+        vm = dict(base_var_map)
+        vm[m_var] = f"offs_m{m_suffix}"
+        vm[n_var] = f"offs_n{n_suffix}"
+        for vn, (kind_h, hname) in hoisted_map.items():
+            if kind_h == "s":
+                vm[vn] = hname
+            elif kind_h == "m":
+                vm[vn] = f"{hname}{m_suffix}"
+            else:
+                vm[vn] = f"{hname}{n_suffix}"
+        return vm
+
+    def _prefetch_operand_indices(
+        cid: str,
+        side: str,
+        prefix_exprs: Sequence[Expr],
+        row_is_m: bool,
+        k_trailing: bool,
+        em_2d: _TritonExprEmitter,
+    ) -> List[str]:
+        row_vars = m_vars if row_is_m else n_vars
+        row_em = m_em if row_is_m else n_em
+        row_sfx = "[:, None]" if k_trailing else "[None, :]"
+        out_codes: List[str] = []
+        for ax, ix in enumerate(prefix_exprs):
+            if not isinstance(ix, (VarRef, NumLit)):
+                fvs = _collect_free_vars(ix) - known_non_local
+                if bool(fvs & row_vars) and fvs.issubset(scalar_vars | row_vars):
+                    pname = f"_pref_{cid}_{side}_{ax}"
+                    vc = row_em.emit(ix)
+                    lines.append(f"{indent}{pname} = {vc}")
+                    out_codes.append(f"{pname}{row_sfx}")
+                    continue
+            out_codes.append(em_2d.emit(ix))
+        return out_codes
+
+    # Emit tiled `tl.dot` loop for EVERY ContractExpr in the body
+    contract_map: Dict[str, str] = {}
+    for c_expr in cls.contracts:
+        cinfo = tp.contracts[c_expr.node_id]
+        cid = c_expr.node_id
+        lhs_p = tp.input_map[cinfo.lhs_tensor]
+        rhs_p = tp.input_map[cinfo.rhs_tensor]
+        k_dim = cinfo.k_dim
+
+        lhs_vars: Set[str] = set()
+        for ix in cinfo.lhs_prefix_exprs:
+            lhs_vars.update(_collect_free_vars(ix))
+        rhs_vars: Set[str] = set()
+        for ix in cinfo.rhs_prefix_exprs:
+            rhs_vars.update(_collect_free_vars(ix))
+
+        lhs_uses_m = bool(lhs_vars & m_vars)
+        lhs_uses_n = bool(lhs_vars & n_vars)
+        rhs_uses_m = bool(rhs_vars & m_vars)
+        rhs_uses_n = bool(rhs_vars & n_vars)
+        swapped = (lhs_uses_n and rhs_uses_m and not lhs_uses_m)
+
+        a_is_m = not swapped
+        b_is_m = swapped
+        a_mask_nm = "mask_m" if a_is_m else "mask_n"
+        b_mask_nm = "mask_m" if b_is_m else "mask_n"
+        a_blk_nm = "BLOCK_M" if a_is_m else "BLOCK_N"
+        b_blk_nm = "BLOCK_M" if b_is_m else "BLOCK_N"
+        acc_shape = "[BLOCK_N, BLOCK_M]" if swapped else "[BLOCK_M, BLOCK_N]"
+        a_has_row = lhs_uses_n if swapped else lhs_uses_m
+        b_has_row = rhs_uses_m if swapped else rhs_uses_n
+
+        a_k_axis = cinfo.lhs_k_axis_resolved
+        b_k_axis = cinfo.rhs_k_axis_resolved
+        a_k_trailing = cinfo.lhs_is_k_trailing
+        b_k_trailing = cinfo.rhs_is_k_trailing
+
+        a_row_sfx = "[:, None]" if a_k_trailing else "[None, :]"
+        b_row_sfx = "[:, None]" if b_k_trailing else "[None, :]"
+        a_row_map = _bcast_var_map_for_2d(a_row_sfx if a_is_m else "[None, :]", a_row_sfx if not a_is_m else "[None, :]")
+        b_row_map = _bcast_var_map_for_2d(b_row_sfx if b_is_m else "[None, :]", b_row_sfx if not b_is_m else "[None, :]")
+
+        if a_k_trailing:
+            a_k_expr = f"_{cid}_ok[None, :]"
+            a_load_mask = f"({a_mask_nm}[:, None] & _{cid}_mk[None, :])"
+            a_bcast_zero = f"tl.zeros([{a_blk_nm}, 1], dtype=tl.int64)" if not a_has_row else None
+        else:
+            a_k_expr = f"_{cid}_ok[:, None]"
+            a_load_mask = f"(_{cid}_mk[:, None] & {a_mask_nm}[None, :])"
+            a_bcast_zero = f"tl.zeros([1, {a_blk_nm}], dtype=tl.int64)" if not a_has_row else None
+
+        if b_k_trailing:
+            b_k_expr = f"_{cid}_ok[None, :]"
+            b_load_mask = f"({b_mask_nm}[:, None] & _{cid}_mk[None, :])"
+            b_bcast_zero = f"tl.zeros([{b_blk_nm}, 1], dtype=tl.int64)" if not b_has_row else None
+        else:
+            b_k_expr = f"_{cid}_ok[:, None]"
+            b_load_mask = f"(_{cid}_mk[:, None] & {b_mask_nm}[None, :])"
+            b_bcast_zero = f"tl.zeros([1, {b_blk_nm}], dtype=tl.int64)" if not b_has_row else None
+
+        a_em = _TritonExprEmitter(tp, a_row_map, extra_lines=lines, indent=indent + "    ")
+        b_em = _TritonExprEmitter(tp, b_row_map, extra_lines=lines, indent=indent + "    ")
+
+        # Prefetch any inline gather index expressions (e.g. `clamp_idx(idx[m], M_src)`) ONCE before K-loop!
+        a_non_k = _prefetch_operand_indices(cid, "a", cinfo.lhs_prefix_exprs, a_is_m, a_k_trailing, a_em)
+        b_non_k = _prefetch_operand_indices(cid, "b", cinfo.rhs_prefix_exprs, b_is_m, b_k_trailing, b_em)
+
+        lines.append(f"{indent}_acc_{cid} = tl.zeros({acc_shape}, dtype=tl.float32)")
+        lines.append(f"{indent}for _{cid}_k0 in range(0, {k_dim}, BLOCK_K):")
+        lines.append(f"{indent}    _{cid}_ok = _{cid}_k0 + tl.arange(0, BLOCK_K)")
+        lines.append(f"{indent}    _{cid}_mk = _{cid}_ok < {k_dim}")
+
+        a_idxs = a_non_k[:a_k_axis] + [a_k_expr] + a_non_k[a_k_axis:]
+        b_idxs = b_non_k[:b_k_axis] + [b_k_expr] + b_non_k[b_k_axis:]
+        a_off = _triton_flat_offset(lhs_p.shape, a_idxs)
+        b_off = _triton_flat_offset(rhs_p.shape, b_idxs)
+        if a_bcast_zero is not None:
+            a_off = f"(({a_off}) + {a_bcast_zero})"
+        if b_bcast_zero is not None:
+            b_off = f"(({b_off}) + {b_bcast_zero})"
+
+        a_other = "0" if lhs_p.dtype == "f8e4m3" else "0.0"
+        b_other = "0" if rhs_p.dtype == "f8e4m3" else "0.0"
+        lines.append(
+            f"{indent}    _{cid}_a = tl.load({lhs_p.name}_ptr + ({a_off}), "
+            f"mask={a_load_mask}, other={a_other})"
+        )
+        lines.append(
+            f"{indent}    _{cid}_b = tl.load({rhs_p.name}_ptr + ({b_off}), "
+            f"mask={b_load_mask}, other={b_other})"
+        )
+        if lhs_p.dtype == "f8e4m3":
+            lines.append(f"{indent}    _{cid}_a = _bean_f8e4m3_u8_to_f32(_{cid}_a)")
+        if rhs_p.dtype == "f8e4m3":
+            lines.append(f"{indent}    _{cid}_b = _bean_f8e4m3_u8_to_f32(_{cid}_b)")
+        a_dot_raw = f"_{cid}_a" if a_k_trailing else f"tl.trans(_{cid}_a)"
+        b_dot_raw = f"tl.trans(_{cid}_b)" if b_k_trailing else f"_{cid}_b"
+        if lhs_p.dtype == rhs_p.dtype and lhs_p.dtype in ("bf16", "f16"):
+            lines.append(
+                f"{indent}    _acc_{cid} = tl.dot({a_dot_raw}, {b_dot_raw}, acc=_acc_{cid}, out_dtype=tl.float32)"
+            )
+        else:
+            lines.append(
+                f"{indent}    _acc_{cid} = tl.dot(tl.cast({a_dot_raw}, tl.float32), "
+                f"tl.cast({b_dot_raw}, tl.float32), acc=_acc_{cid}, "
+                f"input_precision='ieee', out_dtype=tl.float32)"
+            )
+
+        if swapped:
+            lines.append(f"{indent}_c_{cid} = tl.trans(_acc_{cid})")
+            contract_map[cid] = f"_c_{cid}"
+        else:
+            contract_map[cid] = f"_acc_{cid}"
+
+    # Emit epilogue statements over [BLOCK_M, BLOCK_N] tile (supporting recursive `IfStmt` predicates!)
+    ep_var_map = _bcast_var_map_for_2d("[:, None]", "[None, :]")
+    ep_mask_map: Dict[str, str] = {m_var: "mask_m[:, None]", n_var: "mask_n[None, :]"}
+    for vn, (kind_h, _hn) in hoisted_map.items():
+        if kind_h == "m":
+            ep_mask_map[vn] = "mask_m[:, None]"
+        elif kind_h == "n":
+            ep_mask_map[vn] = "mask_n[None, :]"
+
+    ep_em = _TritonExprEmitter(
+        tp,
+        ep_var_map,
+        mask_map=ep_mask_map,
+        default_mask="mask_mn",
+        contract_map=contract_map,
+        extra_lines=lines,
+        indent=indent,
+    )
+    if_ctr = [0]
+
+    def _emit_ep_stmts(stmts: Sequence[Stmt], active_pred: Optional[str]) -> None:
+        for st in stmts:
+            if isinstance(st, LetStmt):
+                if id(st) in hoisted_ids:
+                    continue
+                vc = ep_em.emit(st.rhs)
+                if_ctr[0] += 1
+                vname = f"_ep_{st.targets[0]}_{if_ctr[0]}"
+                lines.append(f"{indent}{vname} = {vc}")
+                ep_em.var_map[st.targets[0]] = vname
+                used_m = ep_em._combined_mask_for_indices([st.rhs])
+                if used_m is not None:
+                    ep_em.mask_map[st.targets[0]] = used_m
+            elif isinstance(st, IfStmt):
+                if_ctr[0] += 1
+                cid_if = if_ctr[0]
+                cond_c = ep_em.emit(st.cond)
+                cname = f"_if_c_{cid_if}"
+                lines.append(f"{indent}{cname} = ({cond_c})")
+                then_p = cname if active_pred is None else f"(({active_pred}) & ({cname}))"
+                saved_vm = dict(ep_em.var_map)
+                saved_mm = dict(ep_em.mask_map)
+                _emit_ep_stmts(st.then_body, then_p)
+                ep_em.var_map = saved_vm
+                ep_em.mask_map = saved_mm
+                if st.else_body:
+                    else_p = f"(~({cname}))" if active_pred is None else f"(({active_pred}) & (~({cname})))"
+                    saved_vm2 = dict(ep_em.var_map)
+                    saved_mm2 = dict(ep_em.mask_map)
+                    _emit_ep_stmts(st.else_body, else_p)
+                    ep_em.var_map = saved_vm2
+                    ep_em.mask_map = saved_mm2
+            elif isinstance(st, StoreStmt):
+                out_p = tp.output_map[st.target]
+                off = ep_em._emit_flat_offset(out_p.shape, st.indices)
+                vc = ep_em.emit(st.rhs)
+                if len(out_p.shape) >= 2 and _is_scalar_code(vc):
+                    vc = f"(tl.cast({vc}, tl.float32) + tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32))"
+                sm = ep_em._combined_mask_for_indices(st.indices) or "mask_mn"
+                if len(out_p.shape) >= 2 and sm != "mask_mn":
+                    sm = f"(mask_mn & ({sm}))"
+                if active_pred is not None:
+                    sm = f"(({sm}) & ({active_pred}))"
+                sv = _emit_triton_store_val(vc, out_p)
+                if st.is_atomic:
+                    lines.append(f"{indent}tl.atomic_add({st.target}_ptr + ({off}), {sv}, mask=({sm}))")
+                else:
+                    lines.append(f"{indent}tl.store({st.target}_ptr + ({off}), {sv}, mask=({sm}))")
+            else:
+                raise BeanCompileError(f"Triton GEMM epilogue unsupported stmt {type(st).__name__}")
+
+    _emit_ep_stmts(cls.body_stmts, None)
+
+
+def _ragged_is_local_offset_form(cls: _AstClassification, tok_var: str) -> bool:
+    """Return True if the ragged `IfStmt` uses local offset form `lm < stop - start`."""
+    def _scan_cond(e: Expr) -> bool:
+        if isinstance(e, BinOp):
+            if e.op == "&&":
+                return _scan_cond(e.lhs) or _scan_cond(e.rhs)
+            if e.op == "<" and isinstance(e.lhs, VarRef) and e.lhs.name == tok_var:
+                if isinstance(e.rhs, BinOp) and e.rhs.op == "-":
+                    return True
+        return False
+
+    def _scan_stmts(stmts: Sequence[Stmt]) -> bool:
+        for st in stmts:
+            if isinstance(st, IfStmt):
+                if _scan_cond(st.cond) or _scan_stmts(st.then_body) or _scan_stmts(st.else_body):
+                    return True
+            elif isinstance(st, ParStmt):
+                if _scan_stmts(st.body):
+                    return True
+        return False
+
+    return _scan_stmts(cls.body_stmts)
+
+
+def _emit_triton_ragged_gemm(
+    tp: TypedProgram,
+    cls: _AstClassification,
+    kernel_name: str,
+    sched: TritonSchedule,
+) -> str:
+    """Emit a P1-5 Ragged / `varlen` CSR segment contraction kernel via dynamic CTA-to-(e, tile_m) resolver."""
+    assert cls.ragged is not None
+    rag = cls.ragged
+    zero_outs = _collect_zero_init_output_names(tp, cls)
+    batch_pars = cls.outer_pars[:-3]
+    seg_par, tok_par, n_par = cls.outer_pars[-3], cls.outer_pars[-2], cls.outer_pars[-1]
+    off_param = tp.input_map[rag.offsets_buf]
+    off_len_dim = off_param.shape[0]
+    is_local_form = _ragged_is_local_offset_form(cls, tok_par.var)
+
+    k_params, l_args = _emit_kernel_param_list(tp, ["BLOCK_M", "BLOCK_N", "BLOCK_K"])
+
+    lines: List[str] = [
+        f'"""Experimental Triton kernel generated by Bean (Class: P1-5 Ragged CSR Segment GEMM via tl.dot)."""',
+        "import torch",
+        "import triton",
+        "import triton.language as tl",
+        "_libdev = tl.extra.cuda.libdevice",
+        "",
+        "",
+    ]
+    if _program_uses_f8e4m3(tp):
+        lines.extend(_TRITON_FP8_HELPERS)
+    lines.extend([
+        "@triton.jit",
+        f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
+        "    pid_tile = tl.program_id(0)",
+        "    pid_n = tl.program_id(1)",
+        "    pid_b = tl.cast(tl.program_id(2), tl.int64)",
+    ])
+
+    base_var_map: Dict[str, str] = {}
+    if batch_pars:
+        lines.append("    _brem = pid_b")
+        for bi in range(len(batch_pars) - 1, -1, -1):
+            bp = batch_pars[bi]
+            if bi == 0:
+                lines.append(f"    {bp.var} = tl.cast(_brem, tl.int32)")
+            else:
+                lines.append(f"    {bp.var} = tl.cast(_brem % tl.cast({bp.bound}, tl.int64), tl.int32)")
+                lines.append(f"    _brem = _brem // tl.cast({bp.bound}, tl.int64)")
+            base_var_map[bp.var] = bp.var
+
+    # Dynamic CTA-to-(segment_e, local_tile_m) prefix-tile resolver over offsets[0..E],
+    # skipping empty/unsorted segments cleanly and clamping start/stop to [0, TotalTokens].
+    lines.extend([
+        f"    _off_len = tl.cast({off_len_dim}, tl.int32)",
+        f"    _tot_toks = tl.cast({rag.total_tokens}, tl.int32)",
+        "    _found = tl.cast(0, tl.int32)",
+        "    _seg_e = tl.cast(0, tl.int32)",
+        "    _seg_start = tl.cast(0, tl.int32)",
+        "    _seg_stop = tl.cast(0, tl.int32)",
+        "    _tile_in_seg = tl.cast(0, tl.int32)",
+        "    _tile_acc = tl.cast(0, tl.int32)",
+        f"    for _e_i in range(0, {rag.num_segments}):",
+        "        _idx0 = tl.minimum(tl.maximum(_e_i, 0), _off_len - 1)",
+        "        _idx1 = tl.minimum(tl.maximum(_e_i + 1, 0), _off_len - 1)",
+        f"        _raw_s = tl.cast(tl.load({rag.offsets_buf}_ptr + tl.cast(_idx0, tl.int64)), tl.int32)",
+        f"        _raw_e = tl.cast(tl.load({rag.offsets_buf}_ptr + tl.cast(_idx1, tl.int64)), tl.int32)",
+        "        _cs = tl.minimum(tl.maximum(_raw_s, 0), _tot_toks)",
+        "        _ce = tl.minimum(tl.maximum(_raw_e, 0), _tot_toks)",
+        "        _slen = tl.maximum(_ce - _cs, 0)",
+        "        _ntiles = (_slen + BLOCK_M - 1) // BLOCK_M",
+        "        _is_hit = (_found == 0) & (_slen > 0) & (pid_tile >= _tile_acc) & (pid_tile < _tile_acc + _ntiles)",
+        "        _seg_e = tl.where(_is_hit, _e_i, _seg_e)",
+        "        _seg_start = tl.where(_is_hit, _cs, _seg_start)",
+        "        _seg_stop = tl.where(_is_hit, _ce, _seg_stop)",
+        "        _tile_in_seg = tl.where(_is_hit, pid_tile - _tile_acc, _tile_in_seg)",
+        "        _found = tl.where(_is_hit, tl.cast(1, tl.int32), _found)",
+        "        _tile_acc = _tile_acc + _ntiles",
+        "    if _found != 0:",
+        f"        {seg_par.var} = _seg_e",
+        "        _local_m = _tile_in_seg * BLOCK_M + tl.arange(0, BLOCK_M)",
+    ])
+    base_var_map[seg_par.var] = seg_par.var
+
+    if is_local_form:
+        lines.extend([
+            "        offs_m = _local_m",
+            "        mask_m = _local_m < (_seg_stop - _seg_start)",
+        ])
+    else:
+        lines.extend([
+            "        _raw_tok = _seg_start + _local_m",
+            "        mask_m = (_raw_tok < _seg_stop) & (_raw_tok >= 0) & (_raw_tok < _tot_toks)",
+            "        offs_m = tl.minimum(tl.maximum(_raw_tok, 0), _tot_toks - 1)",
+        ])
+
+    lines.extend([
+        "        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)",
+        f"        mask_n = offs_n < {n_par.bound}",
+        "        mask_mn = mask_m[:, None] & mask_n[None, :]",
+    ])
+
+    _emit_gemm_core_body(tp, cls, tok_par, n_par, base_var_map, lines, "        ")
+
+    lines.extend(["", ""])
+    lines.extend(_emit_launcher_prolog(tp, kernel_name, zero_outs))
+    host_batch = " * ".join(p.bound for p in batch_pars) if batch_pars else "1"
+    bm = max(16, int(sched.block_m))
+    bn = max(16, int(sched.block_n))
+    bk = max(16, int(sched.block_k))
+    lines.append(f"    _batch = {host_batch}")
+    lines.append(
+        f"    if _batch > 0 and {rag.total_tokens} > 0 and {rag.num_segments} > 0 and {n_par.bound} > 0:"
+    )
+    lines.append(
+        f"        _grid = (triton.cdiv({rag.total_tokens}, {bm}) + {rag.num_segments}, "
+        f"triton.cdiv({n_par.bound}, {bn}), _batch)"
+    )
+    lines.append(
+        f"        _{kernel_name}_triton_kernel[_grid]({', '.join(l_args)}, "
+        f"BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_K={bk}, "
+        f"num_warps={int(sched.num_warps)}, num_stages={int(sched.num_stages)})"
+    )
+    lines.extend(_emit_launcher_return(tp))
+    return "\n".join(lines)
+
 
 def _emit_triton_gemm(
     tp: TypedProgram,
@@ -950,7 +1567,10 @@ def _emit_triton_gemm(
     kernel_name: str,
     sched: TritonSchedule,
 ) -> str:
-    atomic_outs = _collect_atomic_output_names(tp.program.body)
+    if cls.ragged is not None:
+        return _emit_triton_ragged_gemm(tp, cls, kernel_name, sched)
+
+    zero_outs = _collect_zero_init_output_names(tp, cls)
     batch_pars = cls.outer_pars[:-2]
     par_m, par_n = cls.outer_pars[-2], cls.outer_pars[-1]
     k_params, l_args = _emit_kernel_param_list(tp, ["BLOCK_M", "BLOCK_N", "BLOCK_K"])
@@ -963,12 +1583,16 @@ def _emit_triton_gemm(
         "_libdev = tl.extra.cuda.libdevice",
         "",
         "",
+    ]
+    if _program_uses_f8e4m3(tp):
+        lines.extend(_TRITON_FP8_HELPERS)
+    lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
         "    pid_m = tl.program_id(0)",
         "    pid_n = tl.program_id(1)",
         "    pid_b = tl.cast(tl.program_id(2), tl.int64)",
-    ]
+    ])
 
     base_var_map: Dict[str, str] = {}
     if batch_pars:
@@ -990,154 +1614,10 @@ def _emit_triton_gemm(
         "    mask_mn = mask_m[:, None] & mask_n[None, :]",
     ])
 
-    # Emit tiled `tl.dot` loop for EVERY ContractExpr in the body
-    contract_map: Dict[str, str] = {}
-    for c_expr in cls.contracts:
-        cinfo = tp.contracts[c_expr.node_id]
-        cid = c_expr.node_id
-        lhs_p = tp.input_map[cinfo.lhs_tensor]
-        rhs_p = tp.input_map[cinfo.rhs_tensor]
-        k_dim = cinfo.k_dim
-
-        # Determine which side uses par_m vs par_n
-        lhs_vars: Set[str] = set()
-        for ix in cinfo.lhs_prefix_exprs:
-            lhs_vars.update(_collect_free_vars(ix))
-        rhs_vars: Set[str] = set()
-        for ix in cinfo.rhs_prefix_exprs:
-            rhs_vars.update(_collect_free_vars(ix))
-        swapped = (par_n.var in lhs_vars and par_m.var in rhs_vars and par_m.var not in lhs_vars)
-
-        # Build scalar/1D index expressions for row prefix of LHS and RHS,
-        # using coalesced 2D loads along the contiguous axis for BOTH trailing-K and non-trailing-K!
-        a_row_var = par_n.var if swapped else par_m.var
-        b_row_var = par_m.var if swapped else par_n.var
-        a_offs_nm = "offs_n" if swapped else "offs_m"
-        b_offs_nm = "offs_m" if swapped else "offs_n"
-        a_mask_nm = "mask_n" if swapped else "mask_m"
-        b_mask_nm = "mask_m" if swapped else "mask_n"
-        a_blk_nm = "BLOCK_N" if swapped else "BLOCK_M"
-        b_blk_nm = "BLOCK_M" if swapped else "BLOCK_N"
-        acc_shape = "[BLOCK_N, BLOCK_M]" if swapped else "[BLOCK_M, BLOCK_N]"
-
-        a_k_axis = cinfo.lhs_k_axis_resolved
-        b_k_axis = cinfo.rhs_k_axis_resolved
-        a_k_trailing = cinfo.lhs_is_k_trailing
-        b_k_trailing = cinfo.rhs_is_k_trailing
-
-        a_row_map = dict(base_var_map)
-        b_row_map = dict(base_var_map)
-        if a_k_trailing:
-            a_row_map[a_row_var] = f"{a_offs_nm}[:, None]"
-            a_k_expr = f"_{cid}_ok[None, :]"
-            a_load_mask = f"({a_mask_nm}[:, None] & _{cid}_mk[None, :])"
-            a_bcast_zero = f"tl.zeros([{a_blk_nm}, 1], dtype=tl.int64)" if a_row_var not in lhs_vars else None
-        else:
-            a_row_map[a_row_var] = f"{a_offs_nm}[None, :]"
-            a_k_expr = f"_{cid}_ok[:, None]"
-            a_load_mask = f"(_{cid}_mk[:, None] & {a_mask_nm}[None, :])"
-            a_bcast_zero = f"tl.zeros([1, {a_blk_nm}], dtype=tl.int64)" if a_row_var not in lhs_vars else None
-
-        if b_k_trailing:
-            b_row_map[b_row_var] = f"{b_offs_nm}[:, None]"
-            b_k_expr = f"_{cid}_ok[None, :]"
-            b_load_mask = f"({b_mask_nm}[:, None] & _{cid}_mk[None, :])"
-            b_bcast_zero = f"tl.zeros([{b_blk_nm}, 1], dtype=tl.int64)" if b_row_var not in rhs_vars else None
-        else:
-            b_row_map[b_row_var] = f"{b_offs_nm}[None, :]"
-            b_k_expr = f"_{cid}_ok[:, None]"
-            b_load_mask = f"(_{cid}_mk[:, None] & {b_mask_nm}[None, :])"
-            b_bcast_zero = f"tl.zeros([1, {b_blk_nm}], dtype=tl.int64)" if b_row_var not in rhs_vars else None
-
-        a_em = _TritonExprEmitter(tp, a_row_map, extra_lines=lines, indent="        ")
-        b_em = _TritonExprEmitter(tp, b_row_map, extra_lines=lines, indent="        ")
-
-        lines.append(f"    _acc_{cid} = tl.zeros({acc_shape}, dtype=tl.float32)")
-        lines.append(f"    for _{cid}_k0 in range(0, {k_dim}, BLOCK_K):")
-        lines.append(f"        _{cid}_ok = _{cid}_k0 + tl.arange(0, BLOCK_K)")
-        lines.append(f"        _{cid}_mk = _{cid}_ok < {k_dim}")
-
-        a_non_k = [a_em.emit(ix) for ix in cinfo.lhs_prefix_exprs]
-        b_non_k = [b_em.emit(ix) for ix in cinfo.rhs_prefix_exprs]
-        a_idxs = a_non_k[:a_k_axis] + [a_k_expr] + a_non_k[a_k_axis:]
-        b_idxs = b_non_k[:b_k_axis] + [b_k_expr] + b_non_k[b_k_axis:]
-        a_off = _triton_flat_offset(lhs_p.shape, a_idxs)
-        b_off = _triton_flat_offset(rhs_p.shape, b_idxs)
-        if a_bcast_zero is not None:
-            a_off = f"(({a_off}) + {a_bcast_zero})"
-        if b_bcast_zero is not None:
-            b_off = f"(({b_off}) + {b_bcast_zero})"
-
-        lines.append(
-            f"        _{cid}_a = tl.load({lhs_p.name}_ptr + ({a_off}), "
-            f"mask={a_load_mask}, other=0.0)"
-        )
-        lines.append(
-            f"        _{cid}_b = tl.load({rhs_p.name}_ptr + ({b_off}), "
-            f"mask={b_load_mask}, other=0.0)"
-        )
-        a_dot_raw = f"_{cid}_a" if a_k_trailing else f"tl.trans(_{cid}_a)"
-        b_dot_raw = f"tl.trans(_{cid}_b)" if b_k_trailing else f"_{cid}_b"
-        # Native Tensor Core bf16/f16 dot with fp32 accum, or IEEE fp32 dot
-        if lhs_p.dtype == rhs_p.dtype and lhs_p.dtype in ("bf16", "f16"):
-            lines.append(
-                f"        _acc_{cid} = tl.dot({a_dot_raw}, {b_dot_raw}, acc=_acc_{cid}, out_dtype=tl.float32)"
-            )
-        else:
-            lines.append(
-                f"        _acc_{cid} = tl.dot(tl.cast({a_dot_raw}, tl.float32), "
-                f"tl.cast({b_dot_raw}, tl.float32), acc=_acc_{cid}, "
-                f"input_precision='ieee', out_dtype=tl.float32)"
-            )
-
-        if swapped:
-            lines.append(f"    _c_{cid} = tl.trans(_acc_{cid})")
-            contract_map[cid] = f"_c_{cid}"
-        else:
-            contract_map[cid] = f"_acc_{cid}"
-
-    # Emit epilogue statements over [BLOCK_M, BLOCK_N] tile
-    ep_var_map = dict(base_var_map)
-    ep_var_map[par_m.var] = "offs_m[:, None]"
-    ep_var_map[par_n.var] = "offs_n[None, :]"
-    ep_mask_map = {
-        par_m.var: "mask_m[:, None]",
-        par_n.var: "mask_n[None, :]",
-    }
-    ep_em = _TritonExprEmitter(
-        tp,
-        ep_var_map,
-        mask_map=ep_mask_map,
-        default_mask="mask_mn",
-        contract_map=contract_map,
-        extra_lines=lines,
-        indent="    ",
-    )
-    for st in cls.body_stmts:
-        if isinstance(st, LetStmt):
-            vc = ep_em.emit(st.rhs)
-            lines.append(f"    {st.targets[0]} = {vc}")
-            ep_em.var_map[st.targets[0]] = st.targets[0]
-        elif isinstance(st, StoreStmt):
-            out_p = tp.output_map[st.target]
-            off = ep_em._emit_flat_offset(out_p.shape, st.indices)
-            vc = ep_em.emit(st.rhs)
-            sm = ep_em._combined_mask_for_indices(st.indices) or "mask_mn"
-            if st.is_atomic:
-                lines.append(
-                    f"    tl.atomic_add({st.target}_ptr + ({off}), "
-                    f"tl.cast({vc}, {st.target}_ptr.dtype.element_ty), mask=({sm}))"
-                )
-            else:
-                lines.append(
-                    f"    tl.store({st.target}_ptr + ({off}), "
-                    f"tl.cast({vc}, {st.target}_ptr.dtype.element_ty), mask=({sm}))"
-                )
-        else:
-            raise BeanCompileError(f"Triton GEMM epilogue unsupported stmt {type(st).__name__}")
+    _emit_gemm_core_body(tp, cls, par_m, par_n, base_var_map, lines, "    ")
 
     lines.extend(["", ""])
-    lines.extend(_emit_launcher_prolog(tp, kernel_name, atomic_outs))
+    lines.extend(_emit_launcher_prolog(tp, kernel_name, zero_outs))
     host_batch = " * ".join(p.bound for p in batch_pars) if batch_pars else "1"
     bm = max(16, int(sched.block_m))
     bn = max(16, int(sched.block_n))
@@ -1155,8 +1635,78 @@ def _emit_triton_gemm(
 
 
 # ============================================================================
-# 8. Class 5: Generic FlashAttention (`OnlineSoftmax(D)` + `tl.dot`) Emitter
+# 8. Class 5: Generic Two-Phase FlashAttention (`OnlineSoftmax(D)` + `tl.dot`)
 # ============================================================================
+
+def _is_neg_inf_sentinel(e: Expr) -> bool:
+    if isinstance(e, NumLit):
+        return float(e.value) <= -1e9
+    if isinstance(e, UnaryOp) and e.op == "-" and isinstance(e.arg, NumLit):
+        return float(e.arg.value) >= 1e9
+    return False
+
+
+def _extract_runtime_full_or_guard(cond: Optional[Expr], q_var: str, kv_var: str) -> Optional[Expr]:
+    """Extract a top-level `||` branch independent of `q_var` and `kv_var` (e.g., `causal == 0`)."""
+    if cond is None:
+        return None
+    if isinstance(cond, BinOp) and cond.op == "||":
+        for branch in (cond.lhs, cond.rhs):
+            fvs = _collect_free_vars(branch)
+            if q_var not in fvs and kv_var not in fvs:
+                return branch
+        return _extract_runtime_full_or_guard(cond.lhs, q_var, kv_var) or _extract_runtime_full_or_guard(cond.rhs, q_var, kv_var)
+    return None
+
+
+def _expand_fold_lets_expr(e: Expr, env: Dict[str, Expr], depth: int = 0) -> Expr:
+    if depth > 8:
+        return e
+    if isinstance(e, VarRef) and e.name in env:
+        return _expand_fold_lets_expr(env[e.name], env, depth + 1)
+    if isinstance(e, BinOp):
+        return BinOp(e.op, _expand_fold_lets_expr(e.lhs, env, depth + 1), _expand_fold_lets_expr(e.rhs, env, depth + 1))
+    if isinstance(e, UnaryOp):
+        return UnaryOp(e.op, _expand_fold_lets_expr(e.arg, env, depth + 1))
+    if isinstance(e, SafeIdxExpr):
+        return SafeIdxExpr(e.op, _expand_fold_lets_expr(e.expr, env, depth + 1), e.bound_dim)
+    if isinstance(e, IndexExpr):
+        return IndexExpr(e.tensor, [None if ix is None else _expand_fold_lets_expr(ix, env, depth + 1) for ix in e.indices])
+    if isinstance(e, MaskExpr):
+        return MaskExpr(
+            _expand_fold_lets_expr(e.cond, env, depth + 1),
+            _expand_fold_lets_expr(e.true_val, env, depth + 1),
+            _expand_fold_lets_expr(e.false_val, env, depth + 1),
+        )
+    return e
+
+
+def _find_index_exprs_for_tensor(e: Optional[Expr], tensor_name: str) -> List[IndexExpr]:
+    out: List[IndexExpr] = []
+    if e is None:
+        return out
+    if isinstance(e, IndexExpr):
+        if e.tensor == tensor_name:
+            out.append(e)
+        for ix in e.indices:
+            if ix is not None:
+                out.extend(_find_index_exprs_for_tensor(ix, tensor_name))
+    elif isinstance(e, BinOp):
+        out.extend(_find_index_exprs_for_tensor(e.lhs, tensor_name))
+        out.extend(_find_index_exprs_for_tensor(e.rhs, tensor_name))
+    elif isinstance(e, UnaryOp):
+        out.extend(_find_index_exprs_for_tensor(e.arg, tensor_name))
+    elif isinstance(e, SafeIdxExpr):
+        out.extend(_find_index_exprs_for_tensor(e.expr, tensor_name))
+    elif isinstance(e, MaskExpr):
+        out.extend(_find_index_exprs_for_tensor(e.cond, tensor_name))
+        out.extend(_find_index_exprs_for_tensor(e.true_val, tensor_name))
+        out.extend(_find_index_exprs_for_tensor(e.false_val, tensor_name))
+    elif isinstance(e, TupleExpr):
+        for el in e.elems:
+            out.extend(_find_index_exprs_for_tensor(el, tensor_name))
+    return out
+
 
 def _emit_triton_attention(
     tp: TypedProgram,
@@ -1164,9 +1714,10 @@ def _emit_triton_attention(
     kernel_name: str,
     sched: TritonSchedule,
 ) -> str:
-    atomic_outs = _collect_atomic_output_names(tp.program.body)
+    zero_outs = _collect_zero_init_output_names(tp, cls)
     batch_pars = cls.outer_pars[:-1]
     par_q = cls.outer_pars[-1]
+    bm = cls.block_mask
 
     # Locate the OnlineSoftmax(D) fold
     attn_let, attn_fold, attn_monoid = next(
@@ -1178,9 +1729,16 @@ def _emit_triton_attention(
 
     # Unwrap any outer `mask(cond, (lift_lse(score), V[..., :]), absent)` before unpacking the tuple!
     absent_lets: Dict[str, Expr] = {}
+    fold_let_env: Dict[str, Expr] = {}
+    fold_stmt_idx = cls.body_stmts.index(attn_let)
+    for st in cls.body_stmts[:fold_stmt_idx]:
+        if isinstance(st, LetStmt) and len(st.targets) == 1:
+            fold_let_env[st.targets[0]] = st.rhs
     for bst in attn_fold.body_stmts:
-        if isinstance(bst, LetStmt) and len(bst.targets) == 1 and _expr_contains_absent(bst.rhs, absent_lets):
-            absent_lets[bst.targets[0]] = bst.rhs
+        if isinstance(bst, LetStmt) and len(bst.targets) == 1:
+            fold_let_env[bst.targets[0]] = bst.rhs
+            if _expr_contains_absent(bst.rhs, absent_lets):
+                absent_lets[bst.targets[0]] = bst.rhs
     whole_act_cond, fold_res_unwrapped = _unwrap_absent_in_fold(attn_fold.result, absent_lets)
     if not isinstance(fold_res_unwrapped, TupleExpr) or len(fold_res_unwrapped.elems) != 2:
         raise BeanCompileError("Triton attention emitter requires OnlineSoftmax tuple `(lift_lse(score), V[..., :])`")
@@ -1190,6 +1748,29 @@ def _emit_triton_attention(
         raise BeanCompileError("Triton attention emitter requires V slice `V[..., :]` in OnlineSoftmax tuple")
     v_param = tp.input_map[v_res_e.tensor]
 
+    score_act_cond, score_inner = _unwrap_absent_in_fold(score_res_e, absent_lets)
+    act_cond = whole_act_cond
+    for extra_c in (score_act_cond, v_act_cond):
+        if extra_c is not None:
+            act_cond = extra_c if act_cond is None else BinOp("&&", act_cond, extra_c)
+
+    # Detect finite -1e30 sentinel MaskExpr inside fold lets (e.g. `let s_m = mask(cond, s, -1e30)`)
+    sentinel_cond: Optional[Expr] = None
+    sentinel_let_unmasked: Dict[str, Expr] = {}
+    for bst in attn_fold.body_stmts:
+        if isinstance(bst, LetStmt) and len(bst.targets) == 1 and isinstance(bst.rhs, MaskExpr):
+            if _is_neg_inf_sentinel(bst.rhs.false_val):
+                sentinel_cond = bst.rhs.cond
+                sentinel_let_unmasked[bst.targets[0]] = bst.rhs.true_val
+
+    eff_cond_for_analysis = act_cond if act_cond is not None else sentinel_cond
+    eff_cond_expanded = (
+        _expand_fold_lets_expr(eff_cond_for_analysis, fold_let_env)
+        if eff_cond_for_analysis is not None
+        else None
+    )
+    rt_full_guard = _extract_runtime_full_or_guard(eff_cond_expanded, par_q.var, attn_fold.var)
+
     # Primary QK^T contract inside the fold
     qk_contract = find_contracts_in_expr(attn_fold)[0]
     cinfo = tp.contracts[qk_contract.node_id]
@@ -1197,21 +1778,37 @@ def _emit_triton_attention(
     k_param = tp.input_map[cinfo.rhs_tensor]
     qk_d_dim = cinfo.k_dim
 
+    # Determine effective BLOCK_M / BLOCK_N (pinning to block_mask tile dims when exact power-of-2 >= 16)
+    bm_tile = max(16, int(sched.block_m))
+    bn_tile = max(16, int(sched.block_n))
+    exact_bm_2d = False
+    if bm is not None and bm.mask_kind == "block_mask_2d" and bm.block_mask_buf is not None:
+        q_t = int(bm.block_mask_q_tile)
+        kv_t = int(bm.block_mask_kv_tile)
+        if q_t >= 16 and (q_t & (q_t - 1)) == 0 and kv_t >= 16 and (kv_t & (kv_t - 1)) == 0:
+            bm_tile = q_t
+            bn_tile = kv_t
+            exact_bm_2d = True
+
     k_params, l_args = _emit_kernel_param_list(tp, ["BLOCK_M", "BLOCK_N", "BLOCK_D", "BLOCK_DV"])
 
     lines: List[str] = [
-        f'"""Experimental Triton kernel generated by Bean (Class: FlashAttention OnlineSoftmax via tl.dot)."""',
+        f'"""Experimental Triton kernel generated by Bean (Class: Two-Phase FlashAttention OnlineSoftmax via tl.dot)."""',
         "import torch",
         "import triton",
         "import triton.language as tl",
         "_libdev = tl.extra.cuda.libdevice",
         "",
         "",
+    ]
+    if _program_uses_f8e4m3(tp):
+        lines.extend(_TRITON_FP8_HELPERS)
+    lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
         "    pid_m = tl.program_id(0)",
         "    pid_b = tl.cast(tl.program_id(1), tl.int64)",
-    ]
+    ])
 
     pre_var_map: Dict[str, str] = {}
     if batch_pars:
@@ -1226,7 +1823,9 @@ def _emit_triton_attention(
             pre_var_map[bp.var] = bp.var
 
     lines.extend([
-        "    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)",
+        "    _q_start = pid_m * BLOCK_M",
+        f"    _q_end = tl.minimum(_q_start + BLOCK_M - 1, {par_q.bound} - 1)",
+        "    offs_m = _q_start + tl.arange(0, BLOCK_M)",
         f"    mask_m = offs_m < {par_q.bound}",
         "    offs_dk = tl.arange(0, BLOCK_D)",
         f"    mask_dk = offs_dk < {qk_d_dim}",
@@ -1235,7 +1834,7 @@ def _emit_triton_attention(
     ])
     pre_var_map[par_q.var] = "offs_m"
 
-    # Emit any pre-fold let statements (e.g. kv_h = clamp_idx(floordiv(h, gqa_groups), H_kv), hs = head_scale[h])
+    # Emit any pre-fold let statements (e.g. kv_h, hs, qb, lo, hi)
     pre_em = _TritonExprEmitter(
         tp,
         pre_var_map,
@@ -1243,165 +1842,477 @@ def _emit_triton_attention(
         extra_lines=lines,
         indent="    ",
     )
-    fold_stmt_idx = cls.body_stmts.index(attn_let)
+    pre_q_vars: Set[str] = {par_q.var}
     for st in cls.body_stmts[:fold_stmt_idx]:
         if isinstance(st, LetStmt):
             vc = pre_em.emit(st.rhs)
             lines.append(f"    {st.targets[0]} = {vc}")
             pre_em.var_map[st.targets[0]] = st.targets[0]
+            if bool(_collect_free_vars(st.rhs) & pre_q_vars):
+                pre_q_vars.add(st.targets[0])
+                pre_em.mask_map[st.targets[0]] = "mask_m"
         else:
             raise BeanCompileError(f"Triton attention pre-fold unsupported stmt {type(st).__name__}")
 
     # Load Q tile [BLOCK_M, BLOCK_D]
+    q_var_map = {
+        k_v: (f"({v_v})[:, None]" if k_v in pre_q_vars else v_v)
+        for k_v, v_v in pre_em.var_map.items()
+    }
     q_em = _TritonExprEmitter(
         tp,
-        {**pre_em.var_map, par_q.var: "offs_m[:, None]"},
-        mask_map={par_q.var: "mask_m[:, None]"},
+        q_var_map,
+        mask_map={k_v: "mask_m[:, None]" for k_v in pre_q_vars},
         extra_lines=lines,
         indent="    ",
     )
     q_idxs = [q_em.emit(ix) for ix in cinfo.lhs_prefix_exprs] + ["offs_dk[None, :]"]
     q_off = _triton_flat_offset(q_param.shape, q_idxs)
+    q_other = "0" if q_param.dtype == "f8e4m3" else "0.0"
     lines.append(
         f"    _q_tile = tl.load({q_param.name}_ptr + ({q_off}), "
-        f"mask=(mask_m[:, None] & mask_dk[None, :]), other=0.0)"
+        f"mask=(mask_m[:, None] & mask_dk[None, :]), other={q_other})"
     )
+    if q_param.dtype == "f8e4m3":
+        lines.append("    _q_tile = _bean_f8e4m3_u8_to_f32(_q_tile)")
 
     # Online softmax accumulators
     lines.extend([
         f"    {m_var} = tl.full([BLOCK_M], -float('inf'), dtype=tl.float32)",
         f"    {l_var} = tl.zeros([BLOCK_M], dtype=tl.float32)",
         f"    {ovec_var} = tl.zeros([BLOCK_M, BLOCK_DV], dtype=tl.float32)",
-        f"    for _kv0 in range(0, {attn_fold.bound}, BLOCK_N):",
-        "        offs_n = _kv0 + tl.arange(0, BLOCK_N)",
-        f"        mask_n = offs_n < {attn_fold.bound}",
     ])
 
-    # Load K tile [BLOCK_N, BLOCK_D]
-    k_em = _TritonExprEmitter(
-        tp,
-        {**pre_em.var_map, attn_fold.var: "offs_n[:, None]"},
-        mask_map={attn_fold.var: "mask_n[:, None]"},
-        extra_lines=lines,
-        indent="        ",
-    )
-    k_idxs = [k_em.emit(ix) for ix in cinfo.rhs_prefix_exprs] + ["offs_dk[None, :]"]
-    k_off = _triton_flat_offset(k_param.shape, k_idxs)
-    lines.append(
-        f"        _k_tile = tl.load({k_param.name}_ptr + ({k_off}), "
-        f"mask=(mask_n[:, None] & mask_dk[None, :]), other=0.0)"
-    )
-
-    # QK^T via tl.dot!
-    if q_param.dtype == k_param.dtype and q_param.dtype in ("bf16", "f16"):
-        lines.append("        _qk = tl.dot(_q_tile, tl.trans(_k_tile), out_dtype=tl.float32)")
-    else:
-        lines.append(
-            "        _qk = tl.dot(tl.cast(_q_tile, tl.float32), "
-            "tl.trans(tl.cast(_k_tile, tl.float32)), input_precision='ieee', out_dtype=tl.float32)"
+    # Helper to emit ONE KV-block update step (either Phase 1 mask-free OR Phase 2 masked)
+    def _emit_kv_step(step_ind: str, apply_mask: bool) -> None:
+        lines.append(f"{step_ind}offs_n = _kv0 + tl.arange(0, BLOCK_N)")
+        if apply_mask:
+            lines.append(f"{step_ind}mask_n = offs_n < {attn_fold.bound}")
+        k_em = _TritonExprEmitter(
+            tp,
+            {**pre_em.var_map, attn_fold.var: "offs_n[:, None]"},
+            mask_map={attn_fold.var: "mask_n[:, None]"} if apply_mask else {},
+            extra_lines=lines,
+            indent=step_ind,
         )
-
-    # Evaluate fold body lets & score expression over [BLOCK_M, BLOCK_N]
-    fold_var_map = dict(pre_em.var_map)
-    fold_var_map[par_q.var] = "offs_m[:, None]"
-    fold_var_map[attn_fold.var] = "offs_n[None, :]"
-    fold_em = _TritonExprEmitter(
-        tp,
-        fold_var_map,
-        mask_map={par_q.var: "mask_m[:, None]", attn_fold.var: "mask_n[None, :]"},
-        default_mask="(mask_m[:, None] & mask_n[None, :])",
-        contract_map={qk_contract.node_id: "_qk"},
-        extra_lines=lines,
-        indent="        ",
-    )
-    for bst in attn_fold.body_stmts:
-        if isinstance(bst, LetStmt):
-            if len(bst.targets) == 1 and bst.targets[0] in absent_lets:
-                continue
-            vc = fold_em.emit(bst.rhs)
-            lines.append(f"        _f_{bst.targets[0]} = {vc}")
-            fold_em.var_map[bst.targets[0]] = f"_f_{bst.targets[0]}"
-
-    score_act_cond, score_inner = _unwrap_absent_in_fold(score_res_e, absent_lets)
-    act_cond = whole_act_cond
-    for extra_c in (score_act_cond, v_act_cond):
-        if extra_c is not None:
-            act_cond = extra_c if act_cond is None else BinOp("&&", act_cond, extra_c)
-    score_code = fold_em.emit(score_inner)
-    if act_cond is not None:
-        act_c = fold_em.emit(act_cond)
-        valid_mn = f"(mask_n[None, :] & ({act_c}))"
-    else:
-        valid_mn = "mask_n[None, :]"
-
-    lines.extend([
-        f"        _s_valid = {valid_mn}",
-        f"        _s_tile = tl.where(_s_valid, tl.cast({score_code}, tl.float32), -float('inf'))",
-        "        _m_ij = tl.max(_s_tile, axis=1)",
-        f"        _m_new = tl.maximum({m_var}, _m_ij)",
-        "        _m_safe = tl.where(_m_new == -float('inf'), 0.0, _m_new)",
-        f"        _alpha = tl.where({m_var} == -float('inf'), 0.0, tl.exp({m_var} - _m_safe))",
-        "        _p = tl.where(_s_valid, tl.exp(_s_tile - _m_safe[:, None]), 0.0)",
-        f"        {l_var} = {l_var} * _alpha + tl.sum(_p, axis=1)",
-        f"        {ovec_var} = {ovec_var} * _alpha[:, None]",
-    ])
-
-    # Load V tile [BLOCK_N, BLOCK_DV] and accumulate PV via tl.dot!
-    v_em = _TritonExprEmitter(
-        tp,
-        {**pre_em.var_map, attn_fold.var: "offs_n[:, None]"},
-        mask_map={attn_fold.var: "mask_n[:, None]"},
-        extra_lines=lines,
-        indent="        ",
-    )
-    v_idxs = [v_em.emit(ix) for ix in v_res_e.indices[:-1] if ix is not None] + ["offs_dv[None, :]"]
-    v_off = _triton_flat_offset(v_param.shape, v_idxs)
-    lines.append(
-        f"        _v_tile = tl.load({v_param.name}_ptr + ({v_off}), "
-        f"mask=(mask_n[:, None] & mask_dv[None, :]), other=0.0)"
-    )
-    if v_param.dtype in ("bf16", "f16"):
-        v_tl_dt = _BEAN_TO_TL_STR[v_param.dtype]
+        k_idxs = [k_em.emit(ix) for ix in cinfo.rhs_prefix_exprs] + ["offs_dk[None, :]"]
+        k_off = _triton_flat_offset(k_param.shape, k_idxs)
+        k_other = "0" if k_param.dtype == "f8e4m3" else "0.0"
+        k_mask_s = "(mask_n[:, None] & mask_dk[None, :])" if apply_mask else "mask_dk[None, :]"
         lines.append(
-            f"        {ovec_var} = tl.dot(tl.cast(_p, {v_tl_dt}), _v_tile, acc={ovec_var}, out_dtype=tl.float32)"
+            f"{step_ind}_k_tile = tl.load({k_param.name}_ptr + ({k_off}), mask={k_mask_s}, other={k_other})"
         )
-    else:
+        if k_param.dtype == "f8e4m3":
+            lines.append(f"{step_ind}_k_tile = _bean_f8e4m3_u8_to_f32(_k_tile)")
+
+        if q_param.dtype == k_param.dtype and q_param.dtype in ("bf16", "f16"):
+            lines.append(f"{step_ind}_qk = tl.dot(_q_tile, tl.trans(_k_tile), out_dtype=tl.float32)")
+        else:
+            lines.append(
+                f"{step_ind}_qk = tl.dot(tl.cast(_q_tile, tl.float32), "
+                f"tl.trans(tl.cast(_k_tile, tl.float32)), input_precision='ieee', out_dtype=tl.float32)"
+            )
+
+        fold_var_map = {
+            k_v: (f"({v_v})[:, None]" if k_v in pre_q_vars else v_v)
+            for k_v, v_v in pre_em.var_map.items()
+        }
+        fold_var_map[attn_fold.var] = "offs_n[None, :]"
+        f_mask_map = {k_v: "mask_m[:, None]" for k_v in pre_q_vars}
+        if apply_mask:
+            f_mask_map[attn_fold.var] = "mask_n[None, :]"
+        fold_em = _TritonExprEmitter(
+            tp,
+            fold_var_map,
+            mask_map=f_mask_map,
+            default_mask="(mask_m[:, None] & mask_n[None, :])" if apply_mask else "mask_m[:, None]",
+            contract_map={qk_contract.node_id: "_qk"},
+            extra_lines=lines,
+            indent=step_ind,
+        )
+        for bst in attn_fold.body_stmts:
+            if isinstance(bst, LetStmt):
+                if len(bst.targets) == 1 and bst.targets[0] in absent_lets:
+                    continue
+                rhs_e = (
+                    sentinel_let_unmasked[bst.targets[0]]
+                    if (not apply_mask and len(bst.targets) == 1 and bst.targets[0] in sentinel_let_unmasked)
+                    else bst.rhs
+                )
+                vc = fold_em.emit(rhs_e)
+                lines.append(f"{step_ind}_f_{bst.targets[0]} = {vc}")
+                fold_em.var_map[bst.targets[0]] = f"_f_{bst.targets[0]}"
+
+        score_code = fold_em.emit(score_inner)
+        if apply_mask:
+            if act_cond is not None:
+                act_c = fold_em.emit(act_cond)
+                valid_mn = f"(mask_n[None, :] & ({act_c}))"
+            else:
+                valid_mn = "mask_n[None, :]"
+            lines.extend([
+                f"{step_ind}_s_valid = {valid_mn}",
+                f"{step_ind}_s_tile = tl.where(_s_valid, tl.cast({score_code}, tl.float32), -float('inf'))",
+                f"{step_ind}_m_ij = tl.max(_s_tile, axis=1)",
+                f"{step_ind}_m_new = tl.maximum({m_var}, _m_ij)",
+                f"{step_ind}_m_safe = tl.where(_m_new == -float('inf'), 0.0, _m_new)",
+                f"{step_ind}_alpha = tl.where({m_var} == -float('inf'), 0.0, tl.exp({m_var} - _m_safe))",
+                f"{step_ind}_p = tl.where(_s_valid, tl.exp(_s_tile - _m_safe[:, None]), 0.0)",
+                f"{step_ind}{l_var} = {l_var} * _alpha + tl.sum(_p, axis=1)",
+                f"{step_ind}{ovec_var} = {ovec_var} * _alpha[:, None]",
+            ])
+        else:
+            lines.extend([
+                f"{step_ind}_s_tile = tl.cast({score_code}, tl.float32)",
+                f"{step_ind}_m_ij = tl.max(_s_tile, axis=1)",
+                f"{step_ind}_m_new = tl.maximum({m_var}, _m_ij)",
+                f"{step_ind}_m_safe = tl.where(_m_new == -float('inf'), 0.0, _m_new)",
+                f"{step_ind}_alpha = tl.where({m_var} == -float('inf'), 0.0, tl.exp({m_var} - _m_safe))",
+                f"{step_ind}_p = tl.exp(_s_tile - _m_safe[:, None])",
+                f"{step_ind}{l_var} = {l_var} * _alpha + tl.sum(_p, axis=1)",
+                f"{step_ind}{ovec_var} = {ovec_var} * _alpha[:, None]",
+            ])
+
+        v_em = _TritonExprEmitter(
+            tp,
+            {**pre_em.var_map, attn_fold.var: "offs_n[:, None]"},
+            mask_map={attn_fold.var: "mask_n[:, None]"} if apply_mask else {},
+            extra_lines=lines,
+            indent=step_ind,
+        )
+        v_idxs = [v_em.emit(ix) for ix in v_res_e.indices[:-1] if ix is not None] + ["offs_dv[None, :]"]
+        v_off = _triton_flat_offset(v_param.shape, v_idxs)
+        v_other = "0" if v_param.dtype == "f8e4m3" else "0.0"
+        v_mask_s = "(mask_n[:, None] & mask_dv[None, :])" if apply_mask else "mask_dv[None, :]"
         lines.append(
-            f"        {ovec_var} = tl.dot(_p, tl.cast(_v_tile, tl.float32), acc={ovec_var}, "
-            f"input_precision='ieee', out_dtype=tl.float32)"
+            f"{step_ind}_v_tile = tl.load({v_param.name}_ptr + ({v_off}), mask={v_mask_s}, other={v_other})"
         )
-    lines.append(f"        {m_var} = _m_new")
+        if v_param.dtype == "f8e4m3":
+            lines.append(f"{step_ind}_v_tile = _bean_f8e4m3_u8_to_f32(_v_tile)")
+        if v_param.dtype in ("bf16", "f16"):
+            v_tl_dt = _BEAN_TO_TL_STR[v_param.dtype]
+            lines.append(
+                f"{step_ind}{ovec_var} = tl.dot(tl.cast(_p, {v_tl_dt}), _v_tile, acc={ovec_var}, out_dtype=tl.float32)"
+            )
+        else:
+            lines.append(
+                f"{step_ind}{ovec_var} = tl.dot(_p, tl.cast(_v_tile, tl.float32), acc={ovec_var}, "
+                f"input_precision='ieee', out_dtype=tl.float32)"
+            )
+        lines.append(f"{step_ind}{m_var} = _m_new")
+
+    # Optional runtime-full OR guard (e.g. `causal == 0 || kv <= q`)
+    if rt_full_guard is not None:
+        rt_em = _TritonExprEmitter(tp, pre_em.var_map, extra_lines=lines, indent="    ")
+        rt_code = rt_em.emit(rt_full_guard)
+        lines.append(f"    _rt_full = ({rt_code})")
+
+    # Optional per-Q-block / per-token (kv_min, kv_max) bounds tightening
+    has_kv_bounds = False
+    if bm is not None and (bm.kv_min_buf is not None or bm.kv_max_buf is not None) and eff_cond_expanded is not None:
+        lines.append("    _kb_lo = tl.cast(0, tl.int32)")
+        lines.append(f"    _kb_hi = tl.cast({attn_fold.bound}, tl.int32)")
+        lines.append("    _kb_full_lo = tl.cast(0, tl.int32)")
+        lines.append(f"    _kb_full_hi = tl.cast({attn_fold.bound}, tl.int32)")
+        if bm.kv_min_buf is not None:
+            kmin_exprs = _find_index_exprs_for_tensor(eff_cond_expanded, bm.kv_min_buf)
+            if kmin_exprs:
+                kmin_c = pre_em.emit(kmin_exprs[0])
+                lines.append(f"    _kmin_vec = tl.cast({kmin_c}, tl.int32) + tl.zeros([BLOCK_M], dtype=tl.int32)")
+                lines.append(f"    _kb_lo = tl.minimum(tl.maximum(tl.min(tl.where(mask_m, _kmin_vec, {attn_fold.bound}), axis=0), 0), {attn_fold.bound})")
+                lines.append(f"    _kb_full_lo = tl.minimum(tl.maximum(tl.max(tl.where(mask_m, _kmin_vec, 0), axis=0), 0), {attn_fold.bound})")
+                has_kv_bounds = True
+        if bm.kv_max_buf is not None:
+            kmax_exprs = _find_index_exprs_for_tensor(eff_cond_expanded, bm.kv_max_buf)
+            if kmax_exprs:
+                kmax_c = pre_em.emit(kmax_exprs[0])
+                lines.append(f"    _kmax_vec = tl.cast({kmax_c}, tl.int32) + tl.zeros([BLOCK_M], dtype=tl.int32)")
+                lines.append(f"    _kb_hi = tl.minimum(tl.maximum(tl.max(tl.where(mask_m, _kmax_vec, 0), axis=0), 0), {attn_fold.bound})")
+                lines.append(f"    _kb_full_hi = tl.minimum(tl.maximum(tl.min(tl.where(mask_m, _kmax_vec, {attn_fold.bound}), axis=0), 0), {attn_fold.bound})")
+                has_kv_bounds = True
+
+    mkind = bm.mask_kind if bm is not None else "none"
+    causal_off_s = bm.causal_offset_expr if bm is not None else "0"
+
+    # P1-6 Two-phase KV loop dispatch driven by `BlockMaskScheduleDescriptor`
+    if mkind == "block_mask_2d" and exact_bm_2d and bm is not None and bm.block_mask_buf is not None and eff_cond_expanded is not None:
+        bm_exprs = _find_index_exprs_for_tensor(eff_cond_expanded, bm.block_mask_buf)
+        if bm_exprs:
+            bm_em = _TritonExprEmitter(
+                tp,
+                {**pre_em.var_map, par_q.var: "_q_start", attn_fold.var: "_kv0"},
+                extra_lines=lines,
+                indent="        ",
+            )
+            lo_expr = "((_kb_lo // BLOCK_N) * BLOCK_N)" if has_kv_bounds else "0"
+            hi_expr = "_kb_hi" if has_kv_bounds else attn_fold.bound
+            if bm.causal and rt_full_guard is None:
+                hi_expr = f"tl.minimum({hi_expr}, tl.minimum(_q_end + ({causal_off_s}) + 1, {attn_fold.bound}))"
+            lines.append(f"    _bm_lo = {lo_expr}")
+            lines.append(f"    _bm_hi = tl.maximum({hi_expr}, _bm_lo)")
+            lines.append("    for _kv0 in range(_bm_lo, _bm_hi, BLOCK_N):")
+            bm_code = bm_em.emit(bm_exprs[0])
+            lines.append(f"        _bm_val = tl.cast({bm_code}, tl.int32)")
+            lines.append("        if _bm_val != 0:")
+            full_cond = f"(_bm_val == 2) & (_kv0 + BLOCK_N <= {attn_fold.bound})"
+            if bm.causal:
+                c_ok = f"(_kv0 + BLOCK_N - 1 <= _q_start + ({causal_off_s}))"
+                full_cond += f" & ({'_rt_full | ' if rt_full_guard is not None else ''}{c_ok})"
+            if has_kv_bounds:
+                full_cond += " & (_kv0 >= _kb_full_lo) & (_kv0 + BLOCK_N <= _kb_full_hi)"
+            if bm.doc_id_buf is None and bm.window_expr == "0":
+                lines.append(f"            if {full_cond}:")
+                _emit_kv_step("                ", apply_mask=False)
+                lines.append("            else:")
+                _emit_kv_step("                ", apply_mask=True)
+            else:
+                _emit_kv_step("            ", apply_mask=True)
+        else:
+            lines.append(f"    for _kv0 in range(0, {attn_fold.bound}, BLOCK_N):")
+            _emit_kv_step("        ", apply_mask=True)
+
+    elif mkind == "doc_id" and bm is not None and bm.doc_id_buf is not None and eff_cond_expanded is not None:
+        doc_exprs = _find_index_exprs_for_tensor(eff_cond_expanded, bm.doc_id_buf)
+        q_doc_e = next((de for de in doc_exprs if par_q.var in _collect_free_vars(de)), None)
+        k_doc_e = next((de for de in doc_exprs if attn_fold.var in _collect_free_vars(de)), None)
+        if q_doc_e is not None and k_doc_e is not None:
+            qd_c = pre_em.emit(q_doc_e)
+            lines.append(f"    _q_doc = tl.cast({qd_c}, tl.int32) + tl.zeros([BLOCK_M], dtype=tl.int32)")
+            lines.append("    _q_doc_min = tl.min(tl.where(mask_m, _q_doc, 2147483647), axis=0)")
+            lines.append("    _q_doc_max = tl.max(tl.where(mask_m, _q_doc, -2147483648), axis=0)")
+            lo_s = "((_kb_lo // BLOCK_N) * BLOCK_N)" if has_kv_bounds else "0"
+            hi_s = "_kb_hi" if has_kv_bounds else attn_fold.bound
+            if bm.causal:
+                if rt_full_guard is not None:
+                    hi_s = f"tl.where(_rt_full, {hi_s}, tl.minimum({hi_s}, tl.minimum(_q_end + ({causal_off_s}) + 1, {attn_fold.bound})))"
+                else:
+                    hi_s = f"tl.minimum({hi_s}, tl.minimum(_q_end + ({causal_off_s}) + 1, {attn_fold.bound}))"
+            lines.append(f"    _doc_lo = {lo_s}")
+            lines.append(f"    _doc_hi = tl.maximum({hi_s}, _doc_lo)")
+            lines.append("    for _kv0 in range(_doc_lo, _doc_hi, BLOCK_N):")
+            lines.append("        _doc_offs_n = _kv0 + tl.arange(0, BLOCK_N)")
+            lines.append(f"        _doc_mask_n = _doc_offs_n < {attn_fold.bound}")
+            kd_em = _TritonExprEmitter(
+                tp,
+                {**pre_em.var_map, attn_fold.var: "_doc_offs_n"},
+                mask_map={attn_fold.var: "_doc_mask_n"},
+                default_mask="_doc_mask_n",
+                extra_lines=lines,
+                indent="        ",
+            )
+            kd_c = kd_em.emit(k_doc_e)
+            lines.append(f"        _k_doc = tl.cast({kd_c}, tl.int32) + tl.zeros([BLOCK_N], dtype=tl.int32)")
+            lines.append("        _k_doc_min = tl.min(tl.where(_doc_mask_n, _k_doc, 2147483647), axis=0)")
+            lines.append("        _k_doc_max = tl.max(tl.where(_doc_mask_n, _k_doc, -2147483648), axis=0)")
+            lines.append("        if (_k_doc_max >= _q_doc_min) & (_k_doc_min <= _q_doc_max):")
+            full_doc = f"(_q_doc_min == _q_doc_max) & (_k_doc_min == _k_doc_max) & (_q_doc_min == _k_doc_min) & (_kv0 + BLOCK_N <= {attn_fold.bound})"
+            if bm.causal:
+                c_ok = f"(_kv0 + BLOCK_N - 1 <= _q_start + ({causal_off_s}))"
+                full_doc += f" & ({'_rt_full | ' if rt_full_guard is not None else ''}{c_ok})"
+            if has_kv_bounds:
+                full_doc += " & (_kv0 >= _kb_full_lo) & (_kv0 + BLOCK_N <= _kb_full_hi)"
+            if bm.window_expr == "0":
+                lines.append(f"            if {full_doc}:")
+                _emit_kv_step("                ", apply_mask=False)
+                lines.append("            else:")
+                _emit_kv_step("                ", apply_mask=True)
+            else:
+                _emit_kv_step("            ", apply_mask=True)
+        else:
+            lines.append(f"    for _kv0 in range(0, {attn_fold.bound}, BLOCK_N):")
+            _emit_kv_step("        ", apply_mask=True)
+
+    elif mkind == "sink_window" and bm is not None and rt_full_guard is None:
+        win_s = bm.window_expr
+        sink_s = bm.sink_expr
+        lines.extend([
+            f"    _sink_hi = tl.minimum(tl.maximum(tl.cast({sink_s}, tl.int32), 0), {attn_fold.bound})",
+            "    _sink_full_end = (_sink_hi // BLOCK_N) * BLOCK_N",
+            "    _sink_blk_end = ((_sink_hi + BLOCK_N - 1) // BLOCK_N) * BLOCK_N",
+            f"    _win_lo = tl.maximum((tl.maximum(_q_start - ({win_s}), 0) // BLOCK_N) * BLOCK_N, _sink_blk_end)",
+            f"    _win_hi = tl.minimum(_q_end + ({causal_off_s}) + 1, {attn_fold.bound})" if bm.causal else f"    _win_hi = tl.cast({attn_fold.bound}, tl.int32)",
+            "    _win_hi_blk = tl.maximum(((tl.maximum(_win_hi, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N, _win_lo)",
+            f"    _win_fl_cand = ((tl.maximum(_q_end - ({win_s}) + 1, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N",
+            "    _win_full_start = tl.minimum(tl.maximum(_win_fl_cand, _win_lo), _win_hi_blk)",
+            f"    _win_fh_raw = tl.minimum(_q_start + ({causal_off_s}) + 1, {attn_fold.bound})" if bm.causal else f"    _win_fh_raw = tl.cast({attn_fold.bound}, tl.int32)",
+            "    _win_full_end = tl.minimum(tl.maximum((tl.maximum(_win_fh_raw, 0) // BLOCK_N) * BLOCK_N, _win_full_start), _win_hi_blk)",
+            "    # Phase 1A: sink mask-free interior",
+            "    for _kv0 in range(0, _sink_full_end, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=False)
+        lines.extend([
+            "    # Phase 2A: sink boundary (masked)",
+            "    for _kv0 in range(_sink_full_end, _sink_blk_end, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=True)
+        lines.extend([
+            "    # Phase 2B: sliding-window left boundary (masked)",
+            "    for _kv0 in range(_win_lo, _win_full_start, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=True)
+        lines.extend([
+            "    # Phase 1B: sliding-window mask-free interior",
+            "    for _kv0 in range(_win_full_start, _win_full_end, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=False)
+        lines.extend([
+            "    # Phase 2C: sliding-window right/diagonal boundary (masked)",
+            "    for _kv0 in range(_win_full_end, _win_hi_blk, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=True)
+
+    elif mkind == "prefix_lm" and bm is not None:
+        pfx_s = bm.prefix_len_expr
+        if rt_full_guard is not None:
+            lines.extend([
+                f"    _kv_hi = tl.where(_rt_full, tl.cast({attn_fold.bound}, tl.int32), tl.minimum(tl.maximum(tl.cast({pfx_s}, tl.int32), _q_end + ({causal_off_s}) + 1), {attn_fold.bound}))",
+                f"    _full_hi = tl.where(_rt_full, tl.cast({attn_fold.bound}, tl.int32), tl.minimum(tl.maximum(tl.cast({pfx_s}, tl.int32), _q_start + ({causal_off_s}) + 1), {attn_fold.bound}))",
+            ])
+        else:
+            lines.extend([
+                f"    _kv_hi = tl.minimum(tl.maximum(tl.cast({pfx_s}, tl.int32), _q_end + ({causal_off_s}) + 1), {attn_fold.bound})",
+                f"    _full_hi = tl.minimum(tl.maximum(tl.cast({pfx_s}, tl.int32), _q_start + ({causal_off_s}) + 1), {attn_fold.bound})",
+            ])
+        lines.extend([
+            "    _full_end = (tl.maximum(_full_hi, 0) // BLOCK_N) * BLOCK_N",
+            "    _kv_hi_safe = tl.maximum(_kv_hi, _full_end)",
+            "    # Phase 1: mask-free prefix + interior causal blocks",
+            "    for _kv0 in range(0, _full_end, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=False)
+        lines.extend([
+            "    # Phase 2: masked boundary/diagonal blocks",
+            "    for _kv0 in range(_full_end, _kv_hi_safe, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=True)
+
+    elif mkind == "sliding_window" and bm is not None and rt_full_guard is None:
+        win_s = bm.window_expr
+        lines.extend([
+            f"    _kv_lo = (tl.maximum(_q_start - ({win_s}), 0) // BLOCK_N) * BLOCK_N",
+            f"    _kv_hi = tl.minimum(_q_end + ({causal_off_s}) + 1, {attn_fold.bound})" if bm.causal else f"    _kv_hi = tl.cast({attn_fold.bound}, tl.int32)",
+            "    _kv_hi_blk = tl.maximum(((tl.maximum(_kv_hi, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N, _kv_lo)",
+            f"    _fl_cand = ((tl.maximum(_q_end - ({win_s}) + 1, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N",
+            "    _full_start = tl.minimum(tl.maximum(_fl_cand, _kv_lo), _kv_hi_blk)",
+            f"    _fh_raw = tl.minimum(_q_start + ({causal_off_s}) + 1, {attn_fold.bound})" if bm.causal else f"    _fh_raw = tl.cast({attn_fold.bound}, tl.int32)",
+            "    _full_end = tl.minimum(tl.maximum((tl.maximum(_fh_raw, 0) // BLOCK_N) * BLOCK_N, _full_start), _kv_hi_blk)",
+            "    for _kv0 in range(_kv_lo, _full_start, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=True)
+        lines.append("    for _kv0 in range(_full_start, _full_end, BLOCK_N):")
+        _emit_kv_step("        ", apply_mask=False)
+        lines.append("    for _kv0 in range(_full_end, _kv_hi_blk, BLOCK_N):")
+        _emit_kv_step("        ", apply_mask=True)
+
+    elif mkind == "causal" and bm is not None:
+        if rt_full_guard is not None:
+            lines.extend([
+                f"    _kv_hi = tl.where(_rt_full, tl.cast({attn_fold.bound}, tl.int32), tl.minimum(_q_end + ({causal_off_s}) + 1, {attn_fold.bound}))",
+                f"    _full_hi = tl.where(_rt_full, tl.cast({attn_fold.bound}, tl.int32), tl.minimum(_q_start + ({causal_off_s}) + 1, {attn_fold.bound}))",
+            ])
+        else:
+            lines.extend([
+                f"    _kv_hi = tl.minimum(_q_end + ({causal_off_s}) + 1, {attn_fold.bound})",
+                f"    _full_hi = tl.minimum(_q_start + ({causal_off_s}) + 1, {attn_fold.bound})",
+            ])
+        if has_kv_bounds:
+            lines.extend([
+                "    _kv_lo = (_kb_lo // BLOCK_N) * BLOCK_N",
+                "    _kv_hi = tl.minimum(_kv_hi, _kb_hi)",
+                "    _kv_hi_blk = tl.maximum(((tl.maximum(_kv_hi, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N, _kv_lo)",
+                "    _full_start = tl.minimum(tl.maximum(((_kb_full_lo + BLOCK_N - 1) // BLOCK_N) * BLOCK_N, _kv_lo), _kv_hi_blk)",
+                "    _full_end = tl.minimum(tl.maximum((tl.maximum(tl.minimum(_full_hi, _kb_full_hi), 0) // BLOCK_N) * BLOCK_N, _full_start), _kv_hi_blk)",
+                "    for _kv0 in range(_kv_lo, _full_start, BLOCK_N):",
+            ])
+            _emit_kv_step("        ", apply_mask=True)
+            lines.append("    for _kv0 in range(_full_start, _full_end, BLOCK_N):")
+            _emit_kv_step("        ", apply_mask=False)
+            lines.append("    for _kv0 in range(_full_end, _kv_hi_blk, BLOCK_N):")
+            _emit_kv_step("        ", apply_mask=True)
+        else:
+            lines.extend([
+                "    _full_end = (tl.maximum(_full_hi, 0) // BLOCK_N) * BLOCK_N",
+                "    _kv_hi_safe = tl.maximum(_kv_hi, _full_end)",
+                "    # Phase 1: mask-free causal interior blocks",
+                "    for _kv0 in range(0, _full_end, BLOCK_N):",
+            ])
+            _emit_kv_step("        ", apply_mask=False)
+            lines.extend([
+                "    # Phase 2: masked diagonal/boundary blocks",
+                "    for _kv0 in range(_full_end, _kv_hi_safe, BLOCK_N):",
+            ])
+            _emit_kv_step("        ", apply_mask=True)
+
+    elif has_kv_bounds and rt_full_guard is None:
+        lines.extend([
+            "    _kv_lo = (_kb_lo // BLOCK_N) * BLOCK_N",
+            "    _kv_hi_blk = tl.maximum(((tl.maximum(_kb_hi, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N, _kv_lo)",
+            "    _full_start = tl.minimum(tl.maximum(((_kb_full_lo + BLOCK_N - 1) // BLOCK_N) * BLOCK_N, _kv_lo), _kv_hi_blk)",
+            "    _full_end = tl.minimum(tl.maximum((tl.maximum(_kb_full_hi, 0) // BLOCK_N) * BLOCK_N, _full_start), _kv_hi_blk)",
+            "    for _kv0 in range(_kv_lo, _full_start, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=True)
+        lines.append("    for _kv0 in range(_full_start, _full_end, BLOCK_N):")
+        _emit_kv_step("        ", apply_mask=False)
+        lines.append("    for _kv0 in range(_full_end, _kv_hi_blk, BLOCK_N):")
+        _emit_kv_step("        ", apply_mask=True)
+
+    elif mkind == "none":
+        lines.extend([
+            f"    _full_end = (tl.cast({attn_fold.bound}, tl.int32) // BLOCK_N) * BLOCK_N",
+            "    for _kv0 in range(0, _full_end, BLOCK_N):",
+        ])
+        _emit_kv_step("        ", apply_mask=False)
+        lines.append(f"    for _kv0 in range(_full_end, {attn_fold.bound}, BLOCK_N):")
+        _emit_kv_step("        ", apply_mask=True)
+
+    else:
+        lines.append(f"    for _kv0 in range(0, {attn_fold.bound}, BLOCK_N):")
+        _emit_kv_step("        ", apply_mask=True)
 
     # Post-fold statements (scalar stores like LSE[b, h, q] AND inner `par d in 0..D` output stores like O[b, h, q, d])
+    # All-masked NaN guard: any division by `l_var` automatically guards `l_var > 0.0 -> acc / l_var else 0.0`!
     post_var_map = dict(pre_em.var_map)
     post_var_map[par_q.var] = "offs_m"
     post_var_map[m_var] = m_var
     post_var_map[l_var] = l_var
+    post_row_vars: Set[str] = set(pre_q_vars) | {m_var, l_var}
 
     for st in cls.body_stmts[fold_stmt_idx + 1:]:
         if isinstance(st, LetStmt):
             p_em = _TritonExprEmitter(
-                tp, post_var_map, mask_map={par_q.var: "mask_m"}, default_mask="mask_m", extra_lines=lines, indent="    "
+                tp,
+                post_var_map,
+                mask_map={v: "mask_m" for v in post_row_vars},
+                default_mask="mask_m",
+                safe_div_vars={l_var},
+                extra_lines=lines,
+                indent="    ",
             )
             vc = p_em.emit(st.rhs)
             lines.append(f"    {st.targets[0]} = {vc}")
             post_var_map[st.targets[0]] = st.targets[0]
+            post_row_vars.add(st.targets[0])
         elif isinstance(st, StoreStmt):
             p_em = _TritonExprEmitter(
-                tp, post_var_map, mask_map={par_q.var: "mask_m"}, default_mask="mask_m", extra_lines=lines, indent="    "
+                tp,
+                post_var_map,
+                mask_map={v: "mask_m" for v in post_row_vars},
+                default_mask="mask_m",
+                safe_div_vars={l_var},
+                extra_lines=lines,
+                indent="    ",
             )
             out_p = tp.output_map[st.target]
             off = p_em._emit_flat_offset(out_p.shape, st.indices)
             vc = p_em.emit(st.rhs)
-            lines.append(
-                f"    tl.store({st.target}_ptr + ({off}), tl.cast({vc}, {st.target}_ptr.dtype.element_ty), mask=mask_m)"
-            )
+            sv = _emit_triton_store_val(vc, out_p)
+            lines.append(f"    tl.store({st.target}_ptr + ({off}), {sv}, mask=mask_m)")
         elif isinstance(st, ParStmt):
-            # Inner par d in 0..D over the vectorized [BLOCK_M, BLOCK_DV] tile!
             d_var = st.var
             tile_var_map: Dict[str, str] = {}
             for k_v, v_v in post_var_map.items():
-                if k_v in (par_q.var, m_var, l_var):
+                if k_v in post_row_vars:
                     tile_var_map[k_v] = f"({v_v})[:, None]"
                 else:
                     tile_var_map[k_v] = v_v
@@ -1409,9 +2320,10 @@ def _emit_triton_attention(
             tile_em = _TritonExprEmitter(
                 tp,
                 tile_var_map,
-                mask_map={par_q.var: "mask_m[:, None]", d_var: "mask_dv[None, :]"},
+                mask_map={**{v: "mask_m[:, None]" for v in post_row_vars}, d_var: "mask_dv[None, :]"},
                 default_mask="(mask_m[:, None] & mask_dv[None, :])",
                 vec_var_map={ovec_var: ovec_var},
+                safe_div_vars={l_var},
                 extra_lines=lines,
                 indent="    ",
             )
@@ -1424,9 +2336,9 @@ def _emit_triton_attention(
                     out_p = tp.output_map[ist.target]
                     off = tile_em._emit_flat_offset(out_p.shape, ist.indices)
                     vc = tile_em.emit(ist.rhs)
+                    sv = _emit_triton_store_val(vc, out_p)
                     lines.append(
-                        f"    tl.store({ist.target}_ptr + ({off}), "
-                        f"tl.cast({vc}, {ist.target}_ptr.dtype.element_ty), "
+                        f"    tl.store({ist.target}_ptr + ({off}), {sv}, "
                         f"mask=(mask_m[:, None] & mask_dv[None, :]))"
                     )
                 else:
@@ -1435,18 +2347,16 @@ def _emit_triton_attention(
             raise BeanCompileError(f"Triton attention post-fold unsupported stmt {type(st).__name__}")
 
     lines.extend(["", ""])
-    lines.extend(_emit_launcher_prolog(tp, kernel_name, atomic_outs))
+    lines.extend(_emit_launcher_prolog(tp, kernel_name, zero_outs))
     host_batch = " * ".join(p.bound for p in batch_pars) if batch_pars else "1"
-    bm = max(16, int(sched.block_m))
-    bn = max(16, int(sched.block_n))
     lines.append(f"    _batch = {host_batch}")
     lines.append(f"    if _batch > 0 and {par_q.bound} > 0:")
     lines.append(f"        _bd = max(16, triton.next_power_of_2({qk_d_dim}))")
     lines.append(f"        _bdv = max(16, triton.next_power_of_2({d_dim}))")
-    lines.append(f"        _grid = (triton.cdiv({par_q.bound}, {bm}), _batch)")
+    lines.append(f"        _grid = (triton.cdiv({par_q.bound}, {bm_tile}), _batch)")
     lines.append(
         f"        _{kernel_name}_triton_kernel[_grid]({', '.join(l_args)}, "
-        f"BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_D=_bd, BLOCK_DV=_bdv, "
+        f"BLOCK_M={bm_tile}, BLOCK_N={bn_tile}, BLOCK_D=_bd, BLOCK_DV=_bdv, "
         f"num_warps={int(sched.num_warps)}, num_stages={int(sched.num_stages)})"
     )
     lines.extend(_emit_launcher_return(tp))
@@ -1454,8 +2364,55 @@ def _emit_triton_attention(
 
 
 # ============================================================================
-# 9. Bonus Class: Streaming Contract-Fold Emitter (e.g., FLCE)
+# 9. Class 6 / P1-7: Multi-Contract Shared-A Streaming Contract-Fold & FP8 Epilogue
 # ============================================================================
+
+def _canon_expr_norm(e: Optional[Expr], var_renames: Dict[str, str], let_env: Dict[str, Expr], depth: int = 0) -> str:
+    if e is None:
+        return ":"
+    if depth > 8:
+        return repr(e)
+    if isinstance(e, VarRef):
+        if e.name in var_renames:
+            return f"v:{var_renames[e.name]}"
+        if e.name in let_env:
+            return _canon_expr_norm(let_env[e.name], var_renames, let_env, depth + 1)
+        return f"v:{e.name}"
+    if isinstance(e, NumLit):
+        return f"i:{int(e.value)}" if e.value == int(e.value) else f"f:{e.value!r}"
+    if isinstance(e, UnaryOp):
+        return f"u({e.op},{_canon_expr_norm(e.arg, var_renames, let_env, depth + 1)})"
+    if isinstance(e, BinOp):
+        return f"b({e.op},{_canon_expr_norm(e.lhs, var_renames, let_env, depth + 1)},{_canon_expr_norm(e.rhs, var_renames, let_env, depth + 1)})"
+    if isinstance(e, SafeIdxExpr):
+        return f"{e.op}({_canon_expr_norm(e.expr, var_renames, let_env, depth + 1)},{e.bound_dim})"
+    if isinstance(e, IndexExpr):
+        return f"{e.tensor}[{','.join(_canon_expr_norm(ix, var_renames, let_env, depth + 1) for ix in e.indices)}]"
+    return repr(e)
+
+
+def _canon_contract_keys(
+    tp: TypedProgram,
+    c_expr: ContractExpr,
+    n_var_name: str,
+    let_env: Dict[str, Expr],
+) -> Tuple[str, str, str]:
+    cinfo = tp.contracts[c_expr.node_id]
+    ren = {n_var_name: "__N__"}
+    lhs_full: List[Optional[Expr]] = (
+        list(cinfo.lhs_prefix_exprs[: cinfo.lhs_k_axis_resolved])
+        + [None]
+        + list(cinfo.lhs_prefix_exprs[cinfo.lhs_k_axis_resolved :])
+    )
+    rhs_full: List[Optional[Expr]] = (
+        list(cinfo.rhs_prefix_exprs[: cinfo.rhs_k_axis_resolved])
+        + [None]
+        + list(cinfo.rhs_prefix_exprs[cinfo.rhs_k_axis_resolved :])
+    )
+    lkey = f"{cinfo.lhs_tensor}[{','.join(_canon_expr_norm(ix, ren, let_env) for ix in lhs_full)}]"
+    rkey = f"{cinfo.rhs_tensor}[{','.join(_canon_expr_norm(ix, ren, let_env) for ix in rhs_full)}]"
+    return lkey, rkey, cinfo.k_dim
+
 
 def _emit_triton_streaming_contract_fold(
     tp: TypedProgram,
@@ -1463,32 +2420,74 @@ def _emit_triton_streaming_contract_fold(
     kernel_name: str,
     sched: TritonSchedule,
 ) -> str:
-    atomic_outs = _collect_atomic_output_names(tp.program.body)
-    batch_pars = cls.outer_pars[:-1]
-    par_t = cls.outer_pars[-1]
-    fold_let, fold, minfo = cls.folds[0]
-    c_expr = find_contracts_in_expr(fold)[0]
-    cinfo = tp.contracts[c_expr.node_id]
-    lhs_p = tp.input_map[cinfo.lhs_tensor]
-    rhs_p = tp.input_map[cinfo.rhs_tensor]
-    k_dim = cinfo.k_dim
+    zero_outs = _collect_zero_init_output_names(tp, cls)
 
-    k_params, l_args = _emit_kernel_param_list(tp, ["BLOCK_M", "BLOCK_N", "BLOCK_K"])
+    # Identify which outer `par` indexes the tiled M-axis of the LHS contraction operand!
+    # For `1x128` block FP8 (`par m in 0..M { par blk in 0..N_blks { ... } }`), `m` is `outer_pars[0]`
+    # while `blk` is a scalar batch CTA dim on axis 1!
+    first_c = cls.contracts[0]
+    first_cinfo = tp.contracts[first_c.node_id]
+    first_lhs_vars: Set[str] = set()
+    for ix in first_cinfo.lhs_prefix_exprs:
+        first_lhs_vars.update(_collect_free_vars(ix))
+    # Also expand any outer scalar lets in body_stmts before folds
+    outer_let_env: Dict[str, Expr] = {
+        st.targets[0]: st.rhs
+        for st in cls.body_stmts
+        if isinstance(st, LetStmt) and len(st.targets) == 1 and not isinstance(st.rhs, TileFoldExpr)
+    }
+    for v_nm in list(first_lhs_vars):
+        if v_nm in outer_let_env:
+            first_lhs_vars.update(_collect_free_vars(outer_let_env[v_nm]))
+
+    par_m = cls.outer_pars[-1]
+    for opar in reversed(cls.outer_pars):
+        if opar.var in first_lhs_vars:
+            par_m = opar
+            break
+    batch_pars = tuple(p for p in cls.outer_pars if p is not par_m)
+
+    # Check if single-tile register-reuse fast path is eligible (1 fold + 1 post-fold par with matching bound & contracts!)
+    post_pars = [st for st in cls.body_stmts if isinstance(st, ParStmt)]
+    single_tile_eligible = False
+    single_tile_bound: Optional[str] = None
+    if len(cls.folds) == 1 and len(post_pars) == 1:
+        f_let0, f_node0, _f_mi0 = cls.folds[0]
+        p_node0 = post_pars[0]
+        if f_node0.bound == p_node0.bound and cls.body_stmts.index(f_let0) < cls.body_stmts.index(p_node0):
+            f_lets0 = {st.targets[0]: st.rhs for st in f_node0.body_stmts if isinstance(st, LetStmt) and len(st.targets) == 1}
+            p_lets0 = {st.targets[0]: st.rhs for st in p_node0.body if isinstance(st, LetStmt) and len(st.targets) == 1}
+            f_keys0 = {_canon_contract_keys(tp, c, f_node0.var, f_lets0) for c in find_contracts_in_expr(f_node0)}
+            p_cs0 = find_contracts_in_stmt(p_node0)
+            p_keys0 = {_canon_contract_keys(tp, c, p_node0.var, p_lets0) for c in p_cs0}
+            if f_keys0 and p_keys0 and p_keys0.issubset(f_keys0):
+                single_tile_eligible = True
+                single_tile_bound = f_node0.bound
+
+    cparams = ["BLOCK_M", "BLOCK_N", "BLOCK_K"]
+    if single_tile_eligible:
+        cparams.append("SINGLE_TILE")
+    k_params, l_args = _emit_kernel_param_list(tp, cparams)
+
     lines: List[str] = [
-        f'"""Experimental Triton kernel generated by Bean (Class: Streaming Contract-Fold via tl.dot)."""',
+        f'"""Experimental Triton kernel generated by Bean (Class: Streaming Contract-Fold & P1-7 FP8 Epilogue via tl.dot)."""',
         "import torch",
         "import triton",
         "import triton.language as tl",
         "_libdev = tl.extra.cuda.libdevice",
         "",
         "",
+    ]
+    if _program_uses_f8e4m3(tp):
+        lines.extend(_TRITON_FP8_HELPERS)
+    lines.extend([
         "@triton.jit",
         f"def _{kernel_name}_triton_kernel({', '.join(k_params)}):",
         "    pid_m = tl.program_id(0)",
         "    pid_b = tl.cast(tl.program_id(1), tl.int64)",
-    ]
+    ])
 
-    pre_var_map: Dict[str, str] = {}
+    scalar_var_map: Dict[str, str] = {}
     if batch_pars:
         lines.append("    _brem = pid_b")
         for bi in range(len(batch_pars) - 1, -1, -1):
@@ -1498,146 +2497,487 @@ def _emit_triton_streaming_contract_fold(
             else:
                 lines.append(f"    {bp.var} = tl.cast(_brem % tl.cast({bp.bound}, tl.int64), tl.int32)")
                 lines.append(f"    _brem = _brem // tl.cast({bp.bound}, tl.int64)")
-            pre_var_map[bp.var] = bp.var
+            scalar_var_map[bp.var] = bp.var
 
     lines.extend([
         "    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)",
-        f"    mask_m = offs_m < {par_t.bound}",
+        f"    mask_m = offs_m < {par_m.bound}",
     ])
-    pre_var_map[par_t.var] = "offs_m"
 
-    # Initialize monoid states as [BLOCK_M] vectors
-    pos = 0
-    for comp in minfo.components:
-        if comp == "Sum":
-            lines.append(f"    {fold_let.targets[pos]} = tl.zeros([BLOCK_M], dtype=tl.float32)")
-            pos += 1
-        elif comp == "Max":
-            lines.append(f"    {fold_let.targets[pos]} = tl.full([BLOCK_M], -float('inf'), dtype=tl.float32)")
-            pos += 1
-        elif comp == "OnlineLSE":
-            lines.append(f"    {fold_let.targets[pos]} = tl.full([BLOCK_M], -float('inf'), dtype=tl.float32)")
-            lines.append(f"    {fold_let.targets[pos + 1]} = tl.zeros([BLOCK_M], dtype=tl.float32)")
-            pos += 2
-        else:
-            raise BeanCompileError(f"Triton streaming contract-fold unsupported monoid {comp!r}")
+    row_var_map: Dict[str, str] = dict(scalar_var_map)
+    row_var_map[par_m.var] = "offs_m"
+    row_vec_vars: Set[str] = {par_m.var}
+    known_non_local = set(tp.dims) | set(tp.input_map.keys())
+    step_ctr = [0]
 
-    lines.extend([
-        f"    for _n0 in range(0, {fold.bound}, BLOCK_N):",
-        "        offs_n = _n0 + tl.arange(0, BLOCK_N)",
-        f"        mask_n = offs_n < {fold.bound}",
-        "        _z_tile = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)",
-        f"        for _k0 in range(0, {k_dim}, BLOCK_K):",
-        "            offs_k = _k0 + tl.arange(0, BLOCK_K)",
-        f"            mask_k = offs_k < {k_dim}",
-    ])
-    a_k_ax = cinfo.lhs_k_axis_resolved
-    b_k_ax = cinfo.rhs_k_axis_resolved
-    a_k_tr = cinfo.lhs_is_k_trailing
-    b_k_tr = cinfo.rhs_is_k_trailing
-    a_em = _TritonExprEmitter(
-        tp,
-        {**pre_var_map, par_t.var: "offs_m[:, None]" if a_k_tr else "offs_m[None, :]"},
-        extra_lines=lines,
-        indent="            ",
-    )
-    b_em = _TritonExprEmitter(
-        tp,
-        {**pre_var_map, fold.var: "offs_n[:, None]" if b_k_tr else "offs_n[None, :]"},
-        extra_lines=lines,
-        indent="            ",
-    )
-    a_nk = [a_em.emit(ix) for ix in cinfo.lhs_prefix_exprs]
-    b_nk = [b_em.emit(ix) for ix in cinfo.rhs_prefix_exprs]
-    a_idxs = a_nk[:a_k_ax] + ["offs_k[None, :]" if a_k_tr else "offs_k[:, None]"] + a_nk[a_k_ax:]
-    b_idxs = b_nk[:b_k_ax] + ["offs_k[None, :]" if b_k_tr else "offs_k[:, None]"] + b_nk[b_k_ax:]
-    a_off = _triton_flat_offset(lhs_p.shape, a_idxs)
-    b_off = _triton_flat_offset(rhs_p.shape, b_idxs)
-    a_msk = "(mask_m[:, None] & mask_k[None, :])" if a_k_tr else "(mask_k[:, None] & mask_m[None, :])"
-    b_msk = "(mask_n[:, None] & mask_k[None, :])" if b_k_tr else "(mask_k[:, None] & mask_n[None, :])"
-    lines.append(f"            _a_t = tl.load({lhs_p.name}_ptr + ({a_off}), mask={a_msk}, other=0.0)")
-    lines.append(f"            _b_t = tl.load({rhs_p.name}_ptr + ({b_off}), mask={b_msk}, other=0.0)")
-    a_dot = "_a_t" if a_k_tr else "tl.trans(_a_t)"
-    b_dot = "tl.trans(_b_t)" if b_k_tr else "_b_t"
-    if lhs_p.dtype == rhs_p.dtype and lhs_p.dtype in ("bf16", "f16"):
-        lines.append(f"            _z_tile = tl.dot({a_dot}, {b_dot}, acc=_z_tile, out_dtype=tl.float32)")
-    else:
-        lines.append(
-            f"            _z_tile = tl.dot(tl.cast({a_dot}, tl.float32), tl.cast({b_dot}, tl.float32), "
-            f"acc=_z_tile, input_precision='ieee', out_dtype=tl.float32)"
+    def _emit_shared_a_contract_group(
+        contracts_list: Sequence[ContractExpr],
+        n_var: str,
+        body_stmts: Sequence[Stmt],
+        cur_row_map: Dict[str, str],
+        cur_row_vecs: Set[str],
+        ind: str,
+        tag: str,
+    ) -> Tuple[Dict[str, str], Dict[Tuple[str, str, str], str], Set[int], Dict[str, Tuple[str, str]]]:
+        """Hoist pre-contract 1D lets, deduplicate identical contractions, and share LHS `A` tile loads
+        across shared-A dual/multi contractions (e.g., SwiGLU `g = contract(X, Wg)`, `u = contract(X, Wu)`)."""
+        let_env_loc: Dict[str, Expr] = {
+            st.targets[0]: st.rhs for st in body_stmts if isinstance(st, LetStmt) and len(st.targets) == 1
+        }
+        hoisted_ids_l: Set[int] = set()
+        # var_name -> ("m" | "n" | "s", triton_var)
+        hoisted_l: Dict[str, Tuple[str, str]] = {}
+        n_vars_l: Set[str] = {n_var}
+        m_vars_l: Set[str] = set(cur_row_vecs)
+        s_vars_l: Set[str] = set(cur_row_map.keys()) - m_vars_l
+
+        n_em = _TritonExprEmitter(
+            tp,
+            {**{k: v for k, v in cur_row_map.items() if k in s_vars_l}, n_var: "offs_n"},
+            mask_map={n_var: "mask_n"},
+            default_mask="mask_n",
+            extra_lines=lines,
+            indent=ind,
+        )
+        m_em = _TritonExprEmitter(
+            tp,
+            dict(cur_row_map),
+            mask_map={v: "mask_m" for v in m_vars_l},
+            default_mask="mask_m",
+            extra_lines=lines,
+            indent=ind,
         )
 
-    f_em = _TritonExprEmitter(
-        tp,
-        {**pre_var_map, par_t.var: "offs_m[:, None]", fold.var: "offs_n[None, :]"},
-        mask_map={par_t.var: "mask_m[:, None]", fold.var: "mask_n[None, :]"},
-        default_mask="(mask_m[:, None] & mask_n[None, :])",
-        contract_map={c_expr.node_id: "_z_tile"},
-        extra_lines=lines,
-        indent="        ",
-    )
-    for bst in fold.body_stmts:
-        if isinstance(bst, LetStmt):
-            vc = f_em.emit(bst.rhs)
-            lines.append(f"        _f_{bst.targets[0]} = {vc}")
-            f_em.var_map[bst.targets[0]] = f"_f_{bst.targets[0]}"
+        for st in body_stmts:
+            if isinstance(st, LetStmt) and len(st.targets) == 1 and not find_contracts_in_expr(st.rhs):
+                tgt = st.targets[0]
+                fvs = _collect_free_vars(st.rhs) - known_non_local
+                if not fvs.issubset(s_vars_l | m_vars_l | n_vars_l):
+                    continue
+                uses_m = bool(fvs & m_vars_l)
+                uses_n = bool(fvs & n_vars_l)
+                if uses_n and not uses_m:
+                    hn = f"_{tag}_nl_{tgt}"
+                    vc = n_em.emit(st.rhs)
+                    lines.append(f"{ind}{hn} = {vc}")
+                    n_vars_l.add(tgt)
+                    hoisted_l[tgt] = ("n", hn)
+                    n_em.var_map[tgt] = hn
+                    n_em.mask_map[tgt] = "mask_n"
+                    hoisted_ids_l.add(id(st))
+                elif uses_m and not uses_n:
+                    hn = f"_{tag}_ml_{tgt}"
+                    vc = m_em.emit(st.rhs)
+                    lines.append(f"{ind}{hn} = {vc}")
+                    m_vars_l.add(tgt)
+                    hoisted_l[tgt] = ("m", hn)
+                    m_em.var_map[tgt] = hn
+                    m_em.mask_map[tgt] = "mask_m"
+                    hoisted_ids_l.add(id(st))
 
-    comp_inputs = [fold.result] if minfo.input_arity == 1 else list(fold.result.elems)  # type: ignore[attr-defined]
-    pos = 0
-    for ci, comp in enumerate(minfo.components):
-        vc = f_em.emit(comp_inputs[ci])
-        lines.append(f"        _cv{ci} = tl.cast({vc}, tl.float32) + tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)")
-        if comp == "Sum":
-            lines.append(f"        {fold_let.targets[pos]} = {fold_let.targets[pos]} + tl.sum(tl.where(mask_n[None, :], _cv{ci}, 0.0), axis=1)")
-            pos += 1
-        elif comp == "Max":
-            lines.append(f"        {fold_let.targets[pos]} = tl.maximum({fold_let.targets[pos]}, tl.max(tl.where(mask_n[None, :], _cv{ci}, -float('inf')), axis=1))")
-            pos += 1
-        elif comp == "OnlineLSE":
-            mv, lv = fold_let.targets[pos], fold_let.targets[pos + 1]
-            lines.append(f"        _bm{ci} = tl.max(tl.where(mask_n[None, :], _cv{ci}, -float('inf')), axis=1)")
-            lines.append(f"        _nm{ci} = tl.maximum({mv}, _bm{ci})")
-            lines.append(f"        _sm{ci} = tl.where(_nm{ci} == -float('inf'), 0.0, _nm{ci})")
-            lines.append(f"        _al{ci} = tl.where({mv} == -float('inf'), 0.0, tl.exp({mv} - _sm{ci}))")
-            lines.append(f"        _bl{ci} = tl.sum(tl.where(mask_n[None, :], tl.exp(_cv{ci} - _sm{ci}[:, None]), 0.0), axis=1)")
-            lines.append(f"        {lv} = {lv} * _al{ci} + _bl{ci}")
-            lines.append(f"        {mv} = _nm{ci}")
-            pos += 2
+        # Deduplicate identical contracts and group by shared LHS `(lkey, k_dim)`
+        unique_key_to_acc: Dict[Tuple[str, str, str], str] = {}
+        c_node_to_acc: Dict[str, str] = {}
+        lhs_groups: Dict[Tuple[str, str], List[Tuple[ContractExpr, str, Tuple[str, str, str]]]] = {}
 
-    post_var_map = dict(pre_var_map)
-    for tgt in fold_let.targets:
-        post_var_map[tgt] = tgt
-    fold_idx = cls.body_stmts.index(fold_let)
-    post_em = _TritonExprEmitter(
-        tp, post_var_map, mask_map={par_t.var: "mask_m"}, default_mask="mask_m", extra_lines=lines, indent="    "
-    )
-    for st in cls.body_stmts[fold_idx + 1:]:
-        if isinstance(st, LetStmt):
-            vc = post_em.emit(st.rhs)
-            lines.append(f"    {st.targets[0]} = {vc}")
-            post_em.var_map[st.targets[0]] = st.targets[0]
-        elif isinstance(st, StoreStmt):
-            out_p = tp.output_map[st.target]
-            off = post_em._emit_flat_offset(out_p.shape, st.indices)
-            vc = post_em.emit(st.rhs)
-            lines.append(
-                f"    tl.store({st.target}_ptr + ({off}), tl.cast({vc}, {st.target}_ptr.dtype.element_ty), mask=mask_m)"
-            )
-        else:
-            raise BeanCompileError(f"Triton streaming contract-fold post-fold unsupported stmt {type(st).__name__}")
+        for ci, c_ex in enumerate(contracts_list):
+            ck = _canon_contract_keys(tp, c_ex, n_var, let_env_loc)
+            if ck in unique_key_to_acc:
+                c_node_to_acc[c_ex.node_id] = unique_key_to_acc[ck]
+                continue
+            acc_nm = f"_{tag}_z_{ci}"
+            unique_key_to_acc[ck] = acc_nm
+            c_node_to_acc[c_ex.node_id] = acc_nm
+            lhs_groups.setdefault((ck[0], ck[2]), []).append((c_ex, acc_nm, ck))
+
+        def _row_map_for_side(is_m_side: bool, k_tr: bool) -> Dict[str, str]:
+            sfx = "[:, None]" if k_tr else "[None, :]"
+            vm: Dict[str, str] = {}
+            for k_v, v_v in cur_row_map.items():
+                if k_v in cur_row_vecs:
+                    vm[k_v] = f"({v_v}){sfx}" if is_m_side else f"({v_v})[None, :]"
+                else:
+                    vm[k_v] = v_v
+            vm[n_var] = f"offs_n{sfx}" if not is_m_side else "offs_n[None, :]"
+            for vn, (kh, hn) in hoisted_l.items():
+                if kh == "m":
+                    vm[vn] = f"{hn}{sfx}" if is_m_side else f"{hn}[None, :]"
+                elif kh == "n":
+                    vm[vn] = f"{hn}{sfx}" if not is_m_side else f"{hn}[None, :]"
+                else:
+                    vm[vn] = hn
+            return vm
+
+        for gi, ((_lkey, k_dim), grp_items) in enumerate(lhs_groups.items()):
+            for _cex, acc_nm, _ck in grp_items:
+                lines.append(f"{ind}{acc_nm} = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)")
+            c0 = grp_items[0][0]
+            ci0 = tp.contracts[c0.node_id]
+            lhs_p = tp.input_map[ci0.lhs_tensor]
+            a_k_ax = ci0.lhs_k_axis_resolved
+            a_k_tr = ci0.lhs_is_k_trailing
+
+            lines.append(f"{ind}for _{tag}_g{gi}_k0 in range(0, {k_dim}, BLOCK_K):")
+            lines.append(f"{ind}    _{tag}_g{gi}_ok = _{tag}_g{gi}_k0 + tl.arange(0, BLOCK_K)")
+            lines.append(f"{ind}    _{tag}_g{gi}_mk = _{tag}_g{gi}_ok < {k_dim}")
+            ok_nm = f"_{tag}_g{gi}_ok"
+            mk_nm = f"_{tag}_g{gi}_mk"
+
+            # Load shared LHS `A` tile ONCE for the entire shared-A group!
+            a_em = _TritonExprEmitter(tp, _row_map_for_side(True, a_k_tr), extra_lines=lines, indent=ind + "    ")
+            a_nk = [a_em.emit(ix) for ix in ci0.lhs_prefix_exprs]
+            a_idxs = a_nk[:a_k_ax] + [f"{ok_nm}[None, :]" if a_k_tr else f"{ok_nm}[:, None]"] + a_nk[a_k_ax:]
+            a_off = _triton_flat_offset(lhs_p.shape, a_idxs)
+            a_msk = f"(mask_m[:, None] & {mk_nm}[None, :])" if a_k_tr else f"({mk_nm}[:, None] & mask_m[None, :])"
+            a_other = "0" if lhs_p.dtype == "f8e4m3" else "0.0"
+            lines.append(f"{ind}    _{tag}_g{gi}_a = tl.load({lhs_p.name}_ptr + ({a_off}), mask={a_msk}, other={a_other})")
+            if lhs_p.dtype == "f8e4m3":
+                lines.append(f"{ind}    _{tag}_g{gi}_a = _bean_f8e4m3_u8_to_f32(_{tag}_g{gi}_a)")
+            a_dot = f"_{tag}_g{gi}_a" if a_k_tr else f"tl.trans(_{tag}_g{gi}_a)"
+
+            # Load each RHS `B` tile and accumulate with the shared `A` tile!
+            for bi_c, (c_ex, acc_nm, _ck) in enumerate(grp_items):
+                cinf = tp.contracts[c_ex.node_id]
+                rhs_p = tp.input_map[cinf.rhs_tensor]
+                b_k_ax = cinf.rhs_k_axis_resolved
+                b_k_tr = cinf.rhs_is_k_trailing
+                b_em = _TritonExprEmitter(tp, _row_map_for_side(False, b_k_tr), extra_lines=lines, indent=ind + "    ")
+                b_nk = [b_em.emit(ix) for ix in cinf.rhs_prefix_exprs]
+                b_idxs = b_nk[:b_k_ax] + [f"{ok_nm}[None, :]" if b_k_tr else f"{ok_nm}[:, None]"] + b_nk[b_k_ax:]
+                b_off = _triton_flat_offset(rhs_p.shape, b_idxs)
+                b_msk = f"(mask_n[:, None] & {mk_nm}[None, :])" if b_k_tr else f"({mk_nm}[:, None] & mask_n[None, :])"
+                b_other = "0" if rhs_p.dtype == "f8e4m3" else "0.0"
+                b_nm = f"_{tag}_g{gi}_b{bi_c}"
+                lines.append(f"{ind}    {b_nm} = tl.load({rhs_p.name}_ptr + ({b_off}), mask={b_msk}, other={b_other})")
+                if rhs_p.dtype == "f8e4m3":
+                    lines.append(f"{ind}    {b_nm} = _bean_f8e4m3_u8_to_f32({b_nm})")
+                b_dot = f"tl.trans({b_nm})" if b_k_tr else b_nm
+                if lhs_p.dtype == rhs_p.dtype and lhs_p.dtype in ("bf16", "f16"):
+                    lines.append(f"{ind}    {acc_nm} = tl.dot({a_dot}, {b_dot}, acc={acc_nm}, out_dtype=tl.float32)")
+                else:
+                    lines.append(
+                        f"{ind}    {acc_nm} = tl.dot(tl.cast({a_dot}, tl.float32), tl.cast({b_dot}, tl.float32), "
+                        f"acc={acc_nm}, input_precision='ieee', out_dtype=tl.float32)"
+                    )
+
+        return c_node_to_acc, unique_key_to_acc, hoisted_ids_l, hoisted_l
+
+    def _emit_fold_body_update(
+        fold_let: LetStmt,
+        fold: TileFoldExpr,
+        minfo: MonoidInfo,
+        c_node_to_acc: Dict[str, str],
+        hoisted_ids_l: Set[int],
+        hoisted_l: Dict[str, Tuple[str, str]],
+        cur_row_map: Dict[str, str],
+        cur_row_vecs: Set[str],
+        ind: str,
+        tag: str,
+    ) -> None:
+        f_var_map: Dict[str, str] = {}
+        f_mask_map: Dict[str, str] = {}
+        for k_v, v_v in cur_row_map.items():
+            if k_v in cur_row_vecs:
+                f_var_map[k_v] = f"({v_v})[:, None]"
+                f_mask_map[k_v] = "mask_m[:, None]"
+            else:
+                f_var_map[k_v] = v_v
+        f_var_map[fold.var] = "offs_n[None, :]"
+        f_mask_map[fold.var] = "mask_n[None, :]"
+        for vn, (kh, hn) in hoisted_l.items():
+            if kh == "m":
+                f_var_map[vn] = f"{hn}[:, None]"
+                f_mask_map[vn] = "mask_m[:, None]"
+            elif kh == "n":
+                f_var_map[vn] = f"{hn}[None, :]"
+                f_mask_map[vn] = "mask_n[None, :]"
+            else:
+                f_var_map[vn] = hn
+
+        absent_lets: Dict[str, Expr] = {}
+        f_em = _TritonExprEmitter(
+            tp,
+            f_var_map,
+            mask_map=f_mask_map,
+            default_mask="(mask_m[:, None] & mask_n[None, :])",
+            contract_map=c_node_to_acc,
+            extra_lines=lines,
+            indent=ind,
+        )
+        for bst in fold.body_stmts:
+            if isinstance(bst, LetStmt):
+                if id(bst) in hoisted_ids_l:
+                    continue
+                if len(bst.targets) == 1 and _expr_contains_absent(bst.rhs, absent_lets):
+                    absent_lets[bst.targets[0]] = bst.rhs
+                    continue
+                vc = f_em.emit(bst.rhs)
+                vn = f"_{tag}_f_{bst.targets[0]}"
+                lines.append(f"{ind}{vn} = {vc}")
+                f_em.var_map[bst.targets[0]] = vn
+
+        comp_inputs = [fold.result] if minfo.input_arity == 1 else list(fold.result.elems)  # type: ignore[attr-defined]
+        pos = 0
+        for ci, comp in enumerate(minfo.components):
+            act_cond, inner_e = _unwrap_absent_in_fold(comp_inputs[ci], absent_lets)
+            vc = f_em.emit(inner_e)
+            eff_m = f"(mask_n[None, :] & ({f_em.emit(act_cond)}))" if act_cond is not None else "mask_n[None, :]"
+            lines.append(f"{ind}_{tag}_cv{ci} = tl.cast({vc}, tl.float32) + tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)")
+            if comp == "Sum":
+                lines.append(f"{ind}{fold_let.targets[pos]} = {fold_let.targets[pos]} + tl.sum(tl.where({eff_m}, _{tag}_cv{ci}, 0.0), axis=1)")
+                pos += 1
+            elif comp == "Max":
+                lines.append(f"{ind}{fold_let.targets[pos]} = tl.maximum({fold_let.targets[pos]}, tl.max(tl.where({eff_m}, _{tag}_cv{ci}, -float('inf')), axis=1))")
+                pos += 1
+            elif comp == "Min":
+                lines.append(f"{ind}{fold_let.targets[pos]} = tl.minimum({fold_let.targets[pos]}, tl.min(tl.where({eff_m}, _{tag}_cv{ci}, float('inf')), axis=1))")
+                pos += 1
+            elif comp == "OnlineLSE":
+                mv, lv = fold_let.targets[pos], fold_let.targets[pos + 1]
+                lines.append(f"{ind}_{tag}_bm{ci} = tl.max(tl.where({eff_m}, _{tag}_cv{ci}, -float('inf')), axis=1)")
+                lines.append(f"{ind}_{tag}_nm{ci} = tl.maximum({mv}, _{tag}_bm{ci})")
+                lines.append(f"{ind}_{tag}_sm{ci} = tl.where(_{tag}_nm{ci} == -float('inf'), 0.0, _{tag}_nm{ci})")
+                lines.append(f"{ind}_{tag}_al{ci} = tl.where({mv} == -float('inf'), 0.0, tl.exp({mv} - _{tag}_sm{ci}))")
+                lines.append(f"{ind}_{tag}_bl{ci} = tl.sum(tl.where({eff_m}, tl.exp(_{tag}_cv{ci} - _{tag}_sm{ci}[:, None]), 0.0), axis=1)")
+                lines.append(f"{ind}{lv} = {lv} * _{tag}_al{ci} + _{tag}_bl{ci}")
+                lines.append(f"{ind}{mv} = _{tag}_nm{ci}")
+                pos += 2
+            elif comp == "Welford":
+                cv, mv, qv = fold_let.targets[pos], fold_let.targets[pos + 1], fold_let.targets[pos + 2]
+                lines.append(f"{ind}_{tag}_bc{ci} = tl.sum(tl.where({eff_m}, 1.0, 0.0), axis=1)")
+                lines.append(f"{ind}_{tag}_bs{ci} = tl.sum(tl.where({eff_m}, _{tag}_cv{ci}, 0.0), axis=1)")
+                lines.append(f"{ind}_{tag}_bmu{ci} = tl.where(_{tag}_bc{ci} > 0.0, _{tag}_bs{ci} / tl.where(_{tag}_bc{ci} > 0.0, _{tag}_bc{ci}, 1.0), 0.0)")
+                lines.append(f"{ind}_{tag}_bd{ci} = _{tag}_cv{ci} - _{tag}_bmu{ci}[:, None]")
+                lines.append(f"{ind}_{tag}_bq{ci} = tl.sum(tl.where({eff_m}, _{tag}_bd{ci} * _{tag}_bd{ci}, 0.0), axis=1)")
+                lines.append(f"{ind}_{tag}_nc{ci} = {cv} + _{tag}_bc{ci}")
+                lines.append(f"{ind}_{tag}_dd{ci} = _{tag}_bmu{ci} - {mv}")
+                lines.append(f"{ind}_{tag}_invnc{ci} = tl.where(_{tag}_nc{ci} > 0.0, 1.0 / tl.where(_{tag}_nc{ci} > 0.0, _{tag}_nc{ci}, 1.0), 0.0)")
+                lines.append(f"{ind}{mv} = tl.where(_{tag}_bc{ci} > 0.0, {mv} + _{tag}_dd{ci} * _{tag}_bc{ci} * _{tag}_invnc{ci}, {mv})")
+                lines.append(f"{ind}{qv} = tl.where(_{tag}_bc{ci} > 0.0, {qv} + _{tag}_bq{ci} + _{tag}_dd{ci} * _{tag}_dd{ci} * {cv} * _{tag}_bc{ci} * _{tag}_invnc{ci}, {qv})")
+                lines.append(f"{ind}{cv} = _{tag}_nc{ci}")
+                pos += 3
+            else:
+                raise BeanCompileError(f"Triton streaming contract-fold unsupported monoid {comp!r}")
+
+    def _emit_post_par_body(
+        par_st: ParStmt,
+        c_node_to_acc: Dict[str, str],
+        hoisted_ids_l: Set[int],
+        hoisted_l: Dict[str, Tuple[str, str]],
+        cur_row_map: Dict[str, str],
+        cur_row_vecs: Set[str],
+        ind: str,
+        tag: str,
+    ) -> None:
+        p_var_map: Dict[str, str] = {}
+        p_mask_map: Dict[str, str] = {}
+        for k_v, v_v in cur_row_map.items():
+            if k_v in cur_row_vecs:
+                p_var_map[k_v] = f"({v_v})[:, None]"
+                p_mask_map[k_v] = "mask_m[:, None]"
+            else:
+                p_var_map[k_v] = v_v
+        p_var_map[par_st.var] = "offs_n[None, :]"
+        p_mask_map[par_st.var] = "mask_n[None, :]"
+        for vn, (kh, hn) in hoisted_l.items():
+            if kh == "m":
+                p_var_map[vn] = f"{hn}[:, None]"
+                p_mask_map[vn] = "mask_m[:, None]"
+            elif kh == "n":
+                p_var_map[vn] = f"{hn}[None, :]"
+                p_mask_map[vn] = "mask_n[None, :]"
+            else:
+                p_var_map[vn] = hn
+
+        p_em = _TritonExprEmitter(
+            tp,
+            p_var_map,
+            mask_map=p_mask_map,
+            default_mask="(mask_m[:, None] & mask_n[None, :])",
+            contract_map=c_node_to_acc,
+            extra_lines=lines,
+            indent=ind,
+        )
+
+        def _walk_par(stmts: Sequence[Stmt], active_pred: Optional[str]) -> None:
+            for ist in stmts:
+                if isinstance(ist, LetStmt):
+                    if id(ist) in hoisted_ids_l:
+                        continue
+                    vc = p_em.emit(ist.rhs)
+                    step_ctr[0] += 1
+                    vn = f"_{tag}_p_{ist.targets[0]}_{step_ctr[0]}"
+                    lines.append(f"{ind}{vn} = {vc}")
+                    p_em.var_map[ist.targets[0]] = vn
+                    um = p_em._combined_mask_for_indices([ist.rhs])
+                    if um is not None:
+                        p_em.mask_map[ist.targets[0]] = um
+                elif isinstance(ist, IfStmt):
+                    step_ctr[0] += 1
+                    cn = f"_{tag}_ifc_{step_ctr[0]}"
+                    lines.append(f"{ind}{cn} = ({p_em.emit(ist.cond)})")
+                    tp_p = cn if active_pred is None else f"(({active_pred}) & ({cn}))"
+                    svm, smm = dict(p_em.var_map), dict(p_em.mask_map)
+                    _walk_par(ist.then_body, tp_p)
+                    p_em.var_map, p_em.mask_map = svm, smm
+                    if ist.else_body:
+                        ep_p = f"(~({cn}))" if active_pred is None else f"(({active_pred}) & (~({cn})))"
+                        svm2, smm2 = dict(p_em.var_map), dict(p_em.mask_map)
+                        _walk_par(ist.else_body, ep_p)
+                        p_em.var_map, p_em.mask_map = svm2, smm2
+                elif isinstance(ist, StoreStmt):
+                    out_p = tp.output_map[ist.target]
+                    off = p_em._emit_flat_offset(out_p.shape, ist.indices)
+                    vc = p_em.emit(ist.rhs)
+                    sm = "(mask_m[:, None] & mask_n[None, :])"
+                    if active_pred is not None:
+                        sm = f"({sm} & ({active_pred}))"
+                    sv = _emit_triton_store_val(vc, out_p)
+                    if ist.is_atomic:
+                        lines.append(f"{ind}tl.atomic_add({ist.target}_ptr + ({off}), {sv}, mask={sm})")
+                    else:
+                        lines.append(f"{ind}tl.store({ist.target}_ptr + ({off}), {sv}, mask={sm})")
+                else:
+                    raise BeanCompileError(f"Triton streaming contract-fold inner par unsupported stmt {type(ist).__name__}")
+
+        _walk_par(par_st.body, None)
+
+    def _emit_monoid_init(fold_let: LetStmt, minfo: MonoidInfo, ind: str) -> None:
+        pos = 0
+        for comp in minfo.components:
+            if comp == "Sum":
+                lines.append(f"{ind}{fold_let.targets[pos]} = tl.zeros([BLOCK_M], dtype=tl.float32)")
+                pos += 1
+            elif comp == "Max":
+                lines.append(f"{ind}{fold_let.targets[pos]} = tl.full([BLOCK_M], -float('inf'), dtype=tl.float32)")
+                pos += 1
+            elif comp == "Min":
+                lines.append(f"{ind}{fold_let.targets[pos]} = tl.full([BLOCK_M], float('inf'), dtype=tl.float32)")
+                pos += 1
+            elif comp == "OnlineLSE":
+                lines.append(f"{ind}{fold_let.targets[pos]} = tl.full([BLOCK_M], -float('inf'), dtype=tl.float32)")
+                lines.append(f"{ind}{fold_let.targets[pos + 1]} = tl.zeros([BLOCK_M], dtype=tl.float32)")
+                pos += 2
+            elif comp == "Welford":
+                lines.append(f"{ind}{fold_let.targets[pos]} = tl.zeros([BLOCK_M], dtype=tl.float32)")
+                lines.append(f"{ind}{fold_let.targets[pos + 1]} = tl.zeros([BLOCK_M], dtype=tl.float32)")
+                lines.append(f"{ind}{fold_let.targets[pos + 2]} = tl.zeros([BLOCK_M], dtype=tl.float32)")
+                pos += 3
+            else:
+                raise BeanCompileError(f"Triton streaming contract-fold unsupported monoid {comp!r}")
+
+    def _emit_sequence(ind: str, single_tile_mode: bool) -> None:
+        cur_row_map = dict(row_var_map)
+        cur_row_vecs = set(row_vec_vars)
+        cached_key_to_acc: Dict[Tuple[str, str, str], str] = {}
+        cached_hoisted_l: Dict[str, Tuple[str, str]] = {}
+
+        for s_idx, st in enumerate(cls.body_stmts):
+            if isinstance(st, LetStmt) and isinstance(st.rhs, TileFoldExpr):
+                fold = st.rhs
+                minfo = tp.monoids.get(fold.node_id) or parse_monoid_info(fold.monoid)
+                _emit_monoid_init(st, minfo, ind)
+                f_contracts = find_contracts_in_expr(fold)
+                tag = f"f{s_idx}_{'st' if single_tile_mode else 'ml'}"
+                if single_tile_mode:
+                    lines.append(f"{ind}offs_n = tl.arange(0, BLOCK_N)")
+                    lines.append(f"{ind}mask_n = offs_n < {fold.bound}")
+                    c_map, uk_map, h_ids, h_l = _emit_shared_a_contract_group(
+                        f_contracts, fold.var, fold.body_stmts, cur_row_map, cur_row_vecs, ind, tag
+                    )
+                    cached_key_to_acc = uk_map
+                    cached_hoisted_l = h_l
+                    _emit_fold_body_update(st, fold, minfo, c_map, h_ids, h_l, cur_row_map, cur_row_vecs, ind, tag)
+                else:
+                    lines.append(f"{ind}for _{tag}_n0 in range(0, {fold.bound}, BLOCK_N):")
+                    lines.append(f"{ind}    offs_n = _{tag}_n0 + tl.arange(0, BLOCK_N)")
+                    lines.append(f"{ind}    mask_n = offs_n < {fold.bound}")
+                    c_map, _uk_map, h_ids, h_l = _emit_shared_a_contract_group(
+                        f_contracts, fold.var, fold.body_stmts, cur_row_map, cur_row_vecs, ind + "    ", tag
+                    )
+                    _emit_fold_body_update(st, fold, minfo, c_map, h_ids, h_l, cur_row_map, cur_row_vecs, ind + "    ", tag)
+                for tgt in st.targets:
+                    cur_row_map[tgt] = tgt
+                    cur_row_vecs.add(tgt)
+            elif isinstance(st, LetStmt):
+                r_em = _TritonExprEmitter(
+                    tp,
+                    cur_row_map,
+                    mask_map={v: "mask_m" for v in cur_row_vecs},
+                    default_mask="mask_m",
+                    extra_lines=lines,
+                    indent=ind,
+                )
+                vc = r_em.emit(st.rhs)
+                lines.append(f"{ind}{st.targets[0]} = {vc}")
+                cur_row_map[st.targets[0]] = st.targets[0]
+                if bool(_collect_free_vars(st.rhs) & cur_row_vecs):
+                    cur_row_vecs.add(st.targets[0])
+            elif isinstance(st, StoreStmt):
+                r_em = _TritonExprEmitter(
+                    tp,
+                    cur_row_map,
+                    mask_map={v: "mask_m" for v in cur_row_vecs},
+                    default_mask="mask_m",
+                    extra_lines=lines,
+                    indent=ind,
+                )
+                out_p = tp.output_map[st.target]
+                off = r_em._emit_flat_offset(out_p.shape, st.indices)
+                vc = r_em.emit(st.rhs)
+                sv = _emit_triton_store_val(vc, out_p)
+                if st.is_atomic:
+                    lines.append(f"{ind}tl.atomic_add({st.target}_ptr + ({off}), {sv}, mask=mask_m)")
+                else:
+                    lines.append(f"{ind}tl.store({st.target}_ptr + ({off}), {sv}, mask=mask_m)")
+            elif isinstance(st, ParStmt):
+                p_contracts = find_contracts_in_stmt(st)
+                tag = f"p{s_idx}_{'st' if single_tile_mode else 'ml'}"
+                if single_tile_mode and cached_key_to_acc:
+                    # Reuse the `[BLOCK_M, BLOCK_N]` contract accumulators directly from registers!
+                    p_lets_loc = {ist.targets[0]: ist.rhs for ist in st.body if isinstance(ist, LetStmt) and len(ist.targets) == 1}
+                    reused_c_map: Dict[str, str] = {}
+                    for c_ex in p_contracts:
+                        ck = _canon_contract_keys(tp, c_ex, st.var, p_lets_loc)
+                        reused_c_map[c_ex.node_id] = cached_key_to_acc[ck]
+                    _emit_post_par_body(st, reused_c_map, set(), {}, cur_row_map, cur_row_vecs, ind, tag)
+                else:
+                    lines.append(f"{ind}for _{tag}_n0 in range(0, {st.bound}, BLOCK_N):")
+                    lines.append(f"{ind}    offs_n = _{tag}_n0 + tl.arange(0, BLOCK_N)")
+                    lines.append(f"{ind}    mask_n = offs_n < {st.bound}")
+                    c_map, _uk_map, h_ids, h_l = _emit_shared_a_contract_group(
+                        p_contracts, st.var, st.body, cur_row_map, cur_row_vecs, ind + "    ", tag
+                    )
+                    _emit_post_par_body(st, c_map, h_ids, h_l, cur_row_map, cur_row_vecs, ind + "    ", tag)
+            else:
+                raise BeanCompileError(f"Triton streaming contract-fold unsupported stmt {type(st).__name__}")
+
+    if single_tile_eligible:
+        lines.append("    if SINGLE_TILE:")
+        _emit_sequence("        ", single_tile_mode=True)
+        lines.append("    else:")
+        _emit_sequence("        ", single_tile_mode=False)
+    else:
+        _emit_sequence("    ", single_tile_mode=False)
 
     lines.extend(["", ""])
-    lines.extend(_emit_launcher_prolog(tp, kernel_name, atomic_outs))
+    lines.extend(_emit_launcher_prolog(tp, kernel_name, zero_outs))
     host_batch = " * ".join(p.bound for p in batch_pars) if batch_pars else "1"
     bm = max(16, int(sched.block_m))
     bn = max(16, int(sched.block_n))
     bk = max(16, int(sched.block_k))
+    is_1x128 = cls.epilogue_quant is not None and cls.epilogue_quant.granularity == "block_1x128"
     lines.append(f"    _batch = {host_batch}")
-    lines.append(f"    if _batch > 0 and {par_t.bound} > 0:")
-    lines.append(f"        _grid = (triton.cdiv({par_t.bound}, {bm}), _batch)")
+    lines.append(f"    if _batch > 0 and {par_m.bound} > 0:")
+    if is_1x128 and single_tile_bound is not None:
+        lines.append(f"        _bn = max(16, min(128, triton.next_power_of_2({single_tile_bound})))")
+    else:
+        lines.append(f"        _bn = {bn}")
+    lines.append(f"        _grid = (triton.cdiv({par_m.bound}, {bm}), _batch)")
+    st_arg = f", SINGLE_TILE=({single_tile_bound} <= _bn)" if (single_tile_eligible and single_tile_bound is not None) else ""
     lines.append(
         f"        _{kernel_name}_triton_kernel[_grid]({', '.join(l_args)}, "
-        f"BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_K={bk}, "
+        f"BLOCK_M={bm}, BLOCK_N=_bn, BLOCK_K={bk}{st_arg}, "
         f"num_warps={int(sched.num_warps)}, num_stages={int(sched.num_stages)})"
     )
     lines.extend(_emit_launcher_return(tp))

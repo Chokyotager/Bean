@@ -1579,7 +1579,12 @@ def reconstruct_standalone_from_extracted_tile(
         )
     else:
         dyn_hdr = ""
-    from bean_emit import cuda_device_helpers_header
+    from bean_emit import _emit_assume_guard_c_lines, cuda_device_helpers_header
+    assume_hdr = ""
+    if getattr(km, "assumptions", ()):
+        assume_lines = _emit_assume_guard_c_lines(km.assumptions, "return", indent="  ")
+        if assume_lines:
+            assume_hdr = "\n".join(assume_lines) + "\n"
     reconstructed = (
         cuda_device_helpers_header()
         + "\n"
@@ -1587,6 +1592,7 @@ def reconstruct_standalone_from_extracted_tile(
         + f"{op_name}(\n    "
         + ",\n    ".join(orig_params)
         + ")\n{\n"
+        + assume_hdr
         + dyn_hdr
         + joined
         + "\n}\n"
@@ -2464,13 +2470,54 @@ def parse_emitted_mega_cuda(
     )
     issues.extend(pt_dev_issues)
 
+    # P0-FixA: Collect expected dynamic assume guards across all nodes for persistent, fallback & launcher verification!
+    expected_assume_return_pats: List[str] = []
+    expected_assume_checks: List[Tuple[str, str, int, str]] = []  # (gdim, op, val, nid)
+    _abi_dim_set_v = set(graph.dim_args)
+    for nid in topo:
+        n_a = nmap[nid]
+        prog_a, _km_a = tile_modules[n_a.op_name]
+        for cl in getattr(prog_a, "assumptions", ()):
+            bval = n_a.dim_bindings.get(cl.dim, cl.dim)
+            if isinstance(bval, int):
+                continue
+            gdim = str(bval)
+            if gdim in _abi_dim_set_v:
+                expected_assume_checks.append((gdim, cl.op, int(cl.value), nid))
+                if cl.op == "mod":
+                    expected_assume_return_pats.append(
+                        rf"^if\s*\(\s*\(\s*{re.escape(gdim)}\s*%\s*{int(cl.value)}\s*\)\s*!=\s*0\s*\)\s*return\s*;"
+                    )
+                    if not re.search(rf"if\s*\(\s*\(\s*{re.escape(gdim)}\s*%\s*{int(cl.value)}\s*\)\s*!=\s*0\s*\)\s*return\s*;", kbody):
+                        issues.append(f"Persistent megakernel missing kernel-entry assume guard for {gdim} % {int(cl.value)} == 0 (node {nid})")
+                    if not re.search(rf"if\s*\(\s*\(\s*{re.escape(gdim)}\s*%\s*{int(cl.value)}\s*\)\s*!=\s*0\s*\)\s*return\s+-22\s*;", launcher_body):
+                        issues.append(f"Host launcher missing assume guard for {gdim} % {int(cl.value)} == 0 (node {nid})")
+                elif cl.op == "ge":
+                    expected_assume_return_pats.append(
+                        rf"^if\s*\(\s*\(\s*{re.escape(gdim)}\s*\)\s*<\s*{int(cl.value)}\s*\)\s*return\s*;"
+                    )
+                    if not re.search(rf"if\s*\(\s*\(\s*{re.escape(gdim)}\s*\)\s*<\s*{int(cl.value)}\s*\)\s*return\s*;", kbody):
+                        issues.append(f"Persistent megakernel missing kernel-entry assume guard for {gdim} >= {int(cl.value)} (node {nid})")
+                    if not re.search(rf"if\s*\(\s*\(\s*{re.escape(gdim)}\s*\)\s*<\s*{int(cl.value)}\s*\)\s*return\s+-22\s*;", launcher_body):
+                        issues.append(f"Host launcher missing assume guard for {gdim} >= {int(cl.value)} (node {nid})")
+                # Check per-node fallback __global__ kernel entry guard as well
+                fb_m = re.search(rf"\bbean_mega_fb_{re.escape(graph.name)}_{re.escape(nid)}\s*\([^)]*\)\s*\{{", clean)
+                if fb_m is not None:
+                    fb_b = _extract_brace_body(clean, fb_m.end() - 1) or ""
+                    if cl.op == "mod":
+                        if not re.search(rf"if\s*\(\s*\(\s*{re.escape(gdim)}\s*%\s*{int(cl.value)}\s*\)\s*!=\s*0\s*\)\s*return\s*;", fb_b):
+                            issues.append(f"Fallback kernel bean_mega_fb_{graph.name}_{nid} missing assume guard for {gdim} % {int(cl.value)} == 0")
+                    elif cl.op == "ge":
+                        if not re.search(rf"if\s*\(\s*\(\s*{re.escape(gdim)}\s*\)\s*<\s*{int(cl.value)}\s*\)\s*return\s*;", fb_b):
+                            issues.append(f"Fallback kernel bean_mega_fb_{graph.name}_{nid} missing assume guard for {gdim} >= {int(cl.value)}")
+
     # P0-3: Scan persistent kernel body for unauthorized early exits (`return`/`goto`)!
     kbody_exit_issues = _has_unauthorized_early_exit(
         kbody,
         allowed_return_patterns=(
             r"^if\s*\(\s*__bean_pt_valid\s*==\s*0\s*\)\s*return\s*;",
             r"^if\s*\(\s*__pt_(?:tot|cum)_u64_\d+\s*>\s*0xFFFFFFFFULL\s*-\s*__pt_c?add_\d+\s*\)\s*return\s*;",
-        ),
+        ) + tuple(expected_assume_return_pats),
         allowed_continue_patterns=(
             r"^if\s*\(\s*[A-Za-z_]\w*\s*<=\s*0\s*\)\s*continue\s*;",
             r"^if\s*\([^;]*==\s*nullptr[^;]*\)\s*continue\s*;",

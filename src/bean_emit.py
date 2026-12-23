@@ -547,8 +547,33 @@ def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
         if use_cuda_ptx
         else ["  return (bean_encode_e2m1_rne(lo) & 0xF) | ((bean_encode_e2m1_rne(hi) & 0xF) << 4);"]
     )
+    e4m3_ptx_fast = (
+        [
+            "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890",
+            "  unsigned short packed = 0u;",
+            '  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(0.0f), "f"(x));',
+            "  return (unsigned char)(packed & 0xFFu);",
+            "#else",
+        ]
+        if use_cuda_ptx
+        else []
+    )
+    e4m3_ptx_end = ["#endif"] if use_cuda_ptx else []
+    e5m2_ptx_fast = (
+        [
+            "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890",
+            "  unsigned short packed = 0u;",
+            '  asm("cvt.rn.satfinite.e5m2x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(0.0f), "f"(x));',
+            "  return (unsigned char)(packed & 0xFFu);",
+            "#else",
+        ]
+        if use_cuda_ptx
+        else []
+    )
+    e5m2_ptx_end = ["#endif"] if use_cuda_ptx else []
     return [
         f"{qual} unsigned char bean_f32_to_f8e4m3(float x) {{",
+        *e4m3_ptx_fast,
         f"  unsigned int bits = {u32_from_f32};",
         "  unsigned int sign = (bits >> 31) & 1u;",
         "  unsigned int ab = bits & 0x7FFFFFFFu;",
@@ -575,6 +600,7 @@ def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
         "  if (rem > half_b || (rem == half_b && (q & 1u))) ++q;",
         "  if (q >= 8u) return (unsigned char)((sign << 7) | (1u << 3));",
         "  return (unsigned char)((sign << 7) | q);",
+        *e4m3_ptx_end,
         "}",
         f"{qual} float bean_f8e4m3_to_f32(unsigned char v) {{",
         "  unsigned int s = ((unsigned int)(v & 0x80u)) << 24;",
@@ -588,6 +614,7 @@ def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
         f"  return {f32_from_u32};",
         "}",
         f"{qual} unsigned char bean_f32_to_f8e5m2(float x) {{",
+        *e5m2_ptx_fast,
         f"  unsigned int bits = {u32_from_f32};",
         "  unsigned int sign = (bits >> 31) & 1u;",
         "  unsigned int ab = bits & 0x7FFFFFFFu;",
@@ -614,6 +641,7 @@ def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
         "  if (rem > half_b || (rem == half_b && (q & 1u))) ++q;",
         "  if (q >= 4u) return (unsigned char)((sign << 7) | (1u << 2));",
         "  return (unsigned char)((sign << 7) | q);",
+        *e5m2_ptx_end,
         "}",
         f"{qual} float bean_f8e5m2_to_f32(unsigned char v) {{",
         "  return bean_f16_to_f32((unsigned short)(((unsigned int)v) << 8));",
@@ -693,10 +721,40 @@ def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
         "  return x * s;",
         "}",
         f"{qual} unsigned int bean_pack_f8e4m3x4(float a, float b, float c, float d) {{",
-        "  return (unsigned int)bean_f32_to_f8e4m3(a) | (((unsigned int)bean_f32_to_f8e4m3(b)) << 8) | (((unsigned int)bean_f32_to_f8e4m3(c)) << 16) | (((unsigned int)bean_f32_to_f8e4m3(d)) << 24);",
+        *(
+            [
+                "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890",
+                "  unsigned short lo = 0u, hi = 0u;",
+                '  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));',
+                '  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(d), "f"(c));',
+                "  return ((unsigned int)lo) | (((unsigned int)hi) << 16);",
+                "#else",
+                "  return (unsigned int)bean_f32_to_f8e4m3(a) | (((unsigned int)bean_f32_to_f8e4m3(b)) << 8) | (((unsigned int)bean_f32_to_f8e4m3(c)) << 16) | (((unsigned int)bean_f32_to_f8e4m3(d)) << 24);",
+                "#endif",
+            ]
+            if use_cuda_ptx
+            else [
+                "  return (unsigned int)bean_f32_to_f8e4m3(a) | (((unsigned int)bean_f32_to_f8e4m3(b)) << 8) | (((unsigned int)bean_f32_to_f8e4m3(c)) << 16) | (((unsigned int)bean_f32_to_f8e4m3(d)) << 24);",
+            ]
+        ),
         "}",
         f"{qual} unsigned int bean_pack_f8e5m2x4(float a, float b, float c, float d) {{",
-        "  return (unsigned int)bean_f32_to_f8e5m2(a) | (((unsigned int)bean_f32_to_f8e5m2(b)) << 8) | (((unsigned int)bean_f32_to_f8e5m2(c)) << 16) | (((unsigned int)bean_f32_to_f8e5m2(d)) << 24);",
+        *(
+            [
+                "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890",
+                "  unsigned short lo = 0u, hi = 0u;",
+                '  asm("cvt.rn.satfinite.e5m2x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));',
+                '  asm("cvt.rn.satfinite.e5m2x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(d), "f"(c));',
+                "  return ((unsigned int)lo) | (((unsigned int)hi) << 16);",
+                "#else",
+                "  return (unsigned int)bean_f32_to_f8e5m2(a) | (((unsigned int)bean_f32_to_f8e5m2(b)) << 8) | (((unsigned int)bean_f32_to_f8e5m2(c)) << 16) | (((unsigned int)bean_f32_to_f8e5m2(d)) << 24);",
+                "#endif",
+            ]
+            if use_cuda_ptx
+            else [
+                "  return (unsigned int)bean_f32_to_f8e5m2(a) | (((unsigned int)bean_f32_to_f8e5m2(b)) << 8) | (((unsigned int)bean_f32_to_f8e5m2(c)) << 16) | (((unsigned int)bean_f32_to_f8e5m2(d)) << 24);",
+            ]
+        ),
         "}",
         f"{qual} unsigned int bean_pack_i8x4(float a, float b, float c, float d) {{",
         "  return ((unsigned int)(unsigned char)(signed char)bean_f32_to_i8_i32(a)) | (((unsigned int)(unsigned char)(signed char)bean_f32_to_i8_i32(b)) << 8) | (((unsigned int)(unsigned char)(signed char)bean_f32_to_i8_i32(c)) << 16) | (((unsigned int)(unsigned char)(signed char)bean_f32_to_i8_i32(d)) << 24);",
@@ -1211,6 +1269,21 @@ def _emit_monoid_combine_lines(st: KMonoidCombine, pad: str, smem_offsets: Dict[
     return lines
 
 
+def _emit_assume_guard_c_lines(
+    assumptions: Sequence[Tuple[str, str, int]],
+    return_expr: str = "return",
+    indent: str = "  ",
+) -> List[str]:
+    """Emit canonical C/CUDA runtime `assume` guard lines matching Lean `matchAssumeGuardsPrefix`."""
+    out_a: List[str] = []
+    for dim_a, op_a, val_a in assumptions:
+        if op_a == "mod":
+            out_a.append(f"{indent}if (({dim_a} % {int(val_a)}) != 0) {return_expr};")
+        elif op_a == "ge":
+            out_a.append(f"{indent}if (({dim_a}) < {int(val_a)}) {return_expr};")
+    return out_a
+
+
 def _emit_gpu(
     km: KernelModule,
     kernel_name: str,
@@ -1626,15 +1699,6 @@ def _emit_gpu(
             "}",
             "",
         ]
-
-    def _emit_assume_guard_c_lines(assumptions: Sequence[Tuple[str, str, int]], return_expr: str, indent: str = "  ") -> List[str]:
-        out_a: List[str] = []
-        for dim_a, op_a, val_a in assumptions:
-            if op_a == "mod":
-                out_a.append(f"{indent}if (({dim_a} % {int(val_a)}) != 0) {return_expr};")
-            elif op_a == "ge":
-                out_a.append(f"{indent}if (({dim_a}) < {int(val_a)}) {return_expr};")
-        return out_a
 
     def _kexpr_has_cache_hint(e: Optional[KExpr]) -> bool:
         if e is None:

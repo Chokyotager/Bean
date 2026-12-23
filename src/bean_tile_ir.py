@@ -95,6 +95,81 @@ class ContractOperandLayout:
 
 
 @dataclass(frozen=True)
+class GatherDescriptor:
+    """Structural descriptor for bounded indirect gather/scatter-write addressing (`P1-5`)."""
+
+    operand: Literal["lhs", "rhs", "out"]
+    tensor_name: str
+    index_buf: str
+    bound_expr: str
+    axis: int = 0
+    predicated: bool = False
+    loop_var: str = ""
+
+
+@dataclass(frozen=True)
+class RaggedSegmentDescriptor:
+    """Structural descriptor for ragged / `varlen` CSR segment contractions (`P1-5`)."""
+
+    offsets_buf: str
+    num_segments: str
+    total_tokens: str
+    expert_weight_tensor: str
+    expert_weight_axis: Optional[int]
+    segment_var: str
+    token_var: str = ""
+
+
+@dataclass(frozen=True)
+class BlockMaskScheduleDescriptor:
+    """Structural descriptor for generalised 2D block-mask `IntervalSkip` & two-phase attention (`P1-6`)."""
+
+    mask_kind: Literal[
+        "none",
+        "causal",
+        "sliding_window",
+        "prefix_lm",
+        "sink_window",
+        "doc_id",
+        "block_mask_2d",
+        "custom",
+    ]
+    q_var: str
+    kv_var: str
+    q_bound: str
+    kv_bound: str
+    two_phase_eligible: bool
+    causal: bool = False
+    causal_offset_expr: str = "0"
+    window_expr: str = "0"
+    sink_expr: str = "0"
+    prefix_len_expr: str = "0"
+    doc_id_buf: Optional[str] = None
+    block_mask_buf: Optional[str] = None
+    kv_min_buf: Optional[str] = None
+    kv_max_buf: Optional[str] = None
+    block_mask_q_tile: int = 64
+    block_mask_kv_tile: int = 64
+    has_all_masked_guard: bool = True
+
+
+@dataclass(frozen=True)
+class EpilogueQuantDescriptor:
+    """Structural descriptor for Pattern-2B fused GEMM + nonlinear epilogue + online FP8 `amax` & requant (`P1-7`)."""
+
+    quant_dtype: Literal["f8e4m3", "f8e5m2"]
+    fp8_max: float
+    granularity: Literal["per_row", "block_1x128"]
+    block_size: int
+    quant_output: str
+    scale_output: Optional[str] = None
+    aux_outputs: Tuple[str, ...] = ()
+    scale_mode: Literal["scale", "inv_scale"] = "scale"
+    dual_contract_shared_a: bool = False
+    eps_value: float = 1e-12
+
+
+@dataclass(frozen=True)
 class TileProgramIR:
     """Immutable tile-level front-end IR derived purely from a `TypedProgram`."""
 
@@ -108,6 +183,10 @@ class TileProgramIR:
     shared_lhs_groups: Tuple[Tuple[str, ...], ...]
     shared_rhs_groups: Tuple[Tuple[str, ...], ...]
     assumptions: Tuple[Any, ...] = ()
+    gathers: Tuple[GatherDescriptor, ...] = ()
+    ragged: Optional[RaggedSegmentDescriptor] = None
+    block_mask: Optional[BlockMaskScheduleDescriptor] = None
+    epilogue_quant: Optional[EpilogueQuantDescriptor] = None
 
 
 # ============================================================================
@@ -410,9 +489,600 @@ def _derive_shared_groups(
     return tuple(tuple(ids) for ids in buckets.values() if len(ids) >= 2)
 
 
+def _resolve_let_env(stmts: Sequence[Stmt]) -> Dict[str, Expr]:
+    """Collect scalar `let` bindings across `stmts` (including inside `IfStmt` / `ParStmt`)."""
+    env: Dict[str, Expr] = {}
+    for st in stmts:
+        if isinstance(st, LetStmt) and len(st.targets) == 1:
+            env[st.targets[0]] = st.rhs
+        elif isinstance(st, IfStmt):
+            env.update(_resolve_let_env(st.then_body))
+            env.update(_resolve_let_env(st.else_body))
+        elif isinstance(st, ParStmt):
+            env.update(_resolve_let_env(st.body))
+    return env
+
+
+def _expand_expr_with_lets(e: Expr, env: Dict[str, Expr], depth: int = 0) -> Expr:
+    if depth > 8:
+        return e
+    if isinstance(e, VarRef) and e.name in env:
+        return _expand_expr_with_lets(env[e.name], env, depth + 1)
+    if isinstance(e, SafeIdxExpr):
+        return SafeIdxExpr(e.op, _expand_expr_with_lets(e.expr, env, depth + 1), e.bound_dim)
+    if isinstance(e, IndexExpr):
+        return IndexExpr(
+            e.tensor,
+            [None if ix is None else _expand_expr_with_lets(ix, env, depth + 1) for ix in e.indices],
+        )
+    if isinstance(e, BinOp):
+        return BinOp(
+            e.op,
+            _expand_expr_with_lets(e.lhs, env, depth + 1),
+            _expand_expr_with_lets(e.rhs, env, depth + 1),
+        )
+    if isinstance(e, UnaryOp):
+        return UnaryOp(e.op, _expand_expr_with_lets(e.arg, env, depth + 1))
+    if isinstance(e, ClampExpr):
+        return ClampExpr(
+            _expand_expr_with_lets(e.expr, env, depth + 1),
+            _expand_expr_with_lets(e.lo, env, depth + 1),
+            _expand_expr_with_lets(e.hi, env, depth + 1),
+        )
+    if isinstance(e, MaskExpr):
+        return MaskExpr(
+            _expand_expr_with_lets(e.cond, env, depth + 1),
+            _expand_expr_with_lets(e.true_val, env, depth + 1),
+            _expand_expr_with_lets(e.false_val, env, depth + 1),
+        )
+    return e
+
+
+def _extract_safe_gather_from_idx(
+    ix: Optional[Expr],
+    let_env: Dict[str, Expr],
+    tp: TypedProgram,
+) -> Optional[Tuple[str, str, str]]:
+    """If `ix` resolves to `clamp_idx(idx_buf[loop_var], BoundDim)`, return `(idx_buf, BoundDim, loop_var)`."""
+    if ix is None:
+        return None
+    exp = _expand_expr_with_lets(ix, let_env)
+    if isinstance(exp, SafeIdxExpr) and exp.op == "clamp_idx":
+        inner = exp.expr
+        if isinstance(inner, IndexExpr) and inner.tensor in tp.input_map and len(inner.indices) == 1:
+            ix0 = inner.indices[0]
+            if isinstance(ix0, VarRef):
+                return (inner.tensor, exp.bound_dim, ix0.name)
+            fvs = _collect_expr_free_vars(ix0)
+            lv = sorted(fvs - set(tp.dims) - set(tp.input_map.keys()))
+            return (inner.tensor, exp.bound_dim, lv[0] if lv else "")
+    return None
+
+
+def _extract_gather_descriptors(
+    tp: TypedProgram,
+    outer_pars: Sequence[ParStmt],
+    body: Sequence[Stmt],
+    contracts: Sequence[ContractExpr],
+    let_env: Dict[str, Expr],
+) -> Tuple[GatherDescriptor, ...]:
+    """Purely structural extraction of `P1-5` gather/scatter-write descriptors."""
+    descs: List[GatherDescriptor] = []
+    seen: Set[Tuple[str, str, str, str, int, bool]] = set()
+
+    for c_expr in contracts:
+        cinfo = tp.contracts[c_expr.node_id]
+        for side, tensor_nm, prefix_exprs, k_ax in (
+            ("lhs", cinfo.lhs_tensor, cinfo.lhs_prefix_exprs, cinfo.lhs_k_axis_resolved),
+            ("rhs", cinfo.rhs_tensor, cinfo.rhs_prefix_exprs, cinfo.rhs_k_axis_resolved),
+        ):
+            full_idxs: List[Optional[Expr]] = list(prefix_exprs[:k_ax]) + [None] + list(prefix_exprs[k_ax:])
+            for ax, ix in enumerate(full_idxs):
+                if ax == k_ax:
+                    continue
+                res = _extract_safe_gather_from_idx(ix, let_env, tp)
+                if res is not None:
+                    ibuf, bdim, lvar = res
+                    key = (side, tensor_nm, ibuf, bdim, ax, False)
+                    if key not in seen:
+                        seen.add(key)
+                        descs.append(
+                            GatherDescriptor(
+                                operand=side,  # type: ignore[arg-type]
+                                tensor_name=tensor_nm,
+                                index_buf=ibuf,
+                                bound_expr=bdim,
+                                axis=ax,
+                                predicated=False,
+                                loop_var=lvar,
+                            )
+                        )
+
+    def _scan_stores(stmts: Sequence[Stmt], under_if: bool) -> None:
+        for st in stmts:
+            if isinstance(st, StoreStmt):
+                for ax, ix in enumerate(st.indices):
+                    res = _extract_safe_gather_from_idx(ix, let_env, tp)
+                    if res is not None:
+                        ibuf, bdim, lvar = res
+                        key = ("out", st.target, ibuf, bdim, ax, under_if)
+                        if key not in seen:
+                            seen.add(key)
+                            descs.append(
+                                GatherDescriptor(
+                                    operand="out",
+                                    tensor_name=st.target,
+                                    index_buf=ibuf,
+                                    bound_expr=bdim,
+                                    axis=ax,
+                                    predicated=under_if,
+                                    loop_var=lvar,
+                                )
+                            )
+            elif isinstance(st, IfStmt):
+                _scan_stores(st.then_body, True)
+                _scan_stores(st.else_body, True)
+            elif isinstance(st, ParStmt):
+                _scan_stores(st.body, under_if)
+
+    _scan_stores(body, False)
+    return tuple(descs)
+
+
+def _find_offsets_pair_in_cond(
+    cond: Expr,
+    seg_var: str,
+    tok_var: str,
+    let_env: Dict[str, Expr],
+    tp: TypedProgram,
+) -> Optional[str]:
+    """Detect CSR segment range predicate `tok_var >= offsets[e] && tok_var < offsets[e+1]`
+    (or clamped variants) purely structurally, returning `offsets` tensor name."""
+    exp = _expand_expr_with_lets(cond, let_env)
+
+    def _collect_conj(e: Expr) -> List[Expr]:
+        if isinstance(e, BinOp) and e.op == "&&":
+            return _collect_conj(e.lhs) + _collect_conj(e.rhs)
+        return [e]
+
+    def _extract_offset_access(e: Expr) -> Optional[Tuple[str, int]]:
+        """Return `(offsets_buf, delta)` where `delta in {0, 1}` if `e` accesses `offsets[e + delta]`."""
+        if isinstance(e, ClampExpr):
+            return _extract_offset_access(e.expr)
+        if isinstance(e, SafeIdxExpr):
+            return _extract_offset_access(e.expr)
+        if isinstance(e, IndexExpr) and e.tensor in tp.input_map and len(e.indices) == 1:
+            p = tp.input_map[e.tensor]
+            if p.dtype != "i32":
+                return None
+            ix0 = e.indices[0]
+            if isinstance(ix0, SafeIdxExpr):
+                ix0 = ix0.expr
+            if isinstance(ix0, VarRef) and ix0.name == seg_var:
+                return (e.tensor, 0)
+            if isinstance(ix0, BinOp) and ix0.op == "+":
+                if isinstance(ix0.lhs, VarRef) and ix0.lhs.name == seg_var and isinstance(ix0.rhs, NumLit) and int(ix0.rhs.value) == 1:
+                    return (e.tensor, 1)
+                if isinstance(ix0.rhs, VarRef) and ix0.rhs.name == seg_var and isinstance(ix0.lhs, NumLit) and int(ix0.lhs.value) == 1:
+                    return (e.tensor, 1)
+        return None
+
+    lo_buf: Optional[str] = None
+    hi_buf: Optional[str] = None
+    for part in _collect_conj(exp):
+        if not isinstance(part, BinOp):
+            continue
+        # tok_var >= offsets[e]  OR  offsets[e] <= tok_var
+        if part.op == ">=" and isinstance(part.lhs, VarRef) and part.lhs.name == tok_var:
+            acc = _extract_offset_access(part.rhs)
+            if acc is not None and acc[1] == 0:
+                lo_buf = acc[0]
+        elif part.op == "<=" and isinstance(part.rhs, VarRef) and part.rhs.name == tok_var:
+            acc = _extract_offset_access(part.lhs)
+            if acc is not None and acc[1] == 0:
+                lo_buf = acc[0]
+        # tok_var < offsets[e + 1]  OR  offsets[e + 1] > tok_var
+        elif part.op == "<" and isinstance(part.lhs, VarRef) and part.lhs.name == tok_var:
+            acc = _extract_offset_access(part.rhs)
+            if acc is not None and acc[1] == 1:
+                hi_buf = acc[0]
+        elif part.op == ">" and isinstance(part.rhs, VarRef) and part.rhs.name == tok_var:
+            acc = _extract_offset_access(part.lhs)
+            if acc is not None and acc[1] == 1:
+                hi_buf = acc[0]
+        # Local form: lm < stop - start
+        elif part.op == "<" and isinstance(part.lhs, VarRef) and part.lhs.name == tok_var:
+            if isinstance(part.rhs, BinOp) and part.rhs.op == "-":
+                a_hi = _extract_offset_access(part.rhs.lhs)
+                a_lo = _extract_offset_access(part.rhs.rhs)
+                if a_hi is not None and a_lo is not None and a_hi[0] == a_lo[0] and a_hi[1] == 1 and a_lo[1] == 0:
+                    lo_buf = hi_buf = a_hi[0]
+    if lo_buf is not None and lo_buf == hi_buf:
+        return lo_buf
+    return None
+
+
+def _extract_ragged_descriptor(
+    tp: TypedProgram,
+    outer_pars: Sequence[ParStmt],
+    body: Sequence[Stmt],
+    contracts: Sequence[ContractExpr],
+    let_env: Dict[str, Expr],
+) -> Optional[RaggedSegmentDescriptor]:
+    """Purely structural extraction of `P1-5` ragged / `varlen` CSR segment contractions."""
+    if len(outer_pars) < 3 or not contracts:
+        return None
+    seg_par = outer_pars[-3]
+    tok_par = outer_pars[-2]
+    offsets_buf: Optional[str] = None
+
+    def _find_if_offsets(stmts: Sequence[Stmt]) -> Optional[str]:
+        for st in stmts:
+            if isinstance(st, IfStmt):
+                ob = _find_offsets_pair_in_cond(st.cond, seg_par.var, tok_par.var, let_env, tp)
+                if ob is not None:
+                    return ob
+                r = _find_if_offsets(st.then_body) or _find_if_offsets(st.else_body)
+                if r is not None:
+                    return r
+            elif isinstance(st, ParStmt):
+                r = _find_if_offsets(st.body)
+                if r is not None:
+                    return r
+        return None
+
+    offsets_buf = _find_if_offsets(body)
+    if offsets_buf is None:
+        return None
+
+    cinfo = tp.contracts[contracts[0].node_id]
+    rhs_p = tp.input_map[cinfo.rhs_tensor]
+    w_axis: Optional[int] = None
+    full_rhs: List[Optional[Expr]] = (
+        list(cinfo.rhs_prefix_exprs[: cinfo.rhs_k_axis_resolved])
+        + [None]
+        + list(cinfo.rhs_prefix_exprs[cinfo.rhs_k_axis_resolved :])
+    )
+    for ax, ix in enumerate(full_rhs):
+        if ax != cinfo.rhs_k_axis_resolved and ix is not None and seg_par.var in _collect_expr_free_vars(ix):
+            w_axis = ax
+            break
+    lhs_p = tp.input_map[cinfo.lhs_tensor]
+    tot_tokens = lhs_p.shape[0] if lhs_p.shape else tok_par.bound
+
+    return RaggedSegmentDescriptor(
+        offsets_buf=offsets_buf,
+        num_segments=seg_par.bound,
+        total_tokens=str(tot_tokens),
+        expert_weight_tensor=rhs_p.name,
+        expert_weight_axis=w_axis,
+        segment_var=seg_par.var,
+        token_var=tok_par.var,
+    )
+
+
+def _extract_block_mask_descriptor(
+    tp: TypedProgram,
+    outer_pars: Sequence[ParStmt],
+    folds: Sequence[Tuple[LetStmt, TileFoldExpr, MonoidInfo]],
+) -> Optional[BlockMaskScheduleDescriptor]:
+    """Purely structural extraction of `P1-6` 2D block-mask / interval-skip metadata for attention folds."""
+    attn_fold: Optional[TileFoldExpr] = None
+    for _lst, f, minfo in folds:
+        if "OnlineSoftmax" in minfo.components:
+            attn_fold = f
+            break
+    if attn_fold is None or not outer_pars:
+        return None
+
+    q_par = outer_pars[-1]
+    q_var, q_bound = q_par.var, q_par.bound
+    kv_var, kv_bound = attn_fold.var, attn_fold.bound
+
+    # Collect all mask conditions inside the attention fold
+    let_env = _resolve_let_env(attn_fold.body_stmts)
+    conds: List[Expr] = []
+
+    def _collect_masks(e: Expr) -> None:
+        if isinstance(e, MaskExpr):
+            conds.append(_expand_expr_with_lets(e.cond, let_env))
+            _collect_masks(e.true_val)
+            _collect_masks(e.false_val)
+        elif isinstance(e, BinOp):
+            _collect_masks(e.lhs)
+            _collect_masks(e.rhs)
+        elif isinstance(e, UnaryOp):
+            _collect_masks(e.arg)
+        elif isinstance(e, TupleExpr):
+            for el in e.elems:
+                _collect_masks(el)
+        elif isinstance(e, LetExpr):
+            for st in e.stmts:
+                _collect_masks(st.rhs)
+            _collect_masks(e.result)
+
+    for bst in attn_fold.body_stmts:
+        if isinstance(bst, LetStmt):
+            _collect_masks(bst.rhs)
+    _collect_masks(attn_fold.result)
+
+    if not conds:
+        return BlockMaskScheduleDescriptor(
+            mask_kind="none",
+            q_var=q_var,
+            kv_var=kv_var,
+            q_bound=q_bound,
+            kv_bound=kv_bound,
+            two_phase_eligible=True,
+            causal=False,
+        )
+
+    causal = False
+    causal_off = "0"
+    window_expr = "0"
+    sink_expr = "0"
+    prefix_expr = "0"
+    doc_id_buf: Optional[str] = None
+    block_mask_buf: Optional[str] = None
+    kv_min_buf: Optional[str] = None
+    kv_max_buf: Optional[str] = None
+    bm_q_tile = 64
+    bm_kv_tile = 64
+
+    def _expr_to_c_str(e: Expr) -> str:
+        if isinstance(e, NumLit):
+            return str(int(e.value)) if e.value == int(e.value) else repr(e.value)
+        if isinstance(e, VarRef):
+            return e.name
+        if isinstance(e, BinOp):
+            return f"({_expr_to_c_str(e.lhs)} {e.op} {_expr_to_c_str(e.rhs)})"
+        if isinstance(e, UnaryOp):
+            return f"({e.op}{_expr_to_c_str(e.arg)})"
+        return "0"
+
+    def _is_var(e: Expr, v: str) -> bool:
+        return isinstance(e, VarRef) and e.name == v
+
+    def _is_div_var(e: Expr, v: str) -> Optional[int]:
+        if isinstance(e, SafeIdxExpr):
+            e = e.expr
+        if isinstance(e, BinOp) and e.op in ("floordiv", "/") and _is_var(e.lhs, v) and isinstance(e.rhs, NumLit) and int(e.rhs.value) > 0:
+            return int(e.rhs.value)
+        return None
+
+    def _analyze_cond(c: Expr, in_or: bool = False) -> None:
+        nonlocal causal, causal_off, window_expr, sink_expr, prefix_expr
+        nonlocal doc_id_buf, block_mask_buf, kv_min_buf, kv_max_buf, bm_q_tile, bm_kv_tile
+        if isinstance(c, BinOp) and c.op == "&&":
+            _analyze_cond(c.lhs, in_or=in_or)
+            _analyze_cond(c.rhs, in_or=in_or)
+            return
+        if isinstance(c, BinOp) and c.op == "||":
+            _analyze_cond(c.lhs, in_or=True)
+            _analyze_cond(c.rhs, in_or=True)
+            return
+        if not isinstance(c, BinOp):
+            return
+
+        # 1. Document ID equality: doc_id[q] == doc_id[kv]
+        if c.op == "==" and isinstance(c.lhs, IndexExpr) and isinstance(c.rhs, IndexExpr):
+            if c.lhs.tensor == c.rhs.tensor and c.lhs.tensor in tp.input_map:
+                lv = _collect_expr_free_vars(c.lhs)
+                rv = _collect_expr_free_vars(c.rhs)
+                if (q_var in lv and kv_var in rv) or (kv_var in lv and q_var in rv):
+                    doc_id_buf = c.lhs.tensor
+                    return
+
+        # 2. 2D block-mask bitmap: block_mask[q // Bq, kv // Bkv] != 0 (or > 0)
+        if c.op in ("!=", ">") and isinstance(c.rhs, NumLit) and int(c.rhs.value) == 0 and isinstance(c.lhs, IndexExpr):
+            if c.lhs.tensor in tp.input_map and len(c.lhs.indices) >= 2:
+                dq = _is_div_var(c.lhs.indices[-2], q_var) if c.lhs.indices[-2] is not None else None
+                dk = _is_div_var(c.lhs.indices[-1], kv_var) if c.lhs.indices[-1] is not None else None
+                if dq is not None and dk is not None:
+                    block_mask_buf = c.lhs.tensor
+                    bm_q_tile = dq
+                    bm_kv_tile = dk
+                    return
+
+        # 3. Per-Q-block bounds buffers: kv >= kv_min[q // Bq] && kv < kv_max[q // Bq]
+        if c.op in (">=", ">") and _is_var(c.lhs, kv_var) and isinstance(c.rhs, IndexExpr) and c.rhs.tensor in tp.input_map:
+            if any(ix is not None and q_var in _collect_expr_free_vars(ix) for ix in c.rhs.indices):
+                kv_min_buf = c.rhs.tensor
+                return
+        if c.op in ("<", "<=") and _is_var(c.lhs, kv_var) and isinstance(c.rhs, IndexExpr) and c.rhs.tensor in tp.input_map:
+            if any(ix is not None and q_var in _collect_expr_free_vars(ix) for ix in c.rhs.indices):
+                kv_max_buf = c.rhs.tensor
+                return
+
+        # 4. Causal: kv <= q  or  kv <= q + off  or  q >= kv
+        if c.op == "<=" and _is_var(c.lhs, kv_var):
+            if _is_var(c.rhs, q_var):
+                causal = True
+                return
+            if isinstance(c.rhs, BinOp) and c.rhs.op in ("+", "-") and _is_var(c.rhs.lhs, q_var):
+                causal = True
+                causal_off = _expr_to_c_str(c.rhs.rhs) if c.rhs.op == "+" else f"(-({_expr_to_c_str(c.rhs.rhs)}))"
+                return
+        if c.op == ">=" and _is_var(c.rhs, kv_var) and _is_var(c.lhs, q_var):
+            causal = True
+            return
+
+        # 5. Sliding window: kv > q - W  or  kv >= q - W + 1  or  q - kv < W
+        if c.op in (">", ">=") and _is_var(c.lhs, kv_var) and q_var in _collect_expr_free_vars(c.rhs):
+            if isinstance(c.rhs, BinOp) and c.rhs.op == "-" and _is_var(c.rhs.lhs, q_var):
+                window_expr = _expr_to_c_str(c.rhs.rhs)
+                return
+        if c.op in ("<", "<=") and _is_var(c.rhs, kv_var) and q_var in _collect_expr_free_vars(c.lhs):
+            if isinstance(c.lhs, BinOp) and c.lhs.op == "-" and _is_var(c.lhs.lhs, q_var):
+                window_expr = _expr_to_c_str(c.lhs.rhs)
+                return
+        if c.op in ("<", "<=") and isinstance(c.lhs, BinOp) and c.lhs.op == "-" and _is_var(c.lhs.lhs, q_var) and _is_var(c.lhs.rhs, kv_var):
+            window_expr = _expr_to_c_str(c.rhs)
+            return
+
+        # 6. Prefix-LM / Sink token branch inside OR: kv < prefix_len  or  kv < sink_k
+        if in_or and c.op in ("<", "<=") and _is_var(c.lhs, kv_var) and q_var not in _collect_expr_free_vars(c.rhs):
+            rhs_s = _expr_to_c_str(c.rhs)
+            if c.op == "<=":
+                rhs_s = f"({rhs_s} + 1)"
+            if window_expr != "0":
+                sink_expr = rhs_s
+            else:
+                # Could be prefix_len or sink_k (disambiguated after scanning full cond)
+                prefix_expr = rhs_s
+
+    for c in conds:
+        _analyze_cond(c)
+
+    # Disambiguate prefix_lm vs sink_window when `kv < K` appeared before window clause
+    if window_expr != "0" and prefix_expr != "0" and sink_expr == "0":
+        sink_expr = prefix_expr
+        prefix_expr = "0"
+
+    if block_mask_buf is not None:
+        mkind: Literal[
+            "none", "causal", "sliding_window", "prefix_lm",
+            "sink_window", "doc_id", "block_mask_2d", "custom",
+        ] = "block_mask_2d"
+    elif doc_id_buf is not None:
+        mkind = "doc_id"
+    elif sink_expr != "0" and window_expr != "0":
+        mkind = "sink_window"
+    elif prefix_expr != "0" and causal:
+        mkind = "prefix_lm"
+    elif window_expr != "0":
+        mkind = "sliding_window"
+    elif causal:
+        mkind = "causal"
+    else:
+        mkind = "custom"
+
+    return BlockMaskScheduleDescriptor(
+        mask_kind=mkind,
+        q_var=q_var,
+        kv_var=kv_var,
+        q_bound=q_bound,
+        kv_bound=kv_bound,
+        two_phase_eligible=(mkind != "custom"),
+        causal=causal,
+        causal_offset_expr=causal_off,
+        window_expr=window_expr,
+        sink_expr=sink_expr,
+        prefix_len_expr=prefix_expr,
+        doc_id_buf=doc_id_buf,
+        block_mask_buf=block_mask_buf,
+        kv_min_buf=kv_min_buf,
+        kv_max_buf=kv_max_buf,
+        block_mask_q_tile=bm_q_tile,
+        block_mask_kv_tile=bm_kv_tile,
+        has_all_masked_guard=True,
+    )
+
+
+def _extract_epilogue_quant_descriptor(
+    tp: TypedProgram,
+    outer_pars: Sequence[ParStmt],
+    body: Sequence[Stmt],
+    folds: Sequence[Tuple[LetStmt, TileFoldExpr, MonoidInfo]],
+    shared_lhs_groups: Tuple[Tuple[str, ...], ...],
+) -> Optional[EpilogueQuantDescriptor]:
+    """Purely structural extraction of `P1-7` Pattern-2B online FP8 `amax` & requantisation epilogues."""
+    if not folds:
+        return None
+    has_max_fold = any("Max" in minfo.components and find_contracts_in_expr(f) for _lst, f, minfo in folds)
+    if not has_max_fold:
+        return None
+
+    # Identify FP8 output tensor(s) and scale / aux outputs purely by output param dtypes and store structure
+    fp8_outs: List[Tuple[str, str]] = []
+    other_outs: List[str] = []
+    for p in tp.program.outputs:
+        if p.dtype in ("f8e4m3", "f8e5m2"):
+            fp8_outs.append((p.name, p.dtype))
+        else:
+            other_outs.append(p.name)
+    if not fp8_outs:
+        return None
+
+    q_out_name, q_dtype = fp8_outs[0]
+    fp8_max = 448.0 if q_dtype == "f8e4m3" else 57344.0
+
+    # Detect scale output (written outside inner `par` or rank <= len(outer_pars)) vs aux outputs
+    scale_out: Optional[str] = None
+    aux_outs: List[str] = []
+    top_store_targets = {st.target for st in body if isinstance(st, StoreStmt)}
+    for nm in other_outs:
+        if nm in top_store_targets and scale_out is None:
+            scale_out = nm
+        else:
+            aux_outs.append(nm)
+
+    # Determine granularity: if fold bound is literal 128 or there are >= 2 outer pars with 2D scale [M, N_blks]
+    granularity: Literal["per_row", "block_1x128"] = "per_row"
+    block_size = 0
+    for _lst, f, minfo in folds:
+        if "Max" in minfo.components and find_contracts_in_expr(f):
+            if str(f.bound) == "128" or (scale_out is not None and len(tp.output_map[scale_out].shape) >= 2 and len(outer_pars) >= 2):
+                granularity = "block_1x128"
+                block_size = 128
+            break
+
+    # Detect scale_mode ("scale" vs "inv_scale") from let bindings
+    scale_mode: Literal["scale", "inv_scale"] = "scale"
+    eps_val = 1e-12
+    for st in body:
+        if isinstance(st, LetStmt) and isinstance(st.rhs, BinOp) and st.rhs.op == "/":
+            if isinstance(st.rhs.lhs, NumLit) and abs(float(st.rhs.lhs.value) - fp8_max) < 1.0:
+                scale_mode = "inv_scale"
+            if isinstance(st.rhs.lhs, BinOp) and st.rhs.lhs.op == "max":
+                if isinstance(st.rhs.lhs.rhs, NumLit):
+                    eps_val = float(st.rhs.lhs.rhs.value)
+            if isinstance(st.rhs.rhs, BinOp) and st.rhs.rhs.op == "max":
+                if isinstance(st.rhs.rhs.rhs, NumLit):
+                    eps_val = float(st.rhs.rhs.rhs.value)
+
+    return EpilogueQuantDescriptor(
+        quant_dtype=q_dtype,  # type: ignore[arg-type]
+        fp8_max=fp8_max,
+        granularity=granularity,
+        block_size=block_size,
+        quant_output=q_out_name,
+        scale_output=scale_out,
+        aux_outputs=tuple(aux_outs),
+        scale_mode=scale_mode,
+        dual_contract_shared_a=bool(shared_lhs_groups),
+        eps_value=eps_val,
+    )
+
+
 # ============================================================================
 # 3. Structural Classifier: TypedProgram -> TileProgramIR
 # ============================================================================
+
+def _unwrap_pars_with_pre_lets(stmts: Sequence[Stmt]) -> Tuple[Tuple[ParStmt, ...], Tuple[Stmt, ...], Tuple[LetStmt, ...]]:
+    """Unwrap nested `par` loops allowing pure scalar `let` bindings between `par` levels."""
+    pars: List[ParStmt] = []
+    pre_lets: List[LetStmt] = []
+    cur: Sequence[Stmt] = stmts
+    while cur:
+        if len(cur) == 1 and isinstance(cur[0], ParStmt):
+            pars.append(cur[0])
+            cur = cur[0].body
+            continue
+        if (
+            len(cur) >= 2
+            and isinstance(cur[-1], ParStmt)
+            and all(isinstance(s, LetStmt) and not isinstance(s.rhs, (TileFoldExpr, ScanFoldExpr)) for s in cur[:-1])
+        ):
+            for s in cur[:-1]:
+                assert isinstance(s, LetStmt)
+                pre_lets.append(s)
+            pars.append(cur[-1])
+            cur = cur[-1].body
+            continue
+        break
+    return tuple(pars), tuple(cur), tuple(pre_lets)
+
 
 def classify_tile_program(tp: TypedProgram) -> TileProgramIR:
     """Classify a typed parallel ML `BeanProgram` strictly from its AST structure."""
@@ -421,11 +1091,13 @@ def classify_tile_program(tp: TypedProgram) -> TileProgramIR:
             "Tile IR supports parallel ML BeanPrograms (not stateful algorithmic programs)"
         )
 
-    outer_pars, body = unwrap_perfect_pars(tp.program.body)
+    outer_pars, body, pre_lets = _unwrap_pars_with_pre_lets(tp.program.body)
     if not outer_pars:
         raise BeanCompileError(
             f"Program {tp.program.name!r} must have at least one outer `par` loop for tile lowering"
         )
+    if pre_lets:
+        body = pre_lets + body
 
     folds = find_folds_in_stmts(body, tp)
     body_contracts = find_contracts_in_stmts(body)
@@ -485,6 +1157,16 @@ def classify_tile_program(tp: TypedProgram) -> TileProgramIR:
     shared_lhs_groups = _derive_shared_groups(contract_layouts, "lhs")
     shared_rhs_groups = _derive_shared_groups(contract_layouts, "rhs")
 
+    let_env = _resolve_let_env(body)
+    gathers = _extract_gather_descriptors(tp, outer_pars, body, selected_contracts, let_env)
+    ragged = _extract_ragged_descriptor(tp, outer_pars, body, selected_contracts, let_env)
+    block_mask = _extract_block_mask_descriptor(tp, outer_pars, folds) if kind == "attention" else None
+    epilogue_quant = (
+        _extract_epilogue_quant_descriptor(tp, outer_pars, body, folds, shared_lhs_groups)
+        if kind == "streaming_contract_fold"
+        else None
+    )
+
     return TileProgramIR(
         kind=kind,
         typed_program=tp,
@@ -496,6 +1178,10 @@ def classify_tile_program(tp: TypedProgram) -> TileProgramIR:
         shared_lhs_groups=shared_lhs_groups,
         shared_rhs_groups=shared_rhs_groups,
         assumptions=assumptions,
+        gathers=gathers,
+        ragged=ragged,
+        block_mask=block_mask,
+        epilogue_quant=epilogue_quant,
     )
 
 
@@ -768,6 +1454,8 @@ def schedule_ir_to_tile_config(sched_ir: ScheduleIR, tile_ir: TileProgramIR) -> 
         "epilogue_fusion": str(fo.epilogue_fusion),
         "tma_enabled": bool(p.tma_enabled),
         "warp_specialised": bool(p.warp_specialised),
+        "dual_contract_fuse": int(getattr(sched_ir, "dual_contract_fuse", 0)),
+        "subwarp_threads": int(getattr(sched_ir, "subwarp_threads", 0)),
     }
 
 
@@ -794,6 +1482,9 @@ def tile_config_to_schedule_ir(
     epilogue_fusion = str(_cfg_lookup(raw, "epilogue_fusion", "none"))
     tma_enabled = bool(_cfg_lookup(raw, "tma_enabled", False))
     warp_specialised = bool(_cfg_lookup(raw, "warp_specialised", False))
+    dcf_raw = _cfg_lookup(raw, "dual_contract_fuse", 0)
+    dual_contract_fuse = (1 if dcf_raw.lower() in ("auto", "on", "1", "true") else 0) if isinstance(dcf_raw, str) else (1 if int(dcf_raw) != 0 else 0)
+    subwarp_threads = int(_cfg_lookup(raw, "subwarp_threads", 0))
 
     wave_size = 64 if target == "rocm" else (1 if target == "cpu" else 32)
     threads_per_cta = num_warps * wave_size
@@ -854,6 +1545,7 @@ def tile_config_to_schedule_ir(
     )
 
     prog_name = tile_ir.typed_program.program.name
+    shared_a_k = max((len(g) for g in tile_ir.shared_lhs_groups), default=1)
     return ScheduleIR(
         tiling=tiling,
         warp=warp,
@@ -866,6 +1558,8 @@ def tile_config_to_schedule_ir(
         target=target,
         name=f"{prog_name}_{tile_ir.kind}",
         schema_version="0.3",
+        dual_contract_fuse=dual_contract_fuse,
+        subwarp_threads=subwarp_threads,
         node_bindings={
             "program_name": prog_name,
             "tile_kind": tile_ir.kind,
@@ -875,12 +1569,18 @@ def tile_config_to_schedule_ir(
             "tile_block_size": block_size,
             "tile_threads_snapshot": threads_per_cta,
             "tile_ept_snapshot": elem_per_thread,
+            "num_contracts": len(tile_ir.contracts),
+            "shared_a_contract_count": shared_a_k,
         },
     )
 
 
 __all__ = [
+    "BlockMaskScheduleDescriptor",
     "ContractOperandLayout",
+    "EpilogueQuantDescriptor",
+    "GatherDescriptor",
+    "RaggedSegmentDescriptor",
     "TileClassKind",
     "TileProgramIR",
     "classify_tile_program",

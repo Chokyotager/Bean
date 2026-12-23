@@ -306,6 +306,8 @@ class ScheduleIR:
     target: str = "cuda"                 # "cuda" | "rocm" | "cpu"
     name: str = ""
     schema_version: str = "0.3"
+    dual_contract_fuse: int = 0          # P0-FixB: 0 (off) | 1 (fuse shared-A contracts into single loop)
+    subwarp_threads: int = 0             # P0-FixB: 0 (off) | 2 | 4 | 8 | 16 | 32
     node_bindings: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -314,6 +316,8 @@ class ScheduleIR:
             "name": self.name,
             "workload_family": self.workload_family,
             "target": self.target,
+            "dual_contract_fuse": int(self.dual_contract_fuse),
+            "subwarp_threads": int(self.subwarp_threads),
             "tiling": self.tiling.to_dict(),
             "warp": self.warp.to_dict(),
             "residency": self.residency.to_dict(),
@@ -338,6 +342,8 @@ class ScheduleIR:
             target=str(data.get("target", "cuda")),
             name=str(data.get("name", "")),
             schema_version=str(data.get("schema_version", "0.3")),
+            dual_contract_fuse=int(data.get("dual_contract_fuse", 0)),
+            subwarp_threads=int(data.get("subwarp_threads", 0)),
             node_bindings=dict(data.get("node_bindings", {})),
         )
 
@@ -360,6 +366,9 @@ class ScheduleIR:
         return from_legacy_schedule(typed, target, q_dict)
 
     def to_legacy_schedule_dict(self, typed: Any, target: str) -> Dict[str, Any]:
+        return to_legacy_schedule_dict(self, typed, target)
+
+    def to_legacy_schedule(self, typed: Any, target: str) -> Dict[str, Any]:
         return to_legacy_schedule_dict(self, typed, target)
 
 
@@ -502,6 +511,10 @@ def _strategy_field_value(sched_ir: ScheduleIR, fld: str) -> Any:
         return "smem_tree" if fo.sync_mode == "smem_tree" else "warp_shfl"
     if fld == "prefetch":
         return 1 if p.prefetch_regs else 0
+    if fld == "dual_contract_fuse":
+        return "auto" if int(sched_ir.dual_contract_fuse) != 0 else "off"
+    if fld == "subwarp_threads":
+        return int(sched_ir.subwarp_threads)
     return None
 
 
@@ -657,6 +670,28 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
         multigpu_overlap_chunks=int(prim.get("multigpu_overlap_chunks", 1)),
     )
 
+    # P0-FixB: Extract `dual_contract_fuse` (0|1) and `subwarp_threads` (0|2|4|8|16|32)
+    dcf_raw = prim.get("dual_contract_fuse", 0)
+    if isinstance(dcf_raw, str):
+        dcf_val = 1 if dcf_raw.lower() in ("auto", "on", "1", "true") else 0
+    else:
+        dcf_val = 1 if int(dcf_raw) != 0 else 0
+    sw_val = int(prim.get("subwarp_threads", 0))
+
+    # Inspect shared-A contract group count when `typed` is provided so `estimate_schedule_smem_bytes`
+    # matches `km.launch.dynamic_smem_bytes` byte-for-byte on dual-contract and sequential specs.
+    shared_a_k = 1
+    num_contracts_total = 0
+    try:
+        from bean_tile_ir import classify_tile_program
+        if typed is not None and hasattr(typed, "program"):
+            _tir_tmp = classify_tile_program(typed)
+            num_contracts_total = len(_tir_tmp.contracts)
+            if _tir_tmp.shared_lhs_groups:
+                shared_a_k = max(len(g) for g in _tir_tmp.shared_lhs_groups)
+    except Exception:
+        pass
+
     prog_name = getattr(getattr(typed, "program", None), "name", "")
     sched = ScheduleIR(
         tiling=tiling,
@@ -670,6 +705,8 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
         target=target,
         name=f"{prog_name}_legacy" if prog_name else "legacy_schedule",
         schema_version="0.3",
+        dual_contract_fuse=dcf_val,
+        subwarp_threads=sw_val,
         node_bindings={},
     )
 
@@ -685,6 +722,8 @@ def from_legacy_schedule(typed: Any, target: str, q_dict: Any) -> ScheduleIR:
         "legacy_keys": list(legacy_dict.keys()),
         "legacy_snapshot": dict(legacy_dict),
         "strategy_snapshot": strat_snap,
+        "num_contracts": num_contracts_total,
+        "shared_a_contract_count": shared_a_k,
     }
     return sched
 
@@ -1554,14 +1593,27 @@ class LegalityReport:
 def estimate_schedule_smem_bytes(
     sched_ir: ScheduleIR,
     problem_dims: Optional[Dict[str, int]] = None,
+    *,
+    num_fused_contracts: Optional[int] = None,
+    contract_shapes: Optional[Sequence[Tuple[int, int, int, int, int]]] = None,
 ) -> int:
-    """Estimate total shared memory / LDS footprint (bytes) required by a `ScheduleIR`."""
+    """Estimate total shared memory / LDS footprint (bytes) required by a `ScheduleIR`.
+
+    P0-FixB multi-contract parity:
+      - When `sched_ir.dual_contract_fuse == 1` on `k >= 2` shared-A contracts, computes
+        `stages * (bm * bk * elem_a + k * bk * bn * elem_b)` (e.g. 2-contract 128x64x32 BF16
+        at `stages=2` yields `2 * (8192 + 2*4096) = 32768 B`).
+      - When `sched_ir.dual_contract_fuse == 0` on sequential non-overlapping contracts
+        (`contract_shapes` of `(bm, bn, bk, elem_a, elem_b)`), takes `max_i` over sequential
+        live ranges rather than summing disjoint regions.
+    """
     t = sched_ir.tiling
     w = sched_ir.warp
     r = sched_ir.residency
     v = sched_ir.vectorisation
     p = sched_ir.pipeline
     fo = sched_ir.fusion_order
+    nb = sched_ir.node_bindings or {}
     fam = (sched_ir.workload_family or "generic").lower()
 
     if sched_ir.target == "cpu":
@@ -1581,14 +1633,34 @@ def estimate_schedule_smem_bytes(
             or ins.fp8_epilogue_mode.startswith("fp8_")
             or int(p.fp8_pipe_stages) > 1
         )
+        # Resolve effective fused shared-A contract multiplicity `k_fused`
+        if int(sched_ir.dual_contract_fuse) != 0:
+            if num_fused_contracts is not None:
+                k_fused = max(1, int(num_fused_contracts))
+            else:
+                k_nb = int(nb.get("shared_a_contract_count", 0) or 0)
+                k_fused = max(2, k_nb) if k_nb != 1 else 2
+        else:
+            k_fused = 1
+
         if is_fp8_tile:
             fp8_stages = max(stages, int(p.fp8_pipe_stages))
-            ab_bytes = fp8_stages * (bm * bk + bk * bn) * 1
+            if k_fused >= 2:
+                ab_bytes = fp8_stages * (bm * bk + k_fused * bk * bn) * 1
+            elif contract_shapes:
+                ab_bytes = max(fp8_stages * (cbm * cbk * cea + cbk * cbn * ceb) for cbm, cbn, cbk, cea, ceb in contract_shapes)
+            else:
+                ab_bytes = fp8_stages * (bm * bk + bk * bn) * 1
             fp8_ep = (bm * bn) if ins.fp8_epilogue_mode.startswith("fp8_") else 0
             amax_slot = 128 if ins.fp8_epilogue_mode.endswith("dynamic_amax") else 0
             total_gemm = max(ab_bytes, fp8_ep) + amax_slot
         else:
-            ab_bytes = stages * (bm * bk + bk * bn) * elem_b
+            if k_fused >= 2:
+                ab_bytes = stages * (bm * bk * elem_b + k_fused * bk * bn * elem_b)
+            elif contract_shapes:
+                ab_bytes = max(stages * (cbm * cbk * cea + cbk * cbn * ceb) for cbm, cbn, cbk, cea, ceb in contract_shapes)
+            else:
+                ab_bytes = stages * (bm * bk + bk * bn) * elem_b
             ep_bytes = (bm * bn * elem_b) if (v.packed_epilogue or fo.epilogue_fusion == "smem_vec") else 0
             if r.buffer_reuse == "epilogue_alias":
                 total_gemm = max(ab_bytes, ep_bytes)

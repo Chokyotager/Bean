@@ -294,14 +294,56 @@ class BeanProgram:
     def is_algorithmic(self) -> bool:
         if self.states or self.oracles:
             return True
-        def has_alg(stmts: List[Stmt]) -> bool:
+        def has_for(stmts: List[Stmt]) -> bool:
             for s in stmts:
-                if isinstance(s, (ForStmt, IfStmt)):
+                if isinstance(s, ForStmt):
                     return True
-                if isinstance(s, ParStmt) and has_alg(s.body):
+                if isinstance(s, ParStmt) and has_for(s.body):
+                    return True
+                if isinstance(s, IfStmt) and (has_for(s.then_body) or has_for(s.else_body)):
                     return True
             return False
-        return has_alg(self.body)
+        def has_if(stmts: List[Stmt]) -> bool:
+            for s in stmts:
+                if isinstance(s, IfStmt):
+                    return True
+                if isinstance(s, ParStmt) and has_if(s.body):
+                    return True
+            return False
+        def has_contract_expr(e: Expr) -> bool:
+            if isinstance(e, ContractExpr):
+                return True
+            if isinstance(e, BinOp):
+                return has_contract_expr(e.lhs) or has_contract_expr(e.rhs)
+            if isinstance(e, UnaryOp):
+                return has_contract_expr(e.arg)
+            if isinstance(e, MaskExpr):
+                return has_contract_expr(e.cond) or has_contract_expr(e.true_val) or has_contract_expr(e.false_val)
+            if isinstance(e, ClampExpr):
+                return has_contract_expr(e.expr) or has_contract_expr(e.lo) or has_contract_expr(e.hi)
+            if isinstance(e, LetExpr):
+                return any(has_contract_expr(st.rhs) for st in e.stmts) or has_contract_expr(e.result)
+            if isinstance(e, TupleExpr):
+                return any(has_contract_expr(el) for el in e.elems)
+            if isinstance(e, TileFoldExpr):
+                return has_contract_stmts(e.body_stmts) or has_contract_expr(e.result)
+            return False
+        def has_contract_stmts(stmts: List[Stmt]) -> bool:
+            for s in stmts:
+                if isinstance(s, (LetStmt, StoreStmt)) and has_contract_expr(s.rhs):
+                    return True
+                if isinstance(s, ParStmt) and has_contract_stmts(s.body):
+                    return True
+                if isinstance(s, IfStmt) and (has_contract_stmts(s.then_body) or has_contract_stmts(s.else_body)):
+                    return True
+            return False
+        if has_for(self.body):
+            return True
+        if has_if(self.body):
+            if has_contract_stmts(self.body):
+                return False
+            return True
+        return False
 
 
 # ============================================================================

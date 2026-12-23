@@ -2947,8 +2947,10 @@ def encode_bean_to_gbean_v2(
             ):
                 allow_f = e.op == "floordiv"
                 # Detect `floordiv(idx:D, k>=1)` which has type `idx:D` in Bean's type system!
+                # Skip wrapping in a redundant `safe_idx` when the caller already requests the `i` bank
+                # (e.g., `clamp_idx(floordiv(q, 64), Q_blks)`).
                 fdiv_idx_dim: Optional[str] = None
-                if e.op == "floordiv" and _is_int_lit_i32(e.rhs) and int(e.rhs.value) >= 1:
+                if e.op == "floordiv" and prefer_bank != "i" and _is_int_lit_i32(e.rhs) and int(e.rhs.value) >= 1:
                     bk_l, sl_l, ex_l = encode_expr(e.lhs, cur_env)
                     if bk_l == "idx":
                         fdiv_idx_dim = ex_l[0] if isinstance(ex_l, tuple) else ex_l

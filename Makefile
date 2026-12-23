@@ -95,6 +95,7 @@ test: runtime lean_core
 	python3 tests/test_v04_p4_validation_and_sanitizer.py
 	python3 tests/test_v04_audit_36dda71_regressions.py
 	python3 tests/test_v05_p0_foundations.py
+	python3 tests/test_v05_p1_sparse_ragged_fp8.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py

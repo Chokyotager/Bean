@@ -545,6 +545,81 @@ def _invert_pred_ast(e: Expr) -> Optional[Expr]:
     return None
 
 
+def _aff_neg(a: Optional[SymAff]) -> Optional[SymAff]:
+    if a is None:
+        return None
+    if a.kind == "const":
+        return None if a.val == 0 else SymAff("const", val=-a.val)
+    if a.kind == "neg":
+        return a.lhs
+    return SymAff("neg", lhs=a)
+
+
+def _aff_add(a: Optional[SymAff], b: Optional[SymAff]) -> Optional[SymAff]:
+    if a is None or (a.kind == "const" and a.val == 0):
+        return b
+    if b is None or (b.kind == "const" and b.val == 0):
+        return a
+    if a.kind == "const" and b.kind == "const":
+        v = a.val + b.val
+        return None if v == 0 else SymAff("const", val=v)
+    if b.kind == "neg" and b.lhs is not None:
+        return SymAff("sub", lhs=a, rhs=b.lhs)
+    if b.kind == "const" and b.val < 0:
+        return SymAff("sub", lhs=a, rhs=SymAff("const", val=-b.val))
+    return SymAff("add", lhs=a, rhs=b)
+
+
+def _aff_sub(a: Optional[SymAff], b: Optional[SymAff]) -> Optional[SymAff]:
+    if b is None or (b.kind == "const" and b.val == 0):
+        return a
+    if a is None or (a.kind == "const" and a.val == 0):
+        return _aff_neg(b)
+    if a.kind == "const" and b.kind == "const":
+        v = a.val - b.val
+        return None if v == 0 else SymAff("const", val=v)
+    if b.kind == "neg" and b.lhs is not None:
+        return _aff_add(a, b.lhs)
+    if b.kind == "const" and b.val < 0:
+        return SymAff("add", lhs=a, rhs=SymAff("const", val=-b.val))
+    return SymAff("sub", lhs=a, rhs=b)
+
+
+def _decompose_linear_in_var(
+    expr: Expr, target_var: str, allowed_int_vars: Set[str]
+) -> Optional[Tuple[int, Optional[SymAff]]]:
+    """Decompose `expr` into `coeff * target_var + rest_aff`, where `rest_aff` is free of `target_var`.
+
+    Supports arbitrary affine combinations like `kv`, `kv + k`, `kv - q`, `q - kv`, `q - W`,
+    `(q + off) - kv`, etc. Returns `None` if non-affine or uses disallowed variables/loads.
+    """
+    if isinstance(expr, NumLit) and math.isfinite(expr.value) and expr.value == int(expr.value):
+        v = int(expr.value)
+        return (0, None if v == 0 else SymAff("const", val=v))
+    if isinstance(expr, VarRef):
+        if expr.name == target_var:
+            return (1, None)
+        if expr.name in allowed_int_vars:
+            return (0, SymAff("var", name=expr.name))
+        return None
+    if isinstance(expr, UnaryOp) and expr.op == "i32":
+        return _decompose_linear_in_var(expr.arg, target_var, allowed_int_vars)
+    if isinstance(expr, UnaryOp) and expr.op == "-":
+        inner = _decompose_linear_in_var(expr.arg, target_var, allowed_int_vars)
+        if inner is None:
+            return None
+        return (-inner[0], _aff_neg(inner[1]))
+    if isinstance(expr, BinOp) and expr.op in ("+", "-"):
+        ld = _decompose_linear_in_var(expr.lhs, target_var, allowed_int_vars)
+        rd = _decompose_linear_in_var(expr.rhs, target_var, allowed_int_vars)
+        if ld is None or rd is None:
+            return None
+        if expr.op == "+":
+            return (ld[0] + rd[0], _aff_add(ld[1], rd[1]))
+        return (ld[0] - rd[0], _aff_sub(ld[1], rd[1]))
+    return None
+
+
 def _parse_sym_pred(
     cond: Expr, fold_var: str, allowed_int_vars: Set[str]
 ) -> Tuple[SymPred, Optional[Expr]]:
@@ -553,6 +628,10 @@ def _parse_sym_pred(
     For disjunctions like `causal == 0 || kv <= q`, where one branch is invariant in `fold_var`
     (a runtime flag) and the other branch yields a non-trivial affine interval, returns the
     tight `SymPred` (`kv <= q`) paired with `runtime_full_guard = (causal == 0)`.
+
+    Handles general affine inequalities including prefix-LM (`kv <= q + off || kv < prefix_len`),
+    streaming sink + window (`kv < sink_k || (q - W < kv && kv <= q)` and `q - kv < W`),
+    and arbitrary linear rearrangements (`kv - q <= off`, `q + off >= kv`, etc.).
     """
     # Constant comparison folding
     if isinstance(cond, BinOp) and cond.op in ("==", "!=", "<", "<=", ">", ">="):
@@ -603,46 +682,42 @@ def _parse_sym_pred(
         return (SymPred("or", a=pa, b=pb), None)
 
     if isinstance(cond, BinOp) and cond.op in ("<=", "<", ">=", ">", "=="):
-        # Canonicalize `fold_var OP aff` or `aff OP fold_var`
-        # Also handle `fold_var + c OP aff` -> `fold_var OP aff - c`!
-        def _split_var_side(expr: Expr) -> Optional[int]:
-            """If `expr` is `fold_var + k` or `fold_var - k`, return `k`, else None."""
-            if isinstance(expr, VarRef) and expr.name == fold_var:
-                return 0
-            if isinstance(expr, BinOp) and expr.op in ("+", "-"):
-                if isinstance(expr.lhs, VarRef) and expr.lhs.name == fold_var and isinstance(expr.rhs, NumLit) and expr.rhs.value == int(expr.rhs.value):
-                    k = int(expr.rhs.value)
-                    return k if expr.op == "+" else -k
-                if expr.op == "+" and isinstance(expr.rhs, VarRef) and expr.rhs.name == fold_var and isinstance(expr.lhs, NumLit) and expr.lhs.value == int(expr.lhs.value):
-                    return int(expr.lhs.value)
-            return None
-
-        def _shift_aff(a: SymAff, shift: int) -> SymAff:
-            if shift == 0:
-                return a
-            if a.kind == "const":
-                return SymAff("const", val=a.val - shift)
-            if shift > 0:
-                return SymAff("sub", lhs=a, rhs=SymAff("const", val=shift))
-            return SymAff("add", lhs=a, rhs=SymAff("const", val=-shift))
-
-        l_shift = _split_var_side(cond.lhs)
-        if l_shift is not None:
-            ra = _parse_sym_aff(cond.rhs, fold_var, allowed_int_vars)
-            if ra is not None:
-                eff = _shift_aff(ra, l_shift)
+        # General affine linear canonicalization:
+        # `lhs OP rhs` with `lhs = c_l * fold_var + r_l`, `rhs = c_r * fold_var + r_r`
+        # => `(c_l - c_r) * fold_var OP (r_r - r_l)`.
+        ld = _decompose_linear_in_var(cond.lhs, fold_var, allowed_int_vars)
+        rd = _decompose_linear_in_var(cond.rhs, fold_var, allowed_int_vars)
+        if ld is not None and rd is not None:
+            # Keep Pattern-1 Lean IntervalSkip 1-to-1 compatible: only positive-side `fold_var`
+            # (`fold_var + c OP aff` or `aff OP fold_var + c`) lowers to Lean SymPred intervals;
+            # negative-side `t - k >= 0` (e.g. causal_conv1d) is left intact for KernelValidator.
+            if ld[0] == 1 and rd[0] == 0:
+                eff = _aff_sub(rd[1], ld[1])
+                if eff is None:
+                    eff = SymAff("const", val=0)
                 kind_map = {"<=": "varLe", "<": "varLt", ">=": "varGe", ">": "varGt", "==": "varEq"}
                 return (SymPred(kind_map[cond.op], aff=eff), None)
-
-        r_shift = _split_var_side(cond.rhs)
-        if r_shift is not None:
-            la = _parse_sym_aff(cond.lhs, fold_var, allowed_int_vars)
-            if la is not None:
-                eff = _shift_aff(la, r_shift)
+            if ld[0] == 0 and rd[0] == 1:
+                eff = _aff_sub(ld[1], rd[1])
+                if eff is None:
+                    eff = SymAff("const", val=0)
                 flip_map = {"<=": "varGe", "<": "varGt", ">=": "varLe", ">": "varLt", "==": "varEq"}
                 return (SymPred(flip_map[cond.op], aff=eff), None)
 
     return (SymPred("opaque"), None)
+
+
+def _simplify_max_bound(a: SymBound, b: SymBound, bnd: SymBound) -> SymBound:
+    """Simplify `max(a, b)` factoring common upper clamp `min(bnd, x)` -> `min(bnd, max(x, y))`."""
+    if a == b:
+        return a
+    if a == bnd or b == bnd:
+        return bnd
+    if a.kind == "min" and b.kind == "min":
+        if a.a == bnd and b.a == bnd and a.b is not None and b.b is not None:
+            inner = a.b if a.b == b.b else SymBound("max", a=a.b, b=b.b)
+            return SymBound("min", a=bnd, b=inner)
+    return SymBound("max", a=a, b=b)
 
 
 def extract_pred_interval(bound_sym: str, p: SymPred) -> SymInterval:
@@ -693,7 +768,7 @@ def extract_pred_interval(bound_sym: str, p: SymPred) -> SymInterval:
         if ia == SymInterval(zero, bnd) or ib == SymInterval(zero, bnd):
             return SymInterval(zero, bnd)
         lo = zero if (ia.lo == zero or ib.lo == zero) else SymBound("min", a=ia.lo, b=ib.lo)
-        hi = bnd if (ia.hi == bnd or ib.hi == bnd) else SymBound("max", a=ia.hi, b=ib.hi)
+        hi = _simplify_max_bound(ia.hi, ib.hi, bnd)
         return SymInterval(lo, hi)
     return SymInterval(zero, bnd)
 
@@ -782,9 +857,21 @@ def extract_pred_union(bound_sym: str, p: SymPred) -> Tuple[SymInterval, ...]:
             ub = _rec(pr.b)
             if full in ua or full in ub:
                 return [full]
+            # Coalesce intervals sharing the exact same lower bound (e.g. Prefix-LM
+            # `[0, min(M, q + off + 1))` U `[0, min(M, prefix_len))` ->
+            # `[0, min(M, max(q + off + 1, prefix_len)))`), while preserving genuinely
+            # distinct-start disjoint unions (e.g. streaming sink `[0, S)` U window `[q-W+1, q+1)`).
             out: List[SymInterval] = []
             for iv in ua + ub:
-                if iv != empty and iv not in out:
+                if iv == empty:
+                    continue
+                merged = False
+                for idx, ex in enumerate(out):
+                    if ex.lo == iv.lo:
+                        out[idx] = SymInterval(ex.lo, _simplify_max_bound(ex.hi, iv.hi, bnd))
+                        merged = True
+                        break
+                if not merged:
                     out.append(iv)
             return out
         if pr.kind == "and":
@@ -828,6 +915,14 @@ def _subst_fold_lets(e: Expr, let_map: Dict[str, Expr]) -> Expr:
         return LetExpr(new_stmts, _subst_fold_lets(e.result, lm))
     if isinstance(e, TupleExpr):
         return TupleExpr([_subst_fold_lets(el, let_map) for el in e.elems])
+    if isinstance(e, IndexExpr):
+        return IndexExpr(
+            e.tensor,
+            [_subst_fold_lets(ix, let_map) if ix is not None else None for ix in e.indices],
+            transposed=e.transposed,
+        )
+    if isinstance(e, SafeIdxExpr):
+        return SafeIdxExpr(e.op, _subst_fold_lets(e.expr, let_map), e.bound_dim)
     return e
 
 
@@ -980,6 +1075,605 @@ def extract_fold_active_interval(
     if not plan.is_nontrivial:
         return None
     return plan
+
+
+# Alias for callers referencing `extract_fold_skip_plan`
+extract_fold_skip_plan = extract_fold_active_interval
+
+
+# ============================================================================
+# 4. Generalised 2D Block-Mask & Packed-Sequence / Prefix-LM Analysis (P1-6)
+#    (ZERO operator-name or tensor-name hardcoding — pure AST structural analysis)
+# ============================================================================
+
+@dataclass(frozen=True)
+class DocIdMaskInfo:
+    """Detected packed-sequence / document-ID equality mask `T[..., q, ...] == T[..., kv, ...]`."""
+
+    tensor_name: str
+    q_axis: int
+    kv_axis: int
+    batch_axis: Optional[int] = None
+    head_axis: Optional[int] = None
+    dtype: str = "i32"
+
+
+@dataclass(frozen=True)
+class BlockBoundsBufferInfo:
+    """Detected per-Q-block KV bounds buffer `(min_buf[q_blk], max_buf[q_blk])`."""
+
+    min_tensor: Optional[str] = None
+    max_tensor: Optional[str] = None
+    q_block_size: Optional[int] = None
+    kv_block_size: Optional[int] = None
+    max_inclusive: bool = False
+    in_tile_units: bool = False
+    batch_axis: Optional[int] = None
+    head_axis: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class BlockMask2DInfo:
+    """Detected 2D block-mask bitmap `T[..., q_blk, kv_blk]` (`0=skip, 1=partial, 2=full`)."""
+
+    tensor_name: str
+    q_axis: int
+    kv_axis: int
+    batch_axis: Optional[int] = None
+    head_axis: Optional[int] = None
+    q_block_size: Optional[int] = None
+    kv_block_size: Optional[int] = None
+    dtype: str = "i32"
+
+
+@dataclass(frozen=True)
+class BlockMaskPlan:
+    """Unified structural 2D block-mask & IntervalSkip plan extracted from a `TileFoldExpr`."""
+
+    fold_node_id: str
+    fold_var: str
+    q_var: str
+    bound_sym: str
+    mask_kind: str  # 'none' | 'causal' | 'prefix_lm' | 'window' | 'sink_window' | 'doc_id' | 'doc_id_causal' | 'block_bounds' | 'block_mask_2d' | 'composite'
+    skip_plan: Optional[FoldSkipPlan] = None
+    is_causal: bool = False
+    causal_offset: Optional[SymAff] = None
+    prefix_len: Optional[SymAff] = None
+    window_size: Optional[SymAff] = None
+    sink_len: Optional[SymAff] = None
+    doc_id: Optional[DocIdMaskInfo] = None
+    block_bounds: Optional[BlockBoundsBufferInfo] = None
+    block_mask_2d: Optional[BlockMask2DInfo] = None
+    has_opaque_element_mask: bool = False
+    active_intervals: Tuple[SymInterval, ...] = ()
+    runtime_full_guard: Optional[Expr] = None
+
+
+def _unwrap_safe_idx(e: Expr) -> Expr:
+    while isinstance(e, SafeIdxExpr):
+        e = e.expr
+    return e
+
+
+def _extract_block_div_var(e: Expr, target_var: str) -> Tuple[bool, Optional[int]]:
+    """Check if `e` references `target_var`, and if it is `floordiv(target_var, K)` return `(True, K)`."""
+    u = _unwrap_safe_idx(e)
+    if isinstance(u, VarRef) and u.name == target_var:
+        return (True, None)
+    if isinstance(u, BinOp) and u.op in ("floordiv", "/") and isinstance(u.rhs, NumLit):
+        if u.rhs.value == int(u.rhs.value) and int(u.rhs.value) > 0:
+            inner = _unwrap_safe_idx(u.lhs)
+            if isinstance(inner, VarRef) and inner.name == target_var:
+                return (True, int(u.rhs.value))
+    if _expr_contains_var(u, target_var):
+        return (True, None)
+    return (False, None)
+
+
+def _split_sym_aff_wrt_var(aff: SymAff, var_name: str) -> Optional[Tuple[int, Optional[SymAff]]]:
+    """Decompose `SymAff` as `coeff * var_name + rest`."""
+    if aff.kind == "const":
+        return (0, None if aff.val == 0 else aff)
+    if aff.kind == "var":
+        if aff.name == var_name:
+            return (1, None)
+        return (0, aff)
+    if aff.kind == "neg":
+        assert aff.lhs is not None
+        inner = _split_sym_aff_wrt_var(aff.lhs, var_name)
+        return None if inner is None else (-inner[0], _aff_neg(inner[1]))
+    if aff.kind in ("add", "sub"):
+        assert aff.lhs is not None and aff.rhs is not None
+        la = _split_sym_aff_wrt_var(aff.lhs, var_name)
+        ra = _split_sym_aff_wrt_var(aff.rhs, var_name)
+        if la is None or ra is None:
+            return None
+        if aff.kind == "add":
+            return (la[0] + ra[0], _aff_add(la[1], ra[1]))
+        return (la[0] - ra[0], _aff_sub(la[1], ra[1]))
+    return None
+
+
+def _analyze_affine_mask_structure(
+    pred: SymPred, q_var: str
+) -> Tuple[bool, Optional[SymAff], Optional[SymAff], Optional[SymAff], Optional[SymAff]]:
+    """Extract `(is_causal, causal_offset, prefix_len, window_size, sink_len)` purely from `SymPred`."""
+    is_causal = False
+    causal_offset: Optional[SymAff] = None
+    prefix_len: Optional[SymAff] = None
+    window_size: Optional[SymAff] = None
+    sink_len: Optional[SymAff] = None
+
+    def _branch_bounds(p: SymPred) -> Tuple[Optional[SymAff], Optional[SymAff], bool, bool]:
+        """Return `(causal_off_if_upper, win_dist_if_lower, has_q_upper, has_q_lower)` for a conjunctive branch."""
+        c_off: Optional[SymAff] = None
+        w_dist: Optional[SymAff] = None
+        has_q_hi = False
+        has_q_lo = False
+        stack = [p]
+        while stack:
+            cur = stack.pop()
+            if cur.kind == "and" and cur.a is not None and cur.b is not None:
+                stack.append(cur.a)
+                stack.append(cur.b)
+            elif cur.kind in ("varLe", "varLt") and cur.aff is not None and q_var in cur.aff.free_vars():
+                sp = _split_sym_aff_wrt_var(cur.aff, q_var)
+                if sp is not None and sp[0] == 1:
+                    has_q_hi = True
+                    off = sp[1]
+                    if cur.kind == "varLt":
+                        off = _aff_sub(off, SymAff("const", val=1))
+                    c_off = off if off is not None else SymAff("const", val=0)
+            elif cur.kind in ("varGe", "varGt") and cur.aff is not None and q_var in cur.aff.free_vars():
+                sp = _split_sym_aff_wrt_var(cur.aff, q_var)
+                if sp is not None and sp[0] == 1:
+                    has_q_lo = True
+                    # `kv > q - W` => `aff = q - W`, `sp[1] = -W` => `W = -sp[1]`
+                    # `kv >= q - W` => `aff = q - W`, `sp[1] = -W` => window span = `-sp[1] + 1`
+                    w_base = _aff_neg(sp[1])
+                    if cur.kind == "varGe":
+                        w_base = _aff_add(w_base, SymAff("const", val=1))
+                    w_dist = w_base if w_base is not None else SymAff("const", val=0)
+        return c_off, w_dist, has_q_hi, has_q_lo
+
+    def _q_indep_upper(p: SymPred) -> Optional[SymAff]:
+        """If `p` is a `q_var`-independent upper bound `kv < P` or `kv <= P - 1`, return `P`."""
+        if p.kind == "varLt" and p.aff is not None and q_var not in p.aff.free_vars():
+            return p.aff
+        if p.kind == "varLe" and p.aff is not None and q_var not in p.aff.free_vars():
+            return _aff_add(p.aff, SymAff("const", val=1)) or SymAff("const", val=0)
+        return None
+
+    def _collect_or_branches(p: SymPred) -> List[SymPred]:
+        if p.kind == "or" and p.a is not None and p.b is not None:
+            return _collect_or_branches(p.a) + _collect_or_branches(p.b)
+        return [p]
+
+    # Top-level conjunctions: inspect each conjunct (which may itself be an `or` like prefix-LM or sink+window)
+    conjuncts: List[SymPred] = []
+    c_stack = [pred]
+    while c_stack:
+        cur = c_stack.pop()
+        if cur.kind == "and" and cur.a is not None and cur.b is not None:
+            c_stack.append(cur.b)
+            c_stack.append(cur.a)
+        else:
+            conjuncts.append(cur)
+
+    for cj in conjuncts:
+        branches = _collect_or_branches(cj)
+        if len(branches) == 1:
+            c_off, w_dist, has_q_hi, has_q_lo = _branch_bounds(branches[0])
+            if has_q_hi:
+                is_causal = True
+                causal_offset = c_off
+            if has_q_lo:
+                window_size = w_dist
+        else:
+            q_indep_ups: List[SymAff] = []
+            br_has_lo = False
+            br_has_hi = False
+            for br in branches:
+                up = _q_indep_upper(br)
+                if up is not None:
+                    q_indep_ups.append(up)
+                    continue
+                c_off, w_dist, has_q_hi, has_q_lo = _branch_bounds(br)
+                if has_q_hi:
+                    is_causal = True
+                    br_has_hi = True
+                    causal_offset = c_off
+                if has_q_lo:
+                    br_has_lo = True
+                    window_size = w_dist
+            for up in q_indep_ups:
+                if br_has_lo:
+                    # Disjunction with a windowed branch (has lower bound): streaming sink!
+                    sink_len = up
+                elif br_has_hi:
+                    # Disjunction with a causal-only branch (no lower bound): Prefix-LM!
+                    prefix_len = up
+
+    # Adjust window_size if causal_offset != 0 and window was expressed relative to `q + off`
+    if window_size is not None and causal_offset is not None and causal_offset != SymAff("const", val=0):
+        # For `kv > q + off - W`: `sp[1] = off - W`, so `w_dist = W - off`; adding `off` recovers `W`.
+        w_adj = _aff_add(window_size, causal_offset)
+        if w_adj is not None:
+            window_size = w_adj
+
+    return is_causal, causal_offset, prefix_len, window_size, sink_len
+
+
+def _extract_mask_conds_from_fold(
+    fold: TileFoldExpr, minfo: Optional[MonoidInfo], let_map: Dict[str, Expr]
+) -> List[Expr]:
+    """Extract all top-level guard conditions from a `TileFoldExpr` (supporting `absent`, `0.0`, and `-1e30`)."""
+    res = _subst_fold_lets(fold.result, let_map)
+    cands: List[Expr] = []
+    if isinstance(res, MaskExpr):
+        cands.append(res)
+    elif isinstance(res, TupleExpr):
+        for el in res.elems:
+            u = el.arg if (isinstance(el, UnaryOp) and el.op == "lift_lse") else el
+            if isinstance(u, MaskExpr):
+                cands.append(u)
+    elif isinstance(res, BinOp) and res.op in ("*", "scale"):
+        if isinstance(res.lhs, MaskExpr):
+            cands.append(res.lhs)
+        if isinstance(res.rhs, MaskExpr):
+            cands.append(res.rhs)
+
+    def _is_sentinel_or_neutral(e: Expr) -> bool:
+        if isinstance(e, AbsentExpr):
+            return True
+        if isinstance(e, NumLit) and math.isfinite(e.value) and (e.value == 0.0 or e.value <= -1e20):
+            return True
+        if isinstance(e, UnaryOp) and e.op == "-" and isinstance(e.arg, NumLit) and e.arg.value >= 1e20:
+            return True
+        return False
+
+    conds: List[Expr] = []
+    for me in cands:
+        assert isinstance(me, MaskExpr)
+        if _is_sentinel_or_neutral(me.false_val):
+            conds.append(me.cond)
+        elif _is_sentinel_or_neutral(me.true_val):
+            inv = _invert_pred_ast(me.cond)
+            if inv is not None:
+                conds.append(inv)
+    return conds
+
+
+def extract_block_mask_plan(
+    tp: TypedProgram,
+    fold: TileFoldExpr,
+    q_var: str,
+    outer_int_vars: Optional[Sequence[str]] = None,
+) -> BlockMaskPlan:
+    """Generically extract a 2D Block-Mask & IntervalSkip plan from `fold` with ZERO name hardcoding.
+
+    Recognises and structures:
+      - Prefix-LM masks (`kv <= q || kv < prefix_len`, `kv <= q + off || kv < prefix_len`)
+      - Streaming sink + sliding-window masks (`kv < sink_k || (q - W < kv && kv <= q)`)
+      - Document / packed-sequence ID masks (`doc_id[q] == doc_id[kv]`, with optional `&& kv <= q`)
+      - Per-Q-block bounds buffers `(kv_block_min[q_blk], kv_block_max[q_blk])`
+      - 2D block-mask bitmaps `block_mask[q_blk, kv_blk]` (`0=skip, 1=partial, 2=full`)
+      - Arbitrary compositions thereof (e.g. `doc_id && causal`, `block_mask_2d && causal`, etc.).
+    """
+    from bean_ast import ForStmt, IfStmt, ParStmt
+
+    # Locate enclosing loop vars and outer `let` bindings for `fold`
+    found_outer_vars: List[str] = []
+    outer_lets: Dict[str, Expr] = {}
+    found_fold = False
+
+    def _locate(stmts: Sequence[object], ovars: List[str], olets: Dict[str, Expr]) -> None:
+        nonlocal found_outer_vars, outer_lets, found_fold
+        if found_fold:
+            return
+        local_lets = dict(olets)
+        for st in stmts:
+            if found_fold:
+                return
+            if isinstance(st, (ParStmt, ForStmt)):
+                _locate(st.body, ovars + [st.var], local_lets)
+            elif isinstance(st, IfStmt):
+                _locate(st.then_body, ovars, local_lets)
+                _locate(st.else_body, ovars, local_lets)
+            elif isinstance(st, LetStmt):
+                if isinstance(st.rhs, TileFoldExpr) and (
+                    st.rhs is fold or st.rhs.node_id == fold.node_id
+                ):
+                    found_outer_vars = list(ovars)
+                    outer_lets = dict(local_lets)
+                    found_fold = True
+                    return
+                if len(st.targets) == 1:
+                    local_lets[st.targets[0]] = st.rhs
+
+    _locate(tp.program.body, [], {})
+
+    eff_outer_vars: List[str] = list(outer_int_vars) if outer_int_vars is not None else list(found_outer_vars)
+    if q_var and q_var not in eff_outer_vars:
+        eff_outer_vars.append(q_var)
+
+    # Identify batch/head outer vars (par vars enclosing q_var)
+    q_pos = eff_outer_vars.index(q_var) if q_var in eff_outer_vars else len(eff_outer_vars)
+    head_vars: Set[str] = {eff_outer_vars[q_pos - 1]} if q_pos >= 1 else set()
+    batch_vars: Set[str] = set(eff_outer_vars[: max(0, q_pos - 1)])
+
+    # Merge outer & fold-local lets
+    full_lets: Dict[str, Expr] = dict(outer_lets)
+    for bst in fold.body_stmts:
+        if isinstance(bst, LetStmt) and len(bst.targets) == 1:
+            full_lets[bst.targets[0]] = bst.rhs
+
+    minfo = tp.monoids.get(fold.node_id)
+    skip_plan: Optional[FoldSkipPlan] = None
+    if minfo is not None:
+        skip_plan = extract_fold_active_interval(fold, minfo, tp, eff_outer_vars)
+
+    allowed_ints: Set[str] = (
+        set(eff_outer_vars)
+        | set(tp.dims)
+        | {p.name for p in tp.program.inputs if not p.shape and p.dtype == "i32"}
+    )
+    allowed_ints.discard(fold.var)
+
+    conds = _extract_mask_conds_from_fold(fold, minfo, full_lets)
+    if not conds:
+        return BlockMaskPlan(
+            fold_node_id=fold.node_id,
+            fold_var=fold.var,
+            q_var=q_var,
+            bound_sym=fold.bound,
+            mask_kind="none",
+            skip_plan=skip_plan,
+        )
+
+    combined_cond: Expr = conds[0]
+    for c in conds[1:]:
+        if c != combined_cond:
+            combined_cond = BinOp("||", combined_cond, c)
+
+    sym_pred, rt_guard = _parse_sym_pred(combined_cond, fold.var, allowed_ints)
+    is_causal, causal_offset, prefix_len, window_size, sink_len = _analyze_affine_mask_structure(
+        sym_pred, q_var
+    )
+
+    kv_var = fold.var
+    doc_info: Optional[DocIdMaskInfo] = None
+    bb_min_tensor: Optional[str] = None
+    bb_max_tensor: Optional[str] = None
+    bb_q_blk_sz: Optional[int] = None
+    bb_kv_blk_sz: Optional[int] = None
+    bb_max_inc = False
+    bb_in_tiles = False
+    bb_batch_ax: Optional[int] = None
+    bb_head_ax: Optional[int] = None
+    bm2d_info: Optional[BlockMask2DInfo] = None
+    has_opaque_elem_mask = False
+
+    def _axis_roles(ix_exprs: Sequence[Optional[Expr]]) -> Tuple[Optional[int], Optional[int]]:
+        b_ax: Optional[int] = None
+        h_ax: Optional[int] = None
+        for ax_i, ix in enumerate(ix_exprs):
+            if ix is None:
+                continue
+            for bv in batch_vars:
+                if _expr_contains_var(ix, bv):
+                    b_ax = ax_i
+                    break
+            for hv in head_vars:
+                if _expr_contains_var(ix, hv):
+                    h_ax = ax_i
+                    break
+        return b_ax, h_ax
+
+    def _scan_cond(e: Expr) -> None:
+        nonlocal doc_info, bb_min_tensor, bb_max_tensor, bb_q_blk_sz, bb_kv_blk_sz
+        nonlocal bb_max_inc, bb_in_tiles, bb_batch_ax, bb_head_ax, bm2d_info, has_opaque_elem_mask
+
+        if isinstance(e, UnaryOp) and e.op == "!":
+            _scan_cond(e.arg)
+            return
+        if isinstance(e, BinOp) and e.op in ("&&", "||"):
+            _scan_cond(e.lhs)
+            _scan_cond(e.rhs)
+            return
+
+        # 1. Document / packed-sequence equality: `T[..., q, ...] == T[..., kv, ...]`
+        if isinstance(e, BinOp) and e.op == "==":
+            if isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr) and e.lhs.tensor == e.rhs.tensor:
+                tname = e.lhs.tensor
+                if len(e.lhs.indices) == len(e.rhs.indices):
+                    diff_axes = [
+                        i for i, (a, b) in enumerate(zip(e.lhs.indices, e.rhs.indices)) if a != b
+                    ]
+                    if len(diff_axes) == 1:
+                        ax = diff_axes[0]
+                        ia = e.lhs.indices[ax]
+                        ib = e.rhs.indices[ax]
+                        if ia is not None and ib is not None:
+                            a_q = _expr_contains_var(ia, q_var) and not _expr_contains_var(ia, kv_var)
+                            b_kv = _expr_contains_var(ib, kv_var) and not _expr_contains_var(ib, q_var)
+                            a_kv = _expr_contains_var(ia, kv_var) and not _expr_contains_var(ia, q_var)
+                            b_q = _expr_contains_var(ib, q_var) and not _expr_contains_var(ib, kv_var)
+                            if (a_q and b_kv) or (a_kv and b_q):
+                                b_ax, h_ax = _axis_roles(e.lhs.indices)
+                                dtype = tp.input_map[tname].dtype if tname in tp.input_map else "i32"
+                                doc_info = DocIdMaskInfo(
+                                    tensor_name=tname,
+                                    q_axis=ax,
+                                    kv_axis=ax,
+                                    batch_axis=b_ax,
+                                    head_axis=h_ax,
+                                    dtype=dtype,
+                                )
+                                return
+
+        # 2. Per-Q-block bounds buffer: `kv_expr >= T_min[q_blk]` / `kv_expr < T_max[q_blk]`
+        if isinstance(e, BinOp) and e.op in (">=", ">", "<=", "<"):
+            kv_on_l, kv_div_l = _extract_block_div_var(e.lhs, kv_var)
+            kv_on_r, kv_div_r = _extract_block_div_var(e.rhs, kv_var)
+            if kv_on_l and isinstance(e.rhs, IndexExpr) and not _expr_contains_var(e.rhs, kv_var):
+                q_found = False
+                q_div: Optional[int] = None
+                for ix in e.rhs.indices:
+                    if ix is not None:
+                        has_q, qd = _extract_block_div_var(ix, q_var)
+                        if has_q:
+                            q_found = True
+                            q_div = qd
+                            break
+                if q_found:
+                    b_ax, h_ax = _axis_roles(e.rhs.indices)
+                    if e.op in (">=", ">"):
+                        bb_min_tensor = e.rhs.tensor
+                    else:
+                        bb_max_tensor = e.rhs.tensor
+                        bb_max_inc = (e.op == "<=")
+                    if q_div is not None:
+                        bb_q_blk_sz = q_div
+                    if kv_div_l is not None:
+                        bb_kv_blk_sz = kv_div_l
+                        bb_in_tiles = True
+                    bb_batch_ax, bb_head_ax = b_ax, h_ax
+                    return
+            if kv_on_r and isinstance(e.lhs, IndexExpr) and not _expr_contains_var(e.lhs, kv_var):
+                q_found = False
+                q_div = None
+                for ix in e.lhs.indices:
+                    if ix is not None:
+                        has_q, qd = _extract_block_div_var(ix, q_var)
+                        if has_q:
+                            q_found = True
+                            q_div = qd
+                            break
+                if q_found:
+                    b_ax, h_ax = _axis_roles(e.lhs.indices)
+                    if e.op in ("<=", "<"):
+                        bb_min_tensor = e.lhs.tensor
+                    else:
+                        bb_max_tensor = e.lhs.tensor
+                        bb_max_inc = (e.op == ">=")
+                    if q_div is not None:
+                        bb_q_blk_sz = q_div
+                    if kv_div_r is not None:
+                        bb_kv_blk_sz = kv_div_r
+                        bb_in_tiles = True
+                    bb_batch_ax, bb_head_ax = b_ax, h_ax
+                    return
+
+        # 3. 2D block-mask bitmap: `T[..., q_blk, kv_blk] != 0` / `> 0` / `>= 1` / `== 2`
+        idx_cand: Optional[IndexExpr] = None
+        if isinstance(e, IndexExpr):
+            idx_cand = e
+        elif isinstance(e, BinOp) and e.op in ("!=", ">", ">=", "=="):
+            if isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, NumLit):
+                idx_cand = e.lhs
+            elif isinstance(e.rhs, IndexExpr) and isinstance(e.lhs, NumLit):
+                idx_cand = e.rhs
+        if idx_cand is not None:
+            q_ax: Optional[int] = None
+            kv_ax: Optional[int] = None
+            q_div_bm: Optional[int] = None
+            kv_div_bm: Optional[int] = None
+            for ax_i, ix in enumerate(idx_cand.indices):
+                if ix is None:
+                    continue
+                has_q, qd = _extract_block_div_var(ix, q_var)
+                has_kv, kvd = _extract_block_div_var(ix, kv_var)
+                if has_q and not has_kv:
+                    q_ax = ax_i
+                    q_div_bm = qd
+                elif has_kv and not has_q:
+                    kv_ax = ax_i
+                    kv_div_bm = kvd
+            if q_ax is not None and kv_ax is not None:
+                b_ax, h_ax = _axis_roles(idx_cand.indices)
+                dtype = tp.input_map[idx_cand.tensor].dtype if idx_cand.tensor in tp.input_map else "i32"
+                bm2d_info = BlockMask2DInfo(
+                    tensor_name=idx_cand.tensor,
+                    q_axis=q_ax,
+                    kv_axis=kv_ax,
+                    batch_axis=b_ax,
+                    head_axis=h_ax,
+                    q_block_size=q_div_bm,
+                    kv_block_size=kv_div_bm,
+                    dtype=dtype,
+                )
+                return
+            if _expr_contains_var(idx_cand, kv_var):
+                has_opaque_elem_mask = True
+                return
+
+        # Fallback: check if this non-affine clause contains a tensor load depending on kv
+        sp_leaf, _ = _parse_sym_pred(e, kv_var, allowed_ints)
+        if sp_leaf.kind == "opaque" and _expr_contains_var(e, kv_var):
+            has_opaque_elem_mask = True
+
+    _scan_cond(combined_cond)
+
+    bb_info: Optional[BlockBoundsBufferInfo] = None
+    if bb_min_tensor is not None or bb_max_tensor is not None:
+        bb_info = BlockBoundsBufferInfo(
+            min_tensor=bb_min_tensor,
+            max_tensor=bb_max_tensor,
+            q_block_size=bb_q_blk_sz,
+            kv_block_size=bb_kv_blk_sz,
+            max_inclusive=bb_max_inc,
+            in_tile_units=bb_in_tiles,
+            batch_axis=bb_batch_ax,
+            head_axis=bb_head_ax,
+        )
+
+    # Determine canonical mask_kind
+    active_features: List[str] = []
+    if bm2d_info is not None:
+        active_features.append("block_mask_2d")
+    if bb_info is not None:
+        active_features.append("block_bounds")
+    if doc_info is not None:
+        active_features.append("doc_id")
+    if sink_len is not None and window_size is not None:
+        active_features.append("sink_window")
+    elif prefix_len is not None:
+        active_features.append("prefix_lm")
+    elif window_size is not None:
+        active_features.append("window")
+    elif is_causal:
+        active_features.append("causal")
+
+    if len(active_features) == 0:
+        mask_kind = "none"
+    elif active_features == ["doc_id", "causal"]:
+        mask_kind = "doc_id_causal"
+    elif len(active_features) == 1:
+        mask_kind = active_features[0]
+    else:
+        mask_kind = "composite"
+
+    ivs = skip_plan.active_intervals() if skip_plan is not None else extract_pred_union(fold.bound, sym_pred)
+    return BlockMaskPlan(
+        fold_node_id=fold.node_id,
+        fold_var=fold.var,
+        q_var=q_var,
+        bound_sym=fold.bound,
+        mask_kind=mask_kind,
+        skip_plan=skip_plan,
+        is_causal=is_causal,
+        causal_offset=causal_offset,
+        prefix_len=prefix_len,
+        window_size=window_size,
+        sink_len=sink_len,
+        doc_id=doc_info,
+        block_bounds=bb_info,
+        block_mask_2d=bm2d_info,
+        has_opaque_element_mask=has_opaque_elem_mask,
+        active_intervals=ivs,
+        runtime_full_guard=rt_guard,
+    )
 
 
 def collect_program_skip_plans(tp: TypedProgram) -> List[FoldSkipPlan]:
