@@ -138,6 +138,24 @@ AUDITED_THEOREMS = [
     "Bean.Verified.CBean.checkStageSafe_sound",
     "Bean.Verified.CBean.checkDagSafe_sound",
     "Bean.Verified.CBean.checkCapsuleSafe_sound",
+    # Bean v0.5.2 CTA tile skip, sub-K slice, K-tile mask & 2:4 sparse contraction theorems (17 theorems)
+    "Bean.Verified.ctaTileSkip_sound",
+    "Bean.Verified.ctaTileAllActive_sound",
+    "Bean.Verified.checkTileAllInactive_sound",
+    "Bean.Verified.checkAffineTileInactive_sound",
+    "Bean.Verified.subKSliceSkip_sound",
+    "Bean.Verified.kTileMaskSkip_sound",
+    "Bean.Verified.Sparse24.sp24DecodeIdx0_lt_4",
+    "Bean.Verified.Sparse24.sp24DecodeIdx1_lt_4",
+    "Bean.Verified.Sparse24.sp24DenseIdx0_lt_K",
+    "Bean.Verified.Sparse24.sp24DenseIdx1_lt_K",
+    "Bean.Verified.Sparse24.sp24WordIdx_lt_metaWords",
+    "Bean.Verified.Sparse24.sp24NzIdx0_lt_halfK",
+    "Bean.Verified.Sparse24.sp24NzIdx1_lt_halfK",
+    "Bean.Verified.Sparse24.sp24NzIdx_lt_halfK",
+    "Bean.Verified.Sparse24.sp24MetaPairValid_strict_lt",
+    "Bean.Verified.Sparse24.sp24_group_dot_eq_dense_masked",
+    "Bean.Verified.Sparse24.sp24_dot_eq_dense_masked",
 ]
 
 

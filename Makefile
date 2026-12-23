@@ -100,6 +100,7 @@ test: runtime lean_core
 	python3 tests/test_v05_p3_hybrid_mega_nvrtc.py
 	python3 tests/test_v05_p4_certified_opt_and_release.py
 	python3 tests/test_v05_cbean_capsule.py
+	python3 tests/test_v052_compiler_features.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py

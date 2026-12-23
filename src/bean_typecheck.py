@@ -9,12 +9,13 @@ Enforces immutable mathematical and numerical contracts BEFORE lowering:
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from bean_ast import (
-    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, BitOpExpr, BlockScaleExpr, ClampExpr,
+    ContractExpr, ContractSp24Expr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
-    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
+    ScanFoldExpr, SliceRange, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
 )
 
 
@@ -233,6 +234,47 @@ class ContractInfo:
     lhs_k_axis: int = -1           # Axis of `:` in LHS tensor (0 <= axis < lhs_rank); -1 => trailing
     rhs_k_axis: int = -1           # Axis of `:` in RHS tensor (0 <= axis < rhs_rank); -1 => trailing
     lhs_transposed: bool = False
+    # Bean v0.5.2: Explicit sub-K slices, k_gather, operand views, K-mask, and 2:4 sparse contractions
+    lhs_slice_range: Optional[SliceRange] = None
+    rhs_slice_range: Optional[SliceRange] = None
+    lhs_k_gather: Optional[Tuple[str, str]] = None             # (idx_tensor, bound_dim)
+    rhs_k_gather: Optional[Tuple[str, str]] = None             # (idx_tensor, bound_dim)
+    lhs_cast_dtype: Optional[str] = None                       # explicit cast view ('f8e4m3'|'f8e5m2'|'i8'|'bf16'|'f16')
+    rhs_cast_dtype: Optional[str] = None
+    lhs_block_scale: Optional[Tuple[str, List[Expr], int, int]] = None  # (scale_tensor, scale_pref, scale_k_axis, block_size)
+    rhs_block_scale: Optional[Tuple[str, List[Expr], int, int]] = None
+    lhs_linear_view: Optional[Expr] = None                     # original AST expr for strided/linear K-fold view
+    rhs_linear_view: Optional[Expr] = None
+    k_mask_pred: Optional[Expr] = None                         # explicit `mask(k_pred, ..., absent)` condition
+    k_mask_tensor: Optional[str] = None
+    k_mask_prefix_exprs: List[Expr] = field(default_factory=list)
+    k_mask_k_axis: int = -1
+    k_mask_dim: Optional[str] = None                           # K-axis dim of mask tensor (K for elem-mask, K_blk for block-mask)
+    is_sp24: bool = False
+    sp24_meta_tensor: Optional[str] = None
+    sp24_meta_prefix_exprs: List[Expr] = field(default_factory=list)
+    sp24_meta_k_axis: int = -1
+    sp24_k_half_dim: Optional[str] = None
+    sp24_k_meta_dim: Optional[str] = None
+
+    @property
+    def has_operand_view(self) -> bool:
+        return bool(
+            self.lhs_cast_dtype or self.rhs_cast_dtype
+            or self.lhs_block_scale or self.rhs_block_scale
+            or self.lhs_linear_view is not None or self.rhs_linear_view is not None
+        )
+
+    @property
+    def has_sub_k(self) -> bool:
+        return bool(
+            self.lhs_slice_range is not None or self.rhs_slice_range is not None
+            or self.k_mask_pred is not None
+        )
+
+    @property
+    def has_k_gather(self) -> bool:
+        return bool(self.lhs_k_gather is not None or self.rhs_k_gather is not None)
 
     @property
     def lhs_row_expr(self) -> Expr:
@@ -693,11 +735,73 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
             if ft.startswith("opt:") and ft[4:] == tt:
                 return ft
             raise BeanCompileError(f"mask() branch type mismatch: {tt} vs {ft}")
+        if isinstance(e, ContractSp24Expr):
+            if not isinstance(e.a_nz, IndexExpr) or not isinstance(e.a_meta, IndexExpr) or not isinstance(e.b, IndexExpr):
+                raise BeanCompileError("contract_sp24(A_nz, A_meta, B) arguments must be indexed tensor slices")
+            def _check_sp24_slice(idx_e: IndexExpr, role: str, req_u32: bool = False) -> Tuple[str, List[Expr], int, str, str]:
+                if idx_e.tensor in out_map:
+                    raise BeanCompileError(f"Capability violation: cannot read output {idx_e.tensor!r} in contract_sp24()")
+                if idx_e.tensor not in in_map:
+                    raise BeanCompileError(f"Unknown tensor {idx_e.tensor!r} in contract_sp24() {role}")
+                tp_p = in_map[idx_e.tensor]
+                if req_u32:
+                    if tp_p.dtype != "u32":
+                        raise BeanCompileError(f"contract_sp24() metadata tensor {idx_e.tensor!r} must have dtype u32, got {tp_p.dtype}")
+                elif tp_p.dtype not in CONTRACT_DTYPES:
+                    raise BeanCompileError(f"contract_sp24() {role} tensor {idx_e.tensor!r} must be contract-capable, got {tp_p.dtype}")
+                if len(tp_p.shape) < 2 or len(idx_e.indices) != len(tp_p.shape):
+                    raise BeanCompileError(f"contract_sp24() {role} rank mismatch on {idx_e.tensor!r}")
+                s_axes = [ax for ax, ix in enumerate(idx_e.indices) if ix is None]
+                if len(s_axes) != 1:
+                    raise BeanCompileError(f"contract_sp24() {role} must have exactly one `:` slice")
+                k_ax = s_axes[0]
+                for axis, (ix, exp_d) in enumerate(zip(idx_e.indices, tp_p.shape)):
+                    if axis == k_ax:
+                        continue
+                    assert ix is not None
+                    check_dim_index(ix, exp_d, idx_e.tensor, axis, env)
+                non_k = [ix for ax, ix in enumerate(idx_e.indices) if ax != k_ax and ix is not None]
+                return idx_e.tensor, non_k, k_ax, tp_p.shape[k_ax], tp_p.dtype
+
+            anz_t, anz_pref, anz_kax, anz_kdim, anz_dt = _check_sp24_slice(e.a_nz, "A_nz")
+            am_t, am_pref, am_kax, am_kdim, _am_dt = _check_sp24_slice(e.a_meta, "A_meta", req_u32=True)
+            b_t, b_pref, b_kax, b_kdim, b_dt = _check_sp24_slice(e.b, "B")
+            if anz_dt != b_dt and not ({anz_dt, b_dt} <= {"f8e4m3", "f8e5m2"}):
+                raise BeanCompileError(f"contract_sp24() operand dtype mismatch: {anz_t}:{anz_dt} vs {b_t}:{b_dt}")
+            if len(anz_pref) != len(am_pref):
+                raise BeanCompileError(f"contract_sp24() A_nz and A_meta must have matching prefix rank")
+            contracts[e.node_id] = ContractInfo(
+                node_id=e.node_id,
+                lhs_tensor=anz_t,
+                lhs_prefix_exprs=anz_pref,
+                rhs_tensor=b_t,
+                rhs_prefix_exprs=b_pref,
+                k_dim=b_kdim,
+                rhs_transposed=e.b.transposed,
+                lhs_k_axis=anz_kax,
+                rhs_k_axis=b_kax,
+                lhs_transposed=e.a_nz.transposed,
+                is_sp24=True,
+                sp24_meta_tensor=am_t,
+                sp24_meta_prefix_exprs=am_pref,
+                sp24_meta_k_axis=am_kax,
+                sp24_k_half_dim=anz_kdim,
+                sp24_k_meta_dim=am_kdim,
+            )
+            return "f32"
         if isinstance(e, ContractExpr):
-            if not isinstance(e.lhs, IndexExpr) or not isinstance(e.rhs, IndexExpr):
-                raise BeanCompileError("contract() arguments must be indexed tensor slices A[..., :, ...], B[..., :, ...]")
-            resolved_sides: Dict[str, Tuple[str, List[Expr], int, str, str]] = {}
-            for side, idx_e in (("lhs", e.lhs), ("rhs", e.rhs)):
+            _VIEW_CAST_OPS = ("f8e4m3", "f8e5m2", "i8", "bf16", "f16")
+
+            def _is_kg_expr(ix: Optional[Expr]) -> bool:
+                return (
+                    isinstance(ix, SafeIdxExpr)
+                    and ix.op == "clamp_idx"
+                    and isinstance(ix.expr, IndexExpr)
+                    and len(ix.expr.indices) == 1
+                    and ix.expr.indices[0] is None
+                )
+
+            def _check_idx_slice_core(idx_e: IndexExpr, side: str) -> Dict[str, Any]:
                 if idx_e.tensor in env and env[idx_e.tensor].startswith("view:"):
                     _, base_tn, perm_s = env[idx_e.tensor].split(":", 2)
                     perm = [int(x) for x in perm_s.split(",")]
@@ -705,23 +809,21 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                         raise BeanCompileError(f"Capability violation: cannot read output {base_tn!r} in contract()")
                     if base_tn not in in_map:
                         raise BeanCompileError(f"Unknown tensor {base_tn!r} in contract() {side}")
-                    tp = in_map[base_tn]
-                    view_shape = [tp.shape[a] for a in perm]
-                    if tp.dtype not in CONTRACT_DTYPES:
+                    tp_p = in_map[base_tn]
+                    view_shape = [tp_p.shape[a] for a in perm]
+                    if tp_p.dtype not in CONTRACT_DTYPES:
                         raise BeanCompileError(
-                            f"contract() {side} tensor {base_tn!r} must be contract-capable ({sorted(CONTRACT_DTYPES)}), got {tp.dtype}"
+                            f"contract() {side} tensor {base_tn!r} must be contract-capable ({sorted(CONTRACT_DTYPES)}), got {tp_p.dtype}"
                         )
                     if len(view_shape) < 2 or len(idx_e.indices) != len(view_shape):
                         raise BeanCompileError(
-                            f"contract() {side} tensor {idx_e.tensor!r} must have rank >= 2 and {len(view_shape)} indices, "
-                            f"got {len(idx_e.indices)}"
+                            f"contract() {side} tensor {idx_e.tensor!r} must have rank >= 2 and {len(view_shape)} indices, got {len(idx_e.indices)}"
                         )
-                    slice_axes = [ax for ax, ix in enumerate(idx_e.indices) if ix is None]
+                    slice_axes = [ax for ax, ix in enumerate(idx_e.indices) if ix is None or isinstance(ix, SliceRange) or _is_kg_expr(ix)]
                     if len(slice_axes) != 1:
-                        raise BeanCompileError(
-                            f"contract() {side} must have exactly one contraction slice `:`, got {len(slice_axes)} on {idx_e.tensor!r}"
-                        )
+                        raise BeanCompileError(f"contract() {side} must have exactly one contraction slice, got {len(slice_axes)} on {idx_e.tensor!r}")
                     p_k_axis = slice_axes[0]
+                    k_ix = idx_e.indices[p_k_axis]
                     for axis, (ix, expected_dim) in enumerate(zip(idx_e.indices, view_shape)):
                         if axis == p_k_axis:
                             continue
@@ -732,39 +834,213 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                         orig_indices[perm[p_ax]] = ix
                     orig_k_axis = perm[p_k_axis]
                     orig_non_k = [ix for ax, ix in enumerate(orig_indices) if ax != orig_k_axis and ix is not None]
-                    resolved_sides[side] = (base_tn, orig_non_k, orig_k_axis, tp.shape[orig_k_axis], tp.dtype)
-                    continue
+                    k_dim_res = tp_p.shape[orig_k_axis]
+                    sl_rng = k_ix if isinstance(k_ix, SliceRange) else None
+                    kg_info: Optional[Tuple[str, str]] = None
+                    if sl_rng is not None:
+                        if sl_rng.start is not None:
+                            check_expr(sl_rng.start, env, allow_fold=False)
+                        if sl_rng.stop is not None:
+                            check_expr(sl_rng.stop, env, allow_fold=False)
+                        if sl_rng.step is not None:
+                            check_expr(sl_rng.step, env, allow_fold=False)
+                    elif _is_kg_expr(k_ix):
+                        assert isinstance(k_ix, SafeIdxExpr) and isinstance(k_ix.expr, IndexExpr)
+                        kg_t = k_ix.expr.tensor
+                        if kg_t not in in_map or len(in_map[kg_t].shape) != 1 or in_map[kg_t].dtype != "i32":
+                            raise BeanCompileError(f"k_gather index tensor {kg_t!r} must be 1D i32 input")
+                        k_dim_res = in_map[kg_t].shape[0]
+                        kg_info = (kg_t, k_ix.bound_dim)
+                    return {
+                        "tensor": base_tn, "pref": orig_non_k, "k_axis": orig_k_axis,
+                        "k_dim": k_dim_res, "dtype": tp_p.dtype, "transposed": idx_e.transposed,
+                        "slice_range": sl_rng, "k_gather": kg_info,
+                    }
 
                 if idx_e.tensor in out_map:
                     raise BeanCompileError(f"Capability violation: cannot read output {idx_e.tensor!r} in contract()")
                 if idx_e.tensor not in in_map:
                     raise BeanCompileError(f"Unknown tensor {idx_e.tensor!r} in contract() {side}")
-                tp = in_map[idx_e.tensor]
-                if tp.dtype not in CONTRACT_DTYPES:
+                tp_p = in_map[idx_e.tensor]
+                if tp_p.dtype not in CONTRACT_DTYPES:
                     raise BeanCompileError(
-                        f"contract() {side} tensor {idx_e.tensor!r} must be contract-capable ({sorted(CONTRACT_DTYPES)}), got {tp.dtype}"
+                        f"contract() {side} tensor {idx_e.tensor!r} must be contract-capable ({sorted(CONTRACT_DTYPES)}), got {tp_p.dtype}"
                     )
-                if len(tp.shape) < 2 or len(idx_e.indices) != len(tp.shape):
+                if len(tp_p.shape) < 2 or len(idx_e.indices) != len(tp_p.shape):
                     raise BeanCompileError(
-                        f"contract() {side} tensor {idx_e.tensor!r} must have rank >= 2 and {len(tp.shape)} indices, "
-                        f"got {len(idx_e.indices)}"
+                        f"contract() {side} tensor {idx_e.tensor!r} must have rank >= 2 and {len(tp_p.shape)} indices, got {len(idx_e.indices)}"
                     )
-                slice_axes = [ax for ax, ix in enumerate(idx_e.indices) if ix is None]
+                slice_axes = [ax for ax, ix in enumerate(idx_e.indices) if ix is None or isinstance(ix, SliceRange) or _is_kg_expr(ix)]
                 if len(slice_axes) != 1:
                     raise BeanCompileError(
-                        f"contract() {side} must have exactly one contraction slice `:`, got {len(slice_axes)} on {idx_e.tensor!r}"
+                        f"contract() {side} must have exactly one contraction slice, got {len(slice_axes)} on {idx_e.tensor!r}"
                     )
                 k_axis = slice_axes[0]
-                for axis, (ix, expected_dim) in enumerate(zip(idx_e.indices, tp.shape)):
+                k_ix = idx_e.indices[k_axis]
+                for axis, (ix, expected_dim) in enumerate(zip(idx_e.indices, tp_p.shape)):
                     if axis == k_axis:
                         continue
                     assert ix is not None
                     check_dim_index(ix, expected_dim, idx_e.tensor, axis, env)
                 non_k_exprs = [ix for ax, ix in enumerate(idx_e.indices) if ax != k_axis and ix is not None]
-                resolved_sides[side] = (idx_e.tensor, non_k_exprs, k_axis, tp.shape[k_axis], tp.dtype)
+                k_dim_res = tp_p.shape[k_axis]
+                sl_rng = k_ix if isinstance(k_ix, SliceRange) else None
+                kg_info = None
+                if sl_rng is not None:
+                    if sl_rng.start is not None:
+                        check_expr(sl_rng.start, env, allow_fold=False)
+                    if sl_rng.stop is not None:
+                        check_expr(sl_rng.stop, env, allow_fold=False)
+                    if sl_rng.step is not None:
+                        check_expr(sl_rng.step, env, allow_fold=False)
+                elif _is_kg_expr(k_ix):
+                    assert isinstance(k_ix, SafeIdxExpr) and isinstance(k_ix.expr, IndexExpr)
+                    kg_t = k_ix.expr.tensor
+                    if kg_t not in in_map or len(in_map[kg_t].shape) != 1 or in_map[kg_t].dtype != "i32":
+                        raise BeanCompileError(f"k_gather index tensor {kg_t!r} must be 1D i32 input")
+                    if k_ix.bound_dim != tp_p.shape[k_axis]:
+                        raise BeanCompileError(
+                            f"k_gather clamp_idx bound {k_ix.bound_dim!r} must match tensor axis dim {tp_p.shape[k_axis]!r}"
+                        )
+                    k_dim_res = in_map[kg_t].shape[0]
+                    kg_info = (kg_t, k_ix.bound_dim)
+                return {
+                    "tensor": idx_e.tensor, "pref": non_k_exprs, "k_axis": k_axis,
+                    "k_dim": k_dim_res, "dtype": tp_p.dtype, "transposed": idx_e.transposed,
+                    "slice_range": sl_rng, "k_gather": kg_info,
+                }
 
-            lhs_tn, lhs_pref, lhs_k_axis, lhs_k, l_dt = resolved_sides["lhs"]
-            rhs_tn, rhs_pref, rhs_k_axis, rhs_k, r_dt = resolved_sides["rhs"]
+            def _extract_k_mask_slice(cond_e: Expr) -> Tuple[Optional[str], List[Expr], int, Optional[str]]:
+                """Extract `(mask_tensor, pref, k_axis, mask_k_dim)` if `cond_e` contains a slice `IndexExpr`."""
+                found: List[IndexExpr] = []
+                def _find_sl(x: Expr) -> None:
+                    if isinstance(x, IndexExpr) and x.is_slice:
+                        found.append(x)
+                    elif isinstance(x, BinOp):
+                        _find_sl(x.lhs); _find_sl(x.rhs)
+                    elif isinstance(x, UnaryOp):
+                        _find_sl(x.arg)
+                _find_sl(cond_e)
+                if not found:
+                    check_expr(cond_e, env, allow_fold=False)
+                    return None, [], -1, None
+                mi = found[0]
+                if mi.tensor not in in_map:
+                    raise BeanCompileError(f"Unknown mask tensor {mi.tensor!r} in contraction K-mask")
+                mp = in_map[mi.tensor]
+                if len(mi.indices) != len(mp.shape):
+                    raise BeanCompileError(f"Rank mismatch on contraction K-mask tensor {mi.tensor!r}")
+                s_ax = [ax for ax, ix in enumerate(mi.indices) if ix is None]
+                if len(s_ax) != 1:
+                    raise BeanCompileError(f"Contraction K-mask tensor {mi.tensor!r} must have 1 `:` slice")
+                mk_ax = s_ax[0]
+                for ax, (ix, ed) in enumerate(zip(mi.indices, mp.shape)):
+                    if ax != mk_ax:
+                        assert ix is not None
+                        check_dim_index(ix, ed, mi.tensor, ax, env)
+                mpref = [ix for ax, ix in enumerate(mi.indices) if ax != mk_ax and ix is not None]
+                return mi.tensor, mpref, mk_ax, mp.shape[mk_ax]
+
+            def _expr_contains_slice(x: Expr) -> bool:
+                if isinstance(x, IndexExpr):
+                    return x.is_slice
+                if isinstance(x, UnaryOp):
+                    return _expr_contains_slice(x.arg)
+                if isinstance(x, BinOp):
+                    return _expr_contains_slice(x.lhs) or _expr_contains_slice(x.rhs)
+                if isinstance(x, BlockScaleExpr):
+                    return _expr_contains_slice(x.expr)
+                if isinstance(x, MaskExpr):
+                    return _expr_contains_slice(x.true_val) or _expr_contains_slice(x.false_val)
+                return False
+
+            def _resolve_operand_view(op_e: Expr, side: str) -> Dict[str, Any]:
+                k_mask_info: Optional[Tuple[Expr, Optional[str], List[Expr], int, Optional[str]]] = None
+                block_scale_info: Optional[Tuple[str, List[Expr], int, int]] = None
+                cast_dt: Optional[str] = None
+                linear_view: Optional[Expr] = None
+                cur = op_e
+
+                # Unwrap outer `mask(k_pred, inner, absent)`
+                if isinstance(cur, MaskExpr) and isinstance(cur.false_val, AbsentExpr):
+                    mt, mpref, mk_ax, mk_dim = _extract_k_mask_slice(cur.cond)
+                    k_mask_info = (cur.cond, mt, mpref, mk_ax, mk_dim)
+                    cur = cur.true_val
+
+                # Unwrap `block_scale(inner, scale_slice, block_size)`
+                if isinstance(cur, BlockScaleExpr):
+                    if not isinstance(cur.scale, IndexExpr) or not cur.scale.is_slice:
+                        raise BeanCompileError(f"block_scale() scale argument on {side} must be a sliced tensor (e.g. SA[m, :] or SA[:])")
+                    if cur.scale.tensor in out_map or cur.scale.tensor not in in_map:
+                        raise BeanCompileError(f"Unknown or read-only-violating scale tensor {cur.scale.tensor!r} in block_scale()")
+                    sp = in_map[cur.scale.tensor]
+                    if len(cur.scale.indices) != len(sp.shape):
+                        raise BeanCompileError(f"Rank mismatch on block_scale() scale tensor {cur.scale.tensor!r}")
+                    sc_axes = [ax for ax, ix in enumerate(cur.scale.indices) if ix is None]
+                    if len(sc_axes) != 1:
+                        raise BeanCompileError(f"block_scale() scale tensor {cur.scale.tensor!r} must have exactly one `:` slice")
+                    sc_k_ax = sc_axes[0]
+                    for ax, (ix, ed) in enumerate(zip(cur.scale.indices, sp.shape)):
+                        if ax != sc_k_ax:
+                            assert ix is not None
+                            check_dim_index(ix, ed, cur.scale.tensor, ax, env)
+                    sc_pref = [ix for ax, ix in enumerate(cur.scale.indices) if ax != sc_k_ax and ix is not None]
+                    block_scale_info = (cur.scale.tensor, sc_pref, sc_k_ax, int(cur.block_size))
+                    cur = cur.expr
+
+                # Unwrap explicit cast view (`f8e4m3(...)`, `f8e5m2(...)`, `i8(...)`, `bf16(...)`, `f16(...)`)
+                if isinstance(cur, UnaryOp) and cur.op in _VIEW_CAST_OPS:
+                    cast_dt = cur.op
+                    cur = cur.arg
+
+                # Unwrap linear K-fold / affine elementwise slice view (`BinOp` over slices/scalars)
+                if isinstance(cur, BinOp) and cur.op in ("+", "-", "*") and _expr_contains_slice(cur):
+                    linear_view = cur
+                    # Validate all leaf IndexExpr slices and non-slice scalar subexpressions inside `cur`
+                    leaf_slices: List[Dict[str, Any]] = []
+                    def _walk_lin(x: Expr) -> None:
+                        if isinstance(x, IndexExpr) and x.is_slice:
+                            leaf_slices.append(_check_idx_slice_core(x, side))
+                        elif isinstance(x, UnaryOp) and _expr_contains_slice(x):
+                            _walk_lin(x.arg)
+                        elif isinstance(x, BinOp) and x.op in ("+", "-", "*") and _expr_contains_slice(x):
+                            _walk_lin(x.lhs); _walk_lin(x.rhs)
+                        else:
+                            vt = check_expr(x, env, allow_fold=False)
+                            if not _is_numeric_type(vt):
+                                raise BeanCompileError(f"Linear operand view scalar subexpression must be numeric, got {vt}")
+                    _walk_lin(cur)
+                    if not leaf_slices:
+                        raise BeanCompileError(f"contract() {side} linear view must contain at least one tensor slice")
+                    base = dict(leaf_slices[0])
+                    base["cast_dtype"] = cast_dt
+                    base["block_scale"] = block_scale_info
+                    base["linear_view"] = linear_view
+                    base["k_mask"] = k_mask_info
+                    if cast_dt is not None:
+                        base["eff_dtype"] = cast_dt
+                    else:
+                        base["eff_dtype"] = base["dtype"]
+                    return base
+
+                if not isinstance(cur, IndexExpr):
+                    raise BeanCompileError("contract() arguments must be indexed tensor slices or explicit operand views")
+                base = _check_idx_slice_core(cur, side)
+                base["cast_dtype"] = cast_dt
+                base["block_scale"] = block_scale_info
+                base["linear_view"] = linear_view
+                base["k_mask"] = k_mask_info
+                base["eff_dtype"] = cast_dt if cast_dt is not None else base["dtype"]
+                return base
+
+            lhs_res = _resolve_operand_view(e.lhs, "lhs")
+            rhs_res = _resolve_operand_view(e.rhs, "rhs")
+            lhs_tn, lhs_pref, lhs_k_axis, lhs_k, l_dt = (
+                lhs_res["tensor"], lhs_res["pref"], lhs_res["k_axis"], lhs_res["k_dim"], lhs_res["eff_dtype"]
+            )
+            rhs_tn, rhs_pref, rhs_k_axis, rhs_k, r_dt = (
+                rhs_res["tensor"], rhs_res["pref"], rhs_res["k_axis"], rhs_res["k_dim"], rhs_res["eff_dtype"]
+            )
             if l_dt != r_dt and not (
                 {l_dt, r_dt} <= {"f8e4m3", "f8e5m2"}
                 or (l_dt in CONTRACT_DTYPES and r_dt in LOW_PREC_DTYPES)
@@ -778,6 +1054,7 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                     f"contract() inner dimension mismatch: {lhs_tn}[axis {lhs_k_axis}] has K={lhs_k}, "
                     f"{rhs_tn}[axis {rhs_k_axis}] has K={rhs_k}"
                 )
+            km_inf = lhs_res["k_mask"] or rhs_res["k_mask"]
             contracts[e.node_id] = ContractInfo(
                 node_id=e.node_id,
                 lhs_tensor=lhs_tn,
@@ -785,10 +1062,25 @@ def typecheck_program(prog: BeanProgram) -> TypedProgram:
                 rhs_tensor=rhs_tn,
                 rhs_prefix_exprs=rhs_pref,
                 k_dim=lhs_k,
-                rhs_transposed=e.rhs.transposed,
+                rhs_transposed=rhs_res["transposed"],
                 lhs_k_axis=lhs_k_axis,
                 rhs_k_axis=rhs_k_axis,
-                lhs_transposed=e.lhs.transposed,
+                lhs_transposed=lhs_res["transposed"],
+                lhs_slice_range=lhs_res["slice_range"],
+                rhs_slice_range=rhs_res["slice_range"],
+                lhs_k_gather=lhs_res["k_gather"],
+                rhs_k_gather=rhs_res["k_gather"],
+                lhs_cast_dtype=lhs_res["cast_dtype"],
+                rhs_cast_dtype=rhs_res["cast_dtype"],
+                lhs_block_scale=lhs_res["block_scale"],
+                rhs_block_scale=rhs_res["block_scale"],
+                lhs_linear_view=lhs_res["linear_view"],
+                rhs_linear_view=rhs_res["linear_view"],
+                k_mask_pred=(km_inf[0] if km_inf is not None else None),
+                k_mask_tensor=(km_inf[1] if km_inf is not None else None),
+                k_mask_prefix_exprs=(km_inf[2] if km_inf is not None else []),
+                k_mask_k_axis=(km_inf[3] if km_inf is not None else -1),
+                k_mask_dim=(km_inf[4] if km_inf is not None else None),
             )
             return "f32"
         if isinstance(e, TupleExpr):

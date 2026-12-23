@@ -33,13 +33,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import random
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from bean_ast import (
-    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, BitOpExpr, BlockScaleExpr, ClampExpr,
+    ContractExpr, ContractSp24Expr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OracleDecl,
-    OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr,
+    OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr, SliceRange,
     SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
+    _is_k_gather_slice,
 )
 
 # ============================================================================
@@ -71,6 +73,9 @@ VEC_EXT_UNOPS: Tuple[str, ...] = (
     "f32", "f16", "bf16", "stop_grad",
 )
 SAFE_IDX_OPS: Tuple[str, ...] = ("clamp_idx", "wrap_idx")
+_CV_CAST_OPS: Tuple[str, ...] = ("f8e4m3", "f8e5m2", "i8", "bf16", "f16")
+_CV_BLK_SIZES: Tuple[int, ...] = (16, 32, 64, 128)
+_CV_LIN_OPS: Tuple[str, ...] = ("+", "-", "*")
 
 SCALAR_MONOIDS: Tuple[str, ...] = ("Sum", "Max", "Min", "OnlineLSE", "Welford", "ArgMin", "ArgMax", "Entropy")
 
@@ -239,6 +244,9 @@ _ISA_SPECS_LIST: Tuple[ISAOpSpec, ...] = (
     ISAOpSpec("fshr_u32",         "machine_atoms",  117, 0.5, optional_family="machine_atoms"),
     ISAOpSpec("warp_lut",         "machine_atoms",  118, 0.5, optional_family="machine_atoms"),
     ISAOpSpec("enter_while_tile", "machine_atoms",  119, 0.5, optional_family="machine_atoms"),
+    # Optional v0.5.2 operand-view & 2:4 structured-sparse contraction opcodes at tail IDs (zero legacy bloat!)
+    ISAOpSpec("contract_view",    "operand_views",  120, 0.5, optional_family="operand_views"),
+    ISAOpSpec("contract_sp24",    "sparse_24",      121, 0.5, optional_family="sparse_24"),
 )
 
 UNIVERSAL_ISA_V2: Dict[str, ISAOpSpec] = {sp.name: sp for sp in _ISA_SPECS_LIST}
@@ -458,6 +466,9 @@ class DictMutationConfig:
     p_instr_insert: float = 0.12      # insert a 6-byte instruction sampled from active dict
     p_instr_delete: float = 0.08      # delete a 6-byte instruction
     p_const_mut: float = 0.08         # perturb a float constant pool entry
+    p_int_const_mut: float = 0.08     # integer constant pool mutation probability
+    const_log_sigma: float = 0.25     # log-normal relative scale sigma for multi-scale const_pool perturbation
+    p_const_log_scale: float = 0.65   # probability of log-scale multiplicative perturbation vs scale-aware additive
     p_dict_expand: float = 0.02       # rare expansion: add an inactive/missing op at a fresh local_id
     p_dict_contract: float = 0.02     # rare contraction: deactivate an entry (preserving neutral genes!)
     p_dict_toggle: float = 0.02       # toggle active bit of an existing entry
@@ -501,6 +512,15 @@ def _decode_inline_int(subop: int, a: int, b: int, c: int) -> int:
     return raw - 0x1000000 if raw >= 0x800000 else raw
 
 
+def _dtypes_contract_compat(l_dt: str, r_dt: str) -> bool:
+    return (
+        l_dt == r_dt
+        or {l_dt, r_dt} <= {"f8e4m3", "f8e5m2"}
+        or (l_dt in CONTRACT_DTYPES_V2 and r_dt in LOW_PREC_DTYPES_V2)
+        or (r_dt in CONTRACT_DTYPES_V2 and l_dt in LOW_PREC_DTYPES_V2)
+    )
+
+
 def _discover_contract_pairs_nd(inputs: List[Param]) -> List[Tuple[str, str, str]]:
     """Structurally discover ALL legal rank >= 2 contraction pairs `(A, B, k_dim)`."""
     pairs: List[Tuple[str, str, str]] = []
@@ -508,15 +528,72 @@ def _discover_contract_pairs_nd(inputs: List[Param]) -> List[Tuple[str, str, str
     for a in c_nd:
         k_a = a.shape[-1]
         for b in c_nd:
-            compat = (
-                b.dtype == a.dtype
-                or {a.dtype, b.dtype} <= {"f8e4m3", "f8e5m2"}
-                or (a.dtype in CONTRACT_DTYPES_V2 and b.dtype in LOW_PREC_DTYPES_V2)
-                or (b.dtype in CONTRACT_DTYPES_V2 and a.dtype in LOW_PREC_DTYPES_V2)
-            )
-            if compat and b.shape[-1] == k_a:
+            if _dtypes_contract_compat(a.dtype, b.dtype) and b.shape[-1] == k_a:
                 if (a.name, b.name, k_a) not in pairs:
                     pairs.append((a.name, b.name, k_a))
+    return pairs
+
+
+def _discover_sp24_triples(inputs: List[Param]) -> List[Tuple[str, str, str]]:
+    """Structurally discover ALL legal rank >= 2 2:4 sparse contraction triples `(A_nz, A_meta_u32, B)`."""
+    triples: List[Tuple[str, str, str]] = []
+    c_nd = [p for p in inputs if len(p.shape) >= 2 and p.dtype in CONTRACT_DTYPES_V2]
+    m_nd = [p for p in inputs if len(p.shape) >= 2 and p.dtype == "u32"]
+    for a in c_nd:
+        for am in m_nd:
+            if len(am.shape) != len(a.shape):
+                continue
+            for b in c_nd:
+                if b.dtype == a.dtype or {a.dtype, b.dtype} <= {"f8e4m3", "f8e5m2"}:
+                    t = (a.name, am.name, b.name)
+                    if t not in triples:
+                        triples.append(t)
+    return triples
+
+
+def _discover_cv_pairs_any_dtype(inputs: List[Param]) -> List[Tuple[str, str, str]]:
+    """Structurally discover rank >= 2 contraction pairs `(A, B, k_dim)` matching on last dim (casts may unify dtypes)."""
+    pairs: List[Tuple[str, str, str]] = []
+    c_nd = [p for p in inputs if len(p.shape) >= 2 and p.dtype in CONTRACT_DTYPES_V2]
+    for a in c_nd:
+        k_a = a.shape[-1]
+        for b in c_nd:
+            if b.shape[-1] == k_a:
+                if (a.name, b.name, k_a) not in pairs:
+                    pairs.append((a.name, b.name, k_a))
+    return pairs
+
+
+def _discover_kgather_pairs(
+    inputs: List[Param],
+) -> List[Tuple[str, Optional[str], str, Optional[str], str]]:
+    """Structurally discover legal `k_gather` contraction pairs `(A, A_kg_or_None, B, B_kg_or_None, eff_k)`."""
+    pairs: List[Tuple[str, Optional[str], str, Optional[str], str]] = []
+    c_nd = [p for p in inputs if len(p.shape) >= 2 and p.dtype in CONTRACT_DTYPES_V2]
+    kg_1d = [p for p in inputs if len(p.shape) == 1 and p.dtype == "i32"]
+    if not c_nd or not kg_1d:
+        return pairs
+    kg_opts: List[Optional[Param]] = [None] + list(kg_1d)
+    for a in c_nd:
+        for b in c_nd:
+            if not _dtypes_contract_compat(a.dtype, b.dtype):
+                continue
+            for a_kg in kg_opts:
+                eff_ak = a_kg.shape[0] if a_kg is not None else a.shape[-1]
+                for b_kg in kg_opts:
+                    if a_kg is None and b_kg is None:
+                        continue
+                    eff_bk = b_kg.shape[0] if b_kg is not None else b.shape[-1]
+                    if eff_ak == eff_bk:
+                        cand = (
+                            a.name,
+                            a_kg.name if a_kg is not None else None,
+                            b.name,
+                            b_kg.name if b_kg is not None else None,
+                            eff_ak,
+                        )
+                        if cand not in pairs:
+                            pairs.append(cand)
     return pairs
 
 
@@ -629,6 +706,20 @@ def _v2_expr_within_limits(ex: Expr, max_nodes: int, max_height: int) -> bool:
         elif isinstance(cur, (ContractExpr, OuterExpr)):
             stack_e.append((cur.lhs, nh))
             stack_e.append((cur.rhs, nh))
+        elif isinstance(cur, ContractSp24Expr):
+            stack_e.append((cur.a_nz, nh))
+            stack_e.append((cur.a_meta, nh))
+            stack_e.append((cur.b, nh))
+        elif isinstance(cur, BlockScaleExpr):
+            stack_e.append((cur.expr, nh))
+            stack_e.append((cur.scale, nh))
+        elif isinstance(cur, SliceRange):
+            if cur.start is not None:
+                stack_e.append((cur.start, nh))
+            if cur.stop is not None:
+                stack_e.append((cur.stop, nh))
+            if cur.step is not None:
+                stack_e.append((cur.step, nh))
         elif isinstance(cur, SortExpr):
             stack_e.append((cur.expr, nh))
         elif isinstance(cur, OracleCallExpr):
@@ -820,6 +911,18 @@ def _inline_frame_lets(expr: Expr, frame_stmts: List[Stmt]) -> Expr:
             return GatherExpr(e.tensor, [_sub(ix, depth + 1) for ix in e.indices])
         if isinstance(e, SafeIdxExpr):
             return SafeIdxExpr(e.op, _sub(e.expr, depth + 1), e.bound_dim)
+        if isinstance(e, SliceRange):
+            return SliceRange(
+                None if e.start is None else _sub(e.start, depth + 1),
+                None if e.stop is None else _sub(e.stop, depth + 1),
+                None if e.step is None else _sub(e.step, depth + 1),
+            )
+        if isinstance(e, BlockScaleExpr):
+            return BlockScaleExpr(_sub(e.expr, depth + 1), _sub(e.scale, depth + 1), e.block_size)
+        if isinstance(e, ContractExpr):
+            return ContractExpr(e.node_id, _sub(e.lhs, depth + 1), _sub(e.rhs, depth + 1))
+        if isinstance(e, ContractSp24Expr):
+            return ContractSp24Expr(e.node_id, _sub(e.a_nz, depth + 1), _sub(e.a_meta, depth + 1), _sub(e.b, depth + 1))
         if isinstance(e, LetExpr):
             return LetExpr(
                 [LetStmt(list(s.targets), _sub(s.rhs, depth + 1)) for s in e.stmts],
@@ -914,6 +1017,13 @@ def decode_gbean_v2(
     scalar_i32_inputs = [p.name for p in inputs if not p.shape and p.dtype in ("i32", "u32")]
     for_bounds = list(dims) + [s for s in scalar_i32_inputs if s not in dims]
     contract_pairs = _discover_contract_pairs_nd(inputs)
+    in_map_dec = {p.name: p for p in inputs}
+    in_contract_tensors = [p for p in inputs if len(p.shape) >= 2 and p.dtype in CONTRACT_DTYPES_V2]
+    in_all_tensors = [p for p in inputs if len(p.shape) >= 1]
+    kg_tensors = [p for p in inputs if len(p.shape) == 1 and p.dtype == "i32"]
+    sp24_triples = _discover_sp24_triples(inputs)
+    cv_pairs_any = _discover_cv_pairs_any_dtype(inputs)
+    kg_pairs = _discover_kgather_pairs(inputs)
     read_map = {p.name: p for p in read_tensors}
     out_map = {p.name: p for p in outputs}
 
@@ -975,6 +1085,18 @@ def decode_gbean_v2(
     written_outputs: Set[str] = set()
     active_par_dims: List[str] = []
     lazy_depth = 0
+    # Frame-local operand-view & sp24 builder state (cleared on every frame push/pop/else)
+    cv_slots: Dict[int, Expr] = {}
+    cv_meta: Dict[int, Dict[str, Any]] = {}
+    cv_scale_slots: Dict[int, IndexExpr] = {}
+    pending_sp24_cfg: Optional[Tuple[int, int, int, int, int, int, bool, bool]] = None
+
+    def _clear_cv_state() -> None:
+        nonlocal pending_sp24_cfg
+        cv_slots.clear()
+        cv_meta.clear()
+        cv_scale_slots.clear()
+        pending_sp24_cfg = None
     # Branch-local SSA bindings created when a lazy expression exceeds inline size/height limits:
     #   lv_name -> (LetStmt([lv_name], rhs), direct_lv_deps, def_depth, creation_order)
     lazy_defs: Dict[str, Tuple[LetStmt, FrozenSet[str], int, int]] = {}
@@ -1036,6 +1158,20 @@ def decode_gbean_v2(
             elif isinstance(cur, (ContractExpr, OuterExpr)):
                 work.append((cur.lhs, bnd))
                 work.append((cur.rhs, bnd))
+            elif isinstance(cur, ContractSp24Expr):
+                work.append((cur.a_nz, bnd))
+                work.append((cur.a_meta, bnd))
+                work.append((cur.b, bnd))
+            elif isinstance(cur, BlockScaleExpr):
+                work.append((cur.expr, bnd))
+                work.append((cur.scale, bnd))
+            elif isinstance(cur, SliceRange):
+                if cur.start is not None:
+                    work.append((cur.start, bnd))
+                if cur.stop is not None:
+                    work.append((cur.stop, bnd))
+                if cur.step is not None:
+                    work.append((cur.step, bnd))
             elif isinstance(cur, SortExpr):
                 work.append((cur.expr, bnd))
             elif isinstance(cur, OracleCallExpr):
@@ -1100,10 +1236,30 @@ def decode_gbean_v2(
             lhs_e = rhs.lhs
             rhs_e = rhs.rhs
             if isinstance(lhs_e, IndexExpr):
-                lhs_e = IndexExpr(lhs_e.tensor, [None if ix is None else sp(ix) for ix in lhs_e.indices], lhs_e.transposed)
+                lhs_e = IndexExpr(
+                    lhs_e.tensor,
+                    [
+                        ix if (ix is None or isinstance(ix, SliceRange) or _is_k_gather_slice(ix)) else sp(ix)
+                        for ix in lhs_e.indices
+                    ],
+                    lhs_e.transposed,
+                )
             if isinstance(rhs_e, IndexExpr):
-                rhs_e = IndexExpr(rhs_e.tensor, [None if ix is None else sp(ix) for ix in rhs_e.indices], rhs_e.transposed)
+                rhs_e = IndexExpr(
+                    rhs_e.tensor,
+                    [
+                        ix if (ix is None or isinstance(ix, SliceRange) or _is_k_gather_slice(ix)) else sp(ix)
+                        for ix in rhs_e.indices
+                    ],
+                    rhs_e.transposed,
+                )
             return ContractExpr(rhs.node_id, lhs_e, rhs_e)
+        if isinstance(rhs, ContractSp24Expr):
+            def _sp_idx(ie: Expr) -> Expr:
+                if isinstance(ie, IndexExpr):
+                    return IndexExpr(ie.tensor, [None if ix is None else sp(ix) for ix in ie.indices], ie.transposed)
+                return ie
+            return ContractSp24Expr(rhs.node_id, _sp_idx(rhs.a_nz), _sp_idx(rhs.a_meta), _sp_idx(rhs.b))
         if isinstance(rhs, SortExpr):
             return SortExpr(rhs.op, sp(rhs.expr))
         if isinstance(rhs, OracleCallExpr):
@@ -1158,6 +1314,21 @@ def decode_gbean_v2(
             return PopOpExpr(ex.op, tn, None if ex.arg is None else _rename_lv_expr(ex.arg, rmap))
         if isinstance(ex, ContractExpr):
             return ContractExpr(ex.node_id, _rename_lv_expr(ex.lhs, rmap), _rename_lv_expr(ex.rhs, rmap))
+        if isinstance(ex, ContractSp24Expr):
+            return ContractSp24Expr(
+                ex.node_id,
+                _rename_lv_expr(ex.a_nz, rmap),
+                _rename_lv_expr(ex.a_meta, rmap),
+                _rename_lv_expr(ex.b, rmap),
+            )
+        if isinstance(ex, BlockScaleExpr):
+            return BlockScaleExpr(_rename_lv_expr(ex.expr, rmap), _rename_lv_expr(ex.scale, rmap), ex.block_size)
+        if isinstance(ex, SliceRange):
+            return SliceRange(
+                None if ex.start is None else _rename_lv_expr(ex.start, rmap),
+                None if ex.stop is None else _rename_lv_expr(ex.stop, rmap),
+                None if ex.step is None else _rename_lv_expr(ex.step, rmap),
+            )
         if isinstance(ex, OuterExpr):
             return OuterExpr(_rename_lv_expr(ex.lhs, rmap), _rename_lv_expr(ex.rhs, rmap))
         if isinstance(ex, SortExpr):
@@ -1350,6 +1521,7 @@ def decode_gbean_v2(
 
     def _close_top_frame() -> None:
         nonlocal regs
+        _clear_cv_state()
         if len(stack) <= 1:
             return
         fr = stack.pop()
@@ -1471,6 +1643,7 @@ def decode_gbean_v2(
 
         if op == "else_branch":
             lazy_depth = 0
+            _clear_cv_state()
             if len(stack) > 1 and stack[-1].kind == "if" and not stack[-1].in_else:
                 fr = stack[-1]
                 fr.then_stmts = fr.stmts
@@ -1482,6 +1655,7 @@ def decode_gbean_v2(
 
         if op == "enter_par":
             lazy_depth = 0
+            _clear_cv_state()
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and dims:
                 d = dims[a % len(dims)]
                 vn = fresh("p")
@@ -1494,6 +1668,7 @@ def decode_gbean_v2(
 
         if op == "enter_for":
             lazy_depth = 0
+            _clear_cv_state()
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and for_bounds:
                 bd = for_bounds[a % len(for_bounds)]
                 vn = fresh("l")
@@ -1506,6 +1681,7 @@ def decode_gbean_v2(
 
         if op == "enter_if":
             lazy_depth = 0
+            _clear_cv_state()
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING:
                 cond_e = _materialize_lazy(regs.get_b(a), min_depth=1)
                 saved = regs.snapshot()
@@ -1514,6 +1690,7 @@ def decode_gbean_v2(
 
         if op == "enter_while_tile":
             lazy_depth = 0
+            _clear_cv_state()
             if subop == 2:
                 # Extended while_tile header: optional iter_var + carries + inner cond
                 if not in_fold() and len(stack) - 1 < MAX_V2_NESTING:
@@ -1581,6 +1758,7 @@ def decode_gbean_v2(
 
         if op == "enter_tile_fold":
             lazy_depth = 0
+            _clear_cv_state()
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and dims:
                 bd = dims[a % len(dims)]
                 m_name, m_comps, m_vdim, m_tk = _resolve_monoid_spec(subop, b, c, dims, for_scan=False)
@@ -1600,6 +1778,7 @@ def decode_gbean_v2(
 
         if op == "enter_scan_fold":
             lazy_depth = 0
+            _clear_cv_state()
             if not in_fold() and len(stack) - 1 < MAX_V2_NESTING and dims:
                 bd = dims[a % len(dims)]
                 m_name, m_comps, m_vdim, m_tk = _resolve_monoid_spec(subop & 0x07, b, c, dims, for_scan=True)
@@ -1975,6 +2154,318 @@ def decode_gbean_v2(
                     emit_let(rhs_c, "f", dst)
             continue
 
+        if op == "contract_sp24":
+            if subop == 0x80:
+                pending_sp24_cfg = (
+                    a & 0x0F, b & 0x0F, c & 0x0F,
+                    dst & 0x03, (dst >> 2) & 0x03, (dst >> 4) & 0x03,
+                    bool((dst >> 6) & 1), bool((dst >> 7) & 1),
+                )
+                continue
+            cfg_sp = pending_sp24_cfg
+            pending_sp24_cfg = None
+            if not sp24_triples:
+                emit_let(NumLit(0.0), "f", dst)
+                continue
+            anz_tn, am_tn, b_tn = sp24_triples[(subop & 0x7F) % len(sp24_triples)]
+            anz_p, am_p, b_p = in_map_dec[anz_tn], in_map_dec[am_tn], in_map_dec[b_tn]
+            l_sels = (a & 0x0F, (a >> 4) & 0x0F, c & 0x0F, 0)
+            r_sels = (b & 0x0F, (b >> 4) & 0x0F, (c >> 4) & 0x0F, 0)
+            if cfg_sp is not None:
+                am_sels = (cfg_sp[0], cfg_sp[1], cfg_sp[2], 0)
+                anz_kax = cfg_sp[3] % len(anz_p.shape)
+                am_kax = cfg_sp[4] % len(am_p.shape)
+                b_kax = cfg_sp[5] % len(b_p.shape)
+                b_trans = cfg_sp[6]
+                anz_trans = cfg_sp[7]
+            else:
+                am_sels = l_sels
+                anz_kax = len(anz_p.shape) - 1
+                am_kax = len(am_p.shape) - 1
+                b_kax = len(b_p.shape) - 1
+                b_trans = True
+                anz_trans = False
+            anz_pref = _build_tensor_indices([d for ax, d in enumerate(anz_p.shape) if ax != anz_kax], l_sels)
+            am_pref = _build_tensor_indices([d for ax, d in enumerate(am_p.shape) if ax != am_kax], am_sels)
+            b_pref = _build_tensor_indices([d for ax, d in enumerate(b_p.shape) if ax != b_kax], r_sels)
+            if anz_pref is not None and am_pref is not None and b_pref is not None:
+                anz_idx = IndexExpr(anz_tn, list(anz_pref[:anz_kax]) + [None] + list(anz_pref[anz_kax:]), transposed=anz_trans)
+                am_idx = IndexExpr(am_tn, list(am_pref[:am_kax]) + [None] + list(am_pref[am_kax:]))
+                b_idx = IndexExpr(b_tn, list(b_pref[:b_kax]) + [None] + list(b_pref[b_kax:]), transposed=b_trans)
+                emit_let(ContractSp24Expr(fresh("c"), anz_idx, am_idx, b_idx), "f", dst)
+            else:
+                emit_let(NumLit(0.0), "f", dst)
+            continue
+
+        if op == "contract_view":
+            # Lossless composable operand-view builder subops (0x80..0x88)
+            if subop == 0x80:
+                slot_cv = dst & 0x0F
+                sels_cv = ((b >> 4) & 0x0F, c & 0x0F, (c >> 4) & 0x0F)
+                trans_cv = bool((b >> 3) & 1)
+                if (a & 0x80) and regs.view_slots:
+                    vkeys = sorted(regs.view_slots.keys())
+                    vref, base_tn, perm = regs.view_slots[vkeys[(a & 0x7F) % len(vkeys)]]
+                    base_p = in_map_dec.get(base_tn)
+                    if isinstance(vref, VarRef) and base_p is not None and base_p.dtype in CONTRACT_DTYPES_V2 and len(perm) >= 2:
+                        psh = [base_p.shape[ax] for ax in perm]
+                        k_ax_cv = (b & 0x07) % len(psh)
+                        pref_cv = _build_tensor_indices([d for ax, d in enumerate(psh) if ax != k_ax_cv], sels_cv)
+                        if pref_cv is not None:
+                            full_cv: List[Optional[Expr]] = list(pref_cv[:k_ax_cv]) + [None] + list(pref_cv[k_ax_cv:])
+                            cv_slots[slot_cv] = IndexExpr(vref.name, full_cv, transposed=trans_cv)
+                            cv_meta[slot_cv] = {
+                                "stage": 0, "k_ax": k_ax_cv,
+                                "k_dim": psh[k_ax_cv], "orig_k_dim": psh[k_ax_cv],
+                                "eff_dtype": base_p.dtype,
+                            }
+                elif in_contract_tensors:
+                    tp_cv = in_contract_tensors[(a & 0x7F) % len(in_contract_tensors)]
+                    k_ax_cv = (b & 0x07) % len(tp_cv.shape)
+                    pref_cv = _build_tensor_indices([d for ax, d in enumerate(tp_cv.shape) if ax != k_ax_cv], sels_cv)
+                    if pref_cv is not None:
+                        full_cv = list(pref_cv[:k_ax_cv]) + [None] + list(pref_cv[k_ax_cv:])
+                        cv_slots[slot_cv] = IndexExpr(tp_cv.name, full_cv, transposed=trans_cv)
+                        cv_meta[slot_cv] = {
+                            "stage": 0, "k_ax": k_ax_cv,
+                            "k_dim": tp_cv.shape[k_ax_cv], "orig_k_dim": tp_cv.shape[k_ax_cv],
+                            "eff_dtype": tp_cv.dtype,
+                        }
+                continue
+            if subop == 0x81:
+                slot_cv = dst & 0x0F
+                fl_sr = (dst >> 4) & 0x07
+                if fl_sr and slot_cv in cv_slots and cv_meta[slot_cv]["stage"] == 0 and isinstance(cv_slots[slot_cv], IndexExpr):
+                    ie_cv = cv_slots[slot_cv]
+                    k_ax_cv = cv_meta[slot_cv]["k_ax"]
+                    orig_kd = cv_meta[slot_cv]["orig_k_dim"]
+                    s_start: Expr = regs.get_i(a) if (fl_sr & 1) else NumLit(0.0)
+                    s_stop: Expr = (
+                        regs.get_i(b) if (fl_sr & 2)
+                        else (NumLit(float(int(orig_kd))) if orig_kd.isdigit() else VarRef(orig_kd))
+                    )
+                    s_step: Optional[Expr] = regs.get_i(c) if (fl_sr & 4) else None
+                    new_idxs = list(ie_cv.indices)
+                    new_idxs[k_ax_cv] = SliceRange(start=s_start, stop=s_stop, step=s_step)
+                    cv_slots[slot_cv] = IndexExpr(ie_cv.tensor, new_idxs, transposed=ie_cv.transposed)
+                    cv_meta[slot_cv]["k_dim"] = orig_kd
+                continue
+            if subop == 0x82:
+                slot_cv = dst & 0x0F
+                if kg_tensors and slot_cv in cv_slots and cv_meta[slot_cv]["stage"] == 0 and isinstance(cv_slots[slot_cv], IndexExpr):
+                    ie_cv = cv_slots[slot_cv]
+                    k_ax_cv = cv_meta[slot_cv]["k_ax"]
+                    orig_kd = cv_meta[slot_cv]["orig_k_dim"]
+                    kg_p = kg_tensors[a % len(kg_tensors)]
+                    new_idxs = list(ie_cv.indices)
+                    new_idxs[k_ax_cv] = SafeIdxExpr("clamp_idx", IndexExpr(kg_p.name, [None]), orig_kd)
+                    cv_slots[slot_cv] = IndexExpr(ie_cv.tensor, new_idxs, transposed=ie_cv.transposed)
+                    cv_meta[slot_cv]["k_dim"] = kg_p.shape[0]
+                continue
+            if subop == 0x83:
+                dst_s, src_s = dst & 0x0F, a & 0x0F
+                if src_s in cv_slots and cv_meta[src_s]["stage"] <= 1:
+                    c_op = _CV_CAST_OPS[b % len(_CV_CAST_OPS)]
+                    cv_slots[dst_s] = UnaryOp(c_op, cv_slots[src_s])
+                    cv_meta[dst_s] = {**cv_meta[src_s], "stage": 2, "eff_dtype": c_op}
+                continue
+            if subop == 0x84:
+                dst_s, src_s, sc_s = dst & 0x0F, a & 0x0F, b & 0x0F
+                if src_s in cv_slots and cv_meta[src_s]["stage"] <= 2 and sc_s in cv_scale_slots:
+                    blk_sz = max(1, (((dst >> 4) & 0x0F) << 8) | c)
+                    cv_slots[dst_s] = BlockScaleExpr(cv_slots[src_s], cv_scale_slots[sc_s], blk_sz)
+                    cv_meta[dst_s] = {**cv_meta[src_s], "stage": 3}
+                continue
+            if subop == 0x85:
+                if in_all_tensors:
+                    sp_cv = in_all_tensors[a % len(in_all_tensors)]
+                    sc_k_ax = (b & 0x07) % len(sp_cv.shape)
+                    sels_sc = ((b >> 4) & 0x0F, c & 0x0F, (c >> 4) & 0x0F)
+                    pref_sc = _build_tensor_indices([d for ax, d in enumerate(sp_cv.shape) if ax != sc_k_ax], sels_sc)
+                    if pref_sc is not None:
+                        cv_scale_slots[dst & 0x0F] = IndexExpr(
+                            sp_cv.name, list(pref_sc[:sc_k_ax]) + [None] + list(pref_sc[sc_k_ax:])
+                        )
+                continue
+            if subop == 0x86:
+                dst_s = dst & 0x0F
+                op_lin = _CV_LIN_OPS[(c & 0x03) % len(_CV_LIN_OPS)]
+                lmode = (c >> 2) & 0x03
+                if lmode == 0:
+                    sa_cv, sb_cv = a & 0x0F, b & 0x0F
+                    if (
+                        sa_cv in cv_slots and sb_cv in cv_slots
+                        and cv_meta[sa_cv]["stage"] <= 1 and cv_meta[sb_cv]["stage"] <= 1
+                        and cv_meta[sa_cv]["k_dim"] == cv_meta[sb_cv]["k_dim"]
+                    ):
+                        cv_slots[dst_s] = BinOp(op_lin, cv_slots[sa_cv], cv_slots[sb_cv])
+                        cv_meta[dst_s] = {**cv_meta[sa_cv], "stage": 1}
+                elif lmode == 1:
+                    sa_cv = a & 0x0F
+                    if sa_cv in cv_slots and cv_meta[sa_cv]["stage"] <= 1:
+                        cv_slots[dst_s] = BinOp(op_lin, cv_slots[sa_cv], regs.get_f(b))
+                        cv_meta[dst_s] = {**cv_meta[sa_cv], "stage": 1}
+                elif lmode == 2:
+                    sb_cv = b & 0x0F
+                    if sb_cv in cv_slots and cv_meta[sb_cv]["stage"] <= 1:
+                        cv_slots[dst_s] = BinOp(op_lin, regs.get_f(a), cv_slots[sb_cv])
+                        cv_meta[dst_s] = {**cv_meta[sb_cv], "stage": 1}
+                else:
+                    sa_cv = a & 0x0F
+                    if sa_cv in cv_slots and cv_meta[sa_cv]["stage"] <= 1:
+                        cv_slots[dst_s] = BinOp(op_lin, cv_slots[sa_cv], regs.get_i(b))
+                        cv_meta[dst_s] = {**cv_meta[sa_cv], "stage": 1}
+                continue
+            if subop == 0x87:
+                dst_s, src_s, sc_s = dst & 0x0F, a & 0x0F, (a >> 4) & 0x0F
+                if src_s in cv_slots and cv_meta[src_s]["stage"] <= 3:
+                    kmode = (c >> 6) & 0x03
+                    if kmode in (1, 2) and sc_s in cv_scale_slots:
+                        cmp_k = CMP_OPS[(c & 0x07) % len(CMP_OPS)]
+                        sc_ex = cv_scale_slots[sc_s]
+                        rhs_k: Expr = NumLit(0.0) if kmode == 2 else (regs.get_i(b) if ((c >> 3) & 1) else regs.get_f(b))
+                        k_pred: Expr = BinOp(cmp_k, rhs_k, sc_ex) if ((c >> 4) & 1) else BinOp(cmp_k, sc_ex, rhs_k)
+                    else:
+                        k_pred = regs.get_b(b)
+                    cv_slots[dst_s] = MaskExpr(k_pred, cv_slots[src_s], AbsentExpr())
+                    cv_meta[dst_s] = {**cv_meta[src_s], "stage": 4}
+                continue
+            if subop == 0x88:
+                ls_cv, rs_cv = a & 0x0F, b & 0x0F
+                if ls_cv in cv_slots and rs_cv in cv_slots:
+                    lm_cv, rm_cv = cv_meta[ls_cv], cv_meta[rs_cv]
+                    if lm_cv["k_dim"] == rm_cv["k_dim"] and _dtypes_contract_compat(lm_cv["eff_dtype"], rm_cv["eff_dtype"]):
+                        emit_let(ContractExpr(fresh("c"), cv_slots[ls_cv], cv_slots[rs_cv]), "f", dst)
+                        continue
+                emit_let(NumLit(0.0), "f", dst)
+                continue
+
+            # Direct single-word operand-view modes (total evolutionary decoding for subop < 0x80 or > 0x88)
+            eff_sub = subop & 0x7F
+            cv_mode = (eff_sub >> 5) & 0x03
+            pidx_cv = eff_sub & 0x1F
+            l_sels = (a & 0x0F, (a >> 4) & 0x0F, 0, 0)
+            r_sels = (b & 0x0F, (b >> 4) & 0x0F, 0, 0)
+            emitted_cv = False
+            if cv_mode == 0 and cv_pairs_any:
+                # Explicit cast-view contraction (`f8e4m3` / `f8e5m2` / `i8` / `bf16` / `f16`)
+                ltn, rtn, _ = cv_pairs_any[pidx_cv % len(cv_pairs_any)]
+                lp, rp = in_map_dec[ltn], in_map_dec[rtn]
+                l_pref = _build_tensor_indices(lp.shape[:-1], l_sels)
+                r_pref = _build_tensor_indices(rp.shape[:-1], r_sels)
+                if l_pref is not None and r_pref is not None:
+                    lc_idx = (c & 0x07) % (len(_CV_CAST_OPS) + 1)
+                    rc_idx = ((c >> 3) & 0x07) % (len(_CV_CAST_OPS) + 1)
+                    l_cast = _CV_CAST_OPS[lc_idx - 1] if lc_idx > 0 else None
+                    r_cast = _CV_CAST_OPS[rc_idx - 1] if rc_idx > 0 else None
+                    eff_l = l_cast if l_cast is not None else lp.dtype
+                    eff_r = r_cast if r_cast is not None else rp.dtype
+                    if not _dtypes_contract_compat(eff_l, eff_r):
+                        if l_cast is not None:
+                            r_cast = l_cast
+                        elif r_cast is not None:
+                            l_cast = r_cast
+                        else:
+                            l_cast = r_cast = "f8e4m3"
+                    lhs_e: Expr = IndexExpr(ltn, list(l_pref) + [None])
+                    rhs_e: Expr = IndexExpr(rtn, list(r_pref) + [None], transposed=(((c >> 6) & 1) == 0))
+                    if l_cast is not None:
+                        lhs_e = UnaryOp(l_cast, lhs_e)
+                    if r_cast is not None:
+                        rhs_e = UnaryOp(r_cast, rhs_e)
+                    emit_let(ContractExpr(fresh("c"), lhs_e, rhs_e), "f", dst)
+                    emitted_cv = True
+            elif cv_mode == 1 and contract_pairs:
+                # Block-scaled operand-view contraction (`block_scale(..., blk_k)`)
+                ltn, rtn, _ = contract_pairs[pidx_cv % len(contract_pairs)]
+                lp, rp = in_map_dec[ltn], in_map_dec[rtn]
+                l_pref = _build_tensor_indices(lp.shape[:-1], l_sels)
+                r_pref = _build_tensor_indices(rp.shape[:-1], r_sels)
+                if l_pref is not None and r_pref is not None:
+                    lhs_e = IndexExpr(ltn, list(l_pref) + [None])
+                    rhs_e = IndexExpr(rtn, list(r_pref) + [None], transposed=True)
+                    blk_k = _CV_BLK_SIZES[c & 0x03]
+                    side_b = (c >> 6) & 0x03
+                    if in_all_tensors:
+                        sp_s = in_all_tensors[((c >> 2) & 0x0F) % len(in_all_tensors)]
+                        if side_b in (0, 2, 3):
+                            sc_lp = _build_tensor_indices(sp_s.shape[:-1], l_sels)
+                            if sc_lp is not None:
+                                lhs_e = BlockScaleExpr(lhs_e, IndexExpr(sp_s.name, list(sc_lp) + [None]), blk_k)
+                        if side_b in (1, 2, 3):
+                            sc_rp = _build_tensor_indices(sp_s.shape[:-1], r_sels)
+                            if sc_rp is not None:
+                                rhs_e = BlockScaleExpr(rhs_e, IndexExpr(sp_s.name, list(sc_rp) + [None]), blk_k)
+                    emit_let(ContractExpr(fresh("c"), lhs_e, rhs_e), "f", dst)
+                    emitted_cv = True
+            elif cv_mode == 2 and contract_pairs:
+                # Strided/bounded `SliceRange(lo, hi, step)` contraction
+                ltn, rtn, k_dim_cv = contract_pairs[pidx_cv % len(contract_pairs)]
+                lp, rp = in_map_dec[ltn], in_map_dec[rtn]
+                l_pref = _build_tensor_indices(lp.shape[:-1], l_sels)
+                r_pref = _build_tensor_indices(rp.shape[:-1], r_sels)
+                if l_pref is not None and r_pref is not None:
+                    stride_v = (c & 0x03) + 1
+                    lo_mode = (c >> 2) & 0x03
+                    if lo_mode == 1:
+                        lo_e: Expr = regs.get_i((c >> 4) & 0x0F)
+                    elif lo_mode == 3:
+                        lo_e = NumLit(float((c >> 4) & 0x07))
+                    else:
+                        lo_e = NumLit(0.0)
+                    hi_e: Expr = NumLit(float(int(k_dim_cv))) if k_dim_cv.isdigit() else VarRef(k_dim_cv)
+                    step_e: Optional[Expr] = NumLit(float(stride_v)) if stride_v > 1 else None
+                    sl_r = SliceRange(start=lo_e, stop=hi_e, step=step_e)
+                    emit_let(
+                        ContractExpr(
+                            fresh("c"),
+                            IndexExpr(ltn, list(l_pref) + [sl_r]),
+                            IndexExpr(rtn, list(r_pref) + [sl_r], transposed=True),
+                        ),
+                        "f",
+                        dst,
+                    )
+                    emitted_cv = True
+            elif cv_mode == 3 and kg_pairs:
+                # `k_gather` contraction (`SafeIdxExpr('clamp_idx', IndexExpr(idx_t, [None]), bound)`)
+                ltn, l_kg, rtn, r_kg, _ = kg_pairs[pidx_cv % len(kg_pairs)]
+                lp, rp = in_map_dec[ltn], in_map_dec[rtn]
+                l_pref = _build_tensor_indices(lp.shape[:-1], l_sels)
+                r_pref = _build_tensor_indices(rp.shape[:-1], r_sels)
+                if l_pref is not None and r_pref is not None:
+                    l_kix: Optional[Expr] = SafeIdxExpr("clamp_idx", IndexExpr(l_kg, [None]), lp.shape[-1]) if l_kg is not None else None
+                    r_kix: Optional[Expr] = SafeIdxExpr("clamp_idx", IndexExpr(r_kg, [None]), rp.shape[-1]) if r_kg is not None else None
+                    emit_let(
+                        ContractExpr(
+                            fresh("c"),
+                            IndexExpr(ltn, list(l_pref) + [l_kix]),
+                            IndexExpr(rtn, list(r_pref) + [r_kix], transposed=True),
+                        ),
+                        "f",
+                        dst,
+                    )
+                    emitted_cv = True
+            elif contract_pairs:
+                # Fallback to standard contraction when kg_pairs empty
+                ltn, rtn, _ = contract_pairs[pidx_cv % len(contract_pairs)]
+                lp, rp = in_map_dec[ltn], in_map_dec[rtn]
+                l_pref = _build_tensor_indices(lp.shape[:-1], l_sels)
+                r_pref = _build_tensor_indices(rp.shape[:-1], r_sels)
+                if l_pref is not None and r_pref is not None:
+                    emit_let(
+                        ContractExpr(
+                            fresh("c"),
+                            IndexExpr(ltn, list(l_pref) + [None]),
+                            IndexExpr(rtn, list(r_pref) + [None], transposed=True),
+                        ),
+                        "f",
+                        dst,
+                    )
+                    emitted_cv = True
+            if not emitted_cv:
+                emit_let(NumLit(0.0), "f", dst)
+            continue
+
         if op == "vec_binop":
             vdims = regs.available_vec_dims()
             if vdims:
@@ -2252,6 +2743,20 @@ def _collect_expr_var_refs(e: Expr, out: Set[str]) -> None:
     elif isinstance(e, ContractExpr):
         _collect_expr_var_refs(e.lhs, out)
         _collect_expr_var_refs(e.rhs, out)
+    elif isinstance(e, ContractSp24Expr):
+        _collect_expr_var_refs(e.a_nz, out)
+        _collect_expr_var_refs(e.a_meta, out)
+        _collect_expr_var_refs(e.b, out)
+    elif isinstance(e, BlockScaleExpr):
+        _collect_expr_var_refs(e.expr, out)
+        _collect_expr_var_refs(e.scale, out)
+    elif isinstance(e, SliceRange):
+        if e.start is not None:
+            _collect_expr_var_refs(e.start, out)
+        if e.stop is not None:
+            _collect_expr_var_refs(e.stop, out)
+        if e.step is not None:
+            _collect_expr_var_refs(e.step, out)
     elif isinstance(e, TupleExpr):
         for el in e.elems:
             _collect_expr_var_refs(el, out)
@@ -2351,6 +2856,11 @@ def encode_bean_to_gbean_v2(
     scalar_i32_inputs = [p.name for p in prog.inputs if not p.shape and p.dtype in ("i32", "u32")]
     for_bounds = list(dims) + [s for s in scalar_i32_inputs if s not in dims]
     contract_pairs = _discover_contract_pairs_nd(prog.inputs)
+    in_map_enc = {p.name: p for p in prog.inputs}
+    in_contract_tensors = [p for p in prog.inputs if len(p.shape) >= 2 and p.dtype in CONTRACT_DTYPES_V2]
+    in_all_tensors = [p for p in prog.inputs if len(p.shape) >= 1]
+    kg_tensors = [p for p in prog.inputs if len(p.shape) == 1 and p.dtype == "i32"]
+    sp24_triples = _discover_sp24_triples(prog.inputs)
     read_map = {p.name: p for p in read_tensors}
 
     f_consts: List[float] = list(DEFAULT_V2_F_CONSTS)
@@ -2752,7 +3262,7 @@ def encode_bean_to_gbean_v2(
         # result slot, every intermediate temp slot allocated solely for its children is dead
         # and immediately released, so deep/wide trees (e.g. 511-node binary trees or 128-deep
         # unary chains) encode in O(height) registers instead of O(nodes).
-        if isinstance(e, (UnaryOp, BinOp, BitOpExpr, MaskExpr, ClampExpr, SafeIdxExpr, RandExpr, GatherExpr, ContractExpr, SortExpr, OracleCallExpr, LetExpr)):
+        if isinstance(e, (UnaryOp, BinOp, BitOpExpr, MaskExpr, ClampExpr, SafeIdxExpr, RandExpr, GatherExpr, ContractExpr, ContractSp24Expr, SortExpr, OracleCallExpr, LetExpr)):
             snap = {k: set(v) for k, v in stmt_temps.items()}
             res = _encode_expr_impl(e, cur_env, prefer_bank=prefer_bank, expect_dim=expect_dim)
             stmt_temps.clear()
@@ -3101,34 +3611,311 @@ def encode_bean_to_gbean_v2(
             emit_word("gather_tensor", t_idx, dst, a_b, b_b, c_b)
             return (out_bk, dst, None)
 
-        if isinstance(e, ContractExpr):
-            assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
-            lp = read_map[e.lhs.tensor]
-            rp = read_map[e.rhs.tensor]
-            if len(lp.shape) - 1 > 3 or len(rp.shape) - 1 > 3:
+        if isinstance(e, ContractSp24Expr):
+            if not (isinstance(e.a_nz, IndexExpr) and isinstance(e.a_meta, IndexExpr) and isinstance(e.b, IndexExpr)):
+                raise BeanCompileError("v2 encoder: contract_sp24 operands must be IndexExpr slices")
+            anz_p = in_map_enc[e.a_nz.tensor]
+            am_p = in_map_enc[e.a_meta.tensor]
+            b_p = in_map_enc[e.b.tensor]
+            if len(anz_p.shape) - 1 > 3 or len(am_p.shape) - 1 > 3 or len(b_p.shape) - 1 > 3:
                 raise BeanCompileError(
-                    f"v2 encoder: contract operands ({lp.name} rank {len(lp.shape)}, "
-                    f"{rp.name} rank {len(rp.shape)}) exceed 4D contract limit"
+                    f"v2 encoder: contract_sp24 operands ({anz_p.name}, {am_p.name}, {b_p.name}) exceed 4D limit"
                 )
-            p_idx = next(
-                i for i, (lt, rt, kd) in enumerate(contract_pairs)
-                if lt == lp.name and rt == rp.name and kd == lp.shape[-1]
+            t_idx = next(
+                i for i, (at, mt, bt) in enumerate(sp24_triples)
+                if at == anz_p.name and mt == am_p.name and bt == b_p.name
             )
-            if p_idx >= 256:
-                raise BeanCompileError(f"v2 encoder: contract pair index {p_idx} exceeds 255")
-            ls = [encode_idx_expr(ix, ds, cur_env) for ix, ds in zip(e.lhs.indices[:-1], lp.shape[:-1])]  # type: ignore[arg-type]
-            rs = [encode_idx_expr(ix, ds, cur_env) for ix, ds in zip(e.rhs.indices[:-1], rp.shape[:-1])]  # type: ignore[arg-type]
-            if any(not (0 <= s < 16) for s in ls + rs):
-                raise BeanCompileError("v2 encoder: contract operand index selector exceeds 4-bit range 0..15")
+            if t_idx >= 128:
+                raise BeanCompileError(f"v2 encoder: contract_sp24 triple index {t_idx} exceeds 127")
+            anz_kax = e.a_nz.indices.index(None)
+            am_kax = e.a_meta.indices.index(None)
+            b_kax = e.b.indices.index(None)
+            ls = [encode_idx_expr(ix, ds, cur_env) for ax, (ix, ds) in enumerate(zip(e.a_nz.indices, anz_p.shape)) if ax != anz_kax]  # type: ignore[arg-type]
+            ms = [encode_idx_expr(ix, ds, cur_env) for ax, (ix, ds) in enumerate(zip(e.a_meta.indices, am_p.shape)) if ax != am_kax]  # type: ignore[arg-type]
+            rs = [encode_idx_expr(ix, ds, cur_env) for ax, (ix, ds) in enumerate(zip(e.b.indices, b_p.shape)) if ax != b_kax]  # type: ignore[arg-type]
+            if any(not (0 <= s < 16) for s in ls + ms + rs):
+                raise BeanCompileError("v2 encoder: contract_sp24 operand index selector exceeds 4-bit range 0..15")
             while len(ls) < 3:
                 ls.append(0)
+            while len(ms) < 3:
+                ms.append(0)
             while len(rs) < 3:
                 rs.append(0)
+            needs_cfg = (
+                anz_kax != len(anz_p.shape) - 1
+                or am_kax != len(am_p.shape) - 1
+                or b_kax != len(b_p.shape) - 1
+                or ms != ls
+                or not e.b.transposed
+                or e.a_nz.transposed
+            )
+            if needs_cfg:
+                cfg_dst = (
+                    (anz_kax & 0x03)
+                    | ((am_kax & 0x03) << 2)
+                    | ((b_kax & 0x03) << 4)
+                    | ((1 if e.b.transposed else 0) << 6)
+                    | ((1 if e.a_nz.transposed else 0) << 7)
+                )
+                emit_word("contract_sp24", 0x80, cfg_dst, ms[0] & 0x0F, ms[1] & 0x0F, ms[2] & 0x0F)
             a_b = (ls[0] & 0x0F) | ((ls[1] & 0x0F) << 4)
             b_b = (rs[0] & 0x0F) | ((rs[1] & 0x0F) << 4)
             c_b = (ls[2] & 0x0F) | ((rs[2] & 0x0F) << 4)
             dst = alloc_f()
-            emit_word("contract", p_idx, dst, a_b, b_b, c_b)
+            emit_word("contract_sp24", t_idx, dst, a_b, b_b, c_b)
+            return ("f", dst, None)
+
+        if isinstance(e, ContractExpr):
+            def _is_plain_contract_enc(ce: ContractExpr) -> bool:
+                if not (isinstance(ce.lhs, IndexExpr) and isinstance(ce.rhs, IndexExpr)):
+                    return False
+                if ce.lhs.tensor not in in_map_enc or ce.rhs.tensor not in in_map_enc:
+                    return False
+                if ce.lhs.tensor in cur_env or ce.rhs.tensor in cur_env:
+                    return False
+                lp_c, rp_c = in_map_enc[ce.lhs.tensor], in_map_enc[ce.rhs.tensor]
+                if len(ce.lhs.indices) != len(lp_c.shape) or len(ce.rhs.indices) != len(rp_c.shape):
+                    return False
+                if ce.lhs.indices[-1] is not None or ce.rhs.indices[-1] is not None:
+                    return False
+                if any(ix is None or isinstance(ix, SliceRange) or _is_k_gather_slice(ix) for ix in ce.lhs.indices[:-1]):
+                    return False
+                if any(ix is None or isinstance(ix, SliceRange) or _is_k_gather_slice(ix) for ix in ce.rhs.indices[:-1]):
+                    return False
+                return (lp_c.name, rp_c.name, lp_c.shape[-1]) in contract_pairs
+
+            if _is_plain_contract_enc(e):
+                assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
+                lp = read_map[e.lhs.tensor]
+                rp = read_map[e.rhs.tensor]
+                if len(lp.shape) - 1 > 3 or len(rp.shape) - 1 > 3:
+                    raise BeanCompileError(
+                        f"v2 encoder: contract operands ({lp.name} rank {len(lp.shape)}, "
+                        f"{rp.name} rank {len(rp.shape)}) exceed 4D contract limit"
+                    )
+                p_idx = next(
+                    i for i, (lt, rt, kd) in enumerate(contract_pairs)
+                    if lt == lp.name and rt == rp.name and kd == lp.shape[-1]
+                )
+                if p_idx >= 256:
+                    raise BeanCompileError(f"v2 encoder: contract pair index {p_idx} exceeds 255")
+                ls = [encode_idx_expr(ix, ds, cur_env) for ix, ds in zip(e.lhs.indices[:-1], lp.shape[:-1])]  # type: ignore[arg-type]
+                rs = [encode_idx_expr(ix, ds, cur_env) for ix, ds in zip(e.rhs.indices[:-1], rp.shape[:-1])]  # type: ignore[arg-type]
+                if any(not (0 <= s < 16) for s in ls + rs):
+                    raise BeanCompileError("v2 encoder: contract operand index selector exceeds 4-bit range 0..15")
+                while len(ls) < 3:
+                    ls.append(0)
+                while len(rs) < 3:
+                    rs.append(0)
+                a_b = (ls[0] & 0x0F) | ((ls[1] & 0x0F) << 4)
+                b_b = (rs[0] & 0x0F) | ((rs[1] & 0x0F) << 4)
+                c_b = (ls[2] & 0x0F) | ((rs[2] & 0x0F) << 4)
+                dst = alloc_f()
+                emit_word("contract", p_idx, dst, a_b, b_b, c_b)
+                return ("f", dst, None)
+
+            # Extended v0.5.2 operand-view / SliceRange / k_gather / BlockScale / K-mask contraction via `contract_view`
+            next_cv = [0]
+            next_sc = [0]
+
+            def _alloc_cv_sl() -> int:
+                s = next_cv[0]
+                if s >= 16:
+                    raise BeanCompileError("v2 encoder: contract_view operand slot bank (16) exhausted")
+                next_cv[0] = s + 1
+                return s
+
+            def _alloc_sc_sl() -> int:
+                s = next_sc[0]
+                if s >= 16:
+                    raise BeanCompileError("v2 encoder: contract_view scale/mask slot bank (16) exhausted")
+                next_sc[0] = s + 1
+                return s
+
+            def _cv_has_slice(x: Expr) -> bool:
+                if isinstance(x, IndexExpr):
+                    return x.is_slice
+                if isinstance(x, UnaryOp):
+                    return _cv_has_slice(x.arg)
+                if isinstance(x, BinOp):
+                    return _cv_has_slice(x.lhs) or _cv_has_slice(x.rhs)
+                if isinstance(x, BlockScaleExpr):
+                    return _cv_has_slice(x.expr)
+                if isinstance(x, MaskExpr):
+                    return _cv_has_slice(x.true_val) or _cv_has_slice(x.false_val)
+                return False
+
+            def _encode_cv_scale_slice(sc_ie: IndexExpr) -> int:
+                sp_s = in_map_enc[sc_ie.tensor]
+                t_idx_s = next(i for i, p in enumerate(in_all_tensors) if p.name == sp_s.name)
+                if t_idx_s >= 256:
+                    raise BeanCompileError(f"v2 encoder: contract_view scale tensor index {t_idx_s} exceeds 255")
+                if len(sp_s.shape) - 1 > 3:
+                    raise BeanCompileError(f"v2 encoder: contract_view scale tensor {sp_s.name} rank exceeds 4D limit")
+                sc_kax = sc_ie.indices.index(None)
+                sels_s = [
+                    encode_idx_expr(ix, ds, cur_env)  # type: ignore[arg-type]
+                    for ax, (ix, ds) in enumerate(zip(sc_ie.indices, sp_s.shape))
+                    if ax != sc_kax
+                ]
+                if any(not (0 <= sv < 16) for sv in sels_s):
+                    raise BeanCompileError("v2 encoder: contract_view scale index selector exceeds 4-bit range 0..15")
+                while len(sels_s) < 3:
+                    sels_s.append(0)
+                sc_sl = _alloc_sc_sl()
+                b_sc = (sc_kax & 0x07) | ((sels_s[0] & 0x0F) << 4)
+                c_sc = (sels_s[1] & 0x0F) | ((sels_s[2] & 0x0F) << 4)
+                emit_word("contract_view", 0x85, sc_sl, t_idx_s, b_sc, c_sc)
+                return sc_sl
+
+            def _encode_cv_operand(op_e: Expr) -> int:
+                if isinstance(op_e, MaskExpr) and isinstance(op_e.false_val, AbsentExpr):
+                    in_sl = _encode_cv_operand(op_e.true_val)
+                    cond_e = op_e.cond
+                    if isinstance(cond_e, BinOp) and cond_e.op in CMP_OPS:
+                        if isinstance(cond_e.lhs, IndexExpr) and cond_e.lhs.is_slice:
+                            sc_sl = _encode_cv_scale_slice(cond_e.lhs)
+                            if _is_exact_int_operand(cond_e.rhs, cur_env):
+                                s_v = encode_as_i(cond_e.rhs, cur_env)
+                                is_i_f = 1
+                            else:
+                                s_v = encode_as_f(cond_e.rhs, cur_env)
+                                is_i_f = 0
+                            dst_sl = _alloc_cv_sl()
+                            c_km = (1 << 6) | (0 << 4) | (is_i_f << 3) | CMP_OPS.index(cond_e.op)
+                            emit_word("contract_view", 0x87, dst_sl, (in_sl & 0x0F) | ((sc_sl & 0x0F) << 4), s_v, c_km)
+                            return dst_sl
+                        if isinstance(cond_e.rhs, IndexExpr) and cond_e.rhs.is_slice:
+                            sc_sl = _encode_cv_scale_slice(cond_e.rhs)
+                            if _is_exact_int_operand(cond_e.lhs, cur_env):
+                                s_v = encode_as_i(cond_e.lhs, cur_env)
+                                is_i_f = 1
+                            else:
+                                s_v = encode_as_f(cond_e.lhs, cur_env)
+                                is_i_f = 0
+                            dst_sl = _alloc_cv_sl()
+                            c_km = (1 << 6) | (1 << 4) | (is_i_f << 3) | CMP_OPS.index(cond_e.op)
+                            emit_word("contract_view", 0x87, dst_sl, (in_sl & 0x0F) | ((sc_sl & 0x0F) << 4), s_v, c_km)
+                            return dst_sl
+                    if not _cv_has_slice(cond_e):
+                        b_sl = encode_as_b(cond_e, cur_env)
+                        dst_sl = _alloc_cv_sl()
+                        emit_word("contract_view", 0x87, dst_sl, in_sl & 0x0F, b_sl, 0)
+                        return dst_sl
+                    raise BeanCompileError(f"v2 encoder: unsupported contract_view K-mask predicate {cond_e}")
+
+                if isinstance(op_e, BlockScaleExpr):
+                    if not isinstance(op_e.scale, IndexExpr):
+                        raise BeanCompileError("v2 encoder: block_scale scale operand must be an IndexExpr slice")
+                    if not (1 <= op_e.block_size <= 4095):
+                        raise BeanCompileError(f"v2 encoder: block_scale block_size {op_e.block_size} out of 1..4095")
+                    in_sl = _encode_cv_operand(op_e.expr)
+                    sc_sl = _encode_cv_scale_slice(op_e.scale)
+                    dst_sl = _alloc_cv_sl()
+                    hi_blk = (op_e.block_size >> 8) & 0x0F
+                    lo_blk = op_e.block_size & 0xFF
+                    emit_word("contract_view", 0x84, (dst_sl & 0x0F) | (hi_blk << 4), in_sl, sc_sl, lo_blk)
+                    return dst_sl
+
+                if isinstance(op_e, UnaryOp) and op_e.op in _CV_CAST_OPS:
+                    in_sl = _encode_cv_operand(op_e.arg)
+                    dst_sl = _alloc_cv_sl()
+                    emit_word("contract_view", 0x83, dst_sl, in_sl, _CV_CAST_OPS.index(op_e.op), 0)
+                    return dst_sl
+
+                if isinstance(op_e, UnaryOp) and op_e.op == "-" and _cv_has_slice(op_e.arg):
+                    in_sl = _encode_cv_operand(op_e.arg)
+                    z_sl = encode_as_f(NumLit(0.0), cur_env)
+                    dst_sl = _alloc_cv_sl()
+                    emit_word("contract_view", 0x86, dst_sl, z_sl, in_sl, (2 << 2) | _CV_LIN_OPS.index("-"))
+                    return dst_sl
+
+                if isinstance(op_e, BinOp) and op_e.op in _CV_LIN_OPS and _cv_has_slice(op_e):
+                    l_has = _cv_has_slice(op_e.lhs)
+                    r_has = _cv_has_slice(op_e.rhs)
+                    op_c = _CV_LIN_OPS.index(op_e.op)
+                    if l_has and r_has:
+                        ls_sl = _encode_cv_operand(op_e.lhs)
+                        rs_sl = _encode_cv_operand(op_e.rhs)
+                        dst_sl = _alloc_cv_sl()
+                        emit_word("contract_view", 0x86, dst_sl, ls_sl, rs_sl, (0 << 2) | op_c)
+                        return dst_sl
+                    if l_has:
+                        ls_sl = _encode_cv_operand(op_e.lhs)
+                        rs_f = encode_as_f(op_e.rhs, cur_env)
+                        dst_sl = _alloc_cv_sl()
+                        emit_word("contract_view", 0x86, dst_sl, ls_sl, rs_f, (1 << 2) | op_c)
+                        return dst_sl
+                    ls_f = encode_as_f(op_e.lhs, cur_env)
+                    rs_sl = _encode_cv_operand(op_e.rhs)
+                    dst_sl = _alloc_cv_sl()
+                    emit_word("contract_view", 0x86, dst_sl, ls_f, rs_sl, (2 << 2) | op_c)
+                    return dst_sl
+
+                if isinstance(op_e, IndexExpr) and op_e.is_slice:
+                    s_axes = op_e.slice_axes
+                    if len(s_axes) != 1:
+                        raise BeanCompileError(f"v2 encoder: contract_view operand must have exactly 1 slice axis, got {len(s_axes)}")
+                    k_ax_o = s_axes[0]
+                    k_ix_o = op_e.indices[k_ax_o]
+                    if op_e.tensor in cur_env and cur_env[op_e.tensor][0] == "view":
+                        _, v_sl, (base_tn, perm) = cur_env[op_e.tensor]
+                        base_p = in_map_enc[base_tn]
+                        eff_shape = [base_p.shape[ax] for ax in perm]
+                        vpos = sorted(active_view_slots).index(v_sl)
+                        if vpos >= 128:
+                            raise BeanCompileError(f"v2 encoder: contract_view view index {vpos} exceeds 127")
+                        a_sl = 0x80 | vpos
+                    else:
+                        tp_o = in_map_enc[op_e.tensor]
+                        eff_shape = list(tp_o.shape)
+                        t_idx_o = next(i for i, p in enumerate(in_contract_tensors) if p.name == tp_o.name)
+                        if t_idx_o >= 128:
+                            raise BeanCompileError(f"v2 encoder: contract_view tensor index {t_idx_o} exceeds 127")
+                        a_sl = t_idx_o
+                    if len(eff_shape) - 1 > 3 or k_ax_o >= 8:
+                        raise BeanCompileError(f"v2 encoder: contract_view tensor {op_e.tensor} exceeds 4D limit")
+                    sels_o = [
+                        encode_idx_expr(ix, ds, cur_env)  # type: ignore[arg-type]
+                        for ax, (ix, ds) in enumerate(zip(op_e.indices, eff_shape))
+                        if ax != k_ax_o
+                    ]
+                    if any(not (0 <= sv < 16) for sv in sels_o):
+                        raise BeanCompileError("v2 encoder: contract_view operand index selector exceeds 4-bit range 0..15")
+                    while len(sels_o) < 3:
+                        sels_o.append(0)
+                    dst_sl = _alloc_cv_sl()
+                    b_sl = (k_ax_o & 0x07) | ((1 if op_e.transposed else 0) << 3) | ((sels_o[0] & 0x0F) << 4)
+                    c_sl = (sels_o[1] & 0x0F) | ((sels_o[2] & 0x0F) << 4)
+                    emit_word("contract_view", 0x80, dst_sl, a_sl, b_sl, c_sl)
+                    if isinstance(k_ix_o, SliceRange):
+                        fl_sr = 0
+                        sa_sr, sb_sr, sc_sr = 0, 0, 0
+                        if k_ix_o.start is not None:
+                            sa_sr = encode_as_i(k_ix_o.start, cur_env, allow_float_trunc=True)
+                            fl_sr |= 1
+                        if k_ix_o.stop is not None:
+                            sb_sr = encode_as_i(k_ix_o.stop, cur_env, allow_float_trunc=True)
+                            fl_sr |= 2
+                        if k_ix_o.step is not None:
+                            sc_sr = encode_as_i(k_ix_o.step, cur_env, allow_float_trunc=True)
+                            fl_sr |= 4
+                        if fl_sr:
+                            emit_word("contract_view", 0x81, (dst_sl & 0x0F) | (fl_sr << 4), sa_sr, sb_sr, sc_sr)
+                    elif _is_k_gather_slice(k_ix_o):
+                        assert isinstance(k_ix_o, SafeIdxExpr) and isinstance(k_ix_o.expr, IndexExpr)
+                        kg_idx = next(i for i, p in enumerate(kg_tensors) if p.name == k_ix_o.expr.tensor)
+                        if kg_idx >= 256:
+                            raise BeanCompileError(f"v2 encoder: contract_view k_gather index {kg_idx} exceeds 255")
+                        emit_word("contract_view", 0x82, dst_sl, kg_idx, 0, 0)
+                    return dst_sl
+
+                raise BeanCompileError(f"v2 encoder: unsupported contract_view operand {op_e}")
+
+            lhs_cv = _encode_cv_operand(e.lhs)
+            rhs_cv = _encode_cv_operand(e.rhs)
+            dst = alloc_f()
+            emit_word("contract_view", 0x88, dst, lhs_cv, rhs_cv, 0)
             return ("f", dst, None)
 
         if isinstance(e, BinOp):
@@ -3922,6 +4709,8 @@ _V2_OP_PORTS["gather_tensor"] = ("f", ())
 _V2_OP_PORTS["vec_index"] = ("f", ())
 _V2_OP_PORTS["mat_index"] = ("f", ())
 _V2_OP_PORTS["contract"] = ("f", ())
+_V2_OP_PORTS["contract_view"] = ("f", ())
+_V2_OP_PORTS["contract_sp24"] = ("f", ())
 _V2_OP_PORTS["rand_u01"] = ("f", ((3, "i"), (4, "i"), (5, "i")))
 _V2_OP_PORTS["rand_norm"] = ("f", ((3, "i"), (4, "i"), (5, "i")))
 _V2_OP_PORTS["oracle_eval"] = ("f", ((3, "vec"),))
@@ -4331,6 +5120,40 @@ def _apply_dataflow_mutation(
     return False
 
 
+def mutate_int_const_pool(
+    int_const_pool: Sequence[int],
+    rng: random.Random,
+) -> List[int]:
+    """Mutate one non-anchor entry (`idx >= 2`) of an integer constant pool (`iconsts`).
+
+    Preserves `0, 1` anchors at indices `0, 1`. Chooses randomly among:
+      1. `±1` step
+      2. `×2` scaling (or `2` when `0`)
+      3. `//2` truncation toward zero
+      4. Power-of-two jump (`1 << 1..10`) or bit-shift (`<< 1` / `>> 1`)
+    Clamped to the 24-bit signed inline int range `[-8388608, 8388607]`.
+    """
+    icp = [int(x) for x in int_const_pool]
+    if len(icp) <= 2:
+        return icp
+    idx_i = rng.randrange(2, len(icp))  # preserve 0, 1 anchors
+    val = icp[idx_i]
+    mode = rng.randrange(4)
+    if mode == 0:
+        new_v = val + rng.choice((-1, 1))
+    elif mode == 1:
+        new_v = (val * 2) if val != 0 else 2
+    elif mode == 2:
+        new_v = int(val / 2)
+    else:
+        if rng.random() < 0.5:
+            new_v = 1 << rng.randint(1, 10)
+        else:
+            new_v = (val << 1) if rng.random() < 0.5 else (val >> 1)
+    icp[idx_i] = max(-8388608, min(8388607, int(new_v)))
+    return icp
+
+
 def mutate_v2_genome(
     genes: Sequence[int],
     isa_dict: ISADictionary,
@@ -4339,13 +5162,19 @@ def mutate_v2_genome(
     cfg: Optional[DictMutationConfig] = None,
     *,
     allowed_expand_ops: Optional[Sequence[str]] = None,
-) -> Tuple[List[int], ISADictionary, List[float]]:
+    int_const_pool: Optional[Sequence[int]] = None,
+) -> Union[
+    Tuple[List[int], ISADictionary, List[float]],
+    Tuple[List[int], ISADictionary, List[float], List[int]],
+]:
     """Apply one evolutionary mutation step to a `.gbean` v2 genome + local ISA dictionary.
 
     - Proposals use `isa_dict.sample_active_local_id(rng)` weighted by entry proposal weights.
     - Rare dictionary expansion adds an op from `UNIVERSAL_ISA_V2` at a fresh unused `local_id`
       (NEVER shifting or reinterpreting existing instructions!).
     - Rare dictionary contraction deactivates an entry (preserving neutral genetic material!).
+    - Backward compatibility: returns the exact 3-tuple `(g, d, cp)` when `int_const_pool is None`,
+      and the 4-tuple `(g, d, cp, icp)` when `int_const_pool` is provided.
     """
     mc = cfg if cfg is not None else DictMutationConfig()
     g = [int(b) & 0xFF for b in genes]
@@ -4353,6 +5182,9 @@ def mutate_v2_genome(
         g.extend([0] * (V2_WORD_BYTES - (len(g) % V2_WORD_BYTES)))
     d = isa_dict.copy()
     cp = [float(x) for x in const_pool] if const_pool else list(DEFAULT_V2_F_CONSTS)
+    icp: Optional[List[int]] = None
+    if int_const_pool is not None:
+        icp = [int(x) for x in int_const_pool] if int_const_pool else list(DEFAULT_V2_I_CONSTS)
 
     # 1. Rare genome-local dictionary mutations (expansion / contraction / toggle / reweight)
     if mc.allow_dict_mutation:
@@ -4377,10 +5209,25 @@ def mutate_v2_genome(
             e = rng.choice(d.active_entries())
             e.weight = max(0.05, min(20.0, e.weight * math.exp(rng.gauss(0.0, 0.35))))
 
-    # 2. Constant pool perturbation
+    # 2. Multi-scale float constant pool perturbation (preserving 0.0, 1.0 anchors)
     if rng.random() < mc.p_const_mut and len(cp) > 2:
         idx_c = rng.randrange(2, len(cp))  # preserve 0.0, 1.0 anchors
-        cp[idx_c] = float(cp[idx_c] + rng.gauss(0.0, 0.25))
+        val = cp[idx_c]
+        if abs(val) > 1e-12 and rng.random() < mc.p_const_log_scale:
+            log_step = max(-20.0, min(20.0, rng.gauss(0.0, mc.const_log_sigma)))
+            new_val = val * math.exp(log_step)
+            if rng.random() < 0.05:
+                new_val = -new_val
+        else:
+            scale = 0.25 if val == 0.0 else max(abs(val) * 0.25, 1e-6)
+            new_val = val + rng.gauss(0.0, scale)
+        if not math.isfinite(new_val):
+            new_val = val if math.isfinite(val) else 0.0
+        cp[idx_c] = float(max(-1e30, min(1e30, new_val)))
+
+    # 2b. Integer constant pool evolution (when `int_const_pool` is supplied)
+    if icp is not None and rng.random() < mc.p_int_const_mut:
+        icp = mutate_int_const_pool(icp, rng)
 
     # 3. Generic dataflow-aware structural mutation (when enabled)
     n_words = len(g) // V2_WORD_BYTES
@@ -4390,6 +5237,8 @@ def mutate_v2_genome(
             out_g: List[int] = []
             for w in word_list:
                 out_g.extend(int(b) & 0xFF for b in w)
+            if icp is not None:
+                return out_g, d, cp, icp
             return out_g, d, cp
 
     # 4. Unrestricted random-byte / word mutation sampled from the active genome-local dictionary
@@ -4414,7 +5263,32 @@ def mutate_v2_genome(
         byte_off = rng.randrange(1, V2_WORD_BYTES)
         g[w_idx + byte_off] = rng.randrange(256)
 
+    if icp is not None:
+        return g, d, cp, icp
     return g, d, cp
+
+
+def mutate_v2_genome_full(
+    genes: Sequence[int],
+    isa_dict: ISADictionary,
+    const_pool: Sequence[float],
+    int_const_pool: Sequence[int],
+    rng: random.Random,
+    cfg: Optional[DictMutationConfig] = None,
+    *,
+    allowed_expand_ops: Optional[Sequence[str]] = None,
+) -> Tuple[List[int], ISADictionary, List[float], List[int]]:
+    """Dedicated 4-tuple evolutionary mutation helper returning `(genes, isa_dict, const_pool, int_const_pool)`."""
+    res = mutate_v2_genome(
+        genes,
+        isa_dict,
+        const_pool,
+        rng,
+        cfg=cfg,
+        allowed_expand_ops=allowed_expand_ops,
+        int_const_pool=int_const_pool,
+    )
+    return res  # type: ignore[return-value]
 
 
 def count_neutral_v2_words(genes: Sequence[int], isa_dict: ISADictionary) -> Tuple[int, int]:

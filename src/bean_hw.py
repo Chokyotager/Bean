@@ -1075,11 +1075,12 @@ class ResourceEstimate:
     est_occupancy: float
     fits_hardware: bool
     violations: Tuple[str, ...] = ()
+    est_alu_ops_per_tile: int = 0
 
 
 def estimate_kernel_resources(km: object, hw: Optional[GpuHardwareInfo] = None) -> ResourceEstimate:
     """Fast static resource & occupancy estimator on executable `KernelModule` (pre-NVRTC filter)."""
-    from bean_kir import KDeclArray, KDeclSmem, KIf, KLoop, KTcMmaGrid, KTcMmaTile
+    from bean_kir import KBinOp, KDeclArray, KDeclSmem, KFma, KIf, KLetExpr, KLoop, KSelect, KStoreSmem, KTcMmaGrid, KTcMmaTile, KUnOp
 
     target = getattr(km, "target", "cuda")
     launch = getattr(km, "launch")
@@ -1090,12 +1091,39 @@ def estimate_kernel_resources(km: object, hw: Optional[GpuHardwareInfo] = None) 
     acc_regs = 0
     frag_regs = 0
     max_tile_regs = 0
+    view_regs = 0
+    est_alu_ops = 0
 
     def _elem_bytes(dt: str) -> int:
+        if dt in ("i8", "u8", "f8e4m3", "f8e5m2", "i4x2", "f4e2m1x2"):
+            return 1
         return 2 if dt in ("bf16", "f16") else 4
 
+    def _count_expr_ops(e: object) -> Tuple[int, int]:
+        if isinstance(e, KUnOp):
+            c_ops, c_regs = _count_expr_ops(e.arg)
+            is_cast = e.op in ("f8e4m3", "f8e5m2", "i8", "bf16", "f16", "f32")
+            return c_ops + (2 if is_cast else 1), c_regs + (1 if is_cast else 0)
+        if isinstance(e, KBinOp):
+            lo, lr = _count_expr_ops(e.lhs)
+            ro, rr = _count_expr_ops(e.rhs)
+            return lo + ro + 1, max(lr, rr) + 1
+        if isinstance(e, KFma):
+            ao, ar = _count_expr_ops(e.a)
+            bo, br = _count_expr_ops(e.b)
+            co, cr = _count_expr_ops(e.c)
+            return ao + bo + co + 2, max(ar, br, cr) + 1
+        if isinstance(e, KSelect):
+            to, tr = _count_expr_ops(e.true_val)
+            fo, fr = _count_expr_ops(e.false_val)
+            return to + fo, max(tr, fr)
+        if isinstance(e, KLetExpr):
+            ro, rr = _count_expr_ops(e.result)
+            return ro + len(e.stmts), rr + 1
+        return 0, 0
+
     def _walk(stmts: list) -> None:
-        nonlocal static_smem, acc_regs, frag_regs, max_tile_regs
+        nonlocal static_smem, acc_regs, frag_regs, max_tile_regs, view_regs, est_alu_ops
         for st in stmts:
             if isinstance(st, KDeclSmem):
                 if not st.dynamic:
@@ -1105,10 +1133,19 @@ def estimate_kernel_resources(km: object, hw: Optional[GpuHardwareInfo] = None) 
                 for d in st.dims:
                     n *= d
                 acc_regs += n
+            elif isinstance(st, KStoreSmem):
+                ops_e, regs_e = _count_expr_ops(st.val)
+                if ops_e > 0:
+                    elems = max(1, int(st.coop_elems))
+                    est_alu_ops += ops_e * elems
+                    view_regs = max(view_regs, min(24, regs_e + 2))
             elif isinstance(st, KTcMmaGrid):
-                f_r = st.wm_tiles * (4 if st.mma_k == 16 else 2) + st.wn_tiles * (2 if st.mma_k == 16 else 1)
+                f_r = st.wm_tiles * (4 if st.mma_k >= 16 else 2) + st.wn_tiles * (2 if st.mma_k >= 16 else 1)
                 frag_regs = max(frag_regs, f_r)
                 max_tile_regs = max(max_tile_regs, st.wm_tiles * st.wn_tiles * 4)
+                if getattr(st, "is_sp24", False):
+                    frag_regs = max(frag_regs, f_r + st.wm_tiles)
+                    est_alu_ops += st.wm_tiles * st.wn_tiles * 8
             elif isinstance(st, KTcMmaTile):
                 frag_regs = max(frag_regs, 6)
             elif isinstance(st, KLoop):
@@ -1122,7 +1159,7 @@ def estimate_kernel_resources(km: object, hw: Optional[GpuHardwareInfo] = None) 
     thr = int(launch.threads_per_cta)
     ws = max(1, int(launch.warp_size))
     warps = (thr + ws - 1) // ws
-    est_regs = min(512, acc_regs + frag_regs + 36)
+    est_regs = min(512, acc_regs + frag_regs + view_regs + 36)
     cta_reg_cap = (info.max_regs_per_block // thr) if thr > 0 else info.max_regs_per_thread
     eff_reg_lim = min(info.max_regs_per_thread, cta_reg_cap)
     est_spill = max(0, (est_regs - eff_reg_lim) * 4)
@@ -1163,6 +1200,7 @@ def estimate_kernel_resources(km: object, hw: Optional[GpuHardwareInfo] = None) 
         est_occupancy=min(1.0, occ),
         fits_hardware=(len(violations) == 0),
         violations=tuple(violations),
+        est_alu_ops_per_tile=est_alu_ops,
     )
 
 

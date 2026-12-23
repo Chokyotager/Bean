@@ -674,4 +674,376 @@ theorem checkDispatchImpliesSpec_sound (ruleModes specModes : List (String × In
   rw [← hrEq.1, ← hrEq.2]
   exact hRule r hrMem
 
+/-! ### 8. Bean v0.5.2 CTA Output-Tile Hoisted `IfStmt` Skipping -/
+
+/-- **CTA Output-Tile Hoisted Skip Soundness**:
+    If a predicate `pred m n` evaluates to `false` on every coordinate `(m, n)` of a 2D
+    output tile `[m0, m0 + bm) × [n0, n0 + bn)`, then skipping the entire contraction K-loop
+    and jumping directly to the `else` / zero epilogue is semantically exact for every cell. -/
+theorem ctaTileSkip_sound {α : Type}
+    (m0 bm n0 bn : Int) (pred : Int → Int → Bool)
+    (thenVal elseVal : Int → Int → α)
+    (hInactive : ∀ m n, m0 ≤ m → m < m0 + bm → n0 ≤ n → n < n0 + bn → pred m n = false) :
+    ∀ m n, m0 ≤ m → m < m0 + bm → n0 ≤ n → n < n0 + bn →
+      (if pred m n then thenVal m n else elseVal m n) = elseVal m n := by
+  intro m n hmLo hmHi hnLo hnHi
+  rw [hInactive m n hmLo hmHi hnLo hnHi]
+  rfl
+
+/-- **CTA Output-Tile All-Active Hoisting Soundness**:
+    Symmetric dual of `ctaTileSkip_sound`: if `pred m n = true` everywhere in
+    `[m0, m0 + bm) × [n0, n0 + bn)`, the branch simplifies unconditionally to `thenVal m n`. -/
+theorem ctaTileAllActive_sound {α : Type}
+    (m0 bm n0 bn : Int) (pred : Int → Int → Bool)
+    (thenVal elseVal : Int → Int → α)
+    (hActive : ∀ m n, m0 ≤ m → m < m0 + bm → n0 ≤ n → n < n0 + bn → pred m n = true) :
+    ∀ m n, m0 ≤ m → m < m0 + bm → n0 ≤ n → n < n0 + bn →
+      (if pred m n then thenVal m n else elseVal m n) = thenVal m n := by
+  intro m n hmLo hmHi hnLo hnHi
+  rw [hActive m n hmLo hmHi hnLo hnHi]
+  rfl
+
+/-- Computable point-by-point tile inactivity checker over `[m0, m0 + bm) × [n0, n0 + bn)`. -/
+def checkTileAllInactive (m0 n0 : Int) (bm bn : Nat) (pred : Int → Int → Bool) : Bool :=
+  (List.range bm).all fun dm =>
+    (List.range bn).all fun dn =>
+      !(pred (m0 + (dm : Int)) (n0 + (dn : Int)))
+
+theorem checkTileAllInactive_sound {α : Type}
+    (m0 n0 : Int) (bm bn : Nat) (pred : Int → Int → Bool)
+    (thenVal elseVal : Int → Int → α)
+    (hCheck : checkTileAllInactive m0 n0 bm bn pred = true) :
+    ∀ m n, m0 ≤ m → m < m0 + (bm : Int) → n0 ≤ n → n < n0 + (bn : Int) →
+      (if pred m n then thenVal m n else elseVal m n) = elseVal m n := by
+  apply ctaTileSkip_sound m0 (bm : Int) n0 (bn : Int) pred thenVal elseVal
+  intro m n hmLo hmHi hnLo hnHi
+  unfold checkTileAllInactive at hCheck
+  rw [List.all_eq_true] at hCheck
+  have hdm : (m - m0).toNat < bm := by omega
+  have hdn : (n - n0).toNat < bn := by omega
+  have hRow := hCheck (m - m0).toNat (List.mem_range.mpr hdm)
+  rw [List.all_eq_true] at hRow
+  have hCell := hRow (n - n0).toNat (List.mem_range.mpr hdn)
+  have hmEq : m0 + ((m - m0).toNat : Int) = m := by omega
+  have hnEq : n0 + ((n - n0).toNat : Int) = n := by omega
+  rw [hmEq, hnEq] at hCell
+  simpa using hCell
+
+/-- Affine 2D tile predicates over CTA output coordinates `(m, n)`. -/
+inductive AffineTilePred where
+  | mGeN                           -- `m ≥ n` (lower-triangular / causal)
+  | mLeN                           -- `m ≤ n` (upper-triangular)
+  | mLt (hi : Int)                 -- `m < hi`
+  | mGe (lo : Int)                 -- `m ≥ lo`
+  | nLt (hi : Int)                 -- `n < hi`
+  | nGe (lo : Int)                 -- `n ≥ lo`
+  | mSubNGe (c : Int)              -- `m - n ≥ c` (banded lower)
+  | mSubNLe (c : Int)              -- `m - n ≤ c` (banded upper)
+  | andP (a b : AffineTilePred)    -- `a && b`
+  | orP  (a b : AffineTilePred)    -- `a || b`
+  deriving DecidableEq, Repr
+
+/-- Exact Boolean denotation of `AffineTilePred` at integer coordinates `(m, n)`. -/
+def evalAffineTilePred (m n : Int) : AffineTilePred → Bool
+  | .mGeN        => decide (n ≤ m)
+  | .mLeN        => decide (m ≤ n)
+  | .mLt hi      => decide (m < hi)
+  | .mGe lo      => decide (lo ≤ m)
+  | .nLt hi      => decide (n < hi)
+  | .nGe lo      => decide (lo ≤ n)
+  | .mSubNGe c   => decide (c ≤ m - n)
+  | .mSubNLe c   => decide (m - n ≤ c)
+  | .andP a b    => evalAffineTilePred m n a && evalAffineTilePred m n b
+  | .orP a b     => evalAffineTilePred m n a || evalAffineTilePred m n b
+
+/-- Decidable O(1)-per-atom interval-box checker certifying that an `AffineTilePred` is
+    uniformly `false` on the closed tile box `[mLo, mHi] × [nLo, nHi]`. -/
+def checkAffineTileInactive (mLo mHi nLo nHi : Int) : AffineTilePred → Bool
+  | .mGeN        => decide (mHi < nLo)
+  | .mLeN        => decide (nHi < mLo)
+  | .mLt hi      => decide (hi ≤ mLo)
+  | .mGe lo      => decide (mHi < lo)
+  | .nLt hi      => decide (hi ≤ nLo)
+  | .nGe lo      => decide (nHi < lo)
+  | .mSubNGe c   => decide (mHi - nLo < c)
+  | .mSubNLe c   => decide (c < mLo - nHi)
+  | .andP a b    => checkAffineTileInactive mLo mHi nLo nHi a ||
+                    checkAffineTileInactive mLo mHi nLo nHi b
+  | .orP a b     => checkAffineTileInactive mLo mHi nLo nHi a &&
+                    checkAffineTileInactive mLo mHi nLo nHi b
+
+/-- **Affine Tile-Box Inactivity Checker Soundness Theorem**:
+    Whenever `checkAffineTileInactive mLo mHi nLo nHi p = true`, every `(m, n)` in
+    `[mLo, mHi] × [nLo, nHi]` satisfies `evalAffineTilePred m n p = false`. -/
+theorem checkAffineTileInactive_sound (mLo mHi nLo nHi : Int) (p : AffineTilePred)
+    (hCheck : checkAffineTileInactive mLo mHi nLo nHi p = true) :
+    ∀ m n, mLo ≤ m → m ≤ mHi → nLo ≤ n → n ≤ nHi →
+      evalAffineTilePred m n p = false := by
+  induction p with
+  | mGeN =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, decide_eq_true_eq] at hCheck
+    simp only [evalAffineTilePred, decide_eq_false_iff_not]; omega
+  | mLeN =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, decide_eq_true_eq] at hCheck
+    simp only [evalAffineTilePred, decide_eq_false_iff_not]; omega
+  | mLt hi =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, decide_eq_true_eq] at hCheck
+    simp only [evalAffineTilePred, decide_eq_false_iff_not]; omega
+  | mGe lo =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, decide_eq_true_eq] at hCheck
+    simp only [evalAffineTilePred, decide_eq_false_iff_not]; omega
+  | nLt hi =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, decide_eq_true_eq] at hCheck
+    simp only [evalAffineTilePred, decide_eq_false_iff_not]; omega
+  | nGe lo =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, decide_eq_true_eq] at hCheck
+    simp only [evalAffineTilePred, decide_eq_false_iff_not]; omega
+  | mSubNGe c =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, decide_eq_true_eq] at hCheck
+    simp only [evalAffineTilePred, decide_eq_false_iff_not]; omega
+  | mSubNLe c =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, decide_eq_true_eq] at hCheck
+    simp only [evalAffineTilePred, decide_eq_false_iff_not]; omega
+  | andP a b iha ihb =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, Bool.or_eq_true] at hCheck
+    simp only [evalAffineTilePred]
+    rcases hCheck with ha | hb
+    · rw [iha ha m n hmLo hmHi hnLo hnHi]; rfl
+    · rw [ihb hb m n hmLo hmHi hnLo hnHi, Bool.and_false]
+  | orP a b iha ihb =>
+    intro m n hmLo hmHi hnLo hnHi
+    simp only [checkAffineTileInactive, Bool.and_eq_true] at hCheck
+    simp only [evalAffineTilePred]
+    rw [iha hCheck.1 m n hmLo hmHi hnLo hnHi, ihb hCheck.2 m n hmLo hmHi hnLo hnHi]
+    rfl
+
+/-! ### 9. Bean v0.5.2 Explicit Sub-K Slice & K-Tile Block-Mask Skipping -/
+
+private theorem foldM_optionMonoid_mask_eq_filter {α S : Type} (M : Bean.OnlineMonoid α S)
+    (p : Nat → Bool) (f : Nat → α) (xs : List Nat) :
+    Bean.foldM (optionMonoid M) (xs.map (fun k => if p k then some (f k) else none)) =
+    Bean.foldM M ((xs.filter p).map f) := by
+  induction xs with
+  | nil => rfl
+  | cons a tl ih =>
+    have hCons1 : (a :: tl).map (fun k => if p k then some (f k) else none) =
+        [if p a then some (f a) else none] ++ tl.map (fun k => if p k then some (f k) else none) := rfl
+    rw [hCons1, Bean.foldM_append, ih]
+    cases hpa : p a with
+    | false =>
+      simp only [List.filter_cons, hpa, Bool.false_eq_true, ↓reduceIte]
+      simp [Bean.foldM, optionMonoid, M.id_left]
+    | true =>
+      simp only [List.filter_cons, hpa, ↓reduceIte, List.map_cons]
+      have hCons2 : f a :: (tl.filter p).map f = [f a] ++ (tl.filter p).map f := rfl
+      rw [hCons2, Bean.foldM_append]
+      simp [Bean.foldM, optionMonoid, M.id_left]
+
+/-- Predicate selecting elements of an explicit strided sub-K slice `[lo, hi)` with step `stride`. -/
+def subKSliceMask (lo hi stride k : Nat) : Bool :=
+  decide (lo ≤ k) && decide (k < hi) && decide ((k - lo) % stride = 0)
+
+/-- Explicit index list `[lo, lo + stride, lo + 2*stride, ... < min hi K]`. -/
+def subKSliceIndices (lo hi K stride : Nat) : List Nat :=
+  let effHi := min hi K
+  let count := if stride = 0 then 0 else (effHi - lo + stride - 1) / stride
+  (List.range count).map (fun j => lo + j * stride)
+
+private theorem natRangeFrom_zero (K : Nat) : natRangeFrom 0 K = List.range K := by
+  unfold natRangeFrom
+  simp
+
+private theorem range_filter_subKSlice (lo hi K stride : Nat) (hStride : stride > 0) :
+    (List.range K).filter (subKSliceMask lo hi stride) = subKSliceIndices lo hi K stride := by
+  have hNe : stride ≠ 0 := by omega
+  induction K with
+  | zero =>
+    have hZero : (min hi 0 - lo + stride - 1) / stride = 0 := by
+      have h1 : min hi 0 - lo + stride - 1 = stride - 1 := by omega
+      rw [h1]
+      exact Nat.div_eq_of_lt (by omega)
+    simp only [List.range_zero, List.filter_nil, subKSliceIndices, hNe, ↓reduceIte, hZero,
+               List.map_nil]
+  | succ k ih =>
+    rw [List.range_succ, List.filter_append, ih]
+    simp only [subKSliceIndices, hNe, ↓reduceIte]
+    cases hMask : subKSliceMask lo hi stride k with
+    | true =>
+      have hMaskProp := hMask
+      simp only [subKSliceMask, Bool.and_eq_true, decide_eq_true_eq] at hMaskProp
+      obtain ⟨⟨hLoK, hKHi⟩, hMod⟩ := hMaskProp
+      have hMinK : min hi k = k := by omega
+      have hMinS : min hi (k + 1) = k + 1 := by omega
+      rw [hMinK, hMinS]
+      let q := (k - lo) / stride
+      have hDivEq : k - lo = q * stride := by
+        have hdm := Nat.div_add_mod (k - lo) stride
+        rw [hMod, Nat.add_zero, Nat.mul_comm] at hdm
+        exact hdm.symm
+      have hCntK : (k - lo + stride - 1) / stride = q := by
+        have h1 : k - lo + stride - 1 = (stride - 1) + q * stride := by omega
+        rw [h1, Nat.add_mul_div_right _ _ hStride, Nat.div_eq_of_lt (by omega), Nat.zero_add]
+      have hCntS : (k + 1 - lo + stride - 1) / stride = q + 1 := by
+        have h1 : k + 1 - lo + stride - 1 = (q + 1) * stride := by
+          rw [Nat.add_mul, Nat.one_mul]; omega
+        rw [h1, Nat.mul_div_cancel _ hStride]
+      rw [hCntK, hCntS, List.range_succ, List.map_append]
+      simp only [List.filter_cons, hMask, ↓reduceIte, List.filter_nil, List.map_cons, List.map_nil]
+      congr 1
+      have hLast : lo + q * stride = k := by omega
+      rw [hLast]
+    | false =>
+      simp only [List.filter_cons, hMask, Bool.false_eq_true, ↓reduceIte, List.filter_nil,
+                 List.append_nil]
+      congr 2
+      by_cases hKHi : k < hi
+      · by_cases hLoK : lo ≤ k
+        · have hModNe : (k - lo) % stride ≠ 0 := by
+            intro hMod
+            have hT : subKSliceMask lo hi stride k = true := by
+              simp [subKSliceMask, hLoK, hKHi, hMod]
+            rw [hT] at hMask; cases hMask
+          have hMinK : min hi k = k := by omega
+          have hMinS : min hi (k + 1) = k + 1 := by omega
+          rw [hMinK, hMinS]
+          let q := (k - lo) / stride
+          let r := (k - lo) % stride
+          have hRPos : 1 ≤ r := by omega
+          have hRLt : r < stride := Nat.mod_lt _ hStride
+          have hDecomp : k - lo = r + q * stride := by
+            have hdm := Nat.div_add_mod (k - lo) stride
+            rw [Nat.mul_comm, Nat.add_comm] at hdm
+            exact hdm.symm
+          have hCntK : (k - lo + stride - 1) / stride = q + 1 := by
+            have h1 : k - lo + stride - 1 = (r - 1) + (q + 1) * stride := by
+              rw [Nat.add_mul, Nat.one_mul]; omega
+            rw [h1, Nat.add_mul_div_right _ _ hStride, Nat.div_eq_of_lt (by omega), Nat.zero_add]
+          have hCntS : (k + 1 - lo + stride - 1) / stride = q + 1 := by
+            have h1 : k + 1 - lo + stride - 1 = r + (q + 1) * stride := by
+              rw [Nat.add_mul, Nat.one_mul]; omega
+            rw [h1, Nat.add_mul_div_right _ _ hStride, Nat.div_eq_of_lt hRLt, Nat.zero_add]
+          rw [hCntK, hCntS]
+        · have hSubK : min hi k - lo = 0 := by omega
+          have hSubS : min hi (k + 1) - lo = 0 := by omega
+          rw [hSubK, hSubS]
+      · have hMinEq : min hi (k + 1) = min hi k := by omega
+        rw [hMinEq]
+
+/-- **Explicit Sub-K Slice Skipping Soundness Theorem**:
+    For ANY associative `OnlineMonoid α S` and any strided slice `[lo, hi)` with `stride > 0`,
+    masking a full `0..K` fold with `k >= lo && k < hi && (k - lo) % stride == 0` (putting
+    `none` / `absent` elsewhere) produces the exact same monoid result as folding only the
+    explicit strided slice `[lo, lo + stride, lo + 2*stride, ... < min hi K]`. -/
+theorem subKSliceSkip_sound {α S : Type} (M : Bean.OnlineMonoid α S)
+    (f : Nat → α) (lo hi K stride : Nat) (hStride : stride > 0) :
+    foldRange (optionMonoid M)
+      (fun k => if subKSliceMask lo hi stride k then some (f k) else none) 0 K =
+    Bean.foldM M ((subKSliceIndices lo hi K stride).map f) := by
+  unfold foldRange
+  rw [natRangeFrom_zero, foldM_optionMonoid_mask_eq_filter,
+      range_filter_subKSlice lo hi K stride hStride]
+
+/-- Number of K-tiles of size `bk` required to cover `[0, K)`. -/
+def numKTiles (K bk : Nat) : Nat :=
+  if bk = 0 then 0 else (K + bk - 1) / bk
+
+/-- Monoid fold over a single K-tile `t`, clipped to `[0, K)`. -/
+def kTileFold {α S : Type} (M : Bean.OnlineMonoid α S) (f : Nat → α) (K bk t : Nat) : S :=
+  foldRange M f (t * bk) (min bk (K - t * bk))
+
+/-- Fold only the active K-tiles (`tileActive t = true`) across `t ∈ [0, numKTiles K bk)`. -/
+def foldActiveKTiles {α S : Type} (M : Bean.OnlineMonoid α S) (f : Nat → α)
+    (K bk : Nat) (tileActive : Nat → Bool) : S :=
+  ((List.range (numKTiles K bk)).filter tileActive).foldl
+    (fun acc t => M.combine acc (kTileFold M f K bk t)) M.empty
+
+private theorem foldl_filter_skip_empty {α S : Type} (M : Bean.OnlineMonoid α S)
+    (p : Nat → Bool) (h : Nat → S) (ts : List Nat) (init : S)
+    (hSkip : ∀ t ∈ ts, p t = false → h t = M.empty) :
+    (ts.filter p).foldl (fun acc t => M.combine acc (h t)) init =
+    ts.foldl (fun acc t => M.combine acc (h t)) init := by
+  induction ts generalizing init with
+  | nil => rfl
+  | cons t rest ih =>
+    have hRest : ∀ x ∈ rest, p x = false → h x = M.empty :=
+      fun x hx => hSkip x (List.mem_cons_of_mem t hx)
+    cases hpt : p t with
+    | true =>
+      simp only [List.filter_cons, hpt, ↓reduceIte, List.foldl_cons]
+      exact ih (M.combine init (h t)) hRest
+    | false =>
+      simp only [List.filter_cons, hpt, Bool.false_eq_true, ↓reduceIte, List.foldl_cons]
+      rw [hSkip t (List.mem_cons_self ..) hpt, M.id_right]
+      exact ih init hRest
+
+private theorem foldAllKTiles_eq_foldRange {α S : Type} (M : Bean.OnlineMonoid α S)
+    (f : Nat → α) (K bk m : Nat) :
+    (List.range m).foldl (fun acc t => M.combine acc (kTileFold M f K bk t)) M.empty =
+    foldRange M f 0 (min (m * bk) K) := by
+  induction m with
+  | zero =>
+    simp [foldRange, natRangeFrom, Bean.foldM]
+  | succ m ih =>
+    rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil, ih]
+    unfold kTileFold
+    by_cases hLe : m * bk ≤ K
+    · have hMin1 : min (m * bk) K = m * bk := by omega
+      have hMin2 : min ((m + 1) * bk) K = m * bk + min bk (K - m * bk) := by
+        rw [Nat.add_mul, Nat.one_mul]; omega
+      rw [hMin1, hMin2, foldRange_split, Nat.zero_add]
+    · have hMin1 : min (m * bk) K = K := by omega
+      have hMin2 : min ((m + 1) * bk) K = K := by
+        rw [Nat.add_mul, Nat.one_mul]; omega
+      have hZero : min bk (K - m * bk) = 0 := by omega
+      rw [hMin1, hMin2, hZero]
+      simp [foldRange, natRangeFrom, Bean.foldM, M.id_right]
+
+private theorem le_numKTiles_mul (K bk : Nat) (hbk : bk > 0) :
+    K ≤ numKTiles K bk * bk := by
+  have hNe : bk ≠ 0 := by omega
+  simp only [numKTiles, hNe, ↓reduceIte]
+  have hMod : (K + bk - 1) % bk < bk := Nat.mod_lt _ hbk
+  have hDm := Nat.div_add_mod (K + bk - 1) bk
+  rw [Nat.mul_comm] at hDm
+  omega
+
+/-- **K-Tile Block-Mask Skipping Soundness Theorem**:
+    For ANY associative `OnlineMonoid α S`, tile size `bk > 0`, and K-tile activity mask
+    `tileActive : Nat → Bool` such that every inactive tile (`tileActive t = false`) contains
+    only inactive K-indices (`kPred k = false` for all `k ∈ [t*bk, (t+1)*bk)`), skipping all
+    inactive `bk`-tiles produces the exact same monoid result as evaluating all `k ∈ [0, K)`. -/
+theorem kTileMaskSkip_sound {α S : Type} (M : Bean.OnlineMonoid α S)
+    (f : Nat → α) (kPred : Nat → Bool) (tileActive : Nat → Bool)
+    (K bk : Nat) (hbk : bk > 0)
+    (hMask : ∀ t, tileActive t = false → ∀ k, t * bk ≤ k → k < (t + 1) * bk → kPred k = false) :
+    foldActiveKTiles (optionMonoid M)
+      (fun k => if kPred k then some (f k) else none) K bk tileActive =
+    foldRange (optionMonoid M)
+      (fun k => if kPred k then some (f k) else none) 0 K := by
+  let g : Nat → Option α := fun k => if kPred k then some (f k) else none
+  change foldActiveKTiles (optionMonoid M) g K bk tileActive = foldRange (optionMonoid M) g 0 K
+  unfold foldActiveKTiles
+  rw [foldl_filter_skip_empty (optionMonoid M) tileActive (kTileFold (optionMonoid M) g K bk)
+        (List.range (numKTiles K bk)) (optionMonoid M).empty]
+  · rw [foldAllKTiles_eq_foldRange (optionMonoid M) g K bk (numKTiles K bk)]
+    have hCov : min (numKTiles K bk * bk) K = K := Nat.min_eq_right (le_numKTiles_mul K bk hbk)
+    rw [hCov]
+  · intro t _ htFalse
+    unfold kTileFold
+    apply foldRange_all_id
+    intro k hkLo hkHi
+    have hkLtTile : k < (t + 1) * bk := by
+      rw [Nat.add_mul, Nat.one_mul]; omega
+    have hPredFalse : kPred k = false := hMask t htFalse k hkLo hkLtTile
+    simp [g, hPredFalse, optionMonoid]
+
 end Bean.Verified

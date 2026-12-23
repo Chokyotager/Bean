@@ -197,6 +197,7 @@ class KDeclSmem(KStmt):
     swizzle: Optional[SwizzleSpec] = None
     dynamic: bool = True
     alias_offset_zero: bool = False  # Reuse dynamic SMEM from offset 0 (when prior slabs are dead & barrier-separated)
+    alias_byte_offset: Optional[int] = None  # Explicit dynamic SMEM byte offset (e.g. sequential mixed-dtype contract reuse)
 
 
 @dataclass(eq=True)
@@ -305,6 +306,14 @@ class KAsyncWait(KStmt):
 @dataclass(eq=True)
 class KCtaBarrier(KStmt):
     pass
+
+
+@dataclass(eq=True)
+class KCtaAny(KStmt):
+    """CTA-wide hardware predicate OR reduction (`bool dst_var = (__syncthreads_or((int)(pred)) != 0);`).
+    Strictly CTA-uniform across all threads in the CTA; used for hoisted tile-skipping and K-tile mask checks."""
+    dst_var: str
+    pred: KExpr
 
 
 @dataclass(eq=True)
@@ -442,6 +451,10 @@ class KTcMmaGrid(KStmt):
     use_cdna_mfma: bool = False        # When True on ROCm, emit #if defined(__gfx90a__)||defined(__gfx942__) native __builtin_amdgcn_mfma_*!
     # Shared-operand dual/multi-contract fusion: additional (acc_array, smem_b, swz_mask_b, trans_b, dtype_b) targets reusing __fA!
     extra_acc_smem_b: Tuple[Tuple[str, str, int, bool, Optional[str]], ...] = ()
+    # Bean v0.5.2: Explicit 2:4 structured-sparse MMA (`mma.sp.sync.aligned.m16n8k32` / `m16n8k64` + portable fallback)
+    is_sp24: bool = False
+    smem_meta: Optional[str] = None    # u32 SMEM tile A_meta[stages, bm, bk // 32]
+    sp24_k_meta_stride: int = 0        # bk // 32 (number of u32 metadata words per row per K-tile)
 
 
 @dataclass(eq=True)

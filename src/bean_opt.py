@@ -23,10 +23,10 @@ import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, BeanCompileError, BeanProgram, BinOp, BitOpExpr, BlockScaleExpr, ClampExpr, ContractExpr, ContractSp24Expr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
-    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
+    ScanFoldExpr, SliceRange, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
 )
 from bean_typecheck import TypedProgram, typecheck_program
 from bean_gbean import GBeanFile
@@ -487,6 +487,12 @@ def is_total_pure(e: Expr, preserve_faults: bool = True) -> bool:
         return all(is_total_pure(st.rhs, preserve_faults) for st in e.stmts) and is_total_pure(e.result, preserve_faults)
     if isinstance(e, ContractExpr):
         return is_total_pure(e.lhs, preserve_faults) and is_total_pure(e.rhs, preserve_faults)
+    if isinstance(e, ContractSp24Expr):
+        return is_total_pure(e.a_nz, preserve_faults) and is_total_pure(e.a_meta, preserve_faults) and is_total_pure(e.b, preserve_faults)
+    if isinstance(e, BlockScaleExpr):
+        return is_total_pure(e.expr, preserve_faults) and is_total_pure(e.scale, preserve_faults)
+    if isinstance(e, SliceRange):
+        return is_total_pure(e.start, preserve_faults) and is_total_pure(e.stop, preserve_faults) and (e.step is None or is_total_pure(e.step, preserve_faults))
     if isinstance(e, TupleExpr):
         return all(is_total_pure(el, preserve_faults) for el in e.elems)
     if isinstance(e, TileFoldExpr):
@@ -560,6 +566,18 @@ def _collect_free_vars_expr(e: Expr, out: Set[str]) -> None:
     elif isinstance(e, ContractExpr):
         _collect_free_vars_expr(e.lhs, out)
         _collect_free_vars_expr(e.rhs, out)
+    elif isinstance(e, ContractSp24Expr):
+        _collect_free_vars_expr(e.a_nz, out)
+        _collect_free_vars_expr(e.a_meta, out)
+        _collect_free_vars_expr(e.b, out)
+    elif isinstance(e, BlockScaleExpr):
+        _collect_free_vars_expr(e.expr, out)
+        _collect_free_vars_expr(e.scale, out)
+    elif isinstance(e, SliceRange):
+        _collect_free_vars_expr(e.start, out)
+        _collect_free_vars_expr(e.stop, out)
+        if e.step is not None:
+            _collect_free_vars_expr(e.step, out)
     elif isinstance(e, TupleExpr):
         for el in e.elems:
             _collect_free_vars_expr(el, out)
@@ -723,6 +741,12 @@ def _rename_expr(e: Expr, env: Dict[str, str]) -> Expr:
         return LetExpr([s for s in nb if isinstance(s, LetStmt)], _rename_expr(e.result, inner2))
     if isinstance(e, ContractExpr):
         return ContractExpr(e.node_id, _rename_expr(e.lhs, env), _rename_expr(e.rhs, env))
+    if isinstance(e, ContractSp24Expr):
+        return ContractSp24Expr(e.node_id, _rename_expr(e.a_nz, env), _rename_expr(e.a_meta, env), _rename_expr(e.b, env))
+    if isinstance(e, BlockScaleExpr):
+        return BlockScaleExpr(_rename_expr(e.expr, env), _rename_expr(e.scale, env), e.block_size)
+    if isinstance(e, SliceRange):
+        return SliceRange(_rename_expr(e.start, env), _rename_expr(e.stop, env), None if e.step is None else _rename_expr(e.step, env))
     if isinstance(e, TupleExpr):
         return TupleExpr([_rename_expr(el, env) for el in e.elems])
     if isinstance(e, TileFoldExpr):
@@ -915,6 +939,13 @@ def _expr_sort_key(e: Expr) -> str:
         return f"6L:let({sts_k};{_expr_sort_key(e.result)})"
     if isinstance(e, ContractExpr):
         return f"7:contract({_expr_sort_key(e.lhs)},{_expr_sort_key(e.rhs)})"
+    if isinstance(e, ContractSp24Expr):
+        return f"7S:contract_sp24({_expr_sort_key(e.a_nz)},{_expr_sort_key(e.a_meta)},{_expr_sort_key(e.b)})"
+    if isinstance(e, BlockScaleExpr):
+        return f"7B:block_scale({_expr_sort_key(e.expr)},{_expr_sort_key(e.scale)},{e.block_size})"
+    if isinstance(e, SliceRange):
+        sk = "" if e.step is None else _expr_sort_key(e.step)
+        return f"7R:slice({_expr_sort_key(e.start)},{_expr_sort_key(e.stop)},{sk})"
     if isinstance(e, TupleExpr):
         return f"8:({','.join(_expr_sort_key(x) for x in e.elems)})"
     if isinstance(e, RandExpr):
@@ -1030,6 +1061,28 @@ def _fold_and_simplify_expr(
             e.node_id,
             _fold_and_simplify_expr(e.lhs, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
             _fold_and_simplify_expr(e.rhs, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+        )
+
+    if isinstance(e, ContractSp24Expr):
+        return ContractSp24Expr(
+            e.node_id,
+            _fold_and_simplify_expr(e.a_nz, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+            _fold_and_simplify_expr(e.a_meta, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+            _fold_and_simplify_expr(e.b, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+        )
+
+    if isinstance(e, BlockScaleExpr):
+        return BlockScaleExpr(
+            _fold_and_simplify_expr(e.expr, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+            _fold_and_simplify_expr(e.scale, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+            e.block_size,
+        )
+
+    if isinstance(e, SliceRange):
+        return SliceRange(
+            _fold_and_simplify_expr(e.start, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+            _fold_and_simplify_expr(e.stop, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
+            None if e.step is None else _fold_and_simplify_expr(e.step, const_f, const_b, vec_vars, vec_tensors, cfg, stats, non_f32_vars, copy_env),
         )
 
     if isinstance(e, TupleExpr):
@@ -1862,7 +1915,7 @@ def _dce_stmts(
 
 def _expr_is_inlineable_in_canon(e: Expr, state_names: Set[str], preserve_faults: bool) -> bool:
     """Return True iff `e` is a pure scalar expression safe to inline at its single use in canonical form."""
-    if isinstance(e, (TileFoldExpr, ContractExpr, OracleCallExpr, PopOpExpr, RandExpr)):
+    if isinstance(e, (TileFoldExpr, ContractExpr, ContractSp24Expr, BlockScaleExpr, OracleCallExpr, PopOpExpr, RandExpr)):
         return False
     if not is_total_pure(e, preserve_faults):
         return False
@@ -1927,6 +1980,12 @@ def _count_var_uses_expr(e: Expr, target: str) -> int:
         return cnt + _count_var_uses_expr(e.result, target)
     if isinstance(e, ContractExpr):
         return _count_var_uses_expr(e.lhs, target) + _count_var_uses_expr(e.rhs, target)
+    if isinstance(e, ContractSp24Expr):
+        return _count_var_uses_expr(e.a_nz, target) + _count_var_uses_expr(e.a_meta, target) + _count_var_uses_expr(e.b, target)
+    if isinstance(e, BlockScaleExpr):
+        return _count_var_uses_expr(e.expr, target) + _count_var_uses_expr(e.scale, target)
+    if isinstance(e, SliceRange):
+        return _count_var_uses_expr(e.start, target) + _count_var_uses_expr(e.stop, target) + (0 if e.step is None else _count_var_uses_expr(e.step, target))
     if isinstance(e, TupleExpr):
         return sum(_count_var_uses_expr(el, target) for el in e.elems)
     if isinstance(e, RandExpr):
@@ -1991,6 +2050,12 @@ def _subst_var_expr(e: Expr, target: str, repl: Expr) -> Expr:
         return LetExpr(new_sts, e.result if shadowed_t else _subst_var_expr(e.result, target, repl))
     if isinstance(e, ContractExpr):
         return ContractExpr(e.node_id, _subst_var_expr(e.lhs, target, repl), _subst_var_expr(e.rhs, target, repl))
+    if isinstance(e, ContractSp24Expr):
+        return ContractSp24Expr(e.node_id, _subst_var_expr(e.a_nz, target, repl), _subst_var_expr(e.a_meta, target, repl), _subst_var_expr(e.b, target, repl))
+    if isinstance(e, BlockScaleExpr):
+        return BlockScaleExpr(_subst_var_expr(e.expr, target, repl), _subst_var_expr(e.scale, target, repl), e.block_size)
+    if isinstance(e, SliceRange):
+        return SliceRange(_subst_var_expr(e.start, target, repl), _subst_var_expr(e.stop, target, repl), None if e.step is None else _subst_var_expr(e.step, target, repl))
     if isinstance(e, TupleExpr):
         return TupleExpr([_subst_var_expr(el, target, repl) for el in e.elems])
     if isinstance(e, RandExpr):
@@ -2179,6 +2244,13 @@ def alpha_canonicalize_program(prog: BeanProgram) -> BeanProgram:
         if isinstance(e, ContractExpr):
             cid = f"c{c_cnt[0]}"; c_cnt[0] += 1
             return ContractExpr(cid, canon_expr(e.lhs, env), canon_expr(e.rhs, env))
+        if isinstance(e, ContractSp24Expr):
+            cid = f"c{c_cnt[0]}"; c_cnt[0] += 1
+            return ContractSp24Expr(cid, canon_expr(e.a_nz, env), canon_expr(e.a_meta, env), canon_expr(e.b, env))
+        if isinstance(e, BlockScaleExpr):
+            return BlockScaleExpr(canon_expr(e.expr, env), canon_expr(e.scale, env), e.block_size)
+        if isinstance(e, SliceRange):
+            return SliceRange(canon_expr(e.start, env), canon_expr(e.stop, env), None if e.step is None else canon_expr(e.step, env))
         if isinstance(e, TupleExpr):
             return TupleExpr([canon_expr(el, env) for el in e.elems])
         if isinstance(e, TileFoldExpr):
@@ -2316,6 +2388,12 @@ def _opt_expr_to_dict(e: Expr) -> Dict[str, Any]:
         return {"k": "LetExpr", "st": [_opt_stmt_to_dict(s) for s in e.stmts], "res": _opt_expr_to_dict(e.result)}
     if isinstance(e, ContractExpr):
         return {"k": "ContractExpr", "id": e.node_id, "l": _opt_expr_to_dict(e.lhs), "r": _opt_expr_to_dict(e.rhs)}
+    if isinstance(e, ContractSp24Expr):
+        return {"k": "ContractSp24Expr", "id": e.node_id, "nz": _opt_expr_to_dict(e.a_nz), "m": _opt_expr_to_dict(e.a_meta), "r": _opt_expr_to_dict(e.b)}
+    if isinstance(e, BlockScaleExpr):
+        return {"k": "BlockScaleExpr", "e": _opt_expr_to_dict(e.expr), "s": _opt_expr_to_dict(e.scale), "bs": e.block_size}
+    if isinstance(e, SliceRange):
+        return {"k": "SliceRange", "a": _opt_expr_to_dict(e.start), "b": _opt_expr_to_dict(e.stop), "st": None if e.step is None else _opt_expr_to_dict(e.step)}
     if isinstance(e, TupleExpr):
         return {"k": "TupleExpr", "el": [_opt_expr_to_dict(x) for x in e.elems]}
     if isinstance(e, TileFoldExpr):

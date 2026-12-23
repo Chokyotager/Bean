@@ -91,6 +91,7 @@ GPU_SUITES: List[str] = [
     "tests/test_v05_p3_hybrid_mega_nvrtc.py",
     "tests/test_v05_p4_certified_opt_and_release.py",
     "tests/test_v05_cbean_capsule.py",
+    "tests/test_v052_compiler_features.py",
 ]
 
 

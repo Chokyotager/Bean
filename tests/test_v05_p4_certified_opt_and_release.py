@@ -499,10 +499,10 @@ class TestV05P4CertifiedOptAndRelease(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_5_v050_packaging_and_manifest_invariants(self) -> None:
         # 5a. Version parity
-        self.assertEqual(beanc.__version__, "0.5.1")
+        self.assertEqual(beanc.__version__, "0.5.2")
         pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         pyp = _parse_pyproject_fallback(pyproject_text)
-        self.assertEqual(pyp["project"]["version"], "0.5.1")
+        self.assertEqual(pyp["project"]["version"], "0.5.2")
 
         # 5b. Pure-stdlib zero-dependency core
         self.assertEqual(pyp["project"]["dependencies"], [])
@@ -520,14 +520,14 @@ class TestV05P4CertifiedOptAndRelease(unittest.TestCase):
         self.assertEqual(missing, [], f"src/*.py modules missing from pyproject.toml py-modules: {missing}")
         self.assertEqual(extra_listed, [], f"Stale entries in pyproject.toml py-modules: {extra_listed}")
 
-        # 5e. 3-way test manifest parity: Makefile == ci.yml == scripts/run_tests_parallel.py (58 suites)
+        # 5e. 3-way test manifest parity: Makefile == ci.yml == scripts/run_tests_parallel.py (59 suites)
         mk_suites = _extract_test_suites((ROOT / "Makefile").read_text(encoding="utf-8"))
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         ci_suites = _extract_test_suites(ci_text)
         par_suites = _extract_test_suites(
             (ROOT / "scripts" / "run_tests_parallel.py").read_text(encoding="utf-8")
         )
-        self.assertEqual(len(mk_suites), 58, f"Expected 58 suites in Makefile, got {len(mk_suites)}")
+        self.assertEqual(len(mk_suites), 59, f"Expected 59 suites in Makefile, got {len(mk_suites)}")
         self.assertEqual(set(mk_suites), set(ci_suites), "Makefile vs ci.yml suite mismatch")
         self.assertEqual(set(mk_suites), set(par_suites), "Makefile vs run_tests_parallel.py suite mismatch")
         # Confirm every registered suite file actually exists on disk
@@ -568,7 +568,7 @@ class TestV05P4CertifiedOptAndRelease(unittest.TestCase):
         ]
         self.assertEqual(bad_tracked, [], f"Forbidden build/binary artifacts tracked in git: {bad_tracked}")
         print(
-            f"  [Release Gate v0.5.1] {len(py_modules)}/{len(disk_modules)} py-modules, 0 core deps, "
+            f"  [Release Gate v0.5.2] {len(py_modules)}/{len(disk_modules)} py-modules, 0 core deps, "
             f"{len(mk_suites)}/{len(mk_suites)} 3-way CI suites, 0 tracked binary artifacts PASS"
         )
 

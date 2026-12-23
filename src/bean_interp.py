@@ -16,9 +16,10 @@ import struct
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt, GatherExpr,
+    AbsentExpr, BeanCompileError, BinOp, BitOpExpr, BlockScaleExpr, ClampExpr, ContractExpr, ContractSp24Expr,
+    Expr, ForStmt, GatherExpr,
     IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr, OuterExpr, ParStmt,
-    PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr, SortExpr, Stmt,
+    PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr, ScanFoldExpr, SliceRange, SortExpr, Stmt,
     StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
 )
 
@@ -1508,26 +1509,206 @@ def _interpret_core(
                 check_step_budget()
                 lenv[st.targets[0]] = eval_expr(st.rhs, lenv)
             return eval_expr(e.result, lenv)
+        if isinstance(e, ContractSp24Expr):
+            ci = tp.contracts[e.node_id]
+            k_dense = int(ci.k_dim) if ci.k_dim.isdigit() else dims[ci.k_dim]
+            k_half = int(ci.sp24_k_half_dim) if (ci.sp24_k_half_dim and ci.sp24_k_half_dim.isdigit()) else dims[ci.sp24_k_half_dim]
+            k_meta = int(ci.sp24_k_meta_dim) if (ci.sp24_k_meta_dim and ci.sp24_k_meta_dim.isdigit()) else dims[ci.sp24_k_meta_dim]
+            n_groups = min(k_dense // 4, k_half // 2)
+            anz_pref = [int(eval_expr(ix, env)) for ix in ci.lhs_prefix_exprs]
+            am_pref = [int(eval_expr(ix, env)) for ix in ci.sp24_meta_prefix_exprs]
+            b_pref = [int(eval_expr(ix, env)) for ix in ci.rhs_prefix_exprs]
+            anz_p = read_params[ci.lhs_tensor]
+            am_p = read_params[ci.sp24_meta_tensor]
+            b_p = read_params[ci.rhs_tensor]
+            ka_nz = ci.lhs_k_axis_resolved
+            ka_m = ci.sp24_meta_k_axis
+            ka_b = ci.rhs_k_axis_resolved
+            off_nz = _flat_index(anz_p.shape, dims, anz_pref[:ka_nz] + [0] + anz_pref[ka_nz:]) if k_half > 0 else 0
+            off_m = _flat_index(am_p.shape, dims, am_pref[:ka_m] + [0] + am_pref[ka_m:]) if k_meta > 0 else 0
+            off_b = _flat_index(b_p.shape, dims, b_pref[:ka_b] + [0] + b_pref[ka_b:]) if k_dense > 0 else 0
+            st_nz = _axis_stride(anz_p.shape, dims, ka_nz)
+            st_m = _axis_stride(am_p.shape, dims, ka_m)
+            st_b = _axis_stride(b_p.shape, dims, ka_b)
+            arr_nz = read_bufs[ci.lhs_tensor]
+            arr_m = read_bufs[ci.sp24_meta_tensor]
+            arr_b = read_bufs[ci.rhs_tensor]
+            if anz_p.dtype == "i8":
+                acc_i = 0
+                for g in range(n_groups):
+                    w = int(arr_m[off_m + (g >> 3) * st_m]) & 0xFFFFFFFF
+                    sh = (g & 7) << 2
+                    i0 = (w >> sh) & 3
+                    i1 = (w >> (sh + 2)) & 3
+                    k0 = (g << 2) + i0
+                    k1 = (g << 2) + i1
+                    acc_i += int(arr_nz[off_nz + (2 * g) * st_nz]) * int(arr_b[off_b + k0 * st_b])
+                    acc_i += int(arr_nz[off_nz + (2 * g + 1) * st_nz]) * int(arr_b[off_b + k1 * st_b])
+                return float(acc_i)
+            acc = 0.0
+            for g in range(n_groups):
+                w = int(arr_m[off_m + (g >> 3) * st_m]) & 0xFFFFFFFF
+                sh = (g & 7) << 2
+                i0 = (w >> sh) & 3
+                i1 = (w >> (sh + 2)) & 3
+                k0 = (g << 2) + i0
+                k1 = (g << 2) + i1
+                acc += float(arr_nz[off_nz + (2 * g) * st_nz]) * float(arr_b[off_b + k0 * st_b])
+                acc += float(arr_nz[off_nz + (2 * g + 1) * st_nz]) * float(arr_b[off_b + k1 * st_b])
+            return _check_finite(acc, f"contract_sp24({ci.lhs_tensor}, {ci.sp24_meta_tensor}, {ci.rhs_tensor})")
         if isinstance(e, ContractExpr):
             ci = tp.contracts[e.node_id]
             k_len = int(ci.k_dim) if ci.k_dim.isdigit() else dims[ci.k_dim]
-            lhs_pref = [int(eval_expr(ix, env)) for ix in ci.lhs_prefix_exprs]
-            rhs_pref = [int(eval_expr(ix, env)) for ix in ci.rhs_prefix_exprs]
-            lhs_p = read_params[ci.lhs_tensor]
-            rhs_p = read_params[ci.rhs_tensor]
-            k_ax_a = ci.lhs_k_axis_resolved
-            k_ax_b = ci.rhs_k_axis_resolved
-            lhs_base_idxs = lhs_pref[:k_ax_a] + [0] + lhs_pref[k_ax_a:]
-            rhs_base_idxs = rhs_pref[:k_ax_b] + [0] + rhs_pref[k_ax_b:]
-            off_a = _flat_index(lhs_p.shape, dims, lhs_base_idxs) if k_len > 0 else 0
-            off_b = _flat_index(rhs_p.shape, dims, rhs_base_idxs) if k_len > 0 else 0
-            stride_a = _axis_stride(lhs_p.shape, dims, k_ax_a)
-            stride_b = _axis_stride(rhs_p.shape, dims, k_ax_b)
-            arr_a = read_bufs[ci.lhs_tensor]
-            arr_b = read_bufs[ci.rhs_tensor]
+
+            def _apply_cast_view(v: float, cdt: Optional[str]) -> float:
+                if cdt is None:
+                    return v
+                if cdt == "f8e4m3":
+                    return quantize_f8e4m3(v)
+                if cdt == "f8e5m2":
+                    return quantize_f8e5m2(v)
+                if cdt == "i8":
+                    return float(quantize_i8_int(v))
+                if cdt == "bf16":
+                    return quantize_bf16(v)
+                if cdt == "f16":
+                    return quantize_f16(v)
+                return v
+
+            def _eval_slice_at_k(sl_e: Expr, k_pos: int) -> float:
+                """Evaluate an explicit slice / linear K-fold / cast / block_scale operand at logical position `k_pos`."""
+                if isinstance(sl_e, MaskExpr) and isinstance(sl_e.false_val, AbsentExpr):
+                    return _eval_slice_at_k(sl_e.true_val, k_pos)
+                if isinstance(sl_e, BlockScaleExpr):
+                    inner_v = _eval_slice_at_k(sl_e.expr, k_pos)
+                    assert isinstance(sl_e.scale, IndexExpr)
+                    sc_p = read_params[sl_e.scale.tensor]
+                    sc_arr = read_bufs[sl_e.scale.tensor]
+                    sc_k_ax = sl_e.scale.slice_axes[0]
+                    sc_k_dim = int(sc_p.shape[sc_k_ax]) if sc_p.shape[sc_k_ax].isdigit() else dims[sc_p.shape[sc_k_ax]]
+                    blk_idx = min(max(0, k_pos // sl_e.block_size), max(0, sc_k_dim - 1))
+                    sc_idxs = [
+                        blk_idx if ax == sc_k_ax else int(eval_expr(ix, env))
+                        for ax, ix in enumerate(sl_e.scale.indices)
+                    ]
+                    sc_v = float(sc_arr[_flat_index(sc_p.shape, dims, sc_idxs)])
+                    return inner_v * sc_v
+                if isinstance(sl_e, UnaryOp) and sl_e.op in ("f8e4m3", "f8e5m2", "i8", "bf16", "f16"):
+                    return _apply_cast_view(_eval_slice_at_k(sl_e.arg, k_pos), sl_e.op)
+                if isinstance(sl_e, BinOp) and sl_e.op in ("+", "-", "*"):
+                    def _has_sl(x: Expr) -> bool:
+                        if isinstance(x, IndexExpr):
+                            return x.is_slice
+                        if isinstance(x, UnaryOp):
+                            return _has_sl(x.arg)
+                        if isinstance(x, BinOp):
+                            return _has_sl(x.lhs) or _has_sl(x.rhs)
+                        if isinstance(x, BlockScaleExpr):
+                            return _has_sl(x.expr)
+                        return False
+                    lv = _eval_slice_at_k(sl_e.lhs, k_pos) if _has_sl(sl_e.lhs) else float(eval_expr(sl_e.lhs, env))
+                    rv = _eval_slice_at_k(sl_e.rhs, k_pos) if _has_sl(sl_e.rhs) else float(eval_expr(sl_e.rhs, env))
+                    return _eval_scalar_binop(sl_e.op, lv, rv)
+                if isinstance(sl_e, IndexExpr) and sl_e.is_slice:
+                    t_nm = sl_e.tensor
+                    # Handle permute views transparently
+                    if t_nm in env and isinstance(env[t_nm], tuple) and len(env[t_nm]) == 3 and env[t_nm][0] == "__view__":
+                        _, base_tn, perm = env[t_nm]
+                        p_p = read_params[base_tn]
+                        p_arr = read_bufs[base_tn]
+                        s_ax = sl_e.slice_axes[0]
+                        k_ix = sl_e.indices[s_ax]
+                        eff_k = k_pos
+                        if isinstance(k_ix, SliceRange):
+                            lo_v = int(eval_expr(k_ix.start, env)) if k_ix.start is not None else 0
+                            st_v = int(eval_expr(k_ix.step, env)) if k_ix.step is not None else 1
+                            eff_k = lo_v + k_pos * st_v
+                        elif isinstance(k_ix, SafeIdxExpr) and k_ix.op == "clamp_idx" and isinstance(k_ix.expr, IndexExpr):
+                            kg_arr = read_bufs[k_ix.expr.tensor]
+                            kg_bnd = int(k_ix.bound_dim) if k_ix.bound_dim.isdigit() else dims[k_ix.bound_dim]
+                            eff_k = max(0, min(kg_bnd - 1, int(kg_arr[k_pos])))
+                        view_idxs = [eff_k if ax == s_ax else int(eval_expr(ix, env)) for ax, ix in enumerate(sl_e.indices)]
+                        orig_idxs = [0] * len(perm)
+                        for p_ax, v_i in enumerate(view_idxs):
+                            orig_idxs[perm[p_ax]] = v_i
+                        return float(p_arr[_flat_index(p_p.shape, dims, orig_idxs)])
+                    p_p = read_params[t_nm]
+                    p_arr = read_bufs[t_nm]
+                    s_ax = sl_e.slice_axes[0]
+                    k_ix = sl_e.indices[s_ax]
+                    eff_k = k_pos
+                    if isinstance(k_ix, SliceRange):
+                        lo_v = int(eval_expr(k_ix.start, env)) if k_ix.start is not None else 0
+                        st_v = int(eval_expr(k_ix.step, env)) if k_ix.step is not None else 1
+                        eff_k = lo_v + k_pos * st_v
+                    elif isinstance(k_ix, SafeIdxExpr) and k_ix.op == "clamp_idx" and isinstance(k_ix.expr, IndexExpr):
+                        kg_arr = read_bufs[k_ix.expr.tensor]
+                        kg_bnd = int(k_ix.bound_dim) if k_ix.bound_dim.isdigit() else dims[k_ix.bound_dim]
+                        eff_k = max(0, min(kg_bnd - 1, int(kg_arr[k_pos])))
+                    full_idxs = [eff_k if ax == s_ax else int(eval_expr(ix, env)) for ax, ix in enumerate(sl_e.indices)]
+                    return float(p_arr[_flat_index(p_p.shape, dims, full_idxs)])
+                return float(eval_expr(sl_e, env))
+
+            def _eval_k_mask_at_k(cond_e: Expr, k_pos: int) -> bool:
+                """Evaluate `mask(k_pred, ..., absent)` predicate at logical contraction index `k_pos`."""
+                def _ev(x: Expr) -> Any:
+                    if isinstance(x, IndexExpr) and x.is_slice:
+                        mp = read_params[x.tensor]
+                        marr = read_bufs[x.tensor]
+                        s_ax = x.slice_axes[0]
+                        mk_len = int(mp.shape[s_ax]) if mp.shape[s_ax].isdigit() else dims[mp.shape[s_ax]]
+                        # Support both element-level KMask[K] and block-level KBlockMask[K // blk_k]
+                        if mk_len > 0 and mk_len < k_len and (k_len % mk_len == 0):
+                            blk_k = k_len // mk_len
+                            eff_mk = min(mk_len - 1, max(0, k_pos // blk_k))
+                        else:
+                            eff_mk = min(mk_len - 1, max(0, k_pos))
+                        idxs = [eff_mk if ax == s_ax else int(eval_expr(ix, env)) for ax, ix in enumerate(x.indices)]
+                        return marr[_flat_index(mp.shape, dims, idxs)]
+                    if isinstance(x, BinOp):
+                        return _eval_scalar_binop(x.op, _ev(x.lhs), _ev(x.rhs))
+                    if isinstance(x, UnaryOp):
+                        return _eval_scalar_unop(x.op, _ev(x.arg))
+                    return eval_expr(x, env)
+                return bool(_ev(cond_e))
+
+            if not ci.has_operand_view and not ci.has_sub_k and not ci.has_k_gather:
+                # Fast path for standard dense contractions (exact existing code)
+                lhs_pref = [int(eval_expr(ix, env)) for ix in ci.lhs_prefix_exprs]
+                rhs_pref = [int(eval_expr(ix, env)) for ix in ci.rhs_prefix_exprs]
+                lhs_p = read_params[ci.lhs_tensor]
+                rhs_p = read_params[ci.rhs_tensor]
+                k_ax_a = ci.lhs_k_axis_resolved
+                k_ax_b = ci.rhs_k_axis_resolved
+                lhs_base_idxs = lhs_pref[:k_ax_a] + [0] + lhs_pref[k_ax_a:]
+                rhs_base_idxs = rhs_pref[:k_ax_b] + [0] + rhs_pref[k_ax_b:]
+                off_a = _flat_index(lhs_p.shape, dims, lhs_base_idxs) if k_len > 0 else 0
+                off_b = _flat_index(rhs_p.shape, dims, rhs_base_idxs) if k_len > 0 else 0
+                stride_a = _axis_stride(lhs_p.shape, dims, k_ax_a)
+                stride_b = _axis_stride(rhs_p.shape, dims, k_ax_b)
+                arr_a = read_bufs[ci.lhs_tensor]
+                arr_b = read_bufs[ci.rhs_tensor]
+                acc = 0.0
+                for k in range(k_len):
+                    acc += float(arr_a[off_a + k * stride_a]) * float(arr_b[off_b + k * stride_b])
+                return _check_finite(acc, f"contract({ci.lhs_tensor}, {ci.rhs_tensor})")
+
+            # General v0.5.2 path: SliceRange (`lo..hi:stride`), k_gather, operand views, and K-mask
+            sl_r = ci.lhs_slice_range or ci.rhs_slice_range
+            if sl_r is not None:
+                lo_v = max(0, int(eval_expr(sl_r.start, env))) if sl_r.start is not None else 0
+                hi_v = min(k_len, int(eval_expr(sl_r.stop, env))) if sl_r.stop is not None else k_len
+                step_v = max(1, int(eval_expr(sl_r.step, env))) if sl_r.step is not None else 1
+                n_steps = max(0, (hi_v - lo_v + step_v - 1) // step_v) if hi_v > lo_v else 0
+            else:
+                n_steps = k_len
             acc = 0.0
-            for k in range(k_len):
-                acc += float(arr_a[off_a + k * stride_a]) * float(arr_b[off_b + k * stride_b])
+            for k_pos in range(n_steps):
+                if ci.k_mask_pred is not None and not _eval_k_mask_at_k(ci.k_mask_pred, k_pos):
+                    continue
+                av = _eval_slice_at_k(e.lhs, k_pos)
+                bv = _eval_slice_at_k(e.rhs, k_pos)
+                acc += float(av) * float(bv)
             return _check_finite(acc, f"contract({ci.lhs_tensor}, {ci.rhs_tensor})")
         if isinstance(e, TupleExpr):
             return [eval_expr(el, env) for el in e.elems]

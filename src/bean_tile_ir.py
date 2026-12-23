@@ -23,8 +23,10 @@ from bean_ast import (
     AbsentExpr,
     BeanCompileError,
     BinOp,
+    BlockScaleExpr,
     ClampExpr,
     ContractExpr,
+    ContractSp24Expr,
     Expr,
     ForStmt,
     GatherExpr,
@@ -38,6 +40,7 @@ from bean_ast import (
     ParStmt,
     SafeIdxExpr,
     ScanFoldExpr,
+    SliceRange,
     SortExpr,
     Stmt,
     StoreStmt,
@@ -218,10 +221,10 @@ def find_folds_in_stmts(
 
 
 def find_contracts_in_expr(e: Expr) -> List[ContractExpr]:
-    """Collect all `ContractExpr` nodes inside `e` in deterministic pre-order."""
+    """Collect all `ContractExpr` / `ContractSp24Expr` nodes inside `e` in deterministic pre-order."""
     out: List[ContractExpr] = []
-    if isinstance(e, ContractExpr):
-        out.append(e)
+    if isinstance(e, (ContractExpr, ContractSp24Expr)):
+        out.append(e)  # type: ignore[arg-type]
     elif isinstance(e, BinOp):
         out.extend(find_contracts_in_expr(e.lhs))
         out.extend(find_contracts_in_expr(e.rhs))

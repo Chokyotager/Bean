@@ -1699,3 +1699,256 @@ def collect_program_skip_plans(tp: TypedProgram) -> List[FoldSkipPlan]:
 
     walk(tp.program.body, [])
     return plans
+
+
+# ============================================================================
+# 5. Bean v0.5.2: Hoisted Output-Tile `IfStmt` Activity Analysis for `_lower_par2d`
+#    (1-to-1 mirror of `Bean.Verified.AffineTilePred` & `ctaTileSkip_sound`)
+# ============================================================================
+
+@dataclass(frozen=True)
+class Par2dTileSkipPlan:
+    """Analysis result for hoisting a top-level `IfStmt` above a `_lower_par2d` MMA/FMA K-loop.
+
+    - `mode == "affine"`: CTA-uniform closed-form interval check over the `BM x BN` tile box
+      `[m_base, m_hi] x [n_base, n_hi]` mirroring `Bean.Verified.checkAffineTileInactive_sound`.
+      Zero extra memory traffic, zero barriers!
+    - `mode == "ballot"`: Data-dependent predicate; `_lower_par2d` emits a pre-loop cooperative
+      check across the `BM x BN` tile reduced via hardware `__syncthreads_or` (`KCtaAny`).
+    """
+    mode: str                                   # "affine" | "ballot"
+    cond_expr: Expr
+    lean_affine_pred: Optional[str] = None      # Lean `AffineTilePred` term when mode == "affine"
+    # List of conjuncts `(kind, c_kexpr_or_none)` evaluated over `(m_lo, m_hi, n_lo, n_hi)`
+    affine_tree: Optional[Tuple[object, ...]] = None
+
+    def build_cta_active_kexpr(
+        self,
+        m_lo: KExpr,
+        m_hi: KExpr,
+        n_lo: KExpr,
+        n_hi: KExpr,
+    ) -> Optional[KExpr]:
+        """Return a CTA-uniform `bool` KExpr that is `false` ONLY when the entire tile box
+        `[m_lo, m_hi] x [n_lo, n_hi]` is provably inactive (sound over-approximation)."""
+        if self.mode != "affine" or self.affine_tree is None:
+            return None
+
+        def _eval_not_inactive(node: Tuple[object, ...]) -> KExpr:
+            tag = node[0]
+            if tag == "mGeN":
+                # Inactive iff m_hi < n_lo  => active iff m_hi >= n_lo
+                return KBinOp(">=", m_hi, n_lo)
+            if tag == "mGtN":
+                # Inactive iff m_hi <= n_lo => active iff m_hi > n_lo
+                return KBinOp(">", m_hi, n_lo)
+            if tag == "mLeN":
+                # Inactive iff m_lo > n_hi  => active iff m_lo <= n_hi
+                return KBinOp("<=", m_lo, n_hi)
+            if tag == "mLtN":
+                # Inactive iff m_lo >= n_hi => active iff m_lo < n_hi
+                return KBinOp("<", m_lo, n_hi)
+            if tag == "mLt":
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp("<", m_lo, c)
+            if tag == "mLe":
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp("<=", m_lo, c)
+            if tag == "mGe":
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp(">=", m_hi, c)
+            if tag == "mGt":
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp(">", m_hi, c)
+            if tag == "nLt":
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp("<", n_lo, c)
+            if tag == "nLe":
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp("<=", n_lo, c)
+            if tag == "nGe":
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp(">=", n_hi, c)
+            if tag == "nGt":
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp(">", n_hi, c)
+            if tag == "mSubNGe":
+                # m - n >= c => max(m - n) = m_hi - n_lo >= c
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp(">=", KBinOp("-", m_hi, n_lo), c)
+            if tag == "mSubNLe":
+                # m - n <= c => min(m - n) = m_lo - n_hi <= c
+                c = node[1]
+                assert isinstance(c, KExpr)
+                return KBinOp("<=", KBinOp("-", m_lo, n_hi), c)
+            if tag == "and":
+                return KBinOp("&&", _eval_not_inactive(node[1]), _eval_not_inactive(node[2]))  # type: ignore[arg-type]
+            if tag == "or":
+                return KBinOp("||", _eval_not_inactive(node[1]), _eval_not_inactive(node[2]))  # type: ignore[arg-type]
+            return KLit(True, "bool")
+
+        return _eval_not_inactive(self.affine_tree)
+
+
+def analyze_par2d_if_tile_skip(
+    cond: Expr,
+    m_var: str,
+    n_var: str,
+    uniform_vars: Set[str],
+) -> Par2dTileSkipPlan:
+    """Analyze a top-level `IfStmt` condition inside `_lower_par2d` for hoisted CTA tile skipping.
+
+    Recognizes arbitrary affine 2D predicates over `(m_var, n_var)` and CTA-uniform dims/scalars
+    (mirroring `Bean.Verified.checkAffineTileInactive_sound`), and falls back cleanly to a
+    pre-loop CTA-uniform warp-ballot (`__syncthreads_or`) check for data-dependent masks.
+    """
+    def _extract_lin(e: Expr) -> Optional[Tuple[int, int, Optional[KExpr], Optional[int]]]:
+        """Represent affine expr as `(a*m + b*n + c_kexpr)` with optional constant int `c_const`."""
+        if isinstance(e, NumLit) and e.value == int(e.value):
+            iv = int(e.value)
+            return (0, 0, KLit(iv, "i32"), iv)
+        if isinstance(e, VarRef):
+            if e.name == m_var:
+                return (1, 0, KLit(0, "i32"), 0)
+            if e.name == n_var:
+                return (0, 1, KLit(0, "i32"), 0)
+            if e.name in uniform_vars:
+                return (0, 0, KVar(e.name), None)
+            return None
+        if isinstance(e, UnaryOp) and e.op == "-":
+            sub = _extract_lin(e.arg)
+            if sub is None:
+                return None
+            a, b, ck, cc = sub
+            assert ck is not None
+            return (-a, -b, KUnOp("-", ck) if cc != 0 else KLit(0, "i32"), (-cc if cc is not None else None))
+        if isinstance(e, BinOp) and e.op in ("+", "-"):
+            ls = _extract_lin(e.lhs)
+            rs = _extract_lin(e.rhs)
+            if ls is None or rs is None:
+                return None
+            la, lb, lck, lcc = ls
+            ra, rb, rck, rcc = rs
+            assert lck is not None and rck is not None
+            if e.op == "+":
+                na, nb = la + ra, lb + rb
+                if lcc == 0:
+                    nck, ncc = rck, rcc
+                elif rcc == 0:
+                    nck, ncc = lck, lcc
+                elif lcc is not None and rcc is not None:
+                    ncc = lcc + rcc
+                    nck = KLit(ncc, "i32")
+                else:
+                    nck, ncc = KBinOp("+", lck, rck), None
+                return (na, nb, nck, ncc)
+            na, nb = la - ra, lb - rb
+            if rcc == 0:
+                nck, ncc = lck, lcc
+            elif lcc is not None and rcc is not None:
+                ncc = lcc - rcc
+                nck = KLit(ncc, "i32")
+            else:
+                nck, ncc = KBinOp("-", lck, rck), None
+            return (na, nb, nck, ncc)
+        return None
+
+    def _to_affine_tree(e: Expr) -> Optional[Tuple[Tuple[object, ...], Optional[str]]]:
+        if isinstance(e, BinOp) and e.op == "&&":
+            lt = _to_affine_tree(e.lhs)
+            rt = _to_affine_tree(e.rhs)
+            if lt is not None and rt is not None:
+                lean_s = f"(AffineTilePred.andP {lt[1]} {rt[1]})" if (lt[1] and rt[1]) else None
+                return (("and", lt[0], rt[0]), lean_s)
+            # Even if only one conjunct is affine, a false conjunct still proves the whole `&&` inactive!
+            if lt is not None:
+                return lt
+            if rt is not None:
+                return rt
+            return None
+        if isinstance(e, BinOp) and e.op == "||":
+            lt = _to_affine_tree(e.lhs)
+            rt = _to_affine_tree(e.rhs)
+            if lt is not None and rt is not None:
+                lean_s = f"(AffineTilePred.orP {lt[1]} {rt[1]})" if (lt[1] and rt[1]) else None
+                return (("or", lt[0], rt[0]), lean_s)
+            return None
+        if isinstance(e, BinOp) and e.op in (">=", ">", "<=", "<"):
+            diff = _extract_lin(BinOp("-", e.lhs, e.rhs))
+            if diff is None:
+                return None
+            a, b, ck, cc = diff
+            assert ck is not None
+            # Normalized inequality: a*m + b*n + c OP 0  <=>  a*m + b*n OP -c
+            neg_c = KLit(-cc, "i32") if cc is not None else KUnOp("-", ck)
+            neg_cc = -cc if cc is not None else None
+            op = e.op
+            # Flip sign so primary coeff is +1 when possible
+            if a == -1 and b == 0:
+                a, neg_c, neg_cc = 1, ck, cc
+                op = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}[op]
+            elif a == 0 and b == -1:
+                b, neg_c, neg_cc = 1, ck, cc
+                op = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}[op]
+            elif a == -1 and b == 1:
+                a, b, neg_c, neg_cc = 1, -1, ck, cc
+                op = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}[op]
+
+            if a == 1 and b == -1:
+                # m - n OP neg_c
+                if neg_cc == 0:
+                    if op == ">=":
+                        return (("mGeN",), "AffineTilePred.mGeN")
+                    if op == ">":
+                        return (("mGtN",), "(AffineTilePred.mSubNGe 1)")
+                    if op == "<=":
+                        return (("mLeN",), "AffineTilePred.mLeN")
+                    if op == "<":
+                        return (("mLtN",), "(AffineTilePred.mSubNLe (-1))")
+                if op == ">=":
+                    ls = f"(AffineTilePred.mSubNGe ({neg_cc} : Int))" if neg_cc is not None else None
+                    return (("mSubNGe", neg_c), ls)
+                if op == ">":
+                    c1 = KLit(neg_cc + 1, "i32") if neg_cc is not None else KBinOp("+", neg_c, KLit(1, "i32"))
+                    ls = f"(AffineTilePred.mSubNGe ({neg_cc + 1} : Int))" if neg_cc is not None else None
+                    return (("mSubNGe", c1), ls)
+                if op == "<=":
+                    ls = f"(AffineTilePred.mSubNLe ({neg_cc} : Int))" if neg_cc is not None else None
+                    return (("mSubNLe", neg_c), ls)
+                if op == "<":
+                    c1 = KLit(neg_cc - 1, "i32") if neg_cc is not None else KBinOp("-", neg_c, KLit(1, "i32"))
+                    ls = f"(AffineTilePred.mSubNLe ({neg_cc - 1} : Int))" if neg_cc is not None else None
+                    return (("mSubNLe", c1), ls)
+            if a == 1 and b == 0:
+                if op == "<":
+                    return (("mLt", neg_c), f"(AffineTilePred.mLt ({neg_cc} : Int))" if neg_cc is not None else None)
+                if op == "<=":
+                    return (("mLe", neg_c), None)
+                if op == ">=":
+                    return (("mGe", neg_c), f"(AffineTilePred.mGe ({neg_cc} : Int))" if neg_cc is not None else None)
+                if op == ">":
+                    return (("mGt", neg_c), None)
+            if a == 0 and b == 1:
+                if op == "<":
+                    return (("nLt", neg_c), f"(AffineTilePred.nLt ({neg_cc} : Int))" if neg_cc is not None else None)
+                if op == "<=":
+                    return (("nLe", neg_c), None)
+                if op == ">=":
+                    return (("nGe", neg_c), f"(AffineTilePred.nGe ({neg_cc} : Int))" if neg_cc is not None else None)
+                if op == ">":
+                    return (("nGt", neg_c), None)
+        return None
+
+    res = _to_affine_tree(cond)
+    if res is not None:
+        return Par2dTileSkipPlan(mode="affine", cond_expr=cond, lean_affine_pred=res[1], affine_tree=res[0])
+    return Par2dTileSkipPlan(mode="ballot", cond_expr=cond)

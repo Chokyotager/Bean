@@ -83,20 +83,43 @@ class VarRef(Expr):
 
 
 @dataclass(eq=True)
+class SliceRange(Expr):
+    """Explicit bounded/strided contraction slice `lo..hi` or `lo..hi:stride`."""
+    start: Optional[Expr] = None
+    stop: Optional[Expr] = None
+    step: Optional[Expr] = None
+
+
+def _is_k_gather_slice(ix: Optional[Expr]) -> bool:
+    return (
+        isinstance(ix, SafeIdxExpr)
+        and ix.op == "clamp_idx"
+        and isinstance(ix.expr, IndexExpr)
+        and ix.expr.is_slice
+    )
+
+
+@dataclass(eq=True)
 class IndexExpr(Expr):
     tensor: str
-    indices: List[Optional[Expr]]  # None represents slice `:`
+    indices: List[Optional[Expr]]  # None represents `:`, SliceRange represents `lo..hi[:step]`, or k_gather clamp_idx
     transposed: bool = False
 
     @property
     def slice_axes(self) -> List[int]:
-        """Return all axis indices containing a `:` slice (`None`)."""
-        return [i for i, ix in enumerate(self.indices) if ix is None]
+        """Return all axis indices containing a `:`, `SliceRange`, or `k_gather` slice."""
+        return [
+            i for i, ix in enumerate(self.indices)
+            if ix is None or isinstance(ix, SliceRange) or _is_k_gather_slice(ix)
+        ]
 
     @property
     def is_slice(self) -> bool:
-        """Return True iff at least one index is a `:` slice."""
-        return any(ix is None for ix in self.indices)
+        """Return True iff at least one index is a contraction slice."""
+        return any(
+            ix is None or isinstance(ix, SliceRange) or _is_k_gather_slice(ix)
+            for ix in self.indices
+        )
 
 
 @dataclass(eq=True)
@@ -163,6 +186,23 @@ class ScanFoldExpr(Expr):
 class SortExpr(Expr):
     op: str                     # 'sort_asc' | 'sort_desc' | 'argsort_asc' | 'argsort_desc'
     expr: Expr
+
+
+@dataclass(eq=True)
+class BlockScaleExpr(Expr):
+    """Explicit `1 x BK` sub-warp block-scaled operand view: `block_scale(expr, scale, block_size)`."""
+    expr: Expr
+    scale: Expr
+    block_size: int
+
+
+@dataclass(eq=True)
+class ContractSp24Expr(Expr):
+    """Explicit 2:4 structured-sparse contraction: `contract_sp24(A_nz, A_meta_u32, B)`."""
+    node_id: str
+    a_nz: Expr
+    a_meta: Expr
+    b: Expr
 
 
 @dataclass(eq=True)
@@ -913,6 +953,10 @@ class BeanParser:
         while self.peek().text in ("-", "!"):
             ops.append(self.eat().text)
         e = self.parse_primary()
+        if self.peek().text == "^":
+            self.eat("^")
+            self.eat("T")
+            e = _mark_view_transposed(e)
         for op in reversed(ops):
             e = UnaryOp(op, e)
         return e
@@ -964,6 +1008,14 @@ class BeanParser:
                     if len(args) != 2:
                         raise BeanCompileError("contract() takes exactly 2 arguments")
                     return ContractExpr(self._fresh("c"), args[0], args[1])
+                if name == "contract_sp24":
+                    if len(args) != 3:
+                        raise BeanCompileError("contract_sp24(A_nz, A_meta_u32, B) takes exactly 3 arguments")
+                    return ContractSp24Expr(self._fresh("c"), args[0], args[1], args[2])
+                if name == "block_scale":
+                    if len(args) != 3 or not isinstance(args[2], NumLit) or args[2].value != int(args[2].value) or int(args[2].value) < 1:
+                        raise BeanCompileError("block_scale(expr, scale, block_size) requires 3 arguments with positive integer block_size")
+                    return BlockScaleExpr(args[0], args[1], int(args[2].value))
                 if name == "mask":
                     if len(args) != 3:
                         raise BeanCompileError("mask() takes exactly 3 arguments")
@@ -1056,7 +1108,17 @@ class BeanParser:
                         self.eat(":")
                         idxs.append(None)
                     else:
-                        idxs.append(self.parse_expr())
+                        first_ix = self.parse_expr()
+                        if self.peek().kind == "DOTDOT":
+                            self.eat("DOTDOT")
+                            stop_ix = self.parse_expr()
+                            step_ix: Optional[Expr] = None
+                            if self.peek().text == ":":
+                                self.eat(":")
+                                step_ix = self.parse_expr()
+                            idxs.append(SliceRange(start=first_ix, stop=stop_ix, step=step_ix))
+                        else:
+                            idxs.append(first_ix)
                     if self.peek().text == ",":
                         self.eat(",")
                 self.eat("]")
@@ -1068,6 +1130,20 @@ class BeanParser:
                 return IndexExpr(name, idxs, transposed=trans)
             return VarRef(name)
         raise BeanCompileError(f"Unexpected token {t.text!r} ({t.kind}) at offset {t.pos}")
+
+
+def _mark_view_transposed(e: Expr) -> Expr:
+    if isinstance(e, IndexExpr):
+        return IndexExpr(e.tensor, e.indices, transposed=True)
+    if isinstance(e, BlockScaleExpr):
+        return BlockScaleExpr(_mark_view_transposed(e.expr), e.scale, e.block_size)
+    if isinstance(e, UnaryOp):
+        return UnaryOp(e.op, _mark_view_transposed(e.arg))
+    if isinstance(e, MaskExpr):
+        return MaskExpr(e.cond, _mark_view_transposed(e.true_val), e.false_val if isinstance(e.false_val, AbsentExpr) else _mark_view_transposed(e.false_val))
+    if isinstance(e, BinOp):
+        return BinOp(e.op, _mark_view_transposed(e.lhs), _mark_view_transposed(e.rhs))
+    return e
 
 
 def parse_assume_clauses_source(src: str) -> List[AssumeClause]:

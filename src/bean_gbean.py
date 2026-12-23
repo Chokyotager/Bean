@@ -17,10 +17,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 from bean_ast import (
-    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, BitOpExpr, ClampExpr, ContractExpr, Expr, ForStmt,
+    AbsentExpr, AssumeClause, BeanCompileError, BeanProgram, BinOp, BitOpExpr, BlockScaleExpr, ClampExpr,
+    ContractExpr, ContractSp24Expr, Expr, ForStmt,
     GatherExpr, IfStmt, IndexExpr, LetExpr, LetStmt, MaskExpr, NumLit, OracleCallExpr,
     OracleDecl, OuterExpr, Param, ParStmt, PermuteExpr, PopOpExpr, RandExpr, SafeIdxExpr,
-    ScanFoldExpr, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
+    ScanFoldExpr, SliceRange, SortExpr, Stmt, StoreStmt, TileFoldExpr, TupleExpr, UnaryOp, VarRef, WhileTileStmt,
     parse_assume_clauses_source, parse_bean_source,
 )
 
@@ -771,6 +772,12 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
         return repr(e.value)
     if isinstance(e, VarRef):
         return e.name
+    if isinstance(e, SliceRange):
+        s_lo = _fmt_expr(e.start) if e.start is not None else "0"
+        s_hi = _fmt_expr(e.stop) if e.stop is not None else ""
+        if e.step is not None:
+            return f"{s_lo}..{s_hi}:{_fmt_expr(e.step)}"
+        return f"{s_lo}..{s_hi}"
     if isinstance(e, IndexExpr):
         idxs = ", ".join(":" if x is None else _fmt_expr(x) for x in e.indices)
         return f"{e.tensor}[{idxs}]" + ("^T" if e.transposed else "")
@@ -831,6 +838,10 @@ def _fmt_expr(e: Expr, ind: int = 0) -> str:
         out.append(f"{inner_pad}{_fmt_expr(e.result, ind + 2)}")
         out.append(f"{pad}}}")
         return "\n".join(out)
+    if isinstance(e, BlockScaleExpr):
+        return f"block_scale({_fmt_expr(e.expr)}, {_fmt_expr(e.scale)}, {e.block_size})"
+    if isinstance(e, ContractSp24Expr):
+        return f"contract_sp24({_fmt_expr(e.a_nz)}, {_fmt_expr(e.a_meta)}, {_fmt_expr(e.b)})"
     if isinstance(e, ContractExpr):
         return f"contract({_fmt_expr(e.lhs)}, {_fmt_expr(e.rhs)})"
     if isinstance(e, TupleExpr):

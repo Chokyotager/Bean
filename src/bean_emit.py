@@ -12,13 +12,14 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 from bean_ast import (
-    AbsentExpr, BeanCompileError, BinOp, BitOpExpr, ContractExpr, Expr, GatherExpr, IndexExpr, LetExpr, MaskExpr, NumLit,
-    OracleCallExpr, PopOpExpr, RandExpr, SafeIdxExpr, TileFoldExpr, TupleExpr,
+    AbsentExpr, BeanCompileError, BinOp, BitOpExpr, BlockScaleExpr, ContractExpr, ContractSp24Expr,
+    Expr, GatherExpr, IndexExpr, LetExpr, MaskExpr, NumLit,
+    OracleCallExpr, PopOpExpr, RandExpr, SafeIdxExpr, SliceRange, TileFoldExpr, TupleExpr,
     UnaryOp, VarRef,
 )
 from bean_kir import (
     KArrayRef, KAssign, KAsyncCommit, KAsyncCopyG2S, KAsyncWait, KAvx2DotAccum,
-    KBinOp, KBlockReduce, KCtaBarrier, KDeclArray, KDeclPtr, KDeclScalar, KDeclSmem,
+    KBinOp, KBlockReduce, KCtaAny, KCtaBarrier, KDeclArray, KDeclPtr, KDeclScalar, KDeclSmem,
     KEarlyReturn, KExpr, KFma, KIf, KLetExpr, KLit, KLoadGmem, KLoadSmem,
     KLoop, KMonoidCombine, KMonoidInit, KOracleCall, KPopOp, KRand, KSafeIdx,
     KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaGrid, KTcMmaTile, KTileScan, KUnOp,
@@ -70,10 +71,26 @@ def _ast_to_lean_expr(e: Expr, tp_contracts: Dict[str, str]) -> str:
         for st in reversed(e.stmts):
             cur = f'(.pair {_ast_to_lean_expr(st.rhs, tp_contracts)} {cur})'
         return cur
-    if isinstance(e, ContractExpr):
-        assert isinstance(e.lhs, IndexExpr) and isinstance(e.rhs, IndexExpr)
+    if isinstance(e, ContractSp24Expr):
         kdim = tp_contracts.get(e.node_id, "K")
-        return f'(.dot "{e.lhs.tensor}" "{e.rhs.tensor}" "{kdim}")'
+        lt = e.a_nz.tensor if isinstance(e.a_nz, IndexExpr) else "sp24_a"
+        rt = e.b.tensor if isinstance(e.b, IndexExpr) else "sp24_b"
+        return f'(.dot "{lt}" "{rt}" "{kdim}")'
+    if isinstance(e, ContractExpr):
+        kdim = tp_contracts.get(e.node_id, "K")
+        def _base_tn(x: Expr) -> str:
+            if isinstance(x, IndexExpr):
+                return x.tensor
+            if isinstance(x, UnaryOp):
+                return _base_tn(x.arg)
+            if isinstance(x, BlockScaleExpr):
+                return _base_tn(x.expr)
+            if isinstance(x, MaskExpr):
+                return _base_tn(x.true_val)
+            if isinstance(x, BinOp):
+                return _base_tn(x.lhs)
+            return "view"
+        return f'(.dot "{_base_tn(e.lhs)}" "{_base_tn(e.rhs)}" "{kdim}")'
     if isinstance(e, TileFoldExpr):
         return f'(.fold "{e.monoid}" "{e.bound}" {_ast_to_lean_expr(e.result, tp_contracts)})'
     if isinstance(e, TupleExpr):
@@ -2225,7 +2242,11 @@ def _emit_gpu(
         for st in all_smem_decls:
             smem_dtypes[st.name] = st.dtype
             slab_b = st.stages * st.elems_per_stage * _smem_elem_bytes(st.dtype)
-            if getattr(st, "alias_offset_zero", False):
+            if getattr(st, "alias_byte_offset", None) is not None:
+                ao = int(st.alias_byte_offset)
+                smem_offsets[st.name] = (ao, st.elems_per_stage)
+                max_smem_bytes = max(max_smem_bytes, ao + slab_b)
+            elif getattr(st, "alias_offset_zero", False):
                 smem_offsets[st.name] = (0, st.elems_per_stage)
                 max_smem_bytes = max(max_smem_bytes, slab_b)
             else:
@@ -2237,13 +2258,20 @@ def _emit_gpu(
         _device_tile_opts["_computed_smem_align"] = smem_align
     else:
         dyn_decls = [st for st in effective_body if isinstance(st, KDeclSmem) and st.dynamic]
-        uses_typed_dyn_smem = any(st.dtype in ("bf16", "f16") or st.dtype in _LOW_PREC_DTYPES for st in dyn_decls)
+        uses_typed_dyn_smem = any(
+            st.dtype in ("bf16", "f16", "u32")
+            or st.dtype in _LOW_PREC_DTYPES
+            or getattr(st, "alias_byte_offset", None) is not None
+            for st in dyn_decls
+        )
         for st in effective_body:
             if isinstance(st, KDeclSmem):
                 smem_dtypes[st.name] = st.dtype
                 if st.dynamic:
                     has_dyn_smem = True
-                    if getattr(st, "alias_offset_zero", False):
+                    if getattr(st, "alias_byte_offset", None) is not None:
+                        smem_offsets[st.name] = (int(st.alias_byte_offset), st.elems_per_stage)
+                    elif getattr(st, "alias_offset_zero", False):
                         smem_offsets[st.name] = (0, st.elems_per_stage)
                     elif uses_typed_dyn_smem:
                         # 16-byte aligned byte offsets for native low-precision & mixed dynamic SMEM
@@ -2485,6 +2513,9 @@ def _emit_gpu(
                 lines.append(f"{pad}}}")
             elif isinstance(st, KCtaBarrier):
                 lines.append(f"{pad}__syncthreads();")
+            elif isinstance(st, KCtaAny):
+                p_e = _emit_kexpr(st.pred, smem_offsets, True)
+                lines.append(f"{pad}bool {st.dst_var} = (__syncthreads_or((int)({p_e})) != 0);")
             elif isinstance(st, KStoreSmem):
                 idx = _emit_kexpr(st.idx_expr, smem_offsets, True)
                 if st.swizzle is not None and st.swizzle.B > 0:
@@ -2507,6 +2538,8 @@ def _emit_gpu(
                     val = f"(unsigned char)bean_f32_to_u8_i32((float)({val}))"
                 elif sdt in ("i4x2", "f4e2m1x2"):
                     val = f"(unsigned char)((int)({val}) & 0xFF)"
+                elif sdt == "u32":
+                    val = f"(unsigned int)({val})"
                 if st.slot_expr is not None:
                     sl = _emit_kexpr(st.slot_expr, smem_offsets, True)
                     lines.append(f"{pad}{st.buf_name}[({sl}) * {stride} + ({idx})] = {val};")
@@ -2653,7 +2686,152 @@ def _emit_gpu(
                     ex_sb_base = f"({_emit_kexpr(st.slot_b, smem_offsets, True)}) * {ex_stride_b} + " if st.slot_b is not None else ""
                     all_b_targets.append((ex_acc, ex_sb, ex_sb_base, ex_swz_b, bool(ex_trans_b), ex_dt_b or st.dtype))
 
-                if st.dtype in ("i8", "f8e4m3", "f8e5m2"):
+                if getattr(st, "is_sp24", False):
+                    # Bean v0.5.2: Explicit 2:4 structured-sparse Tensor Core MMA (`mma.sp.sync.aligned`)
+                    #   - bf16/f16: m16n8k32 on sm_80+ (f32 accum)
+                    #   - i8:       m16n8k32 on sm_80+ (exact i32 accum)
+                    #   - f8e4m3:   m16n8k64 on sm_89+ (f32 accum)
+                    #   - <sm_80 / ROCm / f32: bit-exact portable 2:4 group fallback
+                    sm_meta = st.smem_meta
+                    assert sm_meta is not None
+                    _, stride_m = smem_offsets[sm_meta]
+                    sm_base = f"({_emit_kexpr(st.slot_a, smem_offsets, True)}) * {stride_m} + " if st.slot_a is not None else ""
+                    bk_half = bk // 2
+                    bk_meta = max(1, int(getattr(st, "sp24_k_meta_stride", 0) or (bk // 32)))
+                    sp_step = 64 if st.dtype == "f8e4m3" else 32
+                    is_i8_sp = (st.dtype == "i8")
+                    min_cc_sp = 890 if st.dtype == "f8e4m3" else 800
+                    lines.append(f"{pad}for (int __ks = 0; __ks < {bk}; __ks += {sp_step}) {{")
+                    lines.append(f"{pad}  int __mo = ({mo}), __no = ({no});")
+                    if not is_rocm and st.dtype in ("bf16", "f16", "i8", "f8e4m3"):
+                        lines.append(f"{pad}#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= {min_cc_sp})")
+                        if st.dtype in ("bf16", "f16"):
+                            ptx_dt = "bf16" if st.dtype == "bf16" else "f16"
+                            lines.append(f"{pad}  int __ksh = __ks >> 1, __ksm = __ks >> 5;")
+                            lines.append(f"{pad}  unsigned int __fA[{wm_t}][4], __fE[{wm_t}];")
+                            lines.append(f"{pad}  unsigned int __fB[{wn_t}][4];")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
+                            lines.append(f"{pad}    int __r0 = __mo + __tm * 16 + mg, __r1 = __r0 + 8;")
+                            lines.append(f"{pad}    __fA[__tm][0] = ((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 2 * mt]) | (((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 2 * mt + 1]) << 16);")
+                            lines.append(f"{pad}    __fA[__tm][1] = ((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 2 * mt]) | (((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 2 * mt + 1]) << 16);")
+                            lines.append(f"{pad}    __fA[__tm][2] = ((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 2 * mt + 8]) | (((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 2 * mt + 9]) << 16);")
+                            lines.append(f"{pad}    __fA[__tm][3] = ((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 2 * mt + 8]) | (((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 2 * mt + 9]) << 16);")
+                            lines.append(f"{pad}    unsigned int __mlo = {sm_meta}[{sm_base}__r0 * {bk_meta} + __ksm];")
+                            lines.append(f"{pad}    unsigned int __mhi = {sm_meta}[{sm_base}__r1 * {bk_meta} + __ksm];")
+                            lines.append(f"{pad}    __fE[__tm] = (mt & 1) ? (((__mlo >> 16) & 0xFFFFu) | (((__mhi >> 16) & 0xFFFFu) << 16)) : ((__mlo & 0xFFFFu) | ((__mhi & 0xFFFFu) << 16));")
+                            lines.append(f"{pad}  }}")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                            lines.append(f"{pad}    int __nb = __no + __tn * 8 + mg;")
+                            lines.append(f"{pad}    __fB[__tn][0] = ((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 2 * mt]) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 2 * mt + 1]) << 16);")
+                            lines.append(f"{pad}    __fB[__tn][1] = ((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 2 * mt + 8]) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 2 * mt + 9]) << 16);")
+                            lines.append(f"{pad}    __fB[__tn][2] = ((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 2 * mt + 16]) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 2 * mt + 17]) << 16);")
+                            lines.append(f"{pad}    __fB[__tn][3] = ((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 2 * mt + 24]) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 2 * mt + 25]) << 16);")
+                            lines.append(f"{pad}  }}")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm)")
+                            lines.append(f"{pad}    #pragma unroll")
+                            lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn)")
+                            lines.append(f'{pad}      asm volatile("mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.f32.{ptx_dt}.{ptx_dt}.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9,%10,%11}}, {{%0,%1,%2,%3}}, %12, 0x0;"')
+                            lines.append(f'{pad}          : "+f"({acc}[__tm][__tn][0]), "+f"({acc}[__tm][__tn][1]), "+f"({acc}[__tm][__tn][2]), "+f"({acc}[__tm][__tn][3])')
+                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__fB[__tn][0]), "r"(__fB[__tn][1]), "r"(__fB[__tn][2]), "r"(__fB[__tn][3]), "r"(__fE[__tm]));')
+                        elif st.dtype == "i8":
+                            lines.append(f"{pad}  int __ksh = __ks >> 1, __ksm = __ks >> 5;")
+                            lines.append(f"{pad}  unsigned int __fA[{wm_t}][2], __fE[{wm_t}];")
+                            lines.append(f"{pad}  unsigned int __fB[{wn_t}][2];")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
+                            lines.append(f"{pad}    int __r0 = __mo + __tm * 16 + mg, __r1 = __r0 + 8;")
+                            lines.append(f"{pad}    __fA[__tm][0] = ((unsigned int)(unsigned char){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt]) | (((unsigned int)(unsigned char){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 1]) << 8) | (((unsigned int)(unsigned char){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 2]) << 16) | (((unsigned int)(unsigned char){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 3]) << 24);")
+                            lines.append(f"{pad}    __fA[__tm][1] = ((unsigned int)(unsigned char){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt]) | (((unsigned int)(unsigned char){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 1]) << 8) | (((unsigned int)(unsigned char){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 2]) << 16) | (((unsigned int)(unsigned char){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 3]) << 24);")
+                            lines.append(f"{pad}    __fE[__tm] = (mt == 0) ? {sm_meta}[{sm_base}__r0 * {bk_meta} + __ksm] : ((mt == 1) ? {sm_meta}[{sm_base}__r1 * {bk_meta} + __ksm] : 0u);")
+                            lines.append(f"{pad}  }}")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                            lines.append(f"{pad}    int __nb = __no + __tn * 8 + mg;")
+                            lines.append(f"{pad}    __fB[__tn][0] = ((unsigned int)(unsigned char){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt]) | (((unsigned int)(unsigned char){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 1]) << 8) | (((unsigned int)(unsigned char){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 2]) << 16) | (((unsigned int)(unsigned char){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 3]) << 24);")
+                            lines.append(f"{pad}    __fB[__tn][1] = ((unsigned int)(unsigned char){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 16]) | (((unsigned int)(unsigned char){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 17]) << 8) | (((unsigned int)(unsigned char){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 18]) << 16) | (((unsigned int)(unsigned char){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 19]) << 24);")
+                            lines.append(f"{pad}  }}")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm)")
+                            lines.append(f"{pad}    #pragma unroll")
+                            lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn)")
+                            lines.append(f'{pad}      asm volatile("mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%0,%1,%2,%3}}, {{%4,%5}}, {{%6,%7}}, {{%0,%1,%2,%3}}, %8, 0x0;"')
+                            lines.append(f'{pad}          : "+r"({acc}[__tm][__tn][0]), "+r"({acc}[__tm][__tn][1]), "+r"({acc}[__tm][__tn][2]), "+r"({acc}[__tm][__tn][3])')
+                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fB[__tn][0]), "r"(__fB[__tn][1]), "r"(__fE[__tm]));')
+                        else:
+                            # f8e4m3 on sm_89+: mma.sp::ordered_metadata.sync.aligned.m16n8k64.row.col.f32.e4m3.e4m3.f32
+                            lines.append(f"{pad}  int __ksh = __ks >> 1, __ksm = __ks >> 5;")
+                            lines.append(f"{pad}  unsigned int __fA[{wm_t}][4], __fE[{wm_t}];")
+                            lines.append(f"{pad}  unsigned int __fB[{wn_t}][4];")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
+                            lines.append(f"{pad}    int __r0 = __mo + __tm * 16 + mg, __r1 = __r0 + 8;")
+                            lines.append(f"{pad}    __fA[__tm][0] = ((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt]) | (((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 1]) << 8) | (((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 2]) << 16) | (((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 3]) << 24);")
+                            lines.append(f"{pad}    __fA[__tm][1] = ((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt]) | (((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 1]) << 8) | (((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 2]) << 16) | (((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 3]) << 24);")
+                            lines.append(f"{pad}    __fA[__tm][2] = ((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 16]) | (((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 17]) << 8) | (((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 18]) << 16) | (((unsigned int){sa}[{sa_base}__r0 * {bk_half} + __ksh + 4 * mt + 19]) << 24);")
+                            lines.append(f"{pad}    __fA[__tm][3] = ((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 16]) | (((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 17]) << 8) | (((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 18]) << 16) | (((unsigned int){sa}[{sa_base}__r1 * {bk_half} + __ksh + 4 * mt + 19]) << 24);")
+                            lines.append(f"{pad}    unsigned int __m0 = {sm_meta}[{sm_base}__r0 * {bk_meta} + __ksm + (mt >> 1)];")
+                            lines.append(f"{pad}    unsigned int __m1 = {sm_meta}[{sm_base}__r1 * {bk_meta} + __ksm + (mt >> 1)];")
+                            lines.append(f"{pad}    __fE[__tm] = (mt & 1) ? __m1 : __m0;")
+                            lines.append(f"{pad}  }}")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                            lines.append(f"{pad}    int __nb = __no + __tn * 8 + mg;")
+                            lines.append(f"{pad}    __fB[__tn][0] = ((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt]) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 1]) << 8) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 2]) << 16) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 3]) << 24);")
+                            lines.append(f"{pad}    __fB[__tn][1] = ((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 16]) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 17]) << 8) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 18]) << 16) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 19]) << 24);")
+                            lines.append(f"{pad}    __fB[__tn][2] = ((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 32]) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 33]) << 8) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 34]) << 16) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 35]) << 24);")
+                            lines.append(f"{pad}    __fB[__tn][3] = ((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 48]) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 49]) << 8) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 50]) << 16) | (((unsigned int){sb}[{sb_base}__nb * {bk} + __ks + 4 * mt + 51]) << 24);")
+                            lines.append(f"{pad}  }}")
+                            lines.append(f"{pad}  #pragma unroll")
+                            lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm)")
+                            lines.append(f"{pad}    #pragma unroll")
+                            lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn)")
+                            lines.append(f'{pad}      asm volatile("mma.sp::ordered_metadata.sync.aligned.m16n8k64.row.col.f32.e4m3.e4m3.f32 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9,%10,%11}}, {{%0,%1,%2,%3}}, %12, 0x0;"')
+                            lines.append(f'{pad}          : "+f"({acc}[__tm][__tn][0]), "+f"({acc}[__tm][__tn][1]), "+f"({acc}[__tm][__tn][2]), "+f"({acc}[__tm][__tn][3])')
+                            lines.append(f'{pad}          : "r"(__fA[__tm][0]), "r"(__fA[__tm][1]), "r"(__fA[__tm][2]), "r"(__fA[__tm][3]), "r"(__fB[__tn][0]), "r"(__fB[__tn][1]), "r"(__fB[__tn][2]), "r"(__fB[__tn][3]), "r"(__fE[__tm]));')
+                        lines.append(f"{pad}#else")
+                    # Bit-exact portable 2:4 group fallback (<sm_80, ROCm, f32)
+                    cvt_sp = (
+                        "bean_bf16_to_f32" if st.dtype == "bf16" else
+                        ("bean_f16_to_f32" if st.dtype == "f16" else
+                         ("bean_f8e4m3_to_f32" if st.dtype == "f8e4m3" else
+                          ("(int)" if is_i8_sp else "")))
+                    )
+                    lines.append(f"{pad}  for (int __tm = 0; __tm < {wm_t}; ++__tm) {{")
+                    lines.append(f"{pad}    int __r0 = __mo + __tm * 16 + mg, __r1 = __r0 + 8;")
+                    lines.append(f"{pad}    for (int __tn = 0; __tn < {wn_t}; ++__tn) {{")
+                    lines.append(f"{pad}      int __c0 = __no + __tn * 8 + 2 * mt, __c1 = __c0 + 1;")
+                    lines.append(f"{pad}      for (int __lg = 0; __lg < {sp_step // 4}; ++__lg) {{")
+                    lines.append(f"{pad}        int __g = (__ks >> 2) + __lg;")
+                    lines.append(f"{pad}        int __mw = __g >> 3, __sh = (__g & 7) << 2;")
+                    lines.append(f"{pad}        unsigned int __w0 = {sm_meta}[{sm_base}__r0 * {bk_meta} + __mw];")
+                    lines.append(f"{pad}        unsigned int __w1 = {sm_meta}[{sm_base}__r1 * {bk_meta} + __mw];")
+                    lines.append(f"{pad}        int __k00 = (__g << 2) + (int)((__w0 >> __sh) & 3u), __k01 = (__g << 2) + (int)((__w0 >> (__sh + 2)) & 3u);")
+                    lines.append(f"{pad}        int __k10 = (__g << 2) + (int)((__w1 >> __sh) & 3u), __k11 = (__g << 2) + (int)((__w1 >> (__sh + 2)) & 3u);")
+                    if is_i8_sp:
+                        lines.append(f"{pad}        int __a00 = (int){sa}[{sa_base}__r0 * {bk_half} + 2 * __g], __a01 = (int){sa}[{sa_base}__r0 * {bk_half} + 2 * __g + 1];")
+                        lines.append(f"{pad}        int __a10 = (int){sa}[{sa_base}__r1 * {bk_half} + 2 * __g], __a11 = (int){sa}[{sa_base}__r1 * {bk_half} + 2 * __g + 1];")
+                        lines.append(f"{pad}        {acc}[__tm][__tn][0] += __a00 * (int){sb}[{sb_base}__c0 * {bk} + __k00] + __a01 * (int){sb}[{sb_base}__c0 * {bk} + __k01];")
+                        lines.append(f"{pad}        {acc}[__tm][__tn][1] += __a00 * (int){sb}[{sb_base}__c1 * {bk} + __k00] + __a01 * (int){sb}[{sb_base}__c1 * {bk} + __k01];")
+                        lines.append(f"{pad}        {acc}[__tm][__tn][2] += __a10 * (int){sb}[{sb_base}__c0 * {bk} + __k10] + __a11 * (int){sb}[{sb_base}__c0 * {bk} + __k11];")
+                        lines.append(f"{pad}        {acc}[__tm][__tn][3] += __a10 * (int){sb}[{sb_base}__c1 * {bk} + __k10] + __a11 * (int){sb}[{sb_base}__c1 * {bk} + __k11];")
+                    else:
+                        lines.append(f"{pad}        float __a00 = {cvt_sp}({sa}[{sa_base}__r0 * {bk_half} + 2 * __g]), __a01 = {cvt_sp}({sa}[{sa_base}__r0 * {bk_half} + 2 * __g + 1]);")
+                        lines.append(f"{pad}        float __a10 = {cvt_sp}({sa}[{sa_base}__r1 * {bk_half} + 2 * __g]), __a11 = {cvt_sp}({sa}[{sa_base}__r1 * {bk_half} + 2 * __g + 1]);")
+                        lines.append(f"{pad}        {acc}[__tm][__tn][0] = fmaf(__a00, {cvt_sp}({sb}[{sb_base}__c0 * {bk} + __k00]), fmaf(__a01, {cvt_sp}({sb}[{sb_base}__c0 * {bk} + __k01]), {acc}[__tm][__tn][0]));")
+                        lines.append(f"{pad}        {acc}[__tm][__tn][1] = fmaf(__a00, {cvt_sp}({sb}[{sb_base}__c1 * {bk} + __k00]), fmaf(__a01, {cvt_sp}({sb}[{sb_base}__c1 * {bk} + __k01]), {acc}[__tm][__tn][1]));")
+                        lines.append(f"{pad}        {acc}[__tm][__tn][2] = fmaf(__a10, {cvt_sp}({sb}[{sb_base}__c0 * {bk} + __k10]), fmaf(__a11, {cvt_sp}({sb}[{sb_base}__c0 * {bk} + __k11]), {acc}[__tm][__tn][2]));")
+                        lines.append(f"{pad}        {acc}[__tm][__tn][3] = fmaf(__a10, {cvt_sp}({sb}[{sb_base}__c1 * {bk} + __k10]), fmaf(__a11, {cvt_sp}({sb}[{sb_base}__c1 * {bk} + __k11]), {acc}[__tm][__tn][3]));")
+                    lines.append(f"{pad}      }}")
+                    lines.append(f"{pad}    }}")
+                    lines.append(f"{pad}  }}")
+                    if not is_rocm and st.dtype in ("bf16", "f16", "i8", "f8e4m3"):
+                        lines.append(f"{pad}#endif")
+                    lines.append(f"{pad}}}")
+                    continue
+                elif st.dtype in ("i8", "f8e4m3", "f8e5m2"):
                     # 1-byte Tensor Core MMA m16n8k32:
                     # - INT8: mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (sm_80+, exact int32 accum)
                     # - FP8:  mma.sync.aligned.m16n8k32.row.col.f32.{e4m3,e5m2}.{e4m3,e5m2}.f32 (sm_89+, f32 accum)

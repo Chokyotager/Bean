@@ -758,30 +758,26 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
             contracts = find_contracts_in_stmt(p1)
             _tc_1b = ("i8", "f8e4m3", "f8e5m2")
             _tc_2b = ("bf16", "f16")
-            all_1b_prec = (
-                len(contracts) > 0
-                and all(
-                    (
-                        tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in _tc_1b
-                        and (
-                            tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype == tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype
-                            or {tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype, tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype} <= {"f8e4m3", "f8e5m2"}
-                        )
-                    )
-                    for c in contracts
-                )
+
+            def _eff_c_dtypes(c_node) -> Tuple[str, str]:
+                ci_c = tp.contracts[c_node.node_id]
+                la = ci_c.lhs_cast_dtype or tp.input_map[ci_c.lhs_tensor].dtype
+                rb = ci_c.rhs_cast_dtype or tp.input_map[ci_c.rhs_tensor].dtype
+                return la, rb
+
+            def _is_1b_c(c_node) -> bool:
+                la, rb = _eff_c_dtypes(c_node)
+                return la in _tc_1b and (rb == la or {la, rb} <= {"f8e4m3", "f8e5m2"})
+
+            def _is_2b_c(c_node) -> bool:
+                la, rb = _eff_c_dtypes(c_node)
+                return la in _tc_2b and rb == la
+
+            all_1b_prec = len(contracts) > 0 and all(_is_1b_c(c) for c in contracts)
+            any_1b_or_sp24 = len(contracts) > 0 and any(
+                _is_1b_c(c) or tp.contracts[c.node_id].is_sp24 for c in contracts
             )
-            all_low_prec = (
-                all_1b_prec
-                or (
-                    len(contracts) > 0
-                    and all(
-                        tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype in _tc_2b
-                        and tp.input_map[tp.contracts[c.node_id].rhs_tensor].dtype == tp.input_map[tp.contracts[c.node_id].lhs_tensor].dtype
-                        for c in contracts
-                    )
-                )
-            )
+            all_low_prec = len(contracts) > 0 and all(_is_1b_c(c) or _is_2b_c(c) for c in contracts)
             if target in ("cuda", "rocm"):
                 if target == "rocm":
                     knobs.append(KnobSpec(p0.node_id, "wave_size", [64, 32], default_idx=0, scope="rocm"))
@@ -798,7 +794,8 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                 for ci_i, c in enumerate(contracts):
                     if all_low_prec and ci_i == 0:
                         knobs.append(KnobSpec(c.node_id, "mma_mode", ["fma", "tc_mma"], default_idx=1, scope=target))
-                    knobs.append(KnobSpec(c.node_id, "tile_k", [32, 64, 128] if all_1b_prec else [16, 32, 64], default_idx=1, scope=target))
+                    c_is_1b = _is_1b_c(c) or tp.contracts[c.node_id].is_sp24
+                    knobs.append(KnobSpec(c.node_id, "tile_k", [32, 64, 128] if c_is_1b else [16, 32, 64], default_idx=1 if c_is_1b else 1, scope=target))
                     knobs.append(KnobSpec(c.node_id, "swz_B", [0, 2, 3, 4, 5], default_idx=4, scope=target))
                     knobs.append(KnobSpec(c.node_id, "unroll", [1, 2, 4], default_idx=2, scope=target))
                 # v0.3 multi-warp Tensor Core, native SMEM, cp.async pipelining, CTA order, epilogue & Split-K knobs
@@ -806,10 +803,10 @@ def _candidate_knobs(tp: TypedProgram, target: str) -> List[KnobSpec]:
                     c0_id = contracts[0].node_id
                     knobs.append(KnobSpec(p_m.node_id, "warps_m", [1, 2, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(p1.node_id, "warps_n", [2, 1, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-                    if not all_1b_prec:
+                    if not any_1b_or_sp24:
                         knobs.append(KnobSpec(c0_id, "smem_prec", ["f32", "native"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(c0_id, "pipe_stages", [1, 2, 3, 4], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
-                    if not all_1b_prec:
+                    if not any_1b_or_sp24:
                         knobs.append(KnobSpec(c0_id, "mma_shape", ["m16n8k16", "m16n8k8"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(c0_id, "frag_reuse", ["mn", "nm"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))
                     knobs.append(KnobSpec(p_m.node_id, "cta_order", ["row", "swizzle2", "swizzle4", "swizzle8", "persistent"], default_idx=0, scope=target, is_v03_ext=True, v02_compat_idx=0))

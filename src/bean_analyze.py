@@ -11,7 +11,7 @@ import hashlib
 from typing import Dict, List, Optional, Set, Tuple
 from bean_kir import (
     KArrayRef, KAssign, KAsyncCommit, KAsyncCopyG2S, KAsyncWait, KAvx2DotAccum,
-    KBinOp, KBlockReduce, KCtaBarrier, KDeclArray, KDeclScalar, KDeclSmem,
+    KBinOp, KBlockReduce, KCtaAny, KCtaBarrier, KDeclArray, KDeclScalar, KDeclSmem,
     KEarlyReturn, KExpr, KFma, KIf, KLetExpr, KLit, KLoadGmem, KLoadSmem,
     KLoop, KMonoidCombine, KMonoidInit, KOracleCall, KPopOp, KRand, KSafeIdx,
     KSelect, KStmt, KStoreGmem, KStoreSmem, KTcMmaGrid, KTcMmaTile, KTileScan, KUnOp,
@@ -209,7 +209,7 @@ def analyze_kernel_ir(km: KernelModule) -> DerivedKernelCerts:
                 alg_ops.append("(.enterBoundedFor 1)")
                 walk(st.body)
                 alg_ops.append(".exitBoundedFor")
-            elif isinstance(st, KCtaBarrier):
+            elif isinstance(st, (KCtaBarrier, KCtaAny)):
                 sync_ops.append(".ctaBarrier")
             elif isinstance(st, KWarpReduce):
                 sync_ops.append(f"(.warpShuffle {hex(st.active_mask)})")

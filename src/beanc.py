@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bean_ast import BeanProgram, parse_bean_file
