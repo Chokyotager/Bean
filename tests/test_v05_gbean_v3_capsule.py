@@ -17,9 +17,9 @@ Tests all 4 pillars of `.gbean v3` on top of existing `MegaGraph` + `MegaExternN
   4. Lean 4 Formal Verification (`Bean.Verified.GBeanV3.checkCapsuleSafe_sound`): positive
      certificate + 4 adversarial rejections (SMEM overflow in `while_tile`, misaligned/overlapping
      `mut_state`, OOB `CuTeLayout`, cyclic DAG).
-  5. Host `prepare(B, A_cal=None)` Outside Lean TCB: primitive mixed-dtype tensor init
-     (`pack_u32_lut`, `svd_lowrank`, `absmax_quant`, `nm_prune_2_4`, `scale_ones`) + generic STE
-     gradient calibration minimizing `||fwd_dag(A_cal, P) - A_cal @ B^T||_2^2`.
+  5. Host `prepare(source=None, dims=None, custom_inits=None, prepare_hook=None)` Outside Lean TCB:
+     minimal domain-agnostic structural buffer materialiser (`zeros`, `ones`, `copy`, `custom`)
+     in pure stdlib or PyTorch, delegating domain-specific logic to caller-supplied `prepare_hook`.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from bean_ast import Param, parse_bean_source
+from bean_ast import BeanCompileError, Param, parse_bean_source
 from bean_cert_opt import verify_lean_source
 from bean_emit import emit_cpu, emit_cuda
 from bean_emit_cute import CuteLayoutSpec, emit_cute_module, verify_cute_strict
@@ -46,12 +46,14 @@ from bean_emit_triton import emit_triton
 from bean_gbean import GBeanFile, format_bean, parse_gbean_any
 from bean_gbean_v2 import ISADictionary, OPTIONAL_ISA_FAMILIES
 from bean_gbean_v3 import (
+    VALID_STATE_INITS,
     CapsuleDagSpec,
     CapsuleIOSig,
     CapsuleStage,
     CapsuleStateParam,
     GBeanV3Capsule,
     PersistentStateSlot,
+    PreparedCapsuleState,
     export_lean_gbean_v3_certificate,
     extract_tile_control_from_program,
     format_gbean_v3,
@@ -225,9 +227,9 @@ bean bwd_grad_a(dC: f32[M, N], W_bwd_T: f32[K, N]) -> (dA: f32[M, K]) {
             outputs=(Param("C", "f32", ["M", "N"], is_output=True),),
         ),
         state_sig=(
-            CapsuleStateParam("P_codes", "u32", ("N", "K"), init_kind="pack_u32_lut", trainable_in_prepare=False),
-            CapsuleStateParam("P_scale", "f32", ("N",), init_kind="scale_ones", trainable_in_prepare=True),
-            CapsuleStateParam("P_bwd_w", "f32", ("K", "N"), init_kind="copy_weight", trainable_in_prepare=True),
+            CapsuleStateParam("P_codes", "u32", ("N", "K"), init_kind="zeros"),
+            CapsuleStateParam("P_scale", "f32", ("N",), init_kind="ones"),
+            CapsuleStateParam("P_bwd_w", "f32", ("K", "N"), init_kind="copy"),
         ),
         mut_state=(
             PersistentStateSlot("running_amax", "f32", ("N",), alignment_bytes=256),
@@ -311,7 +313,7 @@ class TestV05GBeanV3Capsule(unittest.TestCase):
                 inputs=(Param("X", "f32", ["M", "K"]),),
                 outputs=(Param("Out", "f16", ["M", "N"], is_output=True),),
             ),
-            state_sig=(CapsuleStateParam("W_sp", "f16", ("N", "K"), init_kind="nm_prune_2_4"),),
+            state_sig=(CapsuleStateParam("W_sp", "f16", ("N", "K"), init_kind="copy"),),
             fwd_dag=CapsuleDagSpec(
                 name="fused_fwd",
                 stages=(
@@ -505,47 +507,51 @@ bean fuel_while_probe(X: f32[N]) state (S: f32[N]) -> (Y: f32[N]) {
         self.assertFalse(verify_lean_source(bad_cycle).ok, "Cyclic fwd_dag MUST be rejected by Lean!")
 
     # ------------------------------------------------------------------
-    # 5. Host `prepare(B, A_cal=None)` Outside Lean TCB (Init + STE Calibration)
+    # 5. Host `prepare` Outside Lean TCB (Pure Primitives & External Hook)
     # ------------------------------------------------------------------
-    def test_5_host_prepare_primitive_init_and_ste_gradient_calibration(self) -> None:
-        if not _has_torch():
-            self.skipTest("PyTorch not installed for host prepare(B, A_cal) test")
-        import torch
+    def test_5_host_prepare_primitive_init_and_external_hook(self) -> None:
+        from unittest import mock
 
-        torch.manual_seed(0)
-        M, N, K = 24, 16, 16
-        B = torch.randn(N, K, dtype=torch.float32) * 0.5
-        A_cal = torch.randn(M, K, dtype=torch.float32)
+        # 5a. Domain-agnostic invariant: VALID_STATE_INITS and zero ML heuristics in bean_gbean_v3.py
+        self.assertEqual(VALID_STATE_INITS, ("zeros", "ones", "copy", "custom"))
+        v3_src = (ROOT / "src" / "bean_gbean_v3.py").read_text(encoding="utf-8")
+        for forbidden in ("torch.optim", "linalg.svd", "_ste_", "nm_prune", "absmax_quant"):
+            self.assertNotIn(
+                forbidden,
+                v3_src,
+                f"ML-specific heuristic {forbidden!r} MUST NOT exist in src/bean_gbean_v3.py!",
+            )
 
-        # Build a differentiable 2-stage low-rank + quantized-scale `.gbean v3` capsule
+        M, N, K = 8, 4, 6
         p_lin = parse_bean_source("""
-bean q_linear_leaf(A: f32[M, K], W_q: f32[N, K], Scale: f32[N]) -> (C: f32[M, N]) {
+bean linear_leaf(A: f32[M, K], W: f32[N, K], Scale: f32[N]) -> (C: f32[M, N]) {
   par m in 0..M {
     par n in 0..N {
-      C[m, n] := contract(A[m, :], W_q[n, :]) * Scale[n]
+      C[m, n] := contract(A[m, :], W[n, :]) * Scale[n]
     }
   }
 }
 """)
-        cap_cal = GBeanV3Capsule(
-            name="ste_calib_linear",
+        cap = GBeanV3Capsule(
+            name="prim_prepare_linear",
             io_sig=CapsuleIOSig(
                 inputs=(Param("A", "f32", ["M", "K"]),),
                 outputs=(Param("C", "f32", ["M", "N"], is_output=True),),
             ),
             state_sig=(
-                CapsuleStateParam("W_q", "f32", ("N", "K"), init_kind="absmax_quant", init_meta={"bits": 3}, trainable_in_prepare=True),
-                CapsuleStateParam("Scale", "f32", ("N",), init_kind="scale_ones", trainable_in_prepare=True),
-                CapsuleStateParam("PackedMeta", "u32", ("N", "2"), init_kind="pack_u32_lut", trainable_in_prepare=False),
+                CapsuleStateParam("W", "f32", ("N", "K"), init_kind="copy"),
+                CapsuleStateParam("Scale", "f32", ("N",), init_kind="ones"),
+                CapsuleStateParam("Meta", "u32", ("N", "2"), init_kind="zeros"),
+                CapsuleStateParam("CustomBuf", "f32", ("N",), init_kind="custom", init_meta={"tag": "ext"}),
             ),
-            mut_state=(PersistentStateSlot("calib_counter", "u32", ("N",), alignment_bytes=256),),
+            mut_state=(PersistentStateSlot("step_counter", "u32", ("N",), alignment_bytes=256),),
             fwd_dag=CapsuleDagSpec(
-                name="ste_fwd",
+                name="prim_fwd",
                 stages=(
                     CapsuleStage(
-                        "st0_qmm",
+                        "st0_mm",
                         "gbean_v2",
-                        {"A": "A", "W_q": "W_q", "Scale": "Scale"},
+                        {"A": "A", "W": "W", "Scale": "Scale"},
                         {"C": "C"},
                         gbean_v2=GBeanFile.from_program_v2(p_lin),
                     ),
@@ -554,32 +560,87 @@ bean q_linear_leaf(A: f32[M, K], W_q: f32[N, K], Scale: f32[N]) -> (C: f32[M, N]
             dim_args=("M", "N", "K"),
         )
 
-        # 5a. Primitive-only init (`A_cal=None`)
-        prep0 = cap_cal.prepare(B, A_cal=None, dims={"M": M, "N": N, "K": K})
-        self.assertTrue(prep0.outside_lean_tcb)
-        self.assertEqual(prep0.calib_steps_run, 0)
-        self.assertIsNone(prep0.calibration_loss_after)
-        self.assertEqual(tuple(prep0.state_tensors["W_q"].shape), (N, K))
-        self.assertEqual(tuple(prep0.state_tensors["Scale"].shape), (N,))
-        self.assertEqual(tuple(prep0.state_tensors["PackedMeta"].shape), (N, 2))
-        self.assertEqual(prep0.state_tensors["PackedMeta"].dtype, torch.int32)
-        self.assertEqual(tuple(prep0.mut_state_tensors["calib_counter"].shape), (N,))
+        # Missing custom_inits for init_kind='custom' MUST fail closed
+        with self.assertRaises(BeanCompileError):
+            cap.prepare(dims={"M": M, "N": N, "K": K})
 
-        # 5b. Generic gradient calibration (`A_cal != None`) minimizing ||fwd_dag(A_cal, P) - A_cal @ B^T||_2^2 via STE
-        prep1 = cap_cal.prepare(B, A_cal=A_cal, dims={"M": M, "N": N, "K": K}, calib_steps=40, calib_lr=0.01)
-        self.assertTrue(prep1.outside_lean_tcb)
-        self.assertEqual(prep1.calib_steps_run, 40)
-        self.assertIsNotNone(prep1.calibration_loss_before)
-        self.assertIsNotNone(prep1.calibration_loss_after)
-        self.assertLess(
-            prep1.calibration_loss_after,
-            prep1.calibration_loss_before,
-            f"STE calibration failed to reduce MSE: before={prep1.calibration_loss_before}, after={prep1.calibration_loss_after}",
+        # 5b. Pure-stdlib materialisation (Python nested list source + explicit torch-absent check)
+        src_rows = [[float(r * K + c + 1) for c in range(K)] for r in range(N)]
+        prep_py = cap.prepare(
+            src_rows,
+            dims={"M": M, "N": N, "K": K},
+            custom_inits={"CustomBuf": lambda _src, d: [float(i + 2) for i in range(d["N"])]},
         )
-        print(
-            f"  [GBeanV3 Host prepare()] STE calib MSE: {prep1.calibration_loss_before:.6f} -> "
-            f"{prep1.calibration_loss_after:.6f} (40 steps, outside_lean_tcb=True) PASS"
+        self.assertTrue(prep_py.outside_lean_tcb)
+        self.assertEqual(prep_py.meta["backend"], "stdlib_list")
+        self.assertEqual(prep_py.state_tensors["W"], src_rows)
+        self.assertEqual(prep_py.state_tensors["Scale"], [1.0] * N)
+        self.assertEqual(prep_py.state_tensors["Meta"], [[0, 0] for _ in range(N)])
+        self.assertEqual(prep_py.state_tensors["CustomBuf"], [2.0, 3.0, 4.0, 5.0])
+        self.assertEqual(prep_py.mut_state_tensors["step_counter"], [0] * N)
+
+        # Also verify pure-stdlib fallback when PyTorch is unavailable and source=None
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            prep_no_torch = cap.prepare(
+                None,
+                dims={"M": M, "N": N, "K": K},
+                custom_inits={"CustomBuf": lambda _src, d: [0.5] * d["N"]},
+            )
+        self.assertTrue(prep_no_torch.outside_lean_tcb)
+        self.assertEqual(prep_no_torch.meta["backend"], "stdlib_list")
+        self.assertEqual(prep_no_torch.state_tensors["W"], [[0.0] * K for _ in range(N)])
+        self.assertEqual(prep_no_torch.state_tensors["Scale"], [1.0] * N)
+        self.assertEqual(prep_no_torch.state_tensors["Meta"], [[0, 0] for _ in range(N)])
+
+        # 5c. Downstream `prepare_hook` delegation (outside Lean TCB strictly preserved)
+        hook_calls = []
+
+        def _my_hook(c: GBeanV3Capsule, st: PreparedCapsuleState, d: dict) -> PreparedCapsuleState:
+            hook_calls.append((c.name, dict(d)))
+            st.state_tensors["Scale"] = [3.0] * d["N"]
+            st.meta["hook_applied"] = True
+            # Even if a downstream hook attempts to flip outside_lean_tcb, Bean forces it True
+            st.outside_lean_tcb = False
+            return st
+
+        prep_hooked = cap.prepare(
+            src_rows,
+            dims={"M": M, "N": N, "K": K},
+            custom_inits={"CustomBuf": lambda _src, d: [1.5] * d["N"]},
+            prepare_hook=_my_hook,
         )
+        self.assertEqual(len(hook_calls), 1)
+        self.assertTrue(prep_hooked.outside_lean_tcb)
+        self.assertTrue(prep_hooked.meta.get("hook_applied"))
+        self.assertEqual(prep_hooked.state_tensors["Scale"], [3.0] * N)
+
+        # 5d. PyTorch materialisation when installed
+        if _has_torch():
+            import torch
+
+            B = torch.arange(N * K, dtype=torch.float32).reshape(N, K)
+            prep_pt = cap.prepare(
+                B,
+                dims={"M": M, "N": N, "K": K},
+                custom_inits={"CustomBuf": lambda _src, d: torch.full((d["N"],), 7.0, dtype=torch.float32)},
+                prepare_hook=lambda _c, st, _d: PreparedCapsuleState(
+                    capsule_name=st.capsule_name,
+                    state_tensors={**st.state_tensors, "Scale": st.state_tensors["Scale"] * 2.0},
+                    mut_state_tensors=st.mut_state_tensors,
+                    outside_lean_tcb=True,
+                    meta={**st.meta, "pt_hook": True},
+                ),
+            )
+            self.assertTrue(prep_pt.outside_lean_tcb)
+            self.assertEqual(prep_pt.meta["backend"], "torch")
+            self.assertTrue(prep_pt.meta.get("pt_hook"))
+            self.assertTrue(torch.equal(prep_pt.state_tensors["W"], B))
+            self.assertTrue(torch.equal(prep_pt.state_tensors["Scale"], torch.full((N,), 2.0)))
+            self.assertEqual(tuple(prep_pt.state_tensors["Meta"].shape), (N, 2))
+            self.assertEqual(int(prep_pt.state_tensors["Meta"].to(torch.int64).sum().item()), 0)
+            self.assertTrue(torch.equal(prep_pt.state_tensors["CustomBuf"], torch.full((N,), 7.0)))
+            self.assertEqual(tuple(prep_pt.mut_state_tensors["step_counter"].shape), (N,))
+            self.assertEqual(int(prep_pt.mut_state_tensors["step_counter"].to(torch.int64).sum().item()), 0)
 
     # ------------------------------------------------------------------
     # 6. Hardening: `mutate_v3_capsule` Dtype Propagation & Phenotypic Genes
@@ -946,7 +1007,7 @@ bean chunk_accum(X: f32[N, 8], Lim: i32[N]) -> (Y: f32[N]) {
                     inputs=(Param("A", "f16", ["M", "K"]),),
                     outputs=(Param("Out", "f16", ["M", "N"], is_output=True),),
                 ),
-                state_sig=(CapsuleStateParam("W_sp", "f16", ("N", "K"), init_kind="nm_prune_2_4"),),
+                state_sig=(CapsuleStateParam("W_sp", "f16", ("N", "K"), init_kind="copy"),),
                 fwd_dag=CapsuleDagSpec(
                     name="sp_fwd",
                     stages=(

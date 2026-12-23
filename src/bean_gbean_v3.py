@@ -1,5 +1,5 @@
 """Bean `.gbean v3` Minimal Operator Capsule IR, Multi-Stage MegaGraph Lowering,
-Lean 4 Verification Bridge, Evolutionary Mutation, and Host `prepare(B, A_cal=None)`.
+Lean 4 Verification Bridge, Evolutionary Mutation, and Structural Host `prepare`.
 
 Built cleanly on top of Bean's existing `MegaGraph` (`bean_mega_ir`, `bean_mega_plan`,
 `bean_mega_emit`), `.gbean v2` leaf kernels (`bean_gbean_v2`), `CuTeLayout` tuples
@@ -23,11 +23,11 @@ Four Core Properties:
        warp-register `__shfl_sync` LUTs (`warp_lut`), `CuTeLayout` tuples, fuel-bounded
        `if_tile`/`while_tile` (`max_iters`-verified in Lean for termination & SMEM safety),
        and the full physically legal `ScheduleIR` space.
-  4. **Host `prepare(B, A_cal=None)` Outside Lean TCB**:
-     - Lazy-imported PyTorch host hook combining primitive tensor initialization with
-       generic gradient calibration (`argmin_P ||fwd_dag(A_cal, P) - A_cal @ B^T||_2^2`
-       via STE / continuous relaxations), keeping Lean strictly focused on runtime
-       memory, layout, bounds, termination, and schedule soundness.
+  4. **Structural Host `prepare` & `prepare_hook` Outside Lean TCB**:
+     - Minimal domain-agnostic buffer materialiser supporting strictly primitive state
+       initialisers (`zeros`, `ones`, `copy`, `custom`) plus an opaque `prepare_hook`
+       extension point outside the Lean TCB, delegating domain calibration, pruning,
+       quantisation, and optimisation algorithms to downstream libraries (e.g. CuBeans).
 """
 
 from __future__ import annotations
@@ -72,17 +72,7 @@ VALID_CAPSULE_EXTERN_KINDS: Tuple[str, ...] = (
     "flash_attn_ext",
     "custom_c_abi",
 )
-VALID_STATE_INITS: Tuple[str, ...] = (
-    "copy_weight",
-    "zeros",
-    "ones",
-    "svd_lowrank",
-    "absmax_quant",
-    "pack_u32_lut",
-    "nm_prune_2_4",
-    "scale_ones",
-    "custom",
-)
+VALID_STATE_INITS: Tuple[str, ...] = ("zeros", "ones", "copy", "custom")
 
 
 def _align_up(n: int, align: int) -> int:
@@ -160,9 +150,8 @@ class CapsuleStateParam:
     name: str
     dtype: str
     shape: Tuple[str, ...]
-    init_kind: str = "copy_weight"
+    init_kind: str = "copy"
     init_meta: Dict[str, Any] = field(default_factory=dict)
-    trainable_in_prepare: bool = True
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -180,7 +169,6 @@ class CapsuleStateParam:
             "shape": list(self.shape),
             "init_kind": self.init_kind,
             "init_meta": dict(self.init_meta),
-            "trainable_in_prepare": bool(self.trainable_in_prepare),
         }
 
     @classmethod
@@ -189,9 +177,8 @@ class CapsuleStateParam:
             name=str(d["name"]),
             dtype=str(d["dtype"]),
             shape=tuple(str(s) for s in d["shape"]),
-            init_kind=str(d.get("init_kind", "copy_weight")),
+            init_kind=str(d.get("init_kind", "copy")),
             init_meta=dict(d.get("init_meta", {})),
-            trainable_in_prepare=bool(d.get("trainable_in_prepare", True)),
         )
 
 
@@ -868,25 +855,21 @@ class GBeanV3Capsule:
 
     def prepare(
         self,
-        B: Any,
-        A_cal: Optional[Any] = None,
+        source: Optional[Any] = None,
         *,
         dims: Optional[Dict[str, int]] = None,
-        calib_steps: int = 30,
-        calib_lr: float = 5e-2,
-        fwd_fn: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
-        custom_inits: Optional[Dict[str, Callable[[Any, Dict[str, int]], Any]]] = None,
+        custom_inits: Optional[Dict[str, Callable[[Optional[Any], Dict[str, int]], Any]]] = None,
+        prepare_hook: Optional[
+            Callable[["GBeanV3Capsule", "PreparedCapsuleState", Dict[str, int]], "PreparedCapsuleState"]
+        ] = None,
     ) -> "PreparedCapsuleState":
-        """Host-side PyTorch `prepare(B, A_cal=None)` hook strictly OUTSIDE the Lean TCB."""
+        """Structural host state materialiser & opaque `prepare_hook` strictly OUTSIDE the Lean TCB."""
         return prepare_capsule_state(
             self,
-            B,
-            A_cal=A_cal,
+            source=source,
             dims=dims,
-            calib_steps=calib_steps,
-            calib_lr=calib_lr,
-            fwd_fn=fwd_fn,
             custom_inits=custom_inits,
+            prepare_hook=prepare_hook,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -1180,7 +1163,7 @@ def mutate_v3_capsule(
             name=f"aux_meta_{idx}",
             dtype=r.choice(["f32", "bf16", "u32"]),
             shape=(d0,),
-            init_kind="scale_ones",
+            init_kind="ones",
         )
         return replace(capsule, state_sig=capsule.state_sig + (aux,))
 
@@ -1521,20 +1504,18 @@ def verify_gbean_v3_strict(
 
 
 # ============================================================================
-# 6. Host `prepare(B, A_cal=None)` Outside Lean TCB (Lazy PyTorch Import!)
+# 6. Structural Host `prepare` & Opaque `prepare_hook` Outside Lean TCB
 # ============================================================================
 
 @dataclass
 class PreparedCapsuleState:
-    """Host-prepared `state_sig` tensors and persistent `mut_state` buffers (OUTSIDE Lean TCB)."""
+    """Host-prepared `state_sig` buffers and persistent `mut_state` buffers (OUTSIDE Lean TCB)."""
 
     capsule_name: str
     state_tensors: Dict[str, Any]
     mut_state_tensors: Dict[str, Any]
-    calibration_loss_before: Optional[float] = None
-    calibration_loss_after: Optional[float] = None
-    calib_steps_run: int = 0
     outside_lean_tcb: bool = True
+    meta: Dict[str, Any] = field(default_factory=dict)
 
 
 def _torch_dtype_for_capsule(dtype: str, torch: Any) -> Any:
@@ -1543,7 +1524,7 @@ def _torch_dtype_for_capsule(dtype: str, torch: Any) -> Any:
         "f16": torch.float16,
         "bf16": torch.bfloat16,
         "i32": torch.int32,
-        "u32": torch.int32,  # bit-pattern carrier compatible with all PyTorch ops/kernels
+        "u32": getattr(torch, "uint32", torch.int32),
         "i8": torch.int8,
         "u8": torch.uint8,
         "f8e4m3": getattr(torch, "float8_e4m3fn", torch.uint8),
@@ -1553,284 +1534,170 @@ def _torch_dtype_for_capsule(dtype: str, torch: Any) -> Any:
     }.get(dtype, torch.float32)
 
 
-def _ste_round(x: Any) -> Any:
-    """Straight-through estimator for discrete rounding during host calibration."""
-    return x + (x.round() - x).detach()
+def _is_int_capsule_dtype(dtype: str) -> bool:
+    return dtype in ("i32", "u32", "i8", "u8", "i4x2", "f4e2m1x2")
 
 
-def _ste_quantize(x: Any, bits: int = 4) -> Tuple[Any, Any]:
-    qmax = float((1 << (bits - 1)) - 1)
-    scale = x.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / qmax
-    q = _ste_round((x / scale).clamp(-qmax, qmax))
-    return q * scale, scale
+def _cast_py_scalar(val: Any, dtype: str) -> Union[int, float]:
+    if _is_int_capsule_dtype(dtype):
+        iv = int(val)
+        if dtype == "u32":
+            return iv & 0xFFFFFFFF
+        if dtype in ("u8", "i4x2", "f4e2m1x2"):
+            return iv & 0xFF
+        return iv
+    return float(val)
 
 
-def _ste_nm_mask(w: Any, n_keep: int = 2, m_group: int = 4) -> Any:
-    """Straight-through N:M structured sparsity projection (e.g. 2:4 for cuSPARSELt)."""
-    orig_shape = w.shape
-    last = orig_shape[-1]
-    if last % m_group != 0:
-        return w
-    w_g = w.reshape(*orig_shape[:-1], last // m_group, m_group)
-    _, topk_idx = w_g.detach().abs().topk(n_keep, dim=-1)
-    mask = w_g.new_zeros(w_g.shape)
-    mask.scatter_(-1, topk_idx, 1.0)
-    w_pruned = (w_g * mask).reshape(orig_shape)
-    return w + (w_pruned - w).detach()
+def _flatten_py_values(obj: Any) -> List[Any]:
+    if isinstance(obj, (list, tuple)):
+        out: List[Any] = []
+        for item in obj:
+            out.extend(_flatten_py_values(item))
+        return out
+    return [obj]
 
 
-def _build_differentiable_fwd_runner(capsule: GBeanV3Capsule, torch: Any) -> Callable[[Any, Dict[str, Any]], Any]:
-    """Compile a differentiable PyTorch runner for `capsule.fwd_dag` (used by host `prepare` calibration)."""
-    from bean_emit_pytorch import emit_pytorch
-    from bean_typecheck import typecheck_program
+def _reshape_py_list(flat: Sequence[Any], shape: Tuple[int, ...]) -> Any:
+    if not shape:
+        return flat[0] if flat else 0
+    if len(shape) == 1:
+        return list(flat[: shape[0]])
+    stride = math.prod(shape[1:])
+    return [
+        _reshape_py_list(flat[i * stride : (i + 1) * stride], shape[1:])
+        for i in range(shape[0])
+    ]
 
-    leaf_fns: Dict[str, Callable[..., Any]] = {}
-    for st in capsule.fwd_dag.stages:
-        if st.kind == "gbean_v2" and st.gbean_v2 is not None:
-            tp = typecheck_program(st.gbean_v2.program)
-            py_src = emit_pytorch(tp, fn_name=f"_leaf_{st.stage_id}")
-            ns: Dict[str, Any] = {"torch": torch}
-            exec(py_src, ns)  # Local host-only PyTorch lowering for calibration (outside Lean TCB)
-            leaf_fns[st.stage_id] = ns[f"_leaf_{st.stage_id}"]
 
-    first_io_in = capsule.io_sig.inputs[0].name
-    first_io_out = capsule.io_sig.outputs[0].name
-
-    def _run_fwd(A_in: Any, state_map: Dict[str, Any]) -> Any:
-        env: Dict[str, Any] = {first_io_in: A_in}
-        env.update(state_map)
-        for st in capsule.fwd_dag.stages:
-            if st.kind == "gbean_v2":
-                assert st.gbean_v2 is not None
-                prog = st.gbean_v2.program
-                args = [env[st.inputs[p.name]] for p in prog.inputs]
-                res = leaf_fns[st.stage_id](*args)
-                out_names = [st.outputs[p.name] for p in prog.outputs]
-                if len(out_names) == 1:
-                    env[out_names[0]] = res
-                else:
-                    for on, rv in zip(out_names, res):
-                        env[on] = rv
-            else:
-                # Differentiable surrogate for vendor extern nodes (cuBLASLt / cuSPARSELt GEMM)
-                in_vals = [env[bn] for bn in st.inputs.values()]
-                out_name = next(iter(st.outputs.values()))
-                if st.extern_kind in ("cublaslt_gemm", "cusparselt_matmul") and len(in_vals) >= 2:
-                    a_t, b_t = in_vals[0].float(), in_vals[1].float()
-                    if st.extern_kind == "cusparselt_matmul":
-                        b_t = _ste_nm_mask(b_t, 2, 4)
-                    trans_b = str(st.extern_desc.get("transB", "T")).upper() in ("T", "TRANS", "1", "TRUE")
-                    if trans_b and b_t.ndim == 2 and a_t.shape[-1] == b_t.shape[-1]:
-                        env[out_name] = torch.matmul(a_t, b_t.transpose(-1, -2))
-                    else:
-                        env[out_name] = torch.matmul(a_t, b_t)
-                else:
-                    env[out_name] = in_vals[0]
-        return env[first_io_out]
-
-    return _run_fwd
+def _make_py_filled(shape: Tuple[int, ...], fill_val: Union[int, float]) -> Any:
+    if not shape:
+        return fill_val
+    return _reshape_py_list([fill_val] * math.prod(shape), shape)
 
 
 def prepare_capsule_state(
     capsule: GBeanV3Capsule,
-    B: Any,
-    A_cal: Optional[Any] = None,
+    source: Optional[Any] = None,
     *,
     dims: Optional[Dict[str, int]] = None,
-    calib_steps: int = 30,
-    calib_lr: float = 5e-2,
-    fwd_fn: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
-    custom_inits: Optional[Dict[str, Callable[[Any, Dict[str, int]], Any]]] = None,
+    custom_inits: Optional[Dict[str, Callable[[Optional[Any], Dict[str, int]], Any]]] = None,
+    prepare_hook: Optional[
+        Callable[[GBeanV3Capsule, PreparedCapsuleState, Dict[str, int]], PreparedCapsuleState]
+    ] = None,
 ) -> PreparedCapsuleState:
-    """Host-side PyTorch `prepare(B, A_cal=None)` strictly OUTSIDE the Lean TCB.
+    """Minimal, domain-agnostic structural buffer materialiser outside the Lean TCB.
 
-    Combines:
-      1. Primitive tensor initialization for every `state_sig` tensor (arbitrary count,
-         shapes, and mixed dtypes including `u32` bit-packed codes + `f32`/`bf16` scales)
-         plus zero-initialized persistent `mut_state` buffers.
-      2. Generic gradient calibration when `A_cal` is supplied:
-            `argmin_P ||fwd_dag(A_cal, P) - A_cal @ B^T||_2^2`
-         using Adam + Straight-Through Estimators (STE) / continuous relaxations.
+    Materialises each `state_sig` entry using only primitive initialisers (`zeros`, `ones`,
+    `copy`, `custom`) plus zero-initialised persistent `mut_state` buffers, and delegates
+    any domain-specific calibration, pruning, quantisation, or optimisation to an optional
+    downstream `prepare_hook(capsule, state, dims)` (e.g. from CuBeans).
+
+    Works in pure Python stdlib (typed nested lists) when PyTorch is absent or when `source`
+    is a Python list/tuple, and emits typed `torch.Tensor`s when PyTorch is used.
     """
-    try:
-        import torch
-    except ImportError as exc:
-        raise ImportError(
-            "Host `prepare(B, A_cal=None)` requires PyTorch: install via `pip install 'bean-lang[torch]'`"
-        ) from exc
-
-    B_t = B if isinstance(B, torch.Tensor) else torch.as_tensor(B, dtype=torch.float32)
-    B_f = B_t.detach().float()
-    dev = B_f.device
     eff_dims = dict(dims or {})
-    if B_f.ndim == 2:
-        eff_dims.setdefault("N", int(B_f.shape[0]))
-        eff_dims.setdefault("K", int(B_f.shape[1]))
-    if A_cal is not None:
-        A_t_probe = A_cal if isinstance(A_cal, torch.Tensor) else torch.as_tensor(A_cal, dtype=torch.float32, device=dev)
-        if A_t_probe.ndim >= 2:
-            eff_dims.setdefault("M", int(A_t_probe.shape[0]))
-            eff_dims.setdefault("K", int(A_t_probe.shape[-1]))
 
-    # ---- Phase 1: Primitive Tensor Init for `state_sig` ----
-    float_work: Dict[str, Any] = {}
-    meta_info: Dict[str, CapsuleStateParam] = {sp.name: sp for sp in capsule.state_sig}
-    svd_cache: Optional[Tuple[Any, Any, Any]] = None
+    # Lazily probe PyTorch; use pure-Python lists when torch is unavailable or source is a Python list/tuple
+    torch_mod: Optional[Any] = None
+    if not isinstance(source, (list, tuple)):
+        try:
+            import torch as _torch  # Lazy optional dependency
+            torch_mod = _torch
+        except ImportError:
+            torch_mod = None
 
-    for sp in capsule.state_sig:
-        shape = tuple(
+    use_torch = (torch_mod is not None) and (source is None or isinstance(source, torch_mod.Tensor))
+    src_tensor: Optional[Any] = None
+    src_dev: Optional[Any] = None
+    if use_torch and source is not None:
+        src_tensor = source.detach()
+        src_dev = src_tensor.device
+        if src_tensor.ndim == 2:
+            eff_dims.setdefault("N", int(src_tensor.shape[0]))
+            eff_dims.setdefault("K", int(src_tensor.shape[1]))
+    elif isinstance(source, (list, tuple)) and source and isinstance(source[0], (list, tuple)):
+        eff_dims.setdefault("N", len(source))
+        eff_dims.setdefault("K", len(source[0]))
+
+    def _resolve_shape(shp: Sequence[str]) -> Tuple[int, ...]:
+        return tuple(
             int(s) if str(s).isdigit() else int(eff_dims.get(str(s), 1))
-            for s in sp.shape
+            for s in shp
         )
-        if custom_inits and sp.name in custom_inits:
-            t0 = custom_inits[sp.name](B_f, eff_dims).to(device=dev)
-        elif sp.init_kind == "zeros":
-            t0 = torch.zeros(shape, dtype=torch.float32, device=dev)
-        elif sp.init_kind in ("ones", "scale_ones"):
-            t0 = torch.ones(shape, dtype=torch.float32, device=dev)
-        elif sp.init_kind == "copy_weight":
-            t0 = B_f.reshape(shape).clone() if B_f.numel() == math.prod(shape) else torch.zeros(shape, dtype=torch.float32, device=dev)
-        elif sp.init_kind == "nm_prune_2_4":
-            base = B_f.reshape(shape).clone() if B_f.numel() == math.prod(shape) else torch.zeros(shape, dtype=torch.float32, device=dev)
-            t0 = _ste_nm_mask(base, int(sp.init_meta.get("n", 2)), int(sp.init_meta.get("m", 4))).detach()
-        elif sp.init_kind == "absmax_quant":
-            bits = int(sp.init_meta.get("bits", 4))
-            base = B_f.reshape(shape) if B_f.numel() == math.prod(shape) else torch.zeros(shape, dtype=torch.float32, device=dev)
-            q_val, _ = _ste_quantize(base, bits=bits)
-            t0 = q_val.detach()
-        elif sp.init_kind == "pack_u32_lut":
-            # Pack 4-bit unsigned nibble indices (8 nibbles per u32 word) from B_f into u32 tensor
-            bits = int(sp.init_meta.get("bits", 4))
-            per_word = max(1, 32 // bits)
-            qmax = (1 << bits) - 1
-            flat = B_f.reshape(-1)
-            lo = flat.min()
-            hi = flat.max()
-            norm = ((flat - lo) / (hi - lo).clamp(min=1e-6) * qmax).round().clamp(0, qmax).to(torch.int64)
-            need = math.prod(shape) * per_word
-            if norm.numel() < need:
-                norm = torch.cat([norm, torch.zeros(need - norm.numel(), dtype=torch.int64, device=dev)])
-            norm = norm[:need].reshape(-1, per_word)
-            packed = torch.zeros(norm.shape[0], dtype=torch.int64, device=dev)
-            for slot_i in range(per_word):
-                packed = packed | ((norm[:, slot_i] & qmax) << (slot_i * bits))
-            t0 = packed.to(torch.int32).reshape(shape)
-        elif sp.init_kind == "svd_lowrank":
-            if svd_cache is None and B_f.ndim == 2:
-                svd_cache = torch.linalg.svd(B_f, full_matrices=False)
-            if svd_cache is not None:
-                U, S, Vh = svd_cache
-                part = str(sp.init_meta.get("part", "U")).upper()
-                rank = int(sp.init_meta.get("rank", min(shape)))
-                s_sqrt = S[:rank].clamp(min=0.0).sqrt()
-                if part == "U":
-                    cand = U[:, :rank] * s_sqrt.unsqueeze(0)
-                else:
-                    cand = s_sqrt.unsqueeze(1) * Vh[:rank, :]
-                t0 = cand.reshape(shape).clone() if cand.numel() == math.prod(shape) else torch.zeros(shape, dtype=torch.float32, device=dev)
-            else:
-                t0 = torch.zeros(shape, dtype=torch.float32, device=dev)
-        else:
-            t0 = torch.zeros(shape, dtype=torch.float32, device=dev)
-        float_work[sp.name] = t0
 
-    # ---- Phase 2: Generic Gradient Calibration (`argmin_P ||fwd_dag(A_cal, P) - A_cal @ B^T||_2^2`) ----
-    loss_before: Optional[float] = None
-    loss_after: Optional[float] = None
-    steps_run = 0
-
-    if A_cal is not None and calib_steps > 0:
-        A_t = A_cal if isinstance(A_cal, torch.Tensor) else torch.as_tensor(A_cal, dtype=torch.float32, device=dev)
-        A_f = A_t.detach().to(device=dev, dtype=torch.float32)
-        target_Y = torch.matmul(A_f, B_f.transpose(-1, -2))
-        runner = fwd_fn if fwd_fn is not None else _build_differentiable_fwd_runner(capsule, torch)
-
-        opt_params: List[Any] = []
-        param_map: Dict[str, Any] = {}
-        for name, ten in float_work.items():
-            sp = meta_info[name]
-            if sp.trainable_in_prepare and ten.is_floating_point():
-                p_var = torch.nn.Parameter(ten.detach().float().clone())
-                opt_params.append(p_var)
-                param_map[name] = p_var
-            else:
-                param_map[name] = ten.detach()
-
-        def _relaxed_state() -> Dict[str, Any]:
-            out_s: Dict[str, Any] = {}
-            for nm, pv in param_map.items():
-                sp = meta_info[nm]
-                if sp.init_kind == "absmax_quant" and pv.is_floating_point():
-                    qv, _ = _ste_quantize(pv, bits=int(sp.init_meta.get("bits", 4)))
-                    out_s[nm] = qv
-                elif sp.init_kind == "nm_prune_2_4" and pv.is_floating_point():
-                    out_s[nm] = _ste_nm_mask(pv, int(sp.init_meta.get("n", 2)), int(sp.init_meta.get("m", 4)))
-                else:
-                    out_s[nm] = pv
-            return out_s
-
-        with torch.no_grad():
-            init_s = _relaxed_state()
-            pred0 = runner(A_f, init_s).float()
-            loss_before = float(torch.mean((pred0 - target_Y) ** 2).item())
-            best_loss = loss_before
-            best_state = {nm: val.detach().clone() for nm, val in init_s.items()}
-
-        if opt_params:
-            optimizer = torch.optim.Adam(opt_params, lr=float(calib_lr))
-            for _ in range(int(calib_steps)):
-                optimizer.zero_grad()
-                cur_s = _relaxed_state()
-                pred = runner(A_f, cur_s).float()
-                loss = torch.mean((pred - target_Y) ** 2)
-                lv = float(loss.detach().item())
-                if lv < best_loss:
-                    best_loss = lv
-                    best_state = {nm: val.detach().clone() for nm, val in cur_s.items()}
-                loss.backward()
-                optimizer.step()
-                steps_run += 1
-
-        with torch.no_grad():
-            final_s = _relaxed_state()
-            pred1 = runner(A_f, final_s).float()
-            final_lv = float(torch.mean((pred1 - target_Y) ** 2).item())
-            if final_lv < best_loss:
-                best_loss = final_lv
-                best_state = {nm: val.detach().clone() for nm, val in final_s.items()}
-            loss_after = best_loss
-            for nm, val in best_state.items():
-                float_work[nm] = val.detach()
-
-    # Cast final `state_sig` tensors to their declared mixed dtypes
     final_state: Dict[str, Any] = {}
     for sp in capsule.state_sig:
-        tdt = _torch_dtype_for_capsule(sp.dtype, torch)
-        t_val = float_work[sp.name]
-        if sp.dtype == "u32":
-            final_state[sp.name] = t_val.to(torch.int32).contiguous()
+        shape = _resolve_shape(sp.shape)
+        if sp.init_kind == "custom":
+            if not custom_inits or sp.name not in custom_inits:
+                raise BeanCompileError(
+                    f"CapsuleStateParam {sp.name!r} has init_kind='custom' but no custom_inits[{sp.name!r}] was provided"
+                )
+            val = custom_inits[sp.name](source, eff_dims)
+            if use_torch and isinstance(val, torch_mod.Tensor):
+                tdt = _torch_dtype_for_capsule(sp.dtype, torch_mod)
+                val = val.to(device=src_dev, dtype=tdt).contiguous() if src_dev is not None else val.to(dtype=tdt).contiguous()
+            final_state[sp.name] = val
+        elif custom_inits and sp.name in custom_inits:
+            val = custom_inits[sp.name](source, eff_dims)
+            if use_torch and isinstance(val, torch_mod.Tensor):
+                tdt = _torch_dtype_for_capsule(sp.dtype, torch_mod)
+                val = val.to(device=src_dev, dtype=tdt).contiguous() if src_dev is not None else val.to(dtype=tdt).contiguous()
+            final_state[sp.name] = val
+        elif use_torch:
+            tdt = _torch_dtype_for_capsule(sp.dtype, torch_mod)
+            kw = {"device": src_dev} if src_dev is not None else {}
+            if sp.init_kind == "zeros":
+                t_val = torch_mod.zeros(shape, dtype=tdt, **kw)
+            elif sp.init_kind == "ones":
+                t_val = torch_mod.ones(shape, dtype=tdt, **kw)
+            elif sp.init_kind == "copy":
+                if src_tensor is not None and src_tensor.numel() == math.prod(shape):
+                    t_val = src_tensor.reshape(shape).to(dtype=tdt).contiguous()
+                else:
+                    t_val = torch_mod.zeros(shape, dtype=tdt, **kw)
+            else:
+                raise BeanCompileError(f"Unsupported init_kind {sp.init_kind!r}")
+            final_state[sp.name] = t_val
         else:
-            final_state[sp.name] = t_val.to(tdt).contiguous()
+            # Pure-stdlib typed nested Python lists
+            if sp.init_kind == "zeros":
+                final_state[sp.name] = _make_py_filled(shape, _cast_py_scalar(0, sp.dtype))
+            elif sp.init_kind == "ones":
+                final_state[sp.name] = _make_py_filled(shape, _cast_py_scalar(1, sp.dtype))
+            elif sp.init_kind == "copy":
+                flat_src = _flatten_py_values(source) if source is not None else []
+                if len(flat_src) == math.prod(shape):
+                    casted = [_cast_py_scalar(x, sp.dtype) for x in flat_src]
+                    final_state[sp.name] = _reshape_py_list(casted, shape)
+                else:
+                    final_state[sp.name] = _make_py_filled(shape, _cast_py_scalar(0, sp.dtype))
+            else:
+                raise BeanCompileError(f"Unsupported init_kind {sp.init_kind!r}")
 
-    # Allocate persistent `mut_state` buffers
     mut_tensors: Dict[str, Any] = {}
     for ms in capsule.mut_state:
-        m_shape = tuple(
-            int(s) if str(s).isdigit() else int(eff_dims.get(str(s), 1))
-            for s in ms.shape
-        )
-        mtdt = _torch_dtype_for_capsule(ms.dtype, torch)
-        mut_tensors[ms.name] = torch.zeros(m_shape, dtype=mtdt, device=dev)
+        m_shape = _resolve_shape(ms.shape)
+        if use_torch:
+            mtdt = _torch_dtype_for_capsule(ms.dtype, torch_mod)
+            kw = {"device": src_dev} if src_dev is not None else {}
+            mut_tensors[ms.name] = torch_mod.zeros(m_shape, dtype=mtdt, **kw)
+        else:
+            mut_tensors[ms.name] = _make_py_filled(m_shape, _cast_py_scalar(0, ms.dtype))
 
-    return PreparedCapsuleState(
+    state = PreparedCapsuleState(
         capsule_name=capsule.name,
         state_tensors=final_state,
         mut_state_tensors=mut_tensors,
-        calibration_loss_before=loss_before,
-        calibration_loss_after=loss_after,
-        calib_steps_run=steps_run,
         outside_lean_tcb=True,
+        meta={"backend": "torch" if use_torch else "stdlib_list", "dims": dict(eff_dims)},
     )
+    if prepare_hook is not None:
+        hooked = prepare_hook(capsule, state, eff_dims)
+        hooked.outside_lean_tcb = True
+        return hooked
+    return state
 
 
 __all__ = [
