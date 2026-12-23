@@ -69,6 +69,15 @@ def flce_fwd(H: torch.Tensor, W: torch.Tensor, target: torch.Tensor):
     return (v11.to(torch.float32), v10.to(torch.float32))
 ```
 
+## `.gbean v3` Operator Capsules
+
+While `.gbean` `version 2` remains the total byte-genome format for individual leaf kernels, Bean v0.5 introduces `.gbean` `version 3` **Operator Capsules** ([`src/bean_gbean_v3.py`](src/bean_gbean_v3.py)) for evolving multi-stage operators on top of `MegaGraph` without bloating single-kernel genomes:
+
+- **Fixed `io_sig` vs. Evolvable `state_sig` & Persistent `mut_state`**: Keeps the external operator signature (`A -> C`) invariant under evolution while allowing arbitrary mixed-dtype internal state tensors (`u32`, `bf16`, `f16`, `f32`, `f8e4m3`, `i8`, `i4x2`, `f4e2m1x2`) and 256B-aligned persistent arena slots disjoint from transient scratch.
+- **Multi-Stage `fwd_dag` & Decoupled `bwd_dag`**: Composes `1..N` `.gbean v2` leaf stages (with in-tile SMEM handoffs) alongside vendor `MegaExternNode`s (`cublaslt_gemm` and `cusparselt_matmul` with pre-capture plan caching, workspace checks, and 2:4 compression), plus an optional independent backward DAG.
+- **Universal Machine Atoms & Bounded Control**: Exposes low-level `u32` bit-slice/pack ops (`bfe`, `bfi`, `fshl`, `fshr`, `popc`, `bit_xor`), portable 32-lane active-mask `warp_lut`, `CuTeLayout` tuples, fuel-bounded `while_tile` / `if_tile` control, and the full physically legal `ScheduleIR` space.
+- **Lean 4 Safety & Outside-TCB `prepare`**: Verified in [`lean/Bean/Verified/GBeanV3.lean`](lean/Bean/Verified/GBeanV3.lean) (bounded termination, SMEM budgets, 256B `mut_state` disjointness, `CuTeLayout` bounds, exact 32-bit `bfi32`, and DAG acyclicity). Structural host buffer materialisation (`zeros`, `ones`, `copy`, `custom`) and any downstream `prepare_hook` run strictly outside the Lean TCB (`prepare_outside_tcb = True`).
+
 ## Examples & Scheduling
 
 [`examples/`](examples/) includes paired `.bean` and `.gbean` implementations covering **ML kernels** (FLCE forward/backward, RMSNorm + SwiGLU forward/backward, FlashAttention & 4D GQA FlashAttention, LayerNorm + GELU, BF16 Tensor Core linear + GELU, online Softmax, fused SwiGLU linear, 4D RoPE, and 3D GroupNorm) as well as **bounded stateful meta-optimisers** (`meta_anneal_opt`, `meta_pop_opt`). The universal ISA also supports FlexAttention masks with `absent`, sparse `TopK(K)` FFNs, segmented `scan_fold` recurrences, `Welford`/`Min`/`ArgMin`/`ArgMax`/`Entropy`/N-ary `Product(...)` monoids, stable nonlinearities, quantisation (`quant_i8`), bitwise ops, `outer`/`permute`/`sort`, and gradient primitives (`stop_grad`, `straight_through`, `scatter_add`).
@@ -109,6 +118,10 @@ python3 src/beanc.py compile examples/bf16_linear_gelu.bean --targets cute,palla
 
 # Compile all backends including standalone PyTorch, Triton, CuTe DSL, and JAX Pallas (standard mode):
 python3 src/beanc.py compile examples/flce_fwd_v2.gbean --targets lean,cuda,rocm,cpu,pytorch,triton,cute,pallas --check-lean
+
+# Compile and Lean-verify a `.gbean v3` Operator Capsule (hybrid CUDA + manifest), or inspect its DAG:
+python3 src/beanc.py compile capsule_v3.gbean --verify-strict --out-dir out_v3
+python3 src/beanc.py decompile capsule_v3.gbean
 
 # Export a specialised multi-schedule Pareto bundle (.so / .cuh + PyTorch wrapper, or C++17 TORCH_LIBRARY ABI):
 python3 src/beanc.py bundle examples/gqa_flash_attn.bean --target cpu --dtypes f32,bf16 --out-dir out_bundle
