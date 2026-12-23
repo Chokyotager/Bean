@@ -333,6 +333,7 @@ jobs:
               python3 tests/test_v05_p0_foundations.py
               python3 tests/test_v05_p1_sparse_ragged_fp8.py
               python3 tests/test_v05_p2_cute_pallas.py
+              python3 tests/test_v05_p3_hybrid_mega_nvrtc.py
               python3 tests/test_bean_fuzz.py
               ;;
           esac

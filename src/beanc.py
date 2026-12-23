@@ -527,7 +527,11 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
 def cmd_bundle(args: argparse.Namespace) -> int:
     from bean_bundle import (
-        build_default_pareto_archive, export_cuh_bundle, export_pytorch_bundle, export_so_bundle,
+        build_default_pareto_archive,
+        export_cpp_torch_extension,
+        export_cuh_bundle,
+        export_pytorch_bundle,
+        export_so_bundle,
     )
     prog, _ = _load_program(args.bean_file)
     orig_genes = tuple(parse_gbean_file(args.bean_file).genes) if str(args.bean_file).endswith(".gbean") else None
@@ -552,6 +556,20 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         if not rep["all_strict_verified"]:
             print(f"[beanc] STRICT BUNDLE VERIFICATION FAILED: {json.dumps(rep, indent=2)}", file=sys.stderr)
             return 1
+
+    cpp_ext_dir = getattr(args, "export_cpp_torch_ext", "")
+    if cpp_ext_dir:
+        ext_art = export_cpp_torch_extension(
+            archive,
+            cpp_ext_dir,
+            require_strict=args.verify_strict,
+            required_dtypes=dtypes,
+        )
+        print(f"[beanc] wrote C++17 TORCH_LIBRARY ext: {ext_art.output_dir} ({ext_art.torch_namespace})")
+        print(f"[beanc]   header: {ext_art.header_path}")
+        print(f"[beanc]   source: {ext_art.cuda_source_path}")
+        print(f"[beanc]   setup:  {ext_art.setup_py_path}")
+        print(f"[beanc]   cmake:  {ext_art.cmake_path}")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -673,6 +691,7 @@ def main() -> int:
     sp_bu.add_argument("--dtypes", default="f32,f16,bf16", help="Comma-separated float dtypes (e.g. f32,f16,bf16)")
     sp_bu.add_argument("--modes", default="", help="Semicolon-separated mode specs (e.g. 'causal=0;causal=1')")
     sp_bu.add_argument("--out-dir", default="out_bundle")
+    sp_bu.add_argument("--export-cpp-torch-ext", default="", help="Also export self-contained C++17 TORCH_LIBRARY (CUDA+Meta) + pure C ABI tree to this directory")
     sp_bu.add_argument("--verify-strict", action="store_true", help="Require strict_v1 Lean verification on every variant")
     sp_bu.add_argument("--fp-contract", choices=["auto", "exact", "ieee", "mixed", "fast"], default="auto")
     sp_bu.add_argument("--hw-contract", choices=["auto", "cpu", "cuda", "rocm_cdna", "rocm_rdna"], default="auto")

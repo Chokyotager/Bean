@@ -40,13 +40,21 @@ from bean_mega_footprint import (
     prove_universal_intra_node_disjointness,
 )
 from bean_mega_ir import (
+    BufferBinding,
     MegaBuffer,
     MegaEdge,
+    MegaExternNode,
     MegaGraph,
     MegaLayerLoop,
     MegaNode,
     MegaParamTableLoop,
     MegaIRValidationError,
+)
+from bean_mega_plan import (
+    MegaHybridExecutionPlan,
+    MegaHybridSegment,
+    build_hybrid_dependency_dag,
+    plan_mega_hybrid_graph,
 )
 from bean_typecheck import typecheck_program
 
@@ -5223,3 +5231,965 @@ def emit_mega_cuda(
         scheduler_static_smem_bytes=scheduler_static_smem_bytes,
         claim_chunk_size=eff_claim_chunk,
     )
+
+
+# ============================================================================
+# P3-10: Hybrid MegaExternNode & Unified-Arena CUDA-Graph Subgraph Emitter
+# ============================================================================
+
+
+@dataclass
+class MegaHybridEmitResult:
+    """Complete emitted hybrid Bean + Extern CUDA-Graph bundle with explicit ABI trust boundary."""
+
+    graph_name: str
+    plan: MegaHybridExecutionPlan
+    segment_cu_sources: Dict[str, str]
+    host_harness_cpp: str
+    combined_cu_source: str
+    extern_nodes_assumed_abi: Tuple[str, ...]
+    reference_all_bean_graph: Optional[MegaGraph] = None
+    reference_all_bean_cu: Optional[str] = None
+    segment_graphs: Dict[str, MegaGraph] = field(default_factory=dict, repr=False)
+    segment_emit_results: Dict[str, MegaEmitResult] = field(default_factory=dict, repr=False)
+
+
+def _flatten_buffer_values(val: Any) -> List[Any]:
+    """Flatten Python nested lists, tuples, or array-like objects into a flat row-major list (stdlib only)."""
+    if hasattr(val, "ravel") and callable(val.ravel):
+        flat = val.ravel()
+        if hasattr(flat, "tolist") and callable(flat.tolist):
+            return list(flat.tolist())
+        return list(flat)
+    if isinstance(val, (list, tuple)):
+        if val and isinstance(val[0], (list, tuple)):
+            out: List[Any] = []
+            for item in val:
+                out.extend(_flatten_buffer_values(item))
+            return out
+        return list(val)
+    return [val]
+
+
+def _resolve_extern_fallback_tp(en: MegaExternNode) -> Tuple[Any, Optional[str]]:
+    """Return `(TypedProgram, optional_source_str)` for a `MegaExternNode.fallback_bean_spec`."""
+    spec = en.fallback_bean_spec
+    if spec is None:
+        raise MegaIRValidationError(
+            f"MegaExternNode {en.name!r} has no fallback_bean_spec",
+            node_id=en.name,
+            field_name="fallback_bean_spec",
+        )
+    if isinstance(spec, str):
+        prog = parse_bean_source(spec)
+        return typecheck_program(prog), spec
+    if hasattr(spec, "program") and hasattr(spec, "input_map"):
+        return spec, getattr(spec, "source", None)
+    # Assume BeanProgram AST
+    return typecheck_program(spec), getattr(spec, "source", None)
+
+
+def build_segment_subgraph(
+    graph: MegaGraph,
+    seg: MegaHybridSegment,
+) -> MegaGraph:
+    """Construct a standalone pure-Bean `MegaGraph` for one `bean_segment` of a hybrid plan."""
+    if seg.kind != "bean_segment":
+        raise MegaIRValidationError(f"Expected bean_segment, got {seg.kind!r} ({seg.segment_id!r})")
+    from dataclasses import replace as _dc_replace
+
+    bmap = graph.buffer_map()
+    nmap = graph.node_map()
+    seg_nodes: List[MegaNode] = []
+    seg_node_set: Set[str] = set(seg.node_ids)
+    used_buf_names: Set[str] = set()
+    written_in_seg: Set[str] = set()
+
+    for nid in seg.node_ids:
+        n = nmap[nid]
+        if not isinstance(n, MegaNode):
+            raise MegaIRValidationError(f"Segment {seg.segment_id!r} contains non-Bean node {nid!r}")
+        seg_nodes.append(n)
+        for bind in n.input_bindings.values():
+            used_buf_names.add(bind.buffer)
+        for bind in n.output_bindings.values():
+            used_buf_names.add(bind.buffer)
+            written_in_seg.add(bind.buffer)
+
+    # All segment buffers are passed as flat pointers from the hybrid host harness (with 256B arena offsets applied)
+    seg_buffers: List[MegaBuffer] = []
+    for b in graph.buffers:
+        if b.name not in used_buf_names:
+            continue
+        seg_buffers.append(
+            _dc_replace(
+                b,
+                owner="caller",
+                alias_of=None,
+                alias_byte_offset=0,
+                lifetime=None,
+            )
+        )
+
+    # Preserve explicit intra-segment edges and synthesize any implicit intra-segment RAW/WAR edges
+    seg_edges: List[MegaEdge] = []
+    existing_pairs: Set[Tuple[str, str, str, str]] = set()
+    used_eids: Set[str] = set()
+    for e in graph.edges:
+        if e.src_node in seg_node_set and e.dst_node in seg_node_set:
+            seg_edges.append(e)
+            existing_pairs.add((e.src_node, e.dst_node, e.buffer, e.dep_kind))
+            used_eids.add(e.edge_id)
+
+    pos_in_seg = {nid: i for i, nid in enumerate(seg.node_ids)}
+    for u_nid in seg.node_ids:
+        u_node = nmap[u_nid]
+        for v_nid in seg.node_ids:
+            if pos_in_seg[u_nid] >= pos_in_seg[v_nid]:
+                continue
+            v_node = nmap[v_nid]
+            # Implicit RAW: u writes (buf, ver), v reads (buf, ver)
+            for ub in u_node.output_bindings.values():
+                for vb in v_node.input_bindings.values():
+                    if ub.buffer == vb.buffer and ub.version == vb.version:
+                        key = (u_nid, v_nid, ub.buffer, "raw")
+                        if key not in existing_pairs:
+                            eid = f"__seg_raw_{u_nid}_{v_nid}_{ub.buffer}_v{ub.version}"
+                            while eid in used_eids:
+                                eid += "_x"
+                            used_eids.add(eid)
+                            existing_pairs.add(key)
+                            seg_edges.append(
+                                MegaEdge(eid, u_nid, v_nid, "tile_dep", ub.buffer, ub.version, dep_kind="raw")
+                            )
+            # Implicit WAR: u reads (buf, rv), v writes (buf, wv > rv)
+            for ub in u_node.input_bindings.values():
+                for vb in v_node.output_bindings.values():
+                    if ub.buffer == vb.buffer and ub.version < vb.version:
+                        key = (u_nid, v_nid, ub.buffer, "war")
+                        if key not in existing_pairs:
+                            eid = f"__seg_war_{u_nid}_{v_nid}_{ub.buffer}_v{ub.version}"
+                            while eid in used_eids:
+                                eid += "_x"
+                            used_eids.add(eid)
+                            existing_pairs.add(key)
+                            seg_edges.append(
+                                MegaEdge(eid, u_nid, v_nid, "tile_dep", ub.buffer, ub.version, dep_kind="war")
+                            )
+
+    return MegaGraph(
+        name=seg.segment_id,
+        buffers=seg_buffers,
+        nodes=seg_nodes,
+        edges=seg_edges,
+        dim_args=tuple(graph.dim_args),
+        layer_loops=[],
+        param_table_loops=[],
+        version=graph.version,
+        metadata={"hybrid_parent_graph": graph.name, "segment_id": seg.segment_id},
+    )
+
+
+def build_reference_all_bean_graph(
+    graph: MegaGraph,
+    dims: Dict[str, int],
+) -> MegaGraph:
+    """Replace every `MegaExternNode` in `graph` with its pure-Bean `fallback_bean_spec` `MegaNode`."""
+    from dataclasses import replace as _dc_replace
+
+    topo, adj, _preds, _decl = build_hybrid_dependency_dag(graph)
+    nmap = graph.node_map()
+
+    # Pre-scan downstream MegaNode read versions per buffer so replacement outputs match exactly
+    downstream_read_vers: Dict[str, List[Tuple[str, int]]] = {}
+    for nid in topo:
+        n = nmap[nid]
+        if isinstance(n, MegaNode):
+            for bind in n.input_bindings.values():
+                downstream_read_vers.setdefault(bind.buffer, []).append((nid, int(bind.version)))
+
+    latest_write_ver: Dict[str, int] = {}
+    replacement_nodes: Dict[str, MegaNode] = {}
+
+    for nid in topo:
+        n = nmap[nid]
+        if isinstance(n, MegaNode):
+            for bind in n.output_bindings.values():
+                latest_write_ver[bind.buffer] = max(latest_write_ver.get(bind.buffer, 0), int(bind.version))
+            replacement_nodes[nid] = n
+            continue
+
+        assert isinstance(n, MegaExternNode)
+        tp, src_str = _resolve_extern_fallback_tp(n)
+        if not src_str:
+            raise MegaIRValidationError(
+                f"MegaExternNode {n.name!r} fallback_bean_spec must be a .bean source string to emit CUDA reference_all_bean",
+                node_id=n.name,
+            )
+        prog = tp.program
+
+        # Build input bindings
+        if n.input_bindings:
+            in_binds = dict(n.input_bindings)
+        else:
+            if len(prog.inputs) != len(n.inputs):
+                raise MegaIRValidationError(
+                    f"MegaExternNode {n.name!r}: fallback_bean_spec has {len(prog.inputs)} inputs "
+                    f"but extern node declares {len(n.inputs)} inputs",
+                    node_id=n.name,
+                )
+            in_binds = {}
+            for p, bname in zip(prog.inputs, n.inputs):
+                in_binds[p.name] = BufferBinding(bname, latest_write_ver.get(bname, 0))
+
+        # Build output bindings
+        if n.output_bindings:
+            out_binds = dict(n.output_bindings)
+        else:
+            if len(prog.outputs) != len(n.outputs):
+                raise MegaIRValidationError(
+                    f"MegaExternNode {n.name!r}: fallback_bean_spec has {len(prog.outputs)} outputs "
+                    f"but extern node declares {len(n.outputs)} outputs",
+                    node_id=n.name,
+                )
+            out_binds = {}
+            in_buf_vers = {b.buffer: b.version for b in in_binds.values()}
+            for p, bname in zip(prog.outputs, n.outputs):
+                # Prefer matching a downstream consumer's read version if strictly valid
+                chosen_v: Optional[int] = None
+                for cons_nid, rv in downstream_read_vers.get(bname, ()):
+                    if cons_nid != n.name and (bname not in in_buf_vers or rv > in_buf_vers[bname]):
+                        chosen_v = rv
+                        break
+                if chosen_v is None:
+                    if bname in in_buf_vers:
+                        chosen_v = max(latest_write_ver.get(bname, 0), in_buf_vers[bname]) + 1
+                    elif bname in latest_write_ver:
+                        chosen_v = latest_write_ver[bname] + 1
+                    else:
+                        chosen_v = 1
+                out_binds[p.name] = BufferBinding(bname, chosen_v)
+
+        for bind in out_binds.values():
+            latest_write_ver[bind.buffer] = max(latest_write_ver.get(bind.buffer, 0), int(bind.version))
+
+        # Collect dimension symbols required by fallback program
+        prog_dims: Set[str] = set()
+        for p in list(prog.inputs) + list(prog.outputs):
+            for s in p.shape:
+                if isinstance(s, str) and not s.isdigit():
+                    prog_dims.add(s)
+        dim_binds: Dict[str, Any] = dict(n.dim_bindings)
+        for d in sorted(prog_dims):
+            if d not in dim_binds:
+                if d in n.c_symbol_or_desc and isinstance(n.c_symbol_or_desc[d], (int, str)):
+                    dim_binds[d] = n.c_symbol_or_desc[d]
+                else:
+                    dim_binds[d] = d
+
+        replacement_nodes[nid] = MegaNode(
+            node_id=n.name,
+            op_name=f"{n.name}_ref_bean",
+            bean_source=src_str,
+            grid_dims=("auto", "auto", "auto"),
+            input_bindings=in_binds,
+            output_bindings=out_binds,
+            dim_bindings=dim_binds,
+        )
+
+    # Preserve original node ordering, replacing extern nodes in-place
+    new_nodes: List[MegaNode] = [replacement_nodes[n.node_id] for n in graph.all_nodes()]
+    clean_buffers: List[MegaBuffer] = [
+        _dc_replace(b, alias_of=None, alias_byte_offset=0, lifetime=None) for b in graph.buffers
+    ]
+
+    # Rebuild edges with exact matching versions across replaced extern nodes
+    new_edges: List[MegaEdge] = []
+    seen_edge_keys: Set[Tuple[str, str, str, str]] = set()
+    used_eids: Set[str] = set()
+
+    for e in graph.edges:
+        src_n = replacement_nodes[e.src_node]
+        dst_n = replacement_nodes[e.dst_node]
+        ver = e.version
+        if e.dep_kind == "raw":
+            src_vs = {b.version for b in src_n.output_bindings.values() if b.buffer == e.buffer}
+            dst_vs = {b.version for b in dst_n.input_bindings.values() if b.buffer == e.buffer}
+            common = src_vs & dst_vs
+            if common:
+                ver = min(common)
+        new_edges.append(
+            MegaEdge(
+                edge_id=e.edge_id,
+                src_node=e.src_node,
+                dst_node=e.dst_node,
+                kind=e.kind,
+                buffer=e.buffer,
+                version=ver,
+                producer_tiles=e.producer_tiles,
+                consumer_tiles=e.consumer_tiles,
+                comm_op=e.comm_op,
+                handoff_mode=e.handoff_mode,
+                dep_kind=e.dep_kind,
+            )
+        )
+        seen_edge_keys.add((e.src_node, e.dst_node, e.buffer, e.dep_kind))
+        used_eids.add(e.edge_id)
+
+    # Synthesize missing RAW/WAR edges for implicit buffer dependencies
+    topo_pos = {nid: i for i, nid in enumerate(topo)}
+    for u_nid in topo:
+        u_n = replacement_nodes[u_nid]
+        for v_nid in sorted(adj[u_nid], key=lambda x: topo_pos[x]):
+            v_n = replacement_nodes[v_nid]
+            for ub in u_n.output_bindings.values():
+                for vb in v_n.input_bindings.values():
+                    if ub.buffer == vb.buffer and ub.version == vb.version:
+                        key = (u_nid, v_nid, ub.buffer, "raw")
+                        if key not in seen_edge_keys:
+                            eid = f"__ref_raw_{u_nid}_{v_nid}_{ub.buffer}_v{ub.version}"
+                            while eid in used_eids:
+                                eid += "_x"
+                            used_eids.add(eid)
+                            seen_edge_keys.add(key)
+                            new_edges.append(
+                                MegaEdge(eid, u_nid, v_nid, "tile_dep", ub.buffer, ub.version, dep_kind="raw")
+                            )
+
+    ref_graph = MegaGraph(
+        name=f"{graph.name}_ref_all_bean",
+        buffers=clean_buffers,
+        nodes=new_nodes,
+        edges=new_edges,
+        dim_args=tuple(graph.dim_args),
+        layer_loops=list(graph.layer_loops),
+        param_table_loops=list(graph.param_table_loops),
+        version=graph.version,
+        metadata={**graph.metadata, "reference_all_bean_of": graph.name},
+    )
+    ref_graph.validate()
+    return ref_graph
+
+
+def _cublaslt_dtype_enum(dt: str) -> Tuple[str, str]:
+    """Return `(cudaDataType, cublasComputeType_t)` C++ enumerators for `dt`."""
+    d = dt.lower()
+    if d in ("f16", "fp16", "half"):
+        return "CUDA_R_16F", "CUBLAS_COMPUTE_32F"
+    if d in ("bf16", "bfloat16"):
+        return "CUDA_R_16BF", "CUBLAS_COMPUTE_32F"
+    if d in ("f8e4m3", "fp8_e4m3"):
+        return "CUDA_R_8F_E4M3", "CUBLAS_COMPUTE_32F"
+    if d in ("f8e5m2", "fp8_e5m2"):
+        return "CUDA_R_8F_E5M2", "CUBLAS_COMPUTE_32F"
+    return "CUDA_R_32F", "CUBLAS_COMPUTE_32F"
+
+
+def _emit_hybrid_host_harness_cpp(
+    graph: MegaGraph,
+    plan: MegaHybridExecutionPlan,
+    segment_emits: Dict[str, MegaEmitResult],
+    segment_graphs: Dict[str, MegaGraph],
+) -> str:
+    """Emit a standalone C++17 single-stream CUDA-Graph capture & replay host harness."""
+    bmap = graph.buffer_map()
+    arena_buf_set = set(plan.buffer_offsets.keys())
+    caller_buffers = [b for b in graph.buffers if b.name not in arena_buf_set and b.alias_of is None]
+    extern_nodes = [seg.extern_node for seg in plan.segments if seg.kind == "extern" and seg.extern_node is not None]
+    has_cublaslt = any(en.extern_kind == "cublaslt_gemm" for en in extern_nodes)
+
+    def _caller_param_decl(b: MegaBuffer) -> str:
+        ct = _c_scalar_dtype(b.dtype)
+        is_ro = not b.is_writable
+        if b.is_layer_array or b.is_param_table:
+            return f"const {ct}* const* {b.name}" if is_ro else f"{ct}* const* {b.name}"
+        return f"const {ct}* {b.name}" if is_ro else f"{ct}* {b.name}"
+
+    def _ptr_expr(bname: str, *, for_const: bool = False) -> str:
+        b = bmap[bname]
+        ct = _c_scalar_dtype(b.dtype)
+        if bname in plan.buffer_offsets:
+            off = int(plan.buffer_offsets[bname])
+            q = "const " if for_const else ""
+            return f"reinterpret_cast<{q}{ct}*>(__arena_base + {off}ULL)"
+        return bname
+
+    lines: List[str] = [
+        f"// Auto-generated by Bean P3-10 Hybrid CUDA-Graph Host Harness Emitter",
+        f"// Graph: {graph.name} | Alignment: {plan.alignment_bytes} B | Total Arena: {plan.total_arena_bytes} B",
+        f"// Extern nodes (assumed ABI): {', '.join(plan.extern_node_names) or 'none'}",
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "#include <map>",
+        "#include <mutex>",
+        "#include <vector>",
+        "#include <cuda_runtime.h>",
+    ]
+    if has_cublaslt:
+        lines.append("#include <cublasLt.h>")
+    lines.extend([
+        "",
+        "#ifndef BEAN_MEGA_TELEMETRY_RECORD_DEFINED",
+        "#define BEAN_MEGA_TELEMETRY_RECORD_DEFINED",
+        "struct BeanMegaTelemetryRecord {",
+        "  unsigned long long start_cycle;",
+        "  unsigned long long end_cycle;",
+        "  unsigned long long wait_cycles;",
+        "  int task_id;",
+        "  int node_idx;",
+        "  int layer_idx;",
+        "  int cta_id;",
+        "};",
+        "#endif",
+        "",
+        "// Forward declarations for fused Bean segment launchers",
+    ])
+
+    for seg in plan.segments:
+        if seg.kind != "bean_segment":
+            continue
+        semit = segment_emits[seg.segment_id]
+        sgraph = segment_graphs[seg.segment_id]
+        sbmap = sgraph.buffer_map()
+        sparams: List[str] = []
+        for bname in semit.abi_buffer_order:
+            sb = sbmap[bname]
+            ct = _c_scalar_dtype(sb.dtype)
+            is_ro = not sb.is_writable
+            if sb.is_layer_array or sb.is_param_table:
+                sparams.append(f"const {ct}* const* {bname}" if is_ro else f"{ct}* const* {bname}")
+            else:
+                sparams.append(f"const {ct}* {bname}" if is_ro else f"{ct}* {bname}")
+        for d in semit.abi_dim_order:
+            sparams.append(f"int {d}")
+        sparams.extend([
+            "unsigned int* __mega_counters",
+            "unsigned int* __mega_work_cursors",
+            "BeanMegaTelemetryRecord* __mega_telemetry",
+            "int __mega_enable_telemetry",
+            "int __mega_num_ctas",
+            "void* __stream_ptr",
+        ])
+        lines.append(f'extern "C" int {semit.launcher_name}(')
+        lines.append("    " + ",\n    ".join(sparams) + ");")
+
+    # Forward declarations for external C ABI / CuTe / FlashAttention callbacks
+    declared_ext_syms: Set[str] = set()
+    for en in extern_nodes:
+        if en.extern_kind == "cublaslt_gemm":
+            continue
+        sym = str(en.c_symbol_or_desc.get("symbol", f"bean_extern_{en.name}"))
+        if sym in declared_ext_syms:
+            continue
+        declared_ext_syms.add(sym)
+        eparams: List[str] = []
+        for ib in en.inputs:
+            ct = _c_scalar_dtype(bmap[ib].dtype)
+            eparams.append(f"const {ct}* in_{ib}")
+        for ob in en.outputs:
+            ct = _c_scalar_dtype(bmap[ob].dtype)
+            eparams.append(f"{ct}* out_{ob}")
+        eparams.extend(["void* workspace", "size_t workspace_bytes"])
+        for d in graph.dim_args:
+            eparams.append(f"int {d}")
+        eparams.append("cudaStream_t stream")
+        lines.append(f'extern "C" int {sym}(')
+        lines.append("    " + ",\n    ".join(eparams) + ");")
+
+    cache_key_struct = f"BeanHybridGraphKey_{graph.name}"
+    cache_map_fn = f"bean_hybrid_graph_cache_{graph.name}"
+    cache_mtx_fn = f"bean_hybrid_graph_mutex_{graph.name}"
+    lines.extend([
+        "",
+        f"struct {cache_key_struct} {{",
+        "  std::vector<int> shapes;",
+        "  std::vector<uintptr_t> ptrs;",
+        f"  bool operator<(const {cache_key_struct}& o) const {{",
+        "    if (shapes != o.shapes) return shapes < o.shapes;",
+        "    return ptrs < o.ptrs;",
+        "  }",
+        "};",
+        "",
+        f"static std::mutex& {cache_mtx_fn}() {{",
+        "  static std::mutex mtx;",
+        "  return mtx;",
+        "}",
+        f"static std::map<{cache_key_struct}, cudaGraphExec_t>& {cache_map_fn}() {{",
+        f"  static std::map<{cache_key_struct}, cudaGraphExec_t> cache;",
+        "  return cache;",
+        "}",
+        "",
+        f'extern "C" void {graph.name}_destroy_graph_cache() {{',
+        f"  std::lock_guard<std::mutex> lk({cache_mtx_fn}());",
+        f"  auto& cache = {cache_map_fn}();",
+        "  for (auto& kv : cache) {",
+        "    if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);",
+        "  }",
+        "  cache.clear();",
+        "}",
+        "",
+    ])
+
+    # Build capture_and_launch signature
+    h_params: List[str] = [_caller_param_decl(b) for b in caller_buffers]
+    h_params.extend(["void* arena_ptr", "size_t arena_bytes"])
+    for d in graph.dim_args:
+        h_params.append(f"int {d}")
+    if has_cublaslt:
+        h_params.append("cublasLtHandle_t lt_handle")
+    h_params.extend([
+        "unsigned int* __mega_counters",
+        "unsigned int* __mega_work_cursors",
+        "BeanMegaTelemetryRecord* __mega_telemetry",
+        "int __mega_enable_telemetry",
+        "int __mega_num_ctas",
+        "cudaStream_t stream",
+    ])
+
+    lines.append(f'extern "C" int {graph.name}_capture_and_launch(')
+    lines.append("    " + ",\n    ".join(h_params) + ") {")
+    lines.append(f"  const size_t required_arena_bytes = {int(plan.total_arena_bytes)}ULL;")
+    lines.append("  if (arena_bytes < required_arena_bytes) return -101; // Arena buffer too small")
+    lines.append("  if (required_arena_bytes > 0ULL) {")
+    lines.append("    if (arena_ptr == nullptr) return -102; // Missing unified HBM arena pointer")
+    lines.append("    if ((reinterpret_cast<uintptr_t>(arena_ptr) & 255ULL) != 0ULL) return -103; // Arena must be 256B aligned")
+    lines.append("  }")
+    if has_cublaslt:
+        lines.append("  if (lt_handle == nullptr) return -104; // Missing cuBLASLt handle")
+
+    shape_elems = list(graph.dim_args) + ["__mega_num_ctas", "__mega_enable_telemetry"]
+    ptr_elems = [f"reinterpret_cast<uintptr_t>({b.name})" for b in caller_buffers] + [
+        "reinterpret_cast<uintptr_t>(arena_ptr)",
+        "reinterpret_cast<uintptr_t>(__mega_counters)",
+        "reinterpret_cast<uintptr_t>(__mega_work_cursors)",
+        "reinterpret_cast<uintptr_t>(__mega_telemetry)",
+    ]
+    if has_cublaslt:
+        ptr_elems.append("reinterpret_cast<uintptr_t>(lt_handle)")
+
+    lines.append(f"  {cache_key_struct} cache_key;")
+    lines.append("  cache_key.shapes = {" + ", ".join(shape_elems) + "};")
+    lines.append("  cache_key.ptrs = {" + ", ".join(ptr_elems) + "};")
+    lines.append("")
+    lines.append(f"  std::lock_guard<std::mutex> lk({cache_mtx_fn}());")
+    lines.append(f"  auto& cache = {cache_map_fn}();")
+    lines.append("  auto it = cache.find(cache_key);")
+    lines.append("  if (it != cache.end()) {")
+    lines.append("    cudaError_t launch_err = cudaGraphLaunch(it->second, stream);")
+    lines.append("    return (launch_err == cudaSuccess) ? 0 : static_cast<int>(launch_err);")
+    lines.append("  }")
+    lines.append("")
+    lines.append("  cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);")
+    lines.append("  if (err != cudaSuccess) return static_cast<int>(err);")
+    lines.append("  unsigned char* __arena_base = reinterpret_cast<unsigned char*>(arena_ptr);")
+    lines.append("  (void)__arena_base;")
+    lines.append("")
+
+    for seg_i, seg in enumerate(plan.segments):
+        if seg.kind == "bean_segment":
+            semit = segment_emits[seg.segment_id]
+            sgraph = segment_graphs[seg.segment_id]
+            sbmap = sgraph.buffer_map()
+            call_args: List[str] = []
+            for bname in semit.abi_buffer_order:
+                is_ro = not sbmap[bname].is_writable
+                call_args.append(_ptr_expr(bname, for_const=is_ro))
+            call_args.extend(list(semit.abi_dim_order))
+            call_args.extend([
+                "__mega_counters",
+                "__mega_work_cursors",
+                "__mega_telemetry",
+                "__mega_enable_telemetry",
+                "__mega_num_ctas",
+                "reinterpret_cast<void*>(stream)",
+            ])
+            lines.append(f"  // Step {seg_i}: Bean segment {seg.segment_id} ({', '.join(seg.node_ids)})")
+            lines.append("  {")
+            lines.append(f"    int __rc = {semit.launcher_name}(")
+            lines.append("        " + ", ".join(call_args) + ");")
+            lines.append("    if (__rc != 0) {")
+            lines.append("      cudaGraph_t __abort_g = nullptr;")
+            lines.append("      cudaStreamEndCapture(stream, &__abort_g);")
+            lines.append("      if (__abort_g != nullptr) cudaGraphDestroy(__abort_g);")
+            lines.append("      return __rc;")
+            lines.append("    }")
+            lines.append("  }")
+        else:
+            assert seg.extern_node is not None
+            en = seg.extern_node
+            ws_bytes = int(en.workspace_bytes)
+            if ws_bytes > 0 and seg.workspace_offset is not None:
+                ws_expr = f"reinterpret_cast<void*>(__arena_base + {int(seg.workspace_offset)}ULL)"
+            else:
+                ws_expr = "nullptr"
+            lines.append(
+                f"  // Step {seg_i}: Extern barrier {en.name} (kind={en.extern_kind}, workspace={ws_bytes} B)"
+            )
+            lines.append("  {")
+            lines.append(f"    void* __ws_ptr = {ws_expr};")
+            if en.extern_kind == "cublaslt_gemm":
+                desc = en.c_symbol_or_desc
+                in_a = en.inputs[0] if len(en.inputs) >= 1 else ""
+                in_b = en.inputs[1] if len(en.inputs) >= 2 else in_a
+                out_d = en.outputs[0] if len(en.outputs) >= 1 else ""
+                in_c = en.inputs[2] if len(en.inputs) >= 3 else out_d
+                m_expr = str(desc.get("M", "M"))
+                n_expr = str(desc.get("N", "N"))
+                k_expr = str(desc.get("K", "K"))
+                trans_a = str(desc.get("transA", "N")).upper()
+                trans_b = str(desc.get("transB", "N")).upper()
+                op_a = "CUBLAS_OP_T" if trans_a in ("T", "TRANS", "1", "TRUE") else "CUBLAS_OP_N"
+                op_b = "CUBLAS_OP_T" if trans_b in ("T", "TRANS", "1", "TRUE") else "CUBLAS_OP_N"
+                dtype_str = str(desc.get("dtype", bmap[out_d].dtype if out_d in bmap else "f32"))
+                cuda_dt, comp_dt = _cublaslt_dtype_enum(dtype_str)
+                alpha_val = float(desc.get("alpha", 1.0))
+                beta_val = float(desc.get("beta", 0.0))
+                # Row-major C[M,N] = A[M,K] @ B[K,N] mapped to column-major cuBLASLt: C^T[N,M] = B^T[N,K] @ A^T[K,M]
+                lines.extend([
+                    f"    const float __alpha = {alpha_val!r}f;",
+                    f"    const float __beta = {beta_val!r}f;",
+                    "    cublasLtMatmulDesc_t __op_desc = nullptr;",
+                    "    cublasLtMatrixLayout_t __a_desc = nullptr, __b_desc = nullptr, __c_desc = nullptr, __d_desc = nullptr;",
+                    f"    cublasStatus_t __st = cublasLtMatmulDescCreate(&__op_desc, {comp_dt}, CUDA_R_32F);",
+                    f"    cublasOperation_t __opA = {op_b};",
+                    f"    cublasOperation_t __opB = {op_a};",
+                    "    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatmulDescSetAttribute(__op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &__opA, sizeof(__opA));",
+                    "    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatmulDescSetAttribute(__op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &__opB, sizeof(__opB));",
+                    f"    const uint64_t __M = static_cast<uint64_t>({m_expr});",
+                    f"    const uint64_t __N = static_cast<uint64_t>({n_expr});",
+                    f"    const uint64_t __K = static_cast<uint64_t>({k_expr});",
+                    f"    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatrixLayoutCreate(&__a_desc, {cuda_dt}, (__opA == CUBLAS_OP_N) ? __N : __K, (__opA == CUBLAS_OP_N) ? __K : __N, static_cast<int64_t>((__opA == CUBLAS_OP_N) ? __N : __K));",
+                    f"    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatrixLayoutCreate(&__b_desc, {cuda_dt}, (__opB == CUBLAS_OP_N) ? __K : __M, (__opB == CUBLAS_OP_N) ? __M : __K, static_cast<int64_t>((__opB == CUBLAS_OP_N) ? __K : __M));",
+                    f"    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatrixLayoutCreate(&__c_desc, {cuda_dt}, __N, __M, static_cast<int64_t>(__N));",
+                    f"    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatrixLayoutCreate(&__d_desc, {cuda_dt}, __N, __M, static_cast<int64_t>(__N));",
+                    "    if (__st == CUBLAS_STATUS_SUCCESS) {",
+                    "      __st = cublasLtMatmul(",
+                    "          lt_handle, __op_desc, &__alpha,",
+                    f"          {_ptr_expr(in_b, for_const=True)}, __a_desc,",
+                    f"          {_ptr_expr(in_a, for_const=True)}, __b_desc,",
+                    "          &__beta,",
+                    f"          {_ptr_expr(in_c, for_const=False)}, __c_desc,",
+                    f"          {_ptr_expr(out_d, for_const=False)}, __d_desc,",
+                    f"          nullptr, __ws_ptr, {ws_bytes}ULL, stream);",
+                    "    }",
+                    "    if (__d_desc) cublasLtMatrixLayoutDestroy(__d_desc);",
+                    "    if (__c_desc) cublasLtMatrixLayoutDestroy(__c_desc);",
+                    "    if (__b_desc) cublasLtMatrixLayoutDestroy(__b_desc);",
+                    "    if (__a_desc) cublasLtMatrixLayoutDestroy(__a_desc);",
+                    "    if (__op_desc) cublasLtMatmulDescDestroy(__op_desc);",
+                    "    if (__st != CUBLAS_STATUS_SUCCESS) {",
+                    "      cudaGraph_t __abort_g = nullptr;",
+                    "      cudaStreamEndCapture(stream, &__abort_g);",
+                    "      if (__abort_g != nullptr) cudaGraphDestroy(__abort_g);",
+                    "      return -200 - static_cast<int>(__st);",
+                    "    }",
+                ])
+            else:
+                sym = str(en.c_symbol_or_desc.get("symbol", f"bean_extern_{en.name}"))
+                ext_args: List[str] = (
+                    [_ptr_expr(ib, for_const=True) for ib in en.inputs]
+                    + [_ptr_expr(ob, for_const=False) for ob in en.outputs]
+                    + ["__ws_ptr", f"{ws_bytes}ULL"]
+                    + list(graph.dim_args)
+                    + ["stream"]
+                )
+                lines.extend([
+                    f"    int __rc = {sym}(" + ", ".join(ext_args) + ");",
+                    "    if (__rc != 0) {",
+                    "      cudaGraph_t __abort_g = nullptr;",
+                    "      cudaStreamEndCapture(stream, &__abort_g);",
+                    "      if (__abort_g != nullptr) cudaGraphDestroy(__abort_g);",
+                    "      return __rc;",
+                    "    }",
+                ])
+            lines.append("  }")
+
+    lines.extend([
+        "",
+        "  cudaGraph_t captured_graph = nullptr;",
+        "  err = cudaStreamEndCapture(stream, &captured_graph);",
+        "  if (err != cudaSuccess) return static_cast<int>(err);",
+        "  cudaGraphExec_t graph_exec = nullptr;",
+        "  err = cudaGraphInstantiate(&graph_exec, captured_graph, nullptr, nullptr, 0);",
+        "  cudaGraphDestroy(captured_graph);",
+        "  if (err != cudaSuccess) return static_cast<int>(err);",
+        "  cache[cache_key] = graph_exec;",
+        "  err = cudaGraphLaunch(graph_exec, stream);",
+        "  return (err == cudaSuccess) ? 0 : static_cast<int>(err);",
+        "}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _strip_segment_for_combined_tu(seg_cu: str) -> str:
+    """Strip top-level `#include`s and global `BeanMegaTelemetryRecord` struct for safe namespace wrapping."""
+    out_lines: List[str] = []
+    skip_telemetry = False
+    for line in seg_cu.splitlines():
+        st = line.strip()
+        if st.startswith("#include "):
+            continue
+        if st == "struct BeanMegaTelemetryRecord {":
+            skip_telemetry = True
+            continue
+        if skip_telemetry:
+            if st == "};":
+                skip_telemetry = False
+            continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def emit_mega_hybrid_cuda(
+    graph: MegaGraph,
+    dims: Dict[str, int],
+    envelope: Optional[Any] = None,
+    *,
+    plan: Optional[MegaHybridExecutionPlan] = None,
+    reference_all_bean: bool = False,
+) -> MegaHybridEmitResult:
+    """Emit fused Bean micro-megakernel CUDA segments + C++17 CUDA-Graph capture/replay host harness.
+
+    When `reference_all_bean=True`, also lowers and emits an equivalent pure-Bean reference
+    megakernel replacing every `MegaExternNode` with its `fallback_bean_spec`.
+    """
+    from bean_emit import cuda_device_helpers_header
+    from bean_sched import MegaEnvelope
+
+    eff_plan = plan if plan is not None else plan_mega_hybrid_graph(graph, dims, envelope=envelope)
+    eff_env = envelope if envelope is not None else MegaEnvelope.for_arch("sm_86")
+    arch = str(getattr(eff_env, "arch", "sm_86") or "sm_86")
+
+    segment_cu_sources: Dict[str, str] = {}
+    segment_graphs: Dict[str, MegaGraph] = {}
+    segment_emits: Dict[str, MegaEmitResult] = {}
+
+    for seg in eff_plan.segments:
+        if seg.kind != "bean_segment":
+            continue
+        sgraph = build_segment_subgraph(graph, seg)
+        semit = emit_mega_cuda(
+            sgraph,
+            dims,
+            envelope=eff_env,
+            scheduling_mode="static",
+            arch=arch,
+            allow_fallback=True,
+        )
+        segment_graphs[seg.segment_id] = sgraph
+        segment_emits[seg.segment_id] = semit
+        segment_cu_sources[seg.segment_id] = semit.cu_source
+
+    host_harness_cpp = _emit_hybrid_host_harness_cpp(
+        graph, eff_plan, segment_emits, segment_graphs
+    )
+
+    # Combine shared headers + namespace-isolated segments + host harness into one clean `.cu` unit
+    has_cublaslt = any(
+        seg.extern_node is not None and seg.extern_node.extern_kind == "cublaslt_gemm"
+        for seg in eff_plan.segments
+        if seg.kind == "extern"
+    )
+    comb_parts: List[str] = [
+        f"// Auto-generated by Bean P3-10 Hybrid MegaGraph CUDA Emitter ({graph.name})",
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "#include <stdint.h>",
+        "#include <map>",
+        "#include <mutex>",
+        "#include <vector>",
+        "#include <cuda_runtime.h>",
+    ]
+    if has_cublaslt:
+        comb_parts.append("#include <cublasLt.h>")
+    comb_parts.extend([
+        "",
+        cuda_device_helpers_header(),
+        "",
+        "#ifndef BEAN_MEGA_TELEMETRY_RECORD_DEFINED",
+        "#define BEAN_MEGA_TELEMETRY_RECORD_DEFINED",
+        "struct BeanMegaTelemetryRecord {",
+        "  unsigned long long start_cycle;",
+        "  unsigned long long end_cycle;",
+        "  unsigned long long wait_cycles;",
+        "  int task_id;",
+        "  int node_idx;",
+        "  int layer_idx;",
+        "  int cta_id;",
+        "};",
+        "#endif",
+        "",
+    ])
+    for idx_s, seg in enumerate(eff_plan.segments):
+        if seg.kind != "bean_segment":
+            continue
+        body_cu = _strip_segment_for_combined_tu(segment_cu_sources[seg.segment_id])
+        comb_parts.append(f"namespace bean_hybrid_seg_ns_{idx_s} {{")
+        comb_parts.append(body_cu)
+        comb_parts.append(f"}} // namespace bean_hybrid_seg_ns_{idx_s}")
+        comb_parts.append("")
+    # Append host harness (with its redundant #includes stripped since already included at top)
+    harness_body = "\n".join(
+        ln for ln in host_harness_cpp.splitlines() if not ln.strip().startswith("#include ")
+    )
+    comb_parts.append(harness_body)
+    combined_cu_source = "\n".join(comb_parts)
+
+    ref_graph: Optional[MegaGraph] = None
+    ref_cu: Optional[str] = None
+    if reference_all_bean:
+        ref_graph = build_reference_all_bean_graph(graph, dims)
+        ref_emit = emit_mega_cuda(
+            ref_graph,
+            dims,
+            envelope=eff_env,
+            scheduling_mode="static",
+            arch=arch,
+            allow_fallback=True,
+        )
+        ref_cu = ref_emit.cu_source
+
+    extern_assumed = tuple(e.name for e in graph.all_extern_nodes())
+    return MegaHybridEmitResult(
+        graph_name=graph.name,
+        plan=eff_plan,
+        segment_cu_sources=segment_cu_sources,
+        host_harness_cpp=host_harness_cpp,
+        combined_cu_source=combined_cu_source,
+        extern_nodes_assumed_abi=extern_assumed,
+        reference_all_bean_graph=ref_graph,
+        reference_all_bean_cu=ref_cu,
+        segment_graphs=segment_graphs,
+        segment_emit_results=segment_emits,
+    )
+
+
+def execute_mega_hybrid_reference_cpu(
+    graph: MegaGraph,
+    inputs: Dict[str, Any],
+    dims: Dict[str, int],
+) -> Dict[str, Any]:
+    """Execute all Bean nodes and `MegaExternNode.fallback_bean_spec`s in deterministic
+    topological order on CPU via `bean_interp.interpret_bean` for exact differential validation.
+    """
+    from bean_interp import interpret_bean
+
+    topo, _adj, _preds, _decl = build_hybrid_dependency_dag(graph)
+    nmap = graph.node_map()
+    bmap = graph.buffer_map()
+
+    # Initialize buffer store from caller-supplied inputs
+    env_bufs: Dict[str, Any] = {}
+    layer_array_inputs: Dict[str, List[List[Any]]] = {}
+    for bname, val in inputs.items():
+        if bname in bmap and bmap[bname].is_layer_array:
+            layer_array_inputs[bname] = [_flatten_buffer_values(layer_v) for layer_v in val]
+        else:
+            env_bufs[bname] = _flatten_buffer_values(val)
+
+    def _exec_single_node(nid: str, layer_idx: Optional[int] = None) -> None:
+        node = nmap[nid]
+        if isinstance(node, MegaNode):
+            prog = _load_node_program(node)
+            tp = typecheck_program(prog)
+            node_dims: Dict[str, int] = {k: int(v) for k, v in dims.items()}
+            for k_d, v_d in node.dim_bindings.items():
+                node_dims[k_d] = _eval_dim_val(v_d, dims)
+            node_in: Dict[str, Any] = {}
+            for pname, bind in node.input_bindings.items():
+                if bind.buffer in layer_array_inputs and layer_idx is not None:
+                    node_in[pname] = list(layer_array_inputs[bind.buffer][layer_idx])
+                else:
+                    if bind.buffer not in env_bufs:
+                        raise MegaIRValidationError(
+                            f"Reference CPU execution missing input buffer {bind.buffer!r} for node {nid!r}",
+                            node_id=nid,
+                        )
+                    node_in[pname] = list(env_bufs[bind.buffer])
+            for sname, sval in node.scalar_bindings.items():
+                node_in[sname] = _eval_dim_val(sval, dims) if isinstance(sval, (int, str)) else sval
+            outs = interpret_bean(tp, node_in, node_dims)
+            for pname, bind in node.output_bindings.items():
+                if bind.buffer in layer_array_inputs and layer_idx is not None:
+                    layer_array_inputs[bind.buffer][layer_idx] = list(outs[pname])
+                else:
+                    env_bufs[bind.buffer] = list(outs[pname])
+        else:
+            assert isinstance(node, MegaExternNode)
+            tp, _ = _resolve_extern_fallback_tp(node)
+            prog = tp.program
+            node_dims = {k: int(v) for k, v in dims.items()}
+            for k_c, v_c in node.c_symbol_or_desc.items():
+                if isinstance(v_c, int) and not isinstance(v_c, bool):
+                    node_dims.setdefault(k_c, int(v_c))
+                elif isinstance(v_c, str) and v_c in dims:
+                    node_dims.setdefault(k_c, int(dims[v_c]))
+            for k_d, v_d in node.dim_bindings.items():
+                node_dims[k_d] = _eval_dim_val(v_d, dims)
+
+            node_in = {}
+            if node.input_bindings:
+                for pname, bind in node.input_bindings.items():
+                    if bind.buffer in layer_array_inputs and layer_idx is not None:
+                        node_in[pname] = list(layer_array_inputs[bind.buffer][layer_idx])
+                    else:
+                        if bind.buffer not in env_bufs:
+                            raise MegaIRValidationError(
+                                f"Reference CPU execution missing input buffer {bind.buffer!r} for extern {nid!r}",
+                                node_id=nid,
+                            )
+                        node_in[pname] = list(env_bufs[bind.buffer])
+            else:
+                if len(prog.inputs) != len(node.inputs):
+                    raise MegaIRValidationError(
+                        f"Extern {nid!r}: fallback spec expects {len(prog.inputs)} inputs, got {len(node.inputs)}",
+                        node_id=nid,
+                    )
+                for p, bname in zip(prog.inputs, node.inputs):
+                    if bname in layer_array_inputs and layer_idx is not None:
+                        node_in[p.name] = list(layer_array_inputs[bname][layer_idx])
+                    else:
+                        if bname not in env_bufs:
+                            raise MegaIRValidationError(
+                                f"Reference CPU execution missing input buffer {bname!r} for extern {nid!r}",
+                                node_id=nid,
+                            )
+                        node_in[p.name] = list(env_bufs[bname])
+
+            outs = interpret_bean(tp, node_in, node_dims)
+            if node.output_bindings:
+                for pname, bind in node.output_bindings.items():
+                    env_bufs[bind.buffer] = list(outs[pname])
+            else:
+                if len(prog.outputs) != len(node.outputs):
+                    raise MegaIRValidationError(
+                        f"Extern {nid!r}: fallback spec produces {len(prog.outputs)} outputs, got {len(node.outputs)}",
+                        node_id=nid,
+                    )
+                for p, bname in zip(prog.outputs, node.outputs):
+                    env_bufs[bname] = list(outs[p.name])
+
+    # Execute respecting MegaLayerLoops if present
+    loop_by_nid: Dict[str, MegaLayerLoop] = {}
+    for lp in graph.layer_loops:
+        for bnid in lp.body_node_ids:
+            loop_by_nid[bnid] = lp
+
+    executed_loops: Set[str] = set()
+    for nid in topo:
+        if nid in loop_by_nid:
+            lp = loop_by_nid[nid]
+            if lp.loop_id in executed_loops:
+                continue
+            executed_loops.add(lp.loop_id)
+            n_layers = max(1, _eval_dim_val(lp.num_layers_dim, dims))
+            body_set = set(lp.body_node_ids)
+            ordered_body = [x for x in topo if x in body_set]
+            for layer_i in range(n_layers):
+                for bnid in ordered_body:
+                    _exec_single_node(bnid, layer_idx=layer_i)
+        else:
+            _exec_single_node(nid, layer_idx=None)
+
+    return env_bufs

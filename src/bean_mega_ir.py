@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 import hashlib
 import json
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 
 MEGA_IR_VERSION: int = 1
@@ -45,6 +45,7 @@ VALID_REGION_KINDS: Tuple[str, ...] = ("all", "same_tile", "row_group", "col_gro
 VALID_COMM_OPS: Tuple[str, ...] = ("none", "allreduce", "allgather", "reduce_scatter", "p2p")
 VALID_FP_CONTRACTS: Tuple[str, ...] = ("strict_ieee", "fast_math_standard", "relaxed_reassoc")
 VALID_INLINE_POLICIES: Tuple[str, ...] = ("noinline", "forceinline", "default")
+VALID_EXTERN_KINDS: Tuple[str, ...] = ("cublaslt_gemm", "cute_kernel", "flash_attn_ext", "custom_c_abi")
 
 DimVal = Union[int, str]
 
@@ -422,6 +423,121 @@ class MegaNode:
         )
 
 
+@dataclass
+class MegaExternNode:
+    """External non-Bean binary/library barrier node in a hybrid Megakernel DAG (P3-10).
+
+    Explicit formal trust boundary: external calls (cuBLASLt GEMM, CuTe kernels,
+    FlashAttention extensions, or custom C ABI libraries) are NEVER silently certified
+    as `target_validator_v1`; they are tracked explicitly under `extern_assumed_abi`
+    and may carry an optional `fallback_bean_spec` defining exact mathematical
+    semantics for CPU/reference execution and differential equivalence checking.
+    """
+
+    name: str
+    extern_kind: Literal["cublaslt_gemm", "cute_kernel", "flash_attn_ext", "custom_c_abi"]
+    inputs: Tuple[str, ...]
+    outputs: Tuple[str, ...]
+    c_symbol_or_desc: Dict[str, Any] = field(default_factory=dict)
+    workspace_bytes: int = 0
+    fallback_bean_spec: Optional[Any] = None
+    dim_bindings: Dict[str, Any] = field(default_factory=dict)
+    input_bindings: Dict[str, BufferBinding] = field(default_factory=dict)
+    output_bindings: Dict[str, BufferBinding] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.name or not isinstance(self.name, str):
+            raise MegaIRValidationError("MegaExternNode.name must be a non-empty string", field_name="name")
+        if self.extern_kind not in VALID_EXTERN_KINDS:
+            raise MegaIRValidationError(
+                f"Unsupported MegaExternNode extern_kind {self.extern_kind!r}; expected one of {VALID_EXTERN_KINDS}",
+                node_id=self.name,
+                field_name="extern_kind",
+            )
+        if not isinstance(self.workspace_bytes, int) or isinstance(self.workspace_bytes, bool) or self.workspace_bytes < 0:
+            raise MegaIRValidationError(
+                f"MegaExternNode.workspace_bytes must be an integer >= 0, got {self.workspace_bytes!r}",
+                node_id=self.name,
+                field_name="workspace_bytes",
+            )
+        if not isinstance(self.c_symbol_or_desc, dict):
+            raise MegaIRValidationError(
+                "MegaExternNode.c_symbol_or_desc must be a dict",
+                node_id=self.name,
+                field_name="c_symbol_or_desc",
+            )
+        self.inputs = tuple(str(x) for x in self.inputs)
+        self.outputs = tuple(str(x) for x in self.outputs)
+
+    @property
+    def node_id(self) -> str:
+        return self.name
+
+    def all_read_buffers(self) -> Tuple[str, ...]:
+        seen: Set[str] = set()
+        out: List[str] = []
+        for b in self.inputs:
+            if b not in seen:
+                seen.add(b)
+                out.append(b)
+        for bind in self.input_bindings.values():
+            if bind.buffer not in seen:
+                seen.add(bind.buffer)
+                out.append(bind.buffer)
+        return tuple(out)
+
+    def all_write_buffers(self) -> Tuple[str, ...]:
+        seen: Set[str] = set()
+        out: List[str] = []
+        for b in self.outputs:
+            if b not in seen:
+                seen.add(b)
+                out.append(b)
+        for bind in self.output_bindings.values():
+            if bind.buffer not in seen:
+                seen.add(bind.buffer)
+                out.append(bind.buffer)
+        return tuple(out)
+
+    def to_dict(self) -> Dict[str, Any]:
+        fb_val: Optional[str] = None
+        fb_hash: Optional[str] = None
+        if isinstance(self.fallback_bean_spec, str):
+            fb_val = self.fallback_bean_spec
+        elif self.fallback_bean_spec is not None:
+            fb_hash = hashlib.sha256(repr(self.fallback_bean_spec).encode("utf-8")).hexdigest()[:16]
+        d: Dict[str, Any] = {
+            "name": self.name,
+            "extern_kind": self.extern_kind,
+            "inputs": list(self.inputs),
+            "outputs": list(self.outputs),
+            "c_symbol_or_desc": dict(sorted(self.c_symbol_or_desc.items())),
+            "workspace_bytes": int(self.workspace_bytes),
+            "fallback_bean_spec": fb_val,
+            "dim_bindings": dict(sorted(self.dim_bindings.items())),
+            "input_bindings": {k: v.to_dict() for k, v in sorted(self.input_bindings.items())},
+            "output_bindings": {k: v.to_dict() for k, v in sorted(self.output_bindings.items())},
+        }
+        if fb_hash is not None:
+            d["fallback_bean_spec_hash"] = fb_hash
+        return d
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "MegaExternNode":
+        return cls(
+            name=str(d["name"]),
+            extern_kind=d["extern_kind"],
+            inputs=tuple(str(x) for x in d.get("inputs", ())),
+            outputs=tuple(str(x) for x in d.get("outputs", ())),
+            c_symbol_or_desc=dict(d.get("c_symbol_or_desc", {})),
+            workspace_bytes=int(d.get("workspace_bytes", 0)),
+            fallback_bean_spec=d.get("fallback_bean_spec"),
+            dim_bindings=dict(d.get("dim_bindings", {})),
+            input_bindings={k: BufferBinding.from_dict(v) for k, v in d.get("input_bindings", {}).items()},
+            output_bindings={k: BufferBinding.from_dict(v) for k, v in d.get("output_bindings", {}).items()},
+        )
+
+
 @dataclass(frozen=True)
 class MegaEdge:
     """Directed dependency edge between producer `src_node` and consumer `dst_node`."""
@@ -615,25 +731,65 @@ class MegaGraph:
 
     name: str
     buffers: List[MegaBuffer]
-    nodes: List[MegaNode]
+    nodes: List[Union[MegaNode, MegaExternNode]]
     edges: List[MegaEdge] = field(default_factory=list)
     dim_args: Tuple[str, ...] = ()              # Runtime integer dimension parameters in ABI order
     layer_loops: List[MegaLayerLoop] = field(default_factory=list)
     param_table_loops: List[MegaParamTableLoop] = field(default_factory=list)
     version: int = MEGA_IR_VERSION
     metadata: Dict[str, Any] = field(default_factory=dict)
+    extern_nodes: List[MegaExternNode] = field(default_factory=list)
 
     def buffer_map(self) -> Dict[str, MegaBuffer]:
         return {b.name: b for b in self.buffers}
 
-    def node_map(self) -> Dict[str, MegaNode]:
-        return {n.node_id: n for n in self.nodes}
+    def all_bean_nodes(self) -> List[MegaNode]:
+        """Return all Bean `MegaNode` instances in declaration order."""
+        return [n for n in self.nodes if isinstance(n, MegaNode)]
+
+    def all_extern_nodes(self) -> List[MegaExternNode]:
+        """Return all `MegaExternNode` instances (from both `nodes` and `extern_nodes`) in declaration order."""
+        out: List[MegaExternNode] = []
+        seen: Set[str] = set()
+        for n in self.nodes:
+            if isinstance(n, MegaExternNode):
+                out.append(n)
+                seen.add(n.name)
+        for e in self.extern_nodes:
+            if e.name not in seen:
+                out.append(e)
+                seen.add(e.name)
+        return out
+
+    def all_nodes(self) -> List[Union[MegaNode, MegaExternNode]]:
+        """Return all Bean and Extern nodes in deterministic declaration order."""
+        out: List[Union[MegaNode, MegaExternNode]] = list(self.nodes)
+        seen: Set[str] = {n.node_id for n in self.nodes}
+        for e in self.extern_nodes:
+            if e.name not in seen:
+                out.append(e)
+                seen.add(e.name)
+        return out
+
+    def has_extern_nodes(self) -> bool:
+        """Return True iff this graph contains at least one `MegaExternNode`."""
+        return bool(self.extern_nodes) or any(isinstance(n, MegaExternNode) for n in self.nodes)
+
+    def bean_node_map(self) -> Dict[str, MegaNode]:
+        return {n.node_id: n for n in self.all_bean_nodes()}
+
+    def extern_node_map(self) -> Dict[str, MegaExternNode]:
+        return {e.name: e for e in self.all_extern_nodes()}
+
+    def node_map(self) -> Dict[str, Any]:
+        return {n.node_id: n for n in self.all_nodes()}
 
     def topological_order(self) -> List[str]:
         """Deterministic Kahn topological sort (ties broken by declaration order)."""
-        order_idx = {n.node_id: i for i, n in enumerate(self.nodes)}
-        indeg: Dict[str, int] = {n.node_id: 0 for n in self.nodes}
-        adj: Dict[str, List[str]] = {n.node_id: [] for n in self.nodes}
+        combined = self.all_nodes()
+        order_idx = {n.node_id: i for i, n in enumerate(combined)}
+        indeg: Dict[str, int] = {n.node_id: 0 for n in combined}
+        adj: Dict[str, List[str]] = {n.node_id: [] for n in combined}
         for e in self.edges:
             if e.src_node not in adj or e.dst_node not in adj:
                 raise MegaIRValidationError(
@@ -652,7 +808,7 @@ class MegaGraph:
                 if indeg[nxt] == 0:
                     ready.append(nxt)
                     ready.sort(key=lambda x: order_idx[x])
-        if len(result) != len(self.nodes):
+        if len(result) != len(combined):
             raise MegaIRValidationError("Megakernel DAG contains a cycle")
         return result
 
@@ -666,7 +822,7 @@ class MegaGraph:
             raise MegaIRValidationError(f"Unsupported MegaGraph version {self.version} (expected {MEGA_IR_VERSION})")
         if not self.name:
             raise MegaIRValidationError("MegaGraph.name must be non-empty")
-        if not self.nodes:
+        if not self.nodes and not self.extern_nodes:
             raise MegaIRValidationError("MegaGraph must contain at least one node")
 
         bmap: Dict[str, MegaBuffer] = {}
@@ -688,30 +844,51 @@ class MegaGraph:
                     seen.add(cur)
                     cur = bmap[cur].alias_of
 
-        nmap: Dict[str, MegaNode] = {}
-        for n in self.nodes:
+        nmap: Dict[str, Union[MegaNode, MegaExternNode]] = {}
+        raw_nodes: List[Union[MegaNode, MegaExternNode]] = list(self.nodes) + list(self.extern_nodes)
+        for n in raw_nodes:
             if n.node_id in nmap:
                 raise MegaIRValidationError(f"Duplicate node_id {n.node_id!r}", node_id=n.node_id)
             nmap[n.node_id] = n
-            for pname, bind in n.input_bindings.items():
-                if bind.buffer not in bmap:
-                    raise MegaIRValidationError(
-                        f"Input param {pname!r} references unknown buffer {bind.buffer!r}",
-                        node_id=n.node_id,
-                    )
-            for pname, bind in n.output_bindings.items():
-                if bind.buffer not in bmap:
-                    raise MegaIRValidationError(
-                        f"Output param {pname!r} references unknown buffer {bind.buffer!r}",
-                        node_id=n.node_id,
-                    )
-                if not bmap[bind.buffer].is_writable:
-                    raise MegaIRValidationError(
-                        f"Output param {pname!r} attempts to write immutable buffer {bind.buffer!r} "
-                        f"(kind={bmap[bind.buffer].kind!r}, access_mode={bmap[bind.buffer].effective_access_mode!r}); "
-                        f"mark mutable=True or access_mode='read_write' explicitly to opt into in-place mutation",
-                        node_id=n.node_id,
-                    )
+            if isinstance(n, MegaExternNode):
+                for bname in n.all_read_buffers():
+                    if bname not in bmap:
+                        raise MegaIRValidationError(
+                            f"Extern input references unknown buffer {bname!r}",
+                            node_id=n.name,
+                        )
+                for bname in n.all_write_buffers():
+                    if bname not in bmap:
+                        raise MegaIRValidationError(
+                            f"Extern output references unknown buffer {bname!r}",
+                            node_id=n.name,
+                        )
+                    if not bmap[bname].is_writable:
+                        raise MegaIRValidationError(
+                            f"Extern output attempts to write immutable buffer {bname!r} "
+                            f"(kind={bmap[bname].kind!r}, access_mode={bmap[bname].effective_access_mode!r})",
+                            node_id=n.name,
+                        )
+            else:
+                for pname, bind in n.input_bindings.items():
+                    if bind.buffer not in bmap:
+                        raise MegaIRValidationError(
+                            f"Input param {pname!r} references unknown buffer {bind.buffer!r}",
+                            node_id=n.node_id,
+                        )
+                for pname, bind in n.output_bindings.items():
+                    if bind.buffer not in bmap:
+                        raise MegaIRValidationError(
+                            f"Output param {pname!r} references unknown buffer {bind.buffer!r}",
+                            node_id=n.node_id,
+                        )
+                    if not bmap[bind.buffer].is_writable:
+                        raise MegaIRValidationError(
+                            f"Output param {pname!r} attempts to write immutable buffer {bind.buffer!r} "
+                            f"(kind={bmap[bind.buffer].kind!r}, access_mode={bmap[bind.buffer].effective_access_mode!r}); "
+                            f"mark mutable=True or access_mode='read_write' explicitly to opt into in-place mutation",
+                            node_id=n.node_id,
+                        )
 
         edge_ids: Set[str] = set()
         for e in self.edges:
@@ -724,50 +901,84 @@ class MegaGraph:
                 raise MegaIRValidationError(f"Edge {e.edge_id!r} unknown dst_node {e.dst_node!r}")
             if e.buffer not in bmap:
                 raise MegaIRValidationError(f"Edge {e.edge_id!r} unknown buffer {e.buffer!r}")
-            src_writes = {
-                (b.buffer, b.version) for b in nmap[e.src_node].output_bindings.values()
-            }
-            src_reads = {
-                (b.buffer, b.version) for b in nmap[e.src_node].input_bindings.values()
-            }
-            dst_reads = {
-                (b.buffer, b.version) for b in nmap[e.dst_node].input_bindings.values()
-            }
-            dst_writes = {
-                (b.buffer, b.version) for b in nmap[e.dst_node].output_bindings.values()
-            }
+            src_n = nmap[e.src_node]
+            dst_n = nmap[e.dst_node]
+            src_is_ext = isinstance(src_n, MegaExternNode)
+            dst_is_ext = isinstance(dst_n, MegaExternNode)
+
+            if src_is_ext:
+                src_write_bufs = set(src_n.all_write_buffers())
+                src_read_bufs = set(src_n.all_read_buffers())
+                src_writes = {(b.buffer, b.version) for b in src_n.output_bindings.values()}
+                src_reads = {(b.buffer, b.version) for b in src_n.input_bindings.values()}
+            else:
+                src_writes = {(b.buffer, b.version) for b in src_n.output_bindings.values()}
+                src_reads = {(b.buffer, b.version) for b in src_n.input_bindings.values()}
+                src_write_bufs = {b for b, _ in src_writes}
+                src_read_bufs = {b for b, _ in src_reads}
+
+            if dst_is_ext:
+                dst_write_bufs = set(dst_n.all_write_buffers())
+                dst_read_bufs = set(dst_n.all_read_buffers())
+                dst_writes = {(b.buffer, b.version) for b in dst_n.output_bindings.values()}
+                dst_reads = {(b.buffer, b.version) for b in dst_n.input_bindings.values()}
+            else:
+                dst_reads = {(b.buffer, b.version) for b in dst_n.input_bindings.values()}
+                dst_writes = {(b.buffer, b.version) for b in dst_n.output_bindings.values()}
+                dst_read_bufs = {b for b, _ in dst_reads}
+                dst_write_bufs = {b for b, _ in dst_writes}
+
             if e.dep_kind == "raw":
-                if (e.buffer, e.version) not in src_writes:
+                src_ok = (e.buffer in src_write_bufs) if src_is_ext else ((e.buffer, e.version) in src_writes)
+                dst_ok = (e.buffer in dst_read_bufs) if dst_is_ext else ((e.buffer, e.version) in dst_reads)
+                if not src_ok:
                     raise MegaIRValidationError(
                         f"Edge {e.edge_id!r}: src {e.src_node!r} does not write ({e.buffer!r}, v{e.version})"
                     )
-                if (e.buffer, e.version) not in dst_reads:
+                if not dst_ok:
                     raise MegaIRValidationError(
                         f"Edge {e.edge_id!r}: dst {e.dst_node!r} does not read ({e.buffer!r}, v{e.version})"
                     )
             elif e.dep_kind == "war":
-                if (e.buffer, e.version) not in src_reads:
+                src_ok = (e.buffer in src_read_bufs) if src_is_ext else ((e.buffer, e.version) in src_reads)
+                dst_ok = (
+                    (e.buffer in dst_write_bufs)
+                    if dst_is_ext
+                    else any(b == e.buffer and v > e.version for (b, v) in dst_writes)
+                )
+                if not src_ok:
                     raise MegaIRValidationError(
                         f"WAR edge {e.edge_id!r}: src {e.src_node!r} does not read ({e.buffer!r}, v{e.version})"
                     )
-                if not any(b == e.buffer and v > e.version for (b, v) in dst_writes):
+                if not dst_ok:
                     raise MegaIRValidationError(
                         f"WAR edge {e.edge_id!r}: dst {e.dst_node!r} does not write ({e.buffer!r}, v>{e.version})"
                     )
             elif e.dep_kind == "waw":
-                if (e.buffer, e.version) not in src_writes:
+                src_ok = (e.buffer in src_write_bufs) if src_is_ext else ((e.buffer, e.version) in src_writes)
+                dst_ok = (
+                    (e.buffer in dst_write_bufs)
+                    if dst_is_ext
+                    else any(b == e.buffer and v > e.version for (b, v) in dst_writes)
+                )
+                if not src_ok:
                     raise MegaIRValidationError(
                         f"WAW edge {e.edge_id!r}: src {e.src_node!r} does not write ({e.buffer!r}, v{e.version})"
                     )
-                if not any(b == e.buffer and v > e.version for (b, v) in dst_writes):
+                if not dst_ok:
                     raise MegaIRValidationError(
                         f"WAW edge {e.edge_id!r}: dst {e.dst_node!r} does not write ({e.buffer!r}, v>{e.version})"
                     )
             if e.kind == "tile_local":
-                if nmap[e.src_node].grid_dims != nmap[e.dst_node].grid_dims:
+                if src_is_ext or dst_is_ext:
+                    raise MegaIRValidationError(
+                        f"tile_local edge {e.edge_id!r} cannot connect to MegaExternNode "
+                        f"({e.src_node!r} -> {e.dst_node!r}); use tile_dep"
+                    )
+                if src_n.grid_dims != dst_n.grid_dims:
                     raise MegaIRValidationError(
                         f"tile_local edge {e.edge_id!r} requires matching logical grid_dims: "
-                        f"{nmap[e.src_node].grid_dims} != {nmap[e.dst_node].grid_dims}"
+                        f"{src_n.grid_dims} != {dst_n.grid_dims}"
                     )
 
         # Acyclicity + topological order
@@ -775,7 +986,7 @@ class MegaGraph:
 
         # Reachability check for write-write exclusivity AND mutable-buffer RAW/WAR/WAW ordering (P2-12)
         writers: Dict[Tuple[str, int], List[Tuple[str, bool]]] = {}
-        for n in self.nodes:
+        for n in self.all_bean_nodes():
             for bind in n.output_bindings.values():
                 writers.setdefault((bind.buffer, bind.version), []).append((n.node_id, bind.is_atomic))
         for (buf_name, ver), wlist in writers.items():
@@ -913,10 +1124,11 @@ class MegaGraph:
                             )
 
         # Compute DAG reachability for mutable-buffer version-transition ordering check (P2-12)
-        adj_dag: Dict[str, List[str]] = {n.node_id: [] for n in self.nodes}
+        combined_nodes = self.all_nodes()
+        adj_dag: Dict[str, List[str]] = {n.node_id: [] for n in combined_nodes}
         for e in self.edges:
             adj_dag[e.src_node].append(e.dst_node)
-        reach_dag: Dict[str, Set[str]] = {n.node_id: set() for n in self.nodes}
+        reach_dag: Dict[str, Set[str]] = {n.node_id: set() for n in combined_nodes}
         for u in reversed(topo):
             ru = reach_dag[u]
             for v in adj_dag[u]:
@@ -925,7 +1137,7 @@ class MegaGraph:
 
         buf_writers: Dict[str, List[Tuple[str, int, bool]]] = {}
         buf_readers: Dict[str, List[Tuple[str, int]]] = {}
-        for n in self.nodes:
+        for n in self.all_bean_nodes():
             for bind in n.output_bindings.values():
                 buf_writers.setdefault(bind.buffer, []).append((n.node_id, bind.version, bind.is_atomic))
             for bind in n.input_bindings.values():
@@ -985,7 +1197,7 @@ class MegaGraph:
     def unique_op_nodes(self) -> Dict[str, MegaNode]:
         """Map unique `op_name` -> representative `MegaNode` (deduplicating tile codegen)."""
         out: Dict[str, MegaNode] = {}
-        for n in self.nodes:
+        for n in self.all_bean_nodes():
             if n.op_name not in out:
                 out[n.op_name] = n
             else:
@@ -1010,6 +1222,8 @@ class MegaGraph:
         }
         if self.param_table_loops:
             d["param_table_loops"] = [pt.to_dict() for pt in self.param_table_loops]
+        if self.extern_nodes:
+            d["extern_nodes"] = [e.to_dict() for e in self.extern_nodes]
         return d
 
     def to_json(self, *, indent: Optional[int] = 2) -> str:
@@ -1022,16 +1236,23 @@ class MegaGraph:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MegaGraph":
+        parsed_nodes: List[Union[MegaNode, MegaExternNode]] = []
+        for n in d.get("nodes", []):
+            if "extern_kind" in n:
+                parsed_nodes.append(MegaExternNode.from_dict(n))
+            else:
+                parsed_nodes.append(MegaNode.from_dict(n))
         return cls(
             name=str(d["name"]),
             buffers=[MegaBuffer.from_dict(b) for b in d.get("buffers", [])],
-            nodes=[MegaNode.from_dict(n) for n in d.get("nodes", [])],
+            nodes=parsed_nodes,
             edges=[MegaEdge.from_dict(e) for e in d.get("edges", [])],
             dim_args=tuple(str(x) for x in d.get("dim_args", ())),
             layer_loops=[MegaLayerLoop.from_dict(lp) for lp in d.get("layer_loops", [])],
             param_table_loops=[MegaParamTableLoop.from_dict(pt) for pt in d.get("param_table_loops", [])],
             version=int(d.get("version", MEGA_IR_VERSION)),
             metadata=dict(d.get("metadata", {})),
+            extern_nodes=[MegaExternNode.from_dict(e) for e in d.get("extern_nodes", [])],
         )
 
     @classmethod

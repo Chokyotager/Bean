@@ -28,7 +28,15 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from bean_lean_runner import find_lean_dir, run_lean
-from bean_mega_ir import MegaBuffer, MegaEdge, MegaGraph, MegaLayerLoop, MegaNode, MegaParamTableLoop
+from bean_mega_ir import (
+    MegaBuffer,
+    MegaEdge,
+    MegaExternNode,
+    MegaGraph,
+    MegaLayerLoop,
+    MegaNode,
+    MegaParamTableLoop,
+)
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -5001,4 +5009,581 @@ def verify_mega_end_to_end_strict(
         errors=errors,
         lean_stdout=lean_res.lean_stdout,
         lean_stderr=lean_res.lean_stderr,
+    )
+
+
+# ============================================================================
+# P3-10: Hybrid MegaExternNode & Unified-Arena Strict Verifier
+# ============================================================================
+
+
+@dataclass
+class MegaHybridVerifyResult:
+    """Authoritative fail-closed verification result for hybrid Bean + Extern CUDA-Graph plans."""
+
+    passed: bool
+    cert_tier: str
+    extern_nodes_assumed_abi: Tuple[str, ...]
+    segment_results: Dict[str, Any]
+    arena_aliasing_free: bool
+    alignment_256b_ok: bool
+    acyclicity_ok: bool
+    reference_equiv_checked: bool
+    errors: Tuple[str, ...]
+    warnings: Tuple[str, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "cert_tier": self.cert_tier,
+            "extern_nodes_assumed_abi": list(self.extern_nodes_assumed_abi),
+            "segment_results": dict(self.segment_results),
+            "arena_aliasing_free": self.arena_aliasing_free,
+            "alignment_256b_ok": self.alignment_256b_ok,
+            "acyclicity_ok": self.acyclicity_ok,
+            "reference_equiv_checked": self.reference_equiv_checked,
+            "errors": list(self.errors),
+            "warnings": list(self.warnings),
+        }
+
+
+def _hybrid_intervals_overlap(a: Tuple[int, int], b: Tuple[int, int]) -> bool:
+    return not (a[1] < b[0] or b[1] < a[0])
+
+
+def _execute_plan_order_reference_cpu(
+    graph: MegaGraph,
+    plan: Any,
+    inputs: Dict[str, Any],
+    dims: Dict[str, int],
+) -> Dict[str, Any]:
+    """Execute `graph` strictly in `plan.segments` order on CPU (proving hoisting/partitioning equivalence)."""
+    from bean_interp import interpret_bean
+    from bean_mega_emit import (
+        _eval_dim_val,
+        _flatten_buffer_values,
+        _load_node_program,
+        _resolve_extern_fallback_tp,
+    )
+    from bean_typecheck import typecheck_program
+
+    nmap = graph.node_map()
+    bmap = graph.buffer_map()
+    env_bufs: Dict[str, Any] = {}
+    layer_array_inputs: Dict[str, List[List[Any]]] = {}
+    for bname, val in inputs.items():
+        if bname in bmap and bmap[bname].is_layer_array:
+            layer_array_inputs[bname] = [_flatten_buffer_values(lv) for lv in val]
+        else:
+            env_bufs[bname] = _flatten_buffer_values(val)
+
+    def _exec_plan_node(nid: str, layer_idx: Optional[int]) -> None:
+        node = nmap[nid]
+        if isinstance(node, MegaNode):
+            prog = _load_node_program(node)
+            tp = typecheck_program(prog)
+            node_dims = {k: int(v) for k, v in dims.items()}
+            for k_d, v_d in node.dim_bindings.items():
+                node_dims[k_d] = _eval_dim_val(v_d, dims)
+            node_in: Dict[str, Any] = {}
+            for pname, bind in node.input_bindings.items():
+                if bind.buffer in layer_array_inputs and layer_idx is not None:
+                    node_in[pname] = list(layer_array_inputs[bind.buffer][layer_idx])
+                else:
+                    node_in[pname] = list(env_bufs[bind.buffer])
+            for sname, sval in node.scalar_bindings.items():
+                node_in[sname] = _eval_dim_val(sval, dims) if isinstance(sval, (int, str)) else sval
+            outs = interpret_bean(tp, node_in, node_dims)
+            for pname, bind in node.output_bindings.items():
+                if bind.buffer in layer_array_inputs and layer_idx is not None:
+                    layer_array_inputs[bind.buffer][layer_idx] = list(outs[pname])
+                else:
+                    env_bufs[bind.buffer] = list(outs[pname])
+        else:
+            assert isinstance(node, MegaExternNode)
+            tp, _ = _resolve_extern_fallback_tp(node)
+            prog = tp.program
+            node_dims = {k: int(v) for k, v in dims.items()}
+            for k_c, v_c in node.c_symbol_or_desc.items():
+                if isinstance(v_c, int) and not isinstance(v_c, bool):
+                    node_dims.setdefault(k_c, int(v_c))
+                elif isinstance(v_c, str) and v_c in dims:
+                    node_dims.setdefault(k_c, int(dims[v_c]))
+            for k_d, v_d in node.dim_bindings.items():
+                node_dims[k_d] = _eval_dim_val(v_d, dims)
+            if node.input_bindings:
+                node_in = {
+                    pname: (
+                        list(layer_array_inputs[bind.buffer][layer_idx])
+                        if (bind.buffer in layer_array_inputs and layer_idx is not None)
+                        else list(env_bufs[bind.buffer])
+                    )
+                    for pname, bind in node.input_bindings.items()
+                }
+            else:
+                node_in = {
+                    p.name: (
+                        list(layer_array_inputs[bname][layer_idx])
+                        if (bname in layer_array_inputs and layer_idx is not None)
+                        else list(env_bufs[bname])
+                    )
+                    for p, bname in zip(prog.inputs, node.inputs)
+                }
+            outs = interpret_bean(tp, node_in, node_dims)
+            if node.output_bindings:
+                for pname, bind in node.output_bindings.items():
+                    env_bufs[bind.buffer] = list(outs[pname])
+            else:
+                for p, bname in zip(prog.outputs, node.outputs):
+                    env_bufs[bname] = list(outs[p.name])
+
+    loop_by_nid: Dict[str, MegaLayerLoop] = {}
+    for lp in graph.layer_loops:
+        for bnid in lp.body_node_ids:
+            loop_by_nid[bnid] = lp
+
+    plan_nids: List[str] = [nid for seg in plan.segments for nid in seg.node_ids]
+    executed_loops: Set[str] = set()
+    for nid in plan_nids:
+        if nid in loop_by_nid:
+            lp = loop_by_nid[nid]
+            if lp.loop_id in executed_loops:
+                continue
+            executed_loops.add(lp.loop_id)
+            n_layers = max(1, _eval_dim_val(lp.num_layers_dim, dims))
+            body_set = set(lp.body_node_ids)
+            ordered_body = [x for x in plan_nids if x in body_set]
+            for layer_i in range(n_layers):
+                for bnid in ordered_body:
+                    _exec_plan_node(bnid, layer_i)
+        else:
+            _exec_plan_node(nid, None)
+    return env_bufs
+
+
+def verify_mega_hybrid_strict(
+    graph: MegaGraph,
+    hybrid_emit: Any,
+    dims: Dict[str, int],
+    envelope: Optional[Any] = None,
+    *,
+    verify_tiles_strict_v1: bool = True,
+    run_ptxas: bool = False,
+    sample_inputs: Optional[Dict[str, Any]] = None,
+) -> MegaHybridVerifyResult:
+    """Authoritative, fail-closed verifier for hybrid Bean + `MegaExternNode` CUDA-Graph plans (P3-10).
+
+    Explicitly enforces formal trust boundaries:
+      - NEVER claims `target_validator_v1` when any `MegaExternNode` is present; records
+        `cert_tier = "extern_assumed_abi"` and `extern_nodes_assumed_abi = tuple(...)`.
+      - Independently verifies DAG acyclicity & segment convexity against `graph`.
+      - Independently recomputes cross-segment buffer liveness & sizes and verifies ZERO
+        cross-segment arena aliasing (including extern workspaces!) + strict 256B alignment.
+      - Runs per-segment `strict_v1` tile verification on every Bean `MegaNode` across all
+        Bean segments when `verify_tiles_strict_v1=True`.
+      - Verifies differential CPU equivalence against `reference_all_bean` when `sample_inputs`
+        is supplied and all extern nodes provide `fallback_bean_spec`.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import math
+    from bean_mega_emit import (
+        _lower_unique_ops,
+        build_reference_all_bean_graph,
+        build_segment_subgraph,
+        execute_mega_hybrid_reference_cpu,
+    )
+    from bean_mega_plan import (
+        HYBRID_ARENA_ALIGNMENT_BYTES,
+        _is_hybrid_arena_buffer,
+        _node_read_write_buffers,
+        build_hybrid_dependency_dag,
+    )
+    from bean_sched import MegaEnvelope
+    from bean_verify_strict import verify_ml_strict
+
+    errors: List[str] = []
+    warnings: List[str] = []
+    segment_results: Dict[str, Any] = {}
+    extern_nodes = graph.all_extern_nodes()
+    extern_assumed = tuple(e.name for e in extern_nodes)
+    plan = hybrid_emit.plan
+    eff_env = envelope if envelope is not None else MegaEnvelope.for_arch("sm_86")
+    arch = str(getattr(eff_env, "arch", "sm_86") or "sm_86")
+
+    # 1. Independently verify DAG acyclicity, completeness, and convex segment ordering
+    acyclicity_ok = True
+    try:
+        graph.validate()
+        _topo, adj, _preds, _decl = build_hybrid_dependency_dag(graph)
+    except Exception as exc:
+        acyclicity_ok = False
+        errors.append(f"Hybrid DAG validation/acyclicity failed: {exc}")
+        adj = {}
+
+    nmap = graph.node_map()
+    bmap = graph.buffer_map()
+    expected_node_ids = {n.node_id for n in graph.all_nodes()}
+    node_loc: Dict[str, Tuple[int, int]] = {}
+    seen_seg_ids: Set[str] = set()
+
+    for seg_i, seg in enumerate(plan.segments):
+        if seg.segment_id in seen_seg_ids:
+            acyclicity_ok = False
+            errors.append(f"Duplicate segment_id {seg.segment_id!r} in hybrid plan")
+        seen_seg_ids.add(seg.segment_id)
+        if not seg.node_ids:
+            acyclicity_ok = False
+            errors.append(f"Empty segment {seg.segment_id!r} in hybrid plan")
+        if seg.kind == "extern":
+            if len(seg.node_ids) != 1 or seg.node_ids[0] not in nmap or not isinstance(nmap[seg.node_ids[0]], MegaExternNode):
+                acyclicity_ok = False
+                errors.append(f"Extern segment {seg.segment_id!r} must reference exactly one MegaExternNode")
+        elif seg.kind == "bean_segment":
+            for nid in seg.node_ids:
+                if nid not in nmap or not isinstance(nmap[nid], MegaNode):
+                    acyclicity_ok = False
+                    errors.append(f"Bean segment {seg.segment_id!r} contains non-Bean node {nid!r}")
+        else:
+            acyclicity_ok = False
+            errors.append(f"Unknown segment kind {seg.kind!r} on {seg.segment_id!r}")
+
+        for pos_i, nid in enumerate(seg.node_ids):
+            if nid in node_loc:
+                acyclicity_ok = False
+                errors.append(f"Node {nid!r} appears in multiple hybrid segments")
+            node_loc[nid] = (seg_i, pos_i)
+
+    missing_nodes = sorted(expected_node_ids - set(node_loc.keys()))
+    extra_nodes = sorted(set(node_loc.keys()) - expected_node_ids)
+    if missing_nodes:
+        acyclicity_ok = False
+        errors.append(f"Hybrid plan missing node(s): {missing_nodes}")
+    if extra_nodes:
+        acyclicity_ok = False
+        errors.append(f"Hybrid plan contains unknown node(s): {extra_nodes}")
+
+    if acyclicity_ok:
+        for u, succs in adj.items():
+            su, pu = node_loc[u]
+            for v in succs:
+                sv, pv = node_loc[v]
+                if su > sv:
+                    acyclicity_ok = False
+                    errors.append(
+                        f"Topological order violation across segments: edge {u!r} (seg {su}) -> {v!r} (seg {sv})"
+                    )
+                elif su == sv and pu >= pv:
+                    acyclicity_ok = False
+                    errors.append(
+                        f"Intra-segment topological order violation in seg {su}: edge {u!r} (pos {pu}) -> {v!r} (pos {pv})"
+                    )
+
+    # 2. Independently verify 256B alignment and ZERO cross-segment arena aliasing
+    alignment_256b_ok = True
+    arena_aliasing_free = True
+    req_align = HYBRID_ARENA_ALIGNMENT_BYTES
+
+    if int(plan.alignment_bytes) < req_align or (int(plan.alignment_bytes) % req_align) != 0:
+        alignment_256b_ok = False
+        errors.append(f"Hybrid plan alignment_bytes={plan.alignment_bytes} is not a multiple of {req_align}")
+    if int(plan.total_arena_bytes) < 0 or (int(plan.total_arena_bytes) % req_align) != 0:
+        alignment_256b_ok = False
+        errors.append(f"Hybrid plan total_arena_bytes={plan.total_arena_bytes} is not 256-byte aligned")
+
+    # Independently recompute true cross-segment liveness intervals directly from graph + plan.segments
+    indep_first: Dict[str, int] = {}
+    indep_last: Dict[str, int] = {}
+
+    def _indep_touch(bn: str, st: int) -> None:
+        if bn not in indep_first or st < indep_first[bn]:
+            indep_first[bn] = st
+        if bn not in indep_last or st > indep_last[bn]:
+            indep_last[bn] = st
+
+    for seg_i, seg in enumerate(plan.segments):
+        for nid in seg.node_ids:
+            if nid not in nmap:
+                continue
+            rs, ws, _, _ = _node_read_write_buffers(nmap[nid])
+            for bn in rs:
+                _indep_touch(bn, seg_i)
+            for bn in ws:
+                _indep_touch(bn, seg_i)
+
+    # Extend independently for MegaLayerLoops
+    for lp in graph.layer_loops:
+        lp_steps = [node_loc[nid][0] for nid in lp.body_node_ids if nid in node_loc]
+        if not lp_steps:
+            continue
+        lo_lp, hi_lp = min(lp_steps), max(lp_steps)
+        for cname in (lp.carried_in_buffer, lp.carried_out_buffer):
+            if cname is not None:
+                _indep_touch(cname, lo_lp)
+                _indep_touch(cname, hi_lp)
+        for sname in lp.layer_state_buffers:
+            _indep_touch(sname, lo_lp)
+            _indep_touch(sname, hi_lp)
+
+    # Verify every arena-eligible used buffer is accounted for in plan.buffer_offsets
+    max_step = max(0, len(plan.segments) - 1)
+    for b in graph.buffers:
+        if _is_hybrid_arena_buffer(b) and b.name in indep_first:
+            if b.name not in plan.buffer_offsets:
+                arena_aliasing_free = False
+                errors.append(f"Arena-eligible intermediate buffer {b.name!r} missing from plan.buffer_offsets")
+
+    # Collect ALL arena allocations (buffers + extern workspaces) with independent sizes & intervals
+    # Tuple: (kind, name, off, end, (lo_step, hi_step))
+    arena_slices: List[Tuple[str, str, int, int, Tuple[int, int]]] = []
+    for bname, off in sorted(plan.buffer_offsets.items()):
+        off_i = int(off)
+        if off_i < 0 or (off_i % req_align) != 0:
+            alignment_256b_ok = False
+            errors.append(f"Buffer {bname!r} offset {off_i} is not 256-byte aligned")
+        if bname in bmap:
+            actual_sz = max(1, bmap[bname].num_bytes_concrete(dims))
+        else:
+            actual_sz = max(1, int(plan.buffer_sizes.get(bname, 1)))
+            errors.append(f"plan.buffer_offsets references unknown buffer {bname!r}")
+        plan_sz = int(plan.buffer_sizes.get(bname, actual_sz))
+        if plan_sz < actual_sz:
+            arena_aliasing_free = False
+            errors.append(
+                f"Buffer {bname!r} planned size {plan_sz} B < concrete size {actual_sz} B"
+            )
+        eff_sz = max(actual_sz, plan_sz)
+        if off_i + eff_sz > int(plan.total_arena_bytes):
+            arena_aliasing_free = False
+            errors.append(
+                f"Buffer {bname!r} slice [{off_i}, {off_i + eff_sz}) exceeds total_arena_bytes={plan.total_arena_bytes}"
+            )
+        indep_lt = (indep_first[bname], indep_last[bname]) if bname in indep_first else (0, max_step)
+        plan_lt = plan.buffer_liveness.get(bname, indep_lt)
+        # Union of independent liveness and declared liveness (fail closed if plan narrowed true liveness!)
+        eff_lt = (min(indep_lt[0], plan_lt[0]), max(indep_lt[1], plan_lt[1]))
+        arena_slices.append(("buffer", bname, off_i, off_i + eff_sz, eff_lt))
+
+    for seg_i, seg in enumerate(plan.segments):
+        if seg.kind != "extern":
+            continue
+        en = nmap.get(seg.node_ids[0]) if seg.node_ids else None
+        if not isinstance(en, MegaExternNode):
+            continue
+        req_ws = int(en.workspace_bytes)
+        if req_ws > 0:
+            if en.name not in plan.workspace_offsets:
+                arena_aliasing_free = False
+                errors.append(f"Extern {en.name!r} requires {req_ws} B workspace but is missing from plan.workspace_offsets")
+                continue
+            ws_off = int(plan.workspace_offsets[en.name])
+            if seg.workspace_offset is not None and int(seg.workspace_offset) != ws_off:
+                arena_aliasing_free = False
+                errors.append(
+                    f"Extern {en.name!r} segment.workspace_offset={seg.workspace_offset} != plan.workspace_offsets[{en.name!r}]={ws_off}"
+                )
+            if ws_off < 0 or (ws_off % req_align) != 0:
+                alignment_256b_ok = False
+                errors.append(f"Extern {en.name!r} workspace offset {ws_off} is not 256-byte aligned")
+            if ws_off + req_ws > int(plan.total_arena_bytes):
+                arena_aliasing_free = False
+                errors.append(
+                    f"Extern {en.name!r} workspace [{ws_off}, {ws_off + req_ws}) exceeds total_arena_bytes={plan.total_arena_bytes}"
+                )
+            arena_slices.append(("workspace", en.name, ws_off, ws_off + req_ws, (seg_i, seg_i)))
+
+    # Exhaustive O(N^2) pairwise cross-segment overlap check across ALL buffers and extern workspaces
+    for i in range(len(arena_slices)):
+        ik, iname, ioff, iend, ilt = arena_slices[i]
+        for j in range(i + 1, len(arena_slices)):
+            jk, jname, joff, jend, jlt = arena_slices[j]
+            if _hybrid_intervals_overlap(ilt, jlt):
+                if ioff < jend and joff < iend:
+                    arena_aliasing_free = False
+                    errors.append(
+                        f"Cross-segment arena aliasing detected: {ik} {iname!r} [{ioff}, {iend}) "
+                        f"liveness={ilt} overlaps {jk} {jname!r} [{joff}, {jend}) liveness={jlt}"
+                    )
+
+    # Structural check on emitted CUDA-Graph host harness
+    harness = str(getattr(hybrid_emit, "host_harness_cpp", "") or "")
+    if not harness:
+        errors.append("Missing host_harness_cpp in MegaHybridEmitResult")
+    else:
+        for req_tok in ("cudaStreamBeginCapture", "cudaStreamEndCapture", "cudaGraphInstantiate", "cudaGraphLaunch"):
+            if req_tok not in harness:
+                errors.append(f"Host harness missing required CUDA-Graph API call {req_tok!r}")
+
+    # 3. Per-segment strict_v1 tile verification across all Bean segments
+    all_segments_passed = True
+    for seg in plan.segments:
+        if seg.kind != "bean_segment":
+            continue
+        sid = seg.segment_id
+        seg_cu = hybrid_emit.segment_cu_sources.get(sid)
+        if not seg_cu:
+            all_segments_passed = False
+            errors.append(f"Missing emitted CUDA source for Bean segment {sid!r}")
+            segment_results[sid] = {"passed": False, "error": "missing segment_cu_source"}
+            continue
+
+        try:
+            sgraph = build_segment_subgraph(graph, seg)
+            tile_modules, _exp_srcs, _t_contracts, _t_fps = _lower_unique_ops(sgraph, eff_env, arch=arch)
+            unique_ops = sgraph.unique_op_nodes()
+        except Exception as exc:
+            all_segments_passed = False
+            errors.append(f"Segment {sid!r} lowering/subgraph reconstruction failed: {exc}")
+            segment_results[sid] = {"passed": False, "error": str(exc)}
+            continue
+
+        audit = audit_emitted_mega_cuda(seg_cu, sorted(unique_ops.keys()))
+        seg_errs: List[str] = list(audit.issues)
+        per_tile_strict: Dict[str, bool] = {}
+
+        if verify_tiles_strict_v1:
+            def _check_tile(op_name: str) -> Tuple[str, bool, str]:
+                prog, km = tile_modules[op_name]
+                recon_cu, _bsha, t_iss = reconstruct_standalone_from_extracted_tile(seg_cu, op_name, km)
+                if recon_cu is None or t_iss:
+                    return op_name, False, "; ".join(t_iss) or "tile extraction failed"
+                res = verify_ml_strict(prog, km, recon_cu, kernel_name=op_name)
+                return op_name, bool(res.ok), str(res.error or "")
+
+            with ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_ops)))) as pool:
+                for op_name, ok, err in pool.map(_check_tile, sorted(unique_ops.keys())):
+                    per_tile_strict[op_name] = ok
+                    if not ok:
+                        seg_errs.append(f"Segment {sid!r} tile {op_name!r} failed strict_v1: {err[:240]}")
+        else:
+            for op_name in sorted(unique_ops.keys()):
+                per_tile_strict[op_name] = False
+            warnings.append(f"Segment {sid!r}: per-tile strict_v1 skipped (verify_tiles_strict_v1=False)")
+
+        ptx_info: Optional[Dict[str, Any]] = None
+        if run_ptxas:
+            kname = f"bean_mega_{sid}_kernel"
+            ptx = inspect_cuda_ptxas_resources(seg_cu, kname, arch=arch)
+            ptx_info = ptx.to_dict()
+            if not ptx.compiled:
+                seg_errs.append(f"Segment {sid!r} nvcc ptxas failed: {ptx.error[:240]}")
+            elif bool(getattr(eff_env, "zero_spill", True)) and ptx.total_device_spill_bytes > 0:
+                seg_errs.append(
+                    f"Segment {sid!r} ptxas detected {ptx.total_device_spill_bytes} B spills"
+                )
+
+        seg_ok = (
+            audit.ok
+            and (len(seg_errs) == 0)
+            and (all(per_tile_strict.values()) if verify_tiles_strict_v1 else True)
+        )
+        if not seg_ok:
+            all_segments_passed = False
+            errors.extend(seg_errs)
+        segment_results[sid] = {
+            "passed": seg_ok,
+            "node_ids": list(seg.node_ids),
+            "per_tile_strict_v1": per_tile_strict,
+            "audit_ok": audit.ok,
+            "ptxas": ptx_info,
+            "errors": seg_errs,
+        }
+
+    # 4. Differential equivalence check against reference_all_bean when sample_inputs provided
+    reference_equiv_checked = False
+    if sample_inputs is not None:
+        missing_fb = [en.name for en in extern_nodes if en.fallback_bean_spec is None]
+        if missing_fb:
+            warnings.append(
+                f"Skipped reference_all_bean differential check: extern node(s) {missing_fb} lack fallback_bean_spec"
+            )
+        else:
+            try:
+                hybrid_cpu = execute_mega_hybrid_reference_cpu(graph, sample_inputs, dims)
+                plan_cpu = _execute_plan_order_reference_cpu(graph, plan, sample_inputs, dims)
+                # Build/run pure-Bean reference graph whenever all fallbacks are source strings
+                ref_cpu: Optional[Dict[str, Any]] = None
+                if all(isinstance(en.fallback_bean_spec, str) for en in extern_nodes):
+                    ref_graph = build_reference_all_bean_graph(graph, dims)
+                    ref_cpu = execute_mega_hybrid_reference_cpu(ref_graph, sample_inputs, dims)
+                if getattr(hybrid_emit, "reference_all_bean_graph", None) is not None:
+                    emitted_ref_cpu = execute_mega_hybrid_reference_cpu(
+                        hybrid_emit.reference_all_bean_graph, sample_inputs, dims
+                    )
+                else:
+                    emitted_ref_cpu = None
+
+                # Determine buffers to compare (outputs + written caller buffers)
+                cmp_bufs: Set[str] = {b.name for b in graph.buffers if b.kind == "output"}
+                if not cmp_bufs:
+                    for n in graph.all_nodes():
+                        _, ws, _, _ = _node_read_write_buffers(n)
+                        cmp_bufs.update(ws)
+
+                def _compare_maps(label: str, lhs: Dict[str, Any], rhs: Dict[str, Any]) -> None:
+                    for bn in sorted(cmp_bufs):
+                        if bn not in lhs or bn not in rhs:
+                            errors.append(f"Differential check ({label}) missing output buffer {bn!r}")
+                            continue
+                        la, lb = lhs[bn], rhs[bn]
+                        if len(la) != len(lb):
+                            errors.append(
+                                f"Differential check ({label}) length mismatch on {bn!r}: {len(la)} != {len(lb)}"
+                            )
+                            continue
+                        max_diff = 0.0
+                        for idx_v, (va, vb) in enumerate(zip(la, lb)):
+                            fa, fb = float(va), float(vb)
+                            if not (math.isfinite(fa) and math.isfinite(fb)):
+                                errors.append(f"Differential check ({label}) non-finite value on {bn!r}[{idx_v}]")
+                                break
+                            diff = abs(fa - fb)
+                            tol = 1e-5 + 1e-5 * max(abs(fa), abs(fb))
+                            if diff > tol:
+                                max_diff = max(max_diff, diff)
+                        if max_diff > 0.0:
+                            errors.append(
+                                f"Differential check ({label}) value mismatch on {bn!r}: max_diff={max_diff:.3e}"
+                            )
+
+                _compare_maps("plan_order_vs_hybrid_cpu", plan_cpu, hybrid_cpu)
+                if ref_cpu is not None:
+                    _compare_maps("reference_all_bean_vs_hybrid_cpu", ref_cpu, hybrid_cpu)
+                if emitted_ref_cpu is not None:
+                    _compare_maps("emitted_reference_all_bean_vs_hybrid_cpu", emitted_ref_cpu, hybrid_cpu)
+                reference_equiv_checked = True
+            except Exception as exc:
+                errors.append(f"Differential reference_all_bean check failed: {exc}")
+
+    # 5. Explicit formal trust boundary: NEVER claim target_validator_v1 when extern nodes exist!
+    if extern_assumed:
+        cert_tier = "extern_assumed_abi"
+        warnings.append(
+            f"Explicit trust boundary: extern node(s) {list(extern_assumed)} are certified under "
+            f"cert_tier='extern_assumed_abi' (NOT target_validator_v1)"
+        )
+    else:
+        cert_tier = (
+            "target_validator_v1"
+            if (verify_tiles_strict_v1 and all_segments_passed)
+            else "structural_only"
+        )
+
+    passed = (
+        (len(errors) == 0)
+        and acyclicity_ok
+        and arena_aliasing_free
+        and alignment_256b_ok
+        and all_segments_passed
+    )
+    return MegaHybridVerifyResult(
+        passed=passed,
+        cert_tier=cert_tier,
+        extern_nodes_assumed_abi=extern_assumed,
+        segment_results=segment_results,
+        arena_aliasing_free=arena_aliasing_free,
+        alignment_256b_ok=alignment_256b_ok,
+        acyclicity_ok=acyclicity_ok,
+        reference_equiv_checked=reference_equiv_checked,
+        errors=tuple(errors),
+        warnings=tuple(warnings),
     )
