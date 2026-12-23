@@ -571,12 +571,44 @@ class TestV05PhaseBCliAndLeanCuTeLayout(unittest.TestCase):
             self.assertTrue((Path(td) / "bf16_linear_gelu_pallas.py").exists())
             self.assertTrue((Path(td) / "bf16_linear_gelu_triton.py").exists())
             manifest = json.loads((Path(td) / "bf16_linear_gelu_manifest.json").read_text(encoding="utf-8"))
-            for tgt in ("cute", "pallas", "triton"):
+            for tgt in ("pallas", "triton"):
                 sv = manifest["targets"][tgt]["strict_verify"]
                 self.assertEqual(sv["cert_tier"], "structural_dsl_v1")
                 self.assertNotEqual(sv["cert_tier"], "target_validator_v1")
                 self.assertTrue(sv["passed"])
-            self.assertTrue(manifest["targets"]["cute"]["strict_verify"]["lean_layout_verified"])
+            sv_cute = manifest["targets"]["cute"]["strict_verify"]
+            self.assertEqual(sv_cute["cert_tier"], "structural_dsl_v1+cute_layout_lean_v1")
+            self.assertNotEqual(sv_cute["cert_tier"], "target_validator_v1")
+            self.assertTrue(sv_cute["passed"])
+            self.assertTrue(sv_cute["lean_layout_verified"])
+
+            # 2b. Fail-closed CLI check: strip `lake` from PATH and point BEAN_LEAN_DIR to an empty dir -> MUST fail!
+            with tempfile.TemporaryDirectory() as td_nolean, tempfile.TemporaryDirectory() as td_out_fail:
+                env_no_lean = dict(os.environ)
+                env_no_lean["PATH"] = "/usr/bin:/bin"
+                env_no_lean["BEAN_LEAN_DIR"] = td_nolean
+                r_no_lean = subprocess.run(
+                    [
+                        sys.executable, beanc, "compile", spec_file,
+                        "--targets", "cute",
+                        "--verify-strict", "--allow-structural-dsl-cert",
+                        "--out-dir", td_out_fail,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env_no_lean,
+                )
+                self.assertNotEqual(
+                    r_no_lean.returncode,
+                    0,
+                    f"beanc --targets cute --verify-strict --allow-structural-dsl-cert MUST fail closed when lake/Lean is missing!\nstdout={r_no_lean.stdout}\nstderr={r_no_lean.stderr}",
+                )
+                self.assertIn("BEAN_LEAN_DIR", r_no_lean.stderr)
+                self.assertIn("lake", r_no_lean.stderr)
+                self.assertFalse(
+                    (Path(td_out_fail) / "bf16_linear_gelu_cute.py").exists(),
+                    "Fail-closed CLI must NOT write cute output file when Lean verification did not complete",
+                )
 
             # 3. `beanc decompile --to cute` and `--to pallas`
             for to_tgt, marker in [("cute", "@cute.kernel"), ("pallas", "pl.pallas_call(")]:

@@ -1349,7 +1349,10 @@ def export_cuh_bundle(
         "#include <hip/hip_runtime.h>" if is_rocm else "#include <cuda_runtime.h>",
         "#endif",
         "",
+        "#ifndef BEAN_CUDA_DEVICE_HELPERS_DEFINED",
+        "#define BEAN_CUDA_DEVICE_HELPERS_DEFINED",
         header_helpers.strip(),
+        "#endif // BEAN_CUDA_DEVICE_HELPERS_DEFINED",
         "",
         _BEAN_DTYPE_ITEMSIZE_CPP,
         "",
@@ -1578,7 +1581,10 @@ def export_so_bundle(
         "#include <cstddef>",
         "#include <cstdint>",
         "",
+        "#ifndef BEAN_CUDA_DEVICE_HELPERS_DEFINED",
+        "#define BEAN_CUDA_DEVICE_HELPERS_DEFINED",
         header_helpers.strip(),
+        "#endif // BEAN_CUDA_DEVICE_HELPERS_DEFINED",
         "",
         _BEAN_DTYPE_ITEMSIZE_CPP,
         "",
@@ -2026,6 +2032,7 @@ def _torch_schema_dtype_comment(dt: str) -> str:
         "i8": "at::kChar",
         "u8": "at::kByte",
         "i4x2": "at::kByte",
+        "f4e2m1x2": "at::kByte",
         "i32": "at::kInt",
     }.get(dt, "at::kFloat")
 
@@ -2086,6 +2093,11 @@ def export_cpp_torch_extension(
     c_select_sym = f"bean_{bname}_select_variant"
     c_abi_dispatch_sym = f"bean_{bname}_dispatch_abi"
     has_hybrid = (hybrid_plan is not None) or (hybrid_emit is not None)
+    if hybrid_plan is not None and hybrid_emit is None:
+        raise BeanCompileError(
+            "export_cpp_torch_extension requires `hybrid_emit` (from emit_mega_hybrid_cuda) "
+            "whenever `hybrid_plan` is supplied; refusing to emit a no-op hybrid launcher stub."
+        )
     if hybrid_plan is None and hybrid_emit is not None:
         hybrid_plan = getattr(hybrid_emit, "plan", None)
 
@@ -2134,6 +2146,8 @@ def export_cpp_torch_extension(
         "    int num_params,",
         "    const size_t* param_nbytes,",
         "    void** args,",
+        "    const int* dims,",
+        "    int num_dims,",
         "    void* stream_ptr);",
     ])
 
@@ -2171,7 +2185,71 @@ def export_cpp_torch_extension(
         )
         cuh_embedded = f'#include "{cuh_tmp.name}"'
     else:
-        cuh_embedded = "// CPU-target archive: dispatch delegates to compiled C++ kernels."
+        # Emit compiled CPU kernels + ABI dispatcher header so CPU target has zero no-op stubs
+        cpu_hpp_tmp = out_root / f"{bname}_kernels.hpp"
+        all_params_cpu = base_prog.all_params()
+        param_order_cpu = [p.name for p in all_params_cpu]
+        cpu_hdr_helpers = max((_extract_cpu_kernel_body(v.emitted_code)[0].strip() for v in ordered), key=len)
+        cpu_lines: List[str] = [
+            "#pragma once",
+            "#include <cstddef>",
+            "#include <cstdint>",
+            cpu_hdr_helpers,
+            "",
+            _BEAN_DTYPE_ITEMSIZE_CPP,
+            "",
+        ]
+        for v in ordered:
+            _, fn_def = _extract_cpu_kernel_body(v.emitted_code)
+            cpu_lines.append(fn_def.strip())
+            cpu_lines.append("")
+        sel_abi_sig_cpu = ", ".join(_c_select_abi_sig_params(base_prog, dim_args))
+        cpu_lines.append(f"static inline int bean_select_abi_{base_prog.name}({sel_abi_sig_cpu}) {{")
+        cpu_lines.extend(_emit_abi_selector_body(ordered, param_order_cpu))
+        cpu_lines.append("}")
+        cpu_lines.append("")
+        cpu_lines.append(f"static inline int bean_dispatch_variant_{base_prog.name}(int vid, void** args) {{")
+        cpu_lines.append("  switch (vid) {")
+        for idx, v in enumerate(ordered):
+            sym_cpu = f"bean_{base_prog.name}__{v.variant_id}_dispatch"
+            cpu_lines.append(f"    case {idx}: {sym_cpu}(args); return 0;")
+        cpu_lines.append("    default: return -1;")
+        cpu_lines.append("  }")
+        cpu_lines.append("}")
+        cpu_lines.append("")
+        abi_disp_params_cpu = [
+            "const int* param_dtypes",
+            "int n_params",
+            "const size_t* param_nbytes",
+            "void* const* args",
+        ] + [f"int {d}" for d in dim_args]
+        cpu_lines.append(
+            f"static inline int bean_dispatch_abi_{base_prog.name}("
+            + ", ".join(abi_disp_params_cpu)
+            + ") {"
+        )
+        cpu_lines.append(f"  if (!param_dtypes || !param_nbytes || !args || n_params != {len(all_params_cpu)}) return -2;")
+        for d in dim_args:
+            cpu_lines.append(f"  if ({d} < 0) return -2;")
+        cpu_lines.extend(_emit_bundle_assume_checks(base_prog, dim_args))
+        for k, p in enumerate(all_params_cpu):
+            if not p.shape and p.dtype == "i32":
+                cpu_lines.append(f"  if (args[{k}] == nullptr) return -2;")
+                cpu_lines.append(f"  int {p.name} = *reinterpret_cast<const int*>(args[{k}]);")
+        abi_sel_call_cpu = ["param_dtypes", "n_params"] + [
+            p.name for p in base_prog.inputs if not p.shape and p.dtype == "i32"
+        ] + list(dim_args)
+        cpu_lines.append(f"  int __vid = bean_select_abi_{base_prog.name}({', '.join(abi_sel_call_cpu)});")
+        cpu_lines.append("  if (__vid < 0) return __vid;")
+        cpu_lines.extend(_emit_buffer_size_checks(all_params_cpu))
+        cpu_lines.append(f"  std::vector<void*> __full_args({len(all_params_cpu) + len(dim_args)});")
+        cpu_lines.append(f"  for (int __k = 0; __k < {len(all_params_cpu)}; ++__k) __full_args[__k] = args[__k];")
+        for di, d in enumerate(dim_args):
+            cpu_lines.append(f"  int __dim_{di} = {d}; __full_args[{len(all_params_cpu) + di}] = &__dim_{di};")
+        cpu_lines.append(f"  return bean_dispatch_variant_{base_prog.name}(__vid, __full_args.data());")
+        cpu_lines.append("}")
+        cpu_hpp_tmp.write_text("\n".join(cpu_lines), encoding="utf-8")
+        cuh_embedded = f'#include "{cpu_hpp_tmp.name}"'
 
     ext_lines: List[str] = [
         f"// Auto-generated Bean v0.5 C++17 / CUDA Extension for '{bname}'",
@@ -2180,17 +2258,23 @@ def export_cpp_torch_extension(
         "#include <cstddef>",
         "#include <cstdint>",
         "#include <cstring>",
+        "#include <mutex>",
         "#include <vector>",
-        "",
-        cuh_embedded,
         "",
     ]
 
+    # Include `<bname>_hybrid.cuh` BEFORE `<bname>_kernels.cuh` so the superset
+    # `BEAN_CUDA_DEVICE_HELPERS_DEFINED` preamble is defined once without redefinitions.
     if has_hybrid and hybrid_emit is not None:
         h_cu_name = f"{bname}_hybrid.cuh"
         (out_root / h_cu_name).write_text(str(getattr(hybrid_emit, "combined_cu_source", "")), encoding="utf-8")
         ext_lines.append(f'#include "{h_cu_name}"')
         ext_lines.append("")
+
+    ext_lines.extend([
+        cuh_embedded,
+        "",
+    ])
 
     # Per-device one-time dynamic SMEM attribute initialisation cache
     ext_lines.extend([
@@ -2260,29 +2344,70 @@ def export_cpp_torch_extension(
             "  }",
         ])
     else:
-        ext_lines.extend([
-            "  (void)stream_ptr;",
-            "  return 0;",
-        ])
+        # CPU target: pack arguments and forward directly to compiled CPU variant kernels
+        all_params_cpu = base_prog.all_params()
+        ext_lines.append("  (void)stream_ptr;")
+        ext_lines.append(f"  void* __cpu_args[{len(all_params_cpu) + len(dim_args)}];")
+        for k, p in enumerate(all_params_cpu):
+            if not p.shape:
+                ext_lines.append(f"  __cpu_args[{k}] = const_cast<void*>(reinterpret_cast<const void*>(&{p.name}));")
+            else:
+                ext_lines.append(f"  __cpu_args[{k}] = const_cast<void*>({p.name});")
+        for di, d in enumerate(dim_args):
+            ext_lines.append(f"  __cpu_args[{len(all_params_cpu) + di}] = const_cast<void*>(reinterpret_cast<const void*>(&{d}));")
+        ext_lines.append(f"  return bean_dispatch_variant_{base_prog.name}(__vid, __cpu_args);")
     ext_lines.append("}")
     ext_lines.append("")
 
-    # C ABI generic dispatcher stub forwarding to bean_dispatch_abi_<name> (on CUDA/ROCm)
+    # C ABI generic dispatcher forwarding directly to bean_dispatch_abi_<name>
+    dim_fwd_args = [f"dims[{di}]" for di in range(len(dim_args))]
     ext_lines.extend([
         f"extern \"C\" int {c_abi_dispatch_sym}(",
         "    const int* param_dtypes,",
         "    int num_params,",
         "    const size_t* param_nbytes,",
         "    void** args,",
+        "    const int* dims,",
+        "    int num_dims,",
         "    void* stream_ptr) {",
         "  if (!param_dtypes || !param_nbytes || !args || num_params <= 0) return -4;",
-        "  (void)stream_ptr;",
-        "  return 0;",
-        "}",
-        "",
+        f"  if ((!dims && num_dims > 0) || num_dims != {len(dim_args)}) return -4;",
     ])
+    if bundle.target == "cuda":
+        fwd_parts = ["param_dtypes", "num_params", "param_nbytes", "args"] + dim_fwd_args + [
+            "reinterpret_cast<cudaStream_t>(stream_ptr)"
+        ]
+        ext_lines.append(f"  return bean_dispatch_abi_{base_prog.name}({', '.join(fwd_parts)});")
+    elif bundle.target == "rocm":
+        fwd_parts = ["param_dtypes", "num_params", "param_nbytes", "args"] + dim_fwd_args + [
+            "reinterpret_cast<hipStream_t>(stream_ptr)"
+        ]
+        ext_lines.append(f"  return bean_dispatch_abi_{base_prog.name}({', '.join(fwd_parts)});")
+    else:
+        fwd_parts = ["param_dtypes", "num_params", "param_nbytes", "args"] + dim_fwd_args
+        ext_lines.append("  (void)stream_ptr;")
+        ext_lines.append(f"  return bean_dispatch_abi_{base_prog.name}({', '.join(fwd_parts)});")
+    ext_lines.append("}")
+    ext_lines.append("")
 
-    if has_hybrid:
+    if has_hybrid and hybrid_emit is not None:
+        h_graph_name = str(getattr(hybrid_emit, "graph_name", getattr(hybrid_plan, "graph_name", f"{bname}_hybrid")))
+        h_caller_bufs = tuple(getattr(hybrid_emit, "caller_buffers", ()))
+        h_dim_args = tuple(getattr(hybrid_emit, "dim_args", ()))
+        h_has_cublaslt = bool(getattr(hybrid_emit, "has_cublaslt", False))
+        if h_has_cublaslt:
+            ext_lines.extend([
+                f"static int bean_{bname}_get_cublaslt_handle(cublasLtHandle_t* out_handle) {{",
+                "  static std::once_flag init_flag;",
+                "  static cublasLtHandle_t g_handle = nullptr;",
+                "  static cublasStatus_t g_init_st = CUBLAS_STATUS_SUCCESS;",
+                "  std::call_once(init_flag, []() { g_init_st = cublasLtCreate(&g_handle); });",
+                "  if (g_init_st != CUBLAS_STATUS_SUCCESS || g_handle == nullptr) return -200 - static_cast<int>(g_init_st);",
+                "  *out_handle = g_handle;",
+                "  return 0;",
+                "}",
+                "",
+            ])
         ext_lines.extend([
             f"extern \"C\" int bean_{bname}_hybrid_capture_and_launch(",
             "    void* arena_ptr,",
@@ -2295,9 +2420,38 @@ def export_cpp_torch_extension(
             f"  if (!arena_ptr && BEAN_{bname.upper()}_HYBRID_ARENA_BYTES > 0ULL) return -4;",
             f"  if ((uintptr_t)arena_ptr % BEAN_{bname.upper()}_HYBRID_ALIGN_BYTES != 0ULL) return -5;",
             f"  if (arena_bytes < (size_t)BEAN_{bname.upper()}_HYBRID_ARENA_BYTES) return -4;",
-            "  if (!io_ptrs || num_io <= 0 || !dims || num_dims < 0) return -4;",
-            "  (void)stream_ptr;",
-            "  return 0;",
+            f"  if ((!io_ptrs && num_io > 0) || num_io != {len(h_caller_bufs)}) return -4;",
+            f"  if ((!dims && num_dims > 0) || num_dims != {len(h_dim_args)}) return -4;",
+        ])
+        if h_has_cublaslt:
+            ext_lines.extend([
+                "  cublasLtHandle_t __lt_handle = nullptr;",
+                f"  int __lt_rc = bean_{bname}_get_cublaslt_handle(&__lt_handle);",
+                "  if (__lt_rc != 0) return __lt_rc;",
+            ])
+        h_call_args: List[str] = []
+        for idx_io, (_bn, c_dt, is_ro, is_ptr_arr) in enumerate(h_caller_bufs):
+            if is_ptr_arr:
+                cast_t = f"const {c_dt}* const*" if is_ro else f"{c_dt}* const*"
+            else:
+                cast_t = f"const {c_dt}*" if is_ro else f"{c_dt}*"
+            h_call_args.append(f"reinterpret_cast<{cast_t}>(io_ptrs[{idx_io}])")
+        h_call_args.extend(["arena_ptr", "arena_bytes"])
+        for di in range(len(h_dim_args)):
+            h_call_args.append(f"dims[{di}]")
+        if h_has_cublaslt:
+            h_call_args.append("__lt_handle")
+        h_call_args.extend([
+            "nullptr",
+            "nullptr",
+            "nullptr",
+            "0",
+            "0",
+            "reinterpret_cast<cudaStream_t>(stream_ptr)",
+        ])
+        ext_lines.extend([
+            f"  return {h_graph_name}_capture_and_launch(",
+            "      " + ",\n      ".join(h_call_args) + ");",
             "}",
             "",
         ])
@@ -2347,19 +2501,59 @@ def export_cpp_torch_extension(
                 dl.append(f"  const int64_t {d} = 1;" if use_symint else f"  const int {d} = 1;")
         return dl
 
+    def _emit_out_scalar_type_helper() -> List[str]:
+        hl: List[str] = [
+            f"static inline at::ScalarType bean_{bname}_out_scalar_type(int vid, int out_idx, at::ScalarType default_st) {{",
+            "  switch (vid) {",
+        ]
+        for idx, v in enumerate(ordered):
+            v_pdt = v.specialized.dtype_map
+            hl.append(f"    case {idx}: {{ // {v.variant_id}")
+            hl.append("      switch (out_idx) {")
+            for oi, p in enumerate(base_prog.outputs):
+                dt_s = v_pdt.get(p.name, p.dtype)
+                hl.append(f"        case {oi}: return {_torch_schema_dtype_comment(dt_s)};")
+            hl.append("        default: return default_st;")
+            hl.append("      }")
+            hl.append("    }")
+        hl.extend([
+            "    default: return default_st;",
+            "  }",
+            "}",
+            "",
+        ])
+        return hl
+
     def _emit_out_allocs(is_meta: bool) -> List[str]:
         al: List[str] = []
-        ref_t = first_tensor_in
-        for p in base_prog.outputs:
+        ref_t = first_tensor_in if is_meta else f"{first_tensor_in}_c"
+        for oi, p in enumerate(base_prog.outputs):
+            def_st = _torch_schema_dtype_comment(p.dtype)
+            st_expr = f"bean_{bname}_out_scalar_type(__vid, {oi}, {def_st})"
+            opts = f"{ref_t}.options().dtype({st_expr})"
             if is_meta:
                 shp_exprs = [f"c10::SymInt({s})" if s.isdigit() else s for s in p.shape]
-                opts = f"{ref_t}.options().dtype({_torch_schema_dtype_comment(p.dtype)})" if p.dtype == "i32" else f"{ref_t}.options()"
                 al.append(f"  at::Tensor {p.name} = at::empty_symint({{{', '.join(shp_exprs)}}}, {opts});")
             else:
                 shp_exprs = [f"static_cast<int64_t>({s})" for s in p.shape]
-                opts = f"{ref_t}.options().dtype({_torch_schema_dtype_comment(p.dtype)})" if p.dtype == "i32" else f"{ref_t}.options()"
                 al.append(f"  at::Tensor {p.name} = at::empty({{{', '.join(shp_exprs)}}}, {opts});")
         return al
+
+    meta_sel_args: List[str] = ["__dtype_code"]
+    for p in base_prog.inputs:
+        if not p.shape and p.dtype == "i32":
+            meta_sel_args.append(f"static_cast<int>({p.name})")
+    for d in dim_args:
+        if d in dim_src_map:
+            meta_sel_args.append(f"static_cast<int>({d}.maybe_as_int().value_or(1))")
+        else:
+            meta_sel_args.append(f"static_cast<int>({d})")
+
+    cuda_sel_args: List[str] = ["__dtype_code"]
+    for p in base_prog.inputs:
+        if not p.shape and p.dtype == "i32":
+            cuda_sel_args.append(f"static_cast<int>({p.name})")
+    cuda_sel_args.extend(dim_args)
 
     cuda_call_args: List[str] = ["__dtype_code"]
     for p in base_prog.inputs:
@@ -2399,6 +2593,7 @@ def export_cpp_torch_extension(
         "  }",
         "}",
         "",
+        *_emit_out_scalar_type_helper(),
         f"static {cpp_ret} bean_{bname}_cuda_impl({', '.join(cpp_in_parts)}) {{",
     ])
     for p in base_prog.inputs:
@@ -2407,6 +2602,8 @@ def export_cpp_torch_extension(
             ext_lines.append(f"  TORCH_CHECK({p.name}_c.is_cuda(), \"Expected CUDA tensor for {p.name}\");")
     ext_lines.extend(_emit_dim_extract(use_symint=False))
     ext_lines.append(f"  const int __dtype_code = bean_scalar_type_to_code({first_tensor_in}_c.scalar_type());")
+    ext_lines.append(f"  const int __vid = {c_select_sym}({', '.join(cuda_sel_args)});")
+    ext_lines.append("  TORCH_CHECK(__vid >= 0, \"No matching Bean variant for dtype/shape (rc=\", __vid, \")\");")
     ext_lines.extend(_emit_out_allocs(is_meta=False))
     ext_lines.extend([
         "  cudaStream_t __stream = at::cuda::getCurrentCUDAStream().stream();",
@@ -2417,6 +2614,8 @@ def export_cpp_torch_extension(
         "",
         f"static {cpp_ret} bean_{bname}_meta_impl({', '.join(cpp_in_parts)}) {{",
         *_emit_dim_extract(use_symint=True),
+        f"  const int __dtype_code = bean_scalar_type_to_code({first_tensor_in}.scalar_type());",
+        f"  const int __vid = {c_select_sym}({', '.join(meta_sel_args)});",
         *_emit_out_allocs(is_meta=True),
         ret_stmt,
         "}",

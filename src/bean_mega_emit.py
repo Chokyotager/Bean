@@ -5252,6 +5252,9 @@ class MegaHybridEmitResult:
     reference_all_bean_cu: Optional[str] = None
     segment_graphs: Dict[str, MegaGraph] = field(default_factory=dict, repr=False)
     segment_emit_results: Dict[str, MegaEmitResult] = field(default_factory=dict, repr=False)
+    caller_buffers: Tuple[Tuple[str, str, bool, bool], ...] = ()
+    dim_args: Tuple[str, ...] = ()
+    has_cublaslt: bool = False
 
 
 def _flatten_buffer_values(val: Any) -> List[Any]:
@@ -5597,6 +5600,17 @@ def _emit_hybrid_host_harness_cpp(
     caller_buffers = [b for b in graph.buffers if b.name not in arena_buf_set and b.alias_of is None]
     extern_nodes = [seg.extern_node for seg in plan.segments if seg.kind == "extern" and seg.extern_node is not None]
     has_cublaslt = any(en.extern_kind == "cublaslt_gemm" for en in extern_nodes)
+    has_cublaslt_fp8 = any(
+        en.extern_kind == "cublaslt_gemm"
+        and str(
+            en.c_symbol_or_desc.get(
+                "dtype",
+                bmap[en.outputs[0]].dtype if (en.outputs and en.outputs[0] in bmap) else "f32",
+            )
+        ).lower()
+        in ("f8e4m3", "fp8_e4m3", "f8e5m2", "fp8_e5m2")
+        for en in extern_nodes
+    )
 
     def _caller_param_decl(b: MegaBuffer) -> str:
         ct = _c_scalar_dtype(b.dtype)
@@ -5642,8 +5656,23 @@ def _emit_hybrid_host_harness_cpp(
         "};",
         "#endif",
         "",
-        "// Forward declarations for fused Bean segment launchers",
     ])
+    if has_cublaslt_fp8:
+        lines.extend([
+            f"static __device__ const float __bean_cublaslt_unit_scale_f32_{graph.name} = 1.0f;",
+            f"static const float* __bean_cublaslt_get_unit_scale_ptr_{graph.name}() {{",
+            "  static const float* cached = nullptr;",
+            "  if (cached == nullptr) {",
+            "    void* sym_ptr = nullptr;",
+            f"    if (cudaGetSymbolAddress(&sym_ptr, __bean_cublaslt_unit_scale_f32_{graph.name}) == cudaSuccess) {{",
+            "      cached = reinterpret_cast<const float*>(sym_ptr);",
+            "    }",
+            "  }",
+            "  return cached;",
+            "}",
+            "",
+        ])
+    lines.append("// Forward declarations for fused Bean segment launchers")
 
     for seg in plan.segments:
         if seg.kind != "bean_segment":
@@ -5836,11 +5865,13 @@ def _emit_hybrid_host_harness_cpp(
                 m_expr = str(desc.get("M", "M"))
                 n_expr = str(desc.get("N", "N"))
                 k_expr = str(desc.get("K", "K"))
+                dtype_str = str(desc.get("dtype", bmap[out_d].dtype if out_d in bmap else "f32"))
+                is_fp8 = dtype_str.lower() in ("f8e4m3", "fp8_e4m3", "f8e5m2", "fp8_e5m2")
+                # cuBLASLt FP8 requires TN layout (col-major opA=T, opB=N => row-major transB=T, transA=N)
                 trans_a = str(desc.get("transA", "N")).upper()
-                trans_b = str(desc.get("transB", "N")).upper()
+                trans_b = str(desc.get("transB", "T" if is_fp8 else "N")).upper()
                 op_a = "CUBLAS_OP_T" if trans_a in ("T", "TRANS", "1", "TRUE") else "CUBLAS_OP_N"
                 op_b = "CUBLAS_OP_T" if trans_b in ("T", "TRANS", "1", "TRUE") else "CUBLAS_OP_N"
-                dtype_str = str(desc.get("dtype", bmap[out_d].dtype if out_d in bmap else "f32"))
                 cuda_dt, comp_dt = _cublaslt_dtype_enum(dtype_str)
                 alpha_val = float(desc.get("alpha", 1.0))
                 beta_val = float(desc.get("beta", 0.0))
@@ -5850,11 +5881,37 @@ def _emit_hybrid_host_harness_cpp(
                     f"    const float __beta = {beta_val!r}f;",
                     "    cublasLtMatmulDesc_t __op_desc = nullptr;",
                     "    cublasLtMatrixLayout_t __a_desc = nullptr, __b_desc = nullptr, __c_desc = nullptr, __d_desc = nullptr;",
+                    "    cublasLtMatmulPreference_t __pref = nullptr;",
+                    "    cublasLtMatmulHeuristicResult_t __heur{};",
+                    "    int __ret_algos = 0;",
+                    f"    const size_t __max_ws = {ws_bytes}ULL;",
                     f"    cublasStatus_t __st = cublasLtMatmulDescCreate(&__op_desc, {comp_dt}, CUDA_R_32F);",
                     f"    cublasOperation_t __opA = {op_b};",
                     f"    cublasOperation_t __opB = {op_a};",
                     "    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatmulDescSetAttribute(__op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &__opA, sizeof(__opA));",
                     "    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatmulDescSetAttribute(__op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &__opB, sizeof(__opB));",
+                ])
+                if is_fp8:
+                    # Note: cuBLASLt operand A is row-major B (`in_b`) and operand B is row-major A (`in_a`).
+                    a_scale_buf = desc.get("b_scale_buf") or desc.get("a_scale_buf")
+                    b_scale_buf = desc.get("a_scale_buf") or desc.get("b_scale_buf")
+                    a_scale_expr = (
+                        _ptr_expr(str(a_scale_buf), for_const=True)
+                        if (a_scale_buf and str(a_scale_buf) in bmap)
+                        else f"__bean_cublaslt_get_unit_scale_ptr_{graph.name}()"
+                    )
+                    b_scale_expr = (
+                        _ptr_expr(str(b_scale_buf), for_const=True)
+                        if (b_scale_buf and str(b_scale_buf) in bmap)
+                        else f"__bean_cublaslt_get_unit_scale_ptr_{graph.name}()"
+                    )
+                    lines.extend([
+                        f"    const void* __a_scale_ptr = reinterpret_cast<const void*>({a_scale_expr});",
+                        f"    const void* __b_scale_ptr = reinterpret_cast<const void*>({b_scale_expr});",
+                        "    if (__st == CUBLAS_STATUS_SUCCESS && __a_scale_ptr != nullptr) __st = cublasLtMatmulDescSetAttribute(__op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &__a_scale_ptr, sizeof(__a_scale_ptr));",
+                        "    if (__st == CUBLAS_STATUS_SUCCESS && __b_scale_ptr != nullptr) __st = cublasLtMatmulDescSetAttribute(__op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &__b_scale_ptr, sizeof(__b_scale_ptr));",
+                    ])
+                lines.extend([
                     f"    const uint64_t __M = static_cast<uint64_t>({m_expr});",
                     f"    const uint64_t __N = static_cast<uint64_t>({n_expr});",
                     f"    const uint64_t __K = static_cast<uint64_t>({k_expr});",
@@ -5862,6 +5919,18 @@ def _emit_hybrid_host_harness_cpp(
                     f"    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatrixLayoutCreate(&__b_desc, {cuda_dt}, (__opB == CUBLAS_OP_N) ? __K : __M, (__opB == CUBLAS_OP_N) ? __M : __K, static_cast<int64_t>((__opB == CUBLAS_OP_N) ? __K : __M));",
                     f"    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatrixLayoutCreate(&__c_desc, {cuda_dt}, __N, __M, static_cast<int64_t>(__N));",
                     f"    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatrixLayoutCreate(&__d_desc, {cuda_dt}, __N, __M, static_cast<int64_t>(__N));",
+                    "    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatmulPreferenceCreate(&__pref);",
+                    "    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatmulPreferenceSetAttribute(__pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &__max_ws, sizeof(__max_ws));",
+                    "    if (__st == CUBLAS_STATUS_SUCCESS) __st = cublasLtMatmulAlgoGetHeuristic(lt_handle, __op_desc, __a_desc, __b_desc, __c_desc, __d_desc, __pref, 1, &__heur, &__ret_algos);",
+                    "    if (__pref) { cublasLtMatmulPreferenceDestroy(__pref); __pref = nullptr; }",
+                ])
+                if is_fp8:
+                    lines.extend([
+                        "    if (__st == CUBLAS_STATUS_SUCCESS && __ret_algos == 0) {",
+                        "      __st = CUBLAS_STATUS_NOT_SUPPORTED;",
+                        "    }",
+                    ])
+                lines.extend([
                     "    if (__st == CUBLAS_STATUS_SUCCESS) {",
                     "      __st = cublasLtMatmul(",
                     "          lt_handle, __op_desc, &__alpha,",
@@ -5870,7 +5939,7 @@ def _emit_hybrid_host_harness_cpp(
                     "          &__beta,",
                     f"          {_ptr_expr(in_c, for_const=False)}, __c_desc,",
                     f"          {_ptr_expr(out_d, for_const=False)}, __d_desc,",
-                    f"          nullptr, __ws_ptr, {ws_bytes}ULL, stream);",
+                    f"          (__ret_algos > 0 ? &__heur.algo : nullptr), __ws_ptr, {ws_bytes}ULL, stream);",
                     "    }",
                     "    if (__d_desc) cublasLtMatrixLayoutDestroy(__d_desc);",
                     "    if (__c_desc) cublasLtMatrixLayoutDestroy(__c_desc);",
@@ -6051,6 +6120,12 @@ def emit_mega_hybrid_cuda(
         ref_cu = ref_emit.cu_source
 
     extern_assumed = tuple(e.name for e in graph.all_extern_nodes())
+    arena_buf_set = set(eff_plan.buffer_offsets.keys())
+    caller_buf_meta = tuple(
+        (b.name, _c_scalar_dtype(b.dtype), (not b.is_writable), bool(b.is_layer_array or b.is_param_table))
+        for b in graph.buffers
+        if b.name not in arena_buf_set and b.alias_of is None
+    )
     return MegaHybridEmitResult(
         graph_name=graph.name,
         plan=eff_plan,
@@ -6062,6 +6137,9 @@ def emit_mega_hybrid_cuda(
         reference_all_bean_cu=ref_cu,
         segment_graphs=segment_graphs,
         segment_emit_results=segment_emits,
+        caller_buffers=caller_buf_meta,
+        dim_args=tuple(graph.dim_args),
+        has_cublaslt=has_cublaslt,
     )
 
 

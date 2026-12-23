@@ -277,15 +277,23 @@ def cmd_compile(args: argparse.Namespace) -> int:
         if getattr(args, "verify_strict", False) and allow_dsl_cert:
             tile_ir = classify_tile_program(tp)
             crep = verify_cute_strict(tile_ir, cute_src, run_lean_layout_check=True)
-            if not crep.passed:
+            lean_missing = bool(crep.layouts_checked) and not bool(crep.lean_layout_verified)
+            if (not crep.passed) or lean_missing:
+                details: List[str] = list(crep.errors)
+                if lean_missing:
+                    details.extend(crep.warnings)
+                    details.append(
+                        "Fail-closed: Lean 4 CuTeLayout verification did not complete "
+                        "(ensure `lake` is on PATH and `BEAN_LEAN_DIR` points to a built Bean Lean 4 workspace)."
+                    )
                 print(
-                    f"[beanc] STRICT DSL VERIFICATION (structural_dsl_v1) FAILED for {prog.name} [cute]:\n"
-                    + "\n".join(crep.errors),
+                    f"[beanc] STRICT DSL VERIFICATION (structural_dsl_v1+cute_layout_lean_v1) FAILED for {prog.name} [cute]:\n"
+                    + "\n".join(details),
                     file=sys.stderr,
                 )
                 return 1
             cute_entry["strict_verify"] = {
-                "cert_tier": "structural_dsl_v1",
+                "cert_tier": crep.cert_tier,
                 "lean_layout_verified": bool(crep.lean_layout_verified),
                 "layouts_checked": len(crep.layouts_checked),
                 "passed": True,

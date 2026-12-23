@@ -462,12 +462,19 @@ bean linear_bucket_ext(A: bf16[M, K], B: bf16[N, K]) -> (C: bf16[M, N])
         )
         archive = ParetoArchive(base_program=prog, target="cuda", variants=[v_sm, v_def])
 
-        # Also attach a P3-10 MegaHybridExecutionPlan to confirm bundled hybrid export!
+        # Also attach a P3-10 MegaHybridExecutionPlan + emit to confirm bundled hybrid export!
         hg = TestV05PhaseCP310HybridMegaGraph()._build_hybrid_graph()
         hplan = plan_mega_hybrid_graph(hg, {"M": 16, "N": 16, "K": 16})
+        hemit = emit_mega_hybrid_cuda(hg, {"M": 16, "N": 16, "K": 16}, plan=hplan)
+
+        # Fail-closed: passing hybrid_plan without hybrid_emit MUST raise BeanCompileError (no no-op stub!)
+        with tempfile.TemporaryDirectory() as td_err:
+            with self.assertRaises(Exception) as ctx:
+                export_cpp_torch_extension(archive, td_err, hybrid_plan=hplan)
+            self.assertIn("hybrid_emit", str(ctx.exception))
 
         with tempfile.TemporaryDirectory() as td:
-            art = export_cpp_torch_extension(archive, td, hybrid_plan=hplan)
+            art = export_cpp_torch_extension(archive, td, hybrid_plan=hplan, hybrid_emit=hemit)
             self.assertTrue(art.header_path.is_file())
             self.assertTrue(art.cuda_source_path.is_file())
             self.assertTrue(art.setup_py_path.is_file())
@@ -479,11 +486,18 @@ bean linear_bucket_ext(A: bf16[M, K], B: bf16[N, K]) -> (C: bf16[M, N])
             cu = art.cuda_source_path.read_text(encoding="utf-8")
             self.assertIn('extern "C"', hdr)
             self.assertIn("bean_linear_bucket_ext_dispatch", hdr)
+            self.assertIn("const int* dims,", hdr)
             self.assertIn("bean_linear_bucket_ext_hybrid_capture_and_launch", hdr)
+            self.assertIn("return bean_dispatch_abi_linear_bucket_ext(", cu)
+            self.assertIn(f"return {hg.name}_capture_and_launch(", cu)
+            self.assertIn("cublasLtMatmulPreferenceCreate", (Path(td) / "linear_bucket_ext_hybrid.cuh").read_text(encoding="utf-8"))
+            self.assertIn("cublasLtMatmulAlgoGetHeuristic", (Path(td) / "linear_bucket_ext_hybrid.cuh").read_text(encoding="utf-8"))
+            self.assertIn("&__heur.algo", (Path(td) / "linear_bucket_ext_hybrid.cuh").read_text(encoding="utf-8"))
             self.assertIn("TORCH_LIBRARY(bean_linear_bucket_ext, m)", cu)
             self.assertIn("TORCH_LIBRARY_IMPL(bean_linear_bucket_ext, CUDA, m)", cu)
             self.assertIn("TORCH_LIBRARY_IMPL(bean_linear_bucket_ext, Meta, m)", cu)
             self.assertIn("at::empty_symint", cu)
+            self.assertIn("bean_linear_bucket_ext_out_scalar_type(", cu)
 
             # Verify g++ -std=c++17 -fsyntax-only AND compiled bucket selector binary on CPU!
             if _has_gpp():
@@ -534,6 +548,125 @@ bean linear_bucket_ext(A: bf16[M, K], B: bf16[N, K]) -> (C: bf16[M, N])
             self.assertTrue((out_ext / "bean_ext.cu").is_file())
             self.assertTrue((out_ext / "setup.py").is_file())
             self.assertTrue((out_ext / "CMakeLists.txt").is_file())
+
+    def test_mixed_dtype_pattern2b_output_allocs_and_fp8_cublaslt_heuristic(self):
+        # 1. Mixed-dtype Pattern-2B (bf16 input -> f8e4m3 Y_fp8 + f32 scale_out):
+        #    emitted TORCH_LIBRARY CUDA & Meta impls MUST allocate Y_fp8 as at::kFloat8_e4m3fn
+        #    and scale_out as at::kFloat (never bare X.options()!).
+        p2b_prog = parse_bean_source("""
+bean p2b_gemm_fp8_ext(X: bf16[M, K], W: bf16[N, K]) -> (Y_fp8: f8e4m3[M, N], scale_out: f32[M]) {
+  par m in 0..M {
+    let amax = tile_fold n in 0..N using Max {
+      abs(contract(X[m, :], W[n, :]))
+    }
+    let sc = max(amax, 0.000001) / 448.0
+    scale_out[m] := sc
+    par n in 0..N {
+      let v = contract(X[m, :], W[n, :])
+      Y_fp8[m, n] := quant_f8e4m3(v, sc)
+    }
+  }
+}
+""")
+        dmap = {"X": "bf16", "W": "bf16", "Y_fp8": "f8e4m3", "scale_out": "f32"}
+        v_p2b = build_pareto_variant(
+            p2b_prog,
+            variant_id="bf16_to_fp8_f32",
+            target="cuda",
+            dtype="bf16",
+            dtype_map=dmap,
+            rule=WorkloadRule(dtype="bf16", is_default=True, param_dtypes=dmap),
+        )
+        arch_p2b = ParetoArchive(base_program=p2b_prog, target="cuda", variants=[v_p2b])
+
+        with tempfile.TemporaryDirectory() as td:
+            art = export_cpp_torch_extension(arch_p2b, td)
+            cu = art.cuda_source_path.read_text(encoding="utf-8")
+            self.assertIn("bean_p2b_gemm_fp8_ext_out_scalar_type(", cu)
+            self.assertIn("case 0: return at::kFloat8_e4m3fn;", cu)
+            self.assertIn("case 1: return at::kFloat;", cu)
+            # Ensure neither cuda_impl nor meta_impl ever allocates outputs with bare X.options()
+            self.assertNotIn("X.options());", cu)
+            self.assertNotIn("X_c.options());", cu)
+            self.assertIn("X_c.options().dtype(bean_p2b_gemm_fp8_ext_out_scalar_type(__vid, 0, at::kFloat8_e4m3fn))", cu)
+            self.assertIn("X_c.options().dtype(bean_p2b_gemm_fp8_ext_out_scalar_type(__vid, 1, at::kFloat))", cu)
+            self.assertIn("X.options().dtype(bean_p2b_gemm_fp8_ext_out_scalar_type(__vid, 0, at::kFloat8_e4m3fn))", cu)
+            self.assertIn("X.options().dtype(bean_p2b_gemm_fp8_ext_out_scalar_type(__vid, 1, at::kFloat))", cu)
+            self.assertIn("return bean_dispatch_abi_p2b_gemm_fp8_ext(", cu)
+
+            if _has_gpp():
+                chk = Path(td) / "chk_p2b.cpp"
+                chk.write_text('#include "bean_abi.h"\nint main() { return BEAN_P2B_GEMM_FP8_EXT_NUM_VARIANTS == 1 ? 0 : 1; }\n', encoding="utf-8")
+                r_syn = subprocess.run(["g++", "-std=c++17", "-fsyntax-only", f"-I{td}", str(chk)], capture_output=True, text=True)
+                self.assertEqual(r_syn.returncode, 0, r_syn.stderr)
+
+            if _has_nvcc():
+                r_nv = subprocess.run(
+                    ["nvcc", "-O2", "-std=c++17", "-arch=sm_86", f"-I{td}", "-c", str(art.cuda_source_path), "-o", f"{td}/p2b_ext.o"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_nv.returncode, 0, f"nvcc compile of mixed-dtype Pattern-2B bean_ext.cu failed:\n{r_nv.stderr[:1000]}")
+
+        # 2. Hybrid MegaGraph with FP8 cublaslt_gemm extern node:
+        #    must query cublasLtMatmulPreferenceCreate + cublasLtMatmulAlgoGetHeuristic + &__heur.algo + FP8 scale pointers!
+        fp8_g = MegaGraph(
+            name="hybrid_fp8_cublaslt",
+            buffers=[
+                MegaBuffer("A_in", "f8e4m3", ("M", "K"), kind="input"),
+                MegaBuffer("B_in", "f8e4m3", ("N", "K"), kind="weight"),
+                MegaBuffer("H_mid", "f8e4m3", ("M", "N"), kind="activation", owner="megakernel"),
+                MegaBuffer("Y_out", "f32", ("M", "N"), kind="output"),
+            ],
+            nodes=[
+                MegaExternNode(
+                    name="fp8_lt_gemm",
+                    extern_kind="cublaslt_gemm",
+                    inputs=("A_in", "B_in"),
+                    outputs=("H_mid",),
+                    c_symbol_or_desc={"M": "M", "N": "N", "K": "K", "dtype": "f8e4m3"},
+                    workspace_bytes=4096,
+                ),
+                MegaNode(
+                    node_id="post_dequant",
+                    op_name="post_dequant",
+                    bean_source="""
+bean post_dequant(X: f8e4m3[M, N]) -> (Y: f32[M, N]) {
+  par m in 0..M {
+    par n in 0..N {
+      Y[m, n] := X[m, n]
+    }
+  }
+}
+""",
+                    input_bindings={"X": BufferBinding("H_mid")},
+                    output_bindings={"Y": BufferBinding("Y_out")},
+                    grid_dims=("auto", "auto", "auto"),
+                ),
+            ],
+            dim_args=("M", "N", "K"),
+        )
+        fp8_plan = plan_mega_hybrid_graph(fp8_g, {"M": 16, "N": 16, "K": 16})
+        fp8_emit = emit_mega_hybrid_cuda(fp8_g, {"M": 16, "N": 16, "K": 16}, plan=fp8_plan)
+        h_cu = fp8_emit.combined_cu_source
+        self.assertIn("cublasLtMatmulPreferenceCreate", h_cu)
+        self.assertIn("CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES", h_cu)
+        self.assertIn("cublasLtMatmulAlgoGetHeuristic", h_cu)
+        self.assertIn("(__ret_algos > 0 ? &__heur.algo : nullptr)", h_cu)
+        self.assertIn("CUBLASLT_MATMUL_DESC_A_SCALE_POINTER", h_cu)
+        self.assertIn("CUBLASLT_MATMUL_DESC_B_SCALE_POINTER", h_cu)
+        self.assertIn("CUDA_R_8F_E4M3", h_cu)
+        self.assertIn("CUBLAS_STATUS_NOT_SUPPORTED", h_cu)
+        if _has_nvcc():
+            with tempfile.TemporaryDirectory() as td_fp8:
+                fp8_cu_path = Path(td_fp8) / "hybrid_fp8.cu"
+                fp8_cu_path.write_text(h_cu, encoding="utf-8")
+                r_nv_fp8 = subprocess.run(
+                    ["nvcc", "-O2", "-std=c++17", "-arch=sm_89", "-c", str(fp8_cu_path), "-o", f"{td_fp8}/hybrid_fp8.o"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_nv_fp8.returncode, 0, f"nvcc compile of FP8 cuBLASLt hybrid CU failed:\n{r_nv_fp8.stderr[:1000]}")
 
 
 if __name__ == "__main__":
