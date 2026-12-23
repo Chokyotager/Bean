@@ -59,6 +59,8 @@ py-modules = [
     "bean_cert_opt",
     "bean_cuda_vm",
     "bean_emit",
+    "bean_emit_cute",
+    "bean_emit_pallas",
     "bean_emit_pytorch",
     "bean_emit_triton",
     "bean_evo_api",

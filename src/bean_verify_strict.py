@@ -7134,3 +7134,100 @@ end BeanCert
         error=err,
         lean_source=lean_src,
     )
+
+
+def verify_cute_layout_strict(
+    modes: Sequence[Tuple[int, int]],
+    buf_len: int,
+    *,
+    check_2d_injective: bool = False,
+    timeout_s: int = 60,
+) -> StrictVerifyResult:
+    """Machine-check in Lean 4 (`Bean.Verified.CuTeLayout`) that a hierarchical multi-mode
+    CuTe layout `(shape_i, stride_i)` is valid and strictly within `[0, buf_len)` (and, when
+    `check_2d_injective=True` on a 2D padded layout `[(m, 1), (n, ld)]`, also injective).
+
+    Fails closed on negative/zero extents, cosize exceeding `buf_len`, or non-injective 2D
+    padded strides. Audits `#print axioms` against core Lean 4 axioms only (zero `sorry`)."""
+    if buf_len < 0:
+        return StrictVerifyResult(
+            ok=False,
+            version=STRICT_VERIFIER_VERSION,
+            mode="cute_layout",
+            error=f"Negative buffer length {buf_len} cannot be certified (fail-closed)",
+        )
+    for idx, pair in enumerate(modes):
+        if len(pair) != 2 or int(pair[0]) < 0 or int(pair[1]) < 0:
+            return StrictVerifyResult(
+                ok=False,
+                version=STRICT_VERIFIER_VERSION,
+                mode="cute_layout",
+                error=f"Invalid CuTe layout mode at index {idx}: {pair!r} (expected non-negative (shape, stride))",
+            )
+    if check_2d_injective:
+        if len(modes) != 2 or int(modes[0][1]) != 1:
+            return StrictVerifyResult(
+                ok=False,
+                version=STRICT_VERIFIER_VERSION,
+                mode="cute_layout",
+                error=f"check_2d_injective requires a 2D layout [(m, 1), (n, ld)], got {list(modes)!r}",
+            )
+        m_val, _ = int(modes[0][0]), int(modes[0][1])
+        n_val, ld_val = int(modes[1][0]), int(modes[1][1])
+        thm = "BeanCert.strict_cute_layout_2d_correct"
+        lean_src = f"""import Bean.Verified.CuTeLayout
+open Bean.Verified.CuTeLayout
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+theorem strict_cute_layout_2d_valid :
+    checkLayoutSafe2DInjective {m_val} {n_val} {ld_val} {int(buf_len)} = true := by
+  decide
+
+def strict_cute_layout_2d_correct :=
+  checkLayoutSafe2DInjective_sound {m_val} {n_val} {ld_val} {int(buf_len)} strict_cute_layout_2d_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    else:
+        modes_lean = _lean_list([f"({int(s)}, {int(d)})" for s, d in modes])
+        thm = "BeanCert.strict_cute_layout_correct"
+        lean_src = f"""import Bean.Verified.CuTeLayout
+open Bean.Verified.CuTeLayout
+
+set_option maxHeartbeats 2000000
+set_option linter.defProp false
+
+namespace BeanCert
+
+def certLayout : Layout :=
+  ⟨{modes_lean}⟩
+
+theorem strict_cute_layout_valid :
+    checkLayoutSafe certLayout {int(buf_len)} = true := by
+  decide
+
+def strict_cute_layout_correct :=
+  checkLayoutSafe_sound certLayout {int(buf_len)} strict_cute_layout_valid
+
+end BeanCert
+
+#print axioms {thm}
+"""
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    return StrictVerifyResult(
+        ok=ok,
+        version=STRICT_VERIFIER_VERSION,
+        mode="cute_layout",
+        theorem_name=thm,
+        axioms=axioms,
+        fp_contract="exact_layout",
+        hw_contract="target_independent",
+        error=err,
+        lean_source=lean_src,
+    )

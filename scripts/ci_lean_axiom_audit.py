@@ -100,6 +100,18 @@ AUDITED_THEOREMS = [
     "Bean.Verified.MegaSound.pairBias_stride_bounds_and_equiv",
     "Bean.Verified.MegaSound.compact2D_pack_unpack_bijection",
     "Bean.Verified.MegaSound.validateCompact2DHandoff_sound",
+    # Bean v0.5 P4-12a CuTeLayout formalization theorems (11 theorems)
+    "Bean.Verified.CuTeLayout.idx2crd_in_bounds",
+    "Bean.Verified.CuTeLayout.crd2idx_lt_cosize",
+    "Bean.Verified.CuTeLayout.evalLinearIdx_lt_cosize",
+    "Bean.Verified.CuTeLayout.rowMajor_eval_id",
+    "Bean.Verified.CuTeLayout.rowMajor_injective",
+    "Bean.Verified.CuTeLayout.colMajor2D_injective",
+    "Bean.Verified.CuTeLayout.rowMajor2D_injective",
+    "Bean.Verified.CuTeLayout.coalesceAdj_equiv",
+    "Bean.Verified.CuTeLayout.tiled2D_non_overlapping",
+    "Bean.Verified.CuTeLayout.checkLayoutSafe_sound",
+    "Bean.Verified.CuTeLayout.checkLayoutSafe2DInjective_sound",
 ]
 
 

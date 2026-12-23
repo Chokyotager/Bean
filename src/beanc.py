@@ -62,6 +62,12 @@ def cmd_decompile(args: argparse.Namespace) -> int:
     tp = typecheck_program(prog)
     if args.to == "pytorch":
         text = emit_pytorch(tp)
+    elif args.to == "cute":
+        from bean_emit_cute import emit_cute_module
+        text = emit_cute_module(tp)
+    elif args.to == "pallas":
+        from bean_emit_pallas import emit_pallas_module
+        text = emit_pallas_module(tp)
     else:
         text = format_bean(prog)
     if args.out:
@@ -149,7 +155,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
         }
     tp = typecheck_program(prog)
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
-    valid_targets = ("cpu", "cuda", "rocm", "lean", "pytorch", "triton")
+    valid_targets = ("cpu", "cuda", "rocm", "lean", "pytorch", "triton", "cute", "pallas")
     if not targets:
         print(
             "[beanc] ERROR: --targets must specify at least one compilation target "
@@ -165,17 +171,28 @@ def cmd_compile(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    dsl_targets = ("triton", "cute", "pallas")
+    allow_dsl_cert = bool(getattr(args, "allow_structural_dsl_cert", False))
     if getattr(args, "verify_strict", False):
         # Fail closed for any emitted target without a Lean 4 TargetValidator certificate!
-        if "pytorch" in targets or "triton" in targets:
-            bad = [t for t in targets if t in ("pytorch", "triton")]
+        if "pytorch" in targets:
             print(
-                f"[beanc] STRICT VERIFICATION (strict_v1) FAILED: target(s) {bad} have no Lean 4 "
+                "[beanc] STRICT VERIFICATION (strict_v1) FAILED: target ['pytorch'] has no Lean 4 "
                 "TargetValidator certificate (fail-closed).",
                 file=sys.stderr,
             )
             return 1
-        unsupported_tgts = [t for t in targets if t not in ("cpu", "cuda", "rocm", "lean")]
+        req_dsl = [t for t in targets if t in dsl_targets]
+        if req_dsl and not allow_dsl_cert:
+            print(
+                f"[beanc] STRICT VERIFICATION (strict_v1) FAILED: Python DSL target(s) {req_dsl} "
+                "have no Lean 4 TargetValidator machine-code certificate (applies to cpu,cuda,rocm,lean). "
+                "Pass --allow-structural-dsl-cert to opt into static DSL AST + Lean CuTeLayout "
+                "('structural_dsl_v1') certification (fail-closed).",
+                file=sys.stderr,
+            )
+            return 1
+        unsupported_tgts = [t for t in targets if t not in ("cpu", "cuda", "rocm", "lean", *dsl_targets)]
         if unsupported_tgts:
             print(
                 f"[beanc] STRICT VERIFICATION (strict_v1) FAILED: unsupported targets {unsupported_tgts} (fail-closed).",
@@ -218,10 +235,91 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
     if "triton" in targets:
         from bean_emit_triton import emit_triton
+        import ast as _ast
+        tr_src = emit_triton(tp, prog.name)
+        tr_entry: Dict[str, Any] = {"path": str(out_dir / f"{prog.name}_triton.py"), "function": f"run_{prog.name}"}
+        if getattr(args, "verify_strict", False) and allow_dsl_cert:
+            tr_errs: List[str] = []
+            try:
+                tree = _ast.parse(tr_src)
+                fn_names = {n.name for n in tree.body if isinstance(n, _ast.FunctionDef)}
+                if f"run_{prog.name}" not in fn_names:
+                    tr_errs.append(f"Missing Triton launcher function 'run_{prog.name}'")
+                if "@triton.jit" not in tr_src:
+                    tr_errs.append("Missing @triton.jit kernel decorator")
+            except SyntaxError as exc:
+                tr_errs.append(f"Triton syntax error: {exc}")
+            if tr_errs:
+                print(
+                    f"[beanc] STRICT DSL VERIFICATION (structural_dsl_v1) FAILED for {prog.name} [triton]:\n"
+                    + "\n".join(tr_errs),
+                    file=sys.stderr,
+                )
+                return 1
+            tr_entry["strict_verify"] = {
+                "cert_tier": "structural_dsl_v1",
+                "passed": True,
+                "errors": [],
+            }
         tr_path = out_dir / f"{prog.name}_triton.py"
-        tr_path.write_text(emit_triton(tp, prog.name), encoding="utf-8")
-        manifest["targets"]["triton"] = {"path": str(tr_path), "function": f"run_{prog.name}"}
+        tr_path.write_text(tr_src, encoding="utf-8")
+        manifest["targets"]["triton"] = tr_entry
         print(f"[beanc] wrote Triton:      {tr_path}")
+
+    if "cute" in targets:
+        from bean_emit_cute import emit_cute_module, verify_cute_strict
+        from bean_tile_ir import classify_tile_program
+        cute_src = emit_cute_module(tp, prog.name)
+        cute_path = out_dir / f"{prog.name}_cute.py"
+        cute_entry: Dict[str, Any] = {"path": str(cute_path), "function": f"launch_{prog.name}"}
+        if getattr(args, "verify_strict", False) and allow_dsl_cert:
+            tile_ir = classify_tile_program(tp)
+            crep = verify_cute_strict(tile_ir, cute_src, run_lean_layout_check=True)
+            if not crep.passed:
+                print(
+                    f"[beanc] STRICT DSL VERIFICATION (structural_dsl_v1) FAILED for {prog.name} [cute]:\n"
+                    + "\n".join(crep.errors),
+                    file=sys.stderr,
+                )
+                return 1
+            cute_entry["strict_verify"] = {
+                "cert_tier": "structural_dsl_v1",
+                "lean_layout_verified": bool(crep.lean_layout_verified),
+                "layouts_checked": len(crep.layouts_checked),
+                "passed": True,
+                "errors": [],
+            }
+        cute_path.write_text(cute_src, encoding="utf-8")
+        manifest["targets"]["cute"] = cute_entry
+        print(f"[beanc] wrote CuTe DSL:    {cute_path}")
+
+    if "pallas" in targets:
+        from bean_emit_pallas import emit_pallas_module, verify_pallas_strict
+        from bean_tile_ir import classify_tile_program
+        pallas_src = emit_pallas_module(tp, prog.name)
+        pallas_path = out_dir / f"{prog.name}_pallas.py"
+        pallas_entry: Dict[str, Any] = {"path": str(pallas_path), "function": f"run_{prog.name}"}
+        if getattr(args, "verify_strict", False) and allow_dsl_cert:
+            tile_ir = classify_tile_program(tp)
+            prep = verify_pallas_strict(tile_ir, pallas_src)
+            if not prep.passed:
+                print(
+                    f"[beanc] STRICT DSL VERIFICATION (structural_dsl_v1) FAILED for {prog.name} [pallas]:\n"
+                    + "\n".join(prep.errors),
+                    file=sys.stderr,
+                )
+                return 1
+            pallas_entry["strict_verify"] = {
+                "cert_tier": "structural_dsl_v1",
+                "grid_arity": int(prep.grid_arity),
+                "block_specs_checked": int(prep.block_specs_checked),
+                "float32_accum_verified": bool(prep.float32_accum_verified),
+                "passed": True,
+                "errors": [],
+            }
+        pallas_path.write_text(pallas_src, encoding="utf-8")
+        manifest["targets"]["pallas"] = pallas_entry
+        print(f"[beanc] wrote Pallas:      {pallas_path}")
 
     for et in exec_targets:
         schema = derive_schedule_schema(tp, target=et, prune_inactive=True)
@@ -528,9 +626,9 @@ def main() -> int:
     sp_en.add_argument("-o", "--out", default="")
     sp_en.set_defaults(func=cmd_encode)
 
-    sp_dc = sub.add_parser("decompile", help="Decompile .gbean or .bean into standalone readable PyTorch or .bean")
+    sp_dc = sub.add_parser("decompile", help="Decompile .gbean or .bean into standalone readable PyTorch, CuTe, Pallas, or .bean")
     sp_dc.add_argument("bean_file")
-    sp_dc.add_argument("--to", choices=["pytorch", "bean"], default="pytorch")
+    sp_dc.add_argument("--to", choices=["pytorch", "bean", "cute", "pallas"], default="pytorch")
     sp_dc.add_argument("--opt", action="store_true", help="Apply semantics-preserving DCE/folding/canonicalisation")
     sp_dc.add_argument("--canonical", action="store_true", help="With --opt, output alpha-canonicalised form")
     sp_dc.add_argument("-o", "--out", default="")
@@ -548,7 +646,7 @@ def main() -> int:
     sp_sc.add_argument("--target", choices=["cuda", "rocm", "cpu"], default="cuda")
     sp_sc.set_defaults(func=cmd_schema)
 
-    sp_co = sub.add_parser("compile", help="Compile .bean/.gbean simultaneously to Lean 4, CUDA, ROCm, CPU, and/or PyTorch")
+    sp_co = sub.add_parser("compile", help="Compile .bean/.gbean simultaneously to Lean 4, CUDA, ROCm, CPU, PyTorch, Triton, CuTe, and/or Pallas")
     sp_co.add_argument("bean_file")
     sp_co.add_argument("--targets", default="lean,cuda,cpu")
     sp_co.add_argument("--sched", default="")
@@ -560,6 +658,11 @@ def main() -> int:
     sp_co.add_argument("--opt", action="store_true", help="Apply semantics-preserving optimization before lowering")
     sp_co.add_argument("--check-lean", action="store_true")
     sp_co.add_argument("--verify-strict", action="store_true", help="Opt-in end-to-end Lean 4 formal translation validation (strict_v1)")
+    sp_co.add_argument(
+        "--allow-structural-dsl-cert",
+        action="store_true",
+        help="With --verify-strict, allow static DSL AST + Lean CuTeLayout ('structural_dsl_v1') verification for triton/cute/pallas",
+    )
     sp_co.add_argument("--fp-contract", choices=["auto", "exact", "ieee", "mixed", "fast"], default="auto")
     sp_co.add_argument("--hw-contract", choices=["auto", "cpu", "cuda", "rocm_cdna", "rocm_rdna"], default="auto")
     sp_co.set_defaults(func=cmd_compile)

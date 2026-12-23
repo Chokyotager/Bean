@@ -2779,6 +2779,7 @@ structure TargetDivState where
   warpDiv     : List String
   ctaOnly     : List String
   tidAliases  : List String
+  smemBufs    : List String := []
   locals      : List String := []
   mutW        : List String := []
   mutC        : List String := []
@@ -2904,7 +2905,8 @@ def targetStmtDivCheckD (ws : Nat) (rec : TargetDivState → List TargetStmt →
       { st1 with ok := st.ok && eOk }
     | .declArray _ nm _ none =>
       tRecordDecl st nm (tCurDivLv st) false
-    | .declSmem _ _ _ => st
+    | .declSmem nm _ _ =>
+      { st with smemBufs := addUniqueStrT nm st.smemBufs }
     | .assign l r =>
       let eOk := targetExprUniformCollectives st.inWarpDiv l && targetExprUniformCollectives st.inWarpDiv r
       let st1 := targetTaintAssign ws st l r
@@ -2930,6 +2932,7 @@ def targetStmtDivCheckD (ws : Nat) (rec : TargetDivState → List TargetStmt →
         warpDiv     := st.warpDiv
         ctaOnly     := st.ctaOnly
         tidAliases  := st.tidAliases
+        smemBufs    := st.smemBufs
         locals      := []
         mutW        := []
         mutC        := []
@@ -2975,6 +2978,7 @@ def targetStmtDivCheckD (ws : Nat) (rec : TargetDivState → List TargetStmt →
         warpDiv     := if hdrW then addUniqueStrT lvar w else w
         ctaOnly     := if !hdrW && hdrC then addUniqueStrT lvar c else c
         tidAliases  := removeStrT lvar st.tidAliases
+        smemBufs    := st.smemBufs
         locals      := [lvar]
         mutW        := []
         mutC        := []
@@ -3028,7 +3032,19 @@ def targetStmtDivCheckD (ws : Nat) (rec : TargetDivState → List TargetStmt →
         targetExprUniformCollectives st.inWarpDiv bo && targetExprUniformCollectives st.inWarpDiv vi &&
         vals.all (targetExprUniformCollectives st.inWarpDiv)
       { st with ok := st.ok && eOk }
-    | .ctaBarrier | .asyncCommit | .asyncWait _ | .blockReduce _ _ _ _ =>
+    | .ctaBarrier =>
+      -- A uniform CTA barrier synchronizes all `__shared__` buffers across every thread in the CTA:
+      -- post-barrier loads from a synchronized SMEM buffer at a uniform index are CTA-uniform,
+      -- while loads at thread-varying indices still inherit the index divergence and thread-local
+      -- `declArray` buffers remain tainted.
+      let ok' := st.ok && !st.inCtaDiv
+      if ok' && !st.inWarpDiv then
+        let w' := st.warpDiv.filter (fun nm => !st.smemBufs.contains nm)
+        let c' := st.ctaOnly.filter (fun nm => !st.smemBufs.contains nm)
+        { st with warpDiv := w', ctaOnly := c', ok := true }
+      else
+        { st with ok := ok' }
+    | .asyncCommit | .asyncWait _ | .blockReduce _ _ _ _ =>
       { st with ok := st.ok && !st.inCtaDiv }
     | .warpReduce _ | .tcMmaLoop _ | .tcMmaGridLoop _ =>
       { st with ok := st.ok && !st.inWarpDiv }
