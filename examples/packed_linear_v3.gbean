@@ -1,0 +1,276 @@
+version 3
+capsule packed_linear_v3
+io_sig (A:f32[M,K]) -> (C:f32[M,N])
+state_sig (P_codes:u32[N,K], P_scale:f32[N], P_bwd:f32[K,N])
+mut_state (running_amax:f32[N])
+capsule_json <<EOF
+{
+  "assumptions": [],
+  "bwd_dag": {
+    "explicit_edges": [],
+    "extra_io_inputs": [
+      {
+        "dtype": "f32",
+        "name": "dC",
+        "shape": [
+          "M",
+          "N"
+        ]
+      }
+    ],
+    "extra_io_outputs": [
+      {
+        "dtype": "f32",
+        "name": "dA",
+        "shape": [
+          "M",
+          "K"
+        ]
+      }
+    ],
+    "intermediates": [],
+    "name": "packed_linear_bwd",
+    "stages": [
+      {
+        "control": {
+          "cond_id": 0,
+          "first": null,
+          "kind": "noop",
+          "max_iters": 1,
+          "second": null,
+          "smem_bytes": 0
+        },
+        "cute_layouts": [
+          {
+            "buf_len": 256,
+            "name": "dc_tile",
+            "shape": [
+              16,
+              16
+            ],
+            "stride": [
+              1,
+              16
+            ]
+          }
+        ],
+        "dim_bindings": {},
+        "extern_desc": {},
+        "extern_kind": null,
+        "fallback_bean_spec": null,
+        "gbean_v2_text": "version 2\nsig bwd_dx(dC: f32[M, N], W_bwd: f32[K, N]) -> (dA: f32[M, K])\nisa_dict 0:enter_par:1:1.2 1:contract:1:1.4 2:store_out:1:1.5 3:end_block:1:1.4\nconsts 0.0 1.0 -1.0 0.5 2.0 -0.5 0.25 0.1 0.79788456 0.044715 0.70710678 1e-05 -1e+30 10.0 0.01 -2.0\niconsts 0 1 2 -1 4 8 16 32\ngene 0 0 0 0 7 0 0 0 0 2 8 0 1 1 11 0 0 0 2 0 11 0 0 0 3 0 0 0 0 0 3 0 0 0 0 0\n",
+        "grid_dims": [
+          "auto",
+          "auto",
+          "auto"
+        ],
+        "inputs": {
+          "W_bwd": "P_bwd",
+          "dC": "dC"
+        },
+        "kind": "gbean_v2",
+        "outputs": {
+          "dA": "dA"
+        },
+        "regs_per_thread_est": 64,
+        "schedule_ir": null,
+        "smem_bytes_override": 4096,
+        "smem_fuse_group": null,
+        "stage_id": "bwd0_dx",
+        "workspace_bytes": 0
+      }
+    ]
+  },
+  "dim_args": [
+    "M",
+    "N",
+    "K"
+  ],
+  "fwd_dag": {
+    "explicit_edges": [],
+    "extra_io_inputs": [],
+    "extra_io_outputs": [],
+    "intermediates": [
+      {
+        "alias_byte_offset": 0,
+        "alias_of": null,
+        "alignment_bytes": 128,
+        "comm_hint": "none",
+        "device_id": 0,
+        "dtype": "f32",
+        "is_layer_array": false,
+        "kind": "activation",
+        "l2_persist": false,
+        "layout": "row_major",
+        "lifetime": null,
+        "name": "H_w",
+        "owner": "megakernel",
+        "shape": [
+          "N",
+          "K"
+        ],
+        "strides": null
+      }
+    ],
+    "name": "packed_linear_fwd",
+    "stages": [
+      {
+        "control": {
+          "cond_id": 0,
+          "first": null,
+          "kind": "noop",
+          "max_iters": 1,
+          "second": null,
+          "smem_bytes": 0
+        },
+        "cute_layouts": [
+          {
+            "buf_len": 256,
+            "name": "w_tile",
+            "shape": [
+              16,
+              16
+            ],
+            "stride": [
+              1,
+              16
+            ]
+          }
+        ],
+        "dim_bindings": {},
+        "extern_desc": {},
+        "extern_kind": null,
+        "fallback_bean_spec": null,
+        "gbean_v2_text": "version 2\nsig unpack_u32_deq(Q_u32: u32[N, K], Scale: f32[N]) -> (W_f32: f32[N, K])\nisa_dict 0:enter_par:1:1.2 1:vec_index:1:1.1 2:load_tensor:1:1.6 3:const_i:1:0.8 4:bfe_u32:1:0.5 5:cast_f32:1:1 6:mul_f:1:1.6 7:store_out:1:1.5 8:end_block:1:1.4\nconsts 0.0 1.0 -1.0 0.5 2.0 -0.5 0.25 0.1 0.79788456 0.044715 0.70710678 1e-05 -1e+30 10.0 0.01 -2.0\niconsts 0 1 2 -1 4 8 16 32\ngene 0 0 0 0 6 0 1 0 10 0 0 0 0 0 0 1 7 0 2 0 8 0 0 0 3 1 9 0 0 0 3 1 10 0 4 0 4 0 11 8 9 10 5 0 11 11 0 0 6 0 12 11 10 0 7 0 12 0 0 0 8 0 0 0 0 0 8 0 0 0 0 0\n",
+        "grid_dims": [
+          "auto",
+          "auto",
+          "auto"
+        ],
+        "inputs": {
+          "Q_u32": "P_codes",
+          "Scale": "P_scale"
+        },
+        "kind": "gbean_v2",
+        "outputs": {
+          "W_f32": "H_w"
+        },
+        "regs_per_thread_est": 48,
+        "schedule_ir": null,
+        "smem_bytes_override": 4096,
+        "smem_fuse_group": null,
+        "stage_id": "st0_unpack",
+        "workspace_bytes": 0
+      },
+      {
+        "control": {
+          "cond_id": 0,
+          "first": null,
+          "kind": "noop",
+          "max_iters": 1,
+          "second": null,
+          "smem_bytes": 0
+        },
+        "cute_layouts": [],
+        "dim_bindings": {},
+        "extern_desc": {
+          "K": "K",
+          "M": "M",
+          "N": "N",
+          "dtype": "f32",
+          "transB": "T"
+        },
+        "extern_kind": "cublaslt_gemm",
+        "fallback_bean_spec": null,
+        "gbean_v2_text": null,
+        "grid_dims": [
+          "auto",
+          "auto",
+          "auto"
+        ],
+        "inputs": {
+          "A": "A",
+          "B": "H_w"
+        },
+        "kind": "extern",
+        "outputs": {
+          "D": "C"
+        },
+        "regs_per_thread_est": 64,
+        "schedule_ir": null,
+        "smem_bytes_override": 0,
+        "smem_fuse_group": null,
+        "stage_id": "st1_gemm",
+        "workspace_bytes": 4096
+      }
+    ]
+  },
+  "io_sig": {
+    "inputs": [
+      {
+        "dtype": "f32",
+        "name": "A",
+        "shape": [
+          "M",
+          "K"
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "dtype": "f32",
+        "name": "C",
+        "shape": [
+          "M",
+          "N"
+        ]
+      }
+    ]
+  },
+  "metadata": {},
+  "mut_state": [
+    {
+      "alignment_bytes": 256,
+      "dtype": "f32",
+      "name": "running_amax",
+      "shape": [
+        "N"
+      ],
+      "zero_init": true
+    }
+  ],
+  "name": "packed_linear_v3",
+  "state_sig": [
+    {
+      "dtype": "u32",
+      "init_kind": "zeros",
+      "init_meta": {},
+      "name": "P_codes",
+      "shape": [
+        "N",
+        "K"
+      ]
+    },
+    {
+      "dtype": "f32",
+      "init_kind": "ones",
+      "init_meta": {},
+      "name": "P_scale",
+      "shape": [
+        "N"
+      ]
+    },
+    {
+      "dtype": "f32",
+      "init_kind": "copy",
+      "init_meta": {},
+      "name": "P_bwd",
+      "shape": [
+        "K",
+        "N"
+      ]
+    }
+  ],
+  "version": 3
+}
+EOF

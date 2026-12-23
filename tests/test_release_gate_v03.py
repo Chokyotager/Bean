@@ -52,13 +52,23 @@ def gate_1_lean_zero_sorry_and_axioms():
 def gate_2_thousand_genome_replay():
     print("[Gate-2] 1,000+ historical .gbean v1 & v2 genome replay...")
     rng = random.Random(202603)
-    # 2a. All repository .gbean examples
+    # 2a. All repository .gbean examples (v1/v2 leaf genomes and v3 operator capsules)
     ex_gbeans = sorted((ROOT / "examples").glob("*.gbean"))
     for gp in ex_gbeans:
-        gf = parse_gbean_file(gp)
-        txt = format_gbean_file(gf)
-        gf2 = parse_gbean_source(txt)
-        assert typecheck_program(gf2.program) is not None
+        first_line = gp.read_text(encoding="utf-8").splitlines()[0].strip()
+        if first_line == "version 3":
+            from bean_gbean_v3 import format_gbean_v3, parse_gbean_v3_file, parse_gbean_v3_text
+
+            cap = parse_gbean_v3_file(gp)
+            txt = format_gbean_v3(cap)
+            cap2 = parse_gbean_v3_text(txt)
+            assert cap2.io_sig.fingerprint() == cap.io_sig.fingerprint()
+            assert cap2.to_mega_graph("fwd") is not None
+        else:
+            gf = parse_gbean_file(gp)
+            txt = format_gbean_file(gf)
+            gf2 = parse_gbean_source(txt)
+            assert typecheck_program(gf2.program) is not None
     # 2b. 500 v1 random/mutated byte genomes
     v1_ok = 0
     for i in range(500):

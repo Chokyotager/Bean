@@ -78,6 +78,38 @@ While `.gbean` `version 2` remains the total byte-genome format for individual l
 - **Universal Machine Atoms & Bounded Control**: Exposes low-level `u32` bit-slice/pack ops (`bfe`, `bfi`, `fshl`, `fshr`, `popc`, `bit_xor`), portable 32-lane active-mask `warp_lut`, `CuTeLayout` tuples, fuel-bounded `while_tile` / `if_tile` control, and the full physically legal `ScheduleIR` space.
 - **Lean 4 Safety & Outside-TCB `prepare`**: Verified in [`lean/Bean/Verified/GBeanV3.lean`](lean/Bean/Verified/GBeanV3.lean) (bounded termination, SMEM budgets, 256B `mut_state` disjointness, `CuTeLayout` bounds, exact 32-bit `bfi32`, and DAG acyclicity). Structural host buffer materialisation (`zeros`, `ones`, `copy`, `custom`) and any downstream `prepare_hook` run strictly outside the Lean TCB (`prepare_outside_tcb = True`).
 
+[`examples/packed_linear_v3.gbean`](examples/packed_linear_v3.gbean) — minimal `version 3` capsule composing a `u32` bit-unpacking `.gbean v2` leaf (`bfe`) with a `cublaslt_gemm` extern in `fwd_dag` and a decoupled `bwd_dag`:
+
+```text
+version 3
+capsule packed_linear_v3
+io_sig (A:f32[M,K]) -> (C:f32[M,N])
+state_sig (P_codes:u32[N,K], P_scale:f32[N], P_bwd:f32[K,N])
+mut_state (running_amax:f32[N])
+capsule_json <<EOF
+{ ... "fwd_dag": [st0_unpack (gbean_v2), st1_gemm (cublaslt_gemm)], "bwd_dag": [bwd0_dx (gbean_v2)] ... }
+EOF
+```
+
+Decompiling with `python3 src/beanc.py decompile examples/packed_linear_v3.gbean` inspects the full capsule DAG and expands each embedded `version 2` leaf:
+
+```text
+// Bean .gbean v3 Operator Capsule: packed_linear_v3
+// io_sig:    (A: f32[M, K]) -> (C: f32[M, N])
+// state_sig: (P_codes: u32[N, K] (init=zeros), P_scale: f32[N] (init=ones), P_bwd: f32[K, N] (init=copy))
+// mut_state: (running_amax: f32[N] (align=256B))
+
+// === fwd_dag: packed_linear_fwd (2 stage(s)) ===
+// Stage [0] st0_unpack (gbean_v2, fuse_group=None, in={'Q_u32': 'P_codes', 'Scale': 'P_scale'}, out={'W_f32': 'H_w'})
+bean unpack_u32_deq(Q_u32: u32[N, K], Scale: f32[N]) -> (W_f32: f32[N, K]) { ... }
+
+// Stage [1] st1_gemm (extern=cublaslt_gemm, workspace=4096B, in={'A': 'A', 'B': 'H_w'}, out={'D': 'C'}, ...)
+
+// === bwd_dag: packed_linear_bwd (1 stage(s)) ===
+// Stage [0] bwd0_dx (gbean_v2, fuse_group=None, in={'W_bwd': 'P_bwd', 'dC': 'dC'}, out={'dA': 'dA'})
+bean bwd_dx(dC: f32[M, N], W_bwd: f32[K, N]) -> (dA: f32[M, K]) { ... }
+```
+
 ## Examples & Scheduling
 
 [`examples/`](examples/) includes paired `.bean` and `.gbean` implementations covering **ML kernels** (FLCE forward/backward, RMSNorm + SwiGLU forward/backward, FlashAttention & 4D GQA FlashAttention, LayerNorm + GELU, BF16 Tensor Core linear + GELU, online Softmax, fused SwiGLU linear, 4D RoPE, and 3D GroupNorm) as well as **bounded stateful meta-optimisers** (`meta_anneal_opt`, `meta_pop_opt`). The universal ISA also supports FlexAttention masks with `absent`, sparse `TopK(K)` FFNs, segmented `scan_fold` recurrences, `Welford`/`Min`/`ArgMin`/`ArgMax`/`Entropy`/N-ary `Product(...)` monoids, stable nonlinearities, quantisation (`quant_i8`), bitwise ops, `outer`/`permute`/`sort`, and gradient primitives (`stop_grad`, `straight_through`, `scatter_add`).
@@ -120,8 +152,8 @@ python3 src/beanc.py compile examples/bf16_linear_gelu.bean --targets cute,palla
 python3 src/beanc.py compile examples/flce_fwd_v2.gbean --targets lean,cuda,rocm,cpu,pytorch,triton,cute,pallas --check-lean
 
 # Compile and Lean-verify a `.gbean v3` Operator Capsule (hybrid CUDA + manifest), or inspect its DAG:
-python3 src/beanc.py compile capsule_v3.gbean --verify-strict --out-dir out_v3
-python3 src/beanc.py decompile capsule_v3.gbean
+python3 src/beanc.py compile examples/packed_linear_v3.gbean --verify-strict --out-dir out_v3
+python3 src/beanc.py decompile examples/packed_linear_v3.gbean
 
 # Export a specialised multi-schedule Pareto bundle (.so / .cuh + PyTorch wrapper, or C++17 TORCH_LIBRARY ABI):
 python3 src/beanc.py bundle examples/gqa_flash_attn.bean --target cpu --dtypes f32,bf16 --out-dir out_bundle
