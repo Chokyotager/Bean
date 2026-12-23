@@ -663,14 +663,14 @@ def parse_gbean_any(
     *,
     default_v2_banks: Optional[Tuple[int, int, int]] = None,
 ):
-    """Unified `.gbean` v1/v2/v3 parser dispatching `version 3` capsules cleanly."""
+    """Unified parser for `.gbean` (v1/v2) leaf genomes and `.cbean` operator capsules."""
     for raw in text.splitlines():
         line = raw.split("//", 1)[0].strip()
         if not line:
             continue
-        if line == "version 3" or line.startswith("version 3 "):
-            from bean_gbean_v3 import parse_gbean_v3_text
-            return parse_gbean_v3_text(text)
+        if line == "cbean 1" or line.startswith("cbean 1 "):
+            from bean_cbean import parse_cbean_text
+            return parse_cbean_text(text)
         break
     return parse_gbean_source(text, default_v2_banks=default_v2_banks)
 
@@ -680,7 +680,7 @@ def parse_gbean_any_file(
     *,
     default_v2_banks: Optional[Tuple[int, int, int]] = None,
 ):
-    """Read and parse any `.gbean` v1/v2/v3 file from disk."""
+    """Read and parse a `.gbean` (v1/v2) or `.cbean` file from disk."""
     with open(path, "r", encoding="utf-8") as f:
         return parse_gbean_any(f.read(), default_v2_banks=default_v2_banks)
 

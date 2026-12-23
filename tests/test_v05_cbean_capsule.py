@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Bean v0.5 `.gbean v3` Minimal Operator Capsule Verification Suite.
+"""Bean v0.5 `.cbean` Minimal Operator Capsule Verification Suite.
 
-Tests all 4 pillars of `.gbean v3` on top of existing `MegaGraph` + `MegaExternNode` + 256B arena:
+Tests all 4 pillars of `.cbean` on top of existing `MegaGraph` + `MegaExternNode` + 256B arena:
   1. Signatures & Persistent State: fixed external `io_sig` (`A -> C`), evolvable mixed-dtype
      `state_sig` (`u32`, `bf16`, `f32`, `f8e4m3`), 256B-aligned persistent `mut_state` slots
-     disjoint from transient scratch, `version 3` serialization round-trip, and `io_sig`-preserving
+     disjoint from transient scratch, `cbean 1` serialization round-trip, and `io_sig`-preserving
      evolutionary mutations.
   2. Multi-Stage & Independent Backward DAGs: `fwd_dag` with in-tile SMEM reuse (`smem_fuse_group`
      -> `tile_local` + `handoff_mode="smem"`) + vendor `MegaExternNode`s (`cublaslt_gemm` and
@@ -14,7 +14,7 @@ Tests all 4 pillars of `.gbean v3` on top of existing `MegaGraph` + `MegaExternN
      verified across Interpreter, `.gbean v2` (`optional_family="machine_atoms"`, zero legacy bloat),
      PyTorch, CPU (`g++`), and CUDA (`nvcc` RTX 3090), plus full physically legal `ScheduleIR`
      enumeration with zero heuristic clamps.
-  4. Lean 4 Formal Verification (`Bean.Verified.GBeanV3.checkCapsuleSafe_sound`): positive
+  4. Lean 4 Formal Verification (`Bean.Verified.CBean.checkCapsuleSafe_sound`): positive
      certificate + 4 adversarial rejections (SMEM overflow in `while_tile`, misaligned/overlapping
      `mut_state`, OOB `CuTeLayout`, cyclic DAG).
   5. Host `prepare(source=None, dims=None, custom_inits=None, prepare_hook=None)` Outside Lean TCB:
@@ -45,27 +45,27 @@ from bean_emit_pytorch import emit_pytorch
 from bean_emit_triton import emit_triton
 from bean_gbean import GBeanFile, format_bean, parse_gbean_any
 from bean_gbean_v2 import ISADictionary, OPTIONAL_ISA_FAMILIES
-from bean_gbean_v3 import (
+from bean_cbean import (
     VALID_STATE_INITS,
     CapsuleDagSpec,
     CapsuleIOSig,
     CapsuleStage,
     CapsuleStateParam,
-    GBeanV3Capsule,
+    CBeanCapsule,
     PersistentStateSlot,
     PreparedCapsuleState,
-    export_lean_gbean_v3_certificate,
+    export_lean_cbean_certificate,
     extract_tile_control_from_program,
-    format_gbean_v3,
-    mutate_v3_capsule,
-    parse_gbean_v3_text,
+    format_cbean,
+    mutate_cbean_capsule,
+    parse_cbean_text,
     tile_control_if,
     tile_control_noop,
     tile_control_seq,
     tile_control_smem,
     tile_control_step_bound,
     tile_control_while,
-    verify_gbean_v3_strict,
+    verify_cbean_strict,
 )
 from bean_interp import interpret_bean
 from bean_lower import lower_typed_program
@@ -99,8 +99,8 @@ def _has_torch() -> bool:
         return False
 
 
-def _build_sample_capsule() -> GBeanV3Capsule:
-    """Build a multi-stage `.gbean v3` capsule with fixed `io_sig`, mixed-dtype `state_sig`,
+def _build_sample_capsule() -> CBeanCapsule:
+    """Build a multi-stage `.cbean` capsule with fixed `io_sig`, mixed-dtype `state_sig`,
     256B persistent `mut_state`, multi-stage `fwd_dag` (.gbean v2 leaves + `cublaslt_gemm` +
     `cusparselt_matmul`), decoupled `bwd_dag`, `CuTeLayout`s, and fuel-bounded `while_tile`."""
     p_deq = parse_bean_source("""
@@ -220,7 +220,7 @@ bean bwd_grad_a(dC: f32[M, N], W_bwd_T: f32[K, N]) -> (dA: f32[M, K]) {
         extra_io_outputs=(Param("dA", "f32", ["M", "K"], is_output=True),),
     )
 
-    return GBeanV3Capsule(
+    return CBeanCapsule(
         name="demo_v3_linear",
         io_sig=CapsuleIOSig(
             inputs=(Param("A", "f32", ["M", "K"], is_output=False),),
@@ -241,8 +241,8 @@ bean bwd_grad_a(dC: f32[M, N], W_bwd_T: f32[K, N]) -> (dA: f32[M, K]) {
     )
 
 
-class TestV05GBeanV3Capsule(unittest.TestCase):
-    """Comprehensive verification of the `.gbean v3` Minimal Operator Capsule."""
+class TestV05CBeanCapsule(unittest.TestCase):
+    """Comprehensive verification of the `.cbean` Minimal Operator Capsule."""
 
     # ------------------------------------------------------------------
     # 1. Signatures, Persistent 256B `mut_state`, Round-Trip & Mutations
@@ -251,13 +251,13 @@ class TestV05GBeanV3Capsule(unittest.TestCase):
         cap = _build_sample_capsule()
         orig_io_fp = cap.io_sig.fingerprint()
 
-        # Textual `version 3` serialize -> parse round-trip
-        txt = format_gbean_v3(cap)
-        self.assertTrue(txt.startswith("version 3\n"))
+        # Textual `cbean 1` serialize -> parse round-trip
+        txt = format_cbean(cap)
+        self.assertTrue(txt.startswith("cbean 1\n"))
         self.assertIn("io_sig (", txt)
         self.assertIn("state_sig (", txt)
         self.assertIn("mut_state (", txt)
-        cap2 = parse_gbean_v3_text(txt)
+        cap2 = parse_cbean_text(txt)
         self.assertEqual(cap2.name, cap.name)
         self.assertEqual(cap2.io_sig.fingerprint(), orig_io_fp)
         self.assertEqual([p.dtype for p in cap2.state_sig], ["u32", "f32", "f32"])
@@ -285,7 +285,7 @@ class TestV05GBeanV3Capsule(unittest.TestCase):
         hw = discover_hardware_spec("sm_86")
         cur = cap2
         for kind in ("mutate_leaf_gene", "mutate_schedule", "mutate_state_dtype", "add_state_aux", "mutate_while_fuel"):
-            nxt = mutate_v3_capsule(cur, rng=rng, hw=hw, mutation_kind=kind)
+            nxt = mutate_cbean_capsule(cur, rng=rng, hw=hw, mutation_kind=kind)
             self.assertEqual(nxt.io_sig.fingerprint(), orig_io_fp, f"io_sig mutated during {kind}!")
             cur = nxt
         self.assertGreater(len(cur.state_sig), len(cap2.state_sig))
@@ -307,7 +307,7 @@ class TestV05GBeanV3Capsule(unittest.TestCase):
         # In-tile fused consecutive .gbean v2 stages share `smem_fuse_group` -> `tile_local` + `handoff_mode="smem"`
         p_s1 = parse_bean_source("bean s1(X: f32[M, K]) -> (T: f32[M, K]) { par m in 0..M { par k in 0..K { T[m, k] := X[m, k] + 1.0 } } }")
         p_s2 = parse_bean_source("bean s2(T: f32[M, K]) -> (Y: f16[M, K]) { par m in 0..M { par k in 0..K { Y[m, k] := T[m, k] * 2.0 } } }")
-        fused_cap = GBeanV3Capsule(
+        fused_cap = CBeanCapsule(
             name="fused_smem_and_cusparselt",
             io_sig=CapsuleIOSig(
                 inputs=(Param("X", "f32", ["M", "K"]),),
@@ -466,29 +466,29 @@ bean fuel_while_probe(X: f32[N]) state (S: f32[N]) -> (Y: f32[N]) {
         self.assertIn(4, {s.pipeline.stages for s in gemm_space})
 
     # ------------------------------------------------------------------
-    # 4. Lean 4 Formal Capsule Soundness (`Bean.Verified.GBeanV3`)
+    # 4. Lean 4 Formal Capsule Soundness (`Bean.Verified.CBean`)
     # ------------------------------------------------------------------
-    def test_4_lean_gbean_v3_soundness_and_adversarial_rejections(self) -> None:
+    def test_4_lean_cbean_soundness_and_adversarial_rejections(self) -> None:
         cap = _build_sample_capsule()
         dims = {"M": 16, "N": 16, "K": 16}
         hw = discover_hardware_spec("sm_86")
 
         # 4a. Positive Lean 4 verification (`by decide` + `checkCapsuleSafe_sound` + hybrid arena verify)
-        rep = verify_gbean_v3_strict(cap, dims, hw=hw, verify_lean=True, verify_hybrid_plan=True)
-        self.assertTrue(rep.passed, f"Positive GBeanV3 Lean check failed: {rep.errors}")
+        rep = verify_cbean_strict(cap, dims, hw=hw, verify_lean=True, verify_hybrid_plan=True)
+        self.assertTrue(rep.passed, f"Positive CBean Lean check failed: {rep.errors}")
         self.assertTrue(rep.lean_verified)
         self.assertTrue(rep.hybrid_arena_verified)
-        self.assertEqual(rep.cert_tier, "gbean_v3_envelope_lean_v1+extern_assumed_abi")
+        self.assertEqual(rep.cert_tier, "cbean_envelope_lean_v1+extern_assumed_abi")
         self.assertTrue(rep.prepare_outside_tcb)
         self.assertEqual(rep.fwd_stages_checked, 3)
         self.assertEqual(rep.bwd_stages_checked, 1)
         self.assertEqual(rep.extern_nodes_assumed_abi, ("st1_gemm_lt",))
         self.assertIsNotNone(rep.lean_elapsed_s)
         self.assertLess(rep.lean_elapsed_s, 5.0)
-        print(f"  [GBeanV3 Lean] positive capsule check: tier={rep.cert_tier}, lean={rep.lean_elapsed_s:.3f}s PASS")
+        print(f"  [CBean Lean] positive capsule check: tier={rep.cert_tier}, lean={rep.lean_elapsed_s:.3f}s PASS")
 
         # 4b. Adversarial negative rejections in Lean 4 kernel:
-        base_lean, _, _ = export_lean_gbean_v3_certificate(cap, dims, hw, theorem_name="adv_base")
+        base_lean, _, _ = export_lean_cbean_certificate(cap, dims, hw, theorem_name="adv_base")
 
         # (i) `while_tile` body SMEM exceeds hw.maxSmemBytes (999999 B) -> MUST reject!
         bad_smem = base_lean.replace("TileControlOp.smemUse 8192", "TileControlOp.smemUse 999999", 1)
@@ -512,14 +512,14 @@ bean fuel_while_probe(X: f32[N]) state (S: f32[N]) -> (Y: f32[N]) {
     def test_5_host_prepare_primitive_init_and_external_hook(self) -> None:
         from unittest import mock
 
-        # 5a. Domain-agnostic invariant: VALID_STATE_INITS and zero ML heuristics in bean_gbean_v3.py
+        # 5a. Domain-agnostic invariant: VALID_STATE_INITS and zero ML heuristics in bean_cbean.py
         self.assertEqual(VALID_STATE_INITS, ("zeros", "ones", "copy", "custom"))
-        v3_src = (ROOT / "src" / "bean_gbean_v3.py").read_text(encoding="utf-8")
+        v3_src = (ROOT / "src" / "bean_cbean.py").read_text(encoding="utf-8")
         for forbidden in ("torch.optim", "linalg.svd", "_ste_", "nm_prune", "absmax_quant"):
             self.assertNotIn(
                 forbidden,
                 v3_src,
-                f"ML-specific heuristic {forbidden!r} MUST NOT exist in src/bean_gbean_v3.py!",
+                f"ML-specific heuristic {forbidden!r} MUST NOT exist in src/bean_cbean.py!",
             )
 
         M, N, K = 8, 4, 6
@@ -532,7 +532,7 @@ bean linear_leaf(A: f32[M, K], W: f32[N, K], Scale: f32[N]) -> (C: f32[M, N]) {
   }
 }
 """)
-        cap = GBeanV3Capsule(
+        cap = CBeanCapsule(
             name="prim_prepare_linear",
             io_sig=CapsuleIOSig(
                 inputs=(Param("A", "f32", ["M", "K"]),),
@@ -595,7 +595,7 @@ bean linear_leaf(A: f32[M, K], W: f32[N, K], Scale: f32[N]) -> (C: f32[M, N]) {
         # 5c. Downstream `prepare_hook` delegation (outside Lean TCB strictly preserved)
         hook_calls = []
 
-        def _my_hook(c: GBeanV3Capsule, st: PreparedCapsuleState, d: dict) -> PreparedCapsuleState:
+        def _my_hook(c: CBeanCapsule, st: PreparedCapsuleState, d: dict) -> PreparedCapsuleState:
             hook_calls.append((c.name, dict(d)))
             st.state_tensors["Scale"] = [3.0] * d["N"]
             st.meta["hook_applied"] = True
@@ -643,9 +643,9 @@ bean linear_leaf(A: f32[M, K], W: f32[N, K], Scale: f32[N]) -> (C: f32[M, N]) {
             self.assertEqual(int(prep_pt.mut_state_tensors["step_counter"].to(torch.int64).sum().item()), 0)
 
     # ------------------------------------------------------------------
-    # 6. Hardening: `mutate_v3_capsule` Dtype Propagation & Phenotypic Genes
+    # 6. Hardening: `mutate_cbean_capsule` Dtype Propagation & Phenotypic Genes
     # ------------------------------------------------------------------
-    def test_6_mutate_v3_capsule_dtype_propagation_and_phenotypic_genes(self) -> None:
+    def test_6_mutate_cbean_capsule_dtype_propagation_and_phenotypic_genes(self) -> None:
         cap = _build_sample_capsule()
         dims = {"M": 16, "N": 16, "K": 16}
         hw = discover_hardware_spec("sm_86")
@@ -654,7 +654,7 @@ bean linear_leaf(A: f32[M, K], W: f32[N, K], Scale: f32[N]) -> (C: f32[M, N]) {
         # 20 random `mutate_state_dtype` draws MUST always produce valid `MegaGraph` + `emit_mega_hybrid_cuda`
         for seed in range(20):
             rng = random.Random(100 + seed)
-            mcap = mutate_v3_capsule(cap, rng=rng, hw=hw, mutation_kind="mutate_state_dtype")
+            mcap = mutate_cbean_capsule(cap, rng=rng, hw=hw, mutation_kind="mutate_state_dtype")
             self.assertEqual(mcap.io_sig.fingerprint(), orig_io_fp)
             mg_f = mcap.to_mega_graph("fwd", dims=dims)
             hp_f = plan_mega_hybrid_graph(mg_f, dims)
@@ -668,7 +668,7 @@ bean linear_leaf(A: f32[M, K], W: f32[N, K], Scale: f32[N]) -> (C: f32[M, N]) {
         changed = False
         for seed in range(10):
             rng = random.Random(200 + seed)
-            mcap = mutate_v3_capsule(cap, rng=rng, hw=hw, mutation_kind="mutate_leaf_gene")
+            mcap = mutate_cbean_capsule(cap, rng=rng, hw=hw, mutation_kind="mutate_leaf_gene")
             for st_old, st_new in zip(cap.fwd_dag.stages, mcap.fwd_dag.stages):
                 if st_old.kind == "gbean_v2" and st_old.gbean_v2 is not None and st_new.gbean_v2 is not None:
                     if st_new.gbean_v2.program != st_old.gbean_v2.program:
@@ -941,7 +941,7 @@ bean chunk_accum(X: f32[N, 8], Lim: i32[N]) -> (Y: f32[N]) {
 
         hw = discover_hardware_spec("sm_86")
         # Capsule with `control=noop` -> auto-extracts & PASSES Lean verification!
-        cap_auto = GBeanV3Capsule(
+        cap_auto = CBeanCapsule(
             name="auto_ctrl_cap",
             io_sig=CapsuleIOSig(
                 inputs=(Param("X", "f32", ["N", "8"]), Param("Lim", "i32", ["N"])),
@@ -964,11 +964,11 @@ bean chunk_accum(X: f32[N, 8], Lim: i32[N]) -> (Y: f32[N]) {
             ),
             dim_args=("N",),
         )
-        rep_auto = verify_gbean_v3_strict(cap_auto, {"N": 16}, hw=hw, verify_lean=True, verify_hybrid_plan=False)
+        rep_auto = verify_cbean_strict(cap_auto, {"N": 16}, hw=hw, verify_lean=True, verify_hybrid_plan=False)
         self.assertTrue(rep_auto.passed, f"Auto-extracted TileControlNode should pass: {rep_auto.errors}")
 
         # Adversarial: explicitly under-reporting `while_tile` max_iters (1 < 8) MUST fail closed!
-        cap_under = GBeanV3Capsule(
+        cap_under = CBeanCapsule(
             name="under_ctrl_cap",
             io_sig=cap_auto.io_sig,
             state_sig=(),
@@ -988,7 +988,7 @@ bean chunk_accum(X: f32[N, 8], Lim: i32[N]) -> (Y: f32[N]) {
             ),
             dim_args=("N",),
         )
-        rep_under = verify_gbean_v3_strict(cap_under, {"N": 16}, hw=hw, verify_lean=True, verify_hybrid_plan=False)
+        rep_under = verify_cbean_strict(cap_under, {"N": 16}, hw=hw, verify_lean=True, verify_hybrid_plan=False)
         self.assertFalse(rep_under.passed, "Under-reported explicit TileControlNode fuel MUST be rejected!")
         self.assertTrue(any("under-reports" in e for e in rep_under.errors))
 
@@ -1001,7 +1001,7 @@ bean chunk_accum(X: f32[N, 8], Lim: i32[N]) -> (Y: f32[N]) {
             "bean sp_post(H: f16[M, N]) -> (Out: f16[M, N]) { par m in 0..M { par n in 0..N { Out[m, n] := H[m, n] } } }"
         )
         for precomp in (False, True):
-            cap_sp = GBeanV3Capsule(
+            cap_sp = CBeanCapsule(
                 name=f"sp_cap_pc{int(precomp)}",
                 io_sig=CapsuleIOSig(
                     inputs=(Param("A", "f16", ["M", "K"]),),
@@ -1070,18 +1070,18 @@ bean chunk_accum(X: f32[N, 8], Lim: i32[N]) -> (Y: f32[N]) {
     # ------------------------------------------------------------------
     # 11. Hardening: `beanc` v3 CLI, Out-of-Order Acyclic Topo Sort, `bfi32_lt_pow32` Audit
     # ------------------------------------------------------------------
-    def test_11_beanc_v3_cli_out_of_order_topo_and_bfi32_audit(self) -> None:
+    def test_11_beanc_cbean_cli_out_of_order_topo_and_bfi32_audit(self) -> None:
         cap = _build_sample_capsule()
-        txt = format_gbean_v3(cap)
+        txt = format_cbean(cap)
 
         # 11a. `parse_gbean_any` dispatches v3 cleanly
         parsed_any = parse_gbean_any(txt)
-        self.assertIsInstance(parsed_any, GBeanV3Capsule)
+        self.assertIsInstance(parsed_any, CBeanCapsule)
         self.assertEqual(parsed_any.name, cap.name)
 
         # 11b. Out-of-order acyclic stage declaration verifies cleanly via Kahn topological sort!
         rev_stages = tuple(reversed(cap.fwd_dag.stages))
-        cap_ooo = GBeanV3Capsule(
+        cap_ooo = CBeanCapsule(
             name="ooo_acyclic_cap",
             io_sig=cap.io_sig,
             state_sig=cap.state_sig,
@@ -1094,32 +1094,33 @@ bean chunk_accum(X: f32[N, 8], Lim: i32[N]) -> (Y: f32[N]) {
             bwd_dag=cap.bwd_dag,
             dim_args=cap.dim_args,
         )
-        rep_ooo = verify_gbean_v3_strict(cap_ooo, {"M": 16, "N": 16, "K": 16}, verify_lean=True, verify_hybrid_plan=True)
+        rep_ooo = verify_cbean_strict(cap_ooo, {"M": 16, "N": 16, "K": 16}, verify_lean=True, verify_hybrid_plan=True)
         self.assertTrue(rep_ooo.passed, f"Out-of-order acyclic stages should pass via Kahn topo sort: {rep_ooo.errors}")
         self.assertTrue(rep_ooo.lean_verified)
 
-        # 11c. `beanc compile --verify-strict` and `beanc decompile` on `.gbean v3` file
+        # 11c. `beanc compile --verify-strict` and `beanc decompile` on `.cbean` file
         beanc_py = str(ROOT / "src" / "beanc.py")
         with tempfile.TemporaryDirectory() as td:
-            v3_path = Path(td) / "demo_capsule.gbean"
+            v3_path = Path(td) / "demo_capsule.cbean"
             v3_path.write_text(txt, encoding="utf-8")
-            out_dir = Path(td) / "out_v3"
+            out_dir = Path(td) / "out_cbean"
 
             r_comp = subprocess.run(
                 [sys.executable, beanc_py, "compile", str(v3_path), "--verify-strict", "--out-dir", str(out_dir)],
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(r_comp.returncode, 0, f"beanc compile v3 failed:\n{r_comp.stdout}\n{r_comp.stderr}")
+            self.assertEqual(r_comp.returncode, 0, f"beanc compile .cbean failed:\n{r_comp.stdout}\n{r_comp.stderr}")
             self.assertTrue((out_dir / "demo_v3_linear_fwd_hybrid.cu").is_file())
             self.assertTrue((out_dir / "demo_v3_linear_bwd_hybrid.cu").is_file())
-            m_path = out_dir / "demo_v3_linear_v3_manifest.json"
+            m_path = out_dir / "demo_v3_linear_cbean_manifest.json"
             self.assertTrue(m_path.is_file())
             import json as _json
             manifest = _json.loads(m_path.read_text(encoding="utf-8"))
-            self.assertEqual(manifest["version"], 3)
+            self.assertEqual(manifest["format"], "cbean")
+            self.assertEqual(manifest["version"], 1)
             self.assertTrue(manifest["strict_verify"]["lean_verified"])
-            self.assertEqual(manifest["strict_verify"]["cert_tier"], "gbean_v3_envelope_lean_v1+extern_assumed_abi")
+            self.assertEqual(manifest["strict_verify"]["cert_tier"], "cbean_envelope_lean_v1+extern_assumed_abi")
 
             r_dec = subprocess.run(
                 [sys.executable, beanc_py, "decompile", str(v3_path)],
@@ -1127,15 +1128,15 @@ bean chunk_accum(X: f32[N, 8], Lim: i32[N]) -> (Y: f32[N]) {
                 text=True,
             )
             self.assertEqual(r_dec.returncode, 0, r_dec.stderr)
-            self.assertIn("Bean .gbean v3 Operator Capsule: demo_v3_linear", r_dec.stdout)
+            self.assertIn("Bean .cbean Operator Capsule: demo_v3_linear", r_dec.stdout)
             self.assertIn("io_sig:", r_dec.stdout)
             self.assertIn("state_sig:", r_dec.stdout)
             self.assertIn("fwd_dag:", r_dec.stdout)
             self.assertIn("bwd_dag:", r_dec.stdout)
 
-        # 11d. Confirm `Bean.Verified.GBeanV3.bfi32_lt_pow32` is registered in `ci_lean_axiom_audit.py`
+        # 11d. Confirm `Bean.Verified.CBean.bfi32_lt_pow32` is registered in `ci_lean_axiom_audit.py`
         audit_txt = (ROOT / "scripts" / "ci_lean_axiom_audit.py").read_text(encoding="utf-8")
-        self.assertIn("Bean.Verified.GBeanV3.bfi32_lt_pow32", audit_txt)
+        self.assertIn("Bean.Verified.CBean.bfi32_lt_pow32", audit_txt)
 
 
 if __name__ == "__main__":

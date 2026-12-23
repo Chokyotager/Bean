@@ -1,7 +1,7 @@
 import Bean.Verified.CuTeLayout
 
 /-!
-# Bean.Verified.GBeanV3 — Formal Soundness for Bean v0.5 `.gbean v3` Operator Capsules
+# Bean.Verified.CBean — Formal Soundness for Bean `.cbean` Operator Capsules
 
 Pure core Lean 4 (zero external dependencies, zero `sorry`, zero `native_decide`,
 standard Lean kernel axioms only: `{propext, Classical.choice, Quot.sound}`).
@@ -17,15 +17,15 @@ Formalises and proves:
      - `bfe32`, `bfi32`, `fshl32`, `fshr32`, `popc32Aux`, `popc32`, `warpLutIdx`
      - `bfe32_lt_pow2`, `bfi32_lt_pow32`, `bfi32_extract_roundtrip`, `fshl32_lt_pow32`,
        `fshr32_lt_pow32`, `popc32_le_32`, `warpLutIdx_lt_32`
-  3. **`.gbean v3` Operator Capsule Soundness**:
+  3. **`.cbean` Operator Capsule Soundness**:
      - `CapsuleMutSlot`, `CapsuleHWCap`, `CapsuleStageDesc`, `CapsuleDagDesc`, `CapsuleSpec`
      - `slotsDisjoint`, `checkMutSlotsSafe`, `checkDagAcyclic`, `checkStageSafe`,
        `checkDagSafe`, `checkCapsuleSafe`
      - `checkMutSlotsSafe_sound`, `checkDagAcyclic_sound`, `checkStageSafe_sound`,
-       `checkDagSafe_sound`, `checkCapsuleSafe_sound` (independent of host `prepare(B, A_cal)`)
+       `checkDagSafe_sound`, `checkCapsuleSafe_sound` (independent of host `prepare`)
 -/
 
-namespace Bean.Verified.GBeanV3
+namespace Bean.Verified.CBean
 
 /-! ==========================================================================
     1. Fuel-Bounded `if_tile` & `while_tile` Termination and SMEM Safety
@@ -364,7 +364,7 @@ theorem warpLutIdx_lt_32 (lane : Nat) : warpLutIdx lane < 32 :=
   Nat.mod_lt lane (by decide)
 
 /-! ==========================================================================
-    3. `.gbean v3` Operator Capsule Soundness
+    3. `.cbean` Operator Capsule Soundness
     ========================================================================== -/
 
 /-- A persistent mutable state buffer slot in the capsule's device arena. -/
@@ -373,7 +373,7 @@ structure CapsuleMutSlot where
   sizeBytes : Nat
   deriving Repr, DecidableEq, BEq
 
-/-- Target GPU hardware capability envelope for `.gbean v3` capsule validation. -/
+/-- Target GPU hardware capability envelope for `.cbean` capsule validation. -/
 structure CapsuleHWCap where
   maxThreadsPerCta : Nat
   maxSmemBytes     : Nat
@@ -403,7 +403,7 @@ structure CapsuleDagDesc where
   edges     : List (Nat × Nat)
   deriving Repr, DecidableEq
 
-/-- Complete `.gbean v3` Operator Capsule specification (`io_sig`, `state_sig`, `mut_state`,
+/-- Complete `.cbean` Operator Capsule specification (`io_sig`, `state_sig`, `mut_state`,
     `fwd_dag`, and optional `bwd_dag`). -/
 structure CapsuleSpec where
   ioCount      : Nat
@@ -474,7 +474,7 @@ def checkDagSafe (hw : CapsuleHWCap) (d : CapsuleDagDesc) : Bool :=
   checkDagAcyclic d &&
   d.stages.all (checkStageSafe hw)
 
-/-- Top-level executable validator for a `.gbean v3` Operator Capsule.
+/-- Top-level executable validator for a `.cbean` Operator Capsule.
     Explicitly depends only on `hw` and `cap` (independent of any host `prepare(B, A_cal)`). -/
 def checkCapsuleSafe (hw : CapsuleHWCap) (cap : CapsuleSpec) : Bool :=
   decide (hw.warpSize > 0) &&
@@ -525,7 +525,7 @@ def DagSafeProp (hw : CapsuleHWCap) (d : CapsuleDagDesc) : Prop :=
   (∀ e ∈ d.edges, e.1 < e.2 ∧ e.2 < d.numStages) ∧
   (∀ st ∈ d.stages, StageSafeProp hw st)
 
-/-- Complete soundness contract for a `.gbean v3` Operator Capsule. -/
+/-- Complete soundness contract for a `.cbean` Operator Capsule. -/
 def CapsuleSafeProp (hw : CapsuleHWCap) (cap : CapsuleSpec) : Prop :=
   hw.warpSize > 0 ∧
   cap.ioCount > 0 ∧
@@ -626,11 +626,11 @@ theorem checkDagSafe_sound (hw : CapsuleHWCap) (d : CapsuleDagDesc)
   rcases h with ⟨⟨hLen, hAcyc⟩, hStages⟩
   exact ⟨hLen, checkDagAcyclic_sound d hAcyc, fun st hst => checkStageSafe_sound hw st (hStages st hst)⟩
 
-/-- **Top-Level `.gbean v3` Operator Capsule Soundness Theorem**:
+/-- **Top-Level `.cbean` Operator Capsule Soundness Theorem**:
     Combines 256B-aligned & pairwise-disjoint `mut_state` arena safety, `fwd_dag` acyclicity +
     stage/layout/control/SMEM/termination soundness, and optional `bwd_dag` soundness —
     universally quantified over all dynamic control-flow predicates and independent of host
-    `prepare(B, A_cal)`. -/
+    `prepare`. -/
 theorem checkCapsuleSafe_sound (hw : CapsuleHWCap) (cap : CapsuleSpec)
     (h : checkCapsuleSafe hw cap = true) :
     CapsuleSafeProp hw cap := by
@@ -644,4 +644,4 @@ theorem checkCapsuleSafe_sound (hw : CapsuleHWCap) (cap : CapsuleSpec)
   rw [hEq] at hBwd
   exact checkDagSafe_sound hw bd hBwd
 
-end Bean.Verified.GBeanV3
+end Bean.Verified.CBean

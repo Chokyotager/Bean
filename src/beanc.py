@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bean_ast import BeanProgram, parse_bean_file
@@ -56,26 +56,20 @@ def cmd_encode(args: argparse.Namespace) -> int:
     return 0
 
 
-def _is_gbean_v3_file(path: str) -> bool:
-    if not path.endswith(".gbean"):
-        return False
-    try:
-        head = Path(path).read_text(encoding="utf-8").splitlines()[:6]
-        return any(ln.strip() == "version 3" for ln in head)
-    except Exception:
-        return False
+def _is_cbean_file(path: str) -> bool:
+    return path.endswith(".cbean")
 
 
-def _decompile_gbean_v3(path: str) -> str:
-    from bean_gbean_v3 import parse_gbean_v3_file
+def _decompile_cbean(path: str) -> str:
+    from bean_cbean import parse_cbean_file
 
-    cap = parse_gbean_v3_file(path)
+    cap = parse_cbean_file(path)
     io_in = ", ".join(f"{p.name}: {p.dtype}[{', '.join(p.shape)}]" for p in cap.io_sig.inputs)
     io_out = ", ".join(f"{p.name}: {p.dtype}[{', '.join(p.shape)}]" for p in cap.io_sig.outputs)
     st_s = ", ".join(f"{p.name}: {p.dtype}[{', '.join(p.shape)}] (init={p.init_kind})" for p in cap.state_sig)
     mut_s = ", ".join(f"{m.name}: {m.dtype}[{', '.join(m.shape)}] (align={m.alignment_bytes}B)" for m in cap.mut_state)
     lines: List[str] = [
-        f"// Bean .gbean v3 Operator Capsule: {cap.name}",
+        f"// Bean .cbean Operator Capsule: {cap.name}",
         f"// io_sig:    ({io_in}) -> ({io_out})",
         f"// state_sig: ({st_s or 'none'})",
         f"// mut_state: ({mut_s or 'none'})",
@@ -104,14 +98,14 @@ def _decompile_gbean_v3(path: str) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _compile_gbean_v3(args: argparse.Namespace) -> int:
-    from bean_gbean_v3 import parse_gbean_v3_file, verify_gbean_v3_strict
+def _compile_cbean(args: argparse.Namespace) -> int:
+    from bean_cbean import parse_cbean_file, verify_cbean_strict
     from bean_mega_emit import emit_mega_hybrid_cuda
     from bean_mega_plan import plan_mega_hybrid_graph
     from bean_sched import MegaEnvelope
     from bean_sched_ir import discover_hardware_spec
 
-    cap = parse_gbean_v3_file(args.bean_file)
+    cap = parse_cbean_file(args.bean_file)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -131,10 +125,10 @@ def _compile_gbean_v3(args: argparse.Namespace) -> int:
 
     verify_info: Any = None
     if getattr(args, "verify_strict", False):
-        vrep = verify_gbean_v3_strict(cap, dims, hw=hw, verify_lean=True, verify_hybrid_plan=True)
+        vrep = verify_cbean_strict(cap, dims, hw=hw, verify_lean=True, verify_hybrid_plan=True)
         if not vrep.passed:
             print(
-                f"[beanc] STRICT .gbean v3 VERIFICATION FAILED for {cap.name}:\n"
+                f"[beanc] STRICT .cbean VERIFICATION FAILED for {cap.name}:\n"
                 + "\n".join(vrep.errors),
                 file=sys.stderr,
             )
@@ -157,7 +151,7 @@ def _compile_gbean_v3(args: argparse.Namespace) -> int:
     he_fwd = emit_mega_hybrid_cuda(mg_fwd, dims, envelope=env, plan=hp_fwd)
     fwd_path = out_dir / f"{cap.name}_fwd_hybrid.cu"
     fwd_path.write_text(he_fwd.combined_cu_source, encoding="utf-8")
-    print(f"[beanc] wrote .gbean v3 fwd hybrid CUDA: {fwd_path}")
+    print(f"[beanc] wrote .cbean fwd hybrid CUDA: {fwd_path}")
 
     bwd_path_str: Optional[str] = None
     if cap.bwd_dag is not None:
@@ -167,10 +161,11 @@ def _compile_gbean_v3(args: argparse.Namespace) -> int:
         bwd_path = out_dir / f"{cap.name}_bwd_hybrid.cu"
         bwd_path.write_text(he_bwd.combined_cu_source, encoding="utf-8")
         bwd_path_str = str(bwd_path)
-        print(f"[beanc] wrote .gbean v3 bwd hybrid CUDA: {bwd_path}")
+        print(f"[beanc] wrote .cbean bwd hybrid CUDA: {bwd_path}")
 
-    manifest_v3: Dict[str, Any] = {
-        "version": 3,
+    manifest_cb: Dict[str, Any] = {
+        "format": "cbean",
+        "version": 1,
         "capsule": cap.name,
         "io_sig": cap.io_sig.to_dict(),
         "state_sig": [sp.to_dict() for sp in cap.state_sig],
@@ -181,20 +176,20 @@ def _compile_gbean_v3(args: argparse.Namespace) -> int:
         "extern_nodes_assumed_abi": list(he_fwd.extern_nodes_assumed_abi),
     }
     if verify_info is not None:
-        manifest_v3["strict_verify"] = verify_info
+        manifest_cb["strict_verify"] = verify_info
 
-    mpath = out_dir / f"{cap.name}_v3_manifest.json"
-    mpath.write_text(json.dumps(manifest_v3, indent=2), encoding="utf-8")
-    print(f"[beanc] wrote .gbean v3 manifest:        {mpath}")
+    mpath = out_dir / f"{cap.name}_cbean_manifest.json"
+    mpath.write_text(json.dumps(manifest_cb, indent=2), encoding="utf-8")
+    print(f"[beanc] wrote .cbean manifest:        {mpath}")
     return 0
 
 
 def cmd_decompile(args: argparse.Namespace) -> int:
-    if _is_gbean_v3_file(args.bean_file):
-        text = _decompile_gbean_v3(args.bean_file)
+    if _is_cbean_file(args.bean_file):
+        text = _decompile_cbean(args.bean_file)
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8")
-            print(f"[beanc] decompiled .gbean v3 capsule {args.bean_file} -> {args.out}")
+            print(f"[beanc] decompiled .cbean capsule {args.bean_file} -> {args.out}")
         else:
             sys.stdout.write(text)
         return 0
@@ -274,8 +269,8 @@ def cmd_schema(args: argparse.Namespace) -> int:
 
 
 def cmd_compile(args: argparse.Namespace) -> int:
-    if _is_gbean_v3_file(args.bean_file):
-        return _compile_gbean_v3(args)
+    if _is_cbean_file(args.bean_file):
+        return _compile_cbean(args)
     raw_genes = None
     gbean_version = None
     gbean_file = None

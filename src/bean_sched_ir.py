@@ -2139,7 +2139,7 @@ def enumerate_physically_legal_schedules(
     bounded ONLY by hardware physics (`check_schedule_ir_legality`) — zero heuristic clamps
     on tile sizes, warp decompositions, pipeline depths, swizzles, or sub-warp widths.
 
-    Used by `.gbean v3` Operator Capsules and unrestricted evolutionary search.
+    Used by `.cbean` Operator Capsules and unrestricted evolutionary search.
     """
     ws = max(1, int(hw.wave_size))
     max_warps_cta = max(1, int(hw.max_threads_per_cta) // ws)

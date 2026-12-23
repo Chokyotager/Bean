@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bean-lang"
-version = "0.5.0"
+version = "0.5.1"
 description = "Bean: Hardware-adaptive, formally verified, evolutionary numerical programming language and GPU/CPU compiler"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "MIT"
@@ -65,6 +65,7 @@ py-modules = [
     "bean_ast",
     "bean_autotune",
     "bean_bundle",
+    "bean_cbean",
     "bean_cert_opt",
     "bean_cuda_vm",
     "bean_emit",
@@ -78,7 +79,6 @@ py-modules = [
     "bean_fuzz",
     "bean_gbean",
     "bean_gbean_v2",
-    "bean_gbean_v3",
     "bean_grad",
     "bean_hw",
     "bean_interp",

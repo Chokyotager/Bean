@@ -1,10 +1,10 @@
-"""Bean `.gbean v3` Minimal Operator Capsule IR, Multi-Stage MegaGraph Lowering,
+"""Bean `.cbean` Minimal Operator Capsule IR, Multi-Stage MegaGraph Lowering,
 Lean 4 Verification Bridge, Evolutionary Mutation, and Structural Host `prepare`.
 
 Built cleanly on top of Bean's existing `MegaGraph` (`bean_mega_ir`, `bean_mega_plan`,
 `bean_mega_emit`), `.gbean v2` leaf kernels (`bean_gbean_v2`), `CuTeLayout` tuples
 (`bean_emit_cute`), full physically legal `ScheduleIR` (`bean_sched_ir`), and
-`Bean.Verified.GBeanV3` — WITHOUT bloating single-kernel `.gbean v2` or rewriting
+`Bean.Verified.CBean` — WITHOUT bloating single-kernel `.gbean v2` or rewriting
 existing `TargetValidator.lean` proofs.
 
 Four Core Properties:
@@ -225,7 +225,7 @@ class PersistentStateSlot:
 
 @dataclass(frozen=True)
 class TileControlNode:
-    """Structured fuel-bounded tile control AST mirroring `Bean.Verified.GBeanV3.TileControlOp`."""
+    """Structured fuel-bounded tile control AST mirroring `Bean.Verified.CBean.TileControlOp`."""
 
     kind: Literal["noop", "smem_use", "seq", "if_tile", "while_tile"]
     smem_bytes: int = 0
@@ -301,7 +301,7 @@ def tile_control_while(max_iters: int, cond_id: int, body: TileControlNode) -> T
 
 
 def tile_control_step_bound(ctrl: TileControlNode) -> int:
-    """Mirror `Bean.Verified.GBeanV3.tileControlStepBound` exactly."""
+    """Mirror `Bean.Verified.CBean.tileControlStepBound` exactly."""
     if ctrl.kind in ("noop", "smem_use"):
         return 1
     if ctrl.kind == "seq":
@@ -319,7 +319,7 @@ def tile_control_step_bound(ctrl: TileControlNode) -> int:
 
 
 def tile_control_peak_smem_bound(ctrl: TileControlNode) -> int:
-    """Mirror `Bean.Verified.GBeanV3.tileControlPeakSmemBound` exactly."""
+    """Mirror `Bean.Verified.CBean.tileControlPeakSmemBound` exactly."""
     if ctrl.kind == "noop":
         return 0
     if ctrl.kind == "smem_use":
@@ -394,12 +394,12 @@ def extract_tile_control_from_program(prog: BeanProgram, smem_bytes: int = 0) ->
 
 
 # ============================================================================
-# 2. Capsule Stages, Multi-Stage DAGs & `.gbean v3` Capsule Dataclass
+# 2. Capsule Stages, Multi-Stage DAGs & `.cbean` Capsule Dataclass
 # ============================================================================
 
 @dataclass(frozen=True)
 class CapsuleStage:
-    """Single stage in a `.gbean v3` `fwd_dag` or `bwd_dag`: either a `.gbean v2` leaf
+    """Single stage in a `.cbean` `fwd_dag` or `bwd_dag`: either a `.gbean v2` leaf
     kernel or a vendor `MegaExternNode` (`cublaslt_gemm`, `cusparselt_matmul`, etc.)."""
 
     stage_id: str
@@ -415,7 +415,7 @@ class CapsuleStage:
     extern_desc: Dict[str, Any] = field(default_factory=dict)
     workspace_bytes: int = 0
     fallback_bean_spec: Optional[str] = None
-    # Bitter-lesson machine metadata (verified by Bean.Verified.GBeanV3 + CuTeLayout):
+    # Bitter-lesson machine metadata (verified by Bean.Verified.CBean + CuTeLayout):
     cute_layouts: Tuple[CuteLayoutSpec, ...] = ()
     control: TileControlNode = field(default_factory=tile_control_noop)
     regs_per_thread_est: int = 64
@@ -580,8 +580,8 @@ class CapsuleArenaPlan:
 
 
 @dataclass(frozen=True)
-class GBeanV3Capsule:
-    """Minimal `.gbean v3` Operator Capsule composing `.gbean v2` leaf kernels and
+class CBeanCapsule:
+    """Minimal `.cbean` Operator Capsule composing `.gbean v2` leaf kernels and
     vendor `MegaExternNode`s over fixed `io_sig`, evolvable `state_sig`, and optional
     persistent `mut_state`."""
 
@@ -594,13 +594,13 @@ class GBeanV3Capsule:
     dim_args: Tuple[str, ...] = ()
     assumptions: Tuple[AssumeClause, ...] = ()
     metadata: Dict[str, Any] = field(default_factory=dict)
-    version: int = 3
+    version: int = 1
 
     def __post_init__(self) -> None:
-        if self.version != 3:
-            raise BeanCompileError(f"GBeanV3Capsule requires version == 3, got {self.version}")
+        if self.version != 1:
+            raise BeanCompileError(f"CBeanCapsule requires version == 1, got {self.version}")
         if not self.name:
-            raise BeanCompileError("GBeanV3Capsule.name must be non-empty")
+            raise BeanCompileError("CBeanCapsule.name must be non-empty")
         io_names = {p.name for p in self.io_sig.inputs} | {p.name for p in self.io_sig.outputs}
         st_names = {p.name for p in self.state_sig}
         mut_names = {s.name for s in self.mut_state}
@@ -807,7 +807,7 @@ class GBeanV3Capsule:
             edges=edges,
             dim_args=self.inferred_dim_args(),
             metadata={
-                "gbean_version": 3,
+                "cbean_version": 1,
                 "capsule_name": self.name,
                 "direction": direction,
                 "io_sig_hash": self.io_sig.fingerprint(),
@@ -860,7 +860,7 @@ class GBeanV3Capsule:
         dims: Optional[Dict[str, int]] = None,
         custom_inits: Optional[Dict[str, Callable[[Optional[Any], Dict[str, int]], Any]]] = None,
         prepare_hook: Optional[
-            Callable[["GBeanV3Capsule", "PreparedCapsuleState", Dict[str, int]], "PreparedCapsuleState"]
+            Callable[["CBeanCapsule", "PreparedCapsuleState", Dict[str, int]], "PreparedCapsuleState"]
         ] = None,
     ) -> "PreparedCapsuleState":
         """Structural host state materialiser & opaque `prepare_hook` strictly OUTSIDE the Lean TCB."""
@@ -874,7 +874,8 @@ class GBeanV3Capsule:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "version": 3,
+            "format": "cbean",
+            "version": 1,
             "name": self.name,
             "io_sig": self.io_sig.to_dict(),
             "state_sig": [sp.to_dict() for sp in self.state_sig],
@@ -887,9 +888,11 @@ class GBeanV3Capsule:
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "GBeanV3Capsule":
-        if int(d.get("version", 0)) != 3:
-            raise BeanCompileError(f"Expected .gbean v3 payload, got version={d.get('version')!r}")
+    def from_dict(cls, d: Dict[str, Any]) -> "CBeanCapsule":
+        if d.get("format") not in (None, "cbean") or int(d.get("version", 0)) != 1:
+            raise BeanCompileError(
+                f"Expected .cbean v1 payload, got format={d.get('format')!r}, version={d.get('version')!r}"
+            )
         return cls(
             name=str(d["name"]),
             io_sig=CapsuleIOSig.from_dict(d["io_sig"]),
@@ -903,23 +906,23 @@ class GBeanV3Capsule:
                 for a in d.get("assumptions", ())
             ),
             metadata=dict(d.get("metadata", {})),
-            version=3,
+            version=1,
         )
 
 
 # ============================================================================
-# 3. Textual `.gbean v3` Format Serializer & Parser
+# 3. Textual `.cbean` Format Serializer & Parser
 # ============================================================================
 
-def format_gbean_v3(capsule: GBeanV3Capsule) -> str:
-    """Serialize a `.gbean v3` Operator Capsule into a canonical textual `.gbean` file."""
+def format_cbean(capsule: CBeanCapsule) -> str:
+    """Serialize a `.cbean` Operator Capsule into a canonical textual `.cbean` file."""
     io_in = ", ".join(f"{p.name}:{p.dtype}[{','.join(p.shape)}]" for p in capsule.io_sig.inputs)
     io_out = ", ".join(f"{p.name}:{p.dtype}[{','.join(p.shape)}]" for p in capsule.io_sig.outputs)
     st_s = ", ".join(f"{p.name}:{p.dtype}[{','.join(p.shape)}]" for p in capsule.state_sig)
     mut_s = ", ".join(f"{m.name}:{m.dtype}[{','.join(m.shape)}]" for m in capsule.mut_state)
     payload = json.dumps(capsule.to_dict(), indent=2, sort_keys=True)
     lines = [
-        "version 3",
+        "cbean 1",
         f"capsule {capsule.name}",
         f"io_sig ({io_in}) -> ({io_out})",
         f"state_sig ({st_s})",
@@ -932,11 +935,11 @@ def format_gbean_v3(capsule: GBeanV3Capsule) -> str:
     return "\n".join(lines) + "\n"
 
 
-def parse_gbean_v3_text(text: str) -> GBeanV3Capsule:
-    """Parse a textual `version 3` `.gbean` Operator Capsule."""
+def parse_cbean_text(text: str) -> CBeanCapsule:
+    """Parse a textual `.cbean` Operator Capsule."""
     lines = text.splitlines()
-    if not lines or not any(ln.strip() == "version 3" for ln in lines[:5]):
-        raise BeanCompileError("Not a .gbean v3 file (missing `version 3` header)")
+    if not lines or not any(ln.strip() == "cbean 1" for ln in lines[:5]):
+        raise BeanCompileError("Not a .cbean file (missing `cbean 1` header)")
     start_idx = -1
     end_idx = -1
     for i, ln in enumerate(lines):
@@ -944,23 +947,23 @@ def parse_gbean_v3_text(text: str) -> GBeanV3Capsule:
             start_idx = i + 1
             break
     if start_idx < 0:
-        raise BeanCompileError("Malformed .gbean v3 file: missing `capsule_json <<EOF` block")
+        raise BeanCompileError("Malformed .cbean file: missing `capsule_json <<EOF` block")
     for j in range(start_idx, len(lines)):
         if lines[j].strip() == "EOF":
             end_idx = j
             break
     if end_idx < 0:
-        raise BeanCompileError("Malformed .gbean v3 file: missing closing `EOF`")
+        raise BeanCompileError("Malformed .cbean file: missing closing `EOF`")
     payload_str = "\n".join(lines[start_idx:end_idx])
     try:
         data = json.loads(payload_str)
     except json.JSONDecodeError as exc:
-        raise BeanCompileError(f"Invalid JSON in .gbean v3 capsule: {exc}") from exc
-    return GBeanV3Capsule.from_dict(data)
+        raise BeanCompileError(f"Invalid JSON in .cbean capsule: {exc}") from exc
+    return CBeanCapsule.from_dict(data)
 
 
-def parse_gbean_v3_file(path: Union[str, Path]) -> GBeanV3Capsule:
-    return parse_gbean_v3_text(Path(path).read_text(encoding="utf-8"))
+def parse_cbean_file(path: Union[str, Path]) -> CBeanCapsule:
+    return parse_cbean_text(Path(path).read_text(encoding="utf-8"))
 
 
 # ============================================================================
@@ -1030,7 +1033,7 @@ def _propagate_buffer_dtype_in_dag(
     return replace(dag, stages=tuple(stages), intermediates=tuple(intermediates))
 
 
-def _compatible_dtypes_for_state_param(capsule: GBeanV3Capsule, sp_name: str, cur_dtype: str) -> List[str]:
+def _compatible_dtypes_for_state_param(capsule: CBeanCapsule, sp_name: str, cur_dtype: str) -> List[str]:
     """Compute candidate dtypes compatible with every stage bound to `sp_name` across `fwd_dag`/`bwd_dag`."""
     dags = [capsule.fwd_dag] + ([capsule.bwd_dag] if capsule.bwd_dag is not None else [])
     allowed: Optional[set[str]] = None
@@ -1062,16 +1065,16 @@ def _compatible_dtypes_for_state_param(capsule: GBeanV3Capsule, sp_name: str, cu
     return [d for d in cand_order if d != cur_dtype]
 
 
-def mutate_v3_capsule(
-    capsule: GBeanV3Capsule,
+def mutate_cbean_capsule(
+    capsule: CBeanCapsule,
     *,
     rng: Optional[random.Random] = None,
     hw: Optional[HardwareSpec] = None,
     mutation_kind: Optional[
         Literal["mutate_leaf_gene", "mutate_schedule", "mutate_state_dtype", "add_state_aux", "mutate_while_fuel"]
     ] = None,
-) -> GBeanV3Capsule:
-    """Apply a semantics-safe structural or evolutionary mutation to a `.gbean v3` capsule.
+) -> CBeanCapsule:
+    """Apply a semantics-safe structural or evolutionary mutation to a `.cbean` capsule.
 
     Guarantees `capsule.io_sig` is preserved identically (external `A -> C` ABI never drifts)
     while `state_sig`, leaf `.gbean v2` genes, physical `ScheduleIR`, and fuel bounds evolve freely,
@@ -1187,11 +1190,11 @@ def mutate_v3_capsule(
 
 
 # ============================================================================
-# 5. Lean 4 Formal Capsule Verification (`Bean.Verified.GBeanV3.checkCapsuleSafe_sound`)
+# 5. Lean 4 Formal Capsule Verification (`Bean.Verified.CBean.checkCapsuleSafe_sound`)
 # ============================================================================
 
 @dataclass(frozen=True)
-class GBeanV3VerifyReport:
+class CBeanVerifyReport:
     passed: bool
     lean_verified: bool
     cert_tier: str
@@ -1334,15 +1337,15 @@ def _dag_to_lean(
     return dag_s, errs
 
 
-def export_lean_gbean_v3_certificate(
-    capsule: GBeanV3Capsule,
+def export_lean_cbean_certificate(
+    capsule: CBeanCapsule,
     dims: Dict[str, int],
     hw: HardwareSpec,
     *,
     theorem_name: Optional[str] = None,
 ) -> Tuple[str, CapsuleArenaPlan, List[str]]:
     """Generate a standalone Lean 4 certificate checked via `by decide` and
-    `Bean.Verified.GBeanV3.checkCapsuleSafe_sound`."""
+    `Bean.Verified.CBean.checkCapsuleSafe_sound`."""
     arena_plan = capsule.plan_arenas(dims, direction="fwd")
     fwd_s, errs = _dag_to_lean(capsule.fwd_dag, hw, dims)
     bwd_s = "none"
@@ -1379,9 +1382,9 @@ def export_lean_gbean_v3_certificate(
     raw_name = theorem_name or f"capsule_{capsule.name}"
     safe_ns = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in raw_name)
     lean_src = (
-        "import Bean.Verified.GBeanV3\n\n"
-        "open Bean.Verified.GBeanV3\n\n"
-        f"namespace Bean.CertV3.{safe_ns}\n\n"
+        "import Bean.Verified.CBean\n\n"
+        "open Bean.Verified.CBean\n\n"
+        f"namespace Bean.CertCBean.{safe_ns}\n\n"
         f"def hw : CapsuleHWCap := {hw_s}\n"
         f"def cap : CapsuleSpec := {cap_s}\n\n"
         f"theorem {safe_ns}_cert :\n"
@@ -1389,23 +1392,23 @@ def export_lean_gbean_v3_certificate(
         "  decide\n\n"
         f"theorem {safe_ns}_sound : CapsuleSafeProp hw cap :=\n"
         f"  checkCapsuleSafe_sound hw cap {safe_ns}_cert\n\n"
-        f"end Bean.CertV3.{safe_ns}\n"
+        f"end Bean.CertCBean.{safe_ns}\n"
     )
     return lean_src, arena_plan, errs
 
 
-def verify_gbean_v3_strict(
-    capsule: GBeanV3Capsule,
+def verify_cbean_strict(
+    capsule: CBeanCapsule,
     dims: Dict[str, int],
     *,
     hw: Optional[HardwareSpec] = None,
     verify_lean: bool = True,
     verify_hybrid_plan: bool = True,
     verify_leaves_strict_v1: bool = False,
-) -> GBeanV3VerifyReport:
-    """Verify `.gbean v3` capsule runtime memory, `mut_state` 256B disjointness,
+) -> CBeanVerifyReport:
+    """Verify `.cbean` capsule runtime memory, `mut_state` 256B disjointness,
     `CuTeLayout` bounds, `while_tile`/`if_tile` termination & SMEM safety, DAG acyclicity,
-    physical `ScheduleIR` legality in Lean 4 (`Bean.Verified.GBeanV3`), AND unified 256B
+    physical `ScheduleIR` legality in Lean 4 (`Bean.Verified.CBean`), AND unified 256B
     hybrid arena / optional leaf `TargetValidator` `strict_v1` chaining."""
     from bean_cert_opt import verify_lean_source
     from bean_mega_emit import emit_mega_hybrid_cuda
@@ -1421,12 +1424,12 @@ def verify_gbean_v3_strict(
     )
 
     try:
-        lean_src, arena_plan, errs = export_lean_gbean_v3_certificate(capsule, dims, eff_hw)
+        lean_src, arena_plan, errs = export_lean_cbean_certificate(capsule, dims, eff_hw)
     except Exception as exc:
-        return GBeanV3VerifyReport(
+        return CBeanVerifyReport(
             passed=False,
             lean_verified=False,
-            cert_tier="gbean_v3_lean_failed",
+            cert_tier="cbean_lean_failed",
             lean_elapsed_s=None,
             persistent_bytes=0,
             scratch_bytes=0,
@@ -1443,7 +1446,7 @@ def verify_gbean_v3_strict(
         lean_ok = bool(lv.ok)
         lean_dt = lv.elapsed_s
         if not lv.ok:
-            errs.append(f"Lean Bean.Verified.GBeanV3.checkCapsuleSafe failed: {lv.stderr or lv.stdout}")
+            errs.append(f"Lean Bean.Verified.CBean.checkCapsuleSafe failed: {lv.stderr or lv.stdout}")
 
     hybrid_ok = False
     leaves_ok = False
@@ -1480,13 +1483,13 @@ def verify_gbean_v3_strict(
     passed = (len(errs) == 0) and (lean_ok if verify_lean else True) and (hybrid_ok if verify_hybrid_plan else True)
     ext_suffix = "+extern_assumed_abi" if externs else ""
     if passed and lean_ok and leaves_ok:
-        tier = f"gbean_v3_full_strict_v1{ext_suffix}"
+        tier = f"cbean_full_strict_v1{ext_suffix}"
     elif passed and lean_ok:
-        tier = f"gbean_v3_envelope_lean_v1{ext_suffix}"
+        tier = f"cbean_envelope_lean_v1{ext_suffix}"
     else:
-        tier = "gbean_v3_static_only"
+        tier = "cbean_static_only"
 
-    return GBeanV3VerifyReport(
+    return CBeanVerifyReport(
         passed=passed,
         lean_verified=lean_ok,
         cert_tier=tier,
@@ -1577,13 +1580,13 @@ def _make_py_filled(shape: Tuple[int, ...], fill_val: Union[int, float]) -> Any:
 
 
 def prepare_capsule_state(
-    capsule: GBeanV3Capsule,
+    capsule: CBeanCapsule,
     source: Optional[Any] = None,
     *,
     dims: Optional[Dict[str, int]] = None,
     custom_inits: Optional[Dict[str, Callable[[Optional[Any], Dict[str, int]], Any]]] = None,
     prepare_hook: Optional[
-        Callable[[GBeanV3Capsule, PreparedCapsuleState, Dict[str, int]], PreparedCapsuleState]
+        Callable[[CBeanCapsule, PreparedCapsuleState, Dict[str, int]], PreparedCapsuleState]
     ] = None,
 ) -> PreparedCapsuleState:
     """Minimal, domain-agnostic structural buffer materialiser outside the Lean TCB.
@@ -1709,17 +1712,17 @@ __all__ = [
     "CapsuleIOSig",
     "CapsuleStage",
     "CapsuleStateParam",
-    "GBeanV3Capsule",
-    "GBeanV3VerifyReport",
+    "CBeanCapsule",
+    "CBeanVerifyReport",
     "PersistentStateSlot",
     "PreparedCapsuleState",
     "TileControlNode",
-    "export_lean_gbean_v3_certificate",
+    "export_lean_cbean_certificate",
     "extract_tile_control_from_program",
-    "format_gbean_v3",
-    "mutate_v3_capsule",
-    "parse_gbean_v3_file",
-    "parse_gbean_v3_text",
+    "format_cbean",
+    "mutate_cbean_capsule",
+    "parse_cbean_file",
+    "parse_cbean_text",
     "prepare_capsule_state",
     "tile_control_if",
     "tile_control_noop",
@@ -1728,5 +1731,5 @@ __all__ = [
     "tile_control_smem",
     "tile_control_step_bound",
     "tile_control_while",
-    "verify_gbean_v3_strict",
+    "verify_cbean_strict",
 ]

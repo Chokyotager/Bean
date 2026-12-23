@@ -69,20 +69,20 @@ def flce_fwd(H: torch.Tensor, W: torch.Tensor, target: torch.Tensor):
     return (v11.to(torch.float32), v10.to(torch.float32))
 ```
 
-## `.gbean v3` Operator Capsules
+## `.cbean` Operator Capsules
 
-While `.gbean` `version 2` remains the total byte-genome format for individual leaf kernels, Bean v0.5 introduces `.gbean` `version 3` **Operator Capsules** ([`src/bean_gbean_v3.py`](src/bean_gbean_v3.py)) for evolving multi-stage operators on top of `MegaGraph` without bloating single-kernel genomes:
+While `.gbean` (`version 2`) remains the 100% total byte-genome format for individual leaf kernels, Bean v0.5 introduces `.cbean` **Operator Capsules** ([`src/bean_cbean.py`](src/bean_cbean.py)) for evolving multi-stage operators on top of `MegaGraph` without compromising `.gbean` totality or bloating single-kernel genomes:
 
 - **Fixed `io_sig` vs. Evolvable `state_sig` & Persistent `mut_state`**: Keeps the external operator signature (`A -> C`) invariant under evolution while allowing arbitrary mixed-dtype internal state tensors (`u32`, `bf16`, `f16`, `f32`, `f8e4m3`, `i8`, `i4x2`, `f4e2m1x2`) and 256B-aligned persistent arena slots disjoint from transient scratch.
 - **Multi-Stage `fwd_dag` & Decoupled `bwd_dag`**: Composes `1..N` `.gbean v2` leaf stages (with in-tile SMEM handoffs) alongside vendor `MegaExternNode`s (`cublaslt_gemm` and `cusparselt_matmul` with pre-capture plan caching, workspace checks, and 2:4 compression), plus an optional independent backward DAG.
 - **Universal Machine Atoms & Bounded Control**: Exposes low-level `u32` bit-slice/pack ops (`bfe`, `bfi`, `fshl`, `fshr`, `popc`, `bit_xor`), portable 32-lane active-mask `warp_lut`, `CuTeLayout` tuples, fuel-bounded `while_tile` / `if_tile` control, and the full physically legal `ScheduleIR` space.
-- **Lean 4 Safety & Outside-TCB `prepare`**: Verified in [`lean/Bean/Verified/GBeanV3.lean`](lean/Bean/Verified/GBeanV3.lean) (bounded termination, SMEM budgets, 256B `mut_state` disjointness, `CuTeLayout` bounds, exact 32-bit `bfi32`, and DAG acyclicity). Structural host buffer materialisation (`zeros`, `ones`, `copy`, `custom`) and any downstream `prepare_hook` run strictly outside the Lean TCB (`prepare_outside_tcb = True`).
+- **Lean 4 Safety & Outside-TCB `prepare`**: Verified in [`lean/Bean/Verified/CBean.lean`](lean/Bean/Verified/CBean.lean) (bounded termination, SMEM budgets, 256B `mut_state` disjointness, `CuTeLayout` bounds, exact 32-bit `bfi32`, and DAG acyclicity). Structural host buffer materialisation (`zeros`, `ones`, `copy`, `custom`) and any downstream `prepare_hook` run strictly outside the Lean TCB (`prepare_outside_tcb = True`).
 
-[`examples/packed_linear_v3.gbean`](examples/packed_linear_v3.gbean) — minimal `version 3` capsule composing a `u32` bit-unpacking `.gbean v2` leaf (`bfe`) with a `cublaslt_gemm` extern in `fwd_dag` and a decoupled `bwd_dag`:
+[`examples/packed_linear.cbean`](examples/packed_linear.cbean) — minimal `.cbean` capsule composing a `u32` bit-unpacking `.gbean v2` leaf (`bfe`) with a `cublaslt_gemm` extern in `fwd_dag` and a decoupled `bwd_dag`:
 
 ```text
-version 3
-capsule packed_linear_v3
+cbean 1
+capsule packed_linear
 io_sig (A:f32[M,K]) -> (C:f32[M,N])
 state_sig (P_codes:u32[N,K], P_scale:f32[N], P_bwd:f32[K,N])
 mut_state (running_amax:f32[N])
@@ -91,10 +91,10 @@ capsule_json <<EOF
 EOF
 ```
 
-Decompiling with `python3 src/beanc.py decompile examples/packed_linear_v3.gbean` inspects the full capsule DAG and expands each embedded `version 2` leaf:
+Decompiling with `python3 src/beanc.py decompile examples/packed_linear.cbean` inspects the full capsule DAG and expands each embedded `.gbean v2` leaf:
 
 ```text
-// Bean .gbean v3 Operator Capsule: packed_linear_v3
+// Bean .cbean Operator Capsule: packed_linear
 // io_sig:    (A: f32[M, K]) -> (C: f32[M, N])
 // state_sig: (P_codes: u32[N, K] (init=zeros), P_scale: f32[N] (init=ones), P_bwd: f32[K, N] (init=copy))
 // mut_state: (running_amax: f32[N] (align=256B))
@@ -151,9 +151,9 @@ python3 src/beanc.py compile examples/bf16_linear_gelu.bean --targets cute,palla
 # Compile all backends including standalone PyTorch, Triton, CuTe DSL, and JAX Pallas (standard mode):
 python3 src/beanc.py compile examples/flce_fwd_v2.gbean --targets lean,cuda,rocm,cpu,pytorch,triton,cute,pallas --check-lean
 
-# Compile and Lean-verify a `.gbean v3` Operator Capsule (hybrid CUDA + manifest), or inspect its DAG:
-python3 src/beanc.py compile examples/packed_linear_v3.gbean --verify-strict --out-dir out_v3
-python3 src/beanc.py decompile examples/packed_linear_v3.gbean
+# Compile and Lean-verify a `.cbean` Operator Capsule (hybrid CUDA + manifest), or inspect its DAG:
+python3 src/beanc.py compile examples/packed_linear.cbean --verify-strict --out-dir out_cbean
+python3 src/beanc.py decompile examples/packed_linear.cbean
 
 # Export a specialised multi-schedule Pareto bundle (.so / .cuh + PyTorch wrapper, or C++17 TORCH_LIBRARY ABI):
 python3 src/beanc.py bundle examples/gqa_flash_attn.bean --target cpu --dtypes f32,bf16 --out-dir out_bundle

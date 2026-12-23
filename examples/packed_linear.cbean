@@ -1,5 +1,5 @@
-version 3
-capsule packed_linear_v3
+cbean 1
+capsule packed_linear
 io_sig (A:f32[M,K]) -> (C:f32[M,N])
 state_sig (P_codes:u32[N,K], P_scale:f32[N], P_bwd:f32[K,N])
 mut_state (running_amax:f32[N])
@@ -86,6 +86,7 @@ capsule_json <<EOF
     "N",
     "K"
   ],
+  "format": "cbean",
   "fwd_dag": {
     "explicit_edges": [],
     "extra_io_inputs": [],
@@ -239,7 +240,7 @@ capsule_json <<EOF
       "zero_init": true
     }
   ],
-  "name": "packed_linear_v3",
+  "name": "packed_linear",
   "state_sig": [
     {
       "dtype": "u32",
@@ -271,6 +272,6 @@ capsule_json <<EOF
       ]
     }
   ],
-  "version": 3
+  "version": 1
 }
 EOF
