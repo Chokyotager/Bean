@@ -520,14 +520,14 @@ class TestV05P4CertifiedOptAndRelease(unittest.TestCase):
         self.assertEqual(missing, [], f"src/*.py modules missing from pyproject.toml py-modules: {missing}")
         self.assertEqual(extra_listed, [], f"Stale entries in pyproject.toml py-modules: {extra_listed}")
 
-        # 5e. 3-way test manifest parity: Makefile == ci.yml == scripts/run_tests_parallel.py (59 suites)
+        # 5e. 3-way test manifest parity: Makefile == ci.yml == scripts/run_tests_parallel.py (60 suites)
         mk_suites = _extract_test_suites((ROOT / "Makefile").read_text(encoding="utf-8"))
         ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         ci_suites = _extract_test_suites(ci_text)
         par_suites = _extract_test_suites(
             (ROOT / "scripts" / "run_tests_parallel.py").read_text(encoding="utf-8")
         )
-        self.assertEqual(len(mk_suites), 59, f"Expected 59 suites in Makefile, got {len(mk_suites)}")
+        self.assertEqual(len(mk_suites), 60, f"Expected 60 suites in Makefile, got {len(mk_suites)}")
         self.assertEqual(set(mk_suites), set(ci_suites), "Makefile vs ci.yml suite mismatch")
         self.assertEqual(set(mk_suites), set(par_suites), "Makefile vs run_tests_parallel.py suite mismatch")
         # Confirm every registered suite file actually exists on disk

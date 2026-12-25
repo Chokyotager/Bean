@@ -338,6 +338,7 @@ jobs:
               python3 tests/test_v05_p4_certified_opt_and_release.py
               python3 tests/test_v05_cbean_capsule.py
               python3 tests/test_v052_compiler_features.py
+              python3 tests/test_v052_block_indirect_tc.py
               python3 tests/test_bean_fuzz.py
               ;;
           esac
