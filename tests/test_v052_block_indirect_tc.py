@@ -808,6 +808,171 @@ bean p2_sparse_k_1d(
             km2 = lower_typed_program(tp, "cuda", dsched, dvec)
             self.assertEqual(fp1, kernel_ir_fingerprint(km2))
 
+    def test_6_p2_fold_local_let_scoping_and_pruned_knobs(self) -> None:
+        """Regression tests for Pattern-2 fold-local `let` scoping (`col_var` & `unhoisted_locals`)
+        and pruned singleton schedule knobs (`c0.tile_k`, `c0.swz_B`, `c0.unroll`) under `c0.mma_mode='tc_mma'`."""
+        rng = np.random.default_rng(530)
+
+        # (a) 2D sparse-K tile_fold with uneliminated fold-local `let e = clamp_idx(Exp[bk], E)` in `A[e, m, k0..k0+16]`
+        E_sz, M_sz, N_sz, K_phys, N_ACT = 3, 32, 32, 64, 3
+        NB_k = K_phys // 16
+        A_e = rng.standard_normal((E_sz, M_sz, K_phys)).astype(np.float32) * 0.5
+        B_e = rng.standard_normal((N_sz, K_phys)).astype(np.float32) * 0.5
+        Exp_idx = np.array([2, -1, 5], dtype=np.int32)
+        BlkK = np.array([1, 3, 0], dtype=np.int32)
+        src_2d_e = """
+bean p2_fold_local_e(
+  A: bf16[E, M, K_phys], B: bf16[N, K_phys],
+  Exp: i32[N_ACT], BlkIdx: i32[N_ACT], NB_buf: i32[NB]
+) -> (C: f32[M, N]) {
+  par m in 0..M {
+    par n in 0..N {
+      let acc = tile_fold bk in 0..N_ACT using Sum {
+        let e = clamp_idx(Exp[bk], E)
+        let k0 = clamp_idx(BlkIdx[bk], NB) * 16
+        contract(A[e, m, k0..k0 + 16], B[n, k0..k0 + 16]^T)
+      }
+      C[m, n] := acc
+    }
+  }
+}
+"""
+        dims_a = {"E": E_sz, "M": M_sz, "N": N_sz, "K_phys": K_phys, "N_ACT": N_ACT, "NB": NB_k}
+        inps_a = {"A": A_e, "B": B_e, "Exp": Exp_idx, "BlkIdx": BlkK, "NB_buf": np.zeros(NB_k, dtype=np.int32)}
+        outs_a, _, _ = _compile_and_run_cuda(
+            src_2d_e,
+            {"c0.mma_mode": "tc_mma", "c0.smem_prec": "native"},
+            inps_a, dims_a,
+            expect_tc_mma=False, expect_cp_async=False,
+        )
+        # Also verify CPU compilation via emit_cpu + Bean interpreter parity
+        prog_a = parse_bean_source(src_2d_e)
+        tp_a = typecheck_program(prog_a)
+        sc_a_cpu = derive_schedule_schema(tp_a, target="cpu")
+        km_a_cpu = lower_typed_program(tp_a, "cpu", sc_a_cpu.unpack(sc_a_cpu.default_vector()), sc_a_cpu.default_vector())
+        self.assertIn("void p2_fold_local_e", emit_cpu(km_a_cpu, km_a_cpu.name))
+        if outs_a:
+            Af, Bf = _bf16_round_np(A_e).astype(np.float64), _bf16_round_np(B_e).astype(np.float64)
+            ref_a = np.zeros((M_sz, N_sz), dtype=np.float64)
+            for bk in range(N_ACT):
+                ev = min(max(int(Exp_idx[bk]), 0), E_sz - 1)
+                k0 = min(max(int(BlkK[bk]), 0), NB_k - 1) * 16
+                ref_a += Af[ev, :, k0 : k0 + 16] @ Bf[:, k0 : k0 + 16].T
+            self.assertLess(float(np.max(np.abs(outs_a["C"] - ref_a.astype(np.float32)))), 4e-2)
+
+        # (b) 2D sparse-K tile_fold with bk-dependent `let pm = clamp_idx(BlkM[bk, clamp_idx(m/8, MB)]*8 + m%8, Mp)`
+        Mp_sz = 48
+        MB_sz = M_sz // 8
+        A_pm = rng.standard_normal((Mp_sz, K_phys)).astype(np.float32) * 0.5
+        BlkM = rng.integers(0, Mp_sz // 8, size=(N_ACT, MB_sz), dtype=np.int32)
+        BlkM[0, 0] = -1
+        BlkM[-1, -1] = Mp_sz // 8 + 3
+        src_2d_pm = """
+bean p2_fold_local_pm(
+  A: bf16[Mp, K_phys], B: bf16[N, K_phys],
+  BlkM: i32[N_ACT, MB], BlkIdx: i32[N_ACT], NB_buf: i32[NB]
+) -> (C: f32[M, N]) {
+  par m in 0..M {
+    par n in 0..N {
+      let acc = tile_fold bk in 0..N_ACT using Sum {
+        let pm = clamp_idx(BlkM[bk, clamp_idx(m / 8, MB)] * 8 + (m % 8), Mp)
+        let k0 = clamp_idx(BlkIdx[bk], NB) * 16
+        contract(A[pm, k0..k0 + 16], B[n, k0..k0 + 16]^T)
+      }
+      C[m, n] := acc
+    }
+  }
+}
+"""
+        dims_b = {"M": M_sz, "Mp": Mp_sz, "MB": MB_sz, "N": N_sz, "K_phys": K_phys, "N_ACT": N_ACT, "NB": NB_k}
+        inps_b = {"A": A_pm, "B": B_e, "BlkM": BlkM, "BlkIdx": BlkK, "NB_buf": np.zeros(NB_k, dtype=np.int32)}
+        outs_b, _, _ = _compile_and_run_cuda(
+            src_2d_pm,
+            {"c0.mma_mode": "tc_mma", "c0.smem_prec": "native"},
+            inps_b, dims_b,
+            expect_tc_mma=False, expect_cp_async=False,
+        )
+        if outs_b:
+            Af, Bf = _bf16_round_np(A_pm).astype(np.float64), _bf16_round_np(B_e).astype(np.float64)
+            ref_b = np.zeros((M_sz, N_sz), dtype=np.float64)
+            for bk in range(N_ACT):
+                k0 = min(max(int(BlkK[bk]), 0), NB_k - 1) * 16
+                pm_v = np.clip(BlkM[bk, np.arange(M_sz) // 8] * 8 + (np.arange(M_sz) % 8), 0, Mp_sz - 1)
+                ref_b += Af[pm_v, k0 : k0 + 16] @ Bf[:, k0 : k0 + 16].T
+            self.assertLess(float(np.max(np.abs(outs_b["C"] - ref_b.astype(np.float32)))), 4e-2)
+
+        # (c) 1D `par t { tile_fold v { let e = clamp_idx(Exp[v], E); contract(A[e, t, 0..16], B[v, 0..16]^T) } }`
+        # unpacked directly from `derive_schedule_schema(tp, "cuda")` with `c0.mma_mode="tc_mma"` (no KeyError!).
+        T_sz, V_sz = 32, 32
+        A_1e = rng.standard_normal((E_sz, T_sz, K_phys)).astype(np.float32) * 0.5
+        B_1e = rng.standard_normal((V_sz, K_phys)).astype(np.float32) * 0.5
+        Exp_v = rng.integers(-1, E_sz + 2, size=(V_sz,), dtype=np.int32)
+        src_1d_e = """
+bean p2_1d_fold_local_e(
+  A: bf16[E, T, K_phys], B: bf16[V, K_phys], Exp: i32[V]
+) -> (Y: f32[T]) {
+  par t in 0..T {
+    let acc = tile_fold v in 0..V using Sum {
+      let e = clamp_idx(Exp[v], E)
+      contract(A[e, t, 0..16], B[v, 0..16]^T)
+    }
+    Y[t] := acc
+  }
+}
+"""
+        dims_c = {"E": E_sz, "T": T_sz, "V": V_sz, "K_phys": K_phys}
+        inps_c = {"A": A_1e, "B": B_1e, "Exp": Exp_v}
+        prog_c = parse_bean_source(src_1d_e)
+        tp_c = typecheck_program(prog_c)
+        sc_c = derive_schedule_schema(tp_c, target="cuda")
+        # Explicitly unpack directly from schema and force c0.mma_mode="tc_mma" without supplying pruned knobs!
+        sched_c = sc_c.unpack(sc_c.default_vector())
+        sched_c["c0.mma_mode"] = "tc_mma"
+        km_c_direct = lower_typed_program(tp_c, "cuda", sched_c, sc_c.pack(sched_c))
+        self.assertEqual(len(_collect_kir_nodes(km_c_direct.body, KTcMmaGrid)), 0)
+        outs_c, _, _ = _compile_and_run_cuda(
+            src_1d_e,
+            {"c0.mma_mode": "tc_mma"},
+            inps_c, dims_c,
+            expect_tc_mma=False, expect_cp_async=False,
+        )
+        # Verify CPU lowering + compile-free emission too
+        sc_c_cpu = derive_schedule_schema(tp_c, target="cpu")
+        km_c_cpu = lower_typed_program(tp_c, "cpu", sc_c_cpu.unpack(sc_c_cpu.default_vector()), sc_c_cpu.default_vector())
+        self.assertIn("void p2_1d_fold_local_e", emit_cpu(km_c_cpu, km_c_cpu.name))
+        if outs_c:
+            Af, Bf = _bf16_round_np(A_1e).astype(np.float64), _bf16_round_np(B_1e).astype(np.float64)
+            ref_c = np.zeros(T_sz, dtype=np.float64)
+            for vi in range(V_sz):
+                ev = min(max(int(Exp_v[vi]), 0), E_sz - 1)
+                ref_c += Af[ev, :, :16] @ Bf[vi, :16]
+            self.assertLess(float(np.max(np.abs(outs_c["Y"] - ref_c.astype(np.float32)))), 4e-2)
+
+        # (d) Direct width-16 1D `use_tc_p2` with pruned `c0.tile_k` unpacked straight from schema -> `tc_mma` + no KeyError!
+        src_1d_w16 = """
+bean p2_1d_w16_pruned(
+  A: bf16[T, K_phys], B: bf16[V, K_phys]
+) -> (Y: f32[T]) {
+  par t in 0..T {
+    let acc = tile_fold v in 0..V using Sum {
+      contract(A[t, 0..16], B[v, 0..16]^T)
+    }
+    Y[t] := acc
+  }
+}
+"""
+        outs_d, _, _ = _compile_and_run_cuda(
+            src_1d_w16,
+            {"c0.mma_mode": "tc_mma", "c0.smem_prec": "native"},
+            {"A": A_1e[0], "B": B_1e},
+            {"T": T_sz, "V": V_sz, "K_phys": K_phys},
+            expect_tc_mma=True, expect_cp_async=True,
+        )
+        if outs_d:
+            Af, Bf = _bf16_round_np(A_1e[0]).astype(np.float64), _bf16_round_np(B_1e).astype(np.float64)
+            ref_d = (Af[:, :16] @ Bf[:, :16].T).sum(axis=1).astype(np.float32)
+            self.assertLess(float(np.max(np.abs(outs_d["Y"] - ref_d))), 4e-2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

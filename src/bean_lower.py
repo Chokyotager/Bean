@@ -6192,6 +6192,12 @@ def _lower_tiled_contract_fold(
                 rhs_prefix_exprs=(r_sub if use_r else ci_raw.rhs_prefix_exprs),
             )
 
+        fold_local_vars: Set[str] = {
+            bst.targets[0]
+            for bst in fold.body_stmts
+            if isinstance(bst, LetStmt) and len(bst.targets) == 1
+        }
+
         # Case A: 2D+ outer `par m { par n { let acc = tile_fold bk { contract(A[m, k0..k0+B], B[n, k0..k0+B]^T) } } }`
         # Sparse-K `tile_fold` GEMM on `tc_mma` (`KAsyncCopyG2S` + `KTcMmaGrid` / `mma.sync`)!
         p2_sk2d_subk_map: Dict[str, Tuple[Expr, Expr, int]] = {}
@@ -6220,12 +6226,19 @@ def _lower_tiled_contract_fold(
                     sk_ok = False
                     break
                 ci_sub_sk = _subst_p2_ci(ci_c, sk_pm.var, sk_pn.var, bt_tc_chk, bv_tc_chk)
-                res_sk = _resolve_2axis_contract(ci_sub_sk, sk_pm.var, sk_pn.var, tp=tp, tile0=bt_tc_chk, tile1=bv_tc_chk)
+                if any(col_var in _free_vars_expr(ix) for ix in ci_sub_sk.lhs_prefix_exprs + ci_sub_sk.rhs_prefix_exprs):
+                    sk_ok = False
+                    break
+                res_sk = _resolve_2axis_contract(
+                    ci_sub_sk, sk_pm.var, sk_pn.var,
+                    unhoisted_locals=fold_local_vars,
+                    tp=tp, tile0=bt_tc_chk, tile1=bv_tc_chk,
+                )
                 if not res_sk[0]:
                     sk_ok = False
                     break
                 p2_sk2d_subk_map[c.node_id] = subk_m
-            if sk_ok and all(col_var not in _free_vars_expr(ix) for c in contracts for ix in tp.contracts[c.node_id].lhs_prefix_exprs + tp.contracts[c.node_id].rhs_prefix_exprs):
+            if sk_ok:
                 use_tc_p2_sparse_k_gemm = True
 
         # Case B: Standard Pattern-2 `par t { tile_fold v ... }` (now allowing tile-uniform sub-K `SliceRange`!)
@@ -6260,7 +6273,9 @@ def _lower_tiled_contract_fold(
             and all(
                 _resolve_2axis_contract(
                     _subst_p2_ci(tp.contracts[c.node_id], row_var, col_var, bt_tc_chk, bv_tot_chk),
-                    row_var, col_var, tp=tp, tile0=bt_tc_chk, tile1=bv_tot_chk,
+                    row_var, col_var,
+                    unhoisted_locals=fold_local_vars,
+                    tp=tp, tile0=bt_tc_chk, tile1=bv_tot_chk,
                 )[0]
                 for c in contracts
             )
@@ -6763,7 +6778,7 @@ def _lower_tiled_contract_fold(
                 is_1b = dt_a in _p2_tc_1b
                 smem_dt_a = dt_a if use_native_p2 else "f32"
                 smem_dt_b = dt_b if use_native_p2 else "f32"
-                bk = max(p2_mma_k, (int(sched[f"{c.node_id}.tile_k"]) // p2_mma_k) * p2_mma_k)
+                bk = max(p2_mma_k, (int(sched.get(f"{c.node_id}.tile_k", 32)) // p2_mma_k) * p2_mma_k)
                 if c.node_id in p2_1d_subk_map:
                     k0l_1d, k0r_1d, B_1d = p2_1d_subk_map[c.node_id]
                     p2_subk_eff[c.node_id] = ((k0r_1d, k0l_1d, B_1d) if swp_p2 else (k0l_1d, k0r_1d, B_1d))
@@ -6773,14 +6788,14 @@ def _lower_tiled_contract_fold(
                 shift16_c = 4 if is_1b else 3
                 k_chunks = bk // elems16_c
                 log2_kc = k_chunks.bit_length() - 1
-                swz_B = int(sched[f"{c.node_id}.swz_B"])
+                swz_B = int(sched.get(f"{c.node_id}.swz_B", 0))
                 eff_B = min(swz_B, log2_kc) if use_native_p2 else 0
                 swz_mask = ((1 << eff_B) - 1) if eff_B > 0 else 0
                 swz_a = SwizzleSpec(B=eff_B, M=shift16_c, S=log2_kc, slab_elems=bt_tc * bk, width_bytes=16, active_lanes=min(8, bt_tc), row_stride=bk) if eff_B > 0 else None
                 swz_b = SwizzleSpec(B=eff_B, M=shift16_c, S=log2_kc, slab_elems=bv_tot * bk, width_bytes=16, active_lanes=min(8, bv_tot), row_stride=bk) if eff_B > 0 else None
                 body.append(KDeclSmem(f"sA_{c.node_id}", smem_dt_a, elems_per_stage=bt_tc * bk, stages=stages_tc, swizzle=swz_a, dynamic=True))
                 body.append(KDeclSmem(f"sB_{c.node_id}", smem_dt_b, elems_per_stage=bv_tot * bk, stages=stages_tc, swizzle=swz_b, dynamic=True))
-                c_tc_specs.append((c, dt_a, dt_b, smem_dt_a, bk, k_chunks, shift16_c, swz_mask, int(sched[f"{c.node_id}.unroll"]), a_t, a_pref, b_t, b_pref, swz_a, swz_b, a_k_ax, b_k_ax))
+                c_tc_specs.append((c, dt_a, dt_b, smem_dt_a, bk, k_chunks, shift16_c, swz_mask, int(sched.get(f"{c.node_id}.unroll", 1)), a_t, a_pref, b_t, b_pref, swz_a, swz_b, a_k_ax, b_k_ax))
             if p2_gather_m:
                 body.append(KDeclSmem("sIdx_m", "i32", elems_per_stage=bt_tc, stages=1, dynamic=False))
             if p2_gather_n:
@@ -7222,12 +7237,12 @@ def _lower_tiled_contract_fold(
             if ci.is_sp24 or ci.has_operand_view or ci.has_sub_k or ci.has_k_gather:
                 non_sep_contracts.append(c)
                 continue
-            sep, swapped, a_t, a_pref, b_t, b_pref = _resolve_2axis_contract(ci, row_var, col_var)
+            sep, swapped, a_t, a_pref, b_t, b_pref = _resolve_2axis_contract(ci, row_var, col_var, unhoisted_locals=fold_local_vars)
             if not sep or any(pl.targets[0] in set().union(*(_free_vars_expr(ix) for ix in a_pref + b_pref)) for pl in row_dep_pre_lets):
                 non_sep_contracts.append(c)
                 continue
-            bk = int(sched[f"{c.node_id}.tile_k"])
-            swz_B = int(sched[f"{c.node_id}.swz_B"])
+            bk = int(sched.get(f"{c.node_id}.tile_k", 16))
+            swz_B = int(sched.get(f"{c.node_id}.swz_B", 0))
             log2_bk = bk.bit_length() - 1
             eff_B = min(swz_B, log2_bk)
             swz_S = max(eff_B, log2_bk)
@@ -9981,6 +9996,7 @@ def _lower_par2d(
                                 other_base_subst=({n_var: KVar("n_base")} if ragged_info is None else None),
                                 tag="",
                                 contig_flag_var=a_tr_contig_v,
+                                contig_chunk_elems=(1 << shift16_c),
                             ))
                             did_sidx_pf = True
                         if c.node_id in c_gather_n_map:
@@ -9992,6 +10008,7 @@ def _lower_par2d(
                                 other_base_subst=({m_var: KVar("m_base")} if ragged_info is None else None),
                                 tag="_n",
                                 contig_flag_var=b_tr_contig_v,
+                                contig_chunk_elems=(1 << shift16_c),
                             ))
                             did_sidx_pf = True
                         if did_sidx_pf:
