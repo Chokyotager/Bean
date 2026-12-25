@@ -111,7 +111,7 @@ jobs:
           python3 -m pip install . numpy pytest
           beanc --version
           beanc --help
-          python3 -c "import beanc, bean_ast, bean_tile_ir, bean_emit_cute, bean_emit_pallas, bean_nvrtc, bean_autotune, bean_cbean, bean_mega_ir, bean_mega_emit, bean_mega_footprint, bean_mega_verify, bean_mega_splitk, bean_p4_attn_opt, bean_fp8_tc, bean_multigpu; assert beanc.__version__ == '0.5.2'; print('All 47 packaged Bean v0.5.2 modules imported cleanly')"
+          python3 -c "import tomllib, beanc, bean_ast, bean_tile_ir, bean_emit_cute, bean_emit_pallas, bean_nvrtc, bean_autotune, bean_cbean, bean_mega_ir, bean_mega_emit, bean_mega_footprint, bean_mega_verify, bean_mega_splitk, bean_p4_attn_opt, bean_fp8_tc, bean_multigpu; expected = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert beanc.__version__ == expected, f'{beanc.__version__} != {expected}'; print(f'All 47 packaged Bean v{expected} modules imported cleanly')"
           beanc compile examples/flce_fwd.bean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke
           beanc compile examples/rmsnorm_swiglu.gbean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke_gb
 
