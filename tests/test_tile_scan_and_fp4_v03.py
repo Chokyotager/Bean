@@ -20,6 +20,7 @@ import math
 import os
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,7 @@ from bean_grad import GradConfig, bean_grad
 from bean_hw import detect_all_cuda_devices
 from bean_interp import BeanNumericalDomainError, interpret_bean, interpret_bean_safe
 from bean_lower import lower_typed_program
+from bean_mega_verify import inspect_cuda_ptxas_resources
 from bean_sched import derive_schedule_schema
 from bean_typecheck import typecheck_program
 from bean_verify_strict import verify_ml_strict
@@ -130,7 +132,7 @@ def _compile_and_run_cpu(prog, inputs, dims, sched_overrides=None):
         return {name: list(buf[:sz]) for name, (buf, sz, _) in out_bufs.items()}, km, code
 
 
-def _compile_and_run_cuda(prog, inputs, dims, sched_overrides=None, device_idx=0):
+def _compile_and_run_cuda(prog, inputs, dims, sched_overrides=None, device_idx=0, *, arch_specific=False):
     tp = typecheck_program(prog)
     schema = derive_schedule_schema(tp, target="cuda")
     sd = schema.unpack(schema.default_vector())
@@ -156,6 +158,8 @@ def _compile_and_run_cuda(prog, inputs, dims, sched_overrides=None, device_idx=0
             return None, km, code
         dev = devs[device_idx] if device_idx < len(devs) else devs[0]
         sm = dev.arch.replace("sm_", "")
+    if arch_specific:
+        sm += "a"
     grid_x = eval(km.launch.grid_expr[0], {}, dims)
     grid_y = eval(km.launch.grid_expr[1], {}, dims)
     grid_z = eval(km.launch.grid_expr[2], {}, dims)
@@ -583,17 +587,28 @@ bean fp4_unpack_all(P: f4e2m1x2[N]) -> (Lo: f32[N], Hi: f32[N], Re: f4e2m1x2[N])
             self.assertEqual(cpu["Hi"][b], hi_exp)
             self.assertEqual(cpu["Re"][b], b)
 
-        # Verify on ALL available physical CUDA GPUs (RTX 3090 sm_86 AND GTX 1070 Ti sm_61)
-        devs = detect_all_cuda_devices()
-        for dev_i in range(len(devs)):
-            gpu, _, cu_code = _compile_and_run_cuda(prog, {"P": all_bytes}, {"N": 256}, device_idx=dev_i)
-            self.assertIn("cvt.rn.f16x2.e2m1x2", cu_code)
-            self.assertIn("cvt.rn.satfinite.e2m1x2.f32", cu_code)
-            self.assertIn("__CUDA_ARCH__ >= 1000", cu_code)
-            for b in range(256):
-                self.assertEqual(gpu["Lo"][b], E2M1_LUT[b & 0xF])
-                self.assertEqual(gpu["Hi"][b], E2M1_LUT[(b >> 4) & 0xF])
-                self.assertEqual(gpu["Re"][b], b)
+        # Check the emitted helpers even on hosts without a GPU.
+        tp = typecheck_program(prog)
+        schema = derive_schedule_schema(tp, target="cuda")
+        q = schema.default_vector()
+        km = lower_typed_program(tp, "cuda", schema.unpack(q), q)
+        cu_code = emit_cuda(km, prog.name)
+        self.assertIn("__CUDA_ARCH_FAMILY_SPECIFIC__", cu_code)
+        self.assertIn("__CUDA_ARCH_FEAT_SM120_ALL", cu_code)
+        self.assertIn("cvt.rn.f16x2.e2m1x2", cu_code)
+        self.assertIn("cvt.rn.satfinite.e2m1x2.f32", cu_code)
+        hip = emit_rocm(km, prog.name)
+        self.assertNotIn("cvt.rn.f16x2.e2m1x2", hip)
+        self.assertNotIn("cvt.rn.satfinite.e2m1x2.f32", hip)
+
+        # Run ptxas on both paths. Emitting PTX alone misses operand-width errors.
+        if shutil.which("nvcc"):
+            targets = subprocess.run(["nvcc", "--list-gpu-code"], capture_output=True, text=True)
+            if "sm_120" in targets.stdout.split():
+                for arch in ("sm_120", "sm_120a"):
+                    with self.subTest(arch=arch):
+                        report = inspect_cuda_ptxas_resources(cu_code, prog.name, arch=arch)
+                        self.assertTrue(report.compiled, report.error)
 
         # Conversion boundaries: RNE midpoints {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0} + saturation ±100
         src_rne = """
@@ -613,6 +628,23 @@ bean fp4_rne(X: f32[N]) -> (Y: f32[N], P: f4e2m1x2[N]) {
         self.assertEqual(ref_r["Y"], expected_y)
         self.assertEqual(cpu_r["Y"], expected_y)
         self.assertEqual(pt_r["Y"], expected_y)
+
+        # Exercise both the portable decoder and the architecture-specific PTX on Blackwell.
+        for dev_i, dev in enumerate(detect_all_cuda_devices()):
+            variants = (False, True) if dev.arch in {"sm_100", "sm_101", "sm_103", "sm_110", "sm_120", "sm_121"} else (False,)
+            for native in variants:
+                with self.subTest(device=dev_i, arch_specific=native):
+                    gpu, _, _ = _compile_and_run_cuda(
+                        prog, {"P": all_bytes}, {"N": 256}, device_idx=dev_i, arch_specific=native
+                    )
+                    self.assertEqual(gpu["Lo"], ref["Lo"])
+                    self.assertEqual(gpu["Hi"], ref["Hi"])
+                    self.assertEqual(gpu["Re"], all_bytes)
+                    gpu_r, _, _ = _compile_and_run_cuda(
+                        p_rne, {"X": xs}, {"N": len(xs)}, device_idx=dev_i, arch_specific=native
+                    )
+                    self.assertEqual(gpu_r["Y"], expected_y)
+                    self.assertEqual(gpu_r["P"], ref_r["P"])
 
         # NaN must be rejected in safe interpreter
         safe_nan = interpret_bean_safe(typecheck_program(p_rne), {"X": [float("nan")]}, {"N": 1})
