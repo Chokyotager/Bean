@@ -8651,6 +8651,33 @@ def _lower_par2d(
         body.append(KDeclScalar(bpars[0].var, "i32", KVar("_rem_bz")))
         return " * ".join(bp.bound for bp in bpars)
 
+    def _emit_split_k_z_prelude(split_k: int) -> Tuple[str, KExpr, KExpr, str]:
+        # Keep the split as the fastest-moving index for both skinny GEMV and
+        # tensor-core GEMM. The remaining quotient indexes the batch axes.
+        if not bpars:
+            body.append(KDeclScalar("_sk_id", "i32", KVar("blockIdx.z")))
+            return str(split_k), KLit(1, "i32"), KLit(0, "i32"), "1"
+
+        tot_bz: KExpr = KVar(bpars[0].bound)
+        for bp in bpars[1:]:
+            tot_bz = KBinOp("*", tot_bz, KVar(bp.bound))
+        batch_prod_str = " * ".join(bp.bound for bp in bpars)
+        grid_z_expr = f"({batch_prod_str}) * {split_k}"
+        body.append(KDeclScalar("_bz_tot", "i32", KBinOp("*", tot_bz, KLit(split_k, "i32"))))
+        body.append(KEarlyReturn(KBinOp(">=", KVar("blockIdx.z"), KVar("_bz_tot")), uniformity="ctaUniform"))
+        body.append(KDeclScalar("_sk_id", "i32", KBinOp("%", KVar("blockIdx.z"), KLit(split_k, "i32"))))
+        body.append(KDeclScalar("_b_lin", "i32", KBinOp("/", KVar("blockIdx.z"), KLit(split_k, "i32"))))
+        batch_lin_k = KVar("_b_lin")
+        if len(bpars) == 1:
+            body.append(KDeclScalar(bpars[0].var, "i32", KVar("_b_lin")))
+        else:
+            body.append(KDeclScalar("_rem_bz", "i32", KVar("_b_lin")))
+            for bp in reversed(bpars[1:]):
+                body.append(KDeclScalar(bp.var, "i32", KBinOp("%", KVar("_rem_bz"), KVar(bp.bound))))
+                body.append(KAssign(KVar("_rem_bz"), KBinOp("/", KVar("_rem_bz"), KVar(bp.bound))))
+            body.append(KDeclScalar(bpars[0].var, "i32", KVar("_rem_bz")))
+        return grid_z_expr, tot_bz, batch_lin_k, batch_prod_str
+
     _tc_1b_dtypes = ("i8", "f8e4m3", "f8e5m2")
     _tc_all_dtypes = ("bf16", "f16", "i8", "f8e4m3", "f8e5m2")
 
@@ -8782,8 +8809,7 @@ def _lower_par2d(
         sum_monoid_sg = MonoidInfo("Sum", ("Sum",), state_arity=1, input_arity=1)
 
         if split_k > 1:
-            grid_z_expr = str(split_k)
-            body.append(KDeclScalar("_sk_id", "i32", KVar("blockIdx.z")))
+            grid_z_expr, _, _, _ = _emit_split_k_z_prelude(split_k)
         else:
             grid_z_expr = _emit_batch_z_prelude()
 
@@ -8933,7 +8959,7 @@ def _lower_par2d(
                     ]
                     stmts_r.append(KIf(KVar(guard_nm), uniformity="warpUniform", then_body=vec_branch, else_body=scalar_branch))
                 else:
-                    # Exact disjoint vec_w-aligned Split-K partition of [0, k_dim) across blockIdx.z in 0..split_k-1
+                    # Exact disjoint vec_w-aligned Split-K partition of [0, k_dim) across _sk_id in 0..split_k-1
                     stmts_r.append(KDeclScalar(
                         f"_kper_raw_{cid}", "i32",
                         KBinOp("/", KBinOp("+", KVar(ci.k_dim), KLit(split_k - 1, "i32")), KLit(split_k, "i32")),
@@ -9335,32 +9361,7 @@ def _lower_par2d(
                 batch_lin_k = KLit(0, "i32")
                 batch_prod_str = "1"
             elif split_k > 1:
-                if len(bpars) == 0:
-                    grid_z_expr = str(split_k)
-                    body.append(KDeclScalar("_sk_id", "i32", KVar("blockIdx.z")))
-                    batch_prod_k = KLit(1, "i32")
-                    batch_lin_k = KLit(0, "i32")
-                    batch_prod_str = "1"
-                else:
-                    tot_bz: KExpr = KVar(bpars[0].bound)
-                    for bp in bpars[1:]:
-                        tot_bz = KBinOp("*", tot_bz, KVar(bp.bound))
-                    batch_prod_k = tot_bz
-                    batch_prod_str = " * ".join(bp.bound for bp in bpars)
-                    grid_z_expr = f"({batch_prod_str}) * {split_k}"
-                    body.append(KDeclScalar("_bz_tot", "i32", KBinOp("*", tot_bz, KLit(split_k, "i32"))))
-                    body.append(KEarlyReturn(KBinOp(">=", KVar("blockIdx.z"), KVar("_bz_tot")), uniformity="ctaUniform"))
-                    body.append(KDeclScalar("_sk_id", "i32", KBinOp("%", KVar("blockIdx.z"), KLit(split_k, "i32"))))
-                    body.append(KDeclScalar("_b_lin", "i32", KBinOp("/", KVar("blockIdx.z"), KLit(split_k, "i32"))))
-                    batch_lin_k = KVar("_b_lin")
-                    if len(bpars) == 1:
-                        body.append(KDeclScalar(bpars[0].var, "i32", KVar("_b_lin")))
-                    else:
-                        body.append(KDeclScalar("_rem_bz", "i32", KVar("_b_lin")))
-                        for bp in reversed(bpars[1:]):
-                            body.append(KDeclScalar(bp.var, "i32", KBinOp("%", KVar("_rem_bz"), KVar(bp.bound))))
-                            body.append(KAssign(KVar("_rem_bz"), KBinOp("/", KVar("_rem_bz"), KVar(bp.bound))))
-                        body.append(KDeclScalar(bpars[0].var, "i32", KVar("_rem_bz")))
+                grid_z_expr, batch_prod_k, batch_lin_k, batch_prod_str = _emit_split_k_z_prelude(split_k)
             else:
                 grid_z_expr = _emit_batch_z_prelude()
                 batch_prod_k = KLit(1, "i32")

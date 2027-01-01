@@ -60,7 +60,9 @@ from bean_fp4 import (
     quantize_nvfp4_matrix,
     ref_block_scaled_matmul_fp4,
 )
+from bean_kir import KAssign, KBinOp, KDeclScalar, KLit, KVar
 from bean_lower import lower_typed_program
+from bean_mega_verify import inspect_cuda_ptxas_resources
 from bean_sched import (
     MegaEnvelope,
     derive_schedule_schema,
@@ -628,6 +630,58 @@ class TestV04M5CompanionLowerings(unittest.TestCase):
     # =========================================================================
     # 2. Physical Decode GEMV / Skinny GEMM Execution (FP32, BF16, FP16, FP8)
     # =========================================================================
+
+    def test_batched_skinny_gemv_split_k(self) -> None:
+        # A Gram matrix exercises both operand loads and the atomic output index.
+        for batch in (("B",), ("B", "H")):
+            axes = [d.lower() for d in batch]
+            dims = {d: n for d, n in zip(batch, (2, 3))}
+            shape = ", ".join(batch)
+            indices = ", ".join(axes)
+            loops = " ".join(f"par {v} in 0..{d} {{" for v, d in zip(axes, batch))
+            prog = parse_bean_source(f"""
+bean gram(X: f32[{shape}, M, K]) -> (A: f32[{shape}, M, M]) {{
+  {loops}
+    par i in 0..M {{ par j in 0..M {{
+      A[{indices}, i, j] := contract(X[{indices}, i, :], X[{indices}, j, :]^T)
+    }} }}
+  {"}" * len(batch)}
+}}
+""")
+            tp = typecheck_program(prog)
+            for target in ("cuda", "rocm"):
+                sch = derive_schedule_schema(tp, target=target)
+                for splits in (2, 4):
+                    with self.subTest(batch=batch, target=target, splits=splits):
+                        s = sch.unpack(sch.default_vector())
+                        s.update({"c0.skinny_gemv": 1, "c0.split_k": splits})
+                        km = lower_typed_program(tp, target, s, sch.pack(s))
+                        self.assertEqual(_eval_grid_expr(km.launch.grid_expr[2], dims), math.prod(dims.values()) * splits)
+                        self.assertEqual(km.launch.atomic_outputs, ["A"])
+                        decls = {st.name: st.init for st in km.body if isinstance(st, KDeclScalar)}
+                        z, count = KVar("blockIdx.z"), KLit(splits, "i32")
+                        self.assertEqual(decls["_sk_id"], KBinOp("%", z, count))
+                        self.assertEqual(decls["_b_lin"], KBinOp("/", z, count))
+                        if len(batch) == 1:
+                            self.assertEqual(decls["b"], KVar("_b_lin"))
+                        else:
+                            self.assertEqual(decls["_rem_bz"], KVar("_b_lin"))
+                            self.assertEqual(decls["h"], KBinOp("%", KVar("_rem_bz"), KVar("H")))
+                            advance = KAssign(KVar("_rem_bz"), KBinOp("/", KVar("_rem_bz"), KVar("H")))
+                            self.assertIn(advance, km.body)
+                            self.assertEqual(decls["b"], KVar("_rem_bz"))
+                        if target == "cuda" and shutil.which("nvcc"):
+                            report = inspect_cuda_ptxas_resources(emit_cuda(km, prog.name), prog.name)
+                            self.assertTrue(report.compiled, report.error)
+                        if target == "cuda" and _SM86_DEV is not None:
+                            sizes = dict(dims, M=5, K=17)
+                            x = np.random.default_rng(330).normal(size=(*dims.values(), 5, 17)).astype(np.float32)
+                            major, minor = _CUDA_DEVICES[_SM86_DEV]
+                            out = _compile_and_run_cuda_host(
+                                km, prog.name, {"X": x}, sizes, arch=f"sm_{major}{minor}", device_id=_SM86_DEV
+                            )
+                            np.testing.assert_allclose(out["A"].reshape(*dims.values(), 5, 5),
+                                                       x @ x.swapaxes(-1, -2), atol=1e-5, rtol=1e-5)
 
     def test_skinny_gemv_fp32_bf16_fp16_fp8_rtx3090_and_sm61(self) -> None:
         if _SM86_DEV is None:
