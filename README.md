@@ -155,9 +155,9 @@ python3 src/beanc.py compile examples/flce_fwd_v2.gbean --targets lean,cuda,rocm
 python3 src/beanc.py compile examples/packed_linear.cbean --verify-strict --out-dir out_cbean
 python3 src/beanc.py decompile examples/packed_linear.cbean
 
-# Export a specialised multi-schedule Pareto bundle (.so / .cuh + PyTorch wrapper, or C++17 TORCH_LIBRARY ABI):
+# Export a specialised multi-schedule Pareto bundle (.so / .cuh + PyTorch wrapper, or C++17/C++20 TORCH_LIBRARY ABI):
 python3 src/beanc.py bundle examples/gqa_flash_attn.bean --target cpu --dtypes f32,bf16 --out-dir out_bundle
-python3 src/beanc.py bundle examples/bf16_linear_gelu.bean --target cuda --dtypes bf16 --out-dir out_bundle --export-cpp-torch-ext out_cpp_ext
+python3 src/beanc.py bundle examples/bf16_linear_gelu.bean --target cuda --dtypes bf16 --out-dir out_bundle --export-cpp-torch-ext out_cpp_ext --cpp-std auto
 
 # Certify exact 1.00x global schedule optimality in Lean 4:
 python3 src/beanc.py certify-opt --workload gemm --hw h100 --eps 1.00 --verify-lean
@@ -165,6 +165,21 @@ python3 src/beanc.py certify-opt --workload gemm --hw h100 --eps 1.00 --verify-l
 # Inspect the auto-pruned per-node schedule schema (cuda, rocm, or cpu):
 python3 src/beanc.py schema examples/fused_swiglu_linear.bean --target rocm
 ```
+
+## Packaging, High-Throughput NVRTC & Cross-Program Equivalence Certification
+
+- **Self-Contained Wheel Packaging & Dynamic Lean Workspace Resolution** ([`src/bean_resources/__init__.py`](src/bean_resources/__init__.py), [`src/bean_lean_runner.py`](src/bean_lean_runner.py)):
+  - Wheels and sdists package `lean/` sources, `lakefile.lean`, `lean-toolchain`, and `runtime/` headers/sources under `bean_resources` without build caches (`.lake/`, `*.olean`, `build/`).
+  - `bean_verify_strict` and `bean_lean_runner.resolve_lean_dir()` resolve the Lean workspace dynamically at call time with precedence: explicit `lean_dir` argument -> `BEAN_LEAN_DIR` environment variable -> installed package resources -> repository checkout fallback.
+- **Modern PyTorch C++17 / C++20 Compatibility** ([`src/bean_bundle.py`](src/bean_bundle.py)):
+  - `export_cpp_torch_extension(..., cpp_std="auto" | "c++17" | "c++20")` inspects the installed PyTorch `ATen/ATen.h` header guard (`__cplusplus < 202002L` vs `201703L`) and version (`>= 2.13` -> C++20, older -> C++17), applying the selected standard consistently across generated `setup.py`, `CMakeLists.txt`, `nvcc`, and host CXX flags, with explicit `--cpp-std` / `BEAN_TORCH_CPP_STANDARD` overrides.
+- **High-Throughput Evolutionary NVRTC Compilation** ([`src/bean_nvrtc.py`](src/bean_nvrtc.py), [`examples/p1_nvrtc_evo_demo.py`](examples/p1_nvrtc_evo_demo.py), [`scripts/bench_nvrtc_evolution.py`](scripts/bench_nvrtc_evolution.py)):
+  - Pure stdlib, PyTorch-independent `NvrtcEngine` with cached `libnvrtc`/`libcuda` handles, zero-header fast path + virtual in-memory standard headers, bounded LRU L1 memory + L2 disk content-addressed caches, persistent thread-pool parallel `compile_batch` and shared-preamble `compile_fused_batch`, and bounded LRU GPU `CUmodule` unloading.
+  - Stable public APIs: `bean_nvrtc.compile`, `compile_batch`, `compile_fused_batch`, `load`, `execute`, `inspect`, `release`.
+- **Formal Cross-Program Semantic Equivalence Certification** ([`src/bean_equiv.py`](src/bean_equiv.py), [`lean/Bean/Verified/EquivCert.lean`](lean/Bean/Verified/EquivCert.lean), [`examples/p2_equiv_cert_demo.py`](examples/p2_equiv_cert_demo.py)):
+  - Public APIs `prove_equivalence(reference, candidate, arithmetic_model, assumptions)`, `verify_equivalence_certificate(reference, candidate, certificate)`, and `compose_equivalence_certificates(...)`.
+  - Separates untrusted proof discovery (proof-producing equality saturation, algebraic rewrite search, multi-stage `MegaGraph`/`.cbean` composition, index/`CuTeLayout` proofs, reduction transformations, stateful `SrcAlgProg` proofs, and counterexample falsification) from deterministic, independently reproducible Lean 4 proof checking with SHA-256 bindings and `#print axioms` audits.
+  - Explicitly distinguishes `BITWISE_FP_EQUIVALENCE`, `MATHEMATICAL_EQUIVALENCE`, `FP_REFINEMENT_BOUNDED`, `STRUCTURAL_SAFETY_ONLY` (never accepted as semantic equivalence), and `EMPIRICAL_NUMERICAL_ONLY` (never accepted as semantic equivalence), as well as `PROVED`, `DISPROVED` (with concrete counterexample), `UNKNOWN`, and `UNSUPPORTED`.
 
 See [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md) for the machine-checked Lean 4 `strict_v1` verification coverage (pinned to [`lean/lean-toolchain`](lean/lean-toolchain)), adversarial mutation tests, and trusted computing boundary.
 

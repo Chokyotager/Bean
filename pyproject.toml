@@ -80,6 +80,7 @@ py-modules = [
     "bean_emit_pallas",
     "bean_emit_pytorch",
     "bean_emit_triton",
+    "bean_equiv",
     "bean_evo_api",
     "bean_fp4",
     "bean_fp8_tc",
