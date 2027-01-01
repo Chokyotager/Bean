@@ -680,12 +680,39 @@ def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
     f32_from_u32 = "__uint_as_float(u)" if is_gpu else "([&](uint32_t _u){ float _f; std::memcpy(&_f, &_u, 4); return _f; }(u))"
     rnd_fn = "roundf" if is_gpu else "std::round"
     use_cuda_ptx = is_gpu and not is_rocm
+    # A dynamically indexed float[16] can spill in unrolled CUDA GEMV.
+    # Rebase the E2M1 exponent and put the single mantissa bit at bit 22.
+    # Magnitudes 0 and 1 are signed zero and the subnormal 0.5 respectively.
+    f4_decode_body = [
+        "  const unsigned int sign = ((unsigned int)code & 8u) << 28;",
+        "  const unsigned int mag = (unsigned int)code & 7u;",
+        "  const unsigned int bits = mag < 2u ? (mag ? 0x3f000000u : 0u) : (0x3f000000u + (mag << 22));",
+        "  return __uint_as_float(sign | bits);",
+    ] if use_cuda_ptx else [
+        "  static const float lut[16] = {",
+        "    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,",
+        "    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f",
+        "  };",
+        "  return lut[code & 0xF];",
+    ]
+    # E2M1x2 conversions need an 8-bit operand and a compatible feature
+    # target. CUDA 12.8 predates the family macro. Use portable code for generic sm_XX.
+    f4_ptx_guard = (
+        "#if (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000 "
+        "&& __CUDA_ARCH_FAMILY_SPECIFIC__ < 1300) "
+        "|| defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FEAT_SM101_ALL) "
+        "|| defined(__CUDA_ARCH_FEAT_SM120_ALL)"
+    )
+    f4_unpack_ptx = [
+        f4_ptx_guard,
+        "  unsigned int h2 = 0u;",
+        "  unsigned short byte_val = (unsigned short)(b & 0xFF);",
+        '  asm("{ .reg .b8 pair, pad; mov.b16 {pair, pad}, %1; cvt.rn.f16x2.e2m1x2 %0, pair; }"'
+        ' : "=r"(h2) : "h"(byte_val));',
+    ]
     f4_unpack_lo_body = (
         [
-            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)",
-            "  unsigned int h2 = 0u;",
-            "  unsigned short byte_val = (unsigned short)(b & 0xFF);",
-            '  asm("cvt.rn.f16x2.e2m1x2 %0, %1;" : "=r"(h2) : "h"(byte_val));',
+            *f4_unpack_ptx,
             "  return bean_f16_to_f32((unsigned short)(h2 & 0xFFFFu));",
             "#else",
             "  return bean_decode_e2m1(b & 0xF);",
@@ -696,10 +723,7 @@ def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
     )
     f4_unpack_hi_body = (
         [
-            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)",
-            "  unsigned int h2 = 0u;",
-            "  unsigned short byte_val = (unsigned short)(b & 0xFF);",
-            '  asm("cvt.rn.f16x2.e2m1x2 %0, %1;" : "=r"(h2) : "h"(byte_val));',
+            *f4_unpack_ptx,
             "  return bean_f16_to_f32((unsigned short)((h2 >> 16) & 0xFFFFu));",
             "#else",
             "  return bean_decode_e2m1((b >> 4) & 0xF);",
@@ -710,9 +734,10 @@ def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
     )
     f4_pack_body = (
         [
-            "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)",
+            f4_ptx_guard,
             "  unsigned short packed = 0u;",
-            '  asm("cvt.rn.satfinite.e2m1x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(hi), "f"(lo));',
+            '  asm("{ .reg .b8 pair; cvt.rn.satfinite.e2m1x2.f32 pair, %1, %2; mov.b16 %0, {pair, 0}; }"'
+            ' : "=h"(packed) : "f"(hi), "f"(lo));',
             "  return (int)(packed & 0xFFu);",
             "#else",
             "  return (bean_encode_e2m1_rne(lo) & 0xF) | ((bean_encode_e2m1_rne(hi) & 0xF) << 4);",
@@ -847,11 +872,7 @@ def _low_prec_helpers(is_gpu: bool, is_rocm: bool = False) -> List[str]:
         "  return (l & 0xF) | ((h & 0xF) << 4);",
         "}",
         f"{qual} float bean_decode_e2m1(int code) {{",
-        "  static const float lut[16] = {",
-        "    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,",
-        "    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f",
-        "  };",
-        "  return lut[code & 0xF];",
+        *f4_decode_body,
         "}",
         f"{qual} int bean_encode_e2m1_rne(float x) {{",
         f"  if ({'isnan(x)' if is_gpu else 'std::isnan(x)'}) return 0;",
