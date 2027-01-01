@@ -985,7 +985,9 @@ class CompilationCampaign:
             sched_dict = cand_schema.unpack(vr.canonical_q)
             sched_str = ",".join(f"{k}={v}" for k, v in sched_dict.items())
 
-        runtime_dir = str(Path(__file__).resolve().parent.parent / "runtime")
+        from bean_resources import find_runtime_dir
+
+        runtime_dir = str(find_runtime_dir(anchor=__file__))
         if runtime_dir not in sys.path:
             sys.path.insert(0, runtime_dir)
         from bean_verify import verify_against_spec

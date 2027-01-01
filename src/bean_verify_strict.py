@@ -36,7 +36,7 @@ import tempfile
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import bean_ast as ast
 import bean_kir as kir_mod
@@ -61,8 +61,30 @@ from bean_alg_isa import (
 
 STRICT_VERIFIER_VERSION = "strict_v1"
 ALLOWED_LEAN_AXIOMS: Set[str] = {"propext", "Classical.choice", "Quot.sound"}
-from bean_lean_runner import find_lean_dir as _find_lean_dir
-LEAN_DIR = _find_lean_dir(__file__)
+from bean_lean_runner import resolve_lean_dir as _resolve_lean_dir
+
+
+def resolve_lean_dir(lean_dir: Optional[Union[str, Path]] = None) -> Path:
+    """Dynamically resolve the Lean 4 workspace for strict verification.
+
+    Precedence:
+      1. Explicit `lean_dir` argument,
+      2. Explicit module-level monkeypatch (`bean_verify_strict.LEAN_DIR = ...`), if any,
+      3. `BEAN_LEAN_DIR` environment variable,
+      4. Installed package resources (`bean_resources/lean`),
+      5. Repository checkout / `<cwd>/lean` fallback.
+    """
+    if lean_dir is not None:
+        return _resolve_lean_dir(lean_dir, anchor=__file__)
+    if "LEAN_DIR" in globals():
+        return Path(globals()["LEAN_DIR"]).expanduser().resolve()
+    return _resolve_lean_dir(None, anchor=__file__)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "LEAN_DIR":
+        return resolve_lean_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass
@@ -5201,17 +5223,24 @@ def serialize_target_module(scan: Dict[str, Any]) -> str:
 # 6. Lean 4 Certificate Execution & Strict `#print axioms` Audit
 # ---------------------------------------------------------------------------
 
-def _run_lean_certificate(lean_src: str, theorem_name: str, timeout_s: int = 90) -> Tuple[bool, List[str], str]:
+def _run_lean_certificate(
+    lean_src: str,
+    theorem_name: str,
+    timeout_s: int = 90,
+    *,
+    lean_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[bool, List[str], str]:
     """Run Lean 4 (`bean_lean_runner.run_lean`) on a generated certificate and enforce strict axiom hygiene."""
     from bean_lean_runner import run_lean
 
+    resolved_lean_dir = resolve_lean_dir(lean_dir)
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".lean", prefix="bean_strict_", dir="/tmp", delete=False
     ) as tf:
         tf.write(lean_src)
         cert_path = Path(tf.name)
     try:
-        proc = run_lean([str(cert_path)], LEAN_DIR, timeout_s=timeout_s)
+        proc = run_lean([str(cert_path)], resolved_lean_dir, timeout_s=timeout_s)
         combined = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode != 0:
             return False, [], f"Lean 4 verification failed (exit {proc.returncode}):\n{combined[:1500]}"
@@ -5467,6 +5496,7 @@ def verify_ml_strict(
     fp_contract: str = "auto",
     hw_contract: str = "auto",
     timeout_s: int = 90,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """End-to-end Lean 4 formal translation validation for an ML tensor kernel.
     - When `v2_genome` (`.gbean` v2 `GBeanFile`) is supplied: certifies raw 6-byte v2 genome
@@ -5570,7 +5600,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-        ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+        ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
         return StrictVerifyResult(
             ok=ok,
             version=STRICT_VERIFIER_VERSION,
@@ -5656,7 +5686,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -5681,6 +5711,7 @@ def verify_ml_direct_exec_strict(
     fp_contract: str = "auto",
     hw_contract: str = "auto",
     timeout_s: int = 90,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Big-step operational source-to-target simulation certificate (`end_to_end_ml_exec_sound`):
     proves `evalMLProg M src st = .ok outMem -> evalTargetProg M tgt kst = .ok outMem`
@@ -5765,7 +5796,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -5785,6 +5816,7 @@ def verify_interval_skip_strict(
     skip_certs_lean: Sequence[str],
     *,
     timeout_s: int = 60,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check one or more Lean 4 `IntervalSkipCert`s via `Bean.Verified.validateIntervalSkipCerts`.
 
@@ -5823,7 +5855,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -5845,6 +5877,7 @@ def verify_dispatch_implies_strict(
     spec_mode_consts: Dict[str, int],
     *,
     timeout_s: int = 45,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 that a Pareto dispatch rule implies EVERY compile-time
     specialization assumption (`dtype` and `mode_consts`) via `checkDispatchImpliesSpec_sound`."""
@@ -5885,7 +5918,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -5910,6 +5943,7 @@ def verify_alg_src_strict(
     fp_contract: str = "auto",
     hw_contract: str = "cpu",
     timeout_s: int = 90,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """End-to-end Lean 4 formal translation validation for an algorithmic Bean program:
     - When `v2_genome` (`.gbean` v2 `GBeanFile`) is supplied: certifies raw 6-byte v2 decoding
@@ -5982,7 +6016,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-        ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+        ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
         return StrictVerifyResult(
             ok=ok,
             version=STRICT_VERIFIER_VERSION,
@@ -6034,7 +6068,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-        ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+        ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
         return StrictVerifyResult(
             ok=ok,
             version=STRICT_VERIFIER_VERSION,
@@ -6081,7 +6115,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -6106,6 +6140,7 @@ def verify_alg_direct_exec_strict(
     fp_contract: str = "auto",
     hw_contract: str = "cpu",
     timeout_s: int = 90,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Big-step operational source-to-KIR simulation + full target body verification
     for algorithmic programs via `end_to_end_alg_exec_sound`."""
@@ -6164,7 +6199,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -6192,6 +6227,7 @@ def verify_alg_strict(
     fp_contract: str = "auto",
     hw_contract: str = "cpu",
     timeout_s: int = 90,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """End-to-end Lean 4 formal translation validation for an algorithmic Bean program."""
     fn_name = kernel_name or km.name
@@ -6272,7 +6308,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -6295,6 +6331,7 @@ def verify_alg_bytecode_strict(
     genome_bytes: Optional[bytes] = None,
     packed_words: Optional[Sequence[int]] = None,
     timeout_s: int = 90,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Strict Lean 4 proof for algorithmic AST ↔ VM bytecode (+ optional genome decode + 4×u32 words)."""
     prefer_512 = genome_bytes is not None
@@ -6358,7 +6395,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -6504,6 +6541,7 @@ def verify_p4_bwd_multi_output_strict(
     emitted_acc_resets: Optional[Sequence[str]] = None,
     emitted_mma_count: Optional[int] = None,
     timeout_s: int = 60,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 a multi-output 2-contract Pattern-4 attention backward kernel
     (`gqa_bwd_dq` or fused `gqa_bwd_dkv`) via `validateTargetP4BwdMultiOutput_sound`."""
@@ -6581,7 +6619,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -6612,6 +6650,7 @@ def verify_reg_pack_epilogue_strict(
     target_code: Optional[str] = None,
     kernel_name: Optional[str] = None,
     timeout_s: int = 90,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 a `reg_pack` / vectorised epilogue for exact lane bijection,
     alignment/bounds safety, and scalar-tail coverage via `validateRegPackEpilogue_sound`
@@ -6725,7 +6764,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -6821,6 +6860,7 @@ def verify_splitk_pair_strict(
     workspace_is_f32: bool = True,
     expanded_graph: Optional[Any] = None,
     timeout_s: int = 60,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 (`Bean.Verified.MegaSound.validateSplitKPair_sound`) a deterministic
     2-stage Split-K workspace pair (`<id>__splitk_partial` -> `<id>__splitk_reduce`).
@@ -6924,7 +6964,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -6958,6 +6998,7 @@ def verify_general_contract_strict(
     swz_mask: int = 0,
     swz_chunk_pow2: int = 0,
     timeout_s: int = 60,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 a generalised NN/NT/TN/TT contraction layout (2D/3D/4D,
     arbitrary `lhs_k_axis`/`rhs_k_axis`), coalesced SMEM transpose bijection, and XOR swizzle
@@ -7019,7 +7060,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -7045,6 +7086,7 @@ def verify_two_phase_plan_strict(
     has_custom_mask: bool = False,
     outer_tile: Optional[int] = None,
     timeout_s: int = 60,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 (`Bean.Verified.MegaSound.validateTwoPhasePlan_sound`) a
     `TwoPhaseTilePlan` from `bean_p4_attn_opt.py` (both `kv_inner` Forward/dQ and `q_inner` dK+dV)."""
@@ -7089,7 +7131,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -7116,6 +7158,7 @@ def verify_pair_bias_strides_strict(
     shared_batch: bool = False,
     shared_head: bool = False,
     timeout_s: int = 60,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 (`Bean.Verified.MegaSound.pairBias_stride_bounds_and_equiv`)
     tiled PairBias broadcast-stride correspondence (4D / 3D shared-head / 3D shared-batch / 2D shared-BH)."""
@@ -7149,7 +7192,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -7167,6 +7210,7 @@ def verify_compact_2d_handoff_strict(
     slices: Sequence[Dict[str, Any]],
     *,
     timeout_s: int = 60,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 (`Bean.Verified.MegaSound.validateCompact2DHandoff_sound`) one or
     more compact 2D SMEM handoff sub-tiles (`detect_compact_2d_smem_geometry`), proving injectivity,
@@ -7208,7 +7252,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -7282,6 +7326,7 @@ def verify_fp8_contract_strict(
     emitted_ptx_fmt_b: Optional[str] = None,
     emitted_silent_clamp: Optional[bool] = None,
     timeout_s: int = 60,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 (`Bean.Verified.validateTargetFP8Contract_sound`) an explicit
     FP8 numerical & ISA contract against emitted FP8 CUDA code (from `bean_fp8_tc.py`)."""
@@ -7363,7 +7408,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,
@@ -7383,6 +7428,7 @@ def verify_cute_layout_strict(
     *,
     check_2d_injective: bool = False,
     timeout_s: int = 60,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> StrictVerifyResult:
     """Machine-check in Lean 4 (`Bean.Verified.CuTeLayout`) that a hierarchical multi-mode
     CuTe layout `(shape_i, stride_i)` is valid and strictly within `[0, buf_len)` (and, when
@@ -7460,7 +7506,7 @@ end BeanCert
 
 #print axioms {thm}
 """
-    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s)
+    ok, axioms, err = _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
     return StrictVerifyResult(
         ok=ok,
         version=STRICT_VERIFIER_VERSION,

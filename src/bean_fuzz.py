@@ -4200,22 +4200,24 @@ from bean_mega_verify import (
     verify_mega_lean_cert,
 )
 
-from bean_lean_runner import find_lean_dir as _find_mega_lean_dir
+from bean_lean_runner import resolve_lean_dir as _resolve_mega_lean_dir
 
-_MEGA_LEAN_DIR = _find_mega_lean_dir(__file__)
-_MEGA_SOUND_LEAN_PATH = _MEGA_LEAN_DIR / "Bean" / "Verified" / "MegaSound.lean"
-_MEGA_SOUND_OLEAN_PATH = (
-    _MEGA_LEAN_DIR / ".lake" / "build" / "lib" / "lean" / "Bean" / "Verified" / "MegaSound.olean"
-)
 _MEGA_ALLOWED_AXIOMS: Set[str] = {"propext", "Classical.choice", "Quot.sound"}
-_MEGA_SOUND_SRC_CACHE: Optional[str] = None
+_MEGA_SOUND_SRC_CACHE: Dict[str, str] = {}
 
 
-def _load_mega_sound_lean_src() -> str:
-    global _MEGA_SOUND_SRC_CACHE
-    if _MEGA_SOUND_SRC_CACHE is None:
-        _MEGA_SOUND_SRC_CACHE = _MEGA_SOUND_LEAN_PATH.read_text(encoding="utf-8")
-    return _MEGA_SOUND_SRC_CACHE
+def _get_mega_lean_dir() -> Path:
+    return _resolve_mega_lean_dir(None, anchor=__file__)
+
+
+def _load_mega_sound_lean_src(lean_dir: Optional[Path] = None) -> str:
+    ldir = lean_dir if lean_dir is not None else _get_mega_lean_dir()
+    key = str(ldir.resolve())
+    cached = _MEGA_SOUND_SRC_CACHE.get(key)
+    if cached is None:
+        cached = (ldir / "Bean" / "Verified" / "MegaSound.lean").read_text(encoding="utf-8")
+        _MEGA_SOUND_SRC_CACHE[key] = cached
+    return cached
 
 
 def _mega_sha256(text: str) -> str:
@@ -5174,23 +5176,28 @@ def verify_mega_cert_lean(
             )
 
     lean_cert_src = cert.to_lean_source()
-    if _MEGA_SOUND_OLEAN_PATH.is_file():
+    mega_lean_dir = _get_mega_lean_dir()
+    mega_sound_olean = (
+        mega_lean_dir / ".lake" / "build" / "lib" / "lean" / "Bean" / "Verified" / "MegaSound.olean"
+    )
+    if mega_sound_olean.is_file():
         return verify_mega_lean_cert(
             lean_cert_src,
             graph_fingerprint=cert.graph_fingerprint,
             emitted_sha256=cert.emitted_sha256,
             timeout_s=timeout_s,
+            lean_dir=mega_lean_dir,
         )
 
     # Inline MegaSound.lean verbatim when `.olean` has not yet been built
     body_without_import = re.sub(
         r"^\s*import\s+Bean\.Verified\.MegaSound\s*\n", "", lean_cert_src, count=1
     )
-    standalone_src = _load_mega_sound_lean_src() + "\n\n" + body_without_import
+    standalone_src = _load_mega_sound_lean_src(mega_lean_dir) + "\n\n" + body_without_import
     cert_sha = _mega_sha256(lean_cert_src)
     errors: List[str] = []
     try:
-        pr = _mega_run_lean(["--stdin"], _MEGA_LEAN_DIR, input_text=standalone_src, timeout_s=timeout_s)
+        pr = _mega_run_lean(["--stdin"], mega_lean_dir, input_text=standalone_src, timeout_s=timeout_s)
     except subprocess.TimeoutExpired:
         elapsed = (time.perf_counter() - t0) * 1000.0
         return MegaVerifyResult(

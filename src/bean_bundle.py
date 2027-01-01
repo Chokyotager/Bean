@@ -18,9 +18,12 @@ import copy
 import ctypes as ct
 from dataclasses import dataclass, field
 import hashlib
+import importlib.metadata
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
@@ -970,6 +973,7 @@ class ParetoArchive:
         fp_contract: str = "auto",
         hw_contract: str = "auto",
         timeout_s: int = 90,
+        lean_dir: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
         """Run Lean 4 `strict_v1` verification across EVERY variant in the archive (fail-closed)."""
         ok_tot, tot_err = self.verify_dispatch_totality()
@@ -999,13 +1003,14 @@ class ParetoArchive:
                 rule_mode_eq=dict(v.rule.mode_eq),
                 spec_mode_consts=eff_spec_modes,
                 timeout_s=timeout_s,
+                lean_dir=lean_dir,
             )
             skip_ok = True
             skip_err = ""
             if v.specialized.skip_plans:
                 bc = int(next((val for k, val in v.schedule_dict.items() if k.endswith(".tile_chunk")), 1))
                 certs = [pl.to_lean_cert(tile_size=bc) for pl in v.specialized.skip_plans]
-                sr = verify_interval_skip_strict(certs, timeout_s=timeout_s)
+                sr = verify_interval_skip_strict(certs, timeout_s=timeout_s, lean_dir=lean_dir)
                 skip_ok = sr.ok
                 skip_err = sr.error
             v.interval_skip_verified = skip_ok
@@ -1018,6 +1023,7 @@ class ParetoArchive:
                 fp_contract=fp_contract,
                 hw_contract=hw_contract,
                 timeout_s=timeout_s,
+                lean_dir=lean_dir,
             )
             v.strict_verified = bool(disp_res.ok and ml_res.ok and skip_ok)
             v.strict_error = "" if v.strict_verified else (disp_res.error or skip_err or ml_res.error)
@@ -2006,12 +2012,211 @@ def build_default_pareto_archive(
 
 
 # ============================================================================
-# 8. P3-11: Zero-Python-Overhead C++17 `TORCH_LIBRARY` & Pure C ABI Exporter
+# 8. P3-11: Zero-Python-Overhead C++ `TORCH_LIBRARY` & Pure C ABI Exporter
 # ============================================================================
+
+_PYTORCH_CPP20_MIN_VERSION: Tuple[int, int] = (2, 13)
+
+
+@dataclass(frozen=True)
+class CppStandardSelection:
+    """Resolved C++ language standard for exported PyTorch / CUDA extensions."""
+
+    standard: str                  # "c++17" | "c++20"
+    numeric: int                   # 17 | 20
+    source: str                    # "explicit_arg" | "env_override" | "torch_header_probe" | "torch_version" | "default"
+    reason: str
+    torch_version: Optional[str] = None
+    torch_header_path: Optional[str] = None
+    compiler_warnings: Tuple[str, ...] = ()
+
+
+def _normalize_cpp_std_token(raw: str) -> str:
+    tok = (raw or "auto").strip().lower()
+    if tok in ("auto", ""):
+        return "auto"
+    if tok in ("c++17", "17", "cxx17", "gnu++17"):
+        return "c++17"
+    if tok in ("c++20", "20", "cxx20", "gnu++20"):
+        return "c++20"
+    raise BeanCompileError(
+        f"Unsupported C++ standard {raw!r} for export_cpp_torch_extension; "
+        "expected 'auto', 'c++17' (or '17'), or 'c++20' (or '20')."
+    )
+
+
+def _parse_torch_major_minor(version_str: Optional[str]) -> Optional[Tuple[int, int]]:
+    if not version_str:
+        return None
+    m = re.match(r"^\s*(\d+)\.(\d+)", str(version_str))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def _probe_aten_header_cpp_std(include_dir: Optional[Union[str, Path]]) -> Tuple[Optional[str], Optional[str]]:
+    """Inspect `ATen/ATen.h` (and `c10/macros/Macros.h`) for C++20/C++17 preprocessor guards."""
+    if include_dir is None:
+        return None, None
+    inc = Path(include_dir)
+    for rel in ("ATen/ATen.h", "c10/macros/Macros.h"):
+        hdr = inc / rel
+        if not hdr.is_file():
+            continue
+        try:
+            head = hdr.read_text(encoding="utf-8", errors="replace")[:4096]
+        except OSError:
+            continue
+        if re.search(r"(?:__cplusplus|_MSVC_LANG)\s*<\s*202002L|C\+\+20\s+or\s+later", head):
+            return "c++20", str(hdr)
+        if re.search(r"(?:__cplusplus|_MSVC_LANG)\s*<\s*201703L|C\+\+17\s+or\s+later", head):
+            return "c++17", str(hdr)
+    return None, None
+
+
+def _detect_installed_torch_info() -> Tuple[Optional[str], Optional[Path]]:
+    """Discover installed PyTorch version and include directory without requiring torch."""
+    ver: Optional[str] = None
+    inc: Optional[Path] = None
+    try:
+        import torch  # type: ignore
+
+        ver = str(getattr(torch, "__version__", "")) or None
+        cand_inc = Path(torch.__file__).resolve().parent / "include"
+        if cand_inc.is_dir():
+            inc = cand_inc
+        else:
+            try:
+                from torch.utils.cpp_extension import include_paths  # type: ignore
+
+                for p in include_paths():
+                    pp = Path(p)
+                    if (pp / "ATen" / "ATen.h").is_file():
+                        inc = pp
+                        break
+            except Exception:
+                pass
+    except Exception:
+        try:
+            ver = importlib.metadata.version("torch")
+        except Exception:
+            ver = None
+    return ver, inc
+
+
+def _check_cpp20_compiler_warnings() -> Tuple[str, ...]:
+    warnings: List[str] = []
+    gxx = shutil.which("g++")
+    if gxx:
+        try:
+            pr = subprocess.run([gxx, "-dumpfullversion", "-dumpversion"], capture_output=True, text=True, timeout=5)
+            m = re.match(r"^\s*(\d+)", pr.stdout.strip())
+            if m and int(m.group(1)) < 10:
+                warnings.append(
+                    f"Detected g++ {pr.stdout.strip()} (< 10) which lacks full -std=c++20 support; "
+                    "upgrade GCC to >= 11 or override with cpp_std='c++17' / BEAN_TORCH_CPP_STANDARD=c++17."
+                )
+        except Exception:
+            pass
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        try:
+            pr = subprocess.run([nvcc, "--version"], capture_output=True, text=True, timeout=5)
+            m = re.search(r"release\s+(\d+)\.(\d+)", pr.stdout)
+            if m and int(m.group(1)) < 12:
+                warnings.append(
+                    f"Detected nvcc CUDA {m.group(1)}.{m.group(2)} (< 12.0) which may not support -std=c++20; "
+                    "upgrade CUDA toolkit to >= 12.0 or override with cpp_std='c++17' / BEAN_TORCH_CPP_STANDARD=c++17."
+                )
+        except Exception:
+            pass
+    return tuple(warnings)
+
+
+def resolve_torch_cpp_standard(
+    cpp_std: str = "auto",
+    *,
+    torch_version: Optional[str] = None,
+    torch_include_dir: Optional[Union[str, Path]] = None,
+    check_compilers: bool = True,
+) -> CppStandardSelection:
+    """Select C++17 or C++20 for PyTorch `TORCH_LIBRARY` / CUDA extensions.
+
+    Precedence:
+      1. Explicit `cpp_std` argument (`"c++17"` / `"c++20"` / `"17"` / `"20"`),
+      2. `BEAN_TORCH_CPP_STANDARD` environment variable,
+      3. Direct probe of PyTorch `ATen/ATen.h` preprocessor guard (`202002L` vs `201703L`),
+      4. PyTorch version heuristic (`>= 2.13` -> C++20; older -> C++17),
+      5. Default `"c++17"` when PyTorch is absent.
+    """
+    norm = _normalize_cpp_std_token(cpp_std)
+    env_raw = os.environ.get("BEAN_TORCH_CPP_STANDARD", "").strip()
+
+    det_ver = torch_version
+    det_inc: Optional[Path] = Path(torch_include_dir) if torch_include_dir is not None else None
+    if det_ver is None and det_inc is None:
+        det_ver, det_inc = _detect_installed_torch_info()
+
+    def _finish(std: str, source: str, reason: str, hdr: Optional[str] = None) -> CppStandardSelection:
+        num = 20 if std == "c++20" else 17
+        warns = _check_cpp20_compiler_warnings() if (check_compilers and num >= 20) else ()
+        return CppStandardSelection(
+            standard=std,
+            numeric=num,
+            source=source,
+            reason=reason,
+            torch_version=det_ver,
+            torch_header_path=hdr,
+            compiler_warnings=warns,
+        )
+
+    if norm != "auto":
+        return _finish(norm, "explicit_arg", f"Explicit cpp_std={cpp_std!r} override requested by caller.")
+
+    if env_raw:
+        env_norm = _normalize_cpp_std_token(env_raw)
+        if env_norm != "auto":
+            return _finish(
+                env_norm,
+                "env_override",
+                f"Selected from BEAN_TORCH_CPP_STANDARD={env_raw!r} environment override.",
+            )
+
+    # Probe headers when an include directory is available (explicitly or discovered locally)
+    if det_inc is not None:
+        hdr_std, hdr_path = _probe_aten_header_cpp_std(det_inc)
+        if hdr_std is not None:
+            return _finish(
+                hdr_std,
+                "torch_header_probe",
+                f"Detected {hdr_std.upper()} requirement directly from PyTorch header {hdr_path}.",
+                hdr=hdr_path,
+            )
+
+    parsed_ver = _parse_torch_major_minor(det_ver)
+    if parsed_ver is not None:
+        if parsed_ver >= _PYTORCH_CPP20_MIN_VERSION:
+            return _finish(
+                "c++20",
+                "torch_version",
+                f"PyTorch {det_ver} >= {_PYTORCH_CPP20_MIN_VERSION[0]}.{_PYTORCH_CPP20_MIN_VERSION[1]} requires C++20 for ATen.h.",
+            )
+        return _finish(
+            "c++17",
+            "torch_version",
+            f"PyTorch {det_ver} < {_PYTORCH_CPP20_MIN_VERSION[0]}.{_PYTORCH_CPP20_MIN_VERSION[1]}; using C++17 for broad compatibility.",
+        )
+
+    return _finish(
+        "c++17",
+        "default",
+        "PyTorch not detected in current environment; defaulting to C++17 (setup.py/CMakeLists.txt also auto-detect at build time).",
+    )
+
 
 @dataclass
 class CppTorchExtensionArtifact:
-    """Self-contained C++17 / CUDA source tree with pure C ABI + `TORCH_LIBRARY` (CUDA + Meta)."""
+    """Self-contained C++ / CUDA source tree with pure C ABI + `TORCH_LIBRARY` (CUDA + Meta)."""
 
     output_dir: Path
     bundle_name: str
@@ -2024,6 +2229,10 @@ class CppTorchExtensionArtifact:
     torch_namespace: str
     variant_ids: Tuple[str, ...]
     has_hybrid_plan: bool = False
+    cpp_standard: str = "c++17"
+    cpp_standard_source: str = "default"
+    cpp_standard_reason: str = ""
+    cpp_standard_warnings: Tuple[str, ...] = ()
 
 
 def _torch_schema_dtype_comment(dt: str) -> str:
@@ -2064,8 +2273,11 @@ def export_cpp_torch_extension(
     required_dtypes: Optional[Sequence[str]] = None,
     hybrid_plan: Optional[Any] = None,
     hybrid_emit: Optional[Any] = None,
+    cpp_std: str = "auto",
+    torch_version: Optional[str] = None,
+    torch_include_dir: Optional[Union[str, Path]] = None,
 ) -> CppTorchExtensionArtifact:
-    """Export a self-contained C++17 / CUDA extension (`bean_ext.cu`, `bean_abi.h`,
+    """Export a self-contained C++17/C++20 + CUDA extension (`bean_ext.cu`, `bean_abi.h`,
     `setup.py`, `CMakeLists.txt`) exposing:
 
       1. Pure C ABI entrypoints (`extern "C" int bean_<bundle>_dispatch(...)`) usable
@@ -2076,7 +2288,15 @@ def export_cpp_torch_extension(
       3. Compiled C++ `WorkloadRule` `if / else if` shape-bucket dispatch + one-time
          per-device `cudaFuncSetAttribute` dynamic SMEM initialisation.
       4. Optional `MegaHybridExecutionPlan` (`P3-10`) bundling inside the same extension.
+      5. Automatic C++ standard selection (`c++17` vs `c++20`) matching installed PyTorch
+         headers (`ATen/ATen.h`) and version (with explicit `cpp_std` & `BEAN_TORCH_CPP_STANDARD`
+         overrides applied consistently across `setup.py`, `CMakeLists.txt`, `nvcc`, and host CXX).
     """
+    std_sel = resolve_torch_cpp_standard(
+        cpp_std=cpp_std,
+        torch_version=torch_version,
+        torch_include_dir=torch_include_dir,
+    )
     ok_tot, tot_err = bundle.verify_dispatch_totality(required_dtypes=required_dtypes)
     if not ok_tot:
         raise BeanCompileError(f"C++ Torch extension dispatch totality check failed: {tot_err}")
@@ -2665,10 +2885,56 @@ def export_cpp_torch_extension(
     cuda_source_path = out_root / "bean_ext.cu"
     cuda_source_path.write_text("\n".join(ext_lines), encoding="utf-8")
 
-    # ---- 3. `setup.py` (PyTorch CUDAExtension) ----
-    setup_src = f'''"""Auto-generated setuptools build script for Bean C++17 TORCH_LIBRARY extension '{torch_ns}'."""
+    # ---- 3. `setup.py` (PyTorch CUDAExtension with auto/overridable C++17/C++20) ----
+    explicit_std_flag = "True" if _normalize_cpp_std_token(cpp_std) != "auto" else "False"
+    setup_src = f'''"""Auto-generated setuptools build script for Bean {std_sel.standard.upper()} TORCH_LIBRARY extension '{torch_ns}'."""
+import os
+from pathlib import Path
+import re
+import sys
 from setuptools import setup
+import torch
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+
+_EXPORTED_CPP_STD = "{std_sel.standard}"
+_EXPLICIT_CPP_STD = {explicit_std_flag}
+
+
+def _select_cpp_standard() -> str:
+    env_override = os.environ.get("BEAN_TORCH_CPP_STANDARD", "").strip().lower()
+    if env_override in ("c++17", "17", "cxx17"):
+        return "c++17"
+    if env_override in ("c++20", "20", "cxx20"):
+        return "c++20"
+    if env_override and env_override != "auto":
+        raise ValueError(
+            f"Unsupported BEAN_TORCH_CPP_STANDARD={{env_override!r}}; expected 'auto', 'c++17', or 'c++20'."
+        )
+    if _EXPLICIT_CPP_STD:
+        return _EXPORTED_CPP_STD
+    # Auto-detect from active PyTorch ATen.h header and version
+    inc_root = Path(torch.__file__).resolve().parent / "include"
+    for rel in ("ATen/ATen.h", "c10/macros/Macros.h"):
+        hdr = inc_root / rel
+        if hdr.is_file():
+            head = hdr.read_text(encoding="utf-8", errors="replace")[:4096]
+            if re.search(r"(?:__cplusplus|_MSVC_LANG)\\s*<\\s*202002L|C\\+\\+20\\s+or\\s+later", head):
+                return "c++20"
+            if re.search(r"(?:__cplusplus|_MSVC_LANG)\\s*<\\s*201703L|C\\+\\+17\\s+or\\s+later", head):
+                return "c++17"
+    m = re.match(r"^\\s*(\\d+)\\.(\\d+)", str(getattr(torch, "__version__", "")))
+    if m and (int(m.group(1)), int(m.group(2))) >= (2, 13):
+        return "c++20"
+    return _EXPORTED_CPP_STD
+
+
+_CPP_STD = _select_cpp_standard()
+if sys.platform == "win32":
+    _CXX_FLAGS = ["/O2", f"/std:{{_CPP_STD}}", "/Zc:__cplusplus", "-DBEAN_BUILD_TORCH_EXT=1"]
+    _NVCC_FLAGS = ["-O3", f"-std={{_CPP_STD}}", "-Xcompiler=/Zc:__cplusplus", "-DBEAN_BUILD_TORCH_EXT=1"]
+else:
+    _CXX_FLAGS = ["-O3", f"-std={{_CPP_STD}}", "-DBEAN_BUILD_TORCH_EXT=1"]
+    _NVCC_FLAGS = ["-O3", f"-std={{_CPP_STD}}", "-DBEAN_BUILD_TORCH_EXT=1"]
 
 setup(
     name="{torch_ns}",
@@ -2677,8 +2943,8 @@ setup(
             name="{torch_ns}_ext",
             sources=["bean_ext.cu"],
             extra_compile_args={{
-                "cxx": ["-O3", "-std=c++17", "-DBEAN_BUILD_TORCH_EXT=1"],
-                "nvcc": ["-O3", "-std=c++17", "-DBEAN_BUILD_TORCH_EXT=1"],
+                "cxx": _CXX_FLAGS,
+                "nvcc": _NVCC_FLAGS,
             }},
         )
     ],
@@ -2688,25 +2954,71 @@ setup(
     setup_py_path = out_root / "setup.py"
     setup_py_path.write_text(setup_src, encoding="utf-8")
 
-    # ---- 4. `CMakeLists.txt` (Pure C ABI + optional Torch target) ----
+    # ---- 4. `CMakeLists.txt` (Pure C ABI + optional Torch target, consistent C++17/C++20) ----
+    cmake_force_default = "ON" if _normalize_cpp_std_token(cpp_std) != "auto" else "OFF"
     cmake_src = f"""cmake_minimum_required(VERSION 3.18)
 project({torch_ns} LANGUAGES CXX CUDA)
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CUDA_STANDARD 17)
+set(BEAN_CXX_STANDARD "{std_sel.numeric}" CACHE STRING "C++ / CUDA standard (17 or 20)")
+option(BEAN_FORCE_CXX_STANDARD "Disable automatic C++20 upgrade when Torch ATen.h requires C++20" {cmake_force_default})
 
-# Pure C ABI library (zero Python / libtorch dependency, consumable by AOTInductor / C++ engines)
-add_library({torch_ns}_abi SHARED bean_ext.cu)
-target_include_directories({torch_ns}_abi PUBLIC ${{CMAKE_CURRENT_SOURCE_DIR}})
+if(NOT BEAN_CXX_STANDARD STREQUAL "17" AND NOT BEAN_CXX_STANDARD STREQUAL "20")
+  message(FATAL_ERROR "Unsupported BEAN_CXX_STANDARD='${{BEAN_CXX_STANDARD}}'; expected 17 or 20.")
+endif()
 
 # Optional PyTorch TORCH_LIBRARY extension
 option(BEAN_WITH_TORCH "Build PyTorch TORCH_LIBRARY CUDA+Meta extension" OFF)
 if(BEAN_WITH_TORCH)
   find_package(Torch REQUIRED)
+  if(NOT BEAN_FORCE_CXX_STANDARD AND BEAN_CXX_STANDARD LESS 20)
+    set(_BEAN_NEEDS_CPP20 OFF)
+    foreach(_inc IN LISTS TORCH_INCLUDE_DIRS)
+      if(EXISTS "${{_inc}}/ATen/ATen.h")
+        file(READ "${{_inc}}/ATen/ATen.h" _aten_head LIMIT 4096)
+        if(_aten_head MATCHES "202002L|C\\+\\+20 or later")
+          set(_BEAN_NEEDS_CPP20 ON)
+        endif()
+      endif()
+    endforeach()
+    if(DEFINED Torch_VERSION AND Torch_VERSION VERSION_GREATER_EQUAL "2.13")
+      set(_BEAN_NEEDS_CPP20 ON)
+    endif()
+    if(_BEAN_NEEDS_CPP20)
+      message(STATUS "[Bean] PyTorch Torch/ATen requires C++20; upgrading BEAN_CXX_STANDARD to 20 for CXX and CUDA")
+      set(BEAN_CXX_STANDARD "20")
+    endif()
+  endif()
+endif()
+
+set(CMAKE_CXX_STANDARD ${{BEAN_CXX_STANDARD}})
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CUDA_STANDARD ${{BEAN_CXX_STANDARD}})
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_EXTENSIONS OFF)
+message(STATUS "[Bean] Building {torch_ns} with C++${{CMAKE_CXX_STANDARD}} / CUDA C++${{CMAKE_CUDA_STANDARD}}")
+
+# Pure C ABI library (zero Python / libtorch dependency, consumable by AOTInductor / C++ engines)
+add_library({torch_ns}_abi SHARED bean_ext.cu)
+target_include_directories({torch_ns}_abi PUBLIC ${{CMAKE_CURRENT_SOURCE_DIR}})
+set_target_properties({torch_ns}_abi PROPERTIES
+  CXX_STANDARD ${{CMAKE_CXX_STANDARD}}
+  CXX_STANDARD_REQUIRED ON
+  CUDA_STANDARD ${{CMAKE_CUDA_STANDARD}}
+  CUDA_STANDARD_REQUIRED ON
+)
+
+if(BEAN_WITH_TORCH)
   add_library({torch_ns}_torch SHARED bean_ext.cu)
   target_compile_definitions({torch_ns}_torch PRIVATE BEAN_BUILD_TORCH_EXT=1)
   target_link_libraries({torch_ns}_torch PRIVATE "${{TORCH_LIBRARIES}}")
   target_include_directories({torch_ns}_torch PUBLIC ${{CMAKE_CURRENT_SOURCE_DIR}})
+  set_target_properties({torch_ns}_torch PROPERTIES
+    CXX_STANDARD ${{CMAKE_CXX_STANDARD}}
+    CXX_STANDARD_REQUIRED ON
+    CUDA_STANDARD ${{CMAKE_CUDA_STANDARD}}
+    CUDA_STANDARD_REQUIRED ON
+  )
 endif()
 """
     cmake_path = out_root / "CMakeLists.txt"
@@ -2722,6 +3034,12 @@ endif()
         "c_select_symbol": c_select_sym,
         "c_abi_dispatch_symbol": c_abi_dispatch_sym,
         "has_hybrid_plan": has_hybrid,
+        "cpp_standard": std_sel.standard,
+        "cpp_standard_numeric": std_sel.numeric,
+        "cpp_standard_source": std_sel.source,
+        "cpp_standard_reason": std_sel.reason,
+        "cpp_standard_torch_version": std_sel.torch_version,
+        "cpp_standard_warnings": list(std_sel.compiler_warnings),
         "files": [header_path.name, cuda_source_path.name, setup_py_path.name, cmake_path.name],
     }
     manifest_path = out_root / "bundle_manifest.json"
@@ -2739,4 +3057,8 @@ endif()
         torch_namespace=torch_ns,
         variant_ids=tuple(v.variant_id for v in ordered),
         has_hybrid_plan=has_hybrid,
+        cpp_standard=std_sel.standard,
+        cpp_standard_source=std_sel.source,
+        cpp_standard_reason=std_sel.reason,
+        cpp_standard_warnings=std_sel.compiler_warnings,
     )

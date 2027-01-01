@@ -25,9 +25,9 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-from bean_lean_runner import find_lean_dir, run_lean
+from bean_lean_runner import resolve_lean_dir, run_lean
 from bean_mega_ir import (
     MegaBuffer,
     MegaEdge,
@@ -40,8 +40,11 @@ from bean_mega_ir import (
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_LEAN_DIR = find_lean_dir(__file__)
 _ALLOWED_AXIOMS: Set[str] = {"propext", "Classical.choice", "Quot.sound"}
+
+
+def _resolve_mega_lean_dir(lean_dir: Optional[Union[str, Path]] = None) -> Path:
+    return resolve_lean_dir(lean_dir, anchor=__file__)
 
 
 def _sha256_str(s: str) -> str:
@@ -785,13 +788,14 @@ def verify_mega_lean_cert(
     graph_fingerprint: str,
     emitted_sha256: str,
     timeout_s: float = 90.0,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> MegaVerifyResult:
     """Independently check a compositional megakernel certificate with Lean 4."""
     t0 = time.perf_counter()
     cert_sha = _sha256_str(lean_cert_src)
     errors: List[str] = []
     try:
-        pr = run_lean(["--stdin"], _LEAN_DIR, input_text=lean_cert_src, timeout_s=timeout_s)
+        pr = run_lean(["--stdin"], _resolve_mega_lean_dir(lean_dir), input_text=lean_cert_src, timeout_s=timeout_s)
     except subprocess.TimeoutExpired as exc:
         elapsed = (time.perf_counter() - t0) * 1000.0
         return MegaVerifyResult(
@@ -4388,6 +4392,7 @@ def verify_mega_end_to_end_strict(
     allow_partial: bool = False,
     timeout_s: float = 90.0,
     auto_expand_split_k: bool = True,
+    lean_dir: Optional[Union[str, Path]] = None,
 ) -> MegaEndToEndVerifyResult:
     """Authoritative, fail-closed end-to-end verifier binding `MegaGraph` directly to ACTUAL `cu_src`.
 
@@ -4585,7 +4590,7 @@ def verify_mega_end_to_end_strict(
             recon_cu, _bsha, t_iss = extracted_tiles[op_name]
             if recon_cu is None or t_iss:
                 return op_name, False, "; ".join(t_iss) or "Tile extraction failed"
-            res = verify_ml_strict(prog, km, recon_cu, kernel_name=op_name)
+            res = verify_ml_strict(prog, km, recon_cu, kernel_name=op_name, lean_dir=lean_dir)
             return op_name, bool(res.ok), str(res.error or "")
 
         def _run_smem_variant_strict(var_base: str) -> Tuple[str, bool, str]:
@@ -4593,7 +4598,7 @@ def verify_mega_end_to_end_strict(
             prog, orig_km = tile_modules[orig_op]
             if recon_sm is None or sm_iss:
                 return var_base, False, "; ".join(sm_iss) or "SMEM tile extraction failed"
-            res = verify_ml_strict(prog, orig_km, recon_sm, kernel_name=orig_op)
+            res = verify_ml_strict(prog, orig_km, recon_sm, kernel_name=orig_op, lean_dir=lean_dir)
             return var_base, bool(res.ok), str(res.error or "")
 
         with ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_ops) + len(extracted_smem_variants)))) as pool:
@@ -4952,6 +4957,7 @@ def verify_mega_end_to_end_strict(
         graph_fingerprint=graph_fp,
         emitted_sha256=emitted_sha,
         timeout_s=timeout_s,
+        lean_dir=lean_dir,
     )
     if not lean_res.passed:
         errors.extend(lean_res.errors)

@@ -5,6 +5,12 @@ in-process under a lock), then invokes `lean` directly — running the exact sam
 Lean 4 kernel (`by decide`, `#print axioms`, zero `native_decide`) without paying
 repeated `lake` manifest-resolution startup overhead or lock contention under
 multi-core parallel certificate checks.
+
+Lean workspace resolution is strictly dynamic (never frozen at import time):
+  1. Explicit `lean_dir` argument,
+  2. `BEAN_LEAN_DIR` environment variable,
+  3. Installed package resources (`bean_resources/lean`),
+  4. Source checkout (`<repo>/lean` relative to `anchor`, then `<cwd>/lean` ancestors).
 """
 
 from __future__ import annotations
@@ -15,7 +21,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, TypeVar, Union
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -32,43 +38,77 @@ def _base_env() -> Dict[str, str]:
     return env
 
 
-def find_lean_dir(anchor: Optional[str] = None) -> Path:
-    """Locate the Bean `lean/` Lake workspace whether running from source or an installed wheel.
+def _is_lake_workspace(path: Path) -> bool:
+    return path.is_dir() and (
+        (path / "lakefile.toml").is_file() or (path / "lakefile.lean").is_file()
+    )
 
-    Search order:
-      1. `BEAN_LEAN_DIR` environment variable (if set and existing),
-      2. `<repo>/lean` relative to `anchor` (source checkout),
-      3. `<cwd>/lean` and ancestor directories containing `lean/lakefile.{lean,toml}`.
+
+def resolve_lean_dir(
+    lean_dir: Optional[Union[str, Path]] = None,
+    *,
+    anchor: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Dynamically resolve the Bean `lean/` Lake workspace.
+
+    Precedence:
+      1. Explicit `lean_dir` argument (when not `None`),
+      2. `BEAN_LEAN_DIR` environment variable (when set and non-empty),
+      3. Installed package resources (`bean_resources.get_packaged_lean_dir()`),
+      4. Source checkout `<repo>/lean` relative to `anchor` (if valid),
+      5. `<cwd>/lean` and ancestor directories containing `lean/lakefile.{toml,lean}`.
+
+    Never caches the resolved path across calls so runtime changes to `BEAN_LEAN_DIR`
+    or per-call `lean_dir` arguments take effect immediately.
     """
-    env_dir = os.environ.get("BEAN_LEAN_DIR")
+    if lean_dir is not None:
+        return Path(lean_dir).expanduser().resolve()
+
+    env_dir = os.environ.get("BEAN_LEAN_DIR", "").strip()
     if env_dir:
-        p_env = Path(env_dir).expanduser().resolve()
-        if p_env.is_dir():
-            return p_env
+        return Path(env_dir).expanduser().resolve()
+
+    try:
+        from bean_resources import get_packaged_lean_dir
+
+        pkg_lean = get_packaged_lean_dir()
+        if pkg_lean is not None:
+            return pkg_lean
+    except Exception:
+        pass
 
     fallback: Optional[Path] = None
     if anchor is not None:
         cand = Path(anchor).resolve().parent.parent / "lean"
         fallback = cand
-        if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file() or cand.is_dir():
+        if _is_lake_workspace(cand) or cand.is_dir():
             return cand
 
     cwd = Path.cwd().resolve()
     for base in (cwd, *cwd.parents):
         cand = base / "lean"
-        if (cand / "lakefile.lean").is_file() or (cand / "lakefile.toml").is_file():
+        if _is_lake_workspace(cand):
             return cand
 
     return fallback if fallback is not None else (cwd / "lean")
 
 
-def get_lean_invocation(lean_dir: Path) -> Tuple[Optional[str], Dict[str, str]]:
+def find_lean_dir(
+    anchor: Optional[Union[str, Path]] = None,
+    *,
+    lean_dir: Optional[Union[str, Path]] = None,
+) -> Path:
+    """Backward-compatible wrapper around `resolve_lean_dir(lean_dir, anchor=anchor)`."""
+    return resolve_lean_dir(lean_dir, anchor=anchor)
+
+
+def get_lean_invocation(lean_dir: Union[str, Path]) -> Tuple[Optional[str], Dict[str, str]]:
     """Return `(lean_bin, env_with_LEAN_PATH)` cached per `lean_dir`.
 
     If `lake` or `lean` cannot be resolved directly, returns `(None, base_env)` so
     callers seamlessly fall back to `["lake", "env", "lean", ...]`.
     """
-    key = str(Path(lean_dir).resolve())
+    key = str(Path(lean_dir).expanduser().resolve())
     with _ENV_LOCK:
         cached = _LEAN_ENV_CACHE.get(key)
         if cached is not None:
@@ -109,20 +149,19 @@ def clear_lean_env_cache() -> None:
 
 def run_lean(
     args: Sequence[str],
-    lean_dir: Path,
+    lean_dir: Optional[Union[str, Path]] = None,
     *,
     input_text: Optional[str] = None,
     timeout_s: Optional[float] = 90.0,
 ) -> subprocess.CompletedProcess:
     """Execute Lean 4 directly using cached `LEAN_PATH`, falling back to `lake env lean`."""
-    resolved_dir = Path(lean_dir).expanduser().resolve()
-    if not resolved_dir.is_dir() or not (
-        (resolved_dir / "lakefile.toml").is_file() or (resolved_dir / "lakefile.lean").is_file()
-    ):
+    resolved_dir = resolve_lean_dir(lean_dir, anchor=__file__)
+    if not _is_lake_workspace(resolved_dir):
         msg = (
             f"Bean Lean 4 workspace not found at {str(resolved_dir)!r}. "
             "Strict Lean verification requires the Bean `lean/` Lake project: "
-            "set BEAN_LEAN_DIR=/path/to/Bean/lean (and ensure Lean 4 / `lake` is installed)."
+            "pass `lean_dir=...` or set BEAN_LEAN_DIR=/path/to/Bean/lean "
+            "(and ensure Lean 4 / `lake` is installed)."
         )
         return subprocess.CompletedProcess(args=["lake", "env", "lean", *args], returncode=127, stdout="", stderr=msg)
 

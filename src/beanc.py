@@ -579,6 +579,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
             hw_c = getattr(args, "hw_contract", "auto")
             is_alg = bool(prog.states or prog.oracles or getattr(tp, "has_algorithmic", False))
             v2_gf = gbean_file if (gbean_file is not None and gbean_version == 2) else None
+            lean_dir_arg = getattr(args, "lean_dir", "") or None
             if is_alg:
                 if raw_genes is not None and gbean_version == 1:
                     if getattr(args, "opt", False):
@@ -598,6 +599,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                         kernel_name=fn_sym,
                         fp_contract=fp_c,
                         hw_contract=hw_c,
+                        lean_dir=lean_dir_arg,
                     )
                 else:
                     sres = verify_alg_src_strict(
@@ -607,6 +609,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                         kernel_name=fn_sym,
                         fp_contract=fp_c,
                         hw_contract=hw_c,
+                        lean_dir=lean_dir_arg,
                     )
             else:
                 sres = verify_ml_strict(
@@ -616,6 +619,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
                     kernel_name=fn_sym,
                     fp_contract=fp_c,
                     hw_contract=hw_c,
+                    lean_dir=lean_dir_arg,
                 )
             if not sres.ok:
                 print(
@@ -647,8 +651,8 @@ def cmd_compile(args: argparse.Namespace) -> int:
             print(f"[beanc] wrote Lean cert:   {lean_path}")
 
             if args.check_lean:
-                from bean_lean_runner import find_lean_dir, run_lean
-                bean_lean_dir = find_lean_dir(__file__)
+                from bean_lean_runner import resolve_lean_dir, run_lean
+                bean_lean_dir = resolve_lean_dir(getattr(args, "lean_dir", "") or None, anchor=__file__)
                 res = run_lean([str(lean_path.resolve())], bean_lean_dir, timeout_s=120.0)
                 if res.returncode != 0:
                     print(f"[beanc] LEAN CHECK FAILED for {lean_path}:\n{res.stdout}\n{res.stderr}", file=sys.stderr)
@@ -700,7 +704,11 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         prog, target=args.target, dtypes=dtypes, mode_specs=mode_specs or None, original_genome=orig_genes,
     )
     if args.verify_strict:
-        rep = archive.verify_all_strict(fp_contract=args.fp_contract, hw_contract=args.hw_contract)
+        rep = archive.verify_all_strict(
+            fp_contract=args.fp_contract,
+            hw_contract=args.hw_contract,
+            lean_dir=getattr(args, "lean_dir", "") or None,
+        )
         if not rep["all_strict_verified"]:
             print(f"[beanc] STRICT BUNDLE VERIFICATION FAILED: {json.dumps(rep, indent=2)}", file=sys.stderr)
             return 1
@@ -712,12 +720,15 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             cpp_ext_dir,
             require_strict=args.verify_strict,
             required_dtypes=dtypes,
+            cpp_std=getattr(args, "cpp_std", "auto"),
         )
-        print(f"[beanc] wrote C++17 TORCH_LIBRARY ext: {ext_art.output_dir} ({ext_art.torch_namespace})")
+        print(f"[beanc] wrote {ext_art.cpp_standard.upper()} TORCH_LIBRARY ext: {ext_art.output_dir} ({ext_art.torch_namespace})")
         print(f"[beanc]   header: {ext_art.header_path}")
         print(f"[beanc]   source: {ext_art.cuda_source_path}")
         print(f"[beanc]   setup:  {ext_art.setup_py_path}")
         print(f"[beanc]   cmake:  {ext_art.cmake_path}")
+        for w in ext_art.cpp_standard_warnings:
+            print(f"[beanc]   warning: {w}", file=sys.stderr)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -832,6 +843,7 @@ def main() -> int:
     )
     sp_co.add_argument("--fp-contract", choices=["auto", "exact", "ieee", "mixed", "fast"], default="auto")
     sp_co.add_argument("--hw-contract", choices=["auto", "cpu", "cuda", "rocm_cdna", "rocm_rdna"], default="auto")
+    sp_co.add_argument("--lean-dir", default="", help="Optional explicit Lean 4 Lake workspace directory (overrides BEAN_LEAN_DIR)")
     sp_co.set_defaults(func=cmd_compile)
 
     sp_bu = sub.add_parser("bundle", help="Export specialized multi-schedule Pareto archive (.so / .cuh + PyTorch)")
@@ -840,10 +852,12 @@ def main() -> int:
     sp_bu.add_argument("--dtypes", default="f32,f16,bf16", help="Comma-separated float dtypes (e.g. f32,f16,bf16)")
     sp_bu.add_argument("--modes", default="", help="Semicolon-separated mode specs (e.g. 'causal=0;causal=1')")
     sp_bu.add_argument("--out-dir", default="out_bundle")
-    sp_bu.add_argument("--export-cpp-torch-ext", default="", help="Also export self-contained C++17 TORCH_LIBRARY (CUDA+Meta) + pure C ABI tree to this directory")
+    sp_bu.add_argument("--export-cpp-torch-ext", default="", help="Also export self-contained C++ TORCH_LIBRARY (CUDA+Meta) + pure C ABI tree to this directory")
+    sp_bu.add_argument("--cpp-std", choices=["auto", "c++17", "c++20"], default="auto", help="C++ standard for exported Torch extension (default: auto-detect from PyTorch)")
     sp_bu.add_argument("--verify-strict", action="store_true", help="Require strict_v1 Lean verification on every variant")
     sp_bu.add_argument("--fp-contract", choices=["auto", "exact", "ieee", "mixed", "fast"], default="auto")
     sp_bu.add_argument("--hw-contract", choices=["auto", "cpu", "cuda", "rocm_cdna", "rocm_rdna"], default="auto")
+    sp_bu.add_argument("--lean-dir", default="", help="Optional explicit Lean 4 Lake workspace directory (overrides BEAN_LEAN_DIR)")
     sp_bu.set_defaults(func=cmd_bundle)
 
     sp_hw = sub.add_parser("hw-info", help="Discover and optionally calibrate live or synthetic HardwareSpec (JSON)")

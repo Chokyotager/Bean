@@ -58,7 +58,14 @@ all = [
 beanc = "beanc:main"
 
 [tool.setuptools]
-package-dir = {"" = "src"}
+packages = [
+    "bean_resources",
+    "bean_resources.lean",
+    "bean_resources.lean.Bean",
+    "bean_resources.lean.Bean.Verified",
+    "bean_resources.runtime",
+]
+include-package-data = false
 py-modules = [
     "bean_alg_isa",
     "bean_analyze",
@@ -108,3 +115,17 @@ py-modules = [
     "bean_verify_strict",
     "beanc",
 ]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"bean_resources" = "src/bean_resources"
+"bean_resources.lean" = "lean"
+"bean_resources.lean.Bean" = "lean/Bean"
+"bean_resources.lean.Bean.Verified" = "lean/Bean/Verified"
+"bean_resources.runtime" = "runtime"
+
+[tool.setuptools.package-data]
+"bean_resources.lean" = ["lean-toolchain", "lakefile.toml", "lake-manifest.json", "*.lean"]
+"bean_resources.lean.Bean" = ["*.lean"]
+"bean_resources.lean.Bean.Verified" = ["*.lean"]
+"bean_resources.runtime" = ["*.cu", "*.cpp", "*.c", "*.h", "*.hpp", "*.cuh", "*.py"]

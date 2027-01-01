@@ -2,4 +2,7 @@ include LICENSE README.md pyproject.toml
 graft lean
 graft runtime
 prune lean/.lake
-global-exclude *.pyc __pycache__ *.so *.o *.cubin
+prune build
+prune dist
+prune out
+global-exclude *.pyc *.pyo __pycache__ *.so *.o *.a *.cubin *.ptx *.olean *.ilean *.c *.trace *.hash
