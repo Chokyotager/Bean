@@ -8720,10 +8720,6 @@ def _lower_par2d(
         # Compute total z-extent in unsigned 64-bit (`u64`) to prevent signed
         # 32-bit integer overflow UB on multi-axis batched launches.
         if not bpars:
-            body.append(KEarlyReturn(
-                KBinOp(">=", KUnOp("u64", KVar("blockIdx.z")), KLit(split_k, "u64")),
-                uniformity="ctaUniform",
-            ))
             body.append(KDeclScalar("_sk_id", "i32", KVar("blockIdx.z")))
             return str(split_k), KLit(1, "i32"), KLit(0, "i32"), "1"
 
