@@ -111,9 +111,10 @@ jobs:
           python3 -m pip install . numpy pytest
           beanc --version
           beanc --help
-          python3 -c "import tomllib, beanc, bean_ast, bean_tile_ir, bean_emit_cute, bean_emit_pallas, bean_nvrtc, bean_autotune, bean_cbean, bean_mega_ir, bean_mega_emit, bean_mega_footprint, bean_mega_verify, bean_mega_splitk, bean_p4_attn_opt, bean_fp8_tc, bean_multigpu; expected = tomllib.load(open('pyproject.toml', 'rb'))['project']['version']; assert beanc.__version__ == expected, f'{beanc.__version__} != {expected}'; print(f'All 47 packaged Bean v{expected} modules imported cleanly')"
-          beanc compile examples/flce_fwd.bean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke
-          beanc compile examples/rmsnorm_swiglu.gbean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke_gb
+          python3 -c "import importlib, tomllib, beanc, bean_resources; cfg = tomllib.load(open('pyproject.toml', 'rb')); expected = cfg['project']['version']; mods = cfg['tool']['setuptools']['py-modules']; assert beanc.__version__ == expected, f'{beanc.__version__} != {expected}'; [importlib.import_module(m) for m in mods]; assert bean_resources.get_packaged_lean_dir() is not None; assert bean_resources.get_packaged_runtime_dir() is not None; print(f'All {len(mods)} packaged Bean v{expected} modules + lean/runtime resources verified cleanly')"
+          BEAN_LEAN_DIR="$PWD/lean" beanc compile examples/flce_fwd.bean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke
+          BEAN_LEAN_DIR="$PWD/lean" beanc compile examples/rmsnorm_swiglu.gbean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke_gb
+          python3 tests/test_p0_packaging_lean_torch_cpp.py
 
   # ---------------------------------------------------------------------------
   # 3. Compiler & Interpreter Tests (Every push and PR)
@@ -255,7 +256,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [strict-core, strict-v03, mega-v04]
+        shard: [strict-core, strict-v03, mega-v04, v06-soundness]
     steps:
       - uses: actions/checkout@v4
 
@@ -340,6 +341,21 @@ jobs:
               python3 tests/test_v052_compiler_features.py
               python3 tests/test_v052_block_indirect_tc.py
               python3 tests/test_bean_fuzz.py
+              ;;
+            v06-soundness)
+              python3 tests/test_p2_equiv_cert.py
+              python3 tests/test_v06_p0_splitk_fp4_hardening.py
+              python3 tests/test_v06_p1_sparse.py
+              python3 tests/test_v06_p2_stochastic.py
+              python3 tests/test_v06_p3_numrepr.py
+              python3 tests/test_v06_p4_cost_algebra.py
+              python3 tests/test_v06_p5_vocab_expansion.py
+              python3 tests/test_v06_p6_incremental.py
+              python3 tests/test_v06_p7_acceptance.py
+              python3 tests/test_v06_audit_p0_incremental_and_composition.py
+              python3 tests/test_v06_audit_p0_cost_depths.py
+              python3 tests/test_v06_audit_p0_equiv_soundness.py
+              python3 tests/test_v06_audit_p1_stochastic_numrepr_cuda.py
               ;;
           esac
 

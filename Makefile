@@ -4,7 +4,7 @@ CXX   ?= g++
 ARCH  ?= native
 BUILD := build
 
-.PHONY: all lean_core runtime runtime_rocm compile test clean
+.PHONY: all lean_core runtime runtime_rocm compile test test_v06 clean
 
 all: lean_core runtime compile test
 
@@ -102,6 +102,37 @@ test: runtime lean_core
 	python3 tests/test_v05_cbean_capsule.py
 	python3 tests/test_v052_compiler_features.py
 	python3 tests/test_v052_block_indirect_tc.py
+	python3 tests/test_p0_packaging_lean_torch_cpp.py
+	python3 tests/test_p1_nvrtc_throughput.py
+	python3 tests/test_p2_equiv_cert.py
+	python3 tests/test_v06_p0_splitk_fp4_hardening.py
+	python3 tests/test_v06_p1_sparse.py
+	python3 tests/test_v06_p2_stochastic.py
+	python3 tests/test_v06_p3_numrepr.py
+	python3 tests/test_v06_p4_cost_algebra.py
+	python3 tests/test_v06_p5_vocab_expansion.py
+	python3 tests/test_v06_p6_incremental.py
+	python3 tests/test_v06_p7_acceptance.py
+	python3 tests/test_v06_audit_p0_incremental_and_composition.py
+	python3 tests/test_v06_audit_p0_cost_depths.py
+	python3 tests/test_v06_audit_p0_equiv_soundness.py
+	python3 tests/test_v06_audit_p1_stochastic_numrepr_cuda.py
+
+test_v06: lean_core
+	python3 scripts/ci_lean_axiom_audit.py
+	python3 tests/test_p2_equiv_cert.py
+	python3 tests/test_v06_p0_splitk_fp4_hardening.py
+	python3 tests/test_v06_p1_sparse.py
+	python3 tests/test_v06_p2_stochastic.py
+	python3 tests/test_v06_p3_numrepr.py
+	python3 tests/test_v06_p4_cost_algebra.py
+	python3 tests/test_v06_p5_vocab_expansion.py
+	python3 tests/test_v06_p6_incremental.py
+	python3 tests/test_v06_p7_acceptance.py
+	python3 tests/test_v06_audit_p0_incremental_and_composition.py
+	python3 tests/test_v06_audit_p0_cost_depths.py
+	python3 tests/test_v06_audit_p0_equiv_soundness.py
+	python3 tests/test_v06_audit_p1_stochastic_numrepr_cuda.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py

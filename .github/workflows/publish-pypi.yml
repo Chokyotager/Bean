@@ -102,17 +102,30 @@ jobs:
                   capture_output=True, text=True,
               )
               assert r.returncode == 0, f"beanc compile failed:\n{r.stdout}\n{r.stderr}"
-              # Strict verification outside a repo without BEAN_LEAN_DIR must fail cleanly (no raw FileNotFoundError)
-              env_clean = {k: v for k, v in __import__("os").environ.items() if k != "BEAN_LEAN_DIR"}
+              # Verify packaged lean/ and runtime/ resources exist inside the installed wheel
+              import bean_resources
+              assert bean_resources.get_packaged_lean_dir() is not None, "Wheel missing packaged lean/ resources!"
+              assert bean_resources.get_packaged_runtime_dir() is not None, "Wheel missing packaged runtime/ resources!"
+              # Strict verification with explicit prebuilt BEAN_LEAN_DIR succeeds cleanly from outside the repo
+              env_built = dict(__import__("os").environ)
+              env_built["BEAN_LEAN_DIR"] = str(pathlib.Path("${{ github.workspace }}") / "lean")
+              r_ok = subprocess.run(
+                  ["/tmp/bean_release_smoke/bin/beanc", "compile", str(spec), "--targets", "cpu", "--verify-strict", "--out-dir", str(pathlib.Path(td) / "out_strict_ok")],
+                  capture_output=True, text=True, env=env_built,
+              )
+              assert r_ok.returncode == 0, f"Expected --verify-strict with prebuilt BEAN_LEAN_DIR to pass:\n{r_ok.stdout}\n{r_ok.stderr}"
+              # Explicit invalid BEAN_LEAN_DIR must fail closed cleanly (no raw FileNotFoundError)
+              env_bad = dict(__import__("os").environ)
+              env_bad["BEAN_LEAN_DIR"] = str(pathlib.Path(td) / "nonexistent_lean")
               rs = subprocess.run(
-                  ["/tmp/bean_release_smoke/bin/beanc", "compile", str(spec), "--targets", "cpu", "--verify-strict", "--out-dir", str(pathlib.Path(td) / "out_strict")],
-                  capture_output=True, text=True, env=env_clean,
+                  ["/tmp/bean_release_smoke/bin/beanc", "compile", str(spec), "--targets", "cpu", "--verify-strict", "--out-dir", str(pathlib.Path(td) / "out_strict_bad")],
+                  capture_output=True, text=True, env=env_bad,
               )
               combined = (rs.stdout + "\n" + rs.stderr)
-              assert rs.returncode != 0, "Expected --verify-strict without BEAN_LEAN_DIR to fail closed"
+              assert rs.returncode != 0, "Expected --verify-strict with invalid BEAN_LEAN_DIR to fail closed"
               assert "BEAN_LEAN_DIR" in combined, f"Expected BEAN_LEAN_DIR hint, got:\n{combined}"
               assert "FileNotFoundError" not in combined, f"Expected clean error (no FileNotFoundError traceback), got:\n{combined}"
-              print("[PASS] Clean wheel `beanc compile` (cpu,cuda,rocm,pytorch) & graceful BEAN_LEAN_DIR error verified!")
+              print("[PASS] Clean wheel `beanc compile`, packaged lean/runtime resources, --verify-strict, & fail-closed invalid BEAN_LEAN_DIR verified!")
           PY
 
       - name: Upload built distributions

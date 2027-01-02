@@ -16,6 +16,8 @@ Lean workspace resolution is strictly dynamic (never frozen at import time):
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -147,6 +149,78 @@ def clear_lean_env_cache() -> None:
         _LEAN_ENV_CACHE.clear()
 
 
+def _has_built_oleans(path: Path) -> bool:
+    return (path / ".lake" / "build" / "lib" / "lean" / "Bean" / "Verified.olean").is_file()
+
+
+def _packaged_lean_source_hash(src_dir: Path) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(p.relative_to(src_dir) for p in src_dir.rglob("*") if p.is_file() and ".lake" not in p.parts):
+        h.update(str(rel).encode("utf-8"))
+        h.update(b"\0")
+        h.update(hashlib.sha256((src_dir / rel).read_bytes()).hexdigest().encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()[:16]
+
+
+def _ensure_built_packaged_workspace(src_dir: Path) -> Path:
+    """When `src_dir` is a packaged `bean_resources/lean` source tree without prebuilt
+    `.olean` files, materialize and build it once into a content-addressed writable user
+    cache directory (guarded by `fcntl.flock`) without mutating `site-packages`."""
+    if _has_built_oleans(src_dir):
+        return src_dir
+    if os.environ.get("BEAN_AUTO_BUILD_LEAN", "1").strip() == "0":
+        return src_dir
+    # Only auto-materialize packaged `bean_resources/lean` trees (never hijack explicit user dirs)
+    try:
+        from bean_resources import get_packaged_lean_dir
+        pkg_lean = get_packaged_lean_dir()
+        if pkg_lean is None or pkg_lean.resolve() != src_dir.resolve():
+            return src_dir
+    except Exception:
+        return src_dir
+
+    env = _base_env()
+    lake_bin = shutil.which("lake", path=env.get("PATH"))
+    if lake_bin is None:
+        return src_dir
+
+    cache_root = Path(
+        os.environ.get("BEAN_LEAN_CACHE_DIR")
+        or (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "bean")
+    ).expanduser()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    ws_hash = _packaged_lean_source_hash(src_dir)
+    ws_dir = cache_root / f"lean_ws_{ws_hash}"
+    marker = ws_dir / ".bean_built_ok"
+    if marker.is_file() and _has_built_oleans(ws_dir):
+        return ws_dir
+
+    lock_path = cache_root / f".lean_ws_{ws_hash}.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            if marker.is_file() and _has_built_oleans(ws_dir):
+                return ws_dir
+            if ws_dir.exists():
+                shutil.rmtree(ws_dir)
+            shutil.copytree(src_dir, ws_dir, ignore=shutil.ignore_patterns(".lake", "__pycache__"))
+            pr = subprocess.run(
+                [lake_bin, "build", "Bean", "Bean.Verified"],
+                cwd=str(ws_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            if pr.returncode == 0 and _has_built_oleans(ws_dir):
+                marker.write_text(ws_hash + "\n", encoding="utf-8")
+                return ws_dir
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    return src_dir
+
+
 def run_lean(
     args: Sequence[str],
     lean_dir: Optional[Union[str, Path]] = None,
@@ -164,6 +238,9 @@ def run_lean(
             "(and ensure Lean 4 / `lake` is installed)."
         )
         return subprocess.CompletedProcess(args=["lake", "env", "lean", *args], returncode=127, stdout="", stderr=msg)
+
+    if lean_dir is None and not os.environ.get("BEAN_LEAN_DIR", "").strip():
+        resolved_dir = _ensure_built_packaged_workspace(resolved_dir)
 
     lean_bin, env = get_lean_invocation(resolved_dir)
     if lean_bin is not None:

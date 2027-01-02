@@ -47,7 +47,7 @@ jobs:
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "${{ steps.toolchain.outputs.ver }}"
-          (cd lean && "$HOME/.elan/bin/lake" build Bean Bean.Verified Bean.Verified.MegaSound)
+          (cd lean && "$HOME/.elan/bin/lake" build Bean Bean.Verified Bean.Verified.MegaSound Bean.Verified.NextGenHW Bean.Verified.MultiGPU)
 
       - name: Install Python & CPU-PyTorch dependencies
         run: |
@@ -61,10 +61,14 @@ jobs:
       - name: Run nightly BeanFuzz + MegaFuzz + Llama-3 8B real-CUDA adversarial campaign
         run: python3 scripts/ci_nightly_fuzz.py
 
-      - name: Run 115-spec OptSound audit & parallel ScanSort CPU/Lean/ROCm audit
+      - name: Run 115-spec OptSound audit, parallel ScanSort, & v0.6 P0 soundness audits
         run: |
           python3 tests/test_audit_v03.py
           python3 tests/test_bean_scans.py
+          python3 tests/test_p2_equiv_cert.py
+          python3 tests/test_v06_audit_p0_incremental_and_composition.py
+          python3 tests/test_v06_audit_p0_cost_depths.py
+          python3 tests/test_v06_audit_p0_equiv_soundness.py
 
       - name: Upload nightly fuzz report artifact
         if: always()
