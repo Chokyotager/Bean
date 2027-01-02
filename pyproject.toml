@@ -118,6 +118,7 @@ py-modules = [
     "bean_tile_ir",
     "bean_typecheck",
     "bean_verify_strict",
+    "bean_vocab",
     "beanc",
 ]
 
