@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""Bean v0.6 Part 5 — Equal-Compute-Budget Evolutionary Experiment:
-Fixed-Vocabulary Search vs Adaptive-Vocabulary Search on Held-Out Tasks.
+"""Bean v0.6 Part 5 (Hardened P1-2) — Equal-Evaluation & Wall-Clock Budget Evolutionary Experiment:
+Fixed-Vocabulary vs Static-Expanded vs Adaptive-Expanded (`AdaptiveVocabController`).
 
-Protocol:
-  Phase 1 (Source tasks): Given 3 solved training programs sharing compositional motifs
-    (SiLU gating `x * sigmoid(x)` and smooth residual gating), automatically mine repeated
-    subgraphs via `bean_vocab.LocalVocabulary.mine_from_programs` with Lean-4-certified
-    semantic deduplication and complexity-aware pruning.
-  Phase 2 (Held-out tasks): Run hill-climbing + population evolutionary search under
-    STRICTLY EQUAL compute budgets (identical evaluation cap per task, identical RNG seeds,
-    identical fitness function executing real Bean ASTs via `interpret_bean`) comparing:
-      - `fixed`: primitive AST mutations only (`vocab=None`)
-      - `adaptive`: primitive + transplanted discovered capsules (`vocab=mined_vocab`)
-  Includes 3 compositional held-out tasks AND 1 out-of-distribution control task
-  (`gaussian_bump`: `exp(-(x * x))`) where the mined SiLU motif does NOT apply,
-  so negative/neutral results are measured and reported transparently!
+Evaluates across TWO genuinely distinct held-out task families (zero motif-specific hardcoding!):
+  - Family A (Gated Smooth Activations): mined from SiLU training tasks -> evaluated on
+    `heldout_bilin_silu`, `heldout_silu_of_sum_gated`, `heldout_swiglu_residual`
+    (prior negative-transfer case), and `heldout_ood_gaussian_bump` (OOD control).
+  - Family B (Quadratic Residual Polynomials): mined from `(x*x + x)` training tasks -> evaluated on
+    `heldout_quad_mix` (`(X*X + X) * Y + Z`) and `heldout_quad_ood_tanh` (`tanh(X) - Y`, OOD control).
+
+Tracks BOTH equal evaluation count (`budget_evals=800`) AND measured wall-clock time per condition
+across 10 independent RNG seeds, reporting every win, tie, and loss honestly.
 """
 
 from __future__ import annotations
@@ -27,7 +23,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -39,78 +35,49 @@ from bean_interp import interpret_bean
 from bean_typecheck import typecheck_program
 
 
-TRAINING_PROGRAMS = [
-    """
-bean train_silu_scale(X: f32[N], Y: f32[N]) -> (Z: f32[N]) {
-    par i in 0..N {
-        Z[i] := (X[i] * sigmoid(X[i])) * Y[i]
-    }
-}
-""",
-    """
-bean train_silu_shift(X: f32[N], Y: f32[N]) -> (Z: f32[N]) {
-    par i in 0..N {
-        Z[i] := (X[i] * sigmoid(X[i])) + Y[i]
-    }
-}
-""",
-    """
-bean train_silu_diff(X: f32[N], Y: f32[N]) -> (Z: f32[N]) {
-    par i in 0..N {
-        Z[i] := (X[i] * sigmoid(X[i])) - (Y[i] * sigmoid(Y[i]))
-    }
-}
-""",
+FAMILY_A_TRAIN = [
+    "bean ta1(X: f32[N], Y: f32[N]) -> (Z: f32[N]) { par i in 0..N { Z[i] := (X[i] * sigmoid(X[i])) * Y[i] } }",
+    "bean ta2(X: f32[N], Y: f32[N]) -> (Z: f32[N]) { par i in 0..N { Z[i] := (X[i] * sigmoid(X[i])) + Y[i] } }",
+    "bean ta3(X: f32[N], Y: f32[N]) -> (Z: f32[N]) { par i in 0..N { Z[i] := (X[i] * sigmoid(X[i])) - (Y[i] * sigmoid(Y[i])) } }",
+]
+
+FAMILY_B_TRAIN = [
+    "bean tb1(X: f32[N], Y: f32[N]) -> (Z: f32[N]) { par i in 0..N { Z[i] := (X[i] * X[i] + X[i]) * Y[i] } }",
+    "bean tb2(X: f32[N], Y: f32[N]) -> (Z: f32[N]) { par i in 0..N { Z[i] := (X[i] * X[i] + X[i]) + Y[i] } }",
+    "bean tb3(X: f32[N], Y: f32[N]) -> (Z: f32[N]) { par i in 0..N { Z[i] := (X[i] * X[i] + X[i]) - (Y[i] * Y[i] + Y[i]) } }",
 ]
 
 
 def _sigmoid(x: float) -> float:
-    if x >= 0:
-        return 1.0 / (1.0 + math.exp(-x))
-    ex = math.exp(x)
-    return ex / (1.0 + ex)
+    return (1.0 / (1.0 + math.exp(-x))) if x >= 0 else (math.exp(x) / (1.0 + math.exp(x)))
 
 
 def _silu(x: float) -> float:
     return x * _sigmoid(x)
 
 
+def _quad(x: float) -> float:
+    return x * x + x
+
+
 @dataclass(frozen=True)
 class HeldOutTask:
+    family: str
     name: str
     description: str
     in_distribution: bool
     fn: Callable[[float, float, float], float]
 
 
-HELD_OUT_TASKS: Tuple[HeldOutTask, ...] = (
-    HeldOutTask(
-        name="heldout_swiglu_residual",
-        description="silu(X) * Y + Z",
-        in_distribution=True,
-        fn=lambda x, y, z: _silu(x) * y + z,
-    ),
-    HeldOutTask(
-        name="heldout_silu_of_sum_gated",
-        description="silu(X + Y) * Z",
-        in_distribution=True,
-        fn=lambda x, y, z: _silu(x + y) * z,
-    ),
-    HeldOutTask(
-        name="heldout_bilin_silu",
-        description="silu(X) * silu(Y)",
-        in_distribution=True,
-        fn=lambda x, y, z: _silu(x) * _silu(y),
-    ),
-    HeldOutTask(
-        name="heldout_ood_gaussian_bump",
-        description="exp(-(X * X)) + Y  [OOD control: SiLU motif absent]",
-        in_distribution=False,
-        fn=lambda x, y, z: math.exp(-(x * x)) + y,
-    ),
+TASKS: Tuple[HeldOutTask, ...] = (
+    HeldOutTask("A", "heldout_bilin_silu", "silu(X) * silu(Y)", True, lambda x, y, z: _silu(x) * _silu(y)),
+    HeldOutTask("A", "heldout_silu_of_sum_gated", "silu(X + Y) * Z", True, lambda x, y, z: _silu(x + y) * z),
+    HeldOutTask("A", "heldout_swiglu_residual", "silu(X) * Y + Z", True, lambda x, y, z: _silu(x) * y + z),
+    HeldOutTask("A", "heldout_ood_gaussian_bump", "exp(-(X*X)) + Y [OOD]", False, lambda x, y, z: math.exp(-(x * x)) + y),
+    HeldOutTask("B", "heldout_quad_mix", "(X*X + X) * Y + Z", True, lambda x, y, z: _quad(x) * y + z),
+    HeldOutTask("B", "heldout_quad_ood_tanh", "tanh(X) - Y [OOD]", False, lambda x, y, z: math.tanh(x) - y),
 )
 
-# Deterministic test grid (12 input points across [-2.0, 2.0])
 XS = [-2.0, -1.5, -1.0, -0.5, -0.25, 0.0, 0.25, 0.5, 0.9, 1.3, 1.7, 2.0]
 YS = [1.2, -0.8, 0.5, 1.5, -1.2, 0.3, -0.4, 1.1, -0.6, 0.8, -1.5, 0.9]
 ZS = [-0.5, 0.7, -1.1, 0.2, 0.9, -0.3, 1.4, -0.8, 0.4, -0.2, 0.6, -1.0]
@@ -144,24 +111,37 @@ def _eval_mse(prog: ast.BeanProgram, target_vals: List[float]) -> float:
 def run_evolution(
     task: HeldOutTask,
     *,
+    mode: str,  # "fixed" | "static_expanded" | "adaptive_expanded"
     budget_evals: int,
     seed: int,
     local_vocab: Optional[vocab.LocalVocabulary],
     pop_size: int = 8,
     solve_tol: float = 1e-6,
 ) -> Dict[str, object]:
-    """Steady-state tournament evolutionary search under a strict evaluation budget."""
+    t0 = time.perf_counter()
     rng = random.Random(seed)
     target_vals = [task.fn(x, y, z) for x, y, z in zip(XS, YS, ZS)]
 
+    ctrl: Optional[vocab.AdaptiveVocabController] = (
+        vocab.AdaptiveVocabController(local_vocab, init_vocab_share=0.35, learning_rate=0.6, prune_after_trials=35)
+        if mode == "adaptive_expanded"
+        else None
+    )
+    use_vocab = local_vocab if mode != "fixed" else None
+
     base = _make_seed_program()
-    pop: List[Tuple[float, ast.BeanProgram]] = [(_eval_mse(base, target_vals), base)]
+    base_loss = _eval_mse(base, target_vals)
+    pop: List[Tuple[float, ast.BeanProgram]] = [(base_loss, base)]
     evals = 1
 
-    # Initialize diverse small population within the same budget
     while len(pop) < pop_size and evals < budget_evals:
-        cand, _ = vocab.mutate_program_with_vocab(base, local_vocab, rng, vocab_prob=0.45)
-        loss = _eval_mse(cand, target_vals)
+        if ctrl is not None:
+            cand, arm, _ = ctrl.mutate(base, rng)
+            loss = _eval_mse(cand, target_vals)
+            ctrl.record_outcome(arm, base_loss, loss)
+        else:
+            cand, _ = vocab.mutate_program_with_vocab(base, use_vocab, rng, vocab_prob=0.45)
+            loss = _eval_mse(cand, target_vals)
         evals += 1
         pop.append((loss, cand))
 
@@ -169,19 +149,23 @@ def run_evolution(
     solved_at: Optional[int] = evals if best_loss <= solve_tol else None
 
     while evals < budget_evals and solved_at is None:
-        # Tournament select parent(s)
-        t1 = min(rng.sample(pop, k=min(3, len(pop))), key=lambda x: x[0])[1]
+        p1_loss, p1 = min(rng.sample(pop, k=min(3, len(pop))), key=lambda x: x[0])
         if rng.random() < 0.25 and len(pop) >= 2:
-            t2 = min(rng.sample(pop, k=min(3, len(pop))), key=lambda x: x[0])[1]
-            child = vocab.crossover_programs_with_vocab(t1, t2, rng)
-            child, _ = vocab.mutate_program_with_vocab(child, local_vocab, rng, vocab_prob=0.45)
+            p2 = min(rng.sample(pop, k=min(3, len(pop))), key=lambda x: x[0])[1]
+            parent = vocab.crossover_programs_with_vocab(p1, p2, rng)
+            parent_loss = p1_loss
         else:
-            child, _ = vocab.mutate_program_with_vocab(t1, local_vocab, rng, vocab_prob=0.45)
+            parent, parent_loss = p1, p1_loss
 
-        loss = _eval_mse(child, target_vals)
+        if ctrl is not None:
+            child, arm, _ = ctrl.mutate(parent, rng)
+            loss = _eval_mse(child, target_vals)
+            ctrl.record_outcome(arm, parent_loss, loss)
+        else:
+            child, _ = vocab.mutate_program_with_vocab(parent, use_vocab, rng, vocab_prob=0.45)
+            loss = _eval_mse(child, target_vals)
         evals += 1
 
-        # Replace worst in population if better or with small exploration probability
         worst_idx = max(range(len(pop)), key=lambda i: pop[i][0])
         if loss <= pop[worst_idx][0] or rng.random() < 0.05:
             pop[worst_idx] = (loss, child)
@@ -195,76 +179,66 @@ def run_evolution(
         "solved_at": solved_at,
         "best_mse": best_loss,
         "evals_used": evals,
-        "best_bean": format_bean(best_prog),
+        "wall_ms": (time.perf_counter() - t0) * 1000.0,
+        "pruned_count": len(ctrl.pruned_capsules) if ctrl is not None else 0,
     }
+
+
+def _mine_family(name: str, progs: Sequence[str]) -> vocab.LocalVocabulary:
+    tv = vocab.LocalVocabulary(f"train_{name}")
+    tv.mine_from_programs(progs, min_ops=2, max_ops=4, min_arity=1, max_arity=2, min_frequency=2, max_new_capsules=6, semantic_dedup=False)
+    tv.prune(max_active=4, min_utility=1.0)
+    hv = vocab.LocalVocabulary(f"heldout_{name}")
+    vocab.transplant_vocabulary(tv, hv, semantic_dedup=False)
+    return hv
 
 
 def main() -> int:
     t0 = time.perf_counter()
-    # Phase 1: Mine vocabulary from training programs (with Lean semantic dedup & pruning)
-    train_vocab = vocab.LocalVocabulary("phase1_train")
-    mined = train_vocab.mine_from_programs(
-        TRAINING_PROGRAMS,
-        min_ops=2,
-        max_ops=4,
-        min_arity=1,
-        max_arity=2,
-        min_frequency=2,
-        max_new_capsules=6,
-        source_task="phase1_silu_tasks",
-        semantic_dedup=True,
-    )
-    train_vocab.prune(max_active=4, min_utility=1.0)
-    heldout_vocab = vocab.LocalVocabulary("phase2_heldout")
-    vocab.transplant_vocabulary(train_vocab, heldout_vocab, semantic_dedup=False)
-
-    print("=== Bean v0.6 Part 5: Fixed vs Adaptive Vocabulary Evolution Benchmark ===")
-    print(f"Mined & transplanted capsules ({len(heldout_vocab.active_capsules())}):")
-    for c in heldout_vocab.active_capsules():
-        print(f"  - [{c.vocab_id}] {c.name}: {c.canonical_sexpr} (arity={c.arity}, ops={c.op_count}, freq={c.frequency}, util={c.utility_score:.1f})")
-
-    seeds = list(range(100, 110))  # 10 independent seeds
-    budget = 800
-    summary: Dict[str, object] = {
-        "budget_evals": budget,
-        "num_seeds": len(seeds),
-        "transplanted_capsules": [c.canonical_sexpr for c in heldout_vocab.active_capsules()],
-        "tasks": {},
+    vocabs = {
+        "A": _mine_family("family_A", FAMILY_A_TRAIN),
+        "B": _mine_family("family_B", FAMILY_B_TRAIN),
     }
 
-    for task in HELD_OUT_TASKS:
-        fixed_runs = [run_evolution(task, budget_evals=budget, seed=s, local_vocab=None) for s in seeds]
-        adapt_runs = [run_evolution(task, budget_evals=budget, seed=s, local_vocab=heldout_vocab) for s in seeds]
+    print("=== Bean v0.6 P1-2: Fixed vs Static-Expanded vs Adaptive-Expanded Vocabulary Evolution ===")
+    for fam, hv in vocabs.items():
+        print(f"Family {fam} transplanted capsules ({len(hv.active_capsules())}): {[c.canonical_sexpr for c in hv.active_capsules()]}")
 
-        def _agg(runs: List[Dict[str, object]]) -> Dict[str, object]:
+    seeds = list(range(100, 110))
+    budget = 800
+    summary: Dict[str, object] = {"budget_evals": budget, "num_seeds": len(seeds), "tasks": {}}
+
+    for task in TASKS:
+        hv = vocabs[task.family]
+        task_res: Dict[str, object] = {"family": task.family, "description": task.description, "in_distribution": task.in_distribution}
+        print(f"\n[Family {task.family}] {task.name} ({task.description})")
+        for mode in ("fixed", "static_expanded", "adaptive_expanded"):
+            runs = [run_evolution(task, mode=mode, budget_evals=budget, seed=s, local_vocab=hv) for s in seeds]
             solved = [r for r in runs if r["solved"]]
             mses = [float(r["best_mse"]) for r in runs]
-            evals_solved = [int(r["solved_at"]) for r in solved]
-            return {
-                "solve_rate": len(solved) / len(runs),
-                "solved_count": len(solved),
-                "total_seeds": len(runs),
-                "median_mse": round(statistics.median(mses), 8),
-                "mean_mse": round(statistics.mean(mses), 8),
-                "mean_evals_when_solved": round(statistics.mean(evals_solved), 1) if evals_solved else None,
+            walls = [float(r["wall_ms"]) for r in runs]
+            ev_s = [int(r["solved_at"]) for r in solved]
+            pruned = sum(int(r["pruned_count"]) for r in runs)
+            agg = {
+                "solved": len(solved),
+                "total": len(runs),
+                "median_mse": round(statistics.median(mses), 6),
+                "mean_mse": round(statistics.mean(mses), 6),
+                "mean_wall_ms": round(statistics.mean(walls), 1),
+                "mean_evals_solved": round(statistics.mean(ev_s), 1) if ev_s else None,
+                "pruned_events": pruned,
             }
-
-        fa = _agg(fixed_runs)
-        aa = _agg(adapt_runs)
-        summary["tasks"][task.name] = {
-            "description": task.description,
-            "in_distribution": task.in_distribution,
-            "fixed": fa,
-            "adaptive": aa,
-        }
-        print(f"\nTask: {task.name} ({task.description})")
-        print(f"  Fixed   : solved={fa['solved_count']}/{fa['total_seeds']} ({fa['solve_rate']*100:.0f}%), median_mse={fa['median_mse']:.6g}, mean_evals_solved={fa['mean_evals_when_solved']}")
-        print(f"  Adaptive: solved={aa['solved_count']}/{aa['total_seeds']} ({aa['solve_rate']*100:.0f}%), median_mse={aa['median_mse']:.6g}, mean_evals_solved={aa['mean_evals_when_solved']}")
+            task_res[mode] = agg
+            print(
+                f"  {mode:18s}: solved={agg['solved']:2d}/{agg['total']}, median_mse={agg['median_mse']:.6g}, "
+                f"mean_wall={agg['mean_wall_ms']:5.1f}ms, mean_evals_solved={agg['mean_evals_solved']}, pruned={pruned}"
+            )
+        summary["tasks"][task.name] = task_res
 
     elapsed = time.perf_counter() - t0
     summary["elapsed_s"] = round(elapsed, 2)
     print(f"\nTotal benchmark elapsed: {elapsed:.2f}s")
-    print("\nJSON_SUMMARY=" + json.dumps(summary))
+    print("JSON_SUMMARY=" + json.dumps(summary))
     return 0
 
 

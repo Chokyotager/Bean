@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import math
 import random
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -950,9 +951,12 @@ def mutate_program_with_vocab(
     *,
     vocab_prob: float = 0.45,
     max_depth: int = 7,
+    forced_capsule_id: Optional[int] = None,
 ) -> Tuple[ast.BeanProgram, str]:
     """Apply either a hierarchical vocabulary-capsule mutation or a primitive AST mutation.
-    Always preserves type soundness, bounded execution, and termination."""
+    Always preserves type soundness, bounded execution, and termination.
+    If `forced_capsule_id` is provided (`-1` for primitive, or a capsule `vocab_id`),
+    uses that exact arm (enabling bandit/credit-assignment controllers)."""
     if not prog.body or not isinstance(prog.body[0], ast.ParStmt):
         return prog, "noop"
     par = prog.body[0]
@@ -961,13 +965,32 @@ def mutate_program_with_vocab(
 
     atoms = _program_input_atoms(prog, loop_var=par.var)
     store = par.body[-1]
-    use_vocab = vocab is not None and len(vocab.active_capsules()) > 0 and rng.random() < vocab_prob
     mode = "primitive"
     new_rhs: Optional[ast.Expr] = None
-    if use_vocab and vocab is not None:
-        new_rhs = _mutate_expr_with_capsule(store.rhs, atoms, vocab, rng, max_depth=max_depth)
-        if new_rhs is not None:
-            mode = "vocab_capsule"
+
+    if forced_capsule_id is not None:
+        if forced_capsule_id >= 0 and vocab is not None:
+            cap = vocab.capsules.get(forced_capsule_id)
+            if cap is not None and cap.active:
+                paths = _collect_subexpr_paths(store.rhs)
+                path, target = rng.choice(paths)
+                pool = list(atoms) + [target]
+                if not pool:
+                    pool = [ast.NumLit(value=1.0)]
+                args = [target if (k == 0 and rng.random() < 0.65) else rng.choice(pool) for k in range(cap.arity)]
+                inlined = cap.inline(args)
+                cand = _replace_at_path(store.rhs, path, inlined) if rng.random() < 0.7 else _replace_at_path(
+                    store.rhs, path, ast.BinOp(op=rng.choice(_PRIM_BINOPS), lhs=target, rhs=inlined)
+                )
+                if expr_depth(cand) <= max_depth + 2 and expr_op_count(cand) <= 28:
+                    new_rhs = cand
+                    mode = f"vocab_capsule:{cap.vocab_id}"
+    else:
+        use_vocab = vocab is not None and len(vocab.active_capsules()) > 0 and rng.random() < vocab_prob
+        if use_vocab and vocab is not None:
+            new_rhs = _mutate_expr_with_capsule(store.rhs, atoms, vocab, rng, max_depth=max_depth)
+            if new_rhs is not None:
+                mode = "vocab_capsule"
     if new_rhs is None:
         new_rhs = _mutate_expr_primitive(store.rhs, atoms, rng, max_depth=max_depth)
         mode = "primitive"
@@ -980,6 +1003,119 @@ def mutate_program_with_vocab(
         return cand_prog, mode
     except Exception:
         return prog, "fallback_noop"
+
+
+class AdaptiveVocabController:
+    """Domain-agnostic online credit assignment, per-capsule proposal weighting,
+    and negative-transfer pruning controller (EXP3 / discounted multiplicative weights).
+
+    Arm `-1` represents primitive AST mutations; each non-negative arm `cid` corresponds
+    to capsule `vocab.capsules[cid]`. When a capsule fails to yield fitness improvements
+    relative to primitive edits (negative transfer), its weight decays automatically and
+    it can be deactivated for the current search without hardcoding any domain motifs."""
+
+    PRIMITIVE_ARM = -1
+
+    def __init__(
+        self,
+        vocab: Optional[LocalVocabulary],
+        *,
+        init_vocab_share: float = 0.35,
+        learning_rate: float = 0.6,
+        decay: float = 0.92,
+        min_arm_prob: float = 0.03,
+        prune_after_trials: int = 35,
+    ) -> None:
+        self.vocab = vocab
+        self.learning_rate = float(learning_rate)
+        self.decay = float(decay)
+        self.min_arm_prob = float(min_arm_prob)
+        self.prune_after_trials = int(prune_after_trials)
+
+        active_ids = [c.vocab_id for c in vocab.active_capsules()] if vocab is not None else []
+        self.active_arms: List[int] = [self.PRIMITIVE_ARM] + active_ids
+        self.weights: Dict[int, float] = {}
+        if not active_ids:
+            self.weights[self.PRIMITIVE_ARM] = 1.0
+        else:
+            self.weights[self.PRIMITIVE_ARM] = max(0.1, 1.0 - init_vocab_share)
+            per_cap = init_vocab_share / len(active_ids)
+            for cid in active_ids:
+                self.weights[cid] = max(0.02, per_cap)
+        self.trials: Dict[int, int] = {a: 0 for a in self.active_arms}
+        self.wins: Dict[int, int] = {a: 0 for a in self.active_arms}
+        self.ema_reward: Dict[int, float] = {a: 0.0 for a in self.active_arms}
+        self.pruned_capsules: List[int] = []
+
+    def arm_probabilities(self) -> Dict[int, float]:
+        tot = sum(self.weights[a] for a in self.active_arms)
+        if tot <= 0.0:
+            return {self.PRIMITIVE_ARM: 1.0}
+        return {a: self.weights[a] / tot for a in self.active_arms}
+
+    def choose_arm(self, rng: random.Random) -> int:
+        if len(self.active_arms) == 1:
+            return self.PRIMITIVE_ARM
+        ws = [self.weights[a] for a in self.active_arms]
+        return rng.choices(self.active_arms, weights=ws, k=1)[0]
+
+    def mutate(
+        self,
+        prog: ast.BeanProgram,
+        rng: random.Random,
+        *,
+        max_depth: int = 7,
+    ) -> Tuple[ast.BeanProgram, int, str]:
+        arm = self.choose_arm(rng)
+        cand, mode = mutate_program_with_vocab(
+            prog, self.vocab, rng, max_depth=max_depth, forced_capsule_id=arm
+        )
+        return cand, arm, mode
+
+    def record_outcome(self, arm: int, parent_loss: float, child_loss: float) -> None:
+        if arm not in self.weights:
+            return
+        self.trials[arm] += 1
+        improved = child_loss < parent_loss - 1e-12
+        if improved:
+            self.wins[arm] += 1
+            denom = max(abs(parent_loss), 1e-6)
+            reward = min(1.0, (parent_loss - child_loss) / denom)
+        elif child_loss > parent_loss * 1.25 + 1e-6:
+            # Penalize mutations that severely worsen fitness (negative transfer signal)
+            reward = -0.25
+        else:
+            reward = -0.05
+
+        self.ema_reward[arm] = self.decay * self.ema_reward[arm] + (1.0 - self.decay) * reward
+        factor = math.exp(self.learning_rate * reward)
+        self.weights[arm] = max(0.01, min(20.0, self.weights[arm] * factor))
+
+        # Keep primitive arm from starving below 25% share
+        tot = sum(self.weights[a] for a in self.active_arms)
+        if self.weights[self.PRIMITIVE_ARM] < 0.25 * tot:
+            self.weights[self.PRIMITIVE_ARM] = 0.25 * tot
+
+        # Online pruning of persistently unhelpful capsules (negative-transfer protection)
+        if (
+            arm != self.PRIMITIVE_ARM
+            and self.trials[arm] >= self.prune_after_trials
+            and self.trials[self.PRIMITIVE_ARM] >= 15
+        ):
+            cap_rate = self.wins[arm] / max(1, self.trials[arm])
+            prim_rate = self.wins[self.PRIMITIVE_ARM] / max(1, self.trials[self.PRIMITIVE_ARM])
+            if cap_rate < 0.35 * prim_rate and self.ema_reward[arm] < -0.02:
+                self.active_arms = [a for a in self.active_arms if a != arm]
+                self.weights.pop(arm, None)
+                self.pruned_capsules.append(arm)
+
+    def summary(self) -> Dict[str, Any]:
+        return {
+            "probs": {str(k): round(v, 4) for k, v in self.arm_probabilities().items()},
+            "trials": {str(k): v for k, v in self.trials.items()},
+            "wins": {str(k): v for k, v in self.wins.items()},
+            "pruned_capsules": list(self.pruned_capsules),
+        }
 
 
 def crossover_programs_with_vocab(
@@ -1034,5 +1170,6 @@ __all__ = [
     "LocalVocabulary",
     "transplant_vocabulary",
     "mutate_program_with_vocab",
+    "AdaptiveVocabController",
     "crossover_programs_with_vocab",
 ]

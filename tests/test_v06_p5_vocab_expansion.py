@@ -203,7 +203,17 @@ bean seed_b(X: f32[N], Y: f32[N]) -> (Z: f32[N]) {
     # Serialization check
     js = json.loads(lv_dst.to_json())
     assert js["format"] == "bean_local_vocab_v1"
-    print(f"  [PASS] Extraction/inlining (Lean equiv), transplantation, hierarchical mutation/crossover & pruning")
+
+    # AdaptiveVocabController online credit assignment & negative-transfer pruning test
+    ctrl = vocab.AdaptiveVocabController(lv_dst, init_vocab_share=0.4, learning_rate=0.8, prune_after_trials=20)
+    cap_id = lv_dst.active_capsules()[0].vocab_id
+    # Simulate negative transfer on cap_id while primitive mutations consistently improve
+    for _ in range(25):
+        ctrl.record_outcome(vocab.AdaptiveVocabController.PRIMITIVE_ARM, 1.0, 0.7)
+        ctrl.record_outcome(cap_id, 1.0, 1.5)
+    assert cap_id in ctrl.pruned_capsules, f"Unhelpful capsule should be auto-pruned: {ctrl.summary()}"
+    assert ctrl.choose_arm(rng) == vocab.AdaptiveVocabController.PRIMITIVE_ARM
+    print(f"  [PASS] Extraction/inlining (Lean equiv), transplantation, hierarchical mutation/crossover, pruning & adaptive bandit controller")
 
 
 def main() -> int:
