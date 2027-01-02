@@ -181,6 +181,17 @@ AUDITED_THEOREMS = [
     "Bean.Verified.SparseComp.boundedEarlyExit_steps_le_fuel",
     "Bean.Verified.SparseComp.expertRouting_conservation",
     "Bean.Verified.SparseComp.sparseBwd_skipped_grad_zero",
+    # Bean v0.6 Part 2 Stochastic computation & estimator contract theorems (10 theorems)
+    "Bean.Verified.Stochastic.checkValidDist_sound",
+    "Bean.Verified.Stochastic.checkSupportCovers_sound",
+    "Bean.Verified.Stochastic.checkStreamsIndependent_sound",
+    "Bean.Verified.Stochastic.importanceSampling_unbiased",
+    "Bean.Verified.Stochastic.multiSampleAvg_unbiased",
+    "Bean.Verified.Stochastic.horvitzThompson_unbiased",
+    "Bean.Verified.Stochastic.stratified_unbiased",
+    "Bean.Verified.Stochastic.controlVariate_unbiased",
+    "Bean.Verified.Stochastic.antithetic_unbiased",
+    "Bean.Verified.Stochastic.validateSparseEstimatorCert_sound",
 ]
 
 

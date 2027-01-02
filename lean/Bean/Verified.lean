@@ -23,3 +23,4 @@ import Bean.Verified.CBean
 import Bean.Verified.Sparse24
 import Bean.Verified.EquivCert
 import Bean.Verified.SparseComp
+import Bean.Verified.Stochastic
