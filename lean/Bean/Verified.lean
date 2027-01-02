@@ -28,3 +28,8 @@ import Bean.Verified.NumRepr
 import Bean.Verified.CostAlgebra
 import Bean.Verified.ApproxCert
 import Bean.Verified.Lifetime
+import Bean.Verified.AbstractCore
+import Bean.Verified.TensorND
+import Bean.Verified.StateScan
+import Bean.Verified.HigherOrderAD
+import Bean.Verified.ReflectHygiene

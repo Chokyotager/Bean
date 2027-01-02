@@ -284,3 +284,220 @@ GpuAlgVM = CudaAlgVM
 def RocmAlgVM() -> CudaAlgVM:
     """Convenience constructor for the ROCm/HIP batched algorithmic VM."""
     return CudaAlgVM(backend="rocm")
+
+
+# ============================================================================
+# Bean v0.7 M7.2: High-Level Public Batched Candidate VM Evaluation API
+# ============================================================================
+
+@dataclass(frozen=True)
+class BatchTaskSpec:
+    """Ergonomic device-task descriptor for batched candidate genome evaluation."""
+
+    pop_size: int = 8
+    dim: int = 4
+    steps: int = 6
+    seed: int = 42
+    obj_kind: str = "quadratic"
+    alpha: float = 10.0
+    init_pop: Optional[Tuple[float, ...]] = None
+    shifts: Optional[Tuple[float, ...]] = None
+    scales: Optional[Tuple[float, ...]] = None
+    weights: Optional[Tuple[float, ...]] = None
+
+    def to_raw_tuple(self) -> Tuple[int, int, int, int, str, float, Sequence[float], Sequence[float], Sequence[float], Sequence[float]]:
+        from bean_interp import prng_norm
+        P, D = int(self.pop_size), int(self.dim)
+        if self.init_pop is not None:
+            ip = tuple(float(v) for v in self.init_pop)
+        else:
+            ip = tuple(prng_norm(int(self.seed), p + 1, d) for p in range(P) for d in range(D))
+        sh = self.shifts if self.shifts is not None else tuple(0.0 for _ in range(D))
+        sc = self.scales if self.scales is not None else tuple(1.0 for _ in range(D))
+        wt = self.weights if self.weights is not None else tuple(1.0 for _ in range(D))
+        return (P, D, int(self.steps), int(self.seed), self.obj_kind, float(self.alpha), ip, sh, sc, wt)
+
+
+@dataclass(frozen=True)
+class BatchEvalSummary:
+    backend_used: str            # "cuda" | "rocm" | "cpu"
+    single_gpu_launch: bool
+    elapsed_ms: float
+    batch_size: int
+    num_tasks: int
+    candidates_per_sec: float
+    output: CudaVMBatchOutput
+
+
+def default_algorithmic_vm_signature() -> Tuple[List[Param], List[Param], List[Param], List[OracleDecl]]:
+    """Standard algorithmic optimization signature matching `runtime/bean_alg_vm.cu`."""
+    sig_in = [
+        Param("InitPop", "f32", ["P", "D"]),
+        Param("steps", "i32", []),
+        Param("seed", "i32", []),
+    ]
+    sig_out = [
+        Param("OutX", "f32", ["D"], is_output=True),
+        Param("OutF", "f32", ["1"], is_output=True),
+    ]
+    sig_st = [
+        Param("Pop", "f32", ["P", "D"], is_state=True),
+        Param("Fit", "f32", ["P"], is_state=True),
+        Param("Cand", "f32", ["D"], is_state=True),
+    ]
+    sig_or = [OracleDecl("obj", "f32", "D", "f32")]
+    return sig_in, sig_out, sig_st, sig_or
+
+
+def _eval_batch_cpu_fallback(
+    genomes: Sequence[Sequence[int]],
+    sig_inputs: List[Param],
+    sig_outputs: List[Param],
+    sig_states: List[Param],
+    sig_oracles: List[OracleDecl],
+    raw_tasks: Sequence[Tuple[int, int, int, int, str, float, Sequence[float], Sequence[float], Sequence[float], Sequence[float]]],
+    budget: ResourceBudget,
+) -> CudaVMBatchOutput:
+    """Deterministic per-candidate CPU reference fallback with failure isolation."""
+    import time
+    from bean_gbean import decode_total_genome
+    from bean_interp import interpret_bean_safe
+    from bean_meta import FrozenObjective
+    from bean_typecheck import typecheck_program
+
+    t0 = time.perf_counter()
+    grid_out: List[List[CudaVMSlotOutcome]] = []
+    for b_i, g in enumerate(genomes):
+        prog = decode_total_genome(
+            f"cand_{b_i}",
+            sig_inputs,
+            sig_outputs,
+            list(g),
+            states=sig_states,
+            oracles=sig_oracles,
+        )
+        typed = typecheck_program(prog)
+        row: List[CudaVMSlotOutcome] = []
+        for P, D, steps, seed, obj_kind, alpha, init_pop, shifts, scales, weights in raw_tasks:
+            fobj = FrozenObjective(obj_kind, shift=shifts, scale=scales, weights=weights, alpha=alpha)
+            ev = interpret_bean_safe(
+                typed,
+                {"InitPop": list(init_pop), "steps": steps, "seed": seed},
+                {"P": P, "D": D, "1": 1},
+                oracles={"obj": fobj},
+                budget=budget,
+            )
+            if ev.ok:
+                ox = tuple(float(v) for v in ev.outputs.get("OutX", [0.0] * D)[:D])
+                rep_f = float(ev.outputs.get("OutF", [0.0])[0])
+                vobj = float(fobj(ox))
+                row.append(
+                    CudaVMSlotOutcome(
+                        ok=True,
+                        verified_obj=vobj,
+                        reported_f=rep_f,
+                        fault_name=None,
+                        steps_used=ev.steps_used,
+                        evals_used=ev.oracle_evals_used,
+                        penalty=0.0,
+                        out_x=ox,
+                    )
+                )
+            else:
+                pen = domain_fault_penalty(ev.domain_fault)
+                row.append(
+                    CudaVMSlotOutcome(
+                        ok=False,
+                        verified_obj=pen,
+                        reported_f=pen,
+                        fault_name=ev.domain_fault,
+                        steps_used=ev.steps_used,
+                        evals_used=ev.oracle_evals_used,
+                        penalty=pen,
+                        out_x=(),
+                    )
+                )
+        grid_out.append(row)
+    ms = (time.perf_counter() - t0) * 1000.0
+    return CudaVMBatchOutput(gpu_ms=ms, slot_outcomes=grid_out)
+
+
+def evaluate_candidate_batch(
+    genomes: Sequence[Sequence[int]],
+    tasks: Sequence[BatchTaskSpec],
+    *,
+    backend: str = "auto",
+    budget: ResourceBudget = ResourceBudget(),
+    sig_inputs: Optional[List[Param]] = None,
+    sig_outputs: Optional[List[Param]] = None,
+    sig_states: Optional[List[Param]] = None,
+    sig_oracles: Optional[List[OracleDecl]] = None,
+    optimize_bytecode_ir: bool = False,
+) -> BatchEvalSummary:
+    """High-level public entry point to evaluate B independent candidate genomes in one batched launch!
+
+    Supports `backend="auto"` (prefers single-launch physical CUDA/ROCm VM, falls back cleanly to
+    isolated CPU execution), `"cuda"`, `"rocm"`, or `"cpu"`.
+    """
+    import time
+
+    if not genomes:
+        raise BeanCompileError("evaluate_candidate_batch requires at least one candidate genome")
+    if not tasks:
+        raise BeanCompileError("evaluate_candidate_batch requires at least one BatchTaskSpec")
+    d_in, d_out, d_st, d_or = default_algorithmic_vm_signature()
+    s_in = sig_inputs if sig_inputs is not None else d_in
+    s_out = sig_outputs if sig_outputs is not None else d_out
+    s_st = sig_states if sig_states is not None else d_st
+    s_or = sig_oracles if sig_oracles is not None else d_or
+    raw_tasks = [t.to_raw_tuple() for t in tasks]
+
+    use_gpu_backend: Optional[str] = None
+    if backend in ("cuda", "rocm"):
+        use_gpu_backend = backend
+    elif backend == "auto":
+        try:
+            use_gpu_backend = _resolve_vm_backend("auto")
+        except BeanCompileError:
+            use_gpu_backend = None
+    elif backend != "cpu":
+        raise BeanCompileError(f"Unsupported backend {backend!r}; expected 'auto', 'cuda', 'rocm', or 'cpu'")
+
+    t0 = time.perf_counter()
+    if use_gpu_backend is not None:
+        vm = CudaAlgVM(backend=use_gpu_backend)
+        out = vm.run_batch(
+            genomes,
+            s_in,
+            s_out,
+            s_st,
+            s_or,
+            raw_tasks,
+            budget=budget,
+            return_out_x=True,
+            optimize_bytecode_ir=optimize_bytecode_ir,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        cps = (len(genomes) * len(tasks)) / max(elapsed_ms / 1000.0, 1e-9)
+        return BatchEvalSummary(
+            backend_used=use_gpu_backend,
+            single_gpu_launch=True,
+            elapsed_ms=elapsed_ms,
+            batch_size=len(genomes),
+            num_tasks=len(tasks),
+            candidates_per_sec=cps,
+            output=out,
+        )
+
+    out = _eval_batch_cpu_fallback(genomes, s_in, s_out, s_st, s_or, raw_tasks, budget)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    cps = (len(genomes) * len(tasks)) / max(elapsed_ms / 1000.0, 1e-9)
+    return BatchEvalSummary(
+        backend_used="cpu",
+        single_gpu_launch=False,
+        elapsed_ms=elapsed_ms,
+        batch_size=len(genomes),
+        num_tasks=len(tasks),
+        candidates_per_sec=cps,
+        output=out,
+    )

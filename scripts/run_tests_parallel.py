@@ -123,6 +123,7 @@ GPU_SUITES: List[str] = [
     "tests/test_v07_m71_exec_and_launch.py",
     "tests/test_v07_m11_tensor_nd.py",
     "tests/test_v07_m12_stateflow_scans.py",
+    "tests/test_v07_m6_m7_m8.py",
 ]
 
 
