@@ -194,6 +194,7 @@ AUDITED_THEOREMS = [
     "Bean.Verified.Stochastic.stratified_unbiased",
     "Bean.Verified.Stochastic.controlVariate_unbiased",
     "Bean.Verified.Stochastic.antithetic_unbiased",
+    "Bean.Verified.Stochastic.claimedWeighted_unbiased",
     "Bean.Verified.Stochastic.validateSparseEstimatorCert_sound",
     # Bean v0.6 Part 3 Evolvable numerical representation & packing theorems (7 theorems)
     "Bean.Verified.NumRepr.packedWordCount_covers",
@@ -226,6 +227,7 @@ AUDITED_THEOREMS = [
     # Bean v0.6 Expansion Part 3 Generalised computational lifetimes & reuse theorems (7 theorems)
     "Bean.Verified.Lifetime.scopeOutlives_refl",
     "Bean.Verified.Lifetime.scopeOutlives_trans",
+    "Bean.Verified.Lifetime.checkLifetimeGraph_sound",
     "Bean.Verified.Lifetime.checkHoistLegal_sound",
     "Bean.Verified.Lifetime.hoist_invariant_sound",
     "Bean.Verified.Lifetime.cache_invalidation_sound",

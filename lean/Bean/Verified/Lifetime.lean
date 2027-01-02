@@ -102,6 +102,32 @@ def checkPermLegal (b : BindingSpec) : Bool :=
   | .readWrite => scopeAllowsMutation b.scope
   | _          => true
 
+/-- Check that every binding ID in `env` is unique (prevents `findBinding` shadowing). -/
+def checkUniqueIds : List BindingSpec → Bool
+  | [] => true
+  | b :: rest => !(rest.any (fun r => r.id == b.id)) && checkUniqueIds rest
+
+/-- Check topological acyclicity: every dependency of `b` must appear strictly earlier in `prefixEnv`. -/
+def checkTopoPrefix : List BindingSpec → List BindingSpec → Bool
+  | _, [] => true
+  | pref, b :: rest =>
+      b.deps.all (fun d => (findBinding d pref).isSome) &&
+      checkTopoPrefix (b :: pref) rest
+
+def checkTopologicalAcyclic (env : List BindingSpec) : Bool :=
+  checkTopoPrefix [] env
+
+/-- Check that no two `readWrite` bindings share the same positive `aliasGroup > 0`. -/
+def checkNoAliasWriteConflict : List BindingSpec → Bool
+  | [] => true
+  | b :: rest =>
+      let okHead :=
+        if b.perm == LifetimePerm.readWrite && b.aliasGroup > 0 then
+          !(rest.any (fun r => r.perm == LifetimePerm.readWrite && r.aliasGroup == b.aliasGroup))
+        else
+          true
+      okHead && checkNoAliasWriteConflict rest
+
 /-- Check that every dependency of `b` exists in `env` and outlives `b.scope`. -/
 def checkDepsOutlive (b : BindingSpec) (env : List BindingSpec) : Bool :=
   b.deps.all (fun d =>
@@ -109,33 +135,68 @@ def checkDepsOutlive (b : BindingSpec) (env : List BindingSpec) : Bool :=
     | some db => scopeOutlives db.scope b.scope
     | none    => false)
 
-/-- Check that a list of bindings has legal permissions and valid outliving dependencies. -/
+/-- Check that a list of bindings has unique IDs, topological acyclicity, no conflicting
+    mutable alias groups, legal permissions, and valid outliving dependencies. -/
 def checkLifetimeGraph (env : List BindingSpec) : Bool :=
+  checkUniqueIds env &&
+  checkTopologicalAcyclic env &&
+  checkNoAliasWriteConflict env &&
   env.all (fun b => checkPermLegal b && checkDepsOutlive b env)
 
+/-- Reverse-topological reachability check: given a topologically ordered `env`, collect
+    all binding IDs that are safe to depend on when hoisting to `target` (outlives `target`,
+    non-mutable, and all of its own dependencies are also in the safe set!).
+    Pure structural recursion on `env` (kernel-reducible under `by decide`, zero fuel). -/
+def safeHoistIds (target : LifetimeScope) : List BindingSpec → List Nat → List Nat
+  | [], safe => safe
+  | b :: rest, safe =>
+      let bSafe :=
+        scopeOutlives b.scope target &&
+        (b.perm != LifetimePerm.readWrite) &&
+        b.deps.all (fun d => safe.contains d)
+      let safe' := if bSafe then b.id :: safe else safe
+      safeHoistIds target rest safe'
+
 /-- Check that hoisting binding `b` to a longer-lived `target` scope is legal:
-    1. `b` is pure,
-    2. `target` outlives `b.scope`,
-    3. `target` is compatible with `b`'s permission (hoisted pure values become `writeOnce`/`readOnly`),
-    4. every dependency `d ∈ b.deps` exists in `env`, outlives `target`, and is NOT `readWrite`. -/
+    1. `env` passes `checkLifetimeGraph` (unique IDs, acyclic, no alias write conflict, legal perms),
+    2. `b` exists in `env` with matching spec,
+    3. `b` is pure and `target` outlives `b.scope`,
+    4. every direct AND transitive dependency of `b` outlives `target` and is non-mutable! -/
 def checkHoistLegal (b : BindingSpec) (target : LifetimeScope) (env : List BindingSpec) : Bool :=
+  checkLifetimeGraph env &&
+  (findBinding b.id env == some b) &&
   b.isPure &&
   scopeOutlives target b.scope &&
+  let safe := safeHoistIds target env []
   b.deps.all (fun d =>
+    safe.contains d &&
     match findBinding d env with
     | some db => scopeOutlives db.scope target && (db.perm != LifetimePerm.readWrite)
     | none    => false)
 
+theorem checkLifetimeGraph_sound (env : List BindingSpec)
+    (h : checkLifetimeGraph env = true) :
+    checkUniqueIds env = true ∧
+    checkTopologicalAcyclic env = true ∧
+    checkNoAliasWriteConflict env = true ∧
+    ∀ b ∈ env, checkPermLegal b = true ∧ checkDepsOutlive b env = true := by
+  simp only [checkLifetimeGraph, Bool.and_eq_true, List.all_eq_true] at h
+  refine ⟨h.1.1.1, h.1.1.2, h.1.2, ?_⟩
+  intro b hb
+  exact h.2 b hb
+
 theorem checkHoistLegal_sound (b : BindingSpec) (target : LifetimeScope) (env : List BindingSpec)
     (h : checkHoistLegal b target env = true) :
+    checkLifetimeGraph env = true ∧
+    findBinding b.id env = some b ∧
     b.isPure = true ∧
     scopeRank target ≤ scopeRank b.scope ∧
     ∀ d ∈ b.deps, ∃ db, findBinding d env = some db ∧
       scopeRank db.scope ≤ scopeRank target ∧ db.perm ≠ LifetimePerm.readWrite := by
-  simp only [checkHoistLegal, Bool.and_eq_true, scopeOutlives_iff, List.all_eq_true] at h
-  refine ⟨h.1.1, h.1.2, ?_⟩
+  simp only [checkHoistLegal, Bool.and_eq_true, scopeOutlives_iff, List.all_eq_true, beq_iff_eq] at h
+  refine ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, ?_⟩
   intro d hd
-  have hdep := h.2 d hd
+  have hdep := (h.2 d hd).2
   cases hf : findBinding d env with
   | none =>
     rw [hf] at hdep

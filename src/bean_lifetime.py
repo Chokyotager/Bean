@@ -352,16 +352,49 @@ def certify_lifetime_hoist_lean(
     lean_dir: Optional[Path] = None,
 ) -> LifetimeHoistCert:
     """Independently check hoisting legality in Lean 4 via
-    `Bean.Verified.Lifetime.checkHoistLegal` + `checkHoistLegal_sound`."""
-    name_to_id = {b.name: idx + 1 for idx, b in enumerate(graph.bindings)}
+    `Bean.Verified.Lifetime.checkLifetimeGraph` + `checkHoistLegal_sound`."""
+    # Emit bindings in topological order when acyclic (preserves cycles so Lean rejects them!)
+    by_name: Dict[str, LifetimeBinding] = {}
+    ordered_bindings: List[LifetimeBinding] = []
+    has_dup = False
+    for b in graph.bindings:
+        if b.name in by_name:
+            has_dup = True
+        by_name[b.name] = b
+    if has_dup:
+        ordered_bindings = list(graph.bindings)
+    else:
+        visited: Dict[str, int] = {}
+        cyclic = False
+
+        def _visit(nm: str) -> None:
+            nonlocal cyclic
+            st = visited.get(nm, 0)
+            if st == 1:
+                cyclic = True
+                return
+            if st == 2 or nm not in by_name:
+                return
+            visited[nm] = 1
+            for d in by_name[nm].dependencies:
+                _visit(d)
+            visited[nm] = 2
+            ordered_bindings.append(by_name[nm])
+
+        for b in graph.bindings:
+            _visit(b.name)
+        if cyclic:
+            ordered_bindings = list(graph.bindings)
+
+    name_to_id = {b.name: idx + 1 for idx, b in enumerate(ordered_bindings)}
     if binding_name not in name_to_id:
         return LifetimeHoistCert(False, binding_name, target_scope, False, "Unknown binding.")
 
     alias_map: Dict[Optional[str], int] = {None: 0}
     env_items: List[str] = []
     target_item = ""
-    for b in graph.bindings:
-        bid = name_to_id[b.name]
+    for idx, b in enumerate(ordered_bindings):
+        bid = idx + 1 if has_dup else name_to_id[b.name]
         if b.alias_group not in alias_map:
             alias_map[b.alias_group] = len(alias_map)
         deps_str = "[" + ", ".join(str(name_to_id.get(d, 999999)) for d in b.dependencies) + "]"

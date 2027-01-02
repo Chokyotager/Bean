@@ -35,9 +35,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import secrets
 import tempfile
 import time
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -530,7 +532,8 @@ class StageEquivEvidence:
     axioms: Tuple[str, ...]
     from_cache: bool
     error: str = ""
-    trust_boundary: str = "lean_machine_checked"  # | "lean_rechecked_from_cache" | "cached_evidence_binding_revalidated" | "rejected"
+    trust_boundary: str = "lean_machine_checked"  # | "in_process_lean_verified" | "lean_rechecked_from_cache" | "trusted_local_hmac_cache" | "rejected"
+    authoritative: bool = True
 
 
 @dataclass(frozen=True)
@@ -541,6 +544,12 @@ class IncrementalVerifyResult:
     status: str = "PROVED"
     composition: Optional[CompositionCertificate] = None
     used_whole_program_fallback: bool = False
+    authoritative: bool = True
+
+
+def _compute_record_hmac(body: Dict[str, Any], hmac_key: bytes) -> str:
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(hmac_key, raw, hashlib.sha256).hexdigest()
 
 
 def _make_verify_cache_record(
@@ -548,9 +557,11 @@ def _make_verify_cache_record(
     cache_key: str,
     lean_env_fingerprint: str,
     cert: eq.EquivalenceCertificate,
+    hmac_key: Optional[bytes] = None,
 ) -> Dict[str, Any]:
-    """Construct a strictly typed, cryptographically integrity-enveloped cache record
-    containing the complete independently checkable `EquivalenceCertificate`."""
+    """Construct a strictly typed cache record containing the complete independently
+    checkable `EquivalenceCertificate`, an accidental-corruption SHA-256 checksum, and
+    (when `hmac_key` is provided) a keyed HMAC-SHA256 local provenance MAC."""
     body = {
         "schema": CACHE_SCHEMA_VERSION,
         "cache_key": cache_key,
@@ -561,8 +572,11 @@ def _make_verify_cache_record(
         "axioms": list(cert.lean_axioms),
         "certificate": cert.to_dict(),
     }
-    body["record_sha256"] = _sha256_json(body)
-    return body
+    rec = dict(body)
+    rec["record_sha256"] = _sha256_json(body)
+    if hmac_key is not None:
+        rec["record_hmac_sha256"] = _compute_record_hmac(body, hmac_key)
+    return rec
 
 
 def _validate_verify_cache_record(
@@ -575,14 +589,22 @@ def _validate_verify_cache_record(
     arithmetic_model: eq.ArithmeticModel,
     assumptions: eq.EquivalenceAssumptions,
     verify_evidence_mode: str,
+    in_process_verified: bool = False,
+    hmac_key: Optional[bytes] = None,
     lean_dir: Optional[Union[str, Path]] = None,
 ) -> Tuple[Optional[StageEquivEvidence], str]:
-    """Strictly validate a persisted verification cache record.
+    """Strictly validate a cached verification record with explicit trust-boundary enforcement:
 
-    NEVER coerces booleans (`bool("false") == True` is impossible here!), NEVER trusts
-    stored `ok` flags without revalidating the cryptographic envelope, Lean workspace
-    fingerprint, and full `EquivalenceCertificate` bindings against the live programs!
-    Returns `(evidence, '')` on valid hit, or `(None, rejection_reason)` on ANY anomaly."""
+      - `'authoritative'` (default): in-process entries verified by Lean 4 in THIS live process
+        reuse directly (`authoritative=True`); ANY disk-loaded entry MUST be independently
+        replayed through Lean 4 (`verify_equivalence_certificate`) before returning `ok=True`!
+        Unkeyed self-consistent SHA-256 disk forgeries are 100% REJECTED.
+      - `'lean_recheck'`: zero cache trust — ALWAYS independently replays in Lean 4 (`authoritative=True`).
+      - `'trusted_local_cache'` (alias `'revalidate_binding'`): opt-in fast local disk cache;
+        REQUIRES a valid keyed HMAC-SHA256 under the local workspace secret key (strictly
+        rejecting unkeyed SHA-256 forgeries or externally supplied caches) and explicitly marks
+        disk hits `authoritative=False, trust_boundary='trusted_local_hmac_cache'`.
+    """
     if not isinstance(rec, dict):
         return None, "record_not_dict"
     if rec.get("schema") != CACHE_SCHEMA_VERSION:
@@ -609,9 +631,9 @@ def _validate_verify_cache_record(
     if not isinstance(rec.get("certificate"), dict):
         return None, "missing_serialized_certificate"
 
-    # Cryptographic integrity check of the entire record envelope
-    check_copy = {k: v for k, v in rec.items() if k != "record_sha256"}
-    if _sha256_json(check_copy) != rec["record_sha256"]:
+    # Accidental-corruption check over canonical body (excludes checksum & MAC fields)
+    body_copy = {k: v for k, v in rec.items() if k not in ("record_sha256", "record_hmac_sha256")}
+    if _sha256_json(body_copy) != rec["record_sha256"]:
         return None, "record_sha256_tampered"
 
     # Reconstruct full EquivalenceCertificate & validate ALL bindings against LIVE programs!
@@ -655,7 +677,12 @@ def _validate_verify_cache_record(
     if cert.proof_witness_sha256 != expected_witness_sha:
         return None, "certificate_witness_sha256_tampered"
 
-    if verify_evidence_mode == "lean_recheck":
+    # Mode-dependent provenance & authoritative verification enforcement:
+    must_lean_recheck = (
+        verify_evidence_mode == "lean_recheck"
+        or (verify_evidence_mode == "authoritative" and not in_process_verified)
+    )
+    if must_lean_recheck:
         # Independent machine-checked Lean 4 re-verification (zero cache trust!)
         recheck = eq.verify_equivalence_certificate(
             ref_stage.sub_program, cand_stage.sub_program, cert, lean_dir=lean_dir
@@ -671,9 +698,36 @@ def _validate_verify_cache_record(
                 axioms=tuple(recheck.axioms),
                 from_cache=True,
                 trust_boundary="lean_rechecked_from_cache",
+                authoritative=True,
             ),
             "",
         )
+
+    if in_process_verified:
+        return (
+            StageEquivEvidence(
+                stage_index=ref_stage.stage_index,
+                ok=True,
+                status=eq.EquivalenceStatus.PROVED.value,
+                cert_sha256=cert.certificate_sha256,
+                axioms=tuple(cert.lean_axioms),
+                from_cache=True,
+                trust_boundary="in_process_lean_verified",
+                authoritative=True,
+            ),
+            "",
+        )
+
+    # Trusted local disk cache mode (`trusted_local_cache` / deprecated alias `revalidate_binding`):
+    # NEVER accepts unkeyed SHA-256 self-consistent records — requires keyed HMAC-SHA256!
+    if hmac_key is None:
+        return None, "missing_local_hmac_key_for_disk_cache"
+    rec_mac = rec.get("record_hmac_sha256")
+    if type(rec_mac) is not str or len(rec_mac) != 64:
+        return None, "missing_or_unkeyed_record_hmac_sha256"
+    expected_mac = _compute_record_hmac(body_copy, hmac_key)
+    if not hmac.compare_digest(rec_mac, expected_mac):
+        return None, "record_hmac_sha256_mismatch"
 
     return (
         StageEquivEvidence(
@@ -683,10 +737,36 @@ def _validate_verify_cache_record(
             cert_sha256=cert.certificate_sha256,
             axioms=tuple(cert.lean_axioms),
             from_cache=True,
-            trust_boundary="cached_evidence_binding_revalidated",
+            trust_boundary="trusted_local_hmac_cache",
+            authoritative=False,
         ),
         "",
     )
+
+
+def verify_external_evidence(
+    reference: Union[str, ast.BeanProgram],
+    candidate: Union[str, ast.BeanProgram],
+    evidence: Union[eq.EquivalenceCertificate, Mapping[str, Any]],
+    *,
+    lean_dir: Optional[Union[str, Path]] = None,
+) -> eq.EquivalenceResult:
+    """Authoritative boundary for untrusted externally supplied evidence.
+
+    NEVER trusts stored `ok`/`status` flags, unkeyed SHA-256 checksums, or external
+    cache envelopes: extracts the `EquivalenceCertificate` and independently replays
+    its proof witness in Lean 4 via `bean_equiv.verify_equivalence_certificate`.
+    """
+    if isinstance(evidence, eq.EquivalenceCertificate):
+        cert = evidence
+    elif isinstance(evidence, Mapping):
+        cert_dict = evidence.get("certificate") if "certificate" in evidence else evidence
+        if not isinstance(cert_dict, Mapping):
+            raise ValueError("External evidence must be an EquivalenceCertificate or dict containing one.")
+        cert = eq.EquivalenceCertificate.from_dict(dict(cert_dict))
+    else:
+        raise TypeError(f"Unsupported external evidence type: {type(evidence).__name__}")
+    return eq.verify_equivalence_certificate(reference, candidate, cert, lean_dir=lean_dir)
 
 
 def _validate_compile_cache_record(rec: Any, expected_cache_key: str) -> Optional[Dict[str, Any]]:
@@ -726,21 +806,55 @@ class IncrementalEngine:
         cache_dir: Optional[Union[str, Path]] = None,
         *,
         max_memory_entries: int = 2048,
+        cache_hmac_key: Optional[bytes] = None,
     ) -> None:
         self.cache_dir: Optional[Path] = Path(cache_dir) if cache_dir is not None else None
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_memory_entries = max(16, int(max_memory_entries))
 
+        self._hmac_key: bytes = self._init_hmac_key(cache_hmac_key)
         self._tc_cache: OrderedDict[str, TypedProgram] = OrderedDict()
         self._compile_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._verify_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._in_process_verified_keys: Set[str] = set()
         self._last_deps: Optional[CompilerDepsKey] = None
         self.corrupted_cache_files_rejected: int = 0
         self.rejected_cache_entries: List[str] = []
 
         if self.cache_dir is not None:
             self._load_disk_cache()
+
+    def _init_hmac_key(self, explicit_key: Optional[bytes]) -> bytes:
+        if explicit_key is not None:
+            if not isinstance(explicit_key, (bytes, bytearray)) or len(explicit_key) < 16:
+                raise ValueError("cache_hmac_key must be bytes of length >= 16.")
+            return bytes(explicit_key)
+        if self.cache_dir is None:
+            return secrets.token_bytes(32)
+        key_path = self.cache_dir / ".bean_inc_hmac_key"
+        with self._disk_lock("hmac_key", exclusive=True):
+            if key_path.is_file():
+                raw = key_path.read_bytes()
+                if len(raw) >= 16:
+                    return raw
+            key = secrets.token_bytes(32)
+            fd, tmp = tempfile.mkstemp(prefix=".tmp_key_", dir=str(self.cache_dir))
+            try:
+                os.chmod(tmp, 0o600)
+                with os.fdopen(fd, "wb") as tf:
+                    tf.write(key)
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                os.replace(tmp, key_path)
+                os.chmod(key_path, 0o600)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            return key
 
     def _lru_put(self, store: OrderedDict, key: str, val: Any) -> None:
         if key in store:
@@ -1008,25 +1122,25 @@ class IncrementalEngine:
         assumptions: Optional[eq.EquivalenceAssumptions] = None,
         lean_dir: Optional[Union[str, Path]] = None,
         max_workers: int = 4,
-        verify_evidence_mode: str = "revalidate_binding",
+        verify_evidence_mode: str = "authoritative",
         fallback_whole_program: bool = True,
     ) -> IncrementalVerifyResult:
-        """Stage-wise incremental Lean-4-checked equivalence verification with:
-          1. Whole-program proof composition validation (`validate_whole_program_composition`),
-             falling back to whole-program Lean verification or `UNKNOWN` whenever composition
-             cannot be formally justified.
-          2. Authenticated, strictly typed persistent cache records binding full
-             `EquivalenceCertificate` payloads and the live Lean workspace fingerprint.
-          3. Batched parallel Lean 4 verification for uncached / invalidated stages.
+        """Stage-wise incremental Lean-4-checked equivalence verification with explicit
+        separation of trust boundaries:
 
         `verify_evidence_mode`:
-          - `'revalidate_binding'` (default): fast incremental reuse; strictly revalidates
-            envelope SHA-256, schema/types, live Lean workspace fingerprint, and full
-            `EquivalenceCertificate` cryptographic bindings against live `(ref, cand, model, assump)`.
-          - `'lean_recheck'`: zero cache trust; independently machine-checks every persisted
-            certificate in Lean 4 via `verify_equivalence_certificate` (skipping proof discovery).
+          - `'authoritative'` (default): in-process stages verified by Lean 4 in THIS live
+            process reuse in O(1) (`authoritative=True`); ANY entry loaded from persistent
+            disk is independently replayed in Lean 4 (`verify_equivalence_certificate`,
+            skipping proof search while never trusting disk verdicts or unkeyed hashes).
+          - `'lean_recheck'`: zero cache trust — independently replays EVERY cached stage
+            certificate in Lean 4 (`authoritative=True`).
+          - `'trusted_local_cache'` (alias `'revalidate_binding'`): opt-in fast local
+            performance cache requiring a valid keyed HMAC-SHA256 under the local workspace
+            secret key (rejects unkeyed SHA-256 forgeries and foreign caches); marks disk
+            hits explicitly as `authoritative=False, trust_boundary='trusted_local_hmac_cache'`.
         """
-        if verify_evidence_mode not in ("revalidate_binding", "lean_recheck"):
+        if verify_evidence_mode not in ("authoritative", "lean_recheck", "trusted_local_cache", "revalidate_binding"):
             raise ValueError(f"Unsupported verify_evidence_mode: {verify_evidence_mode!r}")
 
         t0 = time.perf_counter()
@@ -1131,14 +1245,19 @@ class IncrementalEngine:
                     arithmetic_model=am,
                     assumptions=assump,
                     verify_evidence_mode=verify_evidence_mode,
+                    in_process_verified=(ckey in self._in_process_verified_keys),
+                    hmac_key=self._hmac_key,
                     lean_dir=lean_dir,
                 )
                 if valid_ev is not None:
+                    if valid_ev.authoritative:
+                        self._in_process_verified_keys.add(ckey)
                     hit_idx.append(rs.stage_index)
                     results[rs.stage_index] = valid_ev
                     continue
                 # Cache entry failed strict validation -> evict & recompute!
                 self._verify_cache.pop(ckey, None)
+                self._in_process_verified_keys.discard(ckey)
                 msg = f"cache_rejected:stage_{rs.stage_index}:{rej_reason}"
                 reasons.append(msg)
                 self.rejected_cache_entries.append(msg)
@@ -1166,6 +1285,7 @@ class IncrementalEngine:
                 from_cache=False,
                 error=eq_res.error,
                 trust_boundary="lean_machine_checked" if eq_res.ok else "rejected",
+                authoritative=bool(eq_res.ok),
             )
             # ONLY persist authenticated positive Lean-verified certificates!
             rec: Optional[Dict[str, Any]] = None
@@ -1174,6 +1294,7 @@ class IncrementalEngine:
                     cache_key=ckey,
                     lean_env_fingerprint=lean_env_fp,
                     cert=eq_res.certificate,
+                    hmac_key=self._hmac_key,
                 )
             return idx, ckey, ev, rec
 
@@ -1183,6 +1304,7 @@ class IncrementalEngine:
             results[idx] = ev
             if rec is not None:
                 self._lru_put(self._verify_cache, ckey, rec)
+                self._in_process_verified_keys.add(ckey)
                 dirty_disk = True
         elif len(miss_jobs) > 1:
             with ThreadPoolExecutor(max_workers=min(max_workers, len(miss_jobs))) as pool:
@@ -1190,6 +1312,7 @@ class IncrementalEngine:
                     results[idx] = ev
                     if rec is not None:
                         self._lru_put(self._verify_cache, ckey, rec)
+                        self._in_process_verified_keys.add(ckey)
                         dirty_disk = True
 
         if dirty_disk:
@@ -1197,6 +1320,7 @@ class IncrementalEngine:
 
         ordered = tuple(results[i] for i in range(len(ref_stages)))
         all_ok = all(ev.ok for ev in ordered)
+        all_auth = all(ev.authoritative for ev in ordered) if ordered else False
         overall_status = eq.EquivalenceStatus.PROVED.value if all_ok else (
             next((ev.status for ev in ordered if not ev.ok), eq.EquivalenceStatus.UNKNOWN.value)
         )
@@ -1217,6 +1341,7 @@ class IncrementalEngine:
             status=overall_status,
             composition=comp,
             used_whole_program_fallback=False,
+            authoritative=all_auth,
         )
 
 
@@ -1266,5 +1391,6 @@ __all__ = [
     "IncrementalCompileResult",
     "StageEquivEvidence",
     "IncrementalVerifyResult",
+    "verify_external_evidence",
     "IncrementalEngine",
 ]

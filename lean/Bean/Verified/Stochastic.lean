@@ -352,14 +352,60 @@ structure SparseEstimatorCertificate where
   fpImplErrorUlp  : Nat              -- explicit separate FP implementation rounding budget
   deriving Repr
 
+/-- Weighted estimator values computed directly from the certificate's `claimedWeights`:
+    `w_i * v_i` (0 if `v_i = 0`). -/
+def claimedWeightedVals (vals weights : List RatQ) : List RatQ :=
+  (vals.zip weights).map fun (v, w) =>
+    if v.num == 0 then ratZero else ratMul v w
+
 def checkClaimedWeights (probs vals weights : List RatQ) : Bool :=
   (probs.length == weights.length) &&
   ((probs.zip vals).zip weights).all fun ((p, v), w) =>
     if v.num == 0 then w.den > 0
     else ratEqBool (ratMul p w) ratOne
 
+private theorem ratMul_assoc_eq_one_cancel (p v w : RatQ)
+    (hpw : ratEq (ratMul p w) ratOne) :
+    ratEq (ratMul p (ratMul v w)) v := by
+  unfold ratEq ratMul ratOne at *
+  simp only [Int.natCast_mul, Int.ofNat_one, Int.mul_one] at *
+  calc p.num * (v.num * w.num) * ↑v.den
+    _ = (p.num * w.num) * (v.num * ↑v.den) := by ac_rfl
+    _ = (↑p.den * ↑w.den) * (v.num * ↑v.den) := by
+          have h1 : p.num * w.num = ↑p.den * ↑w.den := by omega
+          rw [h1]
+    _ = v.num * (↑p.den * (↑v.den * ↑w.den)) := by ac_rfl
+
+/-- Unbiasedness proved directly for the certificate's `claimedWeights`! -/
+theorem claimedWeighted_unbiased :
+    ∀ (probs vals weights : List RatQ),
+      probs.length = vals.length →
+      probs.length = weights.length →
+      (∀ p v w, ((p, v), w) ∈ (probs.zip vals).zip weights →
+        ratValid p ∧ ratValid v ∧ (v.num ≠ 0 → ratEq (ratMul p w) ratOne)) →
+      ratEq (expectation probs (claimedWeightedVals vals weights)) (sumRat vals)
+  | [], [], [], _, _, _ => ratEq_refl ratZero
+  | p :: ps, v :: vs, w :: ws, hLen1, hLen2, hAll => by
+    simp only [expectation, claimedWeightedVals, List.zip_cons_cons, List.map_cons, sumRat]
+    have hHead := hAll p v w (List.mem_cons_self ..)
+    have hTail := claimedWeighted_unbiased ps vs ws (Nat.succ.inj hLen1) (Nat.succ.inj hLen2)
+      (fun p' v' w' hm => hAll p' v' w' (List.mem_cons_of_mem _ hm))
+    have hTerm : ratEq (ratMul p (if v.num == 0 then ratZero else ratMul v w)) v := by
+      by_cases hv0 : v.num = 0
+      · have hb : (v.num == 0) = true := beq_iff_eq.mpr hv0
+        simp only [hb, ↓reduceIte]
+        exact ratMul_zero_eq p v hv0
+      · have hb : (v.num == 0) = false := beq_false_of_ne hv0
+        simp only [hb, Bool.false_eq_true, ↓reduceIte]
+        exact ratMul_assoc_eq_one_cancel p v w (hHead.2.2 hv0)
+    exact ratAdd_congr hTerm hTail
+  | [], _ :: _, _, hLen1, _, _ => by simp at hLen1
+  | _ :: _, [], _, hLen1, _, _ => by simp at hLen1
+  | _ :: _, _ :: _, [], _, hLen2, _ => by simp at hLen2
+
 def validateSparseEstimatorCert (cert : SparseEstimatorCertificate) : Bool :=
   (cert.numSamples > 0) &&
+  !cert.streams.isEmpty &&
   (match cert.kind with
    | .horvitzThompson =>
        !cert.probs.isEmpty &&
@@ -372,16 +418,39 @@ def validateSparseEstimatorCert (cert : SparseEstimatorCertificate) : Bool :=
 theorem validateSparseEstimatorCert_sound (cert : SparseEstimatorCertificate)
     (h : validateSparseEstimatorCert cert = true) :
     cert.numSamples > 0 ∧
+    cert.streams ≠ [] ∧
     cert.streams.Nodup ∧
     ratEq (expectation cert.probs (importanceEstimatorVals cert.probs cert.values))
           (sumRat cert.values) ∧
+    ratEq (expectation cert.probs (claimedWeightedVals cert.values cert.claimedWeights))
+          (sumRat cert.values) ∧
     (cert.kind ≠ .horvitzThompson → ratEq (sumRat cert.probs) ratOne) := by
   unfold validateSparseEstimatorCert at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  rcases h with ⟨⟨⟨⟨hS, hDist⟩, hSup⟩, _⟩, hInd⟩
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+  rcases h with ⟨⟨⟨⟨⟨hS, hStNe⟩, hDist⟩, hSup⟩, hWt⟩, hInd⟩
+  have hStreamsNonEmpty : cert.streams ≠ [] := by
+    intro heq; rw [heq] at hStNe; cases hStNe
   have ⟨hLen, hCov⟩ := checkSupportCovers_sound cert.probs cert.values hSup
-  refine ⟨hS, checkStreamsIndependent_sound cert.streams hInd,
-          importanceSampling_unbiased cert.probs cert.values hLen hCov, ?_⟩
+  unfold checkClaimedWeights at hWt
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hWt
+  rcases hWt with ⟨hWLen, hWAll⟩
+  have hClaimedUnbiased :
+      ratEq (expectation cert.probs (claimedWeightedVals cert.values cert.claimedWeights))
+            (sumRat cert.values) := by
+    apply claimedWeighted_unbiased cert.probs cert.values cert.claimedWeights hLen hWLen
+    intro p v w hmem
+    have hPV : (p, v) ∈ cert.probs.zip cert.values := List.of_mem_zip hmem |>.1
+    have hSupPV := hCov p v hPV
+    have hWItem := hWAll ((p, v), w) hmem
+    refine ⟨hSupPV.1, hSupPV.2.1, ?_⟩
+    intro hvnz
+    simp only [hvnz, ↓reduceIte] at hWItem
+    unfold ratEqBool at hWItem
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hWItem
+    exact hWItem.2
+  refine ⟨hS, hStreamsNonEmpty, checkStreamsIndependent_sound cert.streams hInd,
+          importanceSampling_unbiased cert.probs cert.values hLen hCov,
+          hClaimedUnbiased, ?_⟩
   intro hNotHT
   cases hk : cert.kind with
   | horvitzThompson => exact absurd hk hNotHT
