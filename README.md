@@ -185,7 +185,7 @@ See [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md) for the machine
 
 ## Bean v0.6 — Expressive Algorithmic Discovery, Verification & Scaling
 
-Bean v0.6 expands the class of algorithms that evolution can express, compile, and formally verify (see [`docs/V06_IMPLEMENTATION.md`](docs/V06_IMPLEMENTATION.md) and [`docs/V06_REPORT.md`](docs/V06_REPORT.md)):
+Bean v0.6 expands the class of algorithms that evolution can express, compile, and formally verify (see [`docs/V06_IMPLEMENTATION.md`](docs/V06_IMPLEMENTATION.md), [`docs/V06_REPORT.md`](docs/V06_REPORT.md), and the adversarial soundness audit in [`docs/V06_SOUNDNESS_AUDIT.md`](docs/V06_SOUNDNESS_AUDIT.md)):
 
 - **Split-K & Packed FP4 Regression Hardening** (`src/bean_lower.py`, `src/bean_emit.py`, `src/bean_fp4.py`, `runtime/bean_run_cuda.cu`): overflow-safe `u64` split-K batch indexing, `grid.z <= 65535` launch validation & safe fallback, explicit `relaxed_reassoc` atomic FP contracts, and odd-length `pack_e2m1_stream`/`unpack_e2m1_stream`.
 - **First-Class Computational Sparsity** ([`src/bean_sparse.py`](src/bean_sparse.py), [`lean/Bean/Verified/SparseComp.lean`](lean/Bean/Verified/SparseComp.lean)): composable, evolvable sparsity that physically eliminates loads and FLOPs (dynamic block-sparse TC-MMA GEMM, block-indirect KV attention, hierarchical sparsity, stream compaction, gather/scatter, expert routing, bounded early exit, adaptive precision, and sparse backward).
