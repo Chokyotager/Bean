@@ -183,6 +183,18 @@ python3 src/beanc.py schema examples/fused_swiglu_linear.bean --target rocm
 
 See [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md) for the machine-checked Lean 4 `strict_v1` verification coverage (pinned to [`lean/lean-toolchain`](lean/lean-toolchain)), adversarial mutation tests, and trusted computing boundary.
 
+## Bean v0.6 — Expressive Algorithmic Discovery, Verification & Scaling
+
+Bean v0.6 expands the class of algorithms that evolution can express, compile, and formally verify (see [`docs/V06_IMPLEMENTATION.md`](docs/V06_IMPLEMENTATION.md) and [`docs/V06_REPORT.md`](docs/V06_REPORT.md)):
+
+- **Split-K & Packed FP4 Regression Hardening** (`src/bean_lower.py`, `src/bean_emit.py`, `src/bean_fp4.py`, `runtime/bean_run_cuda.cu`): overflow-safe `u64` split-K batch indexing, `grid.z <= 65535` launch validation & safe fallback, explicit `relaxed_reassoc` atomic FP contracts, and odd-length `pack_e2m1_stream`/`unpack_e2m1_stream`.
+- **First-Class Computational Sparsity** ([`src/bean_sparse.py`](src/bean_sparse.py), [`lean/Bean/Verified/SparseComp.lean`](lean/Bean/Verified/SparseComp.lean)): composable, evolvable sparsity that physically eliminates loads and FLOPs (dynamic block-sparse TC-MMA GEMM, block-indirect KV attention, hierarchical sparsity, stream compaction, gather/scatter, expert routing, bounded early exit, adaptive precision, and sparse backward).
+- **Stochastic Computation & Estimator Contracts** ([`src/bean_stochastic.py`](src/bean_stochastic.py), [`lean/Bean/Verified/Stochastic.lean`](lean/Bean/Verified/Stochastic.lean)): counter-based RNG, independent random streams, sampling with/without replacement, importance sampling, Horvitz-Thompson, stratified, control variates, antithetic variates, randomized forward/backward kernels, and exact-rational Lean 4 unbiasedness certificates.
+- **Evolvable Numerical Representations** ([`src/bean_numrepr.py`](src/bean_numrepr.py), [`lean/Bean/Verified/NumRepr.lean`](lean/Bean/Verified/NumRepr.lean)): unified `NumReprSpec` covering arbitrary bit widths (`1..16`), packed `u32` storage contracts, groupwise affine (`bfe` direct int-domain Bean kernel), nonstandard 5-bit sign-logarithmic direct exponent-addition arithmetic, 2b codebook + 2b residual + FP32 outlier channels, and hierarchical mixed-precision blocks.
+- **Symbolic Computational Cost Algebra** ([`src/bean_cost.py`](src/bean_cost.py), [`lean/Bean/Verified/CostAlgebra.lean`](lean/Bean/Verified/CostAlgebra.lean)): GPU-free multivariate polynomial cost analysis across `ABSTRACT_LOGICAL`, `LOWERED_IR`, `ESTIMATED_PHYSICAL`, and `MEASURED_HARDWARE` layers, plus joint Lean 4 certificates proving both equivalence and strict symbolic op reduction for all positive dimensions.
+- **Automatic Vocabulary Expansion** ([`src/bean_vocab.py`](src/bean_vocab.py)): alpha-canonical repeated subgraph mining, typed `.gbean v2`/`.cbean`-compatible capsule synthesis, Lean-certified semantic deduplication, complexity-aware pruning, cross-problem transplantation, and hierarchical mutation/crossover.
+- **Incremental Compilation & Verification** ([`src/bean_incremental.py`](src/bean_incremental.py)): content-addressed per-stage typechecking, partial lowering/CUDA codegen, batched parallel Lean 4 verification, persistent caching, and strict dependency-aware invalidation across assumptions, arithmetic models, layouts, bindings, schedules, and compiler/verifier versions.
+
 ## Licence
 
 MIT License — Copyright (c) 2026 Hilbert Lam. See [`LICENSE`](LICENSE).
