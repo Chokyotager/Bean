@@ -75,6 +75,7 @@ py-modules = [
     "bean_bundle",
     "bean_cbean",
     "bean_cert_opt",
+    "bean_compose",
     "bean_cost",
     "bean_cuda_vm",
     "bean_emit",
