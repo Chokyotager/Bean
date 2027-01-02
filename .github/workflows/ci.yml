@@ -376,6 +376,7 @@ jobs:
               python3 tests/test_v07_m2_m3_reflect_ext.py
               python3 tests/test_v07_m4_m5_selfhost_bootstrap.py
               python3 tests/test_v07_m6_m7_m8.py
+              python3 tests/test_v07_m9_acceptance_and_adversarial.py
               ;;
           esac
 

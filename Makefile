@@ -4,7 +4,7 @@ CXX   ?= g++
 ARCH  ?= native
 BUILD := build
 
-.PHONY: all lean_core runtime runtime_rocm compile test test_v06 clean
+.PHONY: all lean_core runtime runtime_rocm compile test test_v06 test_v07 clean
 
 all: lean_core runtime compile test
 
@@ -133,6 +133,7 @@ test: runtime lean_core
 	python3 tests/test_v07_m2_m3_reflect_ext.py
 	python3 tests/test_v07_m4_m5_selfhost_bootstrap.py
 	python3 tests/test_v07_m6_m7_m8.py
+	python3 tests/test_v07_m9_acceptance_and_adversarial.py
 
 test_v06: lean_core
 	python3 scripts/ci_lean_axiom_audit.py
@@ -156,6 +157,9 @@ test_v06: lean_core
 	python3 tests/test_v06_e5_composable_interfaces.py
 	python3 tests/test_v06_e7_compositional_acceptance.py
 	python3 tests/test_v06_release_falsification.py
+
+test_v07: runtime lean_core
+	python3 scripts/ci_lean_axiom_audit.py
 	python3 tests/test_v07_m0_foundations.py
 	python3 tests/test_v07_m71_exec_and_launch.py
 	python3 tests/test_v07_m1_abstraction.py
@@ -165,6 +169,7 @@ test_v06: lean_core
 	python3 tests/test_v07_m2_m3_reflect_ext.py
 	python3 tests/test_v07_m4_m5_selfhost_bootstrap.py
 	python3 tests/test_v07_m6_m7_m8.py
+	python3 tests/test_v07_m9_acceptance_and_adversarial.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py
