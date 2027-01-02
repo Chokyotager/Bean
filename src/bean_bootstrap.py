@@ -112,12 +112,12 @@ def run_reproducible_bootstrap() -> BootstrapReport:
     with SelfHostedCompiler(stage_label="boot_s1") as comp_s1:
         stage1 = _build_stage_with_compiler(1, comp_s1)
 
-    # Stage 1 outputs build Stage 2 independent compiler instance
-    with SelfHostedCompiler(stage_label="boot_s2") as comp_s2:
+    # Stage 1's ACTUAL emitted C++ sources build Stage 2's native .so compiler kernels!
+    with SelfHostedCompiler(stage_label="boot_s2", emitted_cpp_sources=dict(stage1.kernel_cpp_sources)) as comp_s2:
         stage2 = _build_stage_with_compiler(2, comp_s2)
 
-    # Stage 2 outputs independently build Stage 3 compiler instance
-    with SelfHostedCompiler(stage_label="boot_s3") as comp_s3:
+    # Stage 2's ACTUAL emitted C++ sources build Stage 3's native .so compiler kernels!
+    with SelfHostedCompiler(stage_label="boot_s3", emitted_cpp_sources=dict(stage2.kernel_cpp_sources)) as comp_s3:
         stage3 = _build_stage_with_compiler(3, comp_s3)
 
     # Byte-for-byte comparison of every kernel's emitted C++ source between Stage 2 and Stage 3

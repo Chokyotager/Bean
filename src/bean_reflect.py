@@ -1105,13 +1105,60 @@ def partial_eval_specialize_scalar(
         res: List[Stmt] = []
         for s in stmts:
             if isinstance(s, LetStmt):
-                res.append(LetStmt(list(s.targets), hygienic_substitute(s.rhs, param_name, NumLit(val))))
+                if isinstance(s.rhs, TileFoldExpr):
+                    tf = s.rhs
+                    res.append(
+                        LetStmt(
+                            list(s.targets),
+                            TileFoldExpr(
+                                tf.node_id,
+                                tf.var,
+                                tf.bound,
+                                tf.monoid,
+                                _subst_stmts(tf.body_stmts),
+                                hygienic_substitute(tf.result, param_name, NumLit(val)),
+                            ),
+                        )
+                    )
+                elif isinstance(s.rhs, ScanFoldExpr):
+                    sf = s.rhs
+                    res.append(
+                        LetStmt(
+                            list(s.targets),
+                            ScanFoldExpr(
+                                sf.node_id,
+                                sf.var,
+                                sf.bound,
+                                sf.monoid,
+                                _subst_stmts(sf.body_stmts),
+                                hygienic_substitute(sf.result, param_name, NumLit(val)),
+                                reset_cond=(
+                                    hygienic_substitute(sf.reset_cond, param_name, NumLit(val))
+                                    if sf.reset_cond is not None
+                                    else None
+                                ),
+                                inclusive=sf.inclusive,
+                                reverse=sf.reverse,
+                            ),
+                        )
+                    )
+                else:
+                    res.append(LetStmt(list(s.targets), hygienic_substitute(s.rhs, param_name, NumLit(val))))
             elif isinstance(s, StoreStmt):
                 res.append(StoreStmt(s.node_id, s.target, list(s.indices), hygienic_substitute(s.rhs, param_name, NumLit(val)), is_atomic=s.is_atomic))
             elif isinstance(s, ParStmt):
                 res.append(ParStmt(s.node_id, s.var, s.bound, _subst_stmts(s.body)))
             elif isinstance(s, ForStmt):
                 res.append(ForStmt(s.node_id, s.var, s.bound, _subst_stmts(s.body)))
+            elif isinstance(s, IfStmt):
+                res.append(
+                    IfStmt(
+                        s.node_id,
+                        hygienic_substitute(s.cond, param_name, NumLit(val)),
+                        _subst_stmts(s.then_body),
+                        _subst_stmts(s.else_body),
+                    )
+                )
             else:
                 res.append(s)
         return res

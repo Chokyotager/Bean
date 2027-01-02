@@ -34,8 +34,8 @@ Stage 3 (SelfHostedCompiler boot_s3)
 ### Verified Fixed-Point Evidence
 - **Command:** `python3 tests/test_v07_m4_m5_selfhost_bootstrap.py`
 - **Result:** `stage1_eq_stage2_byte_identical = True`, `stage2_eq_stage3_byte_identical = True`
-- **Deterministic Bundle SHA-256:** `6bd683d7434af568...`
-- **Measured Bootstrap Wall Time:** `3,201 ms` (cold C++ compile) / `440.3 ms` (warm cache)
+- **Deterministic Bundle SHA-256:** `838be66013b7305f...`
+- **Measured Bootstrap Wall Time:** `2,269 ms` (chained Stage 1→2→3 emitted-C++ `.so` compilation & execution)
 
 ---
 

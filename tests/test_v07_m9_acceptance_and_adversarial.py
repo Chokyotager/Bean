@@ -386,10 +386,91 @@ def test_all_16_adversarial_categories() -> None:
     print("  [PASS] All 16 adversarial threat categories verified fail-closed!")
 
 
+def test_self_audit_regressions() -> None:
+    """Permanent regressions for all 5 bugs caught during pre-push adversarial self-audit."""
+    from bean_reflect import partial_eval_specialize_scalar
+
+    # 1. Total decoding across ALL GenomeV3 base x AD/META combinations (including non-differentiable Max/Scan/Scatter)
+    base_genes = [
+        V3Gene("HO_CLOSURE", (("alpha_idx", 0), ("beta_idx", 1), ("op", "+"), ("rank", 1))),
+        V3Gene("ALG_REDUCE", (("monoid", "Sum"),)),
+        V3Gene("ALG_SEMIRING_MATMUL", (("semiring", "TropicalMinPlus"),)),
+        V3Gene("TENSOR_EINSUM", (("equation", "bhtd,bhsd->bhts"),)),
+        V3Gene("TENSOR_GATHER", ()),
+        V3Gene("TENSOR_SCATTER_ADD", ()),
+        V3Gene("STATE_LINEAR_REC", ()),
+    ]
+    tx_genes = [V3Gene("AD_VJP", ()), V3Gene("AD_JVP", ()), V3Gene("AD_HVP", ()), V3Gene("META_PASS", (("ops", ["const_fold"]),))]
+    for bg in base_genes:
+        for tg in tx_genes:
+            dec = decode_genome_v3(GenomeV3("audit_combo", (bg, tg)))
+            assert dec.program is not None
+
+    # 2. partial_eval_specialize_scalar inside TileFoldExpr
+    src_tf = (
+        "bean pe_tf(X: f32[M, N], alpha: f32) -> (Y: f32[M]) {\n"
+        "  par m in 0..M {\n"
+        "    let s = tile_fold n in 0..N using Sum { X[m, n] * alpha }\n"
+        "    Y[m] := s\n"
+        "  }\n"
+        "}\n"
+    )
+    sp_tf = partial_eval_specialize_scalar(src_tf, "alpha", StagedValue(StageLevel.COMPILE_TIME, 2.0))
+    with bean_exec.compile(sp_tf, target="cpu").load() as h:
+        assert h.execute({"X": [1.0, 2.0, 3.0, 4.0]}, dims={"M": 2, "N": 2}).outputs["Y"] == [6.0, 14.0]
+
+    # 3. SelfHostedCompiler lexer preserves floats (3.14, 1e-5), ranges (0..N), and skips // comments
+    with SelfHostedCompiler(stage_label="audit_lex") as sh:
+        toks = [t for _, t in sh.tokenize_with_bean_kernel("// comment\nbean f(X: f32[N]) -> (Y: f32[N]) { par i in 0..N { Y[i] := X[i] * 3.14 + 1e-5 } }")]
+        assert "3.14" in toks and "1e-5" in toks and ".." in toks and "comment" not in toks
+
+    # 4. Chained 4-stage bootstrap (Stage 2/3 built directly from prior stage's emitted C++)
+    br = run_reproducible_bootstrap()
+    assert br.stage2_eq_stage3_byte_identical and br.stage1_eq_stage2_byte_identical
+
+    # 5. NativeCudaGraphStateFlowHandle preserves persistent state (warmup MUST NOT mutate state!)
+    try:
+        import torch
+        has_cuda = torch.cuda.is_available()
+    except Exception:
+        has_cuda = False
+    if has_cuda:
+        from bean_stateflow import NativeCudaGraphStateFlowHandle
+        p_inc = "bean inc(W: f32[D], DX: f32[D]) -> (W_next: f32[D]) { par i in 0..D { W_next[i] := W[i] + DX[i] } }"
+        g = StateFlowGraph(
+            name="audit_cg_state",
+            buffers=(
+                ArenaBufferSpec("DX", "f32", ("D",), role="input"),
+                ArenaBufferSpec("W", "f32", ("D",), role="state"),
+                ArenaBufferSpec("W_tmp", "f32", ("D",), role="workspace"),
+                ArenaBufferSpec("W_out", "f32", ("D",), role="output"),
+            ),
+            body=(
+                ForLoopNode("l", 3, (
+                    KernelStageNode("inc", p_inc, (("W", "W"), ("DX", "DX"), ("W_next", "W_tmp"))),
+                    BufferCopyNode("c", "W_tmp", "W"),
+                )),
+                BufferCopyNode("o", "W", "W_out"),
+            ),
+            dim_args=("D",),
+        )
+        with compile_stateflow_cpu(g, {"D": 4}) as h_cpu:
+            out_cpu, _ = h_cpu.execute({"DX": [1.0, 2.0, 3.0, 4.0]})
+        with NativeCudaGraphStateFlowHandle(g, {"D": 4}, use_cuda_graph=True) as h_cu:
+            out_cu, _ = h_cu.execute({"DX": [1.0, 2.0, 3.0, 4.0]})
+            assert out_cu["W_out"] == out_cpu["W_out"], f"Warmup corrupted state: {out_cu['W_out']} vs {out_cpu['W_out']}"
+            # Second replay accumulates cleanly to 2x!
+            out_cu2, _ = h_cu.execute({"DX": [1.0, 2.0, 3.0, 4.0]})
+            assert out_cu2["W_out"] == [6.0, 12.0, 18.0, 24.0]
+
+    print("  [PASS] All 5 pre-push self-audit regressions verified!")
+
+
 if __name__ == "__main__":
     print("=== Bean v0.7 M9: End-to-End Acceptance & 16-Category Adversarial Validation ===")
     test_defining_v07_demonstration()
     test_scenario_12_evolutionary_pass_discovery_on_heldout()
     test_remaining_acceptance_scenarios_sparse_moe_and_external_consumer()
     test_all_16_adversarial_categories()
+    test_self_audit_regressions()
     print("ALL M9 ACCEPTANCE & ADVERSARIAL TESTS PASSED!")

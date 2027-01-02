@@ -590,6 +590,27 @@ class NativeCudaGraphStateFlowHandle:
 
         _run(self.graph.body)
 
+    def set_buffer(self, name: str, values: Sequence[float]) -> None:
+        if self._released:
+            raise BeanStateFlowError("CUDA StateFlow handle has been released")
+        if name not in self._dev_bufs:
+            raise BeanStateFlowError(f"Unknown device buffer {name!r}")
+        torch = self._torch
+        t = values if isinstance(values, torch.Tensor) else torch.tensor(values, dtype=self._dev_bufs[name].dtype)
+        self._dev_bufs[name].copy_(t.reshape(self._dev_bufs[name].shape).to(device="cuda"))
+
+    def get_buffer(self, name: str) -> List[float]:
+        if self._released:
+            raise BeanStateFlowError("CUDA StateFlow handle has been released")
+        return self._dev_bufs[name].detach().cpu().reshape(-1).tolist()
+
+    def reset_state(self) -> None:
+        if self._released:
+            raise BeanStateFlowError("CUDA StateFlow handle has been released")
+        for b in self.graph.buffers:
+            if b.role in ("state", "workspace"):
+                self._dev_bufs[b.name].zero_()
+
     def execute(self, inputs: Mapping[str, Any]) -> Tuple[Dict[str, List[float]], float]:
         if self._released:
             raise BeanStateFlowError("CUDA StateFlow handle has been released")
@@ -603,13 +624,21 @@ class NativeCudaGraphStateFlowHandle:
         sc_sig = tuple(sorted(sc_vals.items()))
 
         if self._use_cuda_graph and (not self.cuda_graph_captured or self._captured_scalars != sc_sig):
-            # Warmup run on side stream, then capture CUDA Graph!
+            # Snapshot persistent state & workspace buffers BEFORE warmup so warmup NEVER mutates user state!
+            saved_state_bufs = {
+                b.name: self._dev_bufs[b.name].clone()
+                for b in self.graph.buffers
+                if b.role in ("state", "workspace")
+            }
+            # Warmup run on side stream to initialize CUDA allocator/context cleanly
             torch.cuda.synchronize()
             with torch.cuda.stream(self._stream):
                 self._enqueue_plan(sc_vals, int(self._stream.cuda_stream))
             self._stream.synchronize()
 
-            # Re-copy inputs before capture so graph replay sees clean initial inputs
+            # Restore exact pre-call state & inputs BEFORE CUDA Graph capture!
+            for bname, snap_t in saved_state_bufs.items():
+                self._dev_bufs[bname].copy_(snap_t)
             for b in self.graph.buffers:
                 if b.role == "input":
                     src = inputs[b.name]

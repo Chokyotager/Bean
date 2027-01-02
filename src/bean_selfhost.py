@@ -365,19 +365,79 @@ class SelfHostCompileOutput:
 class SelfHostedCompiler:
     """Self-hosted Bean compiler executing its own compiled `.bean` compiler kernels natively!"""
 
-    def __init__(self, *, stage_label: str = "stage1") -> None:
+    def __init__(
+        self,
+        *,
+        stage_label: str = "stage1",
+        emitted_cpp_sources: Optional[Mapping[str, str]] = None,
+    ) -> None:
         self.stage_label = stage_label
         self._handles: Dict[str, Any] = {}
         self._artifacts: Dict[str, Any] = {}
-        for name, src in SELFHOST_KERNEL_SOURCES.items():
-            art = bean_exec.compile(src, target="cpu", fn_name=f"{stage_label}_{name}")
-            self._artifacts[name] = art
-            self._handles[name] = art.load()
+        self._boot_tmp: Optional[Any] = None
+
+        if emitted_cpp_sources is None:
+            # Stage 0 -> Stage 1: build self-hosted .bean kernels via trusted host compiler
+            for name, src in SELFHOST_KERNEL_SOURCES.items():
+                art = bean_exec.compile(src, target="cpu", fn_name=f"bean_sh_{name}")
+                self._artifacts[name] = art
+                self._handles[name] = art.load()
+        else:
+            # Stage N (N >= 2): compile and load the ACTUAL C++ emitted by Stage N-1!
+            import subprocess, tempfile
+            from pathlib import Path
+            from bean_cpu_runner import CpuCompileResult, CpuKernelHandle, _build_arg_abi, get_default_cpu_engine, probe_cpu_environment
+            from bean_lower import lower_typed_program
+            from bean_sched import derive_schedule_schema
+
+            env = probe_cpu_environment()
+            if not env.available:
+                raise BeanCompileError(f"C++ compiler unavailable for bootstrap stage {stage_label}: {env.detail}")
+            td = tempfile.TemporaryDirectory(prefix=f"bean_boot_{stage_label}_")
+            self._boot_tmp = td
+            eng = get_default_cpu_engine()
+            for name, src in SELFHOST_KERNEL_SOURCES.items():
+                if name not in emitted_cpp_sources:
+                    raise BeanCompileError(f"Bootstrap stage {stage_label} missing emitted C++ for {name!r}")
+                cpp_src = emitted_cpp_sources[name]
+                fn_name = f"bean_sh_{name}"
+                cpp_path = Path(td.name) / f"{name}.cpp"
+                so_path = Path(td.name) / f"{name}.so"
+                cpp_path.write_text(cpp_src, encoding="utf-8")
+                flags = ["-O3", "-std=c++17", "-shared", "-fPIC"]
+                if env.openmp_supported:
+                    flags.append("-fopenmp")
+                pr = subprocess.run([env.compiler, *flags, str(cpp_path), "-o", str(so_path), "-lm"], capture_output=True, text=True)
+                if pr.returncode != 0:
+                    raise BeanCompileError(f"Bootstrap C++ compile failed for {stage_label}/{name}:\n{pr.stderr}")
+                bp = parse_bean_source(src)
+                tp = typecheck_program(bp)
+                sc = derive_schedule_schema(tp, "cpu")
+                qv = sc.default_vector()
+                km = lower_typed_program(tp, "cpu", sc.unpack(qv), qv)
+                abi = _build_arg_abi(km, fn_name)
+                cr = CpuCompileResult(
+                    artifact_key=hashlib.sha256(cpp_src.encode("utf-8")).hexdigest()[:32],
+                    fn_name=fn_name,
+                    so_path=str(so_path),
+                    cpp_source=cpp_src,
+                    km=km,
+                    abi=abi,
+                    launch=km.launch,
+                    from_cache=False,
+                    compile_ms=0.0,
+                    compiler_id=env.compiler_version,
+                    openmp_enabled=env.openmp_supported,
+                )
+                self._handles[name] = CpuKernelHandle(cr, eng)
 
     def close(self) -> None:
         for h in self._handles.values():
             h.release()
         self._handles.clear()
+        if self._boot_tmp is not None:
+            self._boot_tmp.cleanup()
+            self._boot_tmp = None
 
     def __enter__(self) -> "SelfHostedCompiler":
         return self
@@ -402,10 +462,33 @@ class SelfHostedCompiler:
             if k in (TOK_WS, TOK_NEWLINE):
                 i += 1
                 continue
+            # Skip // line comments cleanly
+            if source[i : i + 2] == "//":
+                i += 2
+                while i < L and int(kinds[i]) != TOK_NEWLINE:
+                    i += 1
+                continue
             j = i + 1
-            if k in (TOK_ALPHA, TOK_DIGIT):
+            if k == TOK_ALPHA:
                 while j < L and int(starts[j]) == 0 and int(kinds[j]) in (TOK_ALPHA, TOK_DIGIT):
                     j += 1
+            elif k == TOK_DIGIT:
+                while j < L and int(kinds[j]) == TOK_DIGIT:
+                    j += 1
+                # Merge float decimal fraction `3.14` (but never range `0..N`!)
+                if j + 1 < L and source[j] == "." and int(kinds[j + 1]) == TOK_DIGIT:
+                    j += 1
+                    while j < L and int(kinds[j]) == TOK_DIGIT:
+                        j += 1
+                # Merge scientific exponent `1e-5` / `1e30`
+                if j < L and source[j] in ("e", "E"):
+                    k_exp = j + 1
+                    if k_exp < L and source[k_exp] in ("+", "-"):
+                        k_exp += 1
+                    if k_exp < L and int(kinds[k_exp]) == TOK_DIGIT:
+                        j = k_exp
+                        while j < L and int(kinds[j]) == TOK_DIGIT:
+                            j += 1
             elif k in (TOK_OP, TOK_DELIM) and i + 1 < L and source[i : i + 2] in (":=", "==", "!=", "<=", ">=", "->", "+=", ".."):
                 j = i + 2
             tokens.append((k, source[i:j]))

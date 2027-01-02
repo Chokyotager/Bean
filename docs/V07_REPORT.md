@@ -50,7 +50,7 @@ All measurements taken live on this host (`x86_64` CPU + NVIDIA GeForce RTX 3050
 | Persistent `ComputationalMachine` Throughput | **15,835.6** steps/sec (**126,685** evals/sec) | Exact equivalence across ask/tell/snapshot/restore |
 | Batched GPU VM (`evaluate_candidate_batch`, RTX 3050) | `B=16`: **17,656** cands/s (`0.050 ms` GPU); `B=64`: **31,139** cands/s (`0.049 ms` GPU); `B=256`: **35,104** cands/s (`0.072 ms` GPU) | Single physical GPU launch; `B=1` includes `211.6 ms` cold CUDA init |
 | Authoritative Incremental Lean 4 Verification | `264.9 ms` cold Lean → `1.28 ms` warm in-process (**207x** faster) | Disk-loaded entries always replay in Lean 4 |
-| 4-Stage Reproducible Bootstrap (`Stage 0 → 3`) | `440.3 ms` warm (`3,201 ms` cold) | `Stage2 == Stage3` byte-identical (`sha256=6bd683d7434af568...`) |
+| 4-Stage Reproducible Bootstrap (`Stage 0 → 3`) | `2,269 ms` (chained Stage 1→2→3 emitted-C++ `.so`) | `Stage2 == Stage3` byte-identical (`sha256=838be66013b7305f...`) |
 
 ---
 

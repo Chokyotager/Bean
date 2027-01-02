@@ -139,13 +139,19 @@ class DecodedGenomeV3:
     metaprogram: Optional[BeanMetaprogram]
     active_gene_indices: Tuple[int, ...]
     semantic_sha256: str
+    skipped_genes: Tuple[Tuple[int, str], ...] = ()
 
 
 def decode_genome_v3(genome: GenomeV3) -> DecodedGenomeV3:
-    """Total, deterministic, bounded decoder mapping ANY valid `GenomeV3` to an executable artifact."""
+    """Total, deterministic, bounded decoder mapping ANY valid `GenomeV3` to an executable artifact.
+
+    Preserves total decoding: any transform/AD gene incompatible with the current program state
+    is cleanly treated as an inactive neutral gene (recorded in `skipped_genes`) rather than aborting.
+    """
     cur_prog: Optional[BeanProgram] = None
     cur_meta: Optional[BeanMetaprogram] = None
     active: List[int] = []
+    skipped: List[Tuple[int, str]] = []
 
     for idx, g in enumerate(genome.genes):
         pd = g.pdict()
@@ -195,17 +201,26 @@ def decode_genome_v3(genome: GenomeV3) -> DecodedGenomeV3:
             active.append(idx)
 
         elif g.kind == "AD_VJP" and cur_prog is not None:
-            cur_prog = vjp(cur_prog).backward_program
-            active.append(idx)
+            try:
+                cur_prog = vjp(cur_prog).backward_program
+                active.append(idx)
+            except BeanCompileError as exc:
+                skipped.append((idx, f"AD_VJP neutral: {exc}"))
 
         elif g.kind == "AD_JVP" and cur_prog is not None:
-            cur_prog = jvp(cur_prog).jvp_program
-            active.append(idx)
+            try:
+                cur_prog = jvp(cur_prog).jvp_program
+                active.append(idx)
+            except BeanCompileError as exc:
+                skipped.append((idx, f"AD_JVP neutral: {exc}"))
 
         elif g.kind == "AD_HVP" and cur_prog is not None:
-            _, h_res = hvp(cur_prog)
-            cur_prog = h_res.jvp_program
-            active.append(idx)
+            try:
+                _, h_res = hvp(cur_prog)
+                cur_prog = h_res.jvp_program
+                active.append(idx)
+            except BeanCompileError as exc:
+                skipped.append((idx, f"AD_HVP neutral: {exc}"))
 
         elif g.kind == "META_PASS":
             raw_ops = [str(o) for o in pd.get("ops", ["const_fold"]) if str(o) in VALID_META_OPS]
@@ -214,7 +229,10 @@ def decode_genome_v3(genome: GenomeV3) -> DecodedGenomeV3:
             mp = BeanMetaprogram(f"{genome.name}_mp{idx}", tuple(MetaOp(o) for o in raw_ops))
             cur_meta = mp
             if cur_prog is not None:
-                cur_prog = eval_metaprogram(mp, cur_prog).output_program
+                try:
+                    cur_prog = eval_metaprogram(mp, cur_prog).output_program
+                except BeanCompileError as exc:
+                    skipped.append((idx, f"META_PASS neutral: {exc}"))
             active.append(idx)
 
     # Total decoding guarantee: if no program gene produced a kernel, emit identity elementwise BeanProgram
@@ -231,6 +249,7 @@ def decode_genome_v3(genome: GenomeV3) -> DecodedGenomeV3:
         metaprogram=cur_meta,
         active_gene_indices=tuple(active),
         semantic_sha256=sem_sha,
+        skipped_genes=tuple(skipped),
     )
 
 
