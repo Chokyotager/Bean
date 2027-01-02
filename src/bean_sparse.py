@@ -328,6 +328,40 @@ bean {name}(
 """.strip()
 
 
+def build_hierarchical_sparse_gemm_gpu_bean(
+    *,
+    fine_block: int = 4,
+    name: str = "hier_sparse_gemm_gpu",
+) -> str:
+    """GPU-lowerable two-level hierarchical sparse GEMM: iterates strictly over the compacted
+    active `(coarse_id, fine_id)` pairs `s in 0..NS_ACT`, performing two-level indirection
+    `CoarseBase[CoarseId[s]] + FineOff[CoarseId[s], FineId[s]] * fine_block` so inactive
+    coarse tiles and inactive fine sub-blocks perform ZERO loads and ZERO arithmetic on CUDA!"""
+    fb = int(fine_block)
+    return f"""
+bean {name}(
+    A: f32[M, K],
+    W: f32[N, K],
+    CoarseBase: i32[NC_ACT],
+    FineOff: i32[NC_ACT, NF_ACT],
+    SlotCoarse: i32[NS_ACT],
+    SlotFine: i32[NS_ACT]
+) -> (C: f32[M, N]) {{
+  par m in 0..M {{
+    par n in 0..N {{
+      let total = tile_fold s in 0..NS_ACT using Sum {{
+        let c = clamp_idx(SlotCoarse[s], NC_ACT)
+        let f = clamp_idx(SlotFine[s], NF_ACT)
+        let k0 = clamp_idx(CoarseBase[c] + FineOff[c, f] * {fb}, K)
+        contract(A[m, k0..k0 + {fb}], W[n, k0..k0 + {fb}]^T)
+      }}
+      C[m, n] := total
+    }}
+  }}
+}}
+""".strip()
+
+
 def build_early_exit_sparse_bean(
     *,
     name: str = "early_exit_sparse_accum",
@@ -703,6 +737,7 @@ __all__ = [
     "build_dynamic_block_sparse_gemm_bean",
     "build_block_indirect_sparse_gemm_bean",
     "build_hierarchical_sparse_gemm_bean",
+    "build_hierarchical_sparse_gemm_gpu_bean",
     "build_early_exit_sparse_bean",
     "build_stream_compact_bean",
     "build_sparse_gather_scatter_bean",

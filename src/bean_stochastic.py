@@ -62,6 +62,54 @@ def counter_idx(seed: int, stream_id: int, step: int, bound: int) -> int:
     return min(bound - 1, int(u * bound))
 
 
+def counter_idx_unbiased(seed: int, stream_id: int, step: int, bound: int) -> int:
+    """Exact unbiased counter-based integer draw in `[0, bound)` via 64-bit Lemire rejection
+    sampling — eliminates modulo bias for arbitrary non-power-of-two `bound`!"""
+    if bound <= 0:
+        raise ValueError(f"bound must be positive, got {bound}")
+    if bound == 1:
+        return 0
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    base = _splitmix64((int(seed) & mask64) ^ _splitmix64(int(stream_id) & mask64))
+    threshold = (1 << 64) % bound
+    attempt = 0
+    while True:
+        # Derive independent counter key `(step, attempt)` deterministically
+        key = ((int(step) & mask64) ^ _splitmix64((attempt + 0xA5A5A5A5) & mask64)) & mask64
+        x = _splitmix64(base ^ key)
+        prod = x * bound
+        lo = prod & mask64
+        if lo >= threshold:
+            return prod >> 64
+        attempt += 1
+
+
+def quantization_bias_bound(dist: "DiscreteDistribution", values: Sequence[float]) -> Dict[str, float]:
+    """Quantify the finite-precision float32 probability quantisation discrepancy between
+    the exact rational distribution proved unbiased in `Bean.Verified.Stochastic` and
+    float32 inverse-probability weights `1.0f / float32(p_i)` executed on GPU/CPU."""
+    if len(dist.probs) != len(values):
+        raise ValueError("probs and values length mismatch")
+    exact_sum = sum(float(v) for v in values)
+    f32_expected = 0.0
+    max_weight_rel_err = 0.0
+    for p, v in zip(dist.probs, values):
+        pf = float(p)
+        if pf == 0.0:
+            continue
+        p32 = struct.unpack("<f", struct.pack("<f", pf))[0]
+        inv_p32 = struct.unpack("<f", struct.pack("<f", 1.0 / p32))[0]
+        exact_inv = 1.0 / pf
+        max_weight_rel_err = max(max_weight_rel_err, abs(inv_p32 - exact_inv) / max(abs(exact_inv), 1e-30))
+        f32_expected += pf * (float(v) * inv_p32)
+    return {
+        "exact_target": exact_sum,
+        "f32_weight_expected": f32_expected,
+        "abs_quant_bias": abs(f32_expected - exact_sum),
+        "max_inv_prob_rel_err": max_weight_rel_err,
+    }
+
+
 @dataclass(frozen=True)
 class RandomStream:
     """Explicit counter-based random stream identifier."""
@@ -592,6 +640,8 @@ def certify_sparse_estimator_lean(
 __all__ = [
     "counter_u01",
     "counter_idx",
+    "counter_idx_unbiased",
+    "quantization_bias_bound",
     "RandomStream",
     "check_streams_independent",
     "EstimatorKind",

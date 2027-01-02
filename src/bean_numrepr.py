@@ -794,6 +794,40 @@ def verify_storage_layout_lean(
     return _run_lean_certificate(lean_src, thm, timeout_s=timeout_s, lean_dir=lean_dir)
 
 
+def build_sign_log5_direct_dot_bean(*, name: str = "packed_slog5_direct_dot") -> str:
+    """Emit an executable non-affine 5-bit sign-logarithmic Bean kernel matching
+    `make_5bit_sign_log_spec()` (`log_frac_bits=1`, bias=7 -> `val = (-1)^s * 2^((e - 7)/2)`).
+    Uses `u32` `bfe` bitfield unpacking and DIRECT sign-XOR (`bit_xor`) + exponent-addition
+    multiplication (`(ea + eb - 14) * (ln(2)/2)`) without decoding operands to float first!
+    Packs 6 5-bit codes per `u32` word; lowers cleanly to both CPU and CUDA (`bean_nvrtc`)."""
+    half_ln2 = "0.34657359027997264"
+    return f"""
+bean {name}(
+    A_words: u32[R, NW],
+    B_words: u32[R, NW],
+    ActiveN: i32[N]
+) -> (Out: f32[R]) {{
+  par r in 0..R {{
+    let acc = tile_fold i in 0..N using Sum {{
+      let wi = clamp_idx(i / 6, NW)
+      let bit_off = (i % 6) * 5
+      let ea = bfe(A_words[r, wi], bit_off, 4)
+      let sa = bfe(A_words[r, wi], bit_off + 4, 1)
+      let eb = bfe(B_words[r, wi], bit_off, 4)
+      let sb = bfe(B_words[r, wi], bit_off + 4, 1)
+      let sxor = bit_xor(sa, sb)
+      let nz = (ea > 0) && (eb > 0)
+      let sgn = mask(sxor == 0, 1.0, -1.0)
+      let esum = f32(ea) + f32(eb) - 14.0
+      let mag = exp(esum * {half_ln2})
+      mask(nz, sgn * mag, 0.0)
+    }}
+    Out[r] := acc
+  }}
+}}
+""".strip()
+
+
 __all__ = [
     "EncodingFamily",
     "StorageLayoutContract",
@@ -809,6 +843,7 @@ __all__ = [
     "decode_tensor",
     "direct_encoded_dot",
     "build_packed_bitfield_direct_dot_bean",
+    "build_sign_log5_direct_dot_bean",
     "ReprEvalMetrics",
     "evaluate_representation",
     "mutate_numrepr_spec",
