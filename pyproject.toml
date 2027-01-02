@@ -90,6 +90,7 @@ py-modules = [
     "bean_gbean_v2",
     "bean_grad",
     "bean_hw",
+    "bean_incremental",
     "bean_interp",
     "bean_interval",
     "bean_kir",
