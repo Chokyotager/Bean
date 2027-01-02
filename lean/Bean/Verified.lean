@@ -27,3 +27,4 @@ import Bean.Verified.Stochastic
 import Bean.Verified.NumRepr
 import Bean.Verified.CostAlgebra
 import Bean.Verified.ApproxCert
+import Bean.Verified.Lifetime

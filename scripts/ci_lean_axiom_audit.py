@@ -223,6 +223,14 @@ AUDITED_THEOREMS = [
     "Bean.Verified.ApproxCert.checkSubdividedPolyDiffBound_sound",
     "Bean.Verified.ApproxCert.validateApproxCert_sound",
     "Bean.Verified.ApproxCert.compose_lipschitz_error_sound",
+    # Bean v0.6 Expansion Part 3 Generalised computational lifetimes & reuse theorems (7 theorems)
+    "Bean.Verified.Lifetime.scopeOutlives_refl",
+    "Bean.Verified.Lifetime.scopeOutlives_trans",
+    "Bean.Verified.Lifetime.checkHoistLegal_sound",
+    "Bean.Verified.Lifetime.hoist_invariant_sound",
+    "Bean.Verified.Lifetime.cache_invalidation_sound",
+    "Bean.Verified.Lifetime.incremental_fold_equiv",
+    "Bean.Verified.Lifetime.lifetime_amortized_cost_lt",
 ]
 
 
