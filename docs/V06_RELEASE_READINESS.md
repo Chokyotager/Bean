@@ -1,9 +1,9 @@
 # Bean v0.6 Final Release-Readiness Gate (`docs/V06_RELEASE_READINESS.md`)
 
-> **Status:** FEATURE FROZEN — Final Release Hardening, Independent Falsification & CI Remediation Complete  
-> **Verified Code Commit SHA:** `8c34fa9e00d69af17ae3ce27f16b5193464fc0b3` (docs-only follow-up adds this file; zero code changes after `8c34fa9`)  
-> **Package Version:** `0.5.3` (kept frozen pending explicit approval to bump `0.6.0`, tag, or publish to PyPI)  
-> **GitHub Actions CI Run:** [#33 — `53305284918`](https://github.com/Chokyotager/Bean/actions/runs/53305284918) — **10 / 10 JOBS PASSED**
+> **Status:** RELEASE READY — Bean v0.6.0 Feature-Frozen Release Candidate  
+> **Code Freeze Commit:** `8c34fa9e00d69af17ae3ce27f16b5193464fc0b3` (CI #33 `53305284918`: 10/10 PASS); Docs Gate Commit `e45124fefb397a2a9196598ba093d8ed140eac02` (CI #34 `53306993396`: 10/10 PASS)  
+> **Package Version:** `0.6.0`  
+> **GitHub Actions Pre-Release CI Runs:** [#33 — `53305284918`](https://github.com/Chokyotager/Bean/actions/runs/53305284918) and [#34 — `53306993396`](https://github.com/Chokyotager/Bean/actions/runs/53306993396) — **10 / 10 JOBS PASSED**
 
 ---
 
@@ -96,8 +96,8 @@ Audited via `python3 scripts/ci_lean_axiom_audit.py`:
 ## 4. Clean Wheel & Sdist Installation Evidence
 
 Built from a clean `git archive HEAD` checkout (zero `.lake` caches, zero untracked files) via `setuptools.build_meta`:
-- **Wheel:** `bean_lang-0.5.3-py3-none-any.whl` (`2,036,957 B`, `113` entries — all **59/59** `py-modules`, all **37** Lean files + Lake/toolchain metadata, all runtime `.cu`/`.cpp`/`.py` resources, **0** `.lake`/`.olean` leaks).
-- **Sdist:** `bean_lang-0.5.3.tar.gz` (`2,653,587 B`, `210` entries, **0** `.lake`/`.olean` leaks).
+- **Wheel:** `bean_lang-0.6.0-py3-none-any.whl` (all **59/59** `py-modules`, all **37** Lean files + Lake/toolchain metadata, all runtime `.cu`/`.cpp`/`.py` resources, **0** `.lake`/`.olean` leaks).
+- **Sdist:** `bean_lang-0.6.0.tar.gz` (**0** `.lake`/`.olean` leaks).
 - **Isolated Venv Validation Outside `/data/a/Bean`** (with `PYTHONPATH` and `BEAN_LEAN_DIR` unset):
   - Both **wheel** and **sdist** installed cleanly with `--no-deps`.
   - All 16 v0.6 public modules imported strictly from `site-packages` (zero repo path leakage).
@@ -130,7 +130,7 @@ Verified on physical **NVIDIA GeForce RTX 3050 (`sm_86`, CUDA 12.4, PyTorch `2.6
 2. **Surface `.bean` Grammar Scope:** Approximation contracts (`bean_approx`) and lifetime graphs (`bean_lifetime`) compose parsed/type-checked `.bean` stage programs through structured Python/JSON objects without introducing new `.bean` grammar keywords or bumping `.gbean` past version 2.
 3. **DSL Backend Coverage:** Triton, CuTe DSL, and JAX Pallas emitters do not lower `rand_*` stochastic intrinsics, custom `bfe`/`bfi` bitfield representations, or `ApproxSpec` LUT/range-reduction metadata directly (CPU and CUDA are the complete v0.6 backends).
 4. **GitHub Actions Node.js 20 Deprecation Warning:** Standard informational annotations from `actions/checkout@v4` / `actions/cache@v4` / `actions/setup-python@v5` on GitHub-hosted runners (non-failing; can be upgraded to `@v5`/`@v6` post-release).
-5. **Pre-Release Version Freeze:** `pyproject.toml` and `src/beanc.py` remain at `0.5.3` until explicit approval is given to bump to `0.6.0`, tag `v0.6.0`, and publish to PyPI.
+5. **Release Version:** Bumped package and CLI version metadata cleanly from `0.5.3` to `0.6.0` under feature freeze.
 
 ---
 

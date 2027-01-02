@@ -124,11 +124,24 @@ Hardware schedules (`@cuda`, `@rocm`, `@cpu`) are cleanly separated from mathema
 - **Computational Sparsity, Stochastic Estimators & Evolvable Numerical Representations (`bean_sparse`, `bean_stochastic`, `bean_numrepr`)**: Dynamic block-indirect sparsity physically eliminating loads/FLOPs, counter-based reproducible stochastic estimators with Lean-checked exact finite-distribution unbiasedness, and arbitrary bit-width packed representations (`bfe`/`bfi`) executing directly on CPU and CUDA.
 - **Symbolic Cost Algebra, Vocabulary Expansion, Genome Introspection & Composable Interfaces (`bean_cost`, `bean_vocab`, `bean_introspect`, `bean_compose`, `bean_incremental`)**: Fuel-free Lean-checked cost dominance (`beanc cost`), adaptive capsule mining, 10-level identity spectra & executable deduplication preserving neutral diversity (`beanc introspect`), schedule transplantation with automatic repair diagnostics, and authenticated incremental verification (`bean_inc_cache_v2`).
 
-## Usage
+## Installation & Usage
 
-Requires Lean 4 (`lake`), Python 3 (stdlib only), `g++`, and CUDA (`nvcc` + NVRTC) for NVIDIA GPUs or ROCm (`hipcc` + HIPRTC) for AMD GPUs.
+Install `bean-lang` (`0.6.0`, 100% pure Python stdlib core with packaged `lean/` and `runtime/` resources):
 
 ```bash
+pip install bean-lang==0.6.0
+beanc --version   # beanc 0.6.0
+```
+
+Formal verification requires Lean 4 (`lake`); native GPU execution requires CUDA (`nvcc` + NVRTC) for NVIDIA GPUs or ROCm (`hipcc` + HIPRTC) for AMD GPUs; CPU compilation requires `g++`.
+
+```bash
+# Inspect 10-level identity spectrum, symbolic cost algebra, proof-producing transforms, or equivalence:
+beanc introspect examples/flce_fwd.bean --target cpu
+beanc cost examples/flce_fwd.bean --dims BT=64,V=128,D=64
+beanc transforms examples/flce_fwd.bean --model real_algebraic
+beanc equiv ref.bean cand.bean --model real_algebraic
+
 # Build Lean 4 core + verified compiler, CUDA/CPU runtimes + batched CUDA VM, compile examples, and run all test suites:
 make all
 
