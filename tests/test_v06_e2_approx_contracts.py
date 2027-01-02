@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import math
 import random
+import sys
 import unittest
 from fractions import Fraction
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import bean_approx as ap
 from bean_ast import parse_bean_source

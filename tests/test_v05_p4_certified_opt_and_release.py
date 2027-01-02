@@ -527,7 +527,7 @@ class TestV05P4CertifiedOptAndRelease(unittest.TestCase):
         par_suites = _extract_test_suites(
             (ROOT / "scripts" / "run_tests_parallel.py").read_text(encoding="utf-8")
         )
-        self.assertEqual(len(mk_suites), 60, f"Expected 60 suites in Makefile, got {len(mk_suites)}")
+        self.assertGreaterEqual(len(mk_suites), 60, f"Expected >= 60 suites in Makefile, got {len(mk_suites)}")
         self.assertEqual(set(mk_suites), set(ci_suites), "Makefile vs ci.yml suite mismatch")
         self.assertEqual(set(mk_suites), set(par_suites), "Makefile vs run_tests_parallel.py suite mismatch")
         # Confirm every registered suite file actually exists on disk

@@ -8,7 +8,11 @@ invalid hoisting, conflicting mutable aliases).
 from __future__ import annotations
 
 import math
+import sys
 import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import bean_lifetime as lt
 import bean_numrepr as nr

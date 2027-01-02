@@ -11,10 +11,13 @@ import ctypes
 import json
 import math
 import random
+import sys
 import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import bean_approx as ap
 import bean_ast as ast

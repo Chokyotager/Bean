@@ -51,6 +51,20 @@ CPU_LEAN_SUITES: List[str] = [
     "tests/test_v04_p0_footprint.py",
     "tests/test_v04_p2_strict_lean.py",
     "tests/test_v04_p2_evolution.py",
+    "tests/test_p0_packaging_lean_torch_cpp.py",
+    "tests/test_p2_equiv_cert.py",
+    "tests/test_v06_p2_stochastic.py",
+    "tests/test_v06_p3_numrepr.py",
+    "tests/test_v06_p4_cost_algebra.py",
+    "tests/test_v06_p5_vocab_expansion.py",
+    "tests/test_v06_p6_incremental.py",
+    "tests/test_v06_audit_p0_incremental_and_composition.py",
+    "tests/test_v06_audit_p0_cost_depths.py",
+    "tests/test_v06_audit_p0_equiv_soundness.py",
+    "tests/test_v06_e1_semantic_transforms.py",
+    "tests/test_v06_e3_lifetimes.py",
+    "tests/test_v06_e4_introspection.py",
+    "tests/test_v06_e5_composable_interfaces.py",
 ]
 
 # Suites that execute kernels on physical GPUs or run Compute Sanitizer (serialized GPU lane)
@@ -93,6 +107,13 @@ GPU_SUITES: List[str] = [
     "tests/test_v05_cbean_capsule.py",
     "tests/test_v052_compiler_features.py",
     "tests/test_v052_block_indirect_tc.py",
+    "tests/test_p1_nvrtc_throughput.py",
+    "tests/test_v06_p0_splitk_fp4_hardening.py",
+    "tests/test_v06_p1_sparse.py",
+    "tests/test_v06_p7_acceptance.py",
+    "tests/test_v06_audit_p1_stochastic_numrepr_cuda.py",
+    "tests/test_v06_e2_approx_contracts.py",
+    "tests/test_v06_e7_compositional_acceptance.py",
 ]
 
 

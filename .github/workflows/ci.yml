@@ -346,6 +346,7 @@ jobs:
               python3 tests/test_bean_fuzz.py
               ;;
             v06-soundness)
+              python3 tests/test_p1_nvrtc_throughput.py
               python3 tests/test_p2_equiv_cert.py
               python3 tests/test_v06_p0_splitk_fp4_hardening.py
               python3 tests/test_v06_p1_sparse.py

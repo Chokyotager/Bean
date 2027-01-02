@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import random
+import sys
 import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import bean_ast as ast
 import bean_cbean as cbean
