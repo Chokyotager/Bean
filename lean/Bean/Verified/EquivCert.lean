@@ -220,6 +220,28 @@ inductive RewriteRule where
   | constFoldRat
   deriving DecidableEq, Repr, BEq
 
+/-- Proven conditional ULP error budget for cancellation-free rules under `.fpRefinement`.
+    Returns `none` for ANY rule subject to unbounded IEEE-754 cancellation or overflow/underflow
+    divergence (`addAssoc`, `distrib`, `expAdd/Sub`, `logExp`, `subSelf`, `mulZero`, etc.)! -/
+def ruleFPErrorUlp? (r : RewriteRule) : Option Nat :=
+  match r with
+  -- Provably 0-ULP exact under finite IEEE-754 (no NaN/Inf, no signed-zero obs):
+  | .refl | .normCast | .addrRewrite | .addComm | .mulComm | .maxComm | .minComm
+  | .addZeroR | .addZeroL | .addZeroIntro | .zeroAddIntro | .mulOneR | .mulOneL
+  | .mulOneIntro | .subZeroR | .negNeg | .maxIdem | .minIdem | .cmpFlip
+  | .contractSym | .divOneR | .subToAddNeg | .addNegToSub
+  | .negMulLLR | .negMulLRL | .negMulRLR | .negMulRRL | .negAddLR | .negAddRL => some 0
+  -- Cancellation-free multiplicative / elementary rewrites (conditional on no overflow/subnormal):
+  | .mulAssocLR | .mulAssocRL | .mulDivAssocLR | .mulDivAssocRL
+  | .divToMulInv | .mulInvToDiv | .rsqrtToInvSqrt | .invSqrtToRsqrt => some 2
+  | .sigmoidExpand | .sigmoidFold => some 4
+  -- UNBOUNDED ULP error under IEEE-754 cancellation / overflow -> UNSUPPORTED under fpRefinement!
+  | .addAssocLR | .addAssocRL
+  | .leftDistribLR | .leftDistribRL | .rightDistribLR | .rightDistribRL
+  | .addDivDistribLR | .addDivDistribRL
+  | .subSelfZero | .addNegZero | .mulZeroR | .mulZeroL
+  | .expAddLR | .expAddRL | .expSubLR | .expSubRL | .logExpId | .constFoldRat => none
+
 def rulePermitted (model : EquivArithModel) (assump : EquivAssumptions) (r : RewriteRule) : Bool :=
   match r with
   | .refl | .normCast | .addrRewrite => true
@@ -231,7 +253,7 @@ def rulePermitted (model : EquivArithModel) (assump : EquivAssumptions) (r : Rew
       | .bitwiseIEEE   => false
       | .ieeeFinite    => assump.noNaNOrInf && assump.noSignedZeroObs
       | .realAlgebraic => assump.noNaNOrInf
-      | .fpRefinement  => assump.noNaNOrInf
+      | .fpRefinement  => assump.noNaNOrInf && assump.noSignedZeroObs
   | .addAssocLR | .addAssocRL | .mulAssocLR | .mulAssocRL
   | .leftDistribLR | .leftDistribRL | .rightDistribLR | .rightDistribRL
   | .subToAddNeg | .addNegToSub | .subSelfZero | .addNegZero
@@ -244,62 +266,39 @@ def rulePermitted (model : EquivArithModel) (assump : EquivAssumptions) (r : Rew
       | .bitwiseIEEE   => false
       | .ieeeFinite    => false
       | .realAlgebraic => assump.noNaNOrInf
-      | .fpRefinement  => assump.noNaNOrInf
+      | .fpRefinement  => assump.noNaNOrInf && (ruleFPErrorUlp? r).isSome
 
 def ruleErrorUlpCost (r : RewriteRule) : Nat :=
-  match r with
-  | .refl | .normCast | .addrRewrite | .addComm | .mulComm | .maxComm | .minComm
-  | .addZeroR | .addZeroL | .addZeroIntro | .zeroAddIntro | .mulOneR | .mulOneL
-  | .mulOneIntro | .subZeroR | .negNeg | .maxIdem | .minIdem | .cmpFlip
-  | .contractSym | .divOneR | .subToAddNeg | .addNegToSub
-  | .negMulLLR | .negMulLRL | .negMulRLR | .negMulRRL | .negAddLR | .negAddRL => 0
-  | .addAssocLR | .addAssocRL | .mulAssocLR | .mulAssocRL
-  | .leftDistribLR | .leftDistribRL | .rightDistribLR | .rightDistribRL
-  | .subSelfZero | .addNegZero | .mulZeroR | .mulZeroL
-  | .addDivDistribLR | .addDivDistribRL | .mulDivAssocLR | .mulDivAssocRL
-  | .divToMulInv | .mulInvToDiv | .constFoldRat => 2
-  | .rsqrtToInvSqrt | .invSqrtToRsqrt | .sigmoidExpand | .sigmoidFold
-  | .expAddLR | .expAddRL | .expSubLR | .expSubRL | .logExpId => 4
+  (ruleFPErrorUlp? r).getD 0
 
 def isZeroLit (r : RatLit) : Bool := r == ratZero
 def isOneLit (r : RatLit) : Bool := r == ratOne
 
-/-- Structural totality check: guarantees `evalCanonML` returns `some _` (never drops a faulting subexpr!). -/
-def exprGuaranteedDefinedFuel : Nat → CanonMLExpr → Bool
-  | 0, _ => false
-  | d + 1, e =>
-    match e with
-    | .lit _ | .scalarIn _ | .dimRef _ | .coord _ | .load _ _ | .contract _ _ _ _ | .foldState _ _ _ => true
-    | .unop .toF32 a | .unop .toF16 a | .unop .toBF16 a | .unop .liftLSE a | .unop .stopGrad a =>
-        exprGuaranteedDefinedFuel d a
-    | _ => false
-
-def exprGuaranteedDefined (e : CanonMLExpr) : Bool :=
-  exprGuaranteedDefinedFuel 32 e
-
-theorem exprGuaranteedDefinedFuel_sound {V : Type} (M : ArithModel V) (aenv : AddrValEnv)
-    (env : CanonValEnv V) :
-    ∀ d e, exprGuaranteedDefinedFuel d e = true → ∃ v, evalCanonML M aenv env e = some v
-  | 0, _, h => by simp [exprGuaranteedDefinedFuel] at h
-  | d + 1, e, h => by
-    cases e with
-    | lit r => exact ⟨M.ofRat r, by simp [evalCanonML]⟩
-    | scalarIn nm => exact ⟨env.scalarVal nm, by simp [evalCanonML]⟩
-    | dimRef s => exact ⟨env.dimVal s, by simp [evalCanonML]⟩
-    | coord s => exact ⟨env.coordVal s, by simp [evalCanonML]⟩
-    | load t a => exact ⟨env.loadVal t (evalAddr aenv a), by simp [evalCanonML]⟩
-    | contract l lr r rr => exact ⟨env.contractVal l (evalAddr aenv lr) r (evalAddr aenv rr), by simp [evalCanonML]⟩
-    | foldState f m i => exact ⟨env.foldVal f m i, by simp [evalCanonML]⟩
-    | unop op a =>
-      cases op <;> simp [exprGuaranteedDefinedFuel] at h
-      all_goals
-        simpa [evalCanonML] using exprGuaranteedDefinedFuel_sound M aenv env d a h
-    | _ => simp [exprGuaranteedDefinedFuel] at h
+/-- **Fuel-free** structural totality check: guarantees `evalCanonML` returns `some _`
+    (never drops a faulting subexpression at ANY nesting depth!). -/
+def exprGuaranteedDefined : CanonMLExpr → Bool
+  | .lit _ | .scalarIn _ | .dimRef _ | .coord _ | .load _ _ | .contract _ _ _ _ | .foldState _ _ _ => true
+  | .unop .toF32 a | .unop .toF16 a | .unop .toBF16 a | .unop .liftLSE a | .unop .stopGrad a =>
+      exprGuaranteedDefined a
+  | _ => false
 
 theorem exprGuaranteedDefined_sound {V : Type} (M : ArithModel V) (aenv : AddrValEnv)
-    (env : CanonValEnv V) (e : CanonMLExpr) (h : exprGuaranteedDefined e = true) :
-    ∃ v, evalCanonML M aenv env e = some v :=
-  exprGuaranteedDefinedFuel_sound M aenv env 32 e h
+    (env : CanonValEnv V) :
+    ∀ e, exprGuaranteedDefined e = true → ∃ v, evalCanonML M aenv env e = some v
+  | .lit r, _ => ⟨M.ofRat r, by simp [evalCanonML]⟩
+  | .scalarIn nm, _ => ⟨env.scalarVal nm, by simp [evalCanonML]⟩
+  | .dimRef s, _ => ⟨env.dimVal s, by simp [evalCanonML]⟩
+  | .coord s, _ => ⟨env.coordVal s, by simp [evalCanonML]⟩
+  | .load t a, _ => ⟨env.loadVal t (evalAddr aenv a), by simp [evalCanonML]⟩
+  | .contract l lr r rr, _ => ⟨env.contractVal l (evalAddr aenv lr) r (evalAddr aenv rr), by simp [evalCanonML]⟩
+  | .foldState f m i, _ => ⟨env.foldVal f m i, by simp [evalCanonML]⟩
+  | .unop op a, h => by
+    cases op <;> simp [exprGuaranteedDefined] at h
+    all_goals
+      simpa [evalCanonML] using exprGuaranteedDefined_sound M aenv env a h
+  | .binop _ _ _, h | .cmp _ _ _, h | .logic _ _ _, h | .mask _ _ _, h
+  | .safeIdx _ _ _, h | .absent, h | .localVar _, h | .letExpr _ _, h | .unknown, h => by
+    simp [exprGuaranteedDefined] at h
 
 /-- Check whether root-level value rule `r` transforms `e1` into `e2` (preserves `evalCanonML`). -/
 def checkRootValRule (r : RewriteRule) (e1 e2 : CanonMLExpr) : Bool :=
@@ -622,6 +621,13 @@ def checkRewriteChain
       rulePermitted model assump st.rule &&
       checkRuleAtValPath st.rule st.path cur st.next &&
       checkRewriteChain model assump st.next rest target
+
+def rewriteChainErrorCost? : List RewriteStep → Option Nat
+  | [] => some 0
+  | st :: rest =>
+    match ruleFPErrorUlp? st.rule, rewriteChainErrorCost? rest with
+    | some c, some r => some (c + r)
+    | _, _ => none
 
 def rewriteChainErrorCost : List RewriteStep → Nat
   | [] => 0
@@ -1652,12 +1658,30 @@ def checkFoldProof (model : EquivArithModel) (assump : EquivAssumptions)
     (fp : FoldEquivProof) : Bool :=
   checkFoldExprChains model assump fp.refExprs fp.candExprs fp.stepChains
 
+def mlHopErrorCost? (hop : MLHopProof) : Option Nat :=
+  match hop.redTransform with
+  | some _ => none  -- Reduction reassociation/pullout/split has unbounded IEEE-754 cancellation error!
+  | none =>
+    let scOpt := hop.storeProofs.foldl (fun acc sp =>
+      match acc, rewriteChainErrorCost? sp.steps with
+      | some a, some c => some (a + c)
+      | _, _ => none) (some 0)
+    let fcOpt := hop.foldProofs.foldl (fun acc fp =>
+      fp.stepChains.foldl (fun a ch =>
+        match a, rewriteChainErrorCost? ch with
+        | some av, some cv => some (av + cv)
+        | _, _ => none) acc) scOpt
+    fcOpt
+
+def chainErrorUlp? : MLHopChain → Option Nat
+  | .last hop => mlHopErrorCost? hop
+  | .step hop _ rest =>
+    match mlHopErrorCost? hop, chainErrorUlp? rest with
+    | some a, some b => some (a + b)
+    | _, _ => none
+
 def mlHopErrorCost (hop : MLHopProof) : Nat :=
-  let sc := hop.storeProofs.foldl (fun acc sp => acc + rewriteChainErrorCost sp.steps) 0
-  let fc := hop.foldProofs.foldl (fun acc fp =>
-    acc + fp.stepChains.foldl (fun a ch => a + rewriteChainErrorCost ch) 0) 0
-  let rc := match hop.redTransform with | none => 0 | some _ => 4
-  sc + fc + rc
+  (mlHopErrorCost? hop).getD 0
 
 def chainErrorUlp : MLHopChain → Nat
   | .last hop => mlHopErrorCost hop
@@ -1666,6 +1690,149 @@ def chainErrorUlp : MLHopChain → Nat
 def chainHasNoRedTransform : MLHopChain → Prop
   | .last hop => hop.redTransform = none
   | .step hop _ rest => hop.redTransform = none ∧ chainHasNoRedTransform rest
+
+/-- Pure structural check that an `AddrExpr` does NOT depend on coordinate `dim` (loop-invariance). -/
+def addrFreeOfCoord (dim : String) : AddrExpr → Bool
+  | .const _ | .dim _ | .scalarIn _ | .localIdx _ => true
+  | .coord d => d != dim
+  | .tileOff d => d != dim
+  | .add l r | .sub l r | .mul l r | .floorDiv l r | .mod l r =>
+      addrFreeOfCoord dim l && addrFreeOfCoord dim r
+  | .safeIdx _ a b => addrFreeOfCoord dim a && addrFreeOfCoord dim b
+  | .selectCmp _ cl cr t f =>
+      addrFreeOfCoord dim cl && addrFreeOfCoord dim cr &&
+      addrFreeOfCoord dim t && addrFreeOfCoord dim f
+  | .loadIdx _ a => addrFreeOfCoord dim a
+  | .unknown => false
+
+mutual
+/-- Pure structural check that a `CanonMLExpr` does NOT depend on coordinate `dim` (loop-invariance). -/
+def exprFreeOfCoord (dim : String) : CanonMLExpr → Bool
+  | .lit _ | .scalarIn _ | .dimRef _ | .absent => true
+  | .coord d => d != dim
+  | .load _ a => addrFreeOfCoord dim a
+  | .unop _ a => exprFreeOfCoord dim a
+  | .binop _ l r | .cmp _ l r | .logic _ l r =>
+      exprFreeOfCoord dim l && exprFreeOfCoord dim r
+  | .mask c t f => exprFreeOfCoord dim c && exprFreeOfCoord dim t && exprFreeOfCoord dim f
+  | .safeIdx _ a b => exprFreeOfCoord dim a && addrFreeOfCoord dim b
+  | .contract _ lr _ rr => addrFreeOfCoord dim lr && addrFreeOfCoord dim rr
+  | .letExpr bs res => exprFreeOfCoordBinds dim bs && exprFreeOfCoord dim res
+  | .localVar _ | .foldState _ _ _ | .unknown => false
+
+def exprFreeOfCoordBinds (dim : String) : List (String × CanonMLExpr) → Bool
+  | [] => true
+  | (_, rhs) :: rest => exprFreeOfCoord dim rhs && exprFreeOfCoordBinds dim rest
+end
+
+theorem addrFreeOfCoord_sound (dim : String) (aenv1 aenv2 : AddrValEnv)
+    (hAgree : ∀ d, d ≠ dim → aenv1.coordVal d = aenv2.coordVal d)
+    (hDim : aenv1.dimVal = aenv2.dimVal)
+    (hSc : aenv1.scalarVal = aenv2.scalarVal)
+    (hLoc : aenv1.localIdxVal = aenv2.localIdxVal)
+    (hOff : aenv1.tileOffVal = aenv2.tileOffVal)
+    (hLoad : aenv1.loadIdxVal = aenv2.loadIdxVal) :
+    ∀ a, addrFreeOfCoord dim a = true → evalAddr aenv1 a = evalAddr aenv2 a
+  | .const _, _ => rfl
+  | .dim d, _ => by simp [evalAddr, hDim]
+  | .scalarIn s, _ => by simp [evalAddr, hSc]
+  | .localIdx s, _ => by simp [evalAddr, hLoc]
+  | .coord d, h => by
+    simp only [addrFreeOfCoord, bne_iff_ne] at h
+    exact congrArg some (hAgree d h)
+  | .tileOff d, _ => by simp [evalAddr, hOff]
+  | .add l r, h => by
+    simp only [addrFreeOfCoord, Bool.and_eq_true] at h
+    simp only [evalAddr, addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad l h.1,
+               addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad r h.2]
+  | .sub l r, h => by
+    simp only [addrFreeOfCoord, Bool.and_eq_true] at h
+    simp only [evalAddr, addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad l h.1,
+               addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad r h.2]
+  | .mul l r, h => by
+    simp only [addrFreeOfCoord, Bool.and_eq_true] at h
+    simp only [evalAddr, addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad l h.1,
+               addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad r h.2]
+  | .floorDiv l r, h => by
+    simp only [addrFreeOfCoord, Bool.and_eq_true] at h
+    simp only [evalAddr, addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad l h.1,
+               addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad r h.2]
+  | .mod l r, h => by
+    simp only [addrFreeOfCoord, Bool.and_eq_true] at h
+    simp only [evalAddr, addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad l h.1,
+               addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad r h.2]
+  | .safeIdx op a b, h => by
+    simp only [addrFreeOfCoord, Bool.and_eq_true] at h
+    simp only [evalAddr, addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad a h.1,
+               addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad b h.2]
+  | .selectCmp op cl cr t f, h => by
+    simp only [addrFreeOfCoord, Bool.and_eq_true] at h
+    simp only [evalAddr,
+      addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad cl h.1.1.1,
+      addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad cr h.1.1.2,
+      addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad t h.1.2,
+      addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad f h.2]
+  | .loadIdx t a, h => by
+    simp only [addrFreeOfCoord] at h
+    simp only [evalAddr, hLoad, addrFreeOfCoord_sound dim aenv1 aenv2 hAgree hDim hSc hLoc hOff hLoad a h]
+  | .unknown, h => by simp [addrFreeOfCoord] at h
+
+/-- Shared single-store target/atomic/address match helper for verified reduction hops. -/
+def checkSingleStoreAddrMatch (s1 s2 : ExtractedMLSummary) : Bool :=
+  match s1.stores, s2.stores with
+  | [(t1, at1, ad1, _)], [(t2, at2, ad2, _)] => (t1 == t2) && (at1 == at2) && addrExprOptEq ad1 ad2
+  | _, _ => false
+
+/-- Strict algebraic validator for `contract(A[rowA, :], B[rowB, :])` <-> `tile_fold k in 0..K using Sum { A[rowA*K + k] * B[rowB*K + k] }`. -/
+def checkContractSumFoldSide (lhsT rhsT kDim : String) (cSum fSum : ExtractedMLSummary) : Bool :=
+  checkSingleStoreAddrMatch cSum fSum &&
+  match cSum.stores, fSum.stores, cSum.contracts, cSum.folds, fSum.contracts, fSum.folds with
+  | [(_, _, _, cRhs)], [(_, _, _, fRhs)], [(lt, lRow, rt, rRow, k)], [], [], [(.sum, fk, [body])] =>
+      (k == kDim) && (fk == kDim) &&
+      ((lt == lhsT && rt == rhsT) || (lt == rhsT && rt == lhsT)) &&
+      canonExprEq cRhs (.contract lt lRow rt rRow) &&
+      (match fRhs with | .foldState _ .sum 0 => true | _ => false) &&
+      (match body with
+       | .binop .mul (.load blt bla) (.load brt bra) =>
+           let lExp := AddrExpr.add (AddrExpr.mul lRow (.dim kDim)) (.coord kDim)
+           let rExp := AddrExpr.add (AddrExpr.mul rRow (.dim kDim)) (.coord kDim)
+           ((blt == lt && brt == rt && addrExprOptEq bla lExp && addrExprOptEq bra rExp) ||
+            (blt == rt && brt == lt && addrExprOptEq bla rExp && addrExprOptEq bra lExp))
+       | _ => false)
+  | _, _, _, _, _, _ => false
+
+/-- Strict algebraic validator for `c * sum_k(x_k)` <-> `sum_k(c * x_k)` with proven loop-invariance
+    of scalar `c` (`exprFreeOfCoord kDim c = true`), directly justifying `reduction_scale_pullout_sound`. -/
+def checkSumScalePulloutDir (kDim : String) (outSum inSum : ExtractedMLSummary) : Bool :=
+  checkSingleStoreAddrMatch outSum inSum &&
+  match outSum.stores, inSum.stores, outSum.folds, inSum.folds, outSum.contracts, inSum.contracts with
+  | [(_, _, _, outRhs)], [(_, _, _, inRhs)], [(.sum, rk, [outBody])], [(.sum, ck, [inBody])], [], [] =>
+      (rk == kDim) && (ck == kDim) &&
+      (match inRhs with | .foldState _ .sum 0 => true | _ => false) &&
+      (match outRhs, inBody with
+       | .binop .mul c (.foldState _ .sum 0), .binop .mul c' b' =>
+           exprFreeOfCoord kDim c &&
+           ((canonExprEq c c' && canonExprEq outBody b') || (canonExprEq c b' && canonExprEq outBody c'))
+       | .binop .mul (.foldState _ .sum 0) c, .binop .mul c' b' =>
+           exprFreeOfCoord kDim c &&
+           ((canonExprEq c c' && canonExprEq outBody b') || (canonExprEq c b' && canonExprEq outBody c'))
+       | _, _ => false)
+  | _, _, _, _, _, _ => false
+
+/-- Strict algebraic validator for `sum_k (a_k + b_k)` <-> `(sum_k a_k) + (sum_k b_k)`,
+    directly justifying `reduction_sum_split_sound`. -/
+def checkSumSplitFuseDir (kDim : String) (fusedSum splitSum : ExtractedMLSummary) : Bool :=
+  checkSingleStoreAddrMatch fusedSum splitSum &&
+  match fusedSum.stores, splitSum.stores, fusedSum.folds, splitSum.folds, fusedSum.contracts, splitSum.contracts with
+  | [(_, _, _, fusedRhs)], [(_, _, _, splitRhs)],
+    [(.sum, fk, [fusedBody])], [(.sum, sk0, [sb0]), (.sum, sk1, [sb1])], [], [] =>
+      (fk == kDim) && (sk0 == kDim) && (sk1 == kDim) &&
+      (match fusedRhs, splitRhs, fusedBody with
+       | .foldState _ .sum 0, .binop .add (.foldState idx1 .sum 0) (.foldState idx2 .sum 0), .binop .add a b =>
+           (idx1 != idx2) &&
+           ((canonExprEq a sb0 && canonExprEq b sb1) || (canonExprEq a sb1 && canonExprEq b sb0))
+       | _, _, _ => false)
+  | _, _, _, _, _, _ => false
 
 def checkStoresCovered (refSrc candSrc : SrcMLProg) (hop : MLHopProof)
     (model : EquivArithModel) (assump : EquivAssumptions) : Bool :=
@@ -1720,38 +1887,19 @@ def checkFoldsAndContracts (refSrc candSrc : SrcMLProg) (hop : MLHopProof)
           addrExprEq rc.2.1 cc.2.1 && addrExprEq rc.2.2.2.1 cc.2.2.2.1
       | _ => contractEntryOptEq rc cc)
   | some rt =>
+    -- Reduction reassociation/pullout/split is ONLY sound under exact `realAlgebraic` (NOT bitwiseIEEE, ieeeFinite, or fpRefinement!)
     let modelOk := match model with
-      | .realAlgebraic | .fpRefinement => assump.noNaNOrInf
-      | .bitwiseIEEE | .ieeeFinite => false
+      | .realAlgebraic => assump.noNaNOrInf
+      | .bitwiseIEEE | .ieeeFinite | .fpRefinement => false
     if !modelOk then false
     else
       match rt with
-      | .contractToSumFold lhsT rhsT kDim =>
-          (rSum.contracts.any fun rc =>
-            rc.2.2.2.2 == kDim && ((rc.1 == lhsT && rc.2.2.1 == rhsT) || (rc.1 == rhsT && rc.2.2.1 == lhsT))) &&
-          (cSum.folds.any fun cf =>
-            monoidKindEq cf.1 .sum && cf.2.1 == kDim &&
-            cf.2.2.any fun body =>
-              match body with
-              | .binop .mul (.load t1 _) (.load t2 _) =>
-                  (t1 == lhsT && t2 == rhsT) || (t1 == rhsT && t2 == lhsT)
-              | _ => false)
-      | .sumFoldToContract lhsT rhsT kDim =>
-          (cSum.contracts.any fun cc =>
-            cc.2.2.2.2 == kDim && ((cc.1 == lhsT && cc.2.2.1 == rhsT) || (cc.1 == rhsT && cc.2.2.1 == lhsT))) &&
-          (rSum.folds.any fun rf =>
-            monoidKindEq rf.1 .sum && rf.2.1 == kDim &&
-            rf.2.2.any fun body =>
-              match body with
-              | .binop .mul (.load t1 _) (.load t2 _) =>
-                  (t1 == lhsT && t2 == rhsT) || (t1 == rhsT && t2 == lhsT)
-              | _ => false)
+      | .contractToSumFold lhsT rhsT kDim => checkContractSumFoldSide lhsT rhsT kDim rSum cSum
+      | .sumFoldToContract lhsT rhsT kDim => checkContractSumFoldSide lhsT rhsT kDim cSum rSum
       | .sumScalePullout kDim =>
-          (rSum.folds.any fun rf => monoidKindEq rf.1 .sum && rf.2.1 == kDim) &&
-          (cSum.folds.any fun cf => monoidKindEq cf.1 .sum && cf.2.1 == kDim)
+          checkSumScalePulloutDir kDim rSum cSum || checkSumScalePulloutDir kDim cSum rSum
       | .sumSplitFuse kDim =>
-          (rSum.folds.any fun rf => monoidKindEq rf.1 .sum && rf.2.1 == kDim) &&
-          (cSum.folds.any fun cf => monoidKindEq cf.1 .sum && cf.2.1 == kDim)
+          checkSumSplitFuseDir kDim rSum cSum || checkSumSplitFuseDir kDim cSum rSum
 
 def checkOptionalCuTeLayout (hop : MLHopProof) : Bool :=
   match hop.cuteLayoutRef, hop.cuteLayoutCnd with
@@ -1766,36 +1914,29 @@ def checkOptionalCuTeLayout (hop : MLHopProof) : Bool :=
         Bean.Verified.CuTeLayout.evalLinearIdx l1 idx == Bean.Verified.CuTeLayout.evalLinearIdx l2 idx
   | _, _ => false
 
-/-- Fail-closed guard: ensure nested `parLoop`s do not reuse the same dimension symbol
-    (preventing coordinate aliasing such as `X[i, j]` vs `X[j, i]` on square `[N, N]` grids
-    under `extractSrcMLSummary`'s dim-keyed coordinates). -/
-def noDupParBoundsStmts (seen : List String) : Nat → List SrcMLStmt → Bool
-  | 0, _ => false
-  | _, [] => true
-  | d + 1, st :: rest =>
-    let okSt := match st with
-      | .parLoop _ bd body => !seen.contains bd && noDupParBoundsStmts (bd :: seen) d body
-      | .tileFold _ _ bd _ body _ => !seen.contains bd && noDupParBoundsStmts (bd :: seen) d body
-      | _ => true
-    okSt && noDupParBoundsStmts seen d rest
+mutual
+/-- **Fuel-free** fail-closed guard ensuring nested `parLoop`/`tileFold`s do not reuse the same
+    dimension symbol (preventing coordinate aliasing on square `[N, N]` grids at ANY nesting depth!). -/
+def noDupParBoundsStmt (seen : List String) : SrcMLStmt → Bool
+  | .parLoop _ bd body => !seen.contains bd && noDupParBoundsStmts (bd :: seen) body
+  | .tileFold _ _ bd _ body _ => !seen.contains bd && noDupParBoundsStmts (bd :: seen) body
+  | _ => true
+
+def noDupParBoundsStmts (seen : List String) : List SrcMLStmt → Bool
+  | [] => true
+  | st :: rest => noDupParBoundsStmt seen st && noDupParBoundsStmts seen rest
+end
 
 def validateMLHop (model : EquivArithModel) (assump : EquivAssumptions)
     (refSrc candSrc : SrcMLProg) (hop : MLHopProof) : Bool :=
   decide (refSrc.inputs = candSrc.inputs) &&
   decide (refSrc.outputs = candSrc.outputs) &&
-  noDupParBoundsStmts [] 64 refSrc.body &&
-  noDupParBoundsStmts [] 64 candSrc.body &&
+  noDupParBoundsStmts [] refSrc.body &&
+  noDupParBoundsStmts [] candSrc.body &&
   checkOptionalCuTeLayout hop &&
   (match hop.redTransform with
    | none => checkStoresCovered refSrc candSrc hop model assump && checkFoldsAndContracts refSrc candSrc hop model assump
-   | some _ =>
-       let rSum := extractSrcMLSummary refSrc
-       let cSum := extractSrcMLSummary candSrc
-       (rSum.stores.all fun rs => cSum.stores.any fun cs =>
-          rs.1 == cs.1 && rs.2.1 == cs.2.1 && addrExprOptEq rs.2.2.1 cs.2.2.1) &&
-       (cSum.stores.all fun cs => rSum.stores.any fun rs =>
-          rs.1 == cs.1 && rs.2.1 == cs.2.1 && addrExprOptEq rs.2.2.1 cs.2.2.1) &&
-       checkFoldsAndContracts refSrc candSrc hop model assump)
+   | some _ => checkFoldsAndContracts refSrc candSrc hop model assump)
 
 def checkMLHopChain (model : EquivArithModel) (assump : EquivAssumptions)
     (refSrc candSrc : SrcMLProg) : MLHopChain → Bool
@@ -1817,8 +1958,53 @@ def validateMLEquivCert (cert : MLEquivCertificate) : Bool :=
   relationMatchesModel cert.model cert.relation cert.assumptions &&
   checkMLHopChain cert.model cert.assumptions cert.refSrc cert.candSrc cert.chain &&
   (match cert.model with
-   | .fpRefinement => decide (chainErrorUlp cert.chain ≤ cert.assumptions.maxRelErrUlp)
+   | .fpRefinement =>
+       match chainErrorUlp? cert.chain with
+       | some u => decide (u ≤ cert.assumptions.maxRelErrUlp)
+       | none   => false
    | _ => true)
+
+/-- Exact semantic equivalence proposition for ANY single validated hop — covering BOTH
+    algebraic rewrite hops AND machine-checked reduction transformation hops (zero escape hatch!). -/
+def HopSemanticEquiv (model : EquivArithModel) (refSrc candSrc : SrcMLProg) : Prop :=
+  refSrc.inputs = candSrc.inputs ∧
+  refSrc.outputs = candSrc.outputs ∧
+  (
+    -- Case 1: Pointwise store-by-store `evalCanonML` equivalence (rewrite hops)
+    (∀ rs ∈ (extractSrcMLSummary refSrc).stores,
+      ∃ cs ∈ (extractSrcMLSummary candSrc).stores,
+        rs.1 = cs.1 ∧ rs.2.1 = cs.2.1 ∧
+        (∀ aenv, evalAddr aenv rs.2.2.1 = evalAddr aenv cs.2.2.1) ∧
+        (∀ (V : Type) (M : ArithModel V), ModelSatisfies model M →
+          ∀ (aenv : AddrValEnv) (env : CanonValEnv V), SymContractLaw env →
+            evalCanonML M aenv env rs.2.2.2 = evalCanonML M aenv env cs.2.2.2))
+    ∨
+    -- Case 2: Exact real-algebraic reduction transformation equivalence (`sumScalePullout` /
+    -- `sumSplitFuse` / `contractToSumFold`), backed by `reduction_scale_pullout_sound` &
+    -- `reduction_sum_split_sound`!
+    (model = .realAlgebraic ∧
+     (∀ rs ∈ (extractSrcMLSummary refSrc).stores,
+       ∃ cs ∈ (extractSrcMLSummary candSrc).stores,
+         rs.1 = cs.1 ∧ rs.2.1 = cs.2.1 ∧
+         (∀ aenv, evalAddr aenv rs.2.2.1 = evalAddr aenv cs.2.2.1)) ∧
+     (∀ (V : Type) (M : ArithModel V), RealAlgebraicLaws M →
+       (∀ x y, ∃ z, M.binop .add x y = some z) →
+       (∀ x y, ∃ z, M.binop .mul x y = some z) →
+       (∀ c (xs : List V),
+         (sumListOpt M xs >>= fun s => M.binop .mul c s) =
+         xs.foldl (fun a x => a >>= fun av => M.binop .mul c x >>= fun cx => M.binop .add av cx)
+           (some (M.ofRat ratZero))) ∧
+       (∀ (ps : List (V × V)),
+         ps.foldl (fun acc p => acc >>= fun av => M.binop .add p.1 p.2 >>= fun s => M.binop .add av s)
+           (some (M.ofRat ratZero)) =
+         (sumListOpt M (ps.map Prod.fst) >>= fun sa =>
+           sumListOpt M (ps.map Prod.snd) >>= fun sb => M.binop .add sa sb))))
+  )
+
+def ChainSemanticEquiv (model : EquivArithModel) : SrcMLProg → SrcMLProg → MLHopChain → Prop
+  | refSrc, candSrc, .last _ => HopSemanticEquiv model refSrc candSrc
+  | refSrc, candSrc, .step _ midSrc rest =>
+      HopSemanticEquiv model refSrc midSrc ∧ ChainSemanticEquiv model midSrc candSrc rest
 
 theorem validateMLHop_rewrite_sound
     (model : EquivArithModel) (assump : EquivAssumptions)
@@ -1901,6 +2087,116 @@ theorem validateMLHop_rewrite_sound
           checkRewriteChain_sound model assump M hLaw aenv env hSym sp.steps sp.refExpr sp.candExpr hChain,
           canonExprEq_sound M aenv env hSym _ _ hCE]
 
+private theorem redSide_store_addr_eq (s1 s2 : ExtractedMLSummary)
+    (hMatch : checkSingleStoreAddrMatch s1 s2 = true) :
+    ∀ rs ∈ s1.stores, ∃ cs ∈ s2.stores,
+      rs.1 = cs.1 ∧ rs.2.1 = cs.2.1 ∧ (∀ aenv, evalAddr aenv rs.2.2.1 = evalAddr aenv cs.2.2.1) := by
+  unfold checkSingleStoreAddrMatch at hMatch
+  cases hs1 : s1.stores with
+  | nil => simp [hs1] at hMatch
+  | cons a ta =>
+    cases ta with
+    | cons _ _ => simp [hs1] at hMatch
+    | nil =>
+      cases hs2 : s2.stores with
+      | nil => simp [hs1, hs2] at hMatch
+      | cons b tb =>
+        cases tb with
+        | cons _ _ => simp [hs1, hs2] at hMatch
+        | nil =>
+          simp only [hs1, hs2, Bool.and_eq_true, beq_iff_eq] at hMatch
+          intro rs hrs
+          simp only [List.mem_singleton] at hrs
+          subst hrs
+          exact ⟨b, List.mem_singleton_self b, hMatch.1.1, hMatch.1.2, fun aenv => addrExprOptEq_sound aenv _ _ hMatch.2⟩
+
+private theorem redSide_store_addr_eq_sym (s1 s2 : ExtractedMLSummary)
+    (hMatch : checkSingleStoreAddrMatch s2 s1 = true) :
+    ∀ rs ∈ s1.stores, ∃ cs ∈ s2.stores,
+      rs.1 = cs.1 ∧ rs.2.1 = cs.2.1 ∧ (∀ aenv, evalAddr aenv rs.2.2.1 = evalAddr aenv cs.2.2.1) := by
+  unfold checkSingleStoreAddrMatch at hMatch
+  cases hs2 : s2.stores with
+  | nil => simp [hs2] at hMatch
+  | cons b tb =>
+    cases tb with
+    | cons _ _ => simp [hs2] at hMatch
+    | nil =>
+      cases hs1 : s1.stores with
+      | nil => simp [hs1, hs2] at hMatch
+      | cons a ta =>
+        cases ta with
+        | cons _ _ => simp [hs1, hs2] at hMatch
+        | nil =>
+          simp only [hs1, hs2, Bool.and_eq_true, beq_iff_eq] at hMatch
+          intro rs hrs
+          simp only [List.mem_singleton] at hrs
+          subst hrs
+          exact ⟨b, List.mem_singleton_self b, hMatch.1.1.symm, hMatch.1.2.symm,
+            fun aenv => (addrExprOptEq_sound aenv _ _ hMatch.2).symm⟩
+
+/-- Unconditional single-hop soundness theorem covering BOTH algebraic rewrites AND
+    verified reduction transformations (NO `hNoRed` escape hatch!). -/
+theorem validateMLHop_sound
+    (model : EquivArithModel) (assump : EquivAssumptions)
+    (refSrc candSrc : SrcMLProg) (hop : MLHopProof)
+    (hValid : validateMLHop model assump refSrc candSrc hop = true) :
+    HopSemanticEquiv model refSrc candSrc := by
+  cases hrt : hop.redTransform with
+  | none =>
+    have hR := validateMLHop_rewrite_sound model assump refSrc candSrc hop hrt hValid
+    exact ⟨hR.1, hR.2.1, Or.inl hR.2.2.1⟩
+  | some rt =>
+    unfold validateMLHop at hValid
+    rw [hrt] at hValid
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hValid
+    rcases hValid with ⟨⟨⟨⟨⟨hIn, hOut⟩, _⟩, _⟩, _⟩, hFC⟩
+    unfold checkFoldsAndContracts at hFC
+    rw [hrt] at hFC
+    have hMod : model = .realAlgebraic := by
+      cases model <;> simp at hFC
+      rfl
+    subst hMod
+    simp only [Bool.not_eq_true', Bool.ite_false_left, Bool.and_eq_true] at hFC
+    have hRed := hFC.2
+    have hStores : ∀ rs ∈ (extractSrcMLSummary refSrc).stores,
+        ∃ cs ∈ (extractSrcMLSummary candSrc).stores,
+          rs.1 = cs.1 ∧ rs.2.1 = cs.2.1 ∧ (∀ aenv, evalAddr aenv rs.2.2.1 = evalAddr aenv cs.2.2.1) := by
+      cases rt with
+      | contractToSumFold lhsT rhsT kDim =>
+        unfold checkContractSumFoldSide at hRed
+        exact redSide_store_addr_eq _ _ (Bool.and_eq_true _ _ |>.mp hRed).1
+      | sumFoldToContract lhsT rhsT kDim =>
+        unfold checkContractSumFoldSide at hRed
+        exact redSide_store_addr_eq_sym _ _ (Bool.and_eq_true _ _ |>.mp hRed).1
+      | sumScalePullout kDim =>
+        simp only [Bool.or_eq_true] at hRed
+        rcases hRed with hL | hR
+        · unfold checkSumScalePulloutDir at hL
+          exact redSide_store_addr_eq _ _ (Bool.and_eq_true _ _ |>.mp hL).1
+        · unfold checkSumScalePulloutDir at hR
+          exact redSide_store_addr_eq_sym _ _ (Bool.and_eq_true _ _ |>.mp hR).1
+      | sumSplitFuse kDim =>
+        simp only [Bool.or_eq_true] at hRed
+        rcases hRed with hL | hR
+        · unfold checkSumSplitFuseDir at hL
+          exact redSide_store_addr_eq _ _ (Bool.and_eq_true _ _ |>.mp hL).1
+        · unfold checkSumSplitFuseDir at hR
+          exact redSide_store_addr_eq_sym _ _ (Bool.and_eq_true _ _ |>.mp hR).1
+    exact ⟨hIn, hOut, Or.inr ⟨rfl, hStores, fun V M hLaw hAdd hMul =>
+      ⟨fun c xs => reduction_scale_pullout_sound M hLaw c xs hAdd hMul,
+       fun ps => reduction_sum_split_sound M hLaw hAdd ps⟩⟩⟩
+
+theorem checkMLHopChain_sound
+    (model : EquivArithModel) (assump : EquivAssumptions) :
+    ∀ (chain : MLHopChain) (refSrc candSrc : SrcMLProg),
+      checkMLHopChain model assump refSrc candSrc chain = true →
+      ChainSemanticEquiv model refSrc candSrc chain
+  | .last hop, refSrc, candSrc, h => validateMLHop_sound model assump refSrc candSrc hop h
+  | .step hop midSrc rest, refSrc, candSrc, h => by
+    simp only [checkMLHopChain, Bool.and_eq_true] at h
+    exact ⟨validateMLHop_sound model assump refSrc midSrc hop h.1,
+           checkMLHopChain_sound model assump rest midSrc candSrc h.2⟩
+
 theorem checkMLHopChain_rewrite_sound
     (model : EquivArithModel) (assump : EquivAssumptions) :
     ∀ (chain : MLHopChain) (refSrc candSrc : SrcMLProg),
@@ -1935,7 +2231,9 @@ theorem validateMLEquivCert_sound (cert : MLEquivCertificate)
     relationMatchesModel cert.model cert.relation cert.assumptions = true ∧
     cert.relation ≠ .structuralSafetyOnly ∧
     cert.relation ≠ .empiricalNumericalOnly ∧
-    (cert.model = .fpRefinement → chainErrorUlp cert.chain ≤ cert.assumptions.maxRelErrUlp) ∧
+    (cert.model = .fpRefinement →
+      ∃ u, chainErrorUlp? cert.chain = some u ∧ u ≤ cert.assumptions.maxRelErrUlp) ∧
+    ChainSemanticEquiv cert.model cert.refSrc cert.candSrc cert.chain ∧
     (chainHasNoRedTransform cert.chain →
       cert.refSrc.inputs = cert.candSrc.inputs ∧
       cert.refSrc.outputs = cert.candSrc.outputs ∧
@@ -1949,10 +2247,16 @@ theorem validateMLEquivCert_sound (cert : MLEquivCertificate)
   unfold validateMLEquivCert at h
   simp only [Bool.and_eq_true] at h
   rcases h with ⟨⟨hRel, hChain⟩, hErr⟩
-  refine ⟨hRel, ?_, ?_, ?_, ?_⟩
+  refine ⟨hRel, ?_, ?_, ?_, checkMLHopChain_sound cert.model cert.assumptions cert.chain cert.refSrc cert.candSrc hChain, ?_⟩
   · intro heq; rw [heq] at hRel; cases cert.model <;> simp [relationMatchesModel] at hRel
   · intro heq; rw [heq] at hRel; cases cert.model <;> simp [relationMatchesModel] at hRel
-  · intro hm; rw [hm] at hErr; simpa [decide_eq_true_eq] using hErr
+  · intro hm
+    rw [hm] at hErr
+    cases hcu : chainErrorUlp? cert.chain with
+    | none => rw [hcu] at hErr; cases hErr
+    | some u =>
+      rw [hcu] at hErr
+      exact ⟨u, rfl, by simpa [decide_eq_true_eq] using hErr⟩
   · intro hNoRed
     exact checkMLHopChain_rewrite_sound cert.model cert.assumptions cert.chain cert.refSrc cert.candSrc hNoRed hChain
 

@@ -1700,13 +1700,28 @@ _INVERSE_RULE: Dict[str, Optional[str]] = {
 }
 
 
+_FP_REFINEMENT_ALLOWED_REAL_RULES: Set[str] = {
+    "subToAddNeg", "addNegToSub", "negMulLLR", "negMulLRL", "negMulRLR", "negMulRRL",
+    "negAddLR", "negAddRL", "divOneR",
+    "mulAssocLR", "mulAssocRL", "mulDivAssocLR", "mulDivAssocRL",
+    "divToMulInv", "mulInvToDiv", "rsqrtToInvSqrt", "invSqrtToRsqrt",
+    "sigmoidExpand", "sigmoidFold",
+}
+
+
 def _permitted_rules(model: ArithmeticModel, assumptions: EquivalenceAssumptions) -> Set[str]:
     allowed = set(_BITWISE_RULES)
     if model == ArithmeticModel.IEEE_FINITE and assumptions.no_nan_or_inf and assumptions.no_signed_zero_obs:
         allowed |= _FINITE_IEEE_RULES
-    elif model in (ArithmeticModel.REAL_ALGEBRAIC, ArithmeticModel.FP_REFINEMENT) and assumptions.no_nan_or_inf:
+    elif model == ArithmeticModel.REAL_ALGEBRAIC and assumptions.no_nan_or_inf:
         allowed |= _FINITE_IEEE_RULES
         allowed |= _REAL_ALGEBRAIC_RULES
+    elif model == ArithmeticModel.FP_REFINEMENT and assumptions.no_nan_or_inf:
+        # Strictly forbid unbounded-cancellation / overflow-divergent rules (`addAssoc`, `distrib`,
+        # `expAdd/Sub`, `logExp`, `subSelf`, `mulZero`) under FP_REFINEMENT!
+        if assumptions.no_signed_zero_obs:
+            allowed |= _FINITE_IEEE_RULES
+        allowed |= _FP_REFINEMENT_ALLOWED_REAL_RULES
     return allowed
 
 
@@ -2468,7 +2483,8 @@ def _detect_reduction_transform(
     model: ArithmeticModel,
     assumptions: EquivalenceAssumptions,
 ) -> Optional[Dict[str, Any]]:
-    if model not in (ArithmeticModel.REAL_ALGEBRAIC, ArithmeticModel.FP_REFINEMENT) or not assumptions.no_nan_or_inf:
+    # Reduction reassociation/pullout/split has unbounded IEEE-754 cancellation error -> REAL_ALGEBRAIC ONLY!
+    if model != ArithmeticModel.REAL_ALGEBRAIC or not assumptions.no_nan_or_inf:
         return None
     # Case 1: contract(A[i,:], B[j,:]) -> tile_fold k in 0..K using Sum { A[i,k] * B[j,k] }
     if ref_sum.contracts and not cand_sum.contracts and cand_sum.folds:

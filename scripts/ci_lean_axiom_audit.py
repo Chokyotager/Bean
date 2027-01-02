@@ -156,15 +156,18 @@ AUDITED_THEOREMS = [
     "Bean.Verified.Sparse24.sp24MetaPairValid_strict_lt",
     "Bean.Verified.Sparse24.sp24_group_dot_eq_dense_masked",
     "Bean.Verified.Sparse24.sp24_dot_eq_dense_masked",
-    # Bean P2 Cross-program semantic equivalence certification theorems (10 theorems)
+    # Bean P2 Cross-program semantic equivalence certification theorems (13 theorems)
     "Bean.Verified.EquivCert.checkRootValRule_sound",
     "Bean.Verified.EquivCert.checkRootBoolRule_sound",
     "Bean.Verified.EquivCert.checkRuleAtPath_sound",
     "Bean.Verified.EquivCert.checkRewriteChain_sound",
     "Bean.Verified.EquivCert.reduction_scale_pullout_sound",
     "Bean.Verified.EquivCert.reduction_sum_split_sound",
+    "Bean.Verified.EquivCert.addrFreeOfCoord_sound",
     "Bean.Verified.EquivCert.validateMLHop_rewrite_sound",
+    "Bean.Verified.EquivCert.validateMLHop_sound",
     "Bean.Verified.EquivCert.checkMLHopChain_rewrite_sound",
+    "Bean.Verified.EquivCert.checkMLHopChain_sound",
     "Bean.Verified.EquivCert.validateMLEquivCert_sound",
     "Bean.Verified.EquivCert.validateAlgEquivCert_sound",
     # Bean v0.6 Part 1 First-class computational sparsity theorems (10 theorems)
