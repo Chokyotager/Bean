@@ -117,6 +117,7 @@ py-modules = [
     "bean_sparse",
     "bean_stochastic",
     "bean_tile_ir",
+    "bean_transform",
     "bean_typecheck",
     "bean_verify_strict",
     "bean_vocab",
