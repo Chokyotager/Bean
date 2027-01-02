@@ -52,16 +52,34 @@ Legend: **Complete** (implemented, tested end-to-end) · **Partial** (implemente
 ## 3. Formal Guarantees & Trusted Computing Base (TCB) Audit
 
 Executed via `python scripts/ci_lean_axiom_audit.py`:
-- **35 Lean 4 source files** under `lean/Bean/`
+- **37 Lean 4 source files** under `lean/Bean/`
 - **0 `sorry`**, **0 `native_decide`**, **0 custom `axiom` declarations**
-- **184 / 184 core theorems** machine-checked by Lean 4 (`v4.36.0`), depending **strictly** on Lean's core axioms `{propext, Classical.choice, Quot.sound}`.
-- See [`docs/V06_SOUNDNESS_AUDIT.md`](V06_SOUNDNESS_AUDIT.md) for the full adversarial soundness audit (authenticated incremental verification cache, whole-program proof composition, fuel-free `CostAlgebra`, unconditional `EquivCert` reduction & `FP_REFINEMENT` hardening, RTX 3050 CUDA integration, and 3-way × 2-family vocabulary evolution results).
+- **199 / 199 core theorems** machine-checked by Lean 4 (`v4.36.0`), depending **strictly** on Lean's core axioms `{propext, Classical.choice, Quot.sound}`.
+- See [`docs/V06_SOUNDNESS_AUDIT.md`](V06_SOUNDNESS_AUDIT.md) for the full adversarial soundness audit and [`docs/V06_CAPABILITY_MATRIX.md`](V06_CAPABILITY_MATRIX.md) for the full 19-layer end-to-end language integration capability matrix.
 
 New v0.6 Lean 4 verification modules (on top of P2 `EquivCert.lean`):
 1. [`lean/Bean/Verified/SparseComp.lean`](../lean/Bean/Verified/SparseComp.lean) — **13 theorems**: sparse-vs-dense masked equivalence, strict work elimination (`sparseWork_lt_denseWork_of_inactive`), empty selection, stream compaction bijection, explicit index bounds safety, unique-index scatter conservation, hierarchical work upper bound, fuel-bounded early termination, expert routing conservation, and skipped-entry zero backward gradient.
 2. [`lean/Bean/Verified/Stochastic.lean`](../lean/Bean/Verified/Stochastic.lean) — **10 exact-rational (`RatVal`) theorems**: valid discrete distribution & support coverage checks, stream-independence check, unbiasedness of importance sampling, multi-sample average, Horvitz-Thompson, stratified sampling, control variates, antithetic variates, and end-to-end `validateSparseEstimatorCert_sound` (strictly separating exact mathematical unbiasedness from `fpImplErrorUlp`).
 3. [`lean/Bean/Verified/NumRepr.lean`](../lean/Bean/Verified/NumRepr.lean) — **7 theorems**: tail-safe packed word count coverage, arbitrary-width (`1..16`-bit) bit-packing extraction & round-trip bijection, storage layout contract soundness, direct integer-domain affine dot equality, 5-bit sign-logarithmic direct exponent-addition multiplication soundness, and bilinear residual+outlier dot decomposition.
-4. [`lean/Bean/Verified/CostAlgebra.lean`](../lean/Bean/Verified/CostAlgebra.lean) — **7 theorems**: canonical multivariate polynomial expansion (`evalPoly_toPoly`), universally quantified symbolic dominance `≤` (`checkCostLe_sound`) and strict `<` for all `∀ v, env v ≥ 1` (`checkCostStrictLt_sound`), offline preparation amortization monotonicity (`amortized_prep_mono`), and joint machine-checked Equivalence + Strict Cost Reduction (`validateEquivCostReduction_sound`).
+4. [`lean/Bean/Verified/CostAlgebra.lean`](../lean/Bean/Verified/CostAlgebra.lean) — **10 fuel-free theorems**: canonical multivariate polynomial expansion (`evalPoly_toPoly`), universally quantified symbolic dominance `≤` (`checkCostLe_sound`) and strict `<` for all `∀ v, env v ≥ 1` (`checkCostStrictLt_sound`), exact AST op-count correspondence (`evalSymCost_srcMLOpCost_eq_concrete`), offline preparation amortization monotonicity (`amortized_prep_mono`), and joint machine-checked Equivalence + Strict Cost Reduction (`validateEquivCostReduction_sound`).
+5. [`lean/Bean/Verified/ApproxCert.lean`](../lean/Bean/Verified/ApproxCert.lean) — **8 exact-rational (`QNum`) interval theorems**: sound closed rational interval arithmetic (`ivAdd_sound`, `ivSub_sound`, `ivMul_sound`), Horner polynomial enclosure (`evalPolyIv_sound`), exact polynomial difference cancellation (`evalPolyQ_polySubCoeffs`), subdivided global error certification (`checkSubdividedPolyDiffBound_sound`, `validateApproxCert_sound`), and Lipschitz compositional error propagation (`compose_lipschitz_error_sound`).
+6. [`lean/Bean/Verified/Lifetime.lean`](../lean/Bean/Verified/Lifetime.lean) — **7 lifetime & reuse theorems**: scope outliving preorder (`scopeOutlives_refl`, `scopeOutlives_trans`), hoisting legality soundness (`checkHoistLegal_sound`), pure hoisting invariance (`hoist_invariant_sound`), strict dependency-fingerprint cache invalidation (`cache_invalidation_sound`), incremental fold equivalence (`incremental_fold_equiv`), and amortised cost dominance (`lifetime_amortized_cost_lt`).
+
+---
+
+## 3.5 Pre-Freeze Functional Expansion & 10 Compositional Acceptance Tests
+
+All 10 multi-feature compositional acceptance tests pass in [`tests/test_v06_e7_compositional_acceptance.py`](../tests/test_v06_e7_compositional_acceptance.py) (including Lean 4 machine checks and physical RTX 3050 CUDA execution):
+1. Evolvable dynamic block-sparse matrix computation + 3-bit affine packed `NumRepr` at odd `K=29` (CPU + RTX 3050 CUDA).
+2. Stochastic sparse importance-weighted estimator + Lean 4 unbiasedness proof + RTX 3050 CUDA vs CPU agreement (`< 1e-4`).
+3. Prepared 5-bit sign-log representation hoisted into `STATIC_PREP` (`checkHoistLegal` Lean-verified) + symbolic amortisation.
+4. Certified non-monotone algebraic transformation chain (`4*N -> 5*N peak -> 3*N final`) with transitive Lean 4 equivalence + fuel-free `CostAlgebra` strict reduction.
+5. Automatically extracted reusable `bean_vocab` capsule transplanted and executed in a different program.
+6. Lean-4-certified `exp(x)` bound on `[-0.5, 0.5]` composed via Lipschitz triangle inequality with `rsqrt` NR-3 into fused `1/sqrt(exp(x))` executed on CPU + RTX 3050 CUDA at odd `N=137`.
+7. Incremental stateful EMA algorithm with explicit `SESSION` reset/invalidation matching full recomputation.
+8. Transformed mathematical program inheriting & repairing a compatible CUDA execution schedule (`bean_compose.transplant_schedule`), executed on RTX 3050 CUDA.
+9. Evolutionary `.gbean v2` / `.cbean` population demonstrating 5/6 executable CUBIN deduplication while preserving 6/6 neutral genotype diversity.
+10. Incremental proof reuse (`bean_inc_cache_v2`) across composed transformations with adversarial Boolean/string forgery and assumption-change invalidation.
 
 ---
 

@@ -114,6 +114,9 @@ jobs:
           python3 -c "import importlib, tomllib, beanc, bean_resources; cfg = tomllib.load(open('pyproject.toml', 'rb')); expected = cfg['project']['version']; mods = cfg['tool']['setuptools']['py-modules']; assert beanc.__version__ == expected, f'{beanc.__version__} != {expected}'; [importlib.import_module(m) for m in mods]; assert bean_resources.get_packaged_lean_dir() is not None; assert bean_resources.get_packaged_runtime_dir() is not None; print(f'All {len(mods)} packaged Bean v{expected} modules + lean/runtime resources verified cleanly')"
           BEAN_LEAN_DIR="$PWD/lean" beanc compile examples/flce_fwd.bean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke
           BEAN_LEAN_DIR="$PWD/lean" beanc compile examples/rmsnorm_swiglu.gbean --targets cpu --verify-strict --out-dir /tmp/bean_cli_smoke_gb
+          beanc introspect examples/flce_fwd.bean --target cpu >/dev/null
+          beanc cost examples/flce_fwd.bean >/dev/null
+          beanc transforms examples/flce_fwd.bean --model real_algebraic >/dev/null
           python3 tests/test_p0_packaging_lean_torch_cpp.py
 
   # ---------------------------------------------------------------------------
@@ -356,6 +359,12 @@ jobs:
               python3 tests/test_v06_audit_p0_cost_depths.py
               python3 tests/test_v06_audit_p0_equiv_soundness.py
               python3 tests/test_v06_audit_p1_stochastic_numrepr_cuda.py
+              python3 tests/test_v06_e1_semantic_transforms.py
+              python3 tests/test_v06_e2_approx_contracts.py
+              python3 tests/test_v06_e3_lifetimes.py
+              python3 tests/test_v06_e4_introspection.py
+              python3 tests/test_v06_e5_composable_interfaces.py
+              python3 tests/test_v06_e7_compositional_acceptance.py
               ;;
           esac
 

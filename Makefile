@@ -117,6 +117,12 @@ test: runtime lean_core
 	python3 tests/test_v06_audit_p0_cost_depths.py
 	python3 tests/test_v06_audit_p0_equiv_soundness.py
 	python3 tests/test_v06_audit_p1_stochastic_numrepr_cuda.py
+	python3 tests/test_v06_e1_semantic_transforms.py
+	python3 tests/test_v06_e2_approx_contracts.py
+	python3 tests/test_v06_e3_lifetimes.py
+	python3 tests/test_v06_e4_introspection.py
+	python3 tests/test_v06_e5_composable_interfaces.py
+	python3 tests/test_v06_e7_compositional_acceptance.py
 
 test_v06: lean_core
 	python3 scripts/ci_lean_axiom_audit.py
@@ -133,6 +139,12 @@ test_v06: lean_core
 	python3 tests/test_v06_audit_p0_cost_depths.py
 	python3 tests/test_v06_audit_p0_equiv_soundness.py
 	python3 tests/test_v06_audit_p1_stochastic_numrepr_cuda.py
+	python3 tests/test_v06_e1_semantic_transforms.py
+	python3 tests/test_v06_e2_approx_contracts.py
+	python3 tests/test_v06_e3_lifetimes.py
+	python3 tests/test_v06_e4_introspection.py
+	python3 tests/test_v06_e5_composable_interfaces.py
+	python3 tests/test_v06_e7_compositional_acceptance.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py

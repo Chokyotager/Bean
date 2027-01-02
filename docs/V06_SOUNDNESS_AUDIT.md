@@ -107,4 +107,5 @@ Reproducible command: `python scripts/bench_v06_vocab_evolution.py` (10 seeds ×
 - **Release-Readiness Assessment:**
   - All P0 soundness vulnerabilities identified in this audit have been confirmed, reproduced, fixed at their root causes, and covered by adversarial Lean 4 and Python regression tests.
   - CI (`ci.yml`, `nightly-fuzz.yml`, `publish-pypi.yml`) and `Makefile` are now synchronized across all v0.6 modules, Lean theorems, and packaging checks, including the live GitHub Actions wheel `.olean` workspace root-cause fix (`_ensure_built_packaged_workspace`).
-  - **Status: READY FOR CI GREEN-GATE VERIFICATION** (do **not** publish `v0.6` to PyPI until explicitly authorised).
+  - **Pre-Freeze Expansion Addendum:** Added `ApproxCert.lean` (8 theorems) and `Lifetime.lean` (7 theorems) bringing the audited Lean 4 TCB to **37 files / 199 core theorems** (0 `sorry`, 0 `native_decide`, 0 custom axioms), closed CLI inspection gaps (`beanc introspect/cost/transforms/equiv`), published the 19-layer integration audit in [`docs/V06_CAPABILITY_MATRIX.md`](V06_CAPABILITY_MATRIX.md), and passed all 10 compositional acceptance tests in `tests/test_v06_e7_compositional_acceptance.py`.
+  - **Status: READY FOR FEATURE FREEZE & RELEASE APPROVAL** (do **not** publish `v0.6` to PyPI or tag until explicitly authorised).

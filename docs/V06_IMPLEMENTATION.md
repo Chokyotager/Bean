@@ -33,3 +33,5 @@
    - `M5`: Part 5 — Automatic vocabulary expansion + fixed-vs-adaptive evolutionary benchmark.
    - `M6`: Part 6 — Incremental compilation & verification + scaling benchmark.
    - `M7`: Part 7 — End-to-end acceptance suite + `docs/V06_REPORT.md` + README update.
+   - `Audit`: Adversarial soundness-hardening milestone (`docs/V06_SOUNDNESS_AUDIT.md`, `bean_inc_cache_v2`, `CompositionCertificate`, fuel-free `CostAlgebra.lean`, unconditional `EquivCert.lean`, `AdaptiveVocabController`).
+   - `E1..E8`: Final pre-freeze expansion — Proof-producing bidirectional semantic transformations (`bean_transform.py`), First-class numerical approximation contracts (`bean_approx.py` + `ApproxCert.lean`), Generalised computational lifetimes (`bean_lifetime.py` + `Lifetime.lean`), 10-level genome introspection & deduplication (`bean_introspect.py`), Composable algorithm/schedule interfaces (`bean_compose.py`), `beanc` CLI subcommands + 19-layer integration audit (`docs/V06_CAPABILITY_MATRIX.md`), and 10 compositional acceptance tests (`tests/test_v06_e7_compositional_acceptance.py`).
