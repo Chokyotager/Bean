@@ -788,6 +788,141 @@ def cmd_certify_opt(args: argparse.Namespace) -> int:
     return 0 if rep["certified"] else 2
 
 
+def cmd_introspect(args: argparse.Namespace) -> int:
+    import bean_introspect as intro
+
+    path = args.input_file
+    text = Path(path).read_text(encoding="utf-8")
+    if path.endswith(".cbean"):
+        rep = intro.introspect_cbean(text, target=args.target)
+    elif path.endswith(".gbean"):
+        rep = intro.introspect_gbean(text, target=args.target)
+    else:
+        rep = intro.introspect_bean(text, target=args.target)
+    payload = {
+        "artifact_kind": rep.artifact_kind,
+        "name": rep.name,
+        "identities": rep.identities.to_dict(),
+        "total_genes": rep.total_genes,
+        "active_genes": rep.active_genes,
+        "dead_genes": rep.dead_genes,
+        "dead_gene_indices": list(rep.dead_gene_indices),
+        "unused_const_pool_indices": list(rep.unused_const_pool_indices),
+        "unused_int_const_pool_indices": list(rep.unused_int_const_pool_indices),
+        "active_schedule_knobs": list(rep.active_schedule_knobs),
+        "inactive_schedule_knobs": list(rep.inactive_schedule_knobs),
+        "redundant_ops": list(rep.redundant_ops),
+        "structural_complexity": rep.structural_complexity,
+        "operator_frequencies": rep.operator_frequencies,
+        "computational_subgraphs": list(rep.computational_subgraphs),
+        "resource_summary": rep.resource_summary,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_cost(args: argparse.Namespace) -> int:
+    import bean_cost as cost_mod
+
+    prog, _ = _load_program(args.bean_file)
+    rep = cost_mod.analyze_program_cost(prog)
+    dims: Dict[str, int] = {}
+    if getattr(args, "dims", ""):
+        for item in args.dims.split(","):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                dims[k.strip()] = int(v.strip())
+    total_ops = (
+        rep.fp_add_sub
+        + rep.fp_mul
+        + rep.fp_div
+        + rep.fp_special
+        + rep.int_arith
+        + rep.bit_ops
+        + rep.comparisons
+    )
+    payload = {
+        "program_name": rep.program_name,
+        "layer": rep.layer.value,
+        "fp_add_sub": rep.fp_add_sub.format(),
+        "fp_mul": rep.fp_mul.format(),
+        "fp_div": rep.fp_div.format(),
+        "fp_special": rep.fp_special.format(),
+        "int_arith": rep.int_arith.format(),
+        "bit_ops": rep.bit_ops.format(),
+        "comparisons": rep.comparisons.format(),
+        "total_arithmetic_ops": total_ops.format(),
+        "gmem_reads": rep.gmem_reads.format(),
+        "gmem_writes": rep.gmem_writes.format(),
+        "evaluated": {"dims": dims, "total_arithmetic_ops": total_ops.eval(dims)} if dims else None,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_transforms(args: argparse.Namespace) -> int:
+    import bean_equiv as eq
+    import bean_transform as tr
+
+    prog, _ = _load_program(args.bean_file)
+    model_map = {
+        "bitwise_ieee": eq.ArithmeticModel.BITWISE_IEEE,
+        "ieee_finite": eq.ArithmeticModel.IEEE_FINITE,
+        "real_algebraic": eq.ArithmeticModel.REAL_ALGEBRAIC,
+        "fp_refinement": eq.ArithmeticModel.FP_REFINEMENT,
+    }
+    contract = tr.TransformContract(arithmetic_model=model_map[args.model])
+    tfs = tr.enumerate_transformations(prog, contract)
+    payload = [
+        {
+            "transform_id": t.transform_id,
+            "kind": t.kind,
+            "name": t.name,
+            "stmt_path": list(t.stmt_path),
+            "expr_path": list(t.expr_path),
+            "description": t.description,
+            "cost_delta_hint": t.cost_delta_hint,
+            "reversible": t.reversible,
+            "supported_models": [m.value for m in t.supported_models],
+            "verifiable_in_lean": t.verifiable_in_lean,
+        }
+        for t in tfs
+    ]
+    print(json.dumps({"program": prog.name, "model": args.model, "count": len(payload), "transformations": payload}, indent=2))
+    return 0
+
+
+def cmd_equiv(args: argparse.Namespace) -> int:
+    import bean_equiv as eq
+
+    ref_prog, _ = _load_program(args.ref_file)
+    cand_prog, _ = _load_program(args.cand_file)
+    model_map = {
+        "bitwise_ieee": eq.ArithmeticModel.BITWISE_IEEE,
+        "ieee_finite": eq.ArithmeticModel.IEEE_FINITE,
+        "real_algebraic": eq.ArithmeticModel.REAL_ALGEBRAIC,
+        "fp_refinement": eq.ArithmeticModel.FP_REFINEMENT,
+    }
+    lean_dir = Path(args.lean_dir) if getattr(args, "lean_dir", "") else None
+    res = eq.prove_equivalence(
+        ref_prog,
+        cand_prog,
+        arithmetic_model=model_map[args.model],
+        lean_dir=lean_dir,
+    )
+    payload = {
+        "status": res.status.value,
+        "verified": res.verified,
+        "mechanism": res.mechanism,
+        "arithmetic_model": res.arithmetic_model.value,
+        "relation_kind": res.relation_kind.value,
+        "certificate_sha256": res.certificate.certificate_sha256 if res.certificate else None,
+        "error": res.error,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0 if res.verified else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="beanc", description="Bean Semantics-Driven Lean4+CUDA+ROCm+CPU+PyTorch+Triton+CuTe+Pallas Compiler")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -873,6 +1008,28 @@ def main() -> int:
     sp_cert.add_argument("--timeout", type=float, default=10.0)
     sp_cert.add_argument("--verify-lean", action="store_true", help="Independently check generated certificate via Lean 4")
     sp_cert.set_defaults(func=cmd_certify_opt)
+
+    sp_in = sub.add_parser("introspect", help="Inspect 10-level identity spectrum, dead genes, and neutrality of .bean/.gbean/.cbean")
+    sp_in.add_argument("input_file")
+    sp_in.add_argument("--target", choices=["cpu", "cuda", "rocm"], default="cpu")
+    sp_in.set_defaults(func=cmd_introspect)
+
+    sp_cs = sub.add_parser("cost", help="Analyze symbolic computational cost algebra of a .bean/.gbean program")
+    sp_cs.add_argument("bean_file")
+    sp_cs.add_argument("--dims", default="", help="Optional concrete dims for evaluation, e.g. N=64,K=32")
+    sp_cs.set_defaults(func=cmd_cost)
+
+    sp_tr = sub.add_parser("transforms", help="Enumerate proof-producing semantic transformations under an arithmetic contract")
+    sp_tr.add_argument("bean_file")
+    sp_tr.add_argument("--model", choices=["bitwise_ieee", "ieee_finite", "real_algebraic", "fp_refinement"], default="real_algebraic")
+    sp_tr.set_defaults(func=cmd_transforms)
+
+    sp_eq = sub.add_parser("equiv", help="Prove Lean-4-checked cross-program semantic equivalence between two .bean/.gbean files")
+    sp_eq.add_argument("ref_file")
+    sp_eq.add_argument("cand_file")
+    sp_eq.add_argument("--model", choices=["bitwise_ieee", "ieee_finite", "real_algebraic", "fp_refinement"], default="real_algebraic")
+    sp_eq.add_argument("--lean-dir", default="", help="Optional explicit Lean 4 workspace directory")
+    sp_eq.set_defaults(func=cmd_equiv)
 
     args = ap.parse_args()
     return args.func(args)
