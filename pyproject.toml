@@ -111,6 +111,7 @@ py-modules = [
     "bean_scan",
     "bean_sched",
     "bean_sched_ir",
+    "bean_sparse",
     "bean_tile_ir",
     "bean_typecheck",
     "bean_verify_strict",

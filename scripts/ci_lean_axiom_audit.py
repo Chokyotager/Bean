@@ -167,6 +167,20 @@ AUDITED_THEOREMS = [
     "Bean.Verified.EquivCert.checkMLHopChain_rewrite_sound",
     "Bean.Verified.EquivCert.validateMLEquivCert_sound",
     "Bean.Verified.EquivCert.validateAlgEquivCert_sound",
+    # Bean v0.6 Part 1 First-class computational sparsity theorems (10 theorems)
+    "Bean.Verified.SparseComp.sparseSum_eq_denseMaskedSum",
+    "Bean.Verified.SparseComp.sparseWork_eq_activeCount",
+    "Bean.Verified.SparseComp.sparseWork_le_denseWork",
+    "Bean.Verified.SparseComp.sparseWork_lt_denseWork_of_inactive",
+    "Bean.Verified.SparseComp.sparseSum_empty",
+    "Bean.Verified.SparseComp.compactIndices_length",
+    "Bean.Verified.SparseComp.compactIndices_sum_eq",
+    "Bean.Verified.SparseComp.checkIndicesInBounds_sound",
+    "Bean.Verified.SparseComp.scatterAddAt_unique",
+    "Bean.Verified.SparseComp.hierWork_le_coarse_scaled",
+    "Bean.Verified.SparseComp.boundedEarlyExit_steps_le_fuel",
+    "Bean.Verified.SparseComp.expertRouting_conservation",
+    "Bean.Verified.SparseComp.sparseBwd_skipped_grad_zero",
 ]
 
 
