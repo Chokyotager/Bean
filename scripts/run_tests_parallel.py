@@ -67,6 +67,7 @@ CPU_LEAN_SUITES: List[str] = [
     "tests/test_v06_e5_composable_interfaces.py",
     "tests/test_v06_release_falsification.py",
     "tests/test_v07_m0_foundations.py",
+    "tests/test_v07_m1_abstraction.py",
 ]
 
 # Suites that execute kernels on physical GPUs or run Compute Sanitizer (serialized GPU lane)
@@ -117,6 +118,7 @@ GPU_SUITES: List[str] = [
     "tests/test_v06_e2_approx_contracts.py",
     "tests/test_v06_e7_compositional_acceptance.py",
     "tests/test_v07_m71_exec_and_launch.py",
+    "tests/test_v07_m11_tensor_nd.py",
 ]
 
 

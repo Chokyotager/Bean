@@ -67,6 +67,7 @@ packages = [
 ]
 include-package-data = false
 py-modules = [
+    "bean_abstract",
     "bean_alg_isa",
     "bean_analyze",
     "bean_approx",
@@ -123,6 +124,7 @@ py-modules = [
     "bean_sched_ir",
     "bean_sparse",
     "bean_stochastic",
+    "bean_tensor",
     "bean_tile_ir",
     "bean_transform",
     "bean_typecheck",

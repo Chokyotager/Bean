@@ -126,6 +126,8 @@ test: runtime lean_core
 	python3 tests/test_v06_release_falsification.py
 	python3 tests/test_v07_m0_foundations.py
 	python3 tests/test_v07_m71_exec_and_launch.py
+	python3 tests/test_v07_m1_abstraction.py
+	python3 tests/test_v07_m11_tensor_nd.py
 
 test_v06: lean_core
 	python3 scripts/ci_lean_axiom_audit.py
@@ -151,6 +153,8 @@ test_v06: lean_core
 	python3 tests/test_v06_release_falsification.py
 	python3 tests/test_v07_m0_foundations.py
 	python3 tests/test_v07_m71_exec_and_launch.py
+	python3 tests/test_v07_m1_abstraction.py
+	python3 tests/test_v07_m11_tensor_nd.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py
