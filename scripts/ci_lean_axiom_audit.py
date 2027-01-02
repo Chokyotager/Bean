@@ -200,12 +200,15 @@ AUDITED_THEOREMS = [
     "Bean.Verified.NumRepr.affineDirectDot_eq_decoded",
     "Bean.Verified.NumRepr.mulSignLog_sound",
     "Bean.Verified.NumRepr.residualOutlierDot_sound",
-    # Bean v0.6 Part 4 Symbolic computational cost algebra & dominance theorems (6 theorems)
+    # Bean v0.6 Part 4 Symbolic computational cost algebra & dominance theorems (9 theorems, 100% fuel-free!)
     "Bean.Verified.CostAlgebra.evalPoly_toPoly",
-    "Bean.Verified.CostAlgebra.polyLeAux_sound",
-    "Bean.Verified.CostAlgebra.polyStrictLtAux_sound",
+    "Bean.Verified.CostAlgebra.polyLe_sound",
+    "Bean.Verified.CostAlgebra.polyStrictLt_sound",
     "Bean.Verified.CostAlgebra.checkCostLe_sound",
     "Bean.Verified.CostAlgebra.checkCostStrictLt_sound",
+    "Bean.Verified.CostAlgebra.evalSymCost_monoidCombineCost",
+    "Bean.Verified.CostAlgebra.evalSymCost_srcMLExprOpCost_eq_concrete",
+    "Bean.Verified.CostAlgebra.evalSymCost_srcMLOpCost_eq_concrete",
     "Bean.Verified.CostAlgebra.validateEquivCostReduction_sound",
     "Bean.Verified.CostAlgebra.amortized_prep_mono",
 ]

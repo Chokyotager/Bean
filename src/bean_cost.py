@@ -322,8 +322,10 @@ def analyze_program_cost(
                 c["fp_special"] = c["fp_special"] + ONE_COST
             elif e.op in ("-", "abs"):
                 c["fp_add_sub"] = c["fp_add_sub"] + ONE_COST
-            elif e.op in ("i32", "u32", "f32", "f16", "bf16", "f4e2m1", "unpack_f4_lo", "unpack_f4_hi"):
+            elif e.op in ("i32", "u32", "f32", "f16", "bf16", "f4e2m1", "unpack_f4_lo", "unpack_f4_hi", "stop_grad", "lift_lse"):
                 c["bit_ops"] = c["bit_ops"] + ONE_COST
+            else:
+                c["fp_special"] = c["fp_special"] + ONE_COST
             c["crit"] = c["crit"] + ONE_COST
             return c
         if isinstance(e, ast.BitOpExpr):
@@ -380,11 +382,35 @@ def analyze_program_cost(
                     k_sym = SymCost.const(int(sp_e.rhs.value))
             lb = in_b.get(ci.lhs_tensor, 4.0)
             rb = in_b.get(ci.rhs_tensor, 4.0)
-            c["fp_mul"] = k_sym
-            c["fp_add_sub"] = k_sym
-            c["gmem_reads"] = k_sym.scale(2)
-            c["gmem_bytes"] = k_sym.scale(lb + rb)
-            c["crit"] = k_sym.scale(2)
+            # Also account for index expressions in lhs/rhs tensor subscripts (matches Lean CostAlgebra!)
+            for side_e in (e.lhs, e.rhs):
+                if isinstance(side_e, (ast.IndexExpr, ast.GatherExpr)):
+                    for ix in side_e.indices:
+                        if ix is not None and not isinstance(ix, ast.SliceRange):
+                            sub = _expr_cost(ix)
+                            for k in c:
+                                c[k] = c[k] + sub[k]
+            c["fp_mul"] = c["fp_mul"] + k_sym
+            c["fp_add_sub"] = c["fp_add_sub"] + k_sym
+            c["gmem_reads"] = c["gmem_reads"] + k_sym.scale(2)
+            c["gmem_bytes"] = c["gmem_bytes"] + k_sym.scale(lb + rb)
+            c["crit"] = c["crit"] + k_sym.scale(2)
+            return c
+        if isinstance(e, ast.ClampExpr):
+            sa, slo, shi = _expr_cost(e.arg), _expr_cost(e.lo), _expr_cost(e.hi)
+            for k in c:
+                c[k] = sa[k] + slo[k] + shi[k]
+            c["comparisons"] = c["comparisons"] + SymCost.const(2)
+            c["crit"] = c["crit"] + SymCost.const(2)
+            return c
+        if isinstance(e, ast.LetExpr):
+            for _, brhs in e.bindings:
+                sub = _expr_cost(brhs)
+                for k in c:
+                    c[k] = c[k] + sub[k]
+            sr = _expr_cost(e.result)
+            for k in c:
+                c[k] = c[k] + sr[k]
             return c
         if isinstance(e, ast.TupleExpr):
             for el in e.elems:
@@ -449,6 +475,10 @@ def analyze_program_cost(
                     for k in tot:
                         tot[k] = tot[k] + ec.get(k, ZERO_COST)
             elif isinstance(st, ast.StoreStmt):
+                for ix in st.indices:
+                    ixc = _expr_cost(ix)
+                    for k in tot:
+                        tot[k] = tot[k] + ixc.get(k, ZERO_COST)
                 ec = _expr_cost(st.rhs)
                 for k in tot:
                     tot[k] = tot[k] + ec.get(k, ZERO_COST)
@@ -664,6 +694,7 @@ def certify_cost_reduction_lean(
     thm = "bean_equiv_cost_reduction_sound"
     lean_src = "\n".join([
         "import Bean.Verified.CostAlgebra",
+        "set_option maxRecDepth 4096",
         "open Bean.Verified",
         "open Bean.Verified.EquivCert",
         "open Bean.Verified.CostAlgebra",
