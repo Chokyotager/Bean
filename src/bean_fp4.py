@@ -135,6 +135,43 @@ def unpack_fp4x2(byte: int) -> Tuple[int, int]:
     return unpack_fp4x2_lo(byte), unpack_fp4x2_hi(byte)
 
 
+def pack_e2m1_stream(values: Sequence[float]) -> Tuple[List[int], int]:
+    """Pack an arbitrary-length sequence of finite floats (including odd element counts!)
+    into packed `f4e2m1x2` bytes (`len = (count + 1) // 2`).
+
+    When `len(values)` is odd, the high nibble of the final byte is explicitly zero-padded
+    (`+0.0`, code `0x0`). Returns `(packed_bytes, logical_count)`.
+    """
+    n = len(values)
+    packed: List[int] = []
+    for i in range(0, n, 2):
+        lo = encode_e2m1_rne(values[i])
+        hi = encode_e2m1_rne(values[i + 1]) if (i + 1) < n else 0
+        packed.append(pack_fp4x2(lo, hi))
+    return packed, n
+
+
+def unpack_e2m1_stream(packed: Sequence[int], count: int) -> List[float]:
+    """Unpack `count` E2M1 floats (even or odd) from `packed` bytes (`len >= ceil(count/2)`).
+
+    Rejects negative `count`, truncated byte buffers, and out-of-range byte values.
+    """
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        raise ValueError(f"count must be a non-negative int, got {count!r}")
+    need_bytes = (count + 1) // 2
+    if len(packed) < need_bytes:
+        raise ValueError(
+            f"Truncated fp4x2 buffer: need at least {need_bytes} bytes for count={count}, got {len(packed)}"
+        )
+    out: List[float] = []
+    for b_idx in range(need_bytes):
+        lo, hi = unpack_fp4x2(packed[b_idx])
+        out.append(decode_e2m1(lo))
+        if len(out) < count:
+            out.append(decode_e2m1(hi))
+    return out
+
+
 # ---- MXFP4 E8M0 Power-of-Two Block Scales (block_size = 32) ----
 
 def decode_e8m0(e: int) -> float:

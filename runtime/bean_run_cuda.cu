@@ -304,6 +304,11 @@ int main(int argc, char **argv) {
     }
     cudaDeviceSynchronize();
 
+    if (gx <= 0 || gy <= 0 || gz <= 0 || gz > 65535) {
+        std::printf("{\"passed\":false,\"reason\":\"GRID_Z_LIMIT_EXCEEDED\",\"gx\":%d,\"gy\":%d,\"gz\":%d}\n", gx, gy, gz);
+        cuModuleUnload(mod); return 1;
+    }
+
     // Launch kernel once and audit every output against AST-interpreter reference
     CUresult cr = cuLaunchKernel(fn, (unsigned)gx, (unsigned)gy, (unsigned)gz,
                                  (unsigned)bx, (unsigned)by, (unsigned)bz,

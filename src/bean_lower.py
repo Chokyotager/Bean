@@ -8200,6 +8200,69 @@ def _is_expr_homogeneous_linear_in(e: Expr, target_cid: str, lin_vars: Set[str])
     return False
 
 
+CUDA_MAX_GRID_Z: int = 65535
+_I32_MAX: int = (1 << 31) - 1
+
+
+def validate_split_k_grid_z(
+    batch_dims: Sequence[int],
+    split_k: int,
+    *,
+    max_grid_z: int = CUDA_MAX_GRID_Z,
+) -> Tuple[bool, int, str]:
+    """Validate flattened `grid.z = prod(batch_dims) * split_k` against CUDA/ROCm
+    hardware `maxGridSize[2]` (65535) and signed 32-bit integer overflow.
+
+    Returns `(ok, safe_split_k, reason)` where `safe_split_k` is the largest
+    positive split factor that fits within `max_grid_z` (or `1` when even
+    `prod(batch_dims)` exceeds `max_grid_z`).
+    """
+    if not isinstance(split_k, int) or isinstance(split_k, bool) or split_k < 1:
+        return False, 1, f"split_k must be a positive int, got {split_k!r}"
+    if max_grid_z < 1:
+        return False, 1, f"max_grid_z must be >= 1, got {max_grid_z}"
+    batch_prod = 1
+    for i, d in enumerate(batch_dims):
+        if not isinstance(d, int) or isinstance(d, bool) or d < 0:
+            return False, 1, f"batch dim[{i}] must be non-negative int, got {d!r}"
+        batch_prod *= d
+    if batch_prod == 0:
+        return True, split_k, "empty batch (zero CTAs)"
+    grid_z = batch_prod * split_k
+    if grid_z > _I32_MAX:
+        safe_sk = max(1, min(split_k, max_grid_z // batch_prod)) if batch_prod <= max_grid_z else 1
+        return (
+            False,
+            safe_sk,
+            f"flattened grid.z={grid_z} overflows signed int32 ({_I32_MAX}) and maxGridSize[2]={max_grid_z}",
+        )
+    if grid_z > max_grid_z:
+        safe_sk = max(1, min(split_k, max_grid_z // batch_prod)) if batch_prod <= max_grid_z else 1
+        return (
+            False,
+            safe_sk,
+            f"flattened grid.z={grid_z} exceeds hardware maxGridSize[2]={max_grid_z}; safe fallback split_k={safe_sk}",
+        )
+    return True, split_k, "ok"
+
+
+def _static_safe_split_k(bpars: Sequence[ParStmt], req_split_k: int) -> int:
+    """Clamp `req_split_k` when literal integer batch bounds already exceed `CUDA_MAX_GRID_Z`."""
+    if req_split_k <= 1:
+        return 1
+    if req_split_k > CUDA_MAX_GRID_Z:
+        return CUDA_MAX_GRID_Z
+    lit_dims: List[int] = []
+    for bp in bpars:
+        b = str(bp.bound)
+        if b.isdigit():
+            lit_dims.append(int(b))
+    if not lit_dims:
+        return req_split_k
+    ok, safe_sk, _ = validate_split_k_grid_z(lit_dims, req_split_k)
+    return req_split_k if ok else safe_sk
+
+
 def _is_split_k_eligible(
     tp: TypedProgram,
     p1: ParStmt,
@@ -8654,17 +8717,28 @@ def _lower_par2d(
     def _emit_split_k_z_prelude(split_k: int) -> Tuple[str, KExpr, KExpr, str]:
         # Keep the split as the fastest-moving index for both skinny GEMV and
         # tensor-core GEMM. The remaining quotient indexes the batch axes.
+        # Compute total z-extent in unsigned 64-bit (`u64`) to prevent signed
+        # 32-bit integer overflow UB on multi-axis batched launches.
         if not bpars:
+            body.append(KEarlyReturn(
+                KBinOp(">=", KUnOp("u64", KVar("blockIdx.z")), KLit(split_k, "u64")),
+                uniformity="ctaUniform",
+            ))
             body.append(KDeclScalar("_sk_id", "i32", KVar("blockIdx.z")))
             return str(split_k), KLit(1, "i32"), KLit(0, "i32"), "1"
 
         tot_bz: KExpr = KVar(bpars[0].bound)
+        tot_bz_u64: KExpr = KUnOp("u64", KVar(bpars[0].bound))
         for bp in bpars[1:]:
             tot_bz = KBinOp("*", tot_bz, KVar(bp.bound))
+            tot_bz_u64 = KBinOp("*", tot_bz_u64, KUnOp("u64", KVar(bp.bound)))
         batch_prod_str = " * ".join(bp.bound for bp in bpars)
         grid_z_expr = f"({batch_prod_str}) * {split_k}"
-        body.append(KDeclScalar("_bz_tot", "i32", KBinOp("*", tot_bz, KLit(split_k, "i32"))))
-        body.append(KEarlyReturn(KBinOp(">=", KVar("blockIdx.z"), KVar("_bz_tot")), uniformity="ctaUniform"))
+        body.append(KDeclScalar("_bz_tot", "u64", KBinOp("*", tot_bz_u64, KLit(split_k, "u64"))))
+        body.append(KEarlyReturn(
+            KBinOp(">=", KUnOp("u64", KVar("blockIdx.z")), KVar("_bz_tot")),
+            uniformity="ctaUniform",
+        ))
         body.append(KDeclScalar("_sk_id", "i32", KBinOp("%", KVar("blockIdx.z"), KLit(split_k, "i32"))))
         body.append(KDeclScalar("_b_lin", "i32", KBinOp("/", KVar("blockIdx.z"), KLit(split_k, "i32"))))
         batch_lin_k = KVar("_b_lin")
@@ -8803,7 +8877,7 @@ def _lower_par2d(
             n_warps = max(1, min(16, (bm_sg * bn_sg) // ws_sg))
         thr_sg = n_warps * ws_sg
         m_tile_sg = 4 if len(contracts) == 1 else (2 if len(contracts) == 2 else 1)
-        req_split_k = int(sched.get(f"{c0_id}.split_k", 1))
+        req_split_k = _static_safe_split_k(bpars, int(sched.get(f"{c0_id}.split_k", 1)))
         split_k_ok = _is_split_k_eligible(tp, p1, contracts, bpars, hoisted_batch_lets)
         split_k = req_split_k if (req_split_k > 1 and split_k_ok) else 1
         sum_monoid_sg = MonoidInfo("Sum", ("Sum",), state_arity=1, input_arity=1)
@@ -9171,7 +9245,7 @@ def _lower_par2d(
         frag_reuse = str(sched.get(f"{c0_id}.frag_reuse", "mn"))
         cta_order = str(sched.get(f"{p0.node_id}.cta_order", "row"))
         epilogue_mode = str(sched.get(f"{p1.node_id}.epilogue_mode", "direct"))
-        req_split_k = int(sched.get(f"{c0_id}.split_k", 1))
+        req_split_k = _static_safe_split_k(bpars, int(sched.get(f"{c0_id}.split_k", 1)))
         split_k_mode = str(sched.get(f"{c0_id}.split_k_mode", "atomic"))
         split_k_ok = _is_split_k_eligible(tp, p1, contracts, bpars, hoisted_batch_lets, split_k_mode=split_k_mode)
         split_k = req_split_k if (req_split_k > 1 and split_k_ok) else 1

@@ -1073,6 +1073,8 @@ def _emit_kexpr(e: KExpr, smem_offsets: Dict[str, Tuple[int, int]], is_cuda: boo
             return f"((int)({a}))"
         if e.op == "u32":
             return f"((unsigned int)(long long)({a}))"
+        if e.op == "u64":
+            return f"((u64)({a}))"
         if e.op == "popc":
             return f"bean_popc_u32((unsigned int)({a}))"
         if e.op == "f32":
@@ -3807,8 +3809,11 @@ def _emit_cuda_splitk_workspace_pair(km: KernelModule, kernel_name: str) -> str:
         f"    cudaError_t __e = cudaFuncSetAttribute({kernel_name}_partial, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)__smem);",
         "    if (__e != cudaSuccess) return (int)__e;",
         "  }",
-        f"  dim3 __grid_p((unsigned int)({gx_p}), (unsigned int)({gy_p}), (unsigned int)({gz_p}));",
-        f"  dim3 __grid_r((unsigned int)({gx_r}), (unsigned int)({gy_r}), (unsigned int)({gz_r}));",
+        f"  unsigned long long __gz_p_u64 = (unsigned long long)({gz_p});",
+        f"  unsigned long long __gz_r_u64 = (unsigned long long)({gz_r});",
+        "  if (__gz_p_u64 == 0ULL || __gz_p_u64 > 65535ULL || __gz_r_u64 == 0ULL || __gz_r_u64 > 65535ULL) return -22;",
+        f"  dim3 __grid_p((unsigned int)({gx_p}), (unsigned int)({gy_p}), (unsigned int)__gz_p_u64);",
+        f"  dim3 __grid_r((unsigned int)({gx_r}), (unsigned int)({gy_r}), (unsigned int)__gz_r_u64);",
         f"  {kernel_name}_partial<<<__grid_p, {thr_p}, __smem, stream>>>({', '.join(call_part_args)});",
         "  cudaError_t __e1 = cudaGetLastError();",
         "  if (__e1 != cudaSuccess) return (int)__e1;",
@@ -4392,7 +4397,17 @@ def extract_tile_contract(
                     return False
         return True
 
-    fp_contract = "fast_math_standard" if analysis.precision_sites else "strict_ieee"
+    # Atomic FP reductions (`atomicAdd` on f32/bf16/f16) are order-nondeterministic
+    # and MUST NEVER be classified as `strict_ieee`.
+    has_atomic_fp = bool(km.launch.uses_atomic) or any(
+        (p[0] if isinstance(p, tuple) else getattr(p, "tag", "")) == "atomic_f32_add"
+        for p in analysis.precision_sites
+    )
+    fp_contract = (
+        "relaxed_reassoc"
+        if has_atomic_fp
+        else ("fast_math_standard" if analysis.precision_sites else "strict_ieee")
+    )
     hw_contract = "sm_80" if uses_async else "portable_cuda"
     return TileContract(
         tile_name=tile_fn,
