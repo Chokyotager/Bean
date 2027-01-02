@@ -7,8 +7,18 @@ safety, synchronization, SMEM, swizzle, bank-conflict, bounds, and precision cer
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 from bean_ast import BeanProgram, Param
+from bean_launch import (
+    ArgABIMeta,
+    HardwareLaunchLimits,
+    LaunchResolutionError,
+    SymConst,
+    SymExpr,
+    default_launch_limits,
+    eval_sym_expr,
+    parse_sym_expr,
+)
 from bean_typecheck import MonoidInfo
 
 
@@ -493,6 +503,133 @@ class LaunchMeta:
     atomic_outputs: List[str] = field(default_factory=list)
     warp_size: int = 32
     min_blocks_per_sm: int = 0  # Optional second arg of __launch_bounds__(threads, min_blocks_per_sm)
+    # Bean v0.7 structured symbolic extensions (backward-compatible defaults)
+    block_expr: Optional[Tuple[Union[str, int, SymExpr], Union[str, int, SymExpr], Union[str, int, SymExpr]]] = None
+    smem_expr: Optional[Union[str, int, SymExpr]] = None
+    workspace_bytes_expr: Optional[Union[str, int, SymExpr]] = None
+    preparation_required: bool = False
+    dependencies: Tuple[str, ...] = ()
+    arg_abi: Optional[ArgABIMeta] = None
+
+    @property
+    def grid_sym_exprs(self) -> Tuple[SymExpr, SymExpr, SymExpr]:
+        return (
+            parse_sym_expr(self.grid_expr[0]),
+            parse_sym_expr(self.grid_expr[1]),
+            parse_sym_expr(self.grid_expr[2]),
+        )
+
+    @property
+    def block_sym_exprs(self) -> Tuple[SymExpr, SymExpr, SymExpr]:
+        if self.block_expr is not None:
+            return (
+                parse_sym_expr(self.block_expr[0]),
+                parse_sym_expr(self.block_expr[1]),
+                parse_sym_expr(self.block_expr[2]),
+            )
+        return (
+            SymConst(int(self.block_dims[0])),
+            SymConst(int(self.block_dims[1])),
+            SymConst(int(self.block_dims[2])),
+        )
+
+    @property
+    def smem_sym_expr(self) -> SymExpr:
+        if self.smem_expr is not None:
+            return parse_sym_expr(self.smem_expr)
+        return SymConst(int(self.dynamic_smem_bytes))
+
+    def free_dims(self) -> Tuple[str, ...]:
+        s = set()
+        for e in self.grid_sym_exprs:
+            s.update(e.free_vars())
+        for e in self.block_sym_exprs:
+            s.update(e.free_vars())
+        s.update(self.smem_sym_expr.free_vars())
+        if self.workspace_bytes_expr is not None:
+            s.update(parse_sym_expr(self.workspace_bytes_expr).free_vars())
+        return tuple(sorted(s))
+
+    def resolve_grid(
+        self,
+        dims: Mapping[str, int],
+        *,
+        check_hw_limits: bool = True,
+        limits: Optional[HardwareLaunchLimits] = None,
+    ) -> Tuple[int, int, int]:
+        lim = limits or default_launch_limits(self.target)
+        gx, gy, gz = (eval_sym_expr(e, dims) for e in self.grid_sym_exprs)
+        if gx < 0 or gy < 0 or gz < 0:
+            raise LaunchResolutionError(f"Resolved negative grid dimensions {(gx, gy, gz)} for {self.target}")
+        if check_hw_limits:
+            if gx > lim.max_grid_x or gy > lim.max_grid_y or gz > lim.max_grid_z:
+                raise LaunchResolutionError(
+                    f"Resolved grid {(gx, gy, gz)} exceeds {lim.target} hardware limits "
+                    f"({lim.max_grid_x}, {lim.max_grid_y}, {lim.max_grid_z})"
+                )
+        return (gx, gy, gz)
+
+    def resolve_block(
+        self,
+        dims: Mapping[str, int],
+        *,
+        check_hw_limits: bool = True,
+        limits: Optional[HardwareLaunchLimits] = None,
+    ) -> Tuple[int, int, int]:
+        lim = limits or default_launch_limits(self.target)
+        bx, by, bz = (eval_sym_expr(e, dims) for e in self.block_sym_exprs)
+        if bx <= 0 or by <= 0 or bz <= 0:
+            raise LaunchResolutionError(f"Block dimensions must be strictly positive, got {(bx, by, bz)}")
+        total = bx * by * bz
+        if check_hw_limits:
+            if bx > lim.max_block_x or by > lim.max_block_y or bz > lim.max_block_z or total > lim.max_threads_per_block:
+                raise LaunchResolutionError(
+                    f"Resolved block {(bx, by, bz)} (total={total}) exceeds {lim.target} hardware limits "
+                    f"(max_block=({lim.max_block_x},{lim.max_block_y},{lim.max_block_z}), max_threads={lim.max_threads_per_block})"
+                )
+        return (bx, by, bz)
+
+    def resolve_shared_memory(
+        self,
+        dims: Mapping[str, int],
+        *,
+        max_smem_bytes: Optional[int] = None,
+        limits: Optional[HardwareLaunchLimits] = None,
+    ) -> int:
+        lim = limits or default_launch_limits(self.target)
+        smem = eval_sym_expr(self.smem_sym_expr, dims)
+        if smem < 0:
+            raise LaunchResolutionError(f"Resolved negative shared memory size {smem} bytes")
+        cap = max_smem_bytes if max_smem_bytes is not None else lim.max_shared_memory_bytes
+        if smem > cap:
+            raise LaunchResolutionError(
+                f"Resolved shared memory {smem} bytes exceeds limit {cap} bytes for {lim.target}"
+            )
+        return smem
+
+    def resolve_workspace_bytes(self, dims: Mapping[str, int]) -> int:
+        if self.workspace_bytes_expr is None:
+            return 0
+        ws = eval_sym_expr(self.workspace_bytes_expr, dims)
+        if ws < 0:
+            raise LaunchResolutionError(f"Resolved negative workspace size {ws} bytes")
+        return ws
+
+    def to_structured_dict(self) -> Dict[str, Any]:
+        return {
+            "target": self.target,
+            "grid": [e.to_dict() for e in self.grid_sym_exprs],
+            "grid_expr": list(self.grid_expr),
+            "block": [e.to_dict() for e in self.block_sym_exprs],
+            "shared_memory": self.smem_sym_expr.to_dict(),
+            "threads_per_cta": self.threads_per_cta,
+            "uses_atomic": self.uses_atomic,
+            "atomic_outputs": list(self.atomic_outputs),
+            "warp_size": self.warp_size,
+            "preparation_required": self.preparation_required,
+            "dependencies": list(self.dependencies),
+            "free_dims": list(self.free_dims()),
+        }
 
 
 @dataclass

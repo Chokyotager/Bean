@@ -334,6 +334,46 @@ _CLASS_SKIP_ATTRS = frozenset({
     "__annotate_func__",
 })
 _STDLIB_MODS = sys.stdlib_module_names | frozenset({"builtins", "_abc", "_io", "_thread", "_weakref", "_collections"})
+_MOD_DEPRECATED_TABLES = (
+    "__deprecated_attrs__",
+    "__former_attrs__",
+    "__expired_functions__",
+    "__expired_attributes__",
+)
+
+
+def _lookup_module_attr(mod: types.ModuleType, attr_name: str) -> Tuple[bool, Any]:
+    """Safely inspect a module attribute without triggering deprecated PEP 562 `__getattr__` warnings.
+
+    1. Checks direct membership in `vars(mod)` first (never invokes `__getattr__`).
+    2. For plain `types.ModuleType` instances without `__getattr__`, absence from `vars(mod)`
+       definitively indicates the attribute is not defined on the module.
+    3. For modules defining `__getattr__` (or `ModuleType` subclasses), skips attributes listed in
+       deprecation/expiration tables or excluded from an explicit `__all__` export list, then
+       resolves legitimate dynamic attributes via `getattr`.
+    """
+    try:
+        mod_dict = vars(mod)
+    except TypeError:
+        mod_dict = None
+
+    if isinstance(mod_dict, dict):
+        if attr_name in mod_dict:
+            return True, mod_dict[attr_name]
+        if type(mod) is types.ModuleType and "__getattr__" not in mod_dict:
+            return False, None
+        for tbl_name in _MOD_DEPRECATED_TABLES:
+            tbl = mod_dict.get(tbl_name)
+            if isinstance(tbl, (dict, set, frozenset, list, tuple)) and attr_name in tbl:
+                return False, None
+        mod_all = mod_dict.get("__all__")
+        if isinstance(mod_all, (list, tuple, set, frozenset)) and attr_name not in mod_all:
+            return False, None
+
+    try:
+        return True, getattr(mod, attr_name)
+    except AttributeError:
+        return False, None
 
 
 def _is_stdlib_owner(obj: Any) -> bool:
@@ -406,17 +446,18 @@ def _hash_value_recursive(
             active.add(oid)
             try:
                 for an in sorted(attr_hints):
-                    if hasattr(v, an):
-                        av = getattr(v, an)
-                        if isinstance(av, types.ModuleType):
-                            continue
-                        # On stdlib modules, hash referenced primitives/identities without descending
-                        # into volatile process-global stdlib caches (e.g. weakref._registry, tempfile RNG).
-                        if is_std and _is_stdlib_owner(av) and not isinstance(av, (bool, int, float, str, bytes)):
-                            h.update(f"stdmattr:{an}={type(av).__qualname__}:{getattr(av, '__qualname__', '')};".encode("utf-8"))
-                        else:
-                            h.update(f"mattr:{an}=".encode("utf-8"))
-                            cyc = _merge_cyc(cyc, _hash_value_recursive(av, h, active, memo, depth + 1, None))
+                    found, av = _lookup_module_attr(v, an)
+                    if not found:
+                        continue
+                    if isinstance(av, types.ModuleType):
+                        continue
+                    # On stdlib modules, hash referenced primitives/identities without descending
+                    # into volatile process-global stdlib caches (e.g. weakref._registry, tempfile RNG).
+                    if is_std and _is_stdlib_owner(av) and not isinstance(av, (bool, int, float, str, bytes)):
+                        h.update(f"stdmattr:{an}={type(av).__qualname__}:{getattr(av, '__qualname__', '')};".encode("utf-8"))
+                    else:
+                        h.update(f"mattr:{an}=".encode("utf-8"))
+                        cyc = _merge_cyc(cyc, _hash_value_recursive(av, h, active, memo, depth + 1, None))
             finally:
                 active.discard(oid)
             if cyc is not None:
@@ -588,7 +629,7 @@ def _hash_callable_into(
             except ValueError:
                 h.update(b"<empty_cell>;")
             else:
-                cyc = _merge_cyc(cyc, _hash_value_recursive(cv, h, active, memo, depth + 1, None))
+                cyc = _merge_cyc(cyc, _hash_value_recursive(cv, h, active, memo, depth + 1, attr_hints=names))
 
     fn_globals = getattr(fn, "__globals__", None)
     if isinstance(fn_globals, dict) and names:
