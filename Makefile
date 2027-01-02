@@ -131,6 +131,7 @@ test: runtime lean_core
 	python3 tests/test_v07_m12_stateflow_scans.py
 	python3 tests/test_v07_m13_higher_order_ad.py
 	python3 tests/test_v07_m2_m3_reflect_ext.py
+	python3 tests/test_v07_m4_m5_selfhost_bootstrap.py
 
 test_v06: lean_core
 	python3 scripts/ci_lean_axiom_audit.py
@@ -161,6 +162,7 @@ test_v06: lean_core
 	python3 tests/test_v07_m12_stateflow_scans.py
 	python3 tests/test_v07_m13_higher_order_ad.py
 	python3 tests/test_v07_m2_m3_reflect_ext.py
+	python3 tests/test_v07_m4_m5_selfhost_bootstrap.py
 
 test_fast: runtime lean_core
 	python3 scripts/run_tests_parallel.py
