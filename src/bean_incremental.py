@@ -1,15 +1,28 @@
 """Bean v0.6 Part 6 — Dependency-Aware Incremental Compilation & Verification (`bean_incremental.py`).
 
-Provides content-addressed reuse and strict dependency-aware invalidation across:
+Hardened for v0.6 release soundness:
   1. Content-addressed AST / stage / IR subgraph fingerprinting (`SubgraphFingerprint`).
   2. Strict `CompilerDepsKey` binding assumptions, arithmetic semantics, layouts/dtypes,
-     tensor bindings, schedules, target architecture, compiler version, and verifier version —
-     so changing ANY dependency deterministically invalidates all affected cached evidence.
-  3. Incremental type & shape checking (`incremental_typecheck`) over multi-stage programs.
-  4. Partial lowering & CUDA/NVRTC compilation (`incremental_compile`) reusing untouched stages.
-  5. Reusable certified subgraphs, batched parallel Lean 4 verification, and stage-wise
-     proof composition (`incremental_verify_equivalence`).
-  6. Persistent on-disk + bounded in-memory LRU cache (`IncrementalEngine`).
+     tensor bindings, schedules, target architecture, compiler version, verifier version,
+     AND a live cryptographic Lean workspace fingerprint (`compute_lean_env_fingerprint`).
+  3. **Authenticated Persistent Verification Cache (`bean_inc_cache_v2`)**:
+     - NEVER trusts unauthenticated `bool(cached["ok"])` verdicts!
+     - Enforces strict schema & exact Python types (`type(v) is bool`, rejecting string `"false"` etc.).
+     - Persists the FULL serialized `EquivalenceCertificate` alongside a SHA-256 record envelope.
+     - Revalidates every cache hit's cryptographic bindings against the live `(ref, cand, model,
+       assumptions, lean_env_fingerprint)` (or independently re-checks the certificate in Lean 4
+       when `verify_evidence_mode="lean_recheck"`).
+     - Uses atomic temp-file + `os.fsync` + `os.replace` writes guarded by `fcntl.flock` locks.
+  4. **Sound Whole-Program Proof Composition (`validate_whole_program_composition`)**:
+     - Explicitly checks exact I/O signature & ordering equality, absence of cross-stage state/oracle
+       mutations, exact top-level assumption equality, non-empty 1-to-1 stage alignment, disjoint
+       write sets (no WAW clobbering or aliasing), identical acyclic producer-consumer DAG topology,
+       identical output tensor coverage, and absence of hidden cross-stage side effects.
+     - Whenever whole-program composition cannot be formally justified, NEVER emits a stage-wise
+       global `ok=True`; instead falls back to whole-program Lean verification (`fallback_whole_program=True`)
+       or returns `ok=False` with `status="UNKNOWN"` and explicit `composition_violations`.
+  5. Incremental type & shape checking, partial lowering/CUDA codegen, and batched parallel Lean 4
+     verification with bounded in-memory LRU caches.
 
 Zero external dependencies (100% Python stdlib core).
 """
@@ -18,30 +31,71 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
+import tempfile
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import bean_ast as ast
 import bean_equiv as eq
 from bean_emit import emit_cuda
 from bean_gbean import format_bean
 from bean_kir import KernelModule
+from bean_lean_runner import resolve_lean_dir
 from bean_lower import lower_typed_program
 from bean_sched import derive_schedule_schema
 from bean_typecheck import TypedProgram, typecheck_program
+from bean_verify_strict import ALLOWED_LEAN_AXIOMS
 
 
-COMPILER_SEMANTICS_VERSION = "bean-compiler-v0.6.0"
-VERIFIER_SEMANTICS_VERSION = "bean-verifier-v0.6.0"
+COMPILER_SEMANTICS_VERSION = "bean-compiler-v0.6.1"
+VERIFIER_SEMANTICS_VERSION = "bean-verifier-v0.6.1"
+CACHE_SCHEMA_VERSION = "bean_inc_cache_v2"
+
+_LEAN_FINGERPRINT_FILES: Tuple[str, ...] = (
+    "lean-toolchain",
+    "lakefile.toml",
+    "Bean/Verified/Val.lean",
+    "Bean/Verified/SrcAST.lean",
+    "Bean/Verified/FPRefinement.lean",
+    "Bean/Verified/OptSound.lean",
+    "Bean/Verified/CuTeLayout.lean",
+    "Bean/Verified/EquivCert.lean",
+    "Bean/Verified/CostAlgebra.lean",
+)
 
 
 def _sha256_json(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def compute_lean_env_fingerprint(lean_dir: Optional[Union[str, Path]] = None) -> str:
+    """Compute a deterministic SHA-256 fingerprint of the active Lean workspace sources,
+    toolchain, and lakefile. Any modification to Lean verification sources or `BEAN_LEAN_DIR`
+    immediately changes this fingerprint and invalidates cached verification records."""
+    try:
+        ldir = resolve_lean_dir(lean_dir)
+    except Exception as exc:
+        return _sha256_json({"error": str(exc)})
+    h = hashlib.sha256()
+    h.update(f"lean_dir_schema:v1\n".encode("utf-8"))
+    for rel in _LEAN_FINGERPRINT_FILES:
+        fp = ldir / rel
+        if fp.is_file():
+            data = fp.read_bytes()
+            h.update(f"FILE:{rel}:{len(data)}:".encode("utf-8"))
+            h.update(hashlib.sha256(data).hexdigest().encode("utf-8"))
+            h.update(b"\n")
+        else:
+            h.update(f"MISSING:{rel}\n".encode("utf-8"))
+    return h.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -120,25 +174,41 @@ def _collect_referenced_tensors_expr(e: ast.Expr, out: set) -> None:
             _collect_referenced_tensors_expr(el, out)
 
 
-def _collect_referenced_tensors_stmt(st: ast.Stmt, reads: set, writes: set) -> None:
+def _collect_referenced_tensors_stmt(
+    st: ast.Stmt, reads: set, writes: set, flags: Optional[Dict[str, bool]] = None
+) -> None:
     if isinstance(st, (ast.ParStmt, ast.ForStmt)):
+        if isinstance(st, ast.ForStmt) and flags is not None:
+            flags["has_for"] = True
         for sub in st.body:
-            _collect_referenced_tensors_stmt(sub, reads, writes)
+            _collect_referenced_tensors_stmt(sub, reads, writes, flags)
+    elif isinstance(st, ast.WhileTileStmt):
+        if flags is not None:
+            flags["has_while"] = True
+        for sub in st.body:
+            _collect_referenced_tensors_stmt(sub, reads, writes, flags)
     elif isinstance(st, ast.IfStmt):
         _collect_referenced_tensors_expr(st.cond, reads)
         for sub in st.then_body:
-            _collect_referenced_tensors_stmt(sub, reads, writes)
+            _collect_referenced_tensors_stmt(sub, reads, writes, flags)
         for sub in st.else_body:
-            _collect_referenced_tensors_stmt(sub, reads, writes)
+            _collect_referenced_tensors_stmt(sub, reads, writes, flags)
     elif isinstance(st, ast.LetStmt):
         if isinstance(st.rhs, (ast.TileFoldExpr, ast.ScanFoldExpr)):
             for sub in st.rhs.body_stmts:
-                _collect_referenced_tensors_stmt(sub, reads, writes)
+                _collect_referenced_tensors_stmt(sub, reads, writes, flags)
             _collect_referenced_tensors_expr(st.rhs.result, reads)
+        elif isinstance(st.rhs, ast.OracleCallExpr):
+            if flags is not None:
+                flags["has_oracle"] = True
+            for a in st.rhs.args:
+                _collect_referenced_tensors_expr(a, reads)
         else:
             _collect_referenced_tensors_expr(st.rhs, reads)
     elif isinstance(st, ast.StoreStmt):
         writes.add(st.target)
+        if st.is_atomic and flags is not None:
+            flags["has_atomic"] = True
         for ix in st.indices:
             _collect_referenced_tensors_expr(ix, reads)
         _collect_referenced_tensors_expr(st.rhs, reads)
@@ -157,6 +227,8 @@ class StageSubgraph:
     write_tensors: Tuple[str, ...]
     content_hash: str
     stage_bindings: Tuple[Tuple[str, str], ...]
+    has_atomic: bool = False
+    has_side_effect_ctrl: bool = False
 
 
 def extract_stage_subgraphs(prog: Union[str, ast.BeanProgram]) -> List[StageSubgraph]:
@@ -167,7 +239,6 @@ def extract_stage_subgraphs(prog: Union[str, ast.BeanProgram]) -> List[StageSubg
     all_params: Dict[str, ast.Param] = {
         param.name: param for param in (list(p.inputs) + list(p.states) + list(p.outputs))
     }
-    in_names = {param.name for param in p.inputs}
     st_names = {param.name for param in p.states}
     out_names = {param.name for param in p.outputs}
 
@@ -175,9 +246,9 @@ def extract_stage_subgraphs(prog: Union[str, ast.BeanProgram]) -> List[StageSubg
     for idx, stmt in enumerate(p.body):
         reads: set = set()
         writes: set = set()
-        _collect_referenced_tensors_stmt(stmt, reads, writes)
+        flags: Dict[str, bool] = {"has_for": False, "has_while": False, "has_oracle": False, "has_atomic": False}
+        _collect_referenced_tensors_stmt(stmt, reads, writes, flags)
 
-        # Build minimal self-contained BeanProgram for this stage
         stage_inputs: List[ast.Param] = []
         stage_outputs: List[ast.Param] = []
         stage_states: List[ast.Param] = []
@@ -193,7 +264,6 @@ def extract_stage_subgraphs(prog: Union[str, ast.BeanProgram]) -> List[StageSubg
                 stage_outputs.append(pr)
             else:
                 stage_inputs.append(pr)
-        # Ensure at least one input/output if stage is pure constant store
         if not stage_inputs and p.inputs:
             stage_inputs.append(p.inputs[0])
         if not stage_outputs and p.outputs:
@@ -229,13 +299,186 @@ def extract_stage_subgraphs(prog: Union[str, ast.BeanProgram]) -> List[StageSubg
                 write_tensors=tuple(sorted(writes)),
                 content_hash=ch,
                 stage_bindings=bindings,
+                has_atomic=flags["has_atomic"],
+                has_side_effect_ctrl=flags["has_for"] or flags["has_while"] or flags["has_oracle"],
             )
         )
     return stages
 
 
 # ---------------------------------------------------------------------------
-# 2. Reports & Cache Records
+# 2. Whole-Program Proof Composition Validator (P0-2)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CompositionCertificate:
+    """Independently checkable whole-program proof composition certificate.
+
+    Establishes that verifying each stage `(ref_stage[i] == cand_stage[i])` for
+    `i = 0..k-1` soundly implies whole-program semantic equivalence `ref == cand`."""
+
+    composable: bool
+    violations: Tuple[str, ...] = ()
+    stage_count: int = 0
+    input_sig: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = ()
+    output_sig: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = ()
+    stage_write_targets: Tuple[Tuple[str, ...], ...] = ()
+    dag_edges: Tuple[Tuple[int, int, str], ...] = ()  # (producer_stage, consumer_stage, tensor_name)
+    composition_sha256: str = ""
+
+
+def _param_sig(params: Sequence[ast.Param]) -> Tuple[Tuple[str, str, Tuple[str, ...]], ...]:
+    return tuple((p.name, p.dtype, tuple(str(s) for s in p.shape)) for p in params)
+
+
+def validate_whole_program_composition(
+    ref_prog: ast.BeanProgram,
+    cand_prog: ast.BeanProgram,
+    ref_stages: Sequence[StageSubgraph],
+    cand_stages: Sequence[StageSubgraph],
+    deps: Optional[CompilerDepsKey] = None,
+) -> CompositionCertificate:
+    """Strictly verify all structural, dataflow, aliasing, ownership, and ordering
+    preconditions required for per-stage equivalence proofs to compose into
+    whole-program equivalence.
+
+    Any violation sets `composable = False` and lists every violation explicitly."""
+    violations: List[str] = []
+
+    ref_in = _param_sig(ref_prog.inputs)
+    cand_in = _param_sig(cand_prog.inputs)
+    ref_out = _param_sig(ref_prog.outputs)
+    cand_out = _param_sig(cand_prog.outputs)
+    ref_st = _param_sig(ref_prog.states)
+    cand_st = _param_sig(cand_prog.states)
+
+    # 1. Original input/output signatures AND EXACT ORDERING
+    if ref_in != cand_in:
+        violations.append("input_signature_or_order_mismatch")
+    if ref_out != cand_out:
+        violations.append("output_signature_or_order_mismatch")
+
+    # 2. State ownership & oracle purity
+    if ref_st != cand_st:
+        violations.append("state_signature_or_order_mismatch")
+    if ref_prog.states or cand_prog.states:
+        violations.append("mutable_state_cross_stage_unsupported")
+    if ref_prog.oracles or cand_prog.oracles:
+        violations.append("oracle_side_effects_unsupported")
+
+    # 3. Top-level assumptions equality
+    if [str(a) for a in ref_prog.assumptions] != [str(a) for a in cand_prog.assumptions]:
+        violations.append("top_level_assumptions_mismatch")
+
+    # 4. Stage count, non-empty, pure top-level ParStmt structure
+    if not ref_prog.body or not cand_prog.body:
+        violations.append("empty_program_body")
+    if len(ref_stages) != len(cand_stages):
+        violations.append(f"stage_count_mismatch:{len(ref_stages)}!={len(cand_stages)}")
+
+    for i, st in enumerate(ref_prog.body):
+        if not isinstance(st, ast.ParStmt):
+            violations.append(f"ref_stage_{i}_not_pure_par:{type(st).__name__}")
+    for i, st in enumerate(cand_prog.body):
+        if not isinstance(st, ast.ParStmt):
+            violations.append(f"cand_stage_{i}_not_pure_par:{type(st).__name__}")
+
+    # 5. Per-stage write targets, aliasing, disjointness, WAW/WAR/RAW producer-consumer DAG
+    out_names = {p.name for p in ref_prog.outputs}
+    in_names = {p.name for p in ref_prog.inputs}
+    if out_names & in_names:
+        violations.append("input_output_tensor_aliasing")
+
+    def _analyze_dag(
+        stages: Sequence[StageSubgraph], side: str
+    ) -> Tuple[List[Tuple[str, ...]], List[Tuple[int, int, str]], Set[str]]:
+        written_by: Dict[str, int] = {}
+        write_seq: List[Tuple[str, ...]] = []
+        edges: List[Tuple[int, int, str]] = []
+        for idx, sg in enumerate(stages):
+            write_seq.append(sg.write_tensors)
+            if not sg.write_tensors:
+                violations.append(f"{side}_stage_{idx}_writes_nothing")
+            if sg.has_side_effect_ctrl:
+                violations.append(f"{side}_stage_{idx}_side_effect_control_flow")
+            if sg.has_atomic:
+                violations.append(f"{side}_stage_{idx}_atomic_write_cross_stage_unsupported")
+            # Check reads BEFORE recording this stage's writes (detects self-read/in-place mutation!)
+            for rt in sg.read_tensors:
+                if rt in sg.write_tensors:
+                    violations.append(f"{side}_stage_{idx}_in_place_read_write_aliasing:{rt}")
+                elif rt in written_by:
+                    edges.append((written_by[rt], idx, rt))
+                elif rt not in in_names:
+                    # Reading an output tensor BEFORE any stage has written it (WAR / uninitialized read!)
+                    violations.append(f"{side}_stage_{idx}_reads_uninitialized_or_later_written_tensor:{rt}")
+            # Record writes and forbid duplicate writes (WAW clobbering across stages!)
+            for wt in sg.write_tensors:
+                if wt not in out_names:
+                    violations.append(f"{side}_stage_{idx}_writes_non_output_tensor:{wt}")
+                if wt in written_by:
+                    violations.append(f"{side}_stage_{idx}_duplicate_write_WAW:{wt}_also_written_by_{written_by[wt]}")
+                else:
+                    written_by[wt] = idx
+        return write_seq, edges, set(written_by.keys())
+
+    ref_writes, ref_edges, ref_written_all = _analyze_dag(ref_stages, "ref")
+    cand_writes, cand_edges, cand_written_all = _analyze_dag(cand_stages, "cand")
+
+    # 6. Exact 1-to-1 stage write-target alignment (forbids omitted, duplicated, or reordered stages!)
+    if len(ref_writes) == len(cand_writes):
+        for i, (rw, cw) in enumerate(zip(ref_writes, cand_writes)):
+            if rw != cw:
+                violations.append(f"stage_{i}_write_target_mismatch:{rw}!={cw}")
+
+    # 7. Exact producer-consumer DAG topology equality
+    if sorted(ref_edges) != sorted(cand_edges):
+        violations.append(f"producer_consumer_dag_mismatch:{ref_edges}!={cand_edges}")
+
+    # 8. Exact output coverage (every declared output written identically)
+    if ref_written_all != cand_written_all:
+        violations.append(f"written_output_set_mismatch:{sorted(ref_written_all)}!={sorted(cand_written_all)}")
+    unwritten = out_names - ref_written_all
+    if unwritten:
+        violations.append(f"unwritten_declared_outputs:{sorted(unwritten)}")
+
+    # 9. Cross-stage tensor binding consistency across ref & cand stages
+    if len(ref_stages) == len(cand_stages):
+        for i, (rs, cs) in enumerate(zip(ref_stages, cand_stages)):
+            if rs.stage_bindings != cs.stage_bindings:
+                # Stage read sets may differ if e.g. dead input dropped, which is safe ONLY if
+                # every shared tensor has identical dtype:shape and stage proof validates full sigs;
+                # check that no tensor changes dtype/shape!
+                rm = dict(rs.stage_bindings)
+                cm = dict(cs.stage_bindings)
+                for k in set(rm) & set(cm):
+                    if rm[k] != cm[k]:
+                        violations.append(f"stage_{i}_tensor_type_mismatch:{k}:{rm[k]}!={cm[k]}")
+
+    composable = len(violations) == 0
+    payload = {
+        "composable": composable,
+        "stage_count": len(ref_stages),
+        "input_sig": [list(x[:2]) + [list(x[2])] for x in ref_in],
+        "output_sig": [list(x[:2]) + [list(x[2])] for x in ref_out],
+        "stage_write_targets": [list(w) for w in ref_writes],
+        "dag_edges": [list(e) for e in sorted(ref_edges)],
+        "deps_hash": deps.deps_hash if deps is not None else "",
+    }
+    return CompositionCertificate(
+        composable=composable,
+        violations=tuple(violations),
+        stage_count=len(ref_stages),
+        input_sig=ref_in,
+        output_sig=ref_out,
+        stage_write_targets=tuple(ref_writes),
+        dag_edges=tuple(sorted(ref_edges)),
+        composition_sha256=_sha256_json(payload),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Reports & Authenticated Cache Records (P0-1)
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -287,6 +530,7 @@ class StageEquivEvidence:
     axioms: Tuple[str, ...]
     from_cache: bool
     error: str = ""
+    trust_boundary: str = "lean_machine_checked"  # | "lean_rechecked_from_cache" | "cached_evidence_binding_revalidated" | "rejected"
 
 
 @dataclass(frozen=True)
@@ -294,15 +538,188 @@ class IncrementalVerifyResult:
     ok: bool
     stage_evidence: Tuple[StageEquivEvidence, ...]
     report: InvalidationReport
+    status: str = "PROVED"
+    composition: Optional[CompositionCertificate] = None
+    used_whole_program_fallback: bool = False
+
+
+def _make_verify_cache_record(
+    *,
+    cache_key: str,
+    lean_env_fingerprint: str,
+    cert: eq.EquivalenceCertificate,
+) -> Dict[str, Any]:
+    """Construct a strictly typed, cryptographically integrity-enveloped cache record
+    containing the complete independently checkable `EquivalenceCertificate`."""
+    body = {
+        "schema": CACHE_SCHEMA_VERSION,
+        "cache_key": cache_key,
+        "lean_env_fingerprint": lean_env_fingerprint,
+        "ok": True,
+        "status": eq.EquivalenceStatus.PROVED.value,
+        "cert_sha256": cert.certificate_sha256,
+        "axioms": list(cert.lean_axioms),
+        "certificate": cert.to_dict(),
+    }
+    body["record_sha256"] = _sha256_json(body)
+    return body
+
+
+def _validate_verify_cache_record(
+    rec: Any,
+    *,
+    expected_cache_key: str,
+    expected_lean_env_fp: str,
+    ref_stage: StageSubgraph,
+    cand_stage: StageSubgraph,
+    arithmetic_model: eq.ArithmeticModel,
+    assumptions: eq.EquivalenceAssumptions,
+    verify_evidence_mode: str,
+    lean_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[Optional[StageEquivEvidence], str]:
+    """Strictly validate a persisted verification cache record.
+
+    NEVER coerces booleans (`bool("false") == True` is impossible here!), NEVER trusts
+    stored `ok` flags without revalidating the cryptographic envelope, Lean workspace
+    fingerprint, and full `EquivalenceCertificate` bindings against the live programs!
+    Returns `(evidence, '')` on valid hit, or `(None, rejection_reason)` on ANY anomaly."""
+    if not isinstance(rec, dict):
+        return None, "record_not_dict"
+    if rec.get("schema") != CACHE_SCHEMA_VERSION:
+        return None, f"schema_mismatch:{rec.get('schema')!r}"
+
+    # Strict exact type checks (NO truthy coercion!)
+    raw_ok = rec.get("ok")
+    if type(raw_ok) is not bool or raw_ok is not True:
+        return None, f"invalid_ok_type_or_value:{type(raw_ok).__name__}:{raw_ok!r}"
+    if type(rec.get("status")) is not str or rec.get("status") != eq.EquivalenceStatus.PROVED.value:
+        return None, f"invalid_status:{rec.get('status')!r}"
+    if type(rec.get("cache_key")) is not str or rec["cache_key"] != expected_cache_key:
+        return None, "cache_key_mismatch"
+    if type(rec.get("lean_env_fingerprint")) is not str or rec["lean_env_fingerprint"] != expected_lean_env_fp:
+        return None, "stale_lean_environment_fingerprint"
+    if type(rec.get("cert_sha256")) is not str or len(rec["cert_sha256"]) != 64:
+        return None, "invalid_cert_sha256"
+    if not isinstance(rec.get("axioms"), list) or not all(type(a) is str for a in rec["axioms"]):
+        return None, "invalid_axioms_field"
+    if not (set(rec["axioms"]) <= ALLOWED_LEAN_AXIOMS):
+        return None, f"disallowed_axioms:{rec['axioms']}"
+    if type(rec.get("record_sha256")) is not str or len(rec["record_sha256"]) != 64:
+        return None, "missing_record_sha256"
+    if not isinstance(rec.get("certificate"), dict):
+        return None, "missing_serialized_certificate"
+
+    # Cryptographic integrity check of the entire record envelope
+    check_copy = {k: v for k, v in rec.items() if k != "record_sha256"}
+    if _sha256_json(check_copy) != rec["record_sha256"]:
+        return None, "record_sha256_tampered"
+
+    # Reconstruct full EquivalenceCertificate & validate ALL bindings against LIVE programs!
+    try:
+        cert = eq.EquivalenceCertificate.from_dict(rec["certificate"])
+    except Exception as exc:
+        return None, f"malformed_certificate:{exc}"
+
+    if cert.certificate_sha256 != rec["cert_sha256"]:
+        return None, "cert_sha256_mismatch_with_certificate"
+    if cert.compute_digest() != cert.certificate_sha256:
+        return None, "certificate_digest_tampered"
+    if cert.verifier_version != eq.EQUIV_VERIFIER_VERSION:
+        return None, "stale_equiv_verifier_version"
+    if cert.compiler_semantics_version != eq.COMPILER_SEMANTICS_VERSION:
+        return None, "stale_equiv_compiler_semantics_version"
+    if cert.arithmetic_model != arithmetic_model:
+        return None, "certificate_arithmetic_model_mismatch"
+    if cert.relation_kind in (eq.RelationKind.STRUCTURAL_SAFETY_ONLY, eq.RelationKind.EMPIRICAL_NUMERICAL_ONLY):
+        return None, f"disallowed_relation_kind:{cert.relation_kind.value}"
+    if not eq._relation_matches_model(arithmetic_model, cert.relation_kind, assumptions):
+        return None, "certificate_relation_not_allowed_for_assumptions"
+    if not (set(cert.lean_axioms) <= ALLOWED_LEAN_AXIOMS):
+        return None, "certificate_disallowed_axioms"
+
+    # Recompute live hashes of reference stage, candidate stage, assumptions, and proof witness
+    try:
+        ref_norm = eq._normalize_input(ref_stage.sub_program)
+        cand_norm = eq._normalize_input(cand_stage.sub_program)
+    except Exception as exc:
+        return None, f"live_program_normalization_failed:{exc}"
+
+    if cert.reference_sha256 != ref_norm.digest:
+        return None, "certificate_reference_sha256_mismatch"
+    if cert.candidate_sha256 != cand_norm.digest:
+        return None, "certificate_candidate_sha256_mismatch"
+    expected_assump_sha = eq._sha256_text(eq._canonical_json(assumptions.to_dict()))
+    if cert.assumptions_sha256 != expected_assump_sha:
+        return None, "certificate_assumptions_sha256_mismatch"
+    expected_witness_sha = eq._sha256_text(eq._canonical_json(cert.proof_witness))
+    if cert.proof_witness_sha256 != expected_witness_sha:
+        return None, "certificate_witness_sha256_tampered"
+
+    if verify_evidence_mode == "lean_recheck":
+        # Independent machine-checked Lean 4 re-verification (zero cache trust!)
+        recheck = eq.verify_equivalence_certificate(
+            ref_stage.sub_program, cand_stage.sub_program, cert, lean_dir=lean_dir
+        )
+        if not recheck.ok:
+            return None, f"lean_recheck_failed:{recheck.error}"
+        return (
+            StageEquivEvidence(
+                stage_index=ref_stage.stage_index,
+                ok=True,
+                status=eq.EquivalenceStatus.PROVED.value,
+                cert_sha256=cert.certificate_sha256,
+                axioms=tuple(recheck.axioms),
+                from_cache=True,
+                trust_boundary="lean_rechecked_from_cache",
+            ),
+            "",
+        )
+
+    return (
+        StageEquivEvidence(
+            stage_index=ref_stage.stage_index,
+            ok=True,
+            status=eq.EquivalenceStatus.PROVED.value,
+            cert_sha256=cert.certificate_sha256,
+            axioms=tuple(cert.lean_axioms),
+            from_cache=True,
+            trust_boundary="cached_evidence_binding_revalidated",
+        ),
+        "",
+    )
+
+
+def _validate_compile_cache_record(rec: Any, expected_cache_key: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(rec, dict):
+        return None
+    if rec.get("schema") != CACHE_SCHEMA_VERSION:
+        return None
+    if type(rec.get("cache_key")) is not str or rec["cache_key"] != expected_cache_key:
+        return None
+    if type(rec.get("cuda_source")) is not str or type(rec.get("kernel_name")) is not str:
+        return None
+    bdims = rec.get("block_dims")
+    if not (isinstance(bdims, list) and len(bdims) == 3 and all(type(x) is int for x in bdims)):
+        return None
+    if type(rec.get("dynamic_smem_bytes")) is not int:
+        return None
+    if type(rec.get("record_sha256")) is not str or len(rec["record_sha256"]) != 64:
+        return None
+    check_copy = {k: v for k, v in rec.items() if k != "record_sha256"}
+    if _sha256_json(check_copy) != rec["record_sha256"]:
+        return None
+    return rec
 
 
 # ---------------------------------------------------------------------------
-# 3. Persistent LRU Content-Addressed `IncrementalEngine`
+# 4. Persistent Atomic Locked LRU `IncrementalEngine`
 # ---------------------------------------------------------------------------
 
 class IncrementalEngine:
     """Content-addressed incremental typechecking, partial lowering/compilation,
-    and batched Lean 4 verification engine with strict dependency-aware invalidation."""
+    and batched Lean 4 verification engine with authenticated persistent caching,
+    atomic concurrency-safe persistence, strict dependency invalidation, and
+    sound whole-program proof composition."""
 
     def __init__(
         self,
@@ -315,13 +732,13 @@ class IncrementalEngine:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_memory_entries = max(16, int(max_memory_entries))
 
-        # Bounded in-memory LRU caches
         self._tc_cache: OrderedDict[str, TypedProgram] = OrderedDict()
         self._compile_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._verify_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._last_deps: Optional[CompilerDepsKey] = None
+        self.corrupted_cache_files_rejected: int = 0
+        self.rejected_cache_entries: List[str] = []
 
-        # Load persistent cache index from disk if present
         if self.cache_dir is not None:
             self._load_disk_cache()
 
@@ -343,27 +760,85 @@ class IncrementalEngine:
     def _disk_path(self, kind: str) -> Optional[Path]:
         if self.cache_dir is None:
             return None
-        return self.cache_dir / f"bean_inc_{kind}_v1.json"
+        return self.cache_dir / f"bean_inc_{kind}_v2.json"
+
+    @contextmanager
+    def _disk_lock(self, kind: str, exclusive: bool) -> Iterator[None]:
+        if self.cache_dir is None:
+            yield
+            return
+        lock_path = self.cache_dir / f".bean_inc_{kind}_v2.lock"
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
     def _load_disk_cache(self) -> None:
         for kind, store in (("compile", self._compile_cache), ("verify", self._verify_cache)):
             p = self._disk_path(kind)
-            if p is not None and p.exists():
+            if p is None or not p.exists():
+                continue
+            with self._disk_lock(kind, exclusive=False):
                 try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        for k, v in data.items():
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                    if (
+                        not isinstance(raw, dict)
+                        or raw.get("schema") != CACHE_SCHEMA_VERSION
+                        or not isinstance(raw.get("entries"), dict)
+                    ):
+                        self.corrupted_cache_files_rejected += 1
+                        continue
+                    for k, v in raw["entries"].items():
+                        if isinstance(k, str) and isinstance(v, dict):
                             self._lru_put(store, k, v)
                 except Exception:
-                    pass
+                    self.corrupted_cache_files_rejected += 1
 
     def _save_disk_cache(self, kind: str, store: OrderedDict) -> None:
         p = self._disk_path(kind)
-        if p is not None:
-            p.write_text(json.dumps(dict(store), sort_keys=True), encoding="utf-8")
+        if p is None:
+            return
+        with self._disk_lock(kind, exclusive=True):
+            # Merge with any valid entries written concurrently by another process
+            merged: Dict[str, Any] = {}
+            if p.exists():
+                try:
+                    existing = json.loads(p.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(existing, dict)
+                        and existing.get("schema") == CACHE_SCHEMA_VERSION
+                        and isinstance(existing.get("entries"), dict)
+                    ):
+                        merged.update(existing["entries"])
+                except Exception:
+                    # Corrupted existing file is cleanly replaced by atomic write
+                    pass
+            merged.update(dict(store))
+            # Enforce bounded disk size too
+            if len(merged) > self.max_memory_entries:
+                keys = list(merged.keys())[-self.max_memory_entries:]
+                merged = {k: merged[k] for k in keys}
+            envelope = {"schema": CACHE_SCHEMA_VERSION, "entries": merged}
+            data = json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+            # Atomic temp-file write + fsync + os.replace (resilient to interrupted writes!)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".tmp_{kind}_", dir=str(p.parent))
+            try:
+                with os.fdopen(fd, "wb") as tf:
+                    tf.write(data)
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                os.replace(tmp_name, p)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
 
     def _stage_deps(self, base: CompilerDepsKey, stage: StageSubgraph) -> CompilerDepsKey:
-        """Restrict bindings & layouts to tensors relevant to this stage (plus global deps)."""
         rel = set(stage.read_tensors) | set(stage.write_tensors)
         rel_layouts = tuple((k, v) for k, v in base.layouts if k in rel or k == "*")
         rel_bindings = tuple(
@@ -380,7 +855,7 @@ class IncrementalEngine:
         self._last_deps = deps
         return reasons
 
-    # --- 3a. Incremental Type & Shape Checking ---
+    # --- 4a. Incremental Type & Shape Checking ---
 
     def incremental_typecheck(
         self,
@@ -410,8 +885,6 @@ class IncrementalEngine:
                 typed_stages.append(tp_s)
                 miss_idx.append(st.stage_index)
 
-        # Merge stage typing summaries into full TypedProgram without re-walking unchanged ASTs
-        # when all stages are independent; also validate top-level signature dims.
         full_tp = _merge_typed_stages(p, typed_stages)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         rep = InvalidationReport(
@@ -429,7 +902,7 @@ class IncrementalEngine:
             report=rep,
         )
 
-    # --- 3b. Partial Lowering & CUDA Codegen ---
+    # --- 4b. Partial Lowering & CUDA Codegen ---
 
     def incremental_compile(
         self,
@@ -455,7 +928,12 @@ class IncrementalEngine:
             if svec is not None:
                 sd = replace(sd, schedule_sig=f"{sd.schedule_sig}:svec={svec}")
             ckey = _sha256_json({"kind": "compile", "stage": st.content_hash, "deps": sd.deps_hash})
-            cached = self._lru_get(self._compile_cache, ckey)
+            raw_cached = self._lru_get(self._compile_cache, ckey)
+            cached = _validate_compile_cache_record(raw_cached, ckey) if raw_cached is not None else None
+            if raw_cached is not None and cached is None:
+                self._compile_cache.pop(ckey, None)
+                reasons.append(f"compile_cache_rejected:stage_{st.stage_index}")
+
             if cached is not None:
                 hit_idx.append(st.stage_index)
                 artifacts.append(
@@ -478,12 +956,15 @@ class IncrementalEngine:
                 km: KernelModule = lower_typed_program(tp_s, target_backend, sched, [])
                 kname = f"bean_stage_{st.content_hash[:12]}"
                 cuda_src = emit_cuda(km, kname)
-                rec = {
+                rec: Dict[str, Any] = {
+                    "schema": CACHE_SCHEMA_VERSION,
+                    "cache_key": ckey,
                     "cuda_source": cuda_src,
                     "kernel_name": kname,
-                    "block_dims": list(km.launch.block_dims),
+                    "block_dims": [int(x) for x in km.launch.block_dims],
                     "dynamic_smem_bytes": int(km.launch.dynamic_smem_bytes),
                 }
+                rec["record_sha256"] = _sha256_json(rec)
                 self._lru_put(self._compile_cache, ckey, rec)
                 dirty_disk = True
                 miss_idx.append(st.stage_index)
@@ -515,7 +996,7 @@ class IncrementalEngine:
         )
         return IncrementalCompileResult(artifacts=tuple(artifacts), report=rep)
 
-    # --- 3c. Incremental Reusable Certified Subgraphs + Batched Lean 4 Verification ---
+    # --- 4c. Sound Compositional Incremental Lean 4 Verification (P0-1 + P0-2) ---
 
     def incremental_verify_equivalence(
         self,
@@ -527,44 +1008,102 @@ class IncrementalEngine:
         assumptions: Optional[eq.EquivalenceAssumptions] = None,
         lean_dir: Optional[Union[str, Path]] = None,
         max_workers: int = 4,
+        verify_evidence_mode: str = "revalidate_binding",
+        fallback_whole_program: bool = True,
     ) -> IncrementalVerifyResult:
-        """Stage-wise incremental Lean-4-checked equivalence verification with proof composition
-        and batched parallel Lean verification of uncached stages.
+        """Stage-wise incremental Lean-4-checked equivalence verification with:
+          1. Whole-program proof composition validation (`validate_whole_program_composition`),
+             falling back to whole-program Lean verification or `UNKNOWN` whenever composition
+             cannot be formally justified.
+          2. Authenticated, strictly typed persistent cache records binding full
+             `EquivalenceCertificate` payloads and the live Lean workspace fingerprint.
+          3. Batched parallel Lean 4 verification for uncached / invalidated stages.
 
-        Any change to stage code, `deps` (assumptions, arithmetic model, layouts, bindings,
-        schedules, compiler/verifier versions), or `assumptions` invalidates ONLY the
-        affected stages and recomposes all stage proofs into the global result."""
+        `verify_evidence_mode`:
+          - `'revalidate_binding'` (default): fast incremental reuse; strictly revalidates
+            envelope SHA-256, schema/types, live Lean workspace fingerprint, and full
+            `EquivalenceCertificate` cryptographic bindings against live `(ref, cand, model, assump)`.
+          - `'lean_recheck'`: zero cache trust; independently machine-checks every persisted
+            certificate in Lean 4 via `verify_equivalence_certificate` (skipping proof discovery).
+        """
+        if verify_evidence_mode not in ("revalidate_binding", "lean_recheck"):
+            raise ValueError(f"Unsupported verify_evidence_mode: {verify_evidence_mode!r}")
+
         t0 = time.perf_counter()
+        ref_prog = ast.parse_bean_source(reference) if isinstance(reference, str) else reference
+        cand_prog = ast.parse_bean_source(candidate) if isinstance(candidate, str) else candidate
         am = eq.ArithmeticModel(arithmetic_model) if isinstance(arithmetic_model, str) else arithmetic_model
         assump = assumptions if assumptions is not None else eq._default_assumptions_for_model(am)
         base_deps = deps or CompilerDepsKey(arithmetic_model=am.value)
-        # Always bind arithmetic_model & full formal EquivalenceAssumptions into the cache key!
+        lean_env_fp = compute_lean_env_fingerprint(lean_dir)
+
         eff_deps = replace(
             base_deps,
             arithmetic_model=am.value,
             assumptions=tuple(sorted(set(base_deps.assumptions) | {
                 f"eq_assumptions={json.dumps(assump.to_dict(), sort_keys=True)}",
+                f"lean_env_fp={lean_env_fp}",
             })),
         )
         reasons = self._record_dep_reasons(eff_deps)
 
-        ref_stages = extract_stage_subgraphs(reference)
-        cand_stages = extract_stage_subgraphs(candidate)
-        if len(ref_stages) != len(cand_stages):
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            return IncrementalVerifyResult(
-                ok=False,
-                stage_evidence=(),
-                report=InvalidationReport(
-                    stage_count=max(len(ref_stages), len(cand_stages)),
-                    cache_hits=0,
-                    cache_misses=max(len(ref_stages), len(cand_stages)),
-                    hit_stages=(),
-                    recomputed_stages=tuple(range(max(len(ref_stages), len(cand_stages)))),
-                    invalidation_reasons=tuple(reasons + ["stage_count_mismatch"]),
-                    elapsed_ms=elapsed_ms,
-                ),
-            )
+        ref_stages = extract_stage_subgraphs(ref_prog)
+        cand_stages = extract_stage_subgraphs(cand_prog)
+
+        # P0-2: Validate whole-program proof composition preconditions FIRST!
+        comp = validate_whole_program_composition(ref_prog, cand_prog, ref_stages, cand_stages, eff_deps)
+        if not comp.composable:
+            reasons.extend(f"composition_blocked:{v}" for v in comp.violations)
+            if fallback_whole_program:
+                whole_res = eq.prove_equivalence(
+                    ref_prog, cand_prog, arithmetic_model=am, assumptions=assump, lean_dir=lean_dir
+                )
+                cert_sha = whole_res.certificate.certificate_sha256 if whole_res.certificate is not None else ""
+                ev = StageEquivEvidence(
+                    stage_index=0,
+                    ok=whole_res.ok,
+                    status=whole_res.status.value,
+                    cert_sha256=cert_sha,
+                    axioms=tuple(whole_res.axioms),
+                    from_cache=False,
+                    error=whole_res.error,
+                    trust_boundary="lean_machine_checked" if whole_res.ok else "rejected",
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                return IncrementalVerifyResult(
+                    ok=whole_res.ok,
+                    stage_evidence=(ev,),
+                    report=InvalidationReport(
+                        stage_count=max(len(ref_stages), len(cand_stages), 1),
+                        cache_hits=0,
+                        cache_misses=max(len(ref_stages), len(cand_stages), 1),
+                        hit_stages=(),
+                        recomputed_stages=tuple(range(max(len(ref_stages), len(cand_stages), 1))),
+                        invalidation_reasons=tuple(reasons),
+                        elapsed_ms=elapsed_ms,
+                    ),
+                    status=whole_res.status.value,
+                    composition=comp,
+                    used_whole_program_fallback=True,
+                )
+            else:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                return IncrementalVerifyResult(
+                    ok=False,
+                    stage_evidence=(),
+                    report=InvalidationReport(
+                        stage_count=max(len(ref_stages), len(cand_stages)),
+                        cache_hits=0,
+                        cache_misses=max(len(ref_stages), len(cand_stages)),
+                        hit_stages=(),
+                        recomputed_stages=tuple(range(max(len(ref_stages), len(cand_stages)))),
+                        invalidation_reasons=tuple(reasons),
+                        elapsed_ms=elapsed_ms,
+                    ),
+                    status=eq.EquivalenceStatus.UNKNOWN.value,
+                    composition=comp,
+                    used_whole_program_fallback=False,
+                )
 
         results: Dict[int, StageEquivEvidence] = {}
         hit_idx: List[int] = []
@@ -574,29 +1113,41 @@ class IncrementalEngine:
             sd_r = self._stage_deps(eff_deps, rs)
             sd_c = self._stage_deps(eff_deps, cs)
             ckey = _sha256_json({
-                "kind": "verify_equiv",
+                "kind": "verify_equiv_v2",
                 "ref_stage": rs.content_hash,
                 "cand_stage": cs.content_hash,
                 "ref_deps": sd_r.deps_hash,
                 "cand_deps": sd_c.deps_hash,
+                "lean_env_fp": lean_env_fp,
             })
-            cached = self._lru_get(self._verify_cache, ckey)
-            if cached is not None:
-                hit_idx.append(rs.stage_index)
-                results[rs.stage_index] = StageEquivEvidence(
-                    stage_index=rs.stage_index,
-                    ok=bool(cached["ok"]),
-                    status=str(cached["status"]),
-                    cert_sha256=str(cached["cert_sha256"]),
-                    axioms=tuple(cached["axioms"]),
-                    from_cache=True,
-                    error=str(cached.get("error", "")),
+            raw_cached = self._lru_get(self._verify_cache, ckey)
+            if raw_cached is not None:
+                valid_ev, rej_reason = _validate_verify_cache_record(
+                    raw_cached,
+                    expected_cache_key=ckey,
+                    expected_lean_env_fp=lean_env_fp,
+                    ref_stage=rs,
+                    cand_stage=cs,
+                    arithmetic_model=am,
+                    assumptions=assump,
+                    verify_evidence_mode=verify_evidence_mode,
+                    lean_dir=lean_dir,
                 )
-            else:
-                miss_jobs.append((rs.stage_index, ckey, rs, cs))
+                if valid_ev is not None:
+                    hit_idx.append(rs.stage_index)
+                    results[rs.stage_index] = valid_ev
+                    continue
+                # Cache entry failed strict validation -> evict & recompute!
+                self._verify_cache.pop(ckey, None)
+                msg = f"cache_rejected:stage_{rs.stage_index}:{rej_reason}"
+                reasons.append(msg)
+                self.rejected_cache_entries.append(msg)
 
-        # Batched parallel Lean 4 verification for ALL uncached stages!
-        def _verify_one(job: Tuple[int, str, StageSubgraph, StageSubgraph]) -> Tuple[int, str, StageEquivEvidence, Dict[str, Any]]:
+            miss_jobs.append((rs.stage_index, ckey, rs, cs))
+
+        def _verify_one(
+            job: Tuple[int, str, StageSubgraph, StageSubgraph]
+        ) -> Tuple[int, str, StageEquivEvidence, Optional[Dict[str, Any]]]:
             idx, ckey, rs, cs = job
             eq_res = eq.prove_equivalence(
                 rs.sub_program,
@@ -614,31 +1165,41 @@ class IncrementalEngine:
                 axioms=tuple(eq_res.axioms),
                 from_cache=False,
                 error=eq_res.error,
+                trust_boundary="lean_machine_checked" if eq_res.ok else "rejected",
             )
-            rec = {
-                "ok": eq_res.ok,
-                "status": eq_res.status.value,
-                "cert_sha256": cert_sha,
-                "axioms": list(eq_res.axioms),
-                "error": eq_res.error,
-            }
+            # ONLY persist authenticated positive Lean-verified certificates!
+            rec: Optional[Dict[str, Any]] = None
+            if eq_res.ok and eq_res.certificate is not None:
+                rec = _make_verify_cache_record(
+                    cache_key=ckey,
+                    lean_env_fingerprint=lean_env_fp,
+                    cert=eq_res.certificate,
+                )
             return idx, ckey, ev, rec
 
+        dirty_disk = False
         if len(miss_jobs) == 1:
             idx, ckey, ev, rec = _verify_one(miss_jobs[0])
             results[idx] = ev
-            self._lru_put(self._verify_cache, ckey, rec)
+            if rec is not None:
+                self._lru_put(self._verify_cache, ckey, rec)
+                dirty_disk = True
         elif len(miss_jobs) > 1:
             with ThreadPoolExecutor(max_workers=min(max_workers, len(miss_jobs))) as pool:
                 for idx, ckey, ev, rec in pool.map(_verify_one, miss_jobs):
                     results[idx] = ev
-                    self._lru_put(self._verify_cache, ckey, rec)
+                    if rec is not None:
+                        self._lru_put(self._verify_cache, ckey, rec)
+                        dirty_disk = True
 
-        if miss_jobs:
+        if dirty_disk:
             self._save_disk_cache("verify", self._verify_cache)
 
         ordered = tuple(results[i] for i in range(len(ref_stages)))
         all_ok = all(ev.ok for ev in ordered)
+        overall_status = eq.EquivalenceStatus.PROVED.value if all_ok else (
+            next((ev.status for ev in ordered if not ev.ok), eq.EquivalenceStatus.UNKNOWN.value)
+        )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         rep = InvalidationReport(
             stage_count=len(ref_stages),
@@ -649,7 +1210,14 @@ class IncrementalEngine:
             invalidation_reasons=tuple(reasons),
             elapsed_ms=elapsed_ms,
         )
-        return IncrementalVerifyResult(ok=all_ok, stage_evidence=ordered, report=rep)
+        return IncrementalVerifyResult(
+            ok=all_ok,
+            stage_evidence=ordered,
+            report=rep,
+            status=overall_status,
+            composition=comp,
+            used_whole_program_fallback=False,
+        )
 
 
 def _merge_typed_stages(full_prog: ast.BeanProgram, typed_stages: Sequence[TypedProgram]) -> TypedProgram:
@@ -685,9 +1253,13 @@ def _merge_typed_stages(full_prog: ast.BeanProgram, typed_stages: Sequence[Typed
 __all__ = [
     "COMPILER_SEMANTICS_VERSION",
     "VERIFIER_SEMANTICS_VERSION",
+    "CACHE_SCHEMA_VERSION",
+    "compute_lean_env_fingerprint",
     "CompilerDepsKey",
     "StageSubgraph",
     "extract_stage_subgraphs",
+    "CompositionCertificate",
+    "validate_whole_program_composition",
     "InvalidationReport",
     "IncrementalTypecheckResult",
     "CompiledStageArtifact",
