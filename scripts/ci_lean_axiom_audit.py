@@ -214,6 +214,15 @@ AUDITED_THEOREMS = [
     "Bean.Verified.CostAlgebra.evalSymCost_srcMLOpCost_eq_concrete",
     "Bean.Verified.CostAlgebra.validateEquivCostReduction_sound",
     "Bean.Verified.CostAlgebra.amortized_prep_mono",
+    # Bean v0.6 Expansion Part 2 Numerical approximation contract & interval theorems (8 theorems)
+    "Bean.Verified.ApproxCert.ivAdd_sound",
+    "Bean.Verified.ApproxCert.ivSub_sound",
+    "Bean.Verified.ApproxCert.ivMul_sound",
+    "Bean.Verified.ApproxCert.evalPolyIv_sound",
+    "Bean.Verified.ApproxCert.evalPolyQ_polySubCoeffs",
+    "Bean.Verified.ApproxCert.checkSubdividedPolyDiffBound_sound",
+    "Bean.Verified.ApproxCert.validateApproxCert_sound",
+    "Bean.Verified.ApproxCert.compose_lipschitz_error_sound",
 ]
 
 

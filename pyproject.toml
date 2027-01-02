@@ -69,6 +69,7 @@ include-package-data = false
 py-modules = [
     "bean_alg_isa",
     "bean_analyze",
+    "bean_approx",
     "bean_ast",
     "bean_autotune",
     "bean_bundle",

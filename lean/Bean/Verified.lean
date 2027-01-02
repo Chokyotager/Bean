@@ -26,3 +26,4 @@ import Bean.Verified.SparseComp
 import Bean.Verified.Stochastic
 import Bean.Verified.NumRepr
 import Bean.Verified.CostAlgebra
+import Bean.Verified.ApproxCert
