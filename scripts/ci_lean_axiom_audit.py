@@ -192,7 +192,7 @@ AUDITED_THEOREMS = [
     "Bean.Verified.Stochastic.controlVariate_unbiased",
     "Bean.Verified.Stochastic.antithetic_unbiased",
     "Bean.Verified.Stochastic.validateSparseEstimatorCert_sound",
-    # Bean v0.6 Part 3 Evolvable numerical representation & packing theorems (6 theorems)
+    # Bean v0.6 Part 3 Evolvable numerical representation & packing theorems (7 theorems)
     "Bean.Verified.NumRepr.packedWordCount_covers",
     "Bean.Verified.NumRepr.extractBits_packSlots",
     "Bean.Verified.NumRepr.packSlots_unpack_roundtrip",
@@ -200,6 +200,14 @@ AUDITED_THEOREMS = [
     "Bean.Verified.NumRepr.affineDirectDot_eq_decoded",
     "Bean.Verified.NumRepr.mulSignLog_sound",
     "Bean.Verified.NumRepr.residualOutlierDot_sound",
+    # Bean v0.6 Part 4 Symbolic computational cost algebra & dominance theorems (6 theorems)
+    "Bean.Verified.CostAlgebra.evalPoly_toPoly",
+    "Bean.Verified.CostAlgebra.polyLeAux_sound",
+    "Bean.Verified.CostAlgebra.polyStrictLtAux_sound",
+    "Bean.Verified.CostAlgebra.checkCostLe_sound",
+    "Bean.Verified.CostAlgebra.checkCostStrictLt_sound",
+    "Bean.Verified.CostAlgebra.validateEquivCostReduction_sound",
+    "Bean.Verified.CostAlgebra.amortized_prep_mono",
 ]
 
 
