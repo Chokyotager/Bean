@@ -754,6 +754,8 @@ class ApproxCertificate:
     lean_verified: bool
     certificate_sha256: str
     lean_error: str = ""
+    lean_proved_claim: str = ""
+    external_premises: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -774,6 +776,8 @@ class ApproxCertificate:
             "lean_verified": self.lean_verified,
             "certificate_sha256": self.certificate_sha256,
             "lean_error": self.lean_error,
+            "lean_proved_claim": self.lean_proved_claim,
+            "external_premises": list(self.external_premises),
         }
 
     def total_eps_float(self) -> float:
@@ -822,6 +826,11 @@ def _emit_approx_cert_lean(
     )
 
 
+_TRANSCENDENTAL_OR_NONPOLY_TARGETS = frozenset({
+    "exp", "log", "sin", "cos", "tan", "tanh", "sigmoid", "silu", "gelu", "erf", "sqrt", "rsqrt", "rcp",
+})
+
+
 def certify_poly_approx_lean(
     *,
     target_function: str,
@@ -835,6 +844,7 @@ def certify_poly_approx_lean(
     truncation_justification: str = "",
     impl_rounding_ulp: int = 4,
     impl_dtype: str = "f32",
+    allow_zero_truncation: bool = False,
     lean_dir: Optional[Path] = None,
 ) -> ApproxCertificate:
     """Machine-check a global polynomial approximation bound over `[domain_lo, domain_hi]`
@@ -842,10 +852,19 @@ def certify_poly_approx_lean(
 
     Explicitly separates:
       - `eps_poly`: Lean-checked subdivided interval bound on `|P_approx(x) - P_ref(x)|`
-      - `eps_trunc`: explicit analytic Taylor truncation remainder bound
-      - `total_eps`: Lean-checked `eps_poly + eps_trunc <= total_eps` (exact real arithmetic)
-      - `impl_rounding_ulp` / `impl_dtype`: separate implementation rounding assumption
+      - `eps_trunc`: explicit external analytic truncation remainder premise (`hTrunc`)
+      - `total_eps`: Lean-checked `eps_poly + eps_trunc <= total_eps` (exact rational arithmetic)
+      - `impl_rounding_ulp` / `impl_dtype`: separate unproved finite-precision implementation assumption
     """
+    if not p_approx or not p_ref_taylor:
+        raise ValueError("p_approx and p_ref_taylor must be non-empty rational coefficient lists.")
+    if eps_trunc < 0:
+        raise ValueError(f"eps_trunc must be >= 0, got {eps_trunc}")
+    if eps_trunc == 0 and (target_function.lower() in _TRANSCENDENTAL_OR_NONPOLY_TARGETS) and not allow_zero_truncation:
+        raise ValueError(
+            f"Refusing eps_trunc=0 for non-polynomial target {target_function!r}; "
+            "provide a justified positive truncation remainder or set allow_zero_truncation=True for polynomial-only comparisons."
+        )
     eps_poly, subs = subdivided_poly_diff_bound(
         p_approx, p_ref_taylor, domain_lo, domain_hi, n_subdivisions=n_subdivisions
     )
@@ -859,6 +878,20 @@ def certify_poly_approx_lean(
     pr = run_lean(["--stdin"], lean_dir=lean_dir, input_text=lean_src, timeout_s=120.0)
     lean_ok = pr.returncode == 0
     lean_err = "" if lean_ok else (pr.stderr or pr.stdout or "Lean check failed")[:800]
+
+    proved_claim = (
+        "Lean 4 proved: forall x in [domainLo, domainHi] (exact QNum), "
+        "|evalPolyQ pApprox x - evalPolyQ pRefTaylor x| <= epsPoly AND epsPoly + epsTrunc <= totalEps "
+        "(hence |evalPolyQ pApprox x - fTrue x| <= totalEps conditionally on hTrunc)."
+    )
+    premises = [
+        f"fp_impl_rounding_unproved_in_lean(dtype={impl_dtype}, ulp_budget={int(impl_rounding_ulp)})",
+    ]
+    if eps_trunc > 0 or target_function.lower() in _TRANSCENDENTAL_OR_NONPOLY_TARGETS:
+        premises.insert(
+            0,
+            f"analytic_truncation_premise_hTrunc_unproved_in_lean({truncation_justification or 'caller_supplied'})",
+        )
 
     payload = {
         "target_function": target_function,
@@ -899,6 +932,8 @@ def certify_poly_approx_lean(
         lean_verified=lean_ok,
         certificate_sha256=digest,
         lean_error=lean_err,
+        lean_proved_claim=proved_claim if lean_ok else "",
+        external_premises=tuple(premises),
     )
 
 
@@ -1028,7 +1063,11 @@ def compose_approx_contracts(
         )
 
     composed_err = outer.lipschitz_bound * inner.abs_error + outer.abs_error
-    level = weaker_guarantee(inner.guarantee_level, outer.guarantee_level)
+    # Unverified Python floating-point composition can NEVER upgrade empirical/estimated
+    # guarantees to formal AND never claims FORMALLY_CERTIFIED_APPROX without a Lean proof
+    # (use `certify_composed_approx_lean` for Lean-checked rational composition!).
+    raw_level = weaker_guarantee(inner.guarantee_level, outer.guarantee_level)
+    level = weaker_guarantee(raw_level, GuaranteeLevel.ANALYTICALLY_ESTIMATED)
     out_rng = outer.output_range
     if out_rng is not None:
         out_rng = (out_rng[0] - outer.abs_error, out_rng[1] + outer.abs_error)
@@ -1063,6 +1102,48 @@ def compose_approx_contracts(
         outer_lipschitz=outer.lipschitz_bound,
         composed_abs_error=composed_err,
     )
+
+
+def certify_composed_approx_lean(
+    *,
+    inner_out_lo: Fraction,
+    inner_out_hi: Fraction,
+    eps_inner: Fraction,
+    outer_dom_lo: Fraction,
+    outer_dom_hi: Fraction,
+    outer_lipschitz: Fraction,
+    eps_outer: Fraction,
+    claimed_total_eps: Optional[Fraction] = None,
+    lean_dir: Optional[Path] = None,
+) -> Tuple[bool, Fraction, str]:
+    """Machine-check exact rational domain containment and Lipschitz error composition
+    in Lean 4 via `Bean.Verified.ApproxCert.compose_lipschitz_error_sound`."""
+    total_q = (outer_lipschitz * eps_inner + eps_outer) if claimed_total_eps is None else claimed_total_eps
+    lean_src = (
+        "import Bean.Verified.ApproxCert\n"
+        "open Bean.Verified.ApproxCert\n\n"
+        f"def effLo : QNum := qSub {_frac_to_lean_qnum(inner_out_lo)} {_frac_to_lean_qnum(eps_inner)}\n"
+        f"def effHi : QNum := qAdd {_frac_to_lean_qnum(inner_out_hi)} {_frac_to_lean_qnum(eps_inner)}\n"
+        f"def domLo : QNum := {_frac_to_lean_qnum(outer_dom_lo)}\n"
+        f"def domHi : QNum := {_frac_to_lean_qnum(outer_dom_hi)}\n"
+        f"def lipG  : QNum := {_frac_to_lean_qnum(outer_lipschitz)}\n"
+        f"def epsF  : QNum := {_frac_to_lean_qnum(eps_inner)}\n"
+        f"def epsG  : QNum := {_frac_to_lean_qnum(eps_outer)}\n"
+        f"def tot   : QNum := {_frac_to_lean_qnum(total_q)}\n\n"
+        "theorem comp_check :\n"
+        "    (qLeBool qZero lipG && qLeBool qZero epsF && qLeBool qZero epsG &&\n"
+        "     qLeBool domLo effLo && qLeBool effHi domHi &&\n"
+        "     qLeBool (qAdd (qMul lipG epsF) epsG) tot) = true := by decide\n\n"
+        "theorem comp_sound (gHat_y g_y g_fx : QNum)\n"
+        "    (hOuter : qAbsLe (qSub gHat_y g_y) epsG)\n"
+        "    (hLip   : qAbsLe (qSub g_y g_fx) (qMul lipG epsF)) :\n"
+        "    qAbsLe (qSub gHat_y g_fx) (qAdd (qMul lipG epsF) epsG) :=\n"
+        "  compose_lipschitz_error_sound hOuter hLip\n"
+    )
+    pr = run_lean(["--stdin"], lean_dir=lean_dir, input_text=lean_src, timeout_s=90.0)
+    if pr.returncode == 0:
+        return True, total_q, "Lean 4 verified domain containment & compose_lipschitz_error_sound."
+    return False, total_q, f"Lean 4 rejected composed approximation bound: {(pr.stderr or pr.stdout)[:400]}"
 
 
 # ---------------------------------------------------------------------------
@@ -1236,19 +1317,25 @@ def make_exp_poly_approx(
         )
         guarantee = cert.guarantee_level
 
+    # Include independent conservative f32 Horner rounding margin (16 * 2^-23 ~ 1.91e-6)
+    f32_margin = 16.0 * (2.0 ** -23)
+    abs_bound = float(total_eps_q) + f32_margin
+    # Derivative P_5'(x) = T_4(exp)(x): exact Lagrange remainder on [-0.5, 0.5] is <= exp(0.5) * 0.5^5 / 5! (~4.30e-4)
+    deriv_bound = math.exp(0.5) * (0.5 ** 5) / 120.0 + f32_margin
+
     contract = ApproxContract(
         name="exp_poly5_half",
         target_function="exp",
         domain_lo=-0.5,
         domain_hi=0.5,
-        abs_error=float(total_eps_q),
-        rel_error=float(total_eps_q) / 0.6,
+        abs_error=abs_bound,
+        rel_error=abs_bound / math.exp(-0.5),
         ulp_error=1024.0,
         monotonic="increasing",
         positivity="positive",
-        output_range=(math.exp(-0.5), math.exp(0.5)),
+        output_range=(math.exp(-0.5) - abs_bound, math.exp(0.5) + abs_bound),
         continuity="c1",
-        derivative_abs_error=2e-4,
+        derivative_abs_error=deriv_bound,
         exceptional_behavior="propagate_nan_inf",
         accum_dtype="f32",
         rounding_mode="rne",
@@ -1264,19 +1351,28 @@ def make_exp_poly_approx(
 
 
 def make_exp_range_reduced_approx() -> ApproxSpec:
-    """Range-reduced `exp(x) = 2^k * P_5(x - k * ln(2))` valid over `[-4.0, 4.0]`."""
+    """Range-reduced `exp(x) = 2^k * P_5(x - k * ln(2))` valid over `[-4.0, 4.0]`.
+
+    Conservative error derivation:
+      - Reduced argument r = x - k*ln(2) in [-ln(2)/2, ln(2)/2].
+      - Degree-5 Taylor Lagrange remainder: |P_5(r) - exp(r)| / exp(r) <= 2 * (ln(2)/2)^6 / 6! ~ 4.83e-6.
+      - Conservative f32 rounding + ln(2) constant truncation margin: ~ 5e-6 -> total rel_error <= 1.0e-5.
+      - Global abs_error on [-4, 4]: <= exp(4) * 1.0e-5 ~ 5.46e-4 -> conservative 6.0e-4.
+    """
+    rel_bound = 1.0e-5
+    abs_bound = 6.0e-4
     contract = ApproxContract(
         name="exp_range_reduced",
         target_function="exp",
         domain_lo=-4.0,
         domain_hi=4.0,
-        abs_error=2e-3,
-        rel_error=5e-5,
+        abs_error=abs_bound,
+        rel_error=rel_bound,
         monotonic="non_decreasing",
         positivity="positive",
-        output_range=(math.exp(-4.0), math.exp(4.0)),
+        output_range=(math.exp(-4.0) - abs_bound, math.exp(4.0) + abs_bound),
         continuity="piecewise_continuous",
-        exceptional_behavior="clamp_domain",
+        exceptional_behavior="propagate_nan_inf",
         accum_dtype="f32",
         rounding_mode="rne",
         lipschitz_bound=55.0,
@@ -1293,15 +1389,12 @@ def make_exp_range_reduced_approx() -> ApproxSpec:
 
 def make_silu_piecewise_approx() -> ApproxSpec:
     """3-segment piecewise polynomial approximation to activation `silu(x) = x / (1 + exp(-x))`
-    on `[-4.0, 4.0]`."""
-    # Segment 0: [-4, -1]  (near-zero smooth tail)
-    # Segment 1: [-1, 1]   (exact Taylor of x*sigmoid(x) = 0.5*x + 0.25*x^2 - (1/48)*x^4)
-    # Segment 2: [1, 4]    (near-linear x + small negative correction)
-    seg_neg = (-0.3125, -0.095, -0.004, 0.0018)
-    seg_mid = (0.0, 0.5, 0.25, 0.0, -1.0 / 48.0, 0.0, 1.0 / 480.0)
-    seg_pos = (-0.3125, 0.905, -0.004, -0.0018)
+    on `[-4.0, 4.0]`.
 
-    # Least-squares cubic fits on [-4, -1] and [1, 4] (max abs error ~0.0071):
+    Outer cubic segments are empirically least-squares calibrated (observed max abs error ~0.0071),
+    so the contract is honestly classified as `GuaranteeLevel.EMPIRICALLY_OBSERVED`.
+    """
+    seg_mid = (0.0, 0.5, 0.25, 0.0, -1.0 / 48.0, 0.0, 1.0 / 480.0)
     seg_neg = (-0.162243, 0.219848, 0.121324, 0.015267)
     seg_pos = (-0.162243, 0.780152, 0.121324, -0.015267)
 
@@ -1312,13 +1405,13 @@ def make_silu_piecewise_approx() -> ApproxSpec:
         domain_hi=4.0,
         abs_error=0.02,
         near_zero_threshold=0.1,
-        output_range=(-0.35, 4.0),
+        output_range=(-0.35, 4.02),
         continuity="piecewise_continuous",
         exceptional_behavior="propagate_nan_inf",
         accum_dtype="f32",
         rounding_mode="rne",
         lipschitz_bound=1.15,
-        guarantee_level=GuaranteeLevel.ANALYTICALLY_ESTIMATED,
+        guarantee_level=GuaranteeLevel.EMPIRICALLY_OBSERVED,
     )
     return ApproxSpec(
         kind=ApproxKind.PIECEWISE,
@@ -1328,19 +1421,51 @@ def make_silu_piecewise_approx() -> ApproxSpec:
     )
 
 
+def _rsqrt_nr_conservative_bounds(iterations: int) -> Tuple[float, float, float, float]:
+    """Exact real-arithmetic recurrence + independent conservative f32 rounding margin
+    for `rsqrt(x)` Newton-Raphson on `[0.5, 2.0]` with `y0(x) = 1.54 - 0.45 * x`.
+
+    Let delta_k = y_k * sqrt(x) - 1 (exact relative error).
+    On [0.5, 2.0], max |delta_0(x)| = 0.09654 < rho_0 = 0.10.
+    Exact real recurrence: delta_{k+1} = -1.5 * delta_k^2 - 0.5 * delta_k^3,
+    so |delta_{k+1}| <= delta_k^2 * (1.5 + 0.5 * |delta_k|).
+    Returns `(abs_bound, rel_bound, real_abs_bound, fp_margin_abs)`.
+    """
+    if iterations < 0:
+        raise ValueError(f"iterations must be >= 0, got {iterations}")
+    rho = 0.10
+    for _ in range(iterations):
+        rho = (rho * rho) * (1.5 + 0.5 * rho)
+    max_val = math.sqrt(2.0)
+    min_val = 1.0 / max_val
+    real_abs = max_val * rho
+    # Each NR iteration performs 4 f32 ops (mul, mul, sub, mul) + initial affine guess (2 ops)
+    fp_margin_abs = (6 * iterations + 4) * (2.0 ** -23) * max_val
+    fp_margin_rel = fp_margin_abs / min_val
+    return real_abs + fp_margin_abs, rho + fp_margin_rel, real_abs, fp_margin_abs
+
+
 def make_rsqrt_newton_approx(iterations: int = 3) -> ApproxSpec:
     """Reciprocal square root `1 / sqrt(x)` on `[0.5, 2.0]` using linear initial guess
-    followed by `iterations` Newton-Raphson refinement steps `y <- y * (1.5 - 0.5 * x * y^2)`."""
+    followed by `iterations >= 0` Newton-Raphson steps `y <- y * (1.5 - 0.5 * x * y^2)`.
+
+    Error bounds are mathematically derived from the exact real recurrence
+    `|delta_{k+1}| <= delta_k^2 * (1.5 + 0.5 * |delta_k|)` plus an independent
+    conservative `f32` rounding margin.
+    """
+    abs_bound, rel_bound, _real_abs, _fp_m = _rsqrt_nr_conservative_bounds(iterations)
+    exact_lo = 1.0 / math.sqrt(2.0)
+    exact_hi = math.sqrt(2.0)
     contract = ApproxContract(
         name=f"rsqrt_nr{iterations}",
         target_function="rsqrt",
         domain_lo=0.5,
         domain_hi=2.0,
-        abs_error=1e-5 if iterations >= 3 else 5e-2,
-        rel_error=1e-5 if iterations >= 3 else 5e-2,
+        abs_error=abs_bound,
+        rel_error=rel_bound,
         monotonic="decreasing",
         positivity="positive",
-        output_range=(1.0 / math.sqrt(2.0), math.sqrt(2.0)),
+        output_range=(max(0.0, exact_lo - abs_bound), exact_hi + abs_bound),
         continuity="c1",
         exceptional_behavior="propagate_nan_inf",
         accum_dtype="f32",
@@ -1358,19 +1483,53 @@ def make_rsqrt_newton_approx(iterations: int = 3) -> ApproxSpec:
     )
 
 
+def _rcp_nr_conservative_bounds(iterations: int) -> Tuple[float, float, float, float]:
+    """Exact real-arithmetic residual recurrence + independent conservative f32 rounding margin
+    for `1 / x` Newton-Raphson on `[0.5, 2.0]` with `y0(x) = 2.0 - 0.8 * x`.
+
+    Let e_k(x) = 1 - x * y_k(x).
+    Exact initial residual on [0.5, 2.0]: e_0(x) = 0.8*x^2 - 2.0*x + 1, whose extrema are
+    e_0(0.5) = 0.2, e_0(1.25) = -0.25, e_0(2.0) = 0.2, hence |e_0(x)| <= 1/4 globally!
+    Exact real recurrence: e_{k+1} = 1 - x * y_k * (2 - x * y_k) = (1 - x * y_k)^2 = e_k^2,
+    hence |e_k(x)| <= (1/4)^(2^k) globally!
+    Therefore:
+      - exact relative error |y_k(x) - 1/x| / (1/x) = |e_k(x)| <= (1/4)^(2^k)
+      - exact absolute error |y_k(x) - 1/x| = |e_k(x)| / x <= 2 * (1/4)^(2^k)
+    Returns `(abs_bound, rel_bound, real_abs_bound, fp_margin_abs)`.
+    """
+    if iterations < 0:
+        raise ValueError(f"iterations must be >= 0, got {iterations}")
+    # Cap exponent cleanly against overflow for large iterations (still exact for k<=6, 0.0 for k>=7)
+    e_k = 0.25
+    for _ in range(iterations):
+        e_k = e_k * e_k
+    real_rel = e_k
+    real_abs = 2.0 * e_k
+    # Each NR iteration performs 3 f32 ops (mul, sub, mul) + initial affine guess (2 ops)
+    fp_margin_abs = (4 * iterations + 4) * (2.0 ** -23) * 2.0
+    fp_margin_rel = fp_margin_abs / 0.5
+    return real_abs + fp_margin_abs, real_rel + fp_margin_rel, real_abs, fp_margin_abs
+
+
 def make_rcp_newton_approx(iterations: int = 4) -> ApproxSpec:
-    """Reciprocal `1 / x` on `[0.5, 2.0]` using linear initial guess + Newton-Raphson
-    `y <- y * (2.0 - x * y)`."""
+    """Reciprocal `1 / x` on `[0.5, 2.0]` using linear initial guess `y0 = 2.0 - 0.8*x`
+    followed by `iterations >= 0` Newton-Raphson steps `y <- y * (2.0 - x * y)`.
+
+    Error bounds are mathematically derived from the exact real residual recurrence
+    `e_{k+1} = e_k^2` (`|e_0| <= 1/4` => `|e_k| <= (1/4)^(2^k)`) plus an independent
+    conservative `f32` rounding margin.
+    """
+    abs_bound, rel_bound, _real_abs, fp_margin_abs = _rcp_nr_conservative_bounds(iterations)
     contract = ApproxContract(
         name=f"rcp_nr{iterations}",
         target_function="rcp",
         domain_lo=0.5,
         domain_hi=2.0,
-        abs_error=1e-5 if iterations >= 4 else 5e-2,
-        rel_error=1e-5 if iterations >= 4 else 5e-2,
+        abs_error=abs_bound,
+        rel_error=rel_bound,
         monotonic="decreasing",
         positivity="positive",
-        output_range=(0.5, 2.0),
+        output_range=(max(0.0, 0.5 - abs_bound), 2.0 + fp_margin_abs),
         continuity="c1",
         exceptional_behavior="propagate_nan_inf",
         accum_dtype="f32",
@@ -1405,6 +1564,7 @@ __all__ = [
     "verify_approx_certificate",
     "ComposedApproxResult",
     "compose_approx_contracts",
+    "certify_composed_approx_lean",
     "EmpiricalApproxReport",
     "evaluate_approx_empirical",
     "make_exp_poly_approx",
