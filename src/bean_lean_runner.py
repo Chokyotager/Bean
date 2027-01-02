@@ -239,8 +239,9 @@ def run_lean(
         )
         return subprocess.CompletedProcess(args=["lake", "env", "lean", *args], returncode=127, stdout="", stderr=msg)
 
-    if lean_dir is None and not os.environ.get("BEAN_LEAN_DIR", "").strip():
-        resolved_dir = _ensure_built_packaged_workspace(resolved_dir)
+    # If `resolved_dir` is the read-only packaged `bean_resources/lean` tree (whether resolved
+    # implicitly or forwarded after `resolve_lean_dir()`), materialize/build it once in user cache.
+    resolved_dir = _ensure_built_packaged_workspace(resolved_dir)
 
     lean_bin, env = get_lean_invocation(resolved_dir)
     if lean_bin is not None:
